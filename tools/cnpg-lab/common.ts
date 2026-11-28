@@ -1,0 +1,151 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, readFile, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+export const root = fileURLToPath(new URL("../../", import.meta.url));
+export const dir = join(root, "tmp/cnpg-lab");
+export const config = join(dir, "kubeconfig");
+export const name = "opendb-cnpg-lab";
+export const context = "k3d-" + name;
+export const server = "https://127.0.0.1:16443";
+export const digestRE = /^sha256:[a-f0-9]{64}$/;
+export const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+export const versionsFile = join(root, "tools/cnpg-lab/versions.json");
+export interface ImagePin {
+  repository: string;
+  tag: string;
+  digest: string;
+}
+export interface Asset {
+  version: string;
+  url: string;
+  sha256: string;
+}
+export interface Pins {
+  platform: "linux/amd64";
+  operator: Asset;
+  plugin: Asset;
+  k3d: Asset;
+  kubernetesSupport: { status: string; source: string };
+  images: ImagePin[];
+}
+export function validatePins(p: Pins) {
+  if (
+    p.platform !== "linux/amd64" ||
+    !p.images.length ||
+    !p.images.every(
+      (i) => digestRE.test(i.digest) && i.tag && /^(ghcr\.io|docker\.io)\/[a-z0-9/-]+$/.test(i.repository),
+    )
+  ) {
+    throw new Error("Incomplete linux/amd64 image pin");
+  }
+  for (const asset of [p.operator, p.plugin, p.k3d]) {
+    if (!/^https:\/\/github\.com\//.test(asset.url) || !/^[0-9a-f]{64}$/.test(asset.sha256))
+      throw new Error("Invalid release asset");
+  }
+  return p;
+}
+export async function pins(): Promise<Pins> {
+  return validatePins(JSON.parse(await readFile(versionsFile, "utf8")));
+}
+export function guardDisk(bytes: number) {
+  if (!Number.isSafeInteger(bytes) || bytes < 50_000_000_000)
+    throw new Error("Refusing to start: /var/lib/docker requires 50 GB free, measured " + bytes + " bytes");
+}
+export async function disk() {
+  const free = async (path: string) => {
+    const s = await statfs(path);
+    return s.bavail * s.bsize;
+  };
+  return { docker: await free("/var/lib/docker"), workspace: await free(root) };
+}
+export async function preflight() {
+  const space = await disk();
+  console.log("Free bytes", space);
+  guardDisk(space.docker);
+}
+export async function prepare() {
+  const tmp = join(root, "tmp");
+  for (const path of [tmp, dir]) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    if ((await realpath(path)) !== path) throw new Error("Refusing redirected lab directory");
+  }
+  await chmod(dir, 0o700);
+}
+export async function atomic(path: string, data: string | Buffer) {
+  const tmp = path + "." + process.pid;
+  await writeFile(tmp, data, { flag: "wx", mode: 0o600 });
+  try {
+    await rename(tmp, path);
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+export async function exclusive(action: () => Promise<void>) {
+  await prepare();
+  // Linux releases an abstract Unix socket even if the owning process is killed.
+  // Every checkout uses the same lock because they target the same local Docker daemon.
+  const lock = createServer((socket) => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    lock.once("error", (e) =>
+      reject(
+        (e as NodeJS.ErrnoException).code === "EADDRINUSE"
+          ? new Error("Another CNPG lab operation is running")
+          : e,
+      ),
+    );
+    lock.listen("\0opendb-cnpg-lab", resolve);
+  });
+  try {
+    await action();
+  } finally {
+    await new Promise<void>((resolve) => lock.close(() => resolve()));
+  }
+}
+export const childEnv = {
+  PATH: process.env.PATH,
+  HOME: dir,
+  KUBECONFIG: config,
+  DOCKER_HOST: "unix:///var/run/docker.sock",
+};
+export class MissingImage extends Error {}
+export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {}) {
+  try {
+    const r = await promisify(execFile)(binary, args, {
+      env: { ...childEnv, ...overrides },
+      timeout: binary === "docker" && args[0] === "pull" ? 1_200_000 : 600_000,
+      maxBuffer: 8_000_000,
+    });
+    return r.stdout.trim();
+  } catch (e) {
+    // Child errors can include credentials (especially kubeconfig get).
+    const err = e as NodeJS.ErrnoException & { stderr?: string };
+    if (
+      binary === "docker" &&
+      args[0] === "image" &&
+      args[1] === "inspect" &&
+      /No such image|No such object/i.test(err.stderr ?? "")
+    ) {
+      throw new MissingImage("Image is absent from the local daemon");
+    }
+    const flag = err.stderr?.match(/unknown flag: (--(?:kubeconfig|context))\b/);
+    if (flag)
+      throw new Error("k3d rejected required target flag " + flag[1] + ". Cluster operation refused.");
+    throw new Error(
+      binary.split("/").pop() + " " + args[0] + " failed (" + (e as NodeJS.ErrnoException).code + ")",
+    );
+  }
+}
+export async function download(url: string) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!r.ok) throw new Error("Download failed: " + new URL(url).pathname + " HTTP " + r.status);
+  return Buffer.from(await r.arrayBuffer());
+}
+export function fail(e: unknown) {
+  console.error(e instanceof Error ? e.message : "Lab operation failed");
+  process.exitCode = 1;
+}

@@ -1,0 +1,189 @@
+{
+  "platform": "linux/amd64",
+  "operator": {
+    "version": "v1.30.2",
+    "url": "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.30.2/cnpg-1.30.2.yaml",
+    "sha256": "ea4cc355b394e10661d30c6b409cefb19029dd973bccb76b1ed8c789985bc68c"
+  },
+  "plugin": {
+    "version": "v0.16.0",
+    "url": "https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml",
+    "sha256": "aee614683892dd4b44ff9f7afaca55254f1c28de17abbaa0552bf2e1228f7155"
+  },
+  "k3d": {
+    "version": "v5.9.0",
+    "url": "https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64",
+    "sha256": "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0"
+  },
+  "kubernetesSupport": {
+    "status": "1.32 tested, unsupported",
+    "source": "https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/supported_releases.md#L90-L92"
+  },
+  "images": [
+    {
+      "repository": "ghcr.io/cloudnative-pg/cloudnative-pg",
+      "tag": "1.30.2",
+      "digest": "sha256:7172ea6acc90b0af204e513ee7b5f05fb04a44dcf96a8666655de88511758d7f"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/plugin-barman-cloud",
+      "tag": "v0.16.0",
+      "digest": "sha256:44860fd00b3d294bf501c059dc2832822485aa26c2d5a29c31572ff765869000"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar",
+      "tag": "v0.16.0",
+      "digest": "sha256:bfe9ea224a26134086e4bc5af46600ad5f6fb8c1efe3bd82e711b7e9300cf595"
+    },
+    {
+      "repository": "ghcr.io/k3d-io/k3d-tools",
+      "tag": "5.9.0",
+      "digest": "sha256:f18c1e21aba123fe6ff315c514a0feffc005f587aa3db773e89489c2118842dd"
+    },
+    {
+      "repository": "docker.io/library/postgres",
+      "tag": "16-alpine",
+      "digest": "sha256:9d9e487c1bd6413c52ccb3c02f46c8e37fa1e1d1a32a84519eb4e68d0ad1da30"
+    },
+    {
+      "repository": "docker.io/library/postgres",
+      "tag": "17-alpine",
+      "digest": "sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8"
+    },
+    {
+      "repository": "docker.io/postgis/postgis",
+      "tag": "16-3.4",
+      "digest": "sha256:44126d872ac91993766c341e369c539e8196614321765d36a6f1bab0419a5fa5"
+    },
+    {
+      "repository": "docker.io/rancher/k3s",
+      "tag": "v1.32.13-k3s1",
+      "digest": "sha256:aedc150919a1f31779d0df489b1c0040f449b8e4eb74d8fa2d21ab21e3a1f637"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16",
+      "digest": "sha256:921eb6964990c3468b1899b9188cc1d5c8a0417edf2b95ea37d85e9358a894f3"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-bookworm",
+      "digest": "sha256:cf778a18840539472b8bb6fa85e54c09d7c5b19a0b14a2d1274c792ad9a46c2d"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-bullseye",
+      "digest": "sha256:b2607dcf7287df68d64c28a6b61e8bec051548bd10ad6dbf97962f1e86562eba"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-minimal-bookworm",
+      "digest": "sha256:c1c89abfdc3792dd6554083a938da6f4582297d66522d78c26067bae1e63e676"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-minimal-bullseye",
+      "digest": "sha256:d4303bad04d4568477ca1894424a72c746f041ee730eb3feaa6b34639fb49e17"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-minimal-trixie",
+      "digest": "sha256:b7c9b7de6860434251cc6d4d3fe8105872c252eabcaf8a77c48a72ba4d383f64"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-standard-bookworm",
+      "digest": "sha256:4577273813bbdf95469abe27c31e4894af506e22b0e4e2dc49f85afe42b9749e"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-standard-bullseye",
+      "digest": "sha256:3795cc409ad775ad0ebe4b6068ab118faf6e84578414d0d38ec1c1a1d7d61db5"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-standard-trixie",
+      "digest": "sha256:29d173bc84f5522171f6254b41b8c11d33e218ac073daec7c0d93694b01bbb02"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-system-bookworm",
+      "digest": "sha256:92e19e497f74cb3930937a4bb760e1a6e3a5616775ce273159801b21f6d6ceef"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-system-bullseye",
+      "digest": "sha256:921eb6964990c3468b1899b9188cc1d5c8a0417edf2b95ea37d85e9358a894f3"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "16-system-trixie",
+      "digest": "sha256:ceafdf393fb35bd1440163bfcaddd10804843972eeb6753486d4b88c27073c45"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17",
+      "digest": "sha256:3751df220f3dd3a01c07b532336a6ba63138cea302b9c2fea335de5ef375b1dc"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-bookworm",
+      "digest": "sha256:527ce594cf4233baf58ab6845168cd2d01a8f90a434ed538ca3983c07779770d"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-bullseye",
+      "digest": "sha256:e6dd48683234f2b957ca2a18da4fd99e2a39a0534ac33fd2ee77e1ff7732270b"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-minimal-bookworm",
+      "digest": "sha256:e097e8cada8e54ffe2d7912e864ad969d660e229b0961b60a061670be431be91"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-minimal-bullseye",
+      "digest": "sha256:b37e8b5d6577f222b5017ac30f887992eb60123655f37bbffa5a8371467a564b"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-minimal-trixie",
+      "digest": "sha256:912370b0998ec2ba0c452d7d87e4bb790fb0cdeb6486afbaa2ec21f81c28ed0f"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-standard-bookworm",
+      "digest": "sha256:20a12401a13f3a5089e28e686989c074a614b912f9d1df1fe771aa39fc82b353"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-standard-bullseye",
+      "digest": "sha256:f0f3084531db85bbd7ce750412221c40f432f806321d877f4384773a91c8ec73"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-standard-trixie",
+      "digest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-system-bookworm",
+      "digest": "sha256:dea5493a17675793990835d2c6875ff52b5413f0e4187f9e8cb6c15f34eb1f7e"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-system-bullseye",
+      "digest": "sha256:3751df220f3dd3a01c07b532336a6ba63138cea302b9c2fea335de5ef375b1dc"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "17-system-trixie",
+      "digest": "sha256:aeef35bdd142a683fa6c81216b2721ecde4e836a0f77a23f7d61d5cf305d6312"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgis",
+      "tag": "16-3.4",
+      "digest": "sha256:b614fe4561c4447efd066a64ef19b4dc0d89435f4bd5b02c5569417191875006"
+    }
+  ]
+}
