@@ -19,6 +19,8 @@ export interface ImagePin {
   repository: string;
   tag: string;
   digest: string;
+  admission: "standard-python-free" | "d4-admitted-python" | "not-admitted";
+  scope?: "lab-only";
 }
 export interface Asset {
   version: string;
@@ -30,6 +32,8 @@ export interface Pins {
   operator: Asset;
   plugin: Asset;
   k3d: Asset;
+  certManager: Asset;
+  legacy: { k3s: ImagePin };
   kubernetesSupport: { status: string; source: string };
   images: ImagePin[];
 }
@@ -38,12 +42,16 @@ export function validatePins(p: Pins) {
     p.platform !== "linux/amd64" ||
     !p.images.length ||
     !p.images.every(
-      (i) => digestRE.test(i.digest) && i.tag && /^(ghcr\.io|docker\.io)\/[a-z0-9/-]+$/.test(i.repository),
+      (i) =>
+        digestRE.test(i.digest) &&
+        i.tag &&
+        /^(ghcr\.io|docker\.io|quay\.io)\/[a-z0-9/-]+$/.test(i.repository) &&
+        ["standard-python-free", "d4-admitted-python", "not-admitted"].includes(i.admission),
     )
   ) {
     throw new Error("Incomplete linux/amd64 image pin");
   }
-  for (const asset of [p.operator, p.plugin, p.k3d]) {
+  for (const asset of [p.operator, p.plugin, p.k3d, p.certManager]) {
     if (!/^https:\/\/github\.com\//.test(asset.url) || !/^[0-9a-f]{64}$/.test(asset.sha256))
       throw new Error("Invalid release asset");
   }
