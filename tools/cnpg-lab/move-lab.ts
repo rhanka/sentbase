@@ -1,0 +1,316 @@
+// Disposable lab conductor. Set up each legacy pair, then the shared/dedicated PG17 pair.
+import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { atomic, dir, exclusive, fail, hash } from "./common.js";
+import { fixtures } from "./move-fixtures.js";
+import { sites as s, TenantMove, ops, reader, recordRef, verifySeal, type Endpoint } from "./move.js";
+
+async function main() {
+  const [action, ...args] = process.argv.slice(2);
+  const f = fixtures(args);
+  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(action ?? "") ? 16 : 17;
+  const t = new TenantMove(f.kube, "move-client-" + major);
+  const record = (key: string, value: unknown) =>
+    atomic(join(dir, "move-" + key + ".json"), JSON.stringify(value, null, 2));
+  async function seed(e: Endpoint) {
+    const sql = `
+      CREATE TABLE parent(id serial PRIMARY KEY,label text NOT NULL);
+      CREATE TABLE child(id integer PRIMARY KEY,parent_id integer NOT NULL REFERENCES parent(id)
+        ${e.spatial ? ",location geometry(Point,4326) NOT NULL" : ""});
+      INSERT INTO parent(label) SELECT 'fixture-'||g FROM generate_series(1,32) g;
+      INSERT INTO child SELECT g,(g%32)+1 ${e.spatial ? ",ST_SetSRID(ST_Point(g%90,g%45),4326)" : ""}
+        FROM generate_series(1,8192) g;
+      CREATE INDEX child_search ON child ${e.spatial ? "USING gist(location)" : "(parent_id)"};
+      CREATE VIEW child_view AS SELECT id,parent_id FROM child WHERE id % 2=0;
+      GRANT SELECT ON parent,child,child_view TO ${reader(e)};
+      GRANT SELECT ON SEQUENCE parent_id_seq TO ${reader(e)};`;
+    await t.sql(e, e.owner, sql);
+    await t.sql(e, e.owner, "ANALYZE parent,child");
+    await t.sql(e, e.owner, "ALTER DATABASE " + e.db + " SET search_path=public");
+    await atomic(join(dir, e.owner + "-route.json"), JSON.stringify(e));
+  }
+  async function locale(e: Endpoint, role: string) {
+    return t.sql(
+      e,
+      role,
+      `SELECT datcollate,datctype,datlocprovider,coalesce(datcollversion,'(none)'),
+      (SELECT string_agg(v,',' ORDER BY v) FROM unnest(ARRAY['z','ä','A','a','Z','é']) v)
+      FROM pg_database WHERE datname=current_database();` +
+        (e.spatial ? " SELECT postgis_full_version();" : ""),
+    );
+  }
+  async function expectFailure(fn: () => Promise<unknown>, prefix: string) {
+    try {
+      await fn();
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith(prefix)) return;
+      throw e;
+    }
+    throw Error("Expected rejection: " + prefix);
+  }
+  async function markWriter(e: Endpoint) {
+    await t.exec(
+      ...t.connection(e, e.owner),
+      "sh",
+      "-ec",
+      'PGAPPNAME=move-held-writer psql -XAtqw -c "select pg_sleep(1200)" </dev/null >/dev/null 2>&1 &',
+    );
+    for (let i = 0; i < 20; i++) {
+      if (
+        (await t.sql(
+          e,
+          ops(e),
+          "SELECT count(*) FROM pg_stat_activity WHERE application_name='move-held-writer' AND datname=current_database()",
+        )) === "1"
+      )
+        return;
+      await sleep(300);
+    }
+    throw Error("Test writer session missing");
+  }
+  async function footprint() {
+    const pods = await f.kube(
+      "get",
+      "pods",
+      "-A",
+      "--no-headers",
+      "-o",
+      "custom-columns=N:.metadata.namespace,P:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName",
+    );
+    const pvc = await f.kube(
+      "get",
+      "pvc",
+      "-A",
+      "--no-headers",
+      "-o",
+      "custom-columns=N:.metadata.namespace,P:.metadata.name",
+    );
+    return {
+      time: new Date().toISOString(),
+      pods: pods.split("\n").filter(Boolean),
+      pvc: pvc.split("\n").filter(Boolean),
+    };
+  }
+  async function sibling() {
+    return t.sql(s.sibling, "sibling", "SELECT count(*),min(pid),max(pid) FROM pulse");
+  }
+  async function move(id: string, e: Endpoint, to: Endpoint, negative = false, held = false) {
+    if (recordRef(await t.routed(e.owner)) !== recordRef(e)) throw Error("Current route mismatch");
+    await t.empty(to);
+    await t.sql(to, to.owner, "ALTER DATABASE " + to.db + " SET search_path=public");
+    if ((await t.sql(to, to.owner, "SHOW search_path")) !== "public") throw Error("Owner setting missing");
+    await t.precheck(e);
+    if (!held) {
+      await markWriter(e);
+      await f.fence(e, 0);
+    }
+    const drained = await t.drain(e);
+    if (drained !== (held ? 0 : 1)) throw Error("Unexpected held writer count");
+    const start = await footprint();
+    const pulseBefore = major === 17 ? await sibling() : null;
+    console.log("Dump", id);
+    const archive = await t.dump(e, to);
+    const pulseAfter = major === 17 ? await sibling() : null;
+    if (pulseBefore && pulseAfter) {
+      const [a, pid] = pulseBefore.split("|"),
+        [b, first, last] = pulseAfter.split("|");
+      if (Number(b) <= Number(a) || pid !== first || pid !== last)
+        throw Error("Sibling did not advance on its original session");
+    }
+    await record(id + "-seal", archive);
+    const sourceLocale = await locale(e, reader(e));
+    const destLocale = await locale(to, to.owner);
+    if (negative) {
+      await expectFailure(() => t.restore(s.partial, archive, true), "Interrupted restore scratch");
+      await expectFailure(() => t.restore(s.partial, archive), "Occupied target refused");
+    }
+    console.log("Restore", id);
+    const restoreMs = await t.restore(to, archive);
+    await expectFailure(() => t.restore(to, archive), "Occupied target refused");
+    if (negative) {
+      await t.sql(to, to.owner, "UPDATE parent SET label='bad-comparison' WHERE id=1");
+      await expectFailure(() => t.switch(e.owner, e, to, archive.after), "Comparison rejected");
+      if ((await t.fenceDenied(e)) !== "fenced" || recordRef(await t.routed(e.owner)) !== recordRef(e))
+        throw Error("Comparison released source");
+      await t.sql(to, to.owner, "UPDATE parent SET label='fixture-1' WHERE id=1");
+    }
+    const source = await t.snapshot(e);
+    await t.switch(e.owner, e, to, archive.after);
+    const dest = await t.routed(e.owner);
+    const result = {
+      id,
+      runId: (await readFile(join(dir, "cluster-id"), "utf8")).trim(),
+      source: recordRef(e),
+      target: recordRef(dest),
+      drained,
+      sourceLocale,
+      destLocale,
+      ...archive,
+      restoreMs,
+      pulseBefore,
+      pulseAfter,
+      start,
+      end: await footprint(),
+      sourceCatalog: source,
+      digestAfterRestore: hash(await t.snapshot(dest)),
+      freshOwnerSetting: await t.sql(dest, dest.owner, "SHOW search_path"),
+    };
+    await record(id, result);
+    console.log("Verified switch", id, result.target);
+  }
+  switch (action) {
+    case "init":
+      await f.init();
+      break;
+    case "setup-alpine":
+      await f.client(16);
+      await f.legacy(s.alpine);
+      await f.cluster("plain", 16, ["atlas"]);
+      await f.database(s.pg16);
+      break;
+    case "setup-gis":
+      await f.legacy(s.gis);
+      await f.cluster("spatial", 16, ["carto"], true);
+      await f.database(s.postgis);
+      break;
+    case "release-legacy":
+      await f.releaseLegacy();
+      break;
+    case "setup-pool":
+      await f.client(17);
+      await f.cluster("shared", 17, ["moving", "sibling"]);
+      await f.database(s.pool);
+      await f.database(s.sibling);
+      await f.cluster("single", 17, ["moving"]);
+      await f.database(s.single);
+      await f.database(s.partial);
+      await f.hba("single", ["hostssl partial moving all scram-sha-256"]);
+      break;
+    case "alpine":
+      await seed(s.alpine);
+      await move("alpine", s.alpine, s.pg16);
+      break;
+    case "gis":
+      await seed(s.gis);
+      await move("gis", s.gis, s.postgis);
+      break;
+    case "gis-retry": {
+      const target = { ...s.postgis, db: "carto_retry" };
+      await f.hba(
+        "spatial",
+        [target.owner, reader(target), ops(target)].map(
+          (role) => "hostssl carto_retry " + role + " all scram-sha-256",
+        ),
+      );
+      await f.database(target);
+      await move("gis", s.gis, target, false, true);
+      break;
+    }
+    case "split":
+      await seed(s.pool);
+      await t.sql(s.sibling, "sibling", "CREATE TABLE pulse(n bigserial,pid integer)");
+      await t.exec(
+        ...t.connection(s.sibling, "sibling"),
+        "sh",
+        "-ec",
+        'umask 077; echo "INSERT INTO pulse(pid) VALUES(pg_backend_pid());" > /work/pulse.sql; pgbench -n -T 3600 -R 10 -f /work/pulse.sql </dev/null >/dev/null 2>&1 &',
+      );
+      await move("split", s.pool, s.single, true);
+      await t.sql(await t.routed("moving"), "moving", "INSERT INTO parent(label) VALUES ('post-switch')");
+      break;
+    case "rollback":
+      await f.database(s.reverse);
+      // Keep the retained slot inaccessible when the shared role is reopened.
+      await f.hba("shared", [
+        "host all moving moving all reject",
+        ...[s.reverse.owner, reader(s.reverse), ops(s.reverse)].map(
+          (r) => "hostssl moving_return " + r + " all scram-sha-256",
+        ),
+      ]);
+      for (let i = 0; (await t.fenceDenied(s.pool)) !== "hba"; i++) {
+        if (i === 60) throw Error("Retained slot accessible");
+        await sleep(1000);
+      }
+      await f.fence(s.pool, -1);
+      for (let i = 0; ; i++) {
+        try {
+          if ((await t.sql(s.reverse, s.reverse.owner, "SELECT 1")) === "1") break;
+        } catch {
+          /* Wait for role reconciliation. */
+        }
+        if (i === 90) throw Error("Fresh rollback slot inaccessible");
+        await sleep(1000);
+      }
+      await move("rollback", s.single, s.reverse);
+      if (
+        (await t.sql(
+          await t.routed("moving"),
+          "moving",
+          "SELECT count(*) FROM parent WHERE label='post-switch'",
+        )) !== "1" ||
+        (await t.sql(s.pool, reader(s.pool), "SELECT count(*) FROM parent WHERE label='post-switch'")) !== "0"
+      )
+        throw Error("Rollback marker mismatch");
+      console.log("Rollback marker 1, retained slot 0");
+      break;
+    case "merge":
+      await f.cluster("merge-source", 17, ["merging"]);
+      await f.database(s.mergeFrom);
+      await f.addMergeRoles();
+      await f.database(s.mergeTo);
+      await seed(s.mergeFrom);
+      await move("merge", s.mergeFrom, s.mergeTo);
+      await t.sql(await t.routed("merging"), "merging", "INSERT INTO parent(label) VALUES ('merged-write')");
+      break;
+    case "broken-seal": {
+      const a = await t.seal(s.mergeFrom);
+      await t.sql(s.mergeFrom, ops(s.mergeFrom), "UPDATE parent SET label='broken' WHERE id=2");
+      await expectFailure(async () => verifySeal(a, await t.seal(s.mergeFrom)), "Source changed");
+      console.log("Broken source seal refused");
+      break;
+    }
+    case "measure": {
+      const metrics = () => f.kube("top", "pods", "-A", "--containers");
+      const baseline = await metrics();
+      const started = new Date().toISOString();
+      await t.exec(
+        ...t.connection(s.sibling, "sibling"),
+        "sh",
+        "-ec",
+        'umask 077; echo "SELECT sum(g) FROM generate_series(1,200000) g;" > /work/load.sql; PGAPPNAME=measure-load pgbench -n -c 1 -T 75 -f /work/load.sql </dev/null >/dev/null 2>&1 &',
+      );
+      // Metrics-server integrates CPU over a window. Allow two full scrape periods.
+      await sleep(35000);
+      const active = await t.sql(
+        s.sibling,
+        "sibling",
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name='measure-load' AND datname=current_database()",
+      );
+      if (active !== "1") throw Error("Benchmark session missing during usage sample");
+      const requests = await f.kube(
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "custom-columns=NS:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,CPU:.spec.containers[*].resources.requests.cpu,MEM:.spec.containers[*].resources.requests.memory,INITCPU:.spec.initContainers[*].resources.requests.cpu,INITMEM:.spec.initContainers[*].resources.requests.memory",
+      );
+      await record("metrics", {
+        baseline,
+        started,
+        sampled: new Date().toISOString(),
+        active,
+        requests,
+        loaded: await metrics(),
+        nodeUsage: await f.kube("top", "nodes"),
+        footprint: await footprint(),
+      });
+      break;
+    }
+    default:
+      throw Error(
+        "Expected init, setup-alpine, alpine, setup-gis, gis, setup-pool, split, rollback, merge, broken-seal or measure",
+      );
+  }
+}
+exclusive(main).catch(fail);

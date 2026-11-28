@@ -1,13 +1,15 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { parseAllDocuments } from "yaml";
-import { atomic, dir, download, exclusive, fail, hash, pins, preflight, run } from "./common.js";
+import { atomic, context, dir, download, exclusive, fail, hash, pins, preflight, run } from "./common.js";
 import { explicitTarget, readGuard } from "./guard.js";
 import { imageRef } from "./render.js";
 
 // Install upstream releases in dependency order and wait for one deployment at a time.
 async function install() {
-  const target = explicitTarget(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const operatorOnly = args[0] === "--operator-only";
+  const target = explicitTarget(operatorOnly ? args.slice(1) : args);
   await readGuard(target);
   const versions = await pins();
   const scratch = await mkdtemp(join(dir, "install-"));
@@ -27,7 +29,10 @@ async function install() {
     return imageRef(versions, image.repository, image.tag);
   }
   try {
-    for (const asset of [versions.operator, versions.certManager, versions.plugin]) {
+    const assets = operatorOnly
+      ? [versions.operator]
+      : [versions.operator, versions.certManager, versions.plugin];
+    for (const asset of assets) {
       const bytes = await download(asset.url);
       if (hash(bytes) !== asset.sha256) throw new Error("Manifest checksum mismatch for " + asset.version);
       const objects = parseAllDocuments(bytes.toString())
@@ -45,6 +50,11 @@ async function install() {
       );
       await apply(objects.filter((o) => o.kind !== "Deployment"));
       for (const dep of deployments) {
+        if (operatorOnly) {
+          // Move fixtures share this worker, so each instance can reuse the running manager image.
+          const pod = dep.spec.template.spec;
+          pod.nodeSelector = { ...pod.nodeSelector, "kubernetes.io/hostname": context + "-agent-0" };
+        }
         for (const c of dep.spec.template.spec.containers) {
           c.image = pinned(c.image);
           for (const env of c.env ?? []) {
