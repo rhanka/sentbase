@@ -1,0 +1,224 @@
+{
+  "ref": "decision:opendb-cnpg-packages-python-pooling",
+  "subject": "Service CloudNativePG porté par opendb — noms, règle Python, bases partagées",
+  "title": "opendb CloudNativePG — choisir noms des paquets, portée Python et partage",
+  "hash": "draft:opendb-cnpg-2026-11-28-r3",
+  "cursor": "draft:1",
+  "readability": {
+    "ownerRequestQuote": "Je dirais pas platform-postrgres deja ce serait un cloudnative. Et je prefereais que ce soit gerer par opendb avec la surcouche initiée stp",
+    "stakes": "Ces choix fixent le nom public des paquets, les images autorisées sur le cluster et la sauvegarde des bases. Un nom publié se change mal. La règle Python décide si la restauration fine arrive en jours ou en semaines.",
+    "stakesLevel": "medium",
+    "readingBudgetMinutes": 8,
+    "glossary": [
+      {
+        "term": "CloudNativePG",
+        "definition": "Opérateur Kubernetes libre qui crée, sauvegarde et surveille des bases PostgreSQL."
+      },
+      {
+        "term": "Restauration à un instant précis",
+        "definition": "Retour d'une base à une heure choisie grâce à une copie complète et au journal des écritures."
+      },
+      {
+        "term": "Gatekeeper",
+        "definition": "Identité plateforme unique autorisée à écrire les objets de base de données sur le cluster."
+      },
+      {
+        "term": "Tenant",
+        "definition": "Équipe applicative qui possède ses bases, ses sauvegardes et ses bascules."
+      },
+      {
+        "term": "Dump logique",
+        "definition": "Export portable du contenu d'une base, restaurable ailleurs, sans retour à une heure précise."
+      },
+      {
+        "term": "Labo local",
+        "definition": "Petit cluster jetable sur le poste, sans accès au cluster de production."
+      }
+    ]
+  },
+  "sections": [
+    {
+      "kind": "prose",
+      "id": "context",
+      "targetRef": "context",
+      "markdown": "Tu as confié tout le service CloudNativePG à opendb. L'étude a passé trois relectures adverses. Le dernier verdict était favorable avec correctifs, désormais appliqués. Rien n'a touché le cluster. Il reste trois choix structurants avant le labo local."
+    },
+    {
+      "kind": "diagram",
+      "id": "flow",
+      "targetRef": "flow",
+      "syntax": "mermaid",
+      "source": "flowchart LR\na[\"Demande du tenant\"]\nb[\"h2a vérifie les droits\"]\nc[\"opendb planifie\"]\nd[\"Admission du cluster\"]\ne[\"Opérateur crée la base\"]\na -->|soumet| b\nb -->|autorise| c\nc -->|applique| d\nd -->|transmet| e",
+      "alt": "Une demande de base passe par h2a pour les droits, puis opendb planifie, le cluster contrôle, et l'opérateur crée la base."
+    },
+    {
+      "kind": "question",
+      "id": "naming",
+      "targetRef": "naming",
+      "question": "Sous quels noms publier les paquets opendb du service CloudNativePG ?",
+      "context": "Tu avais suggéré @sentropic/opendb plus des paquets opendb-. Deux acteurs utilisent ce code : la plateforme et chaque tenant. Séparer leurs installations évite qu'un tenant reçoive le code d'écriture plateforme. Le nom racine opendb pourrait servir plus tard au moteur Rust.",
+      "recommendedAnswer": "Deux paquets : chaque acteur installe seulement son code, et le nom racine reste libre pour le moteur.",
+      "recommendedOptionId": "naming-two",
+      "readingTimeMinutes": 1.5,
+      "state": "open"
+    },
+    {
+      "kind": "optionSet",
+      "id": "naming-options",
+      "targetRef": "naming-options",
+      "questionId": "naming",
+      "title": "Noms possibles sous @sentropic",
+      "options": [
+        {
+          "kind": "option",
+          "id": "naming-two",
+          "targetRef": "naming-two",
+          "label": "Deux paquets : opendb-cloudnative et opendb-pg-ops",
+          "consequence": "Plateforme et tenants installent chacun leur paquet. Il faut tester la paire à chaque changement de contrat.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "naming-one",
+          "targetRef": "naming-one",
+          "label": "Un seul paquet opendb-cloudnative avec sous-chemins",
+          "consequence": "Une seule version à suivre. Chaque correctif côté tenant republie aussi le code plateforme.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "naming-three",
+          "targetRef": "naming-three",
+          "label": "Trois paquets avec une façade @sentropic/opendb",
+          "consequence": "Reprend ta suggestion de nom racine. Trois publications par changement et le nom du moteur est pris.",
+          "annotation": "none"
+        }
+      ]
+    },
+    {
+      "kind": "question",
+      "id": "python",
+      "targetRef": "python",
+      "question": "La règle zéro Python vise-t-elle aussi les images tierces de l'opérateur et des sauvegardes ?",
+      "context": "Ton motif est d'éviter des images non validées. Les images CloudNativePG officielles contiennent peut-être Python pour la sauvegarde. Le labo vérifiera ce point. Interdire Python partout oblige à reconstruire les images et l'outil de sauvegarde.",
+      "recommendedAnswer": "Zéro Python dans ce que nous écrivons, images tierces admises après validation par empreinte, inventaire et copie interne.",
+      "recommendedOptionId": "python-authored",
+      "readingTimeMinutes": 2,
+      "state": "open"
+    },
+    {
+      "kind": "optionSet",
+      "id": "python-options",
+      "targetRef": "python-options",
+      "questionId": "python",
+      "title": "Portée de la règle zéro Python",
+      "options": [
+        {
+          "kind": "option",
+          "id": "python-authored",
+          "targetRef": "python-authored",
+          "label": "Nos dépôts et nos images sans Python, images tierces validées",
+          "body": "Estimation : deux à quatre jours-ingénieur, puis une revue à chaque nouvelle version d'image.",
+          "consequence": "Restauration à un instant précis disponible vite. La plateforme suit les correctifs des images tierces.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "python-strict",
+          "targetRef": "python-strict",
+          "label": "Aucun Python dans aucune image du cluster",
+          "body": "Estimation : trois à six semaines-ingénieur, puis des reconstructions à chaque mise à jour.",
+          "consequence": "Images entièrement maîtrisées. La restauration fine arrive des semaines plus tard.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "python-logical",
+          "targetRef": "python-logical",
+          "label": "Dumps logiques d'abord, restauration fine reportée",
+          "body": "Estimation : un à trois jours-ingénieur, plus une reconstruction d'image si nécessaire.",
+          "consequence": "Perte possible d'un jour de données au pire. Les bases exigeant mieux attendent.",
+          "annotation": "none"
+        }
+      ]
+    },
+    {
+      "kind": "question",
+      "id": "pooling",
+      "targetRef": "pooling",
+      "question": "Autoriser des clusters hors production partagés entre plusieurs tenants ?",
+      "context": "Une copie physique couvre tout le cluster partagé. Un partage entre tenants exposerait donc les données d'un autre tenant. La variante proposée garde seulement des dumps logiques par tenant. Le gain estimé est faible : un pod et environ un dixième de processeur.",
+      "recommendedAnswer": "Partage sur option après preuves au labo, avec accord des deux tenants et sans restauration fine.",
+      "recommendedOptionId": "pooling-optin",
+      "readingTimeMinutes": 1.5,
+      "state": "open"
+    },
+    {
+      "kind": "optionSet",
+      "id": "pooling-options",
+      "targetRef": "pooling-options",
+      "questionId": "pooling",
+      "title": "Partage des clusters",
+      "options": [
+        {
+          "kind": "option",
+          "id": "pooling-optin",
+          "targetRef": "pooling-optin",
+          "label": "Partage entre tenants sur option, hors production",
+          "consequence": "Petit gain de capacité. Plus de règles à maintenir, aucune restauration fine pour ces bases.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "pooling-same",
+          "targetRef": "pooling-same",
+          "label": "Partage limité à un même tenant",
+          "consequence": "Isolation simple. Aucun gain aujourd'hui car chaque tenant a une seule base par environnement.",
+          "annotation": "none"
+        }
+      ]
+    },
+    {
+      "kind": "question",
+      "id": "lab",
+      "targetRef": "lab",
+      "question": "Lancer le labo local de la phase zéro dès tes réponses ?",
+      "context": "Le labo tourne sur le poste, dans un cluster jetable, sans toucher la production. Il consomme du disque et ne démarre qu'au-dessus de cinquante gigaoctets libres. Il vérifie les images, l'isolation, la restauration et le coût réel en processeur.",
+      "recommendedAnswer": "Oui : le labo ne coûte que du temps poste et lève les points encore non vérifiés.",
+      "recommendedOptionId": "lab-go",
+      "readingTimeMinutes": 1,
+      "state": "open"
+    },
+    {
+      "kind": "optionSet",
+      "id": "lab-options",
+      "targetRef": "lab-options",
+      "questionId": "lab",
+      "title": "Démarrage du labo",
+      "options": [
+        {
+          "kind": "option",
+          "id": "lab-go",
+          "targetRef": "lab-go",
+          "label": "Oui, labo local dès les réponses",
+          "consequence": "Premiers résultats mesurés en quelques jours. Aucun accès au cluster de production.",
+          "annotation": "none"
+        },
+        {
+          "kind": "option",
+          "id": "lab-wait",
+          "targetRef": "lab-wait",
+          "label": "Attendre une relecture de l'étude par k8s",
+          "consequence": "La frontière est relue avant tout essai. Le labo démarre plus tard.",
+          "annotation": "none"
+        }
+      ]
+    }
+  ],
+  "interactions": [],
+  "provenance": {
+    "source": "owner request 2026-11-28 relayed by k8s; study docs/studies/cloudnative-boundary-and-packages-2026-11.md round 3",
+    "readAt": "2026-11-28T19:00:00Z"
+  },
+  "amendmentTrace": []
+}
