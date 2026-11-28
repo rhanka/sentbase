@@ -9,6 +9,7 @@ import {
   context,
   validatePins,
   versionsFile,
+  pins,
   type ImagePin,
   type Pins,
 } from "./common.js";
@@ -24,14 +25,18 @@ const accept = [
 
 async function registry(repo: string) {
   const github = repo.startsWith("ghcr.io/");
+  const quay = repo.startsWith("quay.io/");
   const path = repo.slice(repo.indexOf("/") + 1);
-  const origin = github ? "https://ghcr.io" : "https://registry-1.docker.io";
+  const origin = quay ? "https://quay.io" : github ? "https://ghcr.io" : "https://registry-1.docker.io";
   const auth = github ? "https://ghcr.io/token?" : "https://auth.docker.io/token?service=registry.docker.io&";
-  const { token } = JSON.parse((await download(auth + "scope=repository:" + path + ":pull")).toString());
+  const token = quay
+    ? undefined
+    : JSON.parse((await download(auth + "scope=repository:" + path + ":pull")).toString()).token;
   const base = origin + "/v2/" + path;
   async function get(url: string) {
     if (new URL(url).origin !== origin) throw new Error("Unexpected registry origin");
-    const headers: Record<string, string> = { Authorization: "Bearer " + token, Accept: accept };
+    const headers: Record<string, string> = { Accept: accept };
+    if (token) headers.Authorization = "Bearer " + token;
     const r = await fetch(url, { headers, signal: AbortSignal.timeout(180_000) });
     if (!r.ok) throw new Error(repo + " " + new URL(url).pathname + " HTTP " + r.status);
     return r;
@@ -66,7 +71,7 @@ async function registry(repo: string) {
         if (cfg.os !== "linux" || cfg.architecture !== "amd64") throw new Error("Missing linux/amd64 config");
       }
       if (!digestRE.test(digest)) throw new Error(repo + ":" + tag + " lacks linux/amd64 manifest");
-      return { repository: repo, tag, digest };
+      return { repository: repo, tag, digest, admission: "not-admitted" };
     },
   };
 }
@@ -93,6 +98,7 @@ async function manifest(repo: string, version: string, file: string) {
 async function main() {
   await bootstrapGuard(["--kubeconfig", config, "--context", context]);
   await preflight();
+  const previous = await pins();
   const operator = await manifest("cloudnative-pg", "v1.30.2", "cnpg-1.30.2.yaml");
   const plugin = await manifest("plugin-barman-cloud", "v0.16.0", "manifest.yaml");
   const binary = "k3d-linux-amd64";
@@ -107,15 +113,18 @@ async function main() {
     "docker.io/library/postgres:16-alpine",
     "docker.io/library/postgres:17-alpine",
     "docker.io/postgis/postgis:16-3.4",
+    ...previous.images
+      .filter((i) => i.scope === "lab-only" || i.repository.startsWith("quay.io/jetstack/"))
+      .map((i) => i.repository + ":" + i.tag),
   ]) {
     const [repo, tag] = ref.split(":") as [string, string];
     images.push(await (await registry(repo)).pin(tag));
   }
   const k3s = await registry("docker.io/rancher/k3s");
   const latest = (await k3s.tags())
-    .filter((t) => /^v1\.32\.\d+-k3s\d+$/.test(t))
+    .filter((t) => /^v1\.34\.\d+-k3s\d+$/.test(t))
     .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))[0];
-  if (!latest) throw new Error("No stable K3s 1.32 release");
+  if (!latest) throw new Error("No stable K3s 1.34 release");
   images.push(await k3s.pin(latest));
   for (const family of ["postgresql", "postgis"]) {
     const r = await registry("ghcr.io/cloudnative-pg/" + family);
@@ -137,12 +146,17 @@ async function main() {
     operator: operator.asset,
     plugin: plugin.asset,
     k3d: { version: "v5.9.0", url: release("k3d-io/k3d", "v5.9.0", binary), sha256 },
-    kubernetesSupport: {
-      status: "1.32 tested, unsupported",
-      source:
-        "https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/supported_releases.md#L90-L92",
-    },
-    images,
+    kubernetesSupport: previous.kubernetesSupport,
+    legacy: previous.legacy,
+    certManager: previous.certManager,
+    images: images.map((i) => {
+      const old = previous.images.find((o) => o.repository === i.repository && o.tag === i.tag);
+      return {
+        ...i,
+        ...(old?.scope && { scope: old.scope }),
+        admission: old?.digest === i.digest ? old.admission : "not-admitted",
+      };
+    }),
   };
   await atomic(versionsFile, JSON.stringify(validatePins(p), null, 2) + "\n");
   console.log("Pinned", images.length, "image references");

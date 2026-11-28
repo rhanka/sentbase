@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { access, chmod, link, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, delimiter } from "node:path";
-import { download, hash, name, run, server, type Asset } from "./common.js";
+import { download, hash, name, root, run, server, type Asset } from "./common.js";
 
 export async function install(asset: Asset) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("k3d pin requires linux/amd64");
@@ -51,7 +51,13 @@ export function createArgs(image: string, runtimeLabel: string) {
     image,
     "--no-lb",
     "--k3s-arg",
-    "--disable=coredns,traefik,local-storage,servicelb@server:0",
+    "--disable=traefik,local-storage,servicelb@server:0",
+    "--volume",
+    join(root, "tools/cnpg-lab/audit.yaml") + ":/etc/cnpg-lab-audit.yaml:ro@server:0",
+    "--k3s-arg",
+    "--kube-apiserver-arg=audit-policy-file=/etc/cnpg-lab-audit.yaml@server:0",
+    "--k3s-arg",
+    "--kube-apiserver-arg=audit-log-path=/var/lib/rancher/k3s/server/logs/cnpg-lab-audit.json@server:0",
     "--api-port",
     new URL(server).host,
     "--runtime-label",

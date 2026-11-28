@@ -106,6 +106,11 @@ async function main() {
     if (hash(operator) !== versions.operator.sha256) throw new Error("Operator manifest checksum mismatch");
     await atomic(join(dir, "operator.yaml"), operator);
     const k3s = versions.images.find((i) => i.repository === "docker.io/rancher/k3s")!;
+    if (
+      !/^v1\.34\.\d+-k3s\d+$/.test(k3s.tag) ||
+      [k3s, helper].some((i) => i.admission !== "standard-python-free")
+    )
+      throw new Error("Expected inventoried lab runtime and stable K3s 1.34");
     const ref = (i: typeof k3s) => i.repository + "@" + i.digest;
     for (const image of [k3s, helper]) {
       await preflight();
