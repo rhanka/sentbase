@@ -223,7 +223,8 @@ async function main() {
       await f.database(s.reverse);
       // Keep the retained slot inaccessible when the shared role is reopened.
       await f.hba("shared", [
-        "host all moving moving all reject",
+        // Reject only the retained slot (database moving) for role moving; moving_return stays allowed.
+        "host moving moving all reject",
         ...[s.reverse.owner, reader(s.reverse), ops(s.reverse)].map(
           (r) => "hostssl moving_return " + r + " all scram-sha-256",
         ),
