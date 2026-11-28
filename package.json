@@ -25,7 +25,12 @@
     "poc:sentropic:seed": "tsx tools/sentropic-poc/seed-poc.ts",
     "poc:sentropic:http": "tsx tools/sentropic-poc/http-poc.ts",
     "poc:sentropic:bench": "tsx tools/sentropic-poc/bench-poc.ts",
-    "poc:sentropic:bench-concurrent": "tsx tools/sentropic-poc/bench-concurrent.ts"
+    "poc:sentropic:bench-concurrent": "tsx tools/sentropic-poc/bench-concurrent.ts",
+    "lab:cnpg:pin": "tsx tools/cnpg-lab/pin.ts",
+    "lab:cnpg:inventory": "tsx tools/cnpg-lab/inventory.ts",
+    "lab:cnpg:up": "tsx tools/cnpg-lab/cluster.ts up --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
+    "lab:cnpg:down": "tsx tools/cnpg-lab/cluster.ts down --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
+    "lab:cnpg:status": "tsx tools/cnpg-lab/cluster.ts status --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
