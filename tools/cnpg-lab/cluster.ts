@@ -143,6 +143,14 @@ async function main() {
   } else if (action === "down") {
     await identity(helperImage);
     await k3d("cluster", "delete", name);
+    // k3d can return while a node container is still exiting: wait, then remove only
+    // containers that carry this lab's k3d.cluster label.
+    for (let i = 0; i < 30 && (await nodes()).length; i++) await new Promise((r) => setTimeout(r, 2000));
+    for (const member of await nodes()) {
+      const container = member.split(" ")[0] ?? "";
+      if (!container.startsWith(context + "-")) throw new Error("Unexpected container " + container);
+      await docker("rm", "-f", container);
+    }
     if ((await nodes()).length) throw new Error("Lab containers remain");
     await rm(state);
     await atomic(config, bootstrap);

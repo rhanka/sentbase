@@ -65,3 +65,17 @@ References S1–S4 point to the earlier [inventory](cnpg-lab-phase0-step1-2026-1
 The first pull preflight measured **59,020,034,048 bytes** free. PG16 node images were released between stages. K3d left two nodes during deletion. After Docker recorded their exits, removal by run-labelled ID completed. At **22:36:20 UTC** independent Docker name and label queries counted **zero running or stopped lab containers**. The lab network, named image volume and both newly pulled host runtime image references were absent. The lab kubeconfig contained only its bootstrap stub.
 
 The default kubeconfig SHA-256 remained `58269e980e311ae3cc5c2f099d47f4ed5f5d48c4044d8c60b3abc6d19ead18aa` with the original mtime. Docker and workspace each had **45,561,872,384 bytes** free after cleanup. The 50 GB guard refused a rerun. TypeScript, all **33** lab tests and the no-Python check passed. [Move gate tests](../../tests/cnpg-lab/step5.test.ts)
+
+## Addendum — PG17 moves rerun (2026-11-28, 23:23–23:30 UTC)
+
+Rerun after disk recovery (134 GB free), K3s v1.34.13, CNPG 1.30.2 operator only, same run id for all moves. Two lab tooling defects were fixed before this run: a malformed `pg_hba` reject line in the rollback fixture (an extra token made PostgreSQL ignore it, so the retained slot stayed reachable and the fence check correctly failed the run), and a k3d teardown race (a node still exiting after `k3d cluster delete`; teardown now waits and removes only containers named and labelled for this lab).
+
+| Move | Source → target | Freeze to switch (ms) | Restore (ms) | Source content hash unchanged during freeze | Restored hash = source hash | Sibling writes during move |
+|---|---|---:|---:|---|---|---|
+| Split | `shared-rw/moving` → `single-rw/moving` | 3,151 | 326 | yes | yes | 35 → 68 rows |
+| Rollback after a post-switch write | `single-rw/moving` → `shared-rw/moving_return` | 4,992 | 313 | yes | yes | 333 → 393 rows |
+| Merge | `merge-source-rw/merging` → `shared-rw/merging` | 7,606 | 3,113 | yes | yes | 1,214 → 1,295 rows |
+
+Every move recorded zero active writers and zero prepared transactions on the fenced role (`max_prepared_transactions = 0`), identical C locale on both sides, and the DB-owner `search_path=public` setting read back on a fresh connection. The post-switch row is carried by the rollback (inserted-tuple counter 8,329 → 8,331). The deliberately broken seal was refused (`Broken source seal refused`). The retained slot was refused by `pg_hba` after the corrected rule.
+
+Teardown left zero lab containers. The default kubeconfig SHA-256 stayed `58269e98…`. The ledger rows "PG17 split, merge and reverse move" and the seal part of "Interrupted restore and rejected comparison" move to **confirmed**. Interrupted-restore (SIGTERM during COPY) remains unverified live.
