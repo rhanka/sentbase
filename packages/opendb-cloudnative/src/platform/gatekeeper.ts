@@ -91,11 +91,12 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
         try {
           return await kubeWrite.apply(change);
         } catch (error) {
-          if (!(error instanceof ConditionalWriteConflict) || change.expected !== "absent") throw error;
+          if (!(error instanceof ConditionalWriteConflict)) throw error;
           const { kind, metadata: { namespace, name } } = object;
           const live = await kubeRead.observe({ kind, namespace, name });
           if (!live || live.ref.kind !== kind || live.ref.namespace !== namespace || live.ref.name !== name ||
-              !live.uid || !live.resourceVersion || live.labels?.["opendb.io/owner"] !== owner ||
+              !live.uid || !live.resourceVersion || (change.expected !== "absent" && live.uid !== change.expected.uid) ||
+              live.labels?.["opendb.io/owner"] !== owner ||
               live.annotations?.["opendb.io/plan-digest"] !== planDigest) throw error;
           return { uid: live.uid, resourceVersion: live.resourceVersion, disposition: "unchanged" };
         }

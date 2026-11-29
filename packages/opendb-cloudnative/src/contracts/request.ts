@@ -15,7 +15,7 @@ export interface DatabaseRequestV1 {
   engine: { major: 16 | 17; flavor: "standard" | "postgis"; extensions?: string[] };
   placement?: PlacementMode;
   databaseParameters?: AllowedDatabaseParameters;
-  size: { storage: string; cpuRequest: string; memoryRequest: string; memoryLimit: string };
+  size: { storage: string; cpuRequest: string; cpuLimit?: string; memoryRequest: string; memoryLimit: string };
   access: { namespace: string; podSelector: Record<string, string>; role: "app" | "reader" | "ops" }[];
   backup: { operator: string; schedule: "hourly" | "daily" | "weekly"; pitrDays?: number };
   rpo: string;
@@ -85,12 +85,16 @@ export const databaseRequestV1Schema = {
       ),
       placement: choice(...placementModes),
       databaseParameters: obj({ search_path: choice("public") }, []),
-      size: obj({
-        storage: str(quantityPattern),
-        cpuRequest: str(quantityPattern),
-        memoryRequest: str(quantityPattern),
-        memoryLimit: str(quantityPattern),
-      }),
+      size: obj(
+        {
+          storage: str(quantityPattern),
+          cpuRequest: str(quantityPattern),
+          cpuLimit: str(quantityPattern),
+          memoryRequest: str(quantityPattern),
+          memoryLimit: str(quantityPattern),
+        },
+        ["storage", "cpuRequest", "memoryRequest", "memoryLimit"],
+      ),
       access: {
         type: "array",
         minItems: 1,
@@ -190,16 +194,20 @@ export function validateDatabaseRequest(input: unknown): ValidationResult {
     diagnostics.push({ path, code: "invalid", message });
   }
   const size = request.size;
-  for (const key of ["storage", "cpuRequest", "memoryRequest", "memoryLimit"] as const) {
+  for (const key of ["storage", "cpuRequest", "cpuLimit", "memoryRequest", "memoryLimit"] as const) {
+    if (key === "cpuLimit" && size.cpuLimit === undefined) continue;
     try {
-      const value = size[key];
-      if ((key === "cpuRequest" ? cpuMillis : quantityBytes)(value) <= 0 ||
-          (key === "cpuRequest" && quantityNanos(value) % nanosPerMilli !== 0n))
+      const value = size[key]!;
+      const isCpu = key === "cpuRequest" || key === "cpuLimit";
+      if ((isCpu ? cpuMillis : quantityBytes)(value) <= 0 ||
+          (isCpu && quantityNanos(value) % nanosPerMilli !== 0n))
         throw new Error();
     } catch {
       refuse("$.size." + key, "Expected a positive representable quantity");
     }
   }
+  if (!diagnostics.length && size.cpuLimit !== undefined && quantityNanos(size.cpuLimit) < quantityNanos(size.cpuRequest))
+    refuse("$.size.cpuLimit", "CPU limit must cover the request");
   if (!diagnostics.length && quantityNanos(size.memoryLimit) < quantityNanos(size.memoryRequest))
     refuse("$.size.memoryLimit", "Memory limit must cover the request");
   if (request.engine.flavor === "standard" && request.engine.extensions?.includes("postgis"))

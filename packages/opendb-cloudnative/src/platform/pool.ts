@@ -70,10 +70,13 @@ function observePool(slots: DatabaseSlot[], policy: PlatformPolicy) {
   const mode =
     slots[0]?.request.placement ??
     (policy.defaultPlacement === "dedicated" ? "same-tenant-pool" : policy.defaultPlacement);
-  const normalized = slots.map((s) => ({
-    ...s,
-    request: { ...s.request, placement: mode },
-  }));
+  const normalized = slots.map((s) => {
+    const { migration: _m, ...rest } = s.request;
+    return {
+      ...s,
+      request: { ...rest, placement: mode },
+    };
+  });
   const pool = planSlots(
     normalized,
     { ...policy, defaultPlacement: mode },

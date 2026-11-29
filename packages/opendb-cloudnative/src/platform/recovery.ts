@@ -14,17 +14,21 @@ export interface RecoveryInput {
   parameterName: string;
   endpointURL?: string;
   pathStyle?: boolean;
+  drillPodSelector?: Record<string, string>;
 }
 
 // The host binds a read-only S3 identity and materializes the returned ObjectStore before apply.
-export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle }: RecoveryInput) {
+export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector }: RecoveryInput) {
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
+  const selector = drillPodSelector ?? { "opendb.io/role": "recovery-drill" };
   if (!dnsLabel.test(name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
       source.assignedStore !== archive.assignedStore || archive.requirePhysicalBackup !== "true" ||
       scratch.namespace === source.namespace || !scratch.recovery || scratch.requirePhysicalBackup !== false ||
       scratch.recovery.prefix !== archive.assignedBackupPrefix || !sourcePolicy.credentialSecret ||
       !readSecret || readSecret === sourcePolicy.credentialSecret ||
+      !selector || typeof selector !== "object" || !Object.keys(selector).length ||
+      Object.entries(selector).some(([k, v]) => !k.trim() || typeof v !== "string" || !v.trim()) ||
       !/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(targetTime) ||
       !Number.isFinite(Date.parse(targetTime)) ||
       new Date(targetTime.slice(0, 10) + "T00:00:00Z").toISOString().slice(0, 10) !== targetTime.slice(0, 10))
@@ -40,7 +44,10 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
     externalClusters: [{ name: source.name, plugin: { name: pluginName, parameters: { barmanObjectName: scratch.recovery.store } } }],
   } };
   const networkPolicy = renderNetworkPolicy(target);
-  networkPolicy.spec.ingress = networkPolicy.spec.ingress.slice(0, 1); // Only operator readiness traffic.
+  networkPolicy.spec.ingress = [
+    networkPolicy.spec.ingress[0]!,
+    { from: [{ podSelector: { matchLabels: { ...selector } } }], ports: [{ protocol: "TCP", port: 5432 }] },
+  ];
   const steps = [networkPolicy, cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
   const secretIntents = [{ namespace: scratch.namespace, name: readSecret, role: "restore-read-only" }];
   return { ...lifecycle("pitr-recovery", steps, digest([sourcePolicy, scratch, objectStore, secretIntents])), target, cluster, networkPolicy,

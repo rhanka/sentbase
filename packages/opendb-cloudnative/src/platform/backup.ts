@@ -1,8 +1,41 @@
 import { dnsLabel } from "../contracts/request.js";
-import { quantityNanos } from "../contracts/quantities.js";
+import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos } from "../contracts/quantities.js";
 import type { ClusterTarget } from "./render.js";
 
 export const pluginName = "barman-cloud.cloudnative-pg.io";
+export interface SidecarResources {
+  requests?: { cpu?: string; memory?: string };
+  limits?: { cpu?: string; memory?: string };
+}
+export function validateSidecarResources(resources: SidecarResources) {
+  if (!resources || typeof resources !== "object" || (!resources.requests && !resources.limits))
+    throw new Error("Expected sidecar CPU or memory resources");
+  const checkCpu = (q: string | undefined) => {
+    if (q === undefined) return;
+    if (cpuMillis(q) <= 0 || quantityNanos(q) % nanosPerMilli !== 0n)
+      throw new Error("Invalid sidecar CPU quantity");
+  };
+  const checkMem = (q: string | undefined) => {
+    if (q === undefined) return;
+    if (quantityBytes(q) <= 0) throw new Error("Invalid sidecar memory quantity");
+  };
+  checkCpu(resources.requests?.cpu);
+  checkCpu(resources.limits?.cpu);
+  checkMem(resources.requests?.memory);
+  checkMem(resources.limits?.memory);
+  if (
+    resources.requests?.cpu !== undefined &&
+    resources.limits?.cpu !== undefined &&
+    quantityNanos(resources.limits.cpu) < quantityNanos(resources.requests.cpu)
+  )
+    throw new Error("Sidecar CPU limit must cover the request");
+  if (
+    resources.requests?.memory !== undefined &&
+    resources.limits?.memory !== undefined &&
+    quantityNanos(resources.limits.memory) < quantityNanos(resources.requests.memory)
+  )
+    throw new Error("Sidecar memory limit must cover the request");
+}
 export interface NamespacePolicy {
   namespace: string;
   maxInstances: number;
@@ -11,6 +44,7 @@ export interface NamespacePolicy {
   assignedStore?: string;
   assignedBackupPrefix?: string;
   credentialSecret?: string;
+  sidecarResources?: SidecarResources;
   // Read-only physical recovery in a scratch namespace without an archiver.
   recovery?: { store: string; prefix: string };
 }
@@ -53,6 +87,7 @@ export function renderBackupFixtures(
     endpointURL?: string;
     pathStyle?: boolean;
     retentionPolicy?: string;
+    sidecarResources?: SidecarResources;
   },
 ) {
   const data = namespaceParameters(policy);
@@ -76,6 +111,8 @@ export function renderBackupFixtures(
   }
   if (options.retentionPolicy !== undefined && (!/^[1-9]\d*d$/.test(options.retentionPolicy) || data.requirePhysicalBackup !== "true"))
     throw new Error("Invalid physical retention policy");
+  const sidecarResources = options.sidecarResources ?? policy.sidecarResources;
+  if (sidecarResources !== undefined) validateSidecarResources(sidecarResources);
   const namespace = policy.namespace;
   const selector = (key: string) => ({ name: options.credentialSecret, key });
   return [
@@ -86,6 +123,7 @@ export function renderBackupFixtures(
       metadata: { name: data.assignedStore, namespace },
       spec: {
         ...(options.retentionPolicy && { retentionPolicy: options.retentionPolicy }),
+        ...(sidecarResources && { instanceSidecarConfiguration: { resources: sidecarResources } }),
         configuration: {
           destinationPath: data.assignedBackupPrefix,
           ...(options.endpointURL && { endpointURL: options.endpointURL }),

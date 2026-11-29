@@ -9,7 +9,13 @@ import {
 } from "../contracts/request.js";
 import type { ConditionalObjectChange } from "../contracts/ports.js";
 import { cpuMillis, nanosPerUnit, quantityBytes, quantityNanos } from "../contracts/quantities.js";
-import { namespaceParameters, renderScheduledBackup, type NamespacePolicy } from "./backup.js";
+import {
+  namespaceParameters,
+  renderScheduledBackup,
+  validateSidecarResources,
+  type NamespacePolicy,
+  type SidecarResources,
+} from "./backup.js";
 import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { preflightQuota, capacityDimensions, quotaSnapshot, type Capacity, type MoveSource, type QuotaInput } from "./quota.js";
 import {
@@ -34,6 +40,7 @@ export interface PlatformPolicy {
   images: readonly ImagePin[];
   // The host supplies additional extensions it has qualified for this catalog.
   extensions?: readonly string[];
+  sidecarResources?: SidecarResources;
 }
 
 export function slotFor(input: unknown, replacement?: string): DatabaseSlot {
@@ -126,6 +133,8 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
     ...(policy.extensions ?? []),
   ]);
   let cpu = 0,
+    cpuLimit = 0,
+    hasCpuLimit = false,
     memory = 0,
     limit = 0,
     storage = retained?.storageBytes ?? 0;
@@ -138,7 +147,10 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
       throw new Error("Incompatible engine or extension for catalog");
     if (request.backup.pitrDays && parameters.requirePhysicalBackup !== "true")
       throw new Error("PITR requires physical backups");
-    cpu += cpuMillis(request.size.cpuRequest);
+    const reqCpu = cpuMillis(request.size.cpuRequest);
+    cpu += reqCpu;
+    if (request.size.cpuLimit !== undefined) hasCpuLimit = true;
+    cpuLimit += request.size.cpuLimit !== undefined ? cpuMillis(request.size.cpuLimit) : reqCpu;
     memory += quantityBytes(request.size.memoryRequest);
     limit += quantityBytes(request.size.memoryLimit);
     storage += quantityBytes(request.size.storage);
@@ -154,13 +166,20 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   const operatorNamespace = policy.operatorNamespace ?? "cnpg-system";
   if (!dnsLabel.test(operatorNamespace) || !dnsLabel.test(policy.storageClass))
     throw new Error("Invalid operator namespace or storage class");
+  const physical = parameters.requirePhysicalBackup === "true";
+  const sidecar = policy.sidecarResources ?? policy.namespacePolicy.sidecarResources;
+  if (sidecar !== undefined) validateSidecarResources(sidecar);
+  const sidecarCpuReq = physical && sidecar?.requests?.cpu ? cpuMillis(sidecar.requests.cpu) : 0;
+  const sidecarCpuLim = physical && sidecar?.limits?.cpu ? cpuMillis(sidecar.limits.cpu) : sidecarCpuReq;
+  const sidecarMemReq = physical && sidecar?.requests?.memory ? quantityBytes(sidecar.requests.memory) : 0;
+  const sidecarMemLim = physical && sidecar?.limits?.memory ? quantityBytes(sidecar.limits.memory) : sidecarMemReq;
   const required = {
     pods: instances,
     pvcs: instances,
-    cpuMillis: instances * cpu,
-    cpuLimitMillis: instances * cpu,
-    memoryBytes: instances * memory,
-    memoryLimitBytes: instances * limit,
+    cpuMillis: instances * (cpu + sidecarCpuReq),
+    cpuLimitMillis: instances * (cpuLimit + sidecarCpuLim),
+    memoryBytes: instances * (memory + sidecarMemReq),
+    memoryLimitBytes: instances * (limit + sidecarMemLim),
     storageBytes: instances * storage,
   };
   if (!moveSource && slots.some(s => s.request.migration))
@@ -186,6 +205,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
     storageClass: policy.storageClass,
     size: {
       cpuRequest: cpu + "m",
+      ...(hasCpuLimit && { cpuLimit: cpuLimit + "m" }),
       memoryRequest: byteQuantity(memory),
       memoryLimit: byteQuantity(limit),
       storage: byteQuantity(storage),
@@ -233,6 +253,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
     scheduledBackup,
     secretIntents,
     archiveStoreIntent: target.assignedStore ? { name: target.assignedStore, namespace: target.namespace,
-      prefix: parameters.assignedBackupPrefix, credentialSecret: archiveSecret, retentionPolicy: target.retentionPolicy } : undefined,
+      prefix: parameters.assignedBackupPrefix, credentialSecret: archiveSecret, retentionPolicy: target.retentionPolicy,
+      ...(sidecar && { sidecarResources: sidecar }) } : undefined,
   };
 }
