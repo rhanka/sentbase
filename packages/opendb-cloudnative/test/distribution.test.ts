@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -24,24 +23,29 @@ it("resolves all workspace entrypoints to the development sources", () => {
 });
 
 it("builds from an empty dist and imports and typechecks the dist-only consumer package", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "opendb-package-"));
+  await mkdir(join(root, "tmp"), { recursive: true });
+  const directory = await mkdtemp(join(root, "tmp/opendb-pack-"));
   const build = join(directory, "build/packages/opendb-cloudnative");
   const consumer = join(directory, "consumer");
   const installed = join(consumer, "node_modules/@sentropic/opendb-cloudnative");
   try {
     await mkdir(build, { recursive: true });
-    await mkdir(installed, { recursive: true });
+    await mkdir(consumer);
     await cp(join(root, "tsconfig.json"), join(directory, "build/tsconfig.json"));
     await symlink(join(root, "node_modules"), join(directory, "build/node_modules"), "dir");
-    for (const entry of ["src", "package.json", "tsconfig.json"])
+    for (const entry of ["src", "package.json", "pack.mjs", "tsconfig.json"])
       await cp(join(workspace, entry), join(build, entry), { recursive: true });
-    await run("npm", ["run", "build"], { cwd: build });
-    const pkg = JSON.parse(await readFile(join(build, "package.json"), "utf8"));
-    expect(pkg).toMatchObject({ version: "0.1.0", private: false, files: ["dist"], scripts: { prepack: "npm run build" } });
-    for (const entry of ["package.json", ...pkg.files])
-      await cp(join(build, entry), join(installed, entry), { recursive: true });
-    await symlink(join(root, "node_modules/yaml"), join(consumer, "node_modules/yaml"), "dir");
-
+    const original = await readFile(join(build, "package.json"), "utf8");
+    const { stdout: packed } = await run("npm", ["pack", "--json", "--pack-destination", directory], { cwd: build });
+    const [tarball] = JSON.parse(packed);
+    expect(tarball.files.every((f: { path: string }) => f.path === "package.json" || /^dist\/(?:contracts|platform|tenant)\//.test(f.path))).toBe(true);
+    expect(await readFile(join(build, "package.json"), "utf8")).toBe(original);
+    // Resolve the sole runtime dependency from the same version already installed in the workspace.
+    await writeFile(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module",
+      dependencies: { yaml: "file:" + join(root, "node_modules/yaml") } }));
+    await run("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--workspaces=false",
+      join(directory, tarball.filename)], { cwd: consumer });
+    const pkg = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
     const api = { platform, tenant, contracts };
     const probe = join(consumer, "consumer.mts");
     await writeFile(probe, Object.keys(api).map(part =>
@@ -53,12 +57,14 @@ it("builds from an empty dist and imports and typechecks the dist-only consumer 
       expect(ts.resolveModuleName(name, probe, options, ts.sys, undefined, undefined, ts.ModuleKind.ESNext)
         .resolvedModule?.resolvedFileName).toBe(declaration);
       await access(declaration + ".map");
-      const { stdout } = await run(process.execPath, ["--input-type=module", "--eval",
+      for (const flags of [[], ["--conditions=@sentropic/source"], ["--conditions=development"]]) {
+      const { stdout } = await run(process.execPath, [...flags, "--input-type=module", "--eval",
         'const name = process.argv[1]; console.log(JSON.stringify([import.meta.resolve(name), Object.keys(await import(name)).sort()]))', name],
         { cwd: consumer, env: { ...process.env, NODE_OPTIONS: "" } });
       const [url, exports] = JSON.parse(stdout);
       expect(fileURLToPath(url)).toBe(join(installed, "dist", part, "index.js"));
       expect(exports).toEqual(Object.keys(api[part as keyof typeof api]).sort());
+      }
     }
     const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([probe], options));
     expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"))).toEqual([]);

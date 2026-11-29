@@ -95,6 +95,8 @@ it("renders the selected backup credentials and checks the store name, prefix an
 });
 it("admits assigned inline and plugin sources and recovery-only scratch while isolating shared namespaces", () => {
   expect(backupAllowed({ backup: { barmanObjectStore: store } })).toBe(true);
+  expect(backupAllowed({ backup: { retentionPolicy: "7d" }, plugins: [archiver] })).toBe(true);
+  expect(backupAllowed({ backup: { retentionPolicy: "7d" } })).toBe(false);
   for (const external of [source, { name: source.name, barmanObjectStore: store }]) {
     const input = { externalClusters: [external], bootstrap: { recovery } };
     expect(backupAllowed({ ...input, plugins: [archiver] })).toBe(true);
@@ -122,15 +124,19 @@ it.each([
 ])("denies the unassigned archive configuration %j", (input) => {
   expect(backupAllowed({ ...("backup" in input ? {} : { plugins: [archiver] }), ...input })).toBe(false);
 });
-it.each(["jobs", "cronjobs"])("checks every container and init container in %s", (resource) => {
+it.each(["jobs", "cronjobs"])("checks every container and init container in %s and keeps Python D4 images operator-only", (resource) => {
   const jobs = spec("job-images");
   const rule = jobs.validations.find((v) => v.message.startsWith("Every container"))!;
-  const pin = images.find(i => i.repository === "docker.io/library/postgres")!;
+  const pin = images.find(i => i.repository === "ghcr.io/cloudnative-pg/postgresql" && i.tag === "16-standard-bookworm")!;
+  const d4Pin = images.find(i => i.admission === "d4-admitted-python")!;
+  const labPin = images.find(i => i.repository === "docker.io/library/postgres")!;
   const pinned = { image: pin.repository + "@" + pin.digest };
-  const check = (pod: object) => {
+  const d4Image = { image: d4Pin.repository + "@" + d4Pin.digest };
+  const labImage = { image: labPin.repository + "@" + labPin.digest };
+  const check = (pod: object, username = "tenant") => {
     const job = { template: { spec: pod } };
     const scope = {
-      request: { resource: { group: "batch", resource } },
+      request: { resource: { group: "batch", resource }, userInfo: { username } },
       object: { spec: resource === "jobs" ? job : { jobTemplate: { spec: job } } },
     };
     const variables = { pod: evaluate(jobs.variables!.find((v) => v.name === "pod")!.expression, scope) };
@@ -138,6 +144,10 @@ it.each(["jobs", "cronjobs"])("checks every container and init container in %s",
   };
   expect(check({ containers: [pinned] })).toBe(true);
   expect(check({ containers: [pinned, pinned], initContainers: [pinned] })).toBe(true);
+  expect(check({ containers: [d4Image] }, "tenant")).toBe(false);
+  expect(check({ containers: [d4Image] }, actors.operator)).toBe(true);
+  expect(check({ containers: [labImage] }, "tenant")).toBe(false);
+  expect(check({ containers: [labImage] }, actors.operator)).toBe(false);
   for (const bad of [{ image: "registry.test/tenant:latest" }, { image: "repo@sha256:" + "a".repeat(64) },
     { image: pinned.image.slice(0, -1) }, {}]) {
     expect(check({ containers: [pinned, bad] })).toBe(false);

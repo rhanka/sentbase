@@ -1,0 +1,48 @@
+import { digest } from "../contracts/outcome.js";
+import { quantityNanos } from "../contracts/quantities.js";
+import { dnsLabel } from "../contracts/request.js";
+import { namespaceParameters, pluginName, renderBackupFixtures, type NamespacePolicy } from "./backup.js";
+import { lifecycle } from "./lifecycle.js";
+import { renderCluster, renderNetworkPolicy, type ClusterTarget } from "./render.js";
+
+export interface RecoveryInput {
+  source: ClusterTarget;
+  sourcePolicy: NamespacePolicy;
+  scratch: NamespacePolicy;
+  name: string;
+  targetTime: string;
+  parameterName: string;
+  endpointURL?: string;
+  pathStyle?: boolean;
+}
+
+// The host binds a read-only S3 identity and materializes the returned ObjectStore before apply.
+export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle }: RecoveryInput) {
+  const archive = namespaceParameters(sourcePolicy);
+  const readSecret = scratch.credentialSecret;
+  if (!dnsLabel.test(name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
+      source.assignedStore !== archive.assignedStore || archive.requirePhysicalBackup !== "true" ||
+      scratch.namespace === source.namespace || !scratch.recovery || scratch.requirePhysicalBackup !== false ||
+      scratch.recovery.prefix !== archive.assignedBackupPrefix || !sourcePolicy.credentialSecret ||
+      !readSecret || readSecret === sourcePolicy.credentialSecret ||
+      !/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(targetTime) ||
+      !Number.isFinite(Date.parse(targetTime)) ||
+      new Date(targetTime.slice(0, 10) + "T00:00:00Z").toISOString().slice(0, 10) !== targetTime.slice(0, 10))
+    throw new Error("PITR requires a timestamp, isolated scratch and a separate reader for the assigned source prefix");
+  const [parameter, objectStore] = renderBackupFixtures(scratch, { parameterName, credentialSecret: readSecret, endpointURL, pathStyle });
+  const target = { ...source, name, namespace: scratch.namespace, instances: 1, assignedStore: undefined, retentionPolicy: undefined };
+  const rendered = renderCluster(target);
+  const { imageCatalogRef, storage, resources } = rendered.spec;
+  const cluster = { ...rendered, spec: {
+    instances: 1, enableSuperuserAccess: false, imageCatalogRef, storage, resources,
+    // The plugin uses the external cluster's name as the archive server name.
+    bootstrap: { recovery: { source: source.name, recoveryTarget: { targetTime } } },
+    externalClusters: [{ name: source.name, plugin: { name: pluginName, parameters: { barmanObjectName: scratch.recovery.store } } }],
+  } };
+  const networkPolicy = renderNetworkPolicy(target);
+  networkPolicy.spec.ingress = networkPolicy.spec.ingress.slice(0, 1); // Only operator readiness traffic.
+  const steps = [networkPolicy, cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
+  const secretIntents = [{ namespace: scratch.namespace, name: readSecret, role: "restore-read-only" }];
+  return { ...lifecycle("pitr-recovery", steps, digest([sourcePolicy, scratch, objectStore, secretIntents])), target, cluster, networkPolicy,
+    parameter, objectStore, secretIntents };
+}

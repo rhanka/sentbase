@@ -115,3 +115,16 @@ export function renderTenantJob({ name, namespace, image, secretName, command, w
     },
   };
 }
+
+export interface TenantCronJob extends TenantJob {
+  task: "checkBackupFreshness" | "dump";
+  schedule: string;
+}
+export function renderTenantCronJob({ schedule, task, ...job }: TenantCronJob) {
+  if (!/^(?:[\d*,/-]+\s+){4}[\d*,/-]+$/.test(schedule) || job.name.length > 52 ||
+      (task !== "checkBackupFreshness" && task !== "dump"))
+    throw new Error("Expected a scheduled tenant dump or freshness check and a five-field cron schedule");
+  const { metadata, spec } = renderTenantJob(job);
+  return { apiVersion: "batch/v1", kind: "CronJob", metadata: { ...metadata, labels: { "opendb.io/task": task } },
+    spec: { schedule, timeZone: "Etc/UTC", concurrencyPolicy: "Forbid", jobTemplate: { spec } } };
+}

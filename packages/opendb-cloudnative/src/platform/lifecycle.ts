@@ -1,6 +1,6 @@
 import { digest, isDigest, namedRef } from "../contracts/outcome.js";
 import type {
-  ConditionalObjectChange, ConditionalObjectDelete, ConditionalObjectPatch, NamedRef, UidAndVersion,
+  ConditionalObjectChange, ConditionalObjectDelete, ConditionalObjectPatch, NamedRef, PatchOperation, SafeObservation, UidAndVersion,
 } from "../contracts/ports.js";
 import { dnsLabel } from "../contracts/request.js";
 import { physicalBackupSpec } from "./backup.js";
@@ -10,7 +10,7 @@ export type LifecycleChange =
   | { verb: "apply"; change: ConditionalObjectChange }
   | { verb: "patch"; change: ConditionalObjectPatch }
   | { verb: "delete"; change: ConditionalObjectDelete };
-function lifecycle(action: string, steps: LifecycleChange[], evidenceHash?: string) {
+export function lifecycle(action: string, steps: LifecycleChange[], evidenceHash?: string) {
   return { action, steps, evidenceHash, planDigest: digest([action, steps, evidenceHash]) };
 }
 export type LifecyclePlan = ReturnType<typeof lifecycle>;
@@ -52,7 +52,9 @@ function teardown(action: string, { cluster, approvedObjects }: TeardownTarget, 
   const seen = new Set<string>();
   let includesCluster = false;
   const steps: LifecycleChange[] = [];
-  for (const { ref, expected } of approvedObjects) {
+  const order = ["ScheduledBackup", "Backup", "Database", "Cluster", "NetworkPolicy"];
+  for (const { ref, expected } of [...approvedObjects].sort((a, b) =>
+    order.indexOf(a.ref.kind) - order.indexOf(b.ref.kind) || a.ref.name.localeCompare(b.ref.name))) {
     const key = ref.kind + "/" + ref.name;
     if (!observed({ ref, expected }) || ref.namespace !== cluster.ref.namespace || seen.has(key))
       throw new Error("Invalid approved teardown object");
@@ -61,7 +63,7 @@ function teardown(action: string, { cluster, approvedObjects }: TeardownTarget, 
       if (ref.name !== cluster.ref.name || expected.uid !== cluster.expected.uid ||
           expected.resourceVersion !== cluster.expected.resourceVersion) throw new Error("Cluster revision mismatch");
       includesCluster = true;
-    } else if (!["Database", "ScheduledBackup", "Backup", "NetworkPolicy"].includes(ref.kind)) {
+    } else if (!order.includes(ref.kind)) {
       throw new Error("Object outside gatekeeper teardown");
     }
     steps.push({ verb: "delete", change: { ref: namedRef(ref), expected: { ...expected }, propagationPolicy: "Orphan" } });
@@ -74,4 +76,50 @@ export function planScratchTeardown(input: TeardownTarget & { drillEvidenceHash:
 }
 export function planRetirement(input: TeardownTarget & { acceptanceEvidenceHash: string }) {
   return teardown("retirement", input, input.acceptanceEvidenceHash);
+}
+
+function clusterPatch(action: string, cluster: SafeObservation, changes: PatchOperation[]) {
+  if (cluster.ref.kind !== "Cluster" || !observed({ ref: cluster.ref, expected: cluster }))
+    throw new Error("Expected an observed Cluster revision");
+  return lifecycle(action, [{ verb: "patch", change: { ref: namedRef(cluster.ref), patch: [
+    { op: "test", path: "/metadata/uid", value: cluster.uid },
+    { op: "test", path: "/metadata/resourceVersion", value: cluster.resourceVersion },
+    ...changes,
+  ] } }]);
+}
+
+export interface WriterLogin {
+  name: string;
+  // Approved pre-fence limit, including absence. Retain for the matching unfence.
+  connectionLimit?: number;
+}
+export function planRoleFence(cluster: SafeObservation, writers: readonly WriterLogin[], fence: boolean) {
+  const roles = cluster.managedRoles;
+  if (!roles || !writers.length || new Set(writers.map(w => w.name)).size !== writers.length)
+    throw new Error("Expected observed managed roles and distinct app writers");
+  const changes: PatchOperation[] = [];
+  for (const { name, connectionLimit } of writers) {
+    const index = roles.findIndex(role => role.name === name);
+    if (index < 0 || roles.filter(r => r.name === name).length !== 1 || !/^[a-z][a-z0-9_]{0,62}$/.test(name) ||
+        /_(?:ops|ro)$/.test(name) || (connectionLimit !== undefined &&
+          (!Number.isSafeInteger(connectionLimit) || connectionLimit < -1 || connectionLimit === 0)) ||
+        roles[index]!.connectionLimit !== (fence ? connectionLimit : 0))
+      throw new Error("Unexpected writer role or connection limit");
+    const path = "/spec/managed/roles/" + index;
+    changes.push({ op: "test", path: path + "/name", value: name });
+    changes.push(!fence && connectionLimit === undefined ? { op: "remove", path: path + "/connectionLimit" } :
+      { op: "add", path: path + "/connectionLimit", value: fence ? 0 : connectionLimit });
+  }
+  return clusterPatch(fence ? "role-fence" : "role-unfence", cluster, changes);
+}
+
+export function planHibernation(cluster: SafeObservation, hibernate: boolean) {
+  // CNPG hibernate/resume behavior, PVC retention and released requests remain unverified on the pinned lab.
+  const annotations = cluster.annotations;
+  if (annotations === undefined) throw new Error("Expected observed Cluster annotations");
+  const value = hibernate ? "on" : "off";
+  const change: PatchOperation = annotations === null
+    ? { op: "add", path: "/metadata/annotations", value: { "cnpg.io/hibernation": value } }
+    : { op: "add", path: "/metadata/annotations/cnpg.io~1hibernation", value };
+  return clusterPatch(hibernate ? "hibernate" : "resume", cluster, [change]);
 }

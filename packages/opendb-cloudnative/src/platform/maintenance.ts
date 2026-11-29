@@ -1,9 +1,11 @@
 import { dnsLabel } from "../contracts/request.js";
-import type { ClockPort, ConditionalObjectPatch, KubeWritePort } from "../contracts/ports.js";
+import { digest, namedRef, outcome } from "../contracts/outcome.js";
+import { ConditionalWriteConflict } from "../contracts/ports.js";
+import type { ClockPort, ConditionalObjectPatch, ExecutionOutcome, KubeWritePort, Operation, SafeObservation, ScopedCallerContext } from "../contracts/ports.js";
 
 export const maxMaintenanceWindowMs = 60 * 60 * 1000;
 
-interface MaintenanceCluster {
+export interface MaintenanceCluster {
   kind: "Cluster";
   metadata: {
     name: string;
@@ -23,32 +25,38 @@ function instant(input: string) {
     throw new Error("Expected a dated maintenance instant with timezone");
   return new Date(input).toISOString();
 }
+export interface MaintenanceWindowInput {
+  cluster: SafeObservation | MaintenanceCluster;
+  start: string;
+  end: string;
+  reason: string;
+  clock: ClockPort;
+}
 export function planMaintenanceWindow({
   cluster,
   start,
   end,
   reason,
   clock,
-}: {
-  cluster: MaintenanceCluster;
-  start: string;
-  end: string;
-  reason: string;
-  clock: ClockPort;
-}) {
-  const { name, namespace, uid, resourceVersion, annotations } = cluster.metadata;
+}: MaintenanceWindowInput) {
+  const observation = "ref" in cluster ? cluster : {
+    ref: { name: cluster.metadata.name, namespace: cluster.metadata.namespace, kind: cluster.kind },
+    ...cluster.metadata, ...cluster.spec,
+  };
+  const { uid, resourceVersion, annotations, instances, enablePDB } = observation;
+  const { name, namespace, kind } = observation.ref;
   const from = instant(start),
     until = instant(end);
   const annotation = "opendb.io/maintenance-window";
   if (
-    cluster.kind !== "Cluster" ||
+    kind !== "Cluster" ||
     !dnsLabel.test(name) ||
     !dnsLabel.test(namespace) ||
     !uid ||
     !resourceVersion ||
     annotations === undefined ||
-    cluster.spec.instances !== 1 ||
-    cluster.spec.enablePDB === false ||
+    instances !== 1 ||
+    enablePDB === false ||
     annotations?.[annotation] !== undefined
   )
     throw new Error("Maintenance requires an observed, protected single-instance Cluster");
@@ -61,7 +69,7 @@ export function planMaintenanceWindow({
   const path = "/metadata/annotations/opendb.io~1maintenance-window";
   const identity = { op: "test", path: "/metadata/uid", value: uid } as const;
   const pdb = "/spec/enablePDB";
-  return {
+  const steps = {
     ref,
     reason: reason.trim(),
     relax: {
@@ -84,21 +92,34 @@ export function planMaintenanceWindow({
         identity,
         { op: "test", path, value: marker },
         { op: "test", path: pdb, value: false },
-        cluster.spec.enablePDB === undefined
+        enablePDB === undefined
           ? { op: "remove", path: pdb }
           : { op: "replace", path: pdb, value: true },
         { op: "remove", path },
       ] satisfies ConditionalObjectPatch["patch"],
     },
   };
+  return { ...steps, planDigest: digest(steps) };
 }
 
-export function applyMaintenanceStep(window: ReturnType<typeof planMaintenanceWindow>, phase: "relax" | "restore",
-  ports: { clock: ClockPort; kubeWrite: Pick<KubeWritePort, "patch"> }) {
+export async function applyMaintenanceStep(window: ReturnType<typeof planMaintenanceWindow>, phase: "relax" | "restore",
+  ports: { clock: ClockPort; kubeWrite: Pick<KubeWritePort, "patch"> },
+  context: ScopedCallerContext & Operation): Promise<ExecutionOutcome> {
+  const { planDigest, ...steps } = structuredClone(window);
+  const stepId = "maintenance-" + phase;
+  const refuse = () => outcome(context, stepId, "refused");
+  if (context.planDigest !== planDigest || digest(steps) !== planDigest ||
+      !context.allowedNamespaces.includes(steps.ref.namespace)) return refuse();
   const now = ports.clock.now().getTime();
-  if (!Number.isFinite(now) || now < Date.parse(window[phase].at) ||
-      (phase === "relax" && now >= Date.parse(window.relax.expiresAt)))
-    throw new Error("Maintenance step outside its execution window");
-  const { ref, patch } = window[phase];
-  return ports.kubeWrite.patch({ ref, patch });
+  // restore.at is the deadline. An overdue restore must still be able to reinstate protection.
+  if (!Number.isFinite(now) || now < Date.parse(steps.relax.at) ||
+      (phase === "relax" && now >= Date.parse(steps.relax.expiresAt))) return refuse();
+  const { ref, patch } = steps[phase];
+  try {
+    const { uid, resourceVersion, disposition } = await ports.kubeWrite.patch({ ref, patch });
+    const state = !uid || !resourceVersion || disposition === "pending" ? "partial" : disposition;
+    return outcome(context, stepId, state, [namedRef(ref)], uid && resourceVersion ? [digest([uid, resourceVersion])] : []);
+  } catch (error) {
+    return outcome(context, stepId, error instanceof ConditionalWriteConflict ? "refused" : "failed");
+  }
 }

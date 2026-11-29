@@ -1,5 +1,5 @@
 import type { DatabaseRequestV1, PlacementMode } from "../contracts/request.js";
-import { buildPgHbaRules } from "../contracts/hba.js";
+import { buildPgHbaRules, type LoginPair } from "../contracts/hba.js";
 import { pluginName } from "./backup.js";
 
 const group = "postgresql.cnpg.io";
@@ -18,8 +18,10 @@ export interface ClusterTarget {
   size: DatabaseRequestV1["size"];
   imageCatalog: { name: string; major: number; image: string; resourceVersion?: string };
   assignedStore?: string;
+  retentionPolicy?: string;
   operatorNamespace: string;
   slots: readonly DatabaseSlot[];
+  retainedLogins?: readonly LoginPair[];
 }
 
 function roles(slot: DatabaseSlot) {
@@ -34,6 +36,7 @@ function roles(slot: DatabaseSlot) {
 export function clusterPgHba(target: ClusterTarget) {
   return buildPgHbaRules(
     target.slots.flatMap((slot) => roles(slot).map(({ name: role }) => ({ database: slot.database, role }))),
+    target.retainedLogins,
   );
 }
 export function renderCluster(target: ClusterTarget) {
@@ -71,6 +74,7 @@ export function renderCluster(target: ClusterTarget) {
         pg_hba: clusterPgHba(target).rules,
       },
       ...(target.assignedStore && {
+        ...(target.retentionPolicy && { backup: { retentionPolicy: target.retentionPolicy } }),
         plugins: [
           {
             name: pluginName,

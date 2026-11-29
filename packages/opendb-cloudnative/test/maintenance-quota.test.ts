@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
+  ConditionalWriteConflict,
   InsufficientQuota,
   applyMaintenanceStep,
   maxMaintenanceWindowMs,
@@ -7,10 +8,12 @@ import {
   planMaintenanceWindow,
   preflightQuota,
   quotaSnapshot,
+  type MaintenanceCluster,
+  type MaintenanceWindowInput,
   type NamespaceResourceQuota,
 } from "@sentropic/opendb-cloudnative/platform";
 import { tenantJobRequests } from "@sentropic/opendb-cloudnative/tenant";
-import type { KubeWritePort } from "@sentropic/opendb-cloudnative/contracts";
+import type { KubeWritePort, SafeObservation } from "@sentropic/opendb-cloudnative/contracts";
 import { policy, quota, request, zero } from "./fixtures.js";
 
 const Mi = 1024 ** 2,
@@ -98,24 +101,46 @@ it("reports every shortage on a fully used tenant quota before apply", () => {
   expect(() => quotaSnapshot({ ...resources, status: { ...resources.status, used: {} } })).toThrow(/Missing/);
   expect(() => plan(r, policy(), { ...resources, spec: { hard: { pods: "7" } } }, source)).toThrow(/stale/);
 });
-const cluster = {
+const cluster: MaintenanceCluster = {
   ...plan(request(), policy(), quota()).cluster,
   metadata: { name: "geo", namespace: "geo-preprod", uid: "observed-uid", resourceVersion: "42", annotations: { "cnpg.io/existing": "untouched" } },
 };
-const window = {
+const observedCluster: SafeObservation = {
+  ref: { kind: "Cluster", namespace: "geo-preprod", name: "geo" },
+  uid: "observed-uid",
+  resourceVersion: "42",
+  conditions: [{ type: "Ready", status: "True" }],
+  annotations: { "cnpg.io/existing": "untouched" },
+  instances: 1,
+};
+const window: MaintenanceWindowInput = {
   clock: { now: () => new Date("2026-12-01T02:55:00Z") },
   cluster,
   start: "2026-12-01T03:00:00Z",
   end: "2026-12-01T03:30:00Z",
   reason: "Drain worker 2",
 };
+function callerContext(planDigest: string) {
+  return {
+    tenantId: "geo",
+    environment: "preprod",
+    allowedNamespaces: ["geo-preprod"],
+    operationId: "maint-01",
+    planDigest,
+  };
+}
 it.each([undefined, true])(
-  "pairs an explicit relaxation with a guarded restoration of enablePDB=%s",
+  "pairs an explicit relaxation with a guarded restoration of enablePDB=%s from SafeObservation or MaintenanceCluster",
   (enablePDB) => {
     const result = planMaintenanceWindow({
       ...window,
       cluster: { ...cluster, spec: { ...cluster.spec, enablePDB } },
     });
+    const fromObservation = planMaintenanceWindow({
+      ...window,
+      cluster: { ...observedCluster, enablePDB },
+    });
+    expect(fromObservation).toEqual(result);
     expect(result.ref).toMatchObject({ kind: "Cluster", namespace: "geo-preprod", name: "geo" });
     expect(result.relax.at).toBe("2026-12-01T03:00:00.000Z");
     expect(result.restore.at).toBe(result.relax.expiresAt);
@@ -147,25 +172,36 @@ it.each([
   expect(() => planMaintenanceWindow({ ...window, ...change })).toThrow();
 });
 
-it("distinguishes observed absence from unknown annotations and submits atomic patches at the scheduled times", async () => {
-  const without = { ...cluster, metadata: { ...cluster.metadata, annotations: null } };
+it("distinguishes observed absence from unknown annotations, allows early restore after relax, and expires relax at window end", async () => {
+  const without: MaintenanceCluster = { ...cluster, metadata: { ...cluster.metadata, annotations: null } };
   expect(() => planMaintenanceWindow({ ...window, cluster: {
     ...without, metadata: { ...without.metadata, annotations: undefined as unknown as null },
   } })).toThrow(/observed/);
   const planned = planMaintenanceWindow({ ...window, cluster: without });
+  const context = callerContext(planned.planDigest);
   expect(planned.relax.patch).toContainEqual({ op: "add", path: "/metadata/annotations", value: {
     "opendb.io/maintenance-window": expect.stringContaining(window.reason),
   } });
   let now = Date.parse(window.start) - 1;
-  const ports = { clock: { now: () => new Date(now) }, kubeWrite: { patch: vi.fn().mockResolvedValue({ disposition: "applied" }) } };
-  expect(() => applyMaintenanceStep(planned, "relax", ports)).toThrow();
+  const ports = {
+    clock: { now: () => new Date(now) },
+    kubeWrite: { patch: vi.fn().mockResolvedValue({ uid: "observed-uid", resourceVersion: "43", disposition: "applied" }) },
+  };
+  expect((await applyMaintenanceStep(planned, "relax", ports, context)).outcome).toBe("refused");
+  expect((await applyMaintenanceStep(planned, "restore", ports, context)).outcome).toBe("refused");
   now++;
-  await applyMaintenanceStep(planned, "relax", ports);
+  expect((await applyMaintenanceStep(planned, "relax", ports, { ...context, allowedNamespaces: ["other"] })).outcome).toBe("refused");
+  expect((await applyMaintenanceStep(planned, "relax", ports, { ...context, planDigest: "0".repeat(64) })).outcome).toBe("refused");
+  expect((await applyMaintenanceStep(planned, "relax", ports, context)).outcome).toBe("applied");
   expect(ports.kubeWrite.patch).toHaveBeenLastCalledWith({ ref: planned.ref, patch: planned.relax.patch });
-  now = Date.parse(window.end);
-  expect(() => applyMaintenanceStep(planned, "relax", ports)).toThrow();
-  await applyMaintenanceStep(planned, "restore", ports);
+  // Early restore inside [start, end) is allowed as soon as drain completes.
+  now = Date.parse(window.start) + 5 * 60 * 1000;
+  expect((await applyMaintenanceStep(planned, "restore", ports, context)).outcome).toBe("applied");
   expect(ports.kubeWrite.patch).toHaveBeenLastCalledWith({ ref: planned.ref, patch: planned.restore.patch });
+  // At or after window.end, relax is expired/refused while overdue restore remains permitted.
+  now = Date.parse(window.end);
+  expect((await applyMaintenanceStep(planned, "relax", ports, context)).outcome).toBe("refused");
+  expect((await applyMaintenanceStep(planned, "restore", ports, context)).outcome).toBe("applied");
 });
 
 it("projects decimal, binary, exponent and fractional quantities without losing headroom", () => {
@@ -181,6 +217,7 @@ it("projects decimal, binary, exponent and fractional quantities without losing 
 });
 it("preserves concurrent annotations, rejects stale relaxation and restores only its own window", async () => {
   const planned = planMaintenanceWindow(window);
+  const context = callerContext(planned.planDigest);
   const marker = "/metadata/annotations/opendb.io~1maintenance-window";
   const state = new Map<string, unknown>([
     ["/metadata/uid", cluster.metadata.uid], ["/metadata/resourceVersion", "43"],
@@ -188,7 +225,7 @@ it("preserves concurrent annotations, rejects stale relaxation and restores only
   ]);
   const patch: KubeWritePort["patch"] = async change => {
     for (const op of change.patch)
-      if (op.op === "test" && state.get(op.path) !== op.value) throw Error("Precondition failed");
+      if (op.op === "test" && state.get(op.path) !== op.value) throw new ConditionalWriteConflict("Precondition failed");
     for (const op of change.patch) {
       if (op.op === "remove") state.delete(op.path);
       else if (op.op !== "test") state.set(op.path, op.value);
@@ -196,20 +233,20 @@ it("preserves concurrent annotations, rejects stale relaxation and restores only
     return { uid: cluster.metadata.uid, resourceVersion: "44", disposition: "applied" };
   };
   const ports = { kubeWrite: { patch }, clock: { now: () => new Date(window.start) } };
-  await expect(applyMaintenanceStep(planned, "relax", ports)).rejects.toThrow(/Precondition/);
+  expect((await applyMaintenanceStep(planned, "relax", ports, context)).outcome).toBe("refused");
   expect(state.has("/spec/enablePDB")).toBe(false);
   state.set("/metadata/resourceVersion", "42");
-  await applyMaintenanceStep(planned, "relax", ports);
+  expect((await applyMaintenanceStep(planned, "relax", ports, context)).outcome).toBe("applied");
   expect(state.get("/spec/enablePDB")).toBe(false);
   const owned = state.get(marker);
   state.set("/metadata/resourceVersion", "45");
   state.set("/metadata/annotations/cnpg.io~1existing", "concurrent edit");
   state.set(marker, "different window");
-  ports.clock.now = () => new Date(window.end);
-  await expect(applyMaintenanceStep(planned, "restore", ports)).rejects.toThrow(/Precondition/);
+  ports.clock.now = () => new Date(Date.parse(window.start) + 60_000);
+  expect((await applyMaintenanceStep(planned, "restore", ports, context)).outcome).toBe("refused");
   expect(state.get(marker)).toBe("different window");
   state.set(marker, owned);
-  await applyMaintenanceStep(planned, "restore", ports);
+  expect((await applyMaintenanceStep(planned, "restore", ports, context)).outcome).toBe("applied");
   expect(state.get("/metadata/annotations/cnpg.io~1existing")).toBe("concurrent edit");
   expect(state.has(marker)).toBe(false);
   expect(state.has("/spec/enablePDB")).toBe(false);

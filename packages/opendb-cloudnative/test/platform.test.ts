@@ -4,6 +4,7 @@ import {
   capacityDimensions,
   plan,
   preflightQuota,
+  quotaSnapshot,
   renderCluster,
   renderDatabase,
   renderNetworkPolicy,
@@ -220,4 +221,23 @@ it("refuses a foreign quota snapshot, invalid usage and namespace cap overruns",
   expect(() =>
     plan({ ...request(), size: { ...request().size, storage: "65Gi" } }, policy(), quota()),
   ).toThrow(/caps/);
+});
+it("parses positive fractional and exponent ResourceQuota quantities in quotaSnapshot and accounts for MoveSource", () => {
+  const snapshot = quotaSnapshot({
+    metadata: { namespace: "geo-preprod" },
+    status: {
+      hard: { "requests.cpu": "+.5", "limits.cpu": "1.25", "requests.memory": "2.5Gi", "limits.memory": "4Gi", "requests.storage": "3.2e10", pods: "1e1", persistentvolumeclaims: "4." },
+      used: { "requests.cpu": "1e-1", "limits.cpu": "250m", "requests.memory": "0.5Gi", "limits.memory": "1Gi", "requests.storage": "8Gi", pods: "2.", persistentvolumeclaims: "1" },
+    },
+  });
+  expect(snapshot.used).toMatchObject({ cpuMillis: 100, cpuLimitMillis: 250, memoryBytes: 512 * 1024 ** 2, pods: 2, pvcs: 1 });
+  expect(snapshot.hard).toMatchObject({ cpuMillis: 500, cpuLimitMillis: 1250, memoryBytes: 2.5 * 1024 ** 3, storageBytes: 3.2e10, pods: 10, pvcs: 4 });
+  const moving = { ...request(), migration: { from: "legacy/geo", method: "dump-restore" as const } };
+  const externalPlan = plan(moving, policy(), snapshot, { state: "external" });
+  expect(externalPlan.quota.delta.pods).toBe(3); // 1 instance + 1 initdb + 1 move client
+  const inUsePlan = plan(moving, policy(), snapshot, {
+    state: "in-use",
+    capacity: { pods: 1, pvcs: 1, cpuMillis: 100, cpuLimitMillis: 100, memoryBytes: 512 * 1024 ** 2, memoryLimitBytes: 1024 ** 3, storageBytes: 8 * 1024 ** 3 },
+  });
+  expect(inUsePlan.quota.delta.pods).toBe(3);
 });

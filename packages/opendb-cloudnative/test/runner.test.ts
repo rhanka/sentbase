@@ -42,15 +42,20 @@ function memoryTenant() {
         const manifest = "manifest" in copy ? copy.manifest : undefined;
         const body = manifest ? JSON.stringify(manifest) : "dump bytes";
         if (manifest) documents.set(remote.key, manifest);
-        objects.set(remote.key, { key: remote, bytes: Buffer.byteLength(body), sha256: sha(body), lastModified: clock.now().toISOString(),
-          ...(manifest?.kind === "dump" && { dumpManifest: manifest }) });
+        objects.set(remote.key, {
+          key: remote,
+          bytes: Buffer.byteLength(body),
+          sha256: "sha256" in copy && copy.sha256 ? copy.sha256 : sha(body),
+          lastModified: clock.now().toISOString(),
+        });
       }
       const saved = objects.get(remote.key)!;
       return { bytes: saved.bytes, sha256: saved.sha256!, durationMs: 1 };
     }),
     list: vi.fn<ObjectStorePort["list"]>(async p => [...objects.values()].filter(o =>
-      o.key.bucket === p.bucket && o.key.key.startsWith(p.prefix))),
-    head: vi.fn<ObjectStorePort["head"]>(async k => objects.get(k.key)!),
+      o.key.bucket === p.bucket && o.key.key.startsWith(p.prefix) && (!p.suffix || o.key.key.endsWith(p.suffix)))),
+    head: vi.fn<ObjectStorePort["head"]>(async k => objects.get(k.key) ?? null),
+    readManifest: vi.fn<ObjectStorePort["readManifest"]>(async k => documents.get(k.key) ?? null),
   };
   return { runner: createTenantOpsRunner({ sql, jobs, clock, objectStore }), sql, jobs, objectStore, objects, documents,
     advance: (ms: number) => { time += ms; } };
@@ -115,9 +120,9 @@ it("uploads a verified dump and manifest, checks freshness, restores into an emp
   expect((await runner.checkBackupFreshness(storage, 3600000)).reason).toBeNull();
   advance(3600001);
   expect((await runner.checkBackupFreshness(storage, 3600000)).reason).toBe("BACKUP_STALE");
-  expect(objectStore.list).toHaveBeenCalledWith(prefix, storage.credential);
+  expect(objectStore.list).toHaveBeenCalledWith({ ...prefix, suffix: ".manifest.json" }, storage.credential);
   await runner.checkBackupFreshness({ ...storage, prefix: { ...prefix, prefix: "geo/maps" } }, 3600000);
-  expect(objectStore.list).toHaveBeenLastCalledWith(prefix, storage.credential);
+  expect(objectStore.list).toHaveBeenLastCalledWith({ ...prefix, suffix: ".manifest.json" }, storage.credential);
   const owner = { ...act, db: { ...db, host: "new.geo.svc" }, credential: handle("owner") };
   expect((await runner.restore(owner, { ...archive, storageCredential: storage.credential }, hash)).outcome).toBe("applied");
   expect(sql.read).toHaveBeenCalledWith(owner.db, "empty", owner.credential);
@@ -143,18 +148,28 @@ it("stops before restore on a bad digest or occupied target and records uncertai
   expect(interrupted.outcome).toBe("partial");
   expect(JSON.stringify(interrupted)).not.toContain("CANARY");
 });
-it("does not treat a recent failed manifest, absent artifact or foreign prefix as a fresh backup", async () => {
-  const { runner, objectStore, objects } = memoryTenant();
+it("does not treat a recent failed manifest, absent artifact or foreign prefix as a fresh backup, and ignores unrelated or expiring keys", async () => {
+  const { runner, objectStore, objects, documents, advance } = memoryTenant();
   expect((await runner.checkBackupFreshness(storage, 1000)).reason).toBe("UNKNOWN");
   await runner.dump(act, archive);
-  const manifest = objects.get(remote.key + ".manifest.json")!.dumpManifest!;
+  // Add an unrelated 0-byte marker and a newer manifest whose archive concurrently expired (null on head).
+  const unrelatedKey = { ...prefix, key: "geo/maps/unrelated.tmp" };
+  objects.set(unrelatedKey.key, { key: unrelatedKey, bytes: 0, lastModified: "2026-11-30T02:00:00.000Z" });
+  advance(100);
+  const expiredRemote = { ...prefix, key: "geo/maps/002.dump" };
+  await runner.dump(act, { ...archive, remote: expiredRemote });
+  objects.delete(expiredRemote.key); // Concurrently expired archive!
+  expect((await runner.checkBackupFreshness(storage, 1000)).reason).toBeNull();
+  expect(objectStore.head).not.toHaveBeenCalledWith(unrelatedKey, expect.anything());
+  const manifest = documents.get(remote.key + ".manifest.json")!;
+  if (manifest.kind !== "dump") throw new Error("Expected dump manifest");
   manifest.succeeded = false;
   expect((await runner.checkBackupFreshness(storage, 1000)).reason).toBe("UNKNOWN");
   manifest.succeeded = true;
   objects.delete(remote.key);
   expect((await runner.checkBackupFreshness(storage, 1000)).reason).toBe("UNKNOWN");
   objectStore.head.mockClear();
-  objectStore.list.mockResolvedValueOnce([{ key: { ...remote, key: "geo/maps-foreign/001" }, bytes: 12, lastModified: manifest.completedAt }]);
+  objectStore.list.mockResolvedValueOnce([{ key: { ...remote, key: "geo/maps-foreign/001.manifest.json" }, bytes: 12, lastModified: manifest.completedAt }]);
   expect((await runner.checkBackupFreshness(storage, 1000)).reason).toBe("UNKNOWN");
   expect(objectStore.head).not.toHaveBeenCalled();
   manifest.artifact = { ...remote, bucket: "other" };
