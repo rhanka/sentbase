@@ -87,7 +87,7 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
   - [ ] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle` version in `Dockerfile.alpine` (#10).
   - [ ] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15).
-  - [ ] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
+  - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
   - [ ] npm minor/patch updates (`tsx` 4.22.4 → 4.23.15 #20, `postcss` 8.5.34 #27; `vitest` 4.1.11 #25 already ≥ 4.1.12) and major updates (`@types/node` 22 → 26 #14, `vitest` 4 → 5.1.2 #18).
   - [ ] Cargo patch updates (`clap` 4.6.7 #24, `serde` 1.0.229 #22, `serde_json` 1.0.154 #23, `async-trait` 0.1.92 #19, `rustls` 0.23.46 #28) and evaluate major `schemars` 0.8.22 → 1.2.1 (#21).
 - [ ] **Lot N — Final validation**
