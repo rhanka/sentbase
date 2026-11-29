@@ -28,7 +28,7 @@
     "poc:sentropic:bench-concurrent": "tsx tools/sentropic-poc/bench-concurrent.ts"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.11.0",
     "drizzle-orm": "^0.45.2",
     "pg": "^8.13.0",
