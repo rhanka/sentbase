@@ -1,12 +1,12 @@
 # Fix: clear npm audit, bump @hono/node-server and hono past path-handling advisories
 
 ## Objective
-Replace the vulnerable `@hono/node-server` 2.0.2 with 2.1.6 and `hono` 4.12.25 with 4.13.17, clear every
+Replace the vulnerable `@hono/node-server` 2.0.2 with 2.1.6 and `hono` 4.12.25 with 4.13.18, clear every
 `npm audit` finding of the locked graph (dev toolchain included), keep a single runtime copy of each, and add a
 regression test that fails on 2.0.2 and passes on 2.1.6.
 
 ## Scope / Guardrails
-- Stacked on `chore/harness-adopt` (PR #1): the CI and make toolchain this branch relies on land there first.
+- Based on `main` after PR #1 (harness) merged as df9c035.
 - Only the Node dependency graph, one regression test and two npm make targets change. No engine change.
 - Make-only; worktree `tmp/fix-hono-node-server-ghsa`. Zero Python. English.
 - Request origin: s-conductor security notice, 2026-11-07 (references: sentropic PR #938, immo PR #1016).
@@ -54,10 +54,10 @@ regression test that fails on 2.0.2 and passes on 2.1.6.
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline**
   - [x] Usage audit: only `tools/sentropic-poc/http-poc.ts` imports `@hono/node-server`.
-  - [x] Targets exist on npm, all MIT: `@hono/node-server@2.1.6`, `hono@4.13.17`, `vitest@4.1.12`.
+  - [x] Targets exist on npm, all MIT: `@hono/node-server@2.1.6`, `hono@4.13.18`, `vitest@4.1.12`.
 - [x] **Lot 1 — Bumps and regression test**
-  - [x] `make npm-install NPM_LIB=@hono/node-server@2.1.6`, `NPM_LIB=hono@4.13.17`, `NPM_LIB=vitest@4.1.12 NPM_DEV=1`.
-  - [x] Single copies in the lockfile: `@hono/node-server` 2.1.6, `hono` 4.13.17, `vitest` 4.1.12, `vite` 8.3.6.
+  - [x] `make npm-install NPM_LIB=@hono/node-server@2.1.6`, `NPM_LIB=hono@4.13.17` then `NPM_LIB=hono@4.13.18` (supersedes dependabot #8), `NPM_LIB=vitest@4.1.12 NPM_DEV=1`.
+  - [x] Single copies in the lockfile: `@hono/node-server` 2.1.6, `hono` 4.13.18, `vitest` 4.1.12, `vite` 8.3.6.
   - [x] `tests/security/hono-node-server-path.test.ts` (20 cases): fails on 2.0.2 (version floor, `%2541`
         double decode, two backslash proxy-bypass paths), passes on 2.1.6.
   - [x] Lot gate: `make npm-audit` (0 vulnerabilities), `make check-ts`, `make vitest` (58/58).
