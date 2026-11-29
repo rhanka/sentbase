@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { digest } from "../contracts/outcome.js";
 import {
   crossTenantRefusal,
   dnsLabel,
@@ -7,8 +7,8 @@ import {
   type PlacementMode,
 } from "../contracts/request.js";
 import type { ConditionalObjectChange } from "../contracts/ports.js";
-import { cpuMillis, quantityBytes } from "../contracts/quantities.js";
-import { namespaceParameters, type NamespacePolicy } from "./backup.js";
+import { cpuMillis, nanosPerUnit, quantityBytes, quantityNanos } from "../contracts/quantities.js";
+import { namespaceParameters, renderScheduledBackup, type NamespacePolicy } from "./backup.js";
 import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { preflightQuota, type MoveSource, type QuotaInput } from "./quota.js";
 import {
@@ -35,14 +35,6 @@ export interface PlatformPolicy {
   extensions?: readonly string[];
 }
 
-function digest(value: unknown): string {
-  const json = JSON.stringify(value, (_key, v: unknown) =>
-    v && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : v,
-  );
-  return createHash("sha256").update(json).digest("hex");
-}
 function slotFor(input: unknown): DatabaseSlot {
   const result = validateDatabaseRequest(input);
   if (!result.ok) throw new Error(result.diagnostics.map((d) => d.path + " " + d.message).join(", "));
@@ -150,7 +142,7 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
     !Number.isSafeInteger(instances) ||
     instances < 1 ||
     instances > policy.namespacePolicy.maxInstances ||
-    storage > quantityBytes(policy.namespacePolicy.maxStorage)
+    BigInt(storage) * nanosPerUnit > quantityNanos(policy.namespacePolicy.maxStorage)
   )
     throw new Error("Cluster exceeds namespace caps");
   const operatorNamespace = policy.operatorNamespace ?? "cnpg-system";
@@ -160,7 +152,9 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
     pods: instances,
     pvcs: instances,
     cpuMillis: instances * cpu,
+    cpuLimitMillis: instances * cpu,
     memoryBytes: instances * memory,
+    memoryLimitBytes: instances * limit,
     storageBytes: instances * storage,
   };
   if (!moveSource && slots.some(s => s.request.migration))
@@ -189,16 +183,26 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
   const cluster = renderCluster(target);
   const databases = slots.map((slot) => renderDatabase(target, slot));
   const networkPolicy = renderNetworkPolicy(target);
-  const changes: ConditionalObjectChange[] = [networkPolicy, cluster, ...databases].map((object) => ({
+  const scheduledBackup = target.assignedStore ? renderScheduledBackup(target) : undefined;
+  const changes: ConditionalObjectChange[] = [networkPolicy, cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
     object,
     expected: "absent",
   }));
   const requestDigest = digest(slots.map((s) => s.request));
   const policyDigest = digest(policy);
+  const secretIntents = cluster.spec.managed.roles.map(r => ({
+    namespace: target.namespace, name: r.passwordSecret.name, role: r.name,
+  }));
+  const archiveSecret = policy.namespacePolicy.credentialSecret;
+  if (target.assignedStore && archiveSecret) {
+    if (secretIntents.some(s => s.name === archiveSecret))
+      throw new Error("Physical backup planning requires a separate named archive credential");
+    secretIntents.push({ namespace: target.namespace, name: archiveSecret, role: "archive" });
+  }
   return {
     requestDigest,
     policyDigest,
-    planDigest: digest([requestDigest, policyDigest, changes]),
+    planDigest: digest([requestDigest, policyDigest, changes, secretIntents]),
     target,
     required: quotaReport.delta,
     peak: quotaReport.peak,
@@ -208,10 +212,7 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
     cluster,
     databases,
     networkPolicy,
-    secretIntents: cluster.spec.managed.roles.map((r) => ({
-      namespace: target.namespace,
-      name: r.passwordSecret.name,
-      role: r.name,
-    })),
+    scheduledBackup,
+    secretIntents,
   };
 }

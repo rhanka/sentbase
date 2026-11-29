@@ -1,4 +1,7 @@
 import { dnsLabel } from "../contracts/request.js";
+import type { ClockPort, ConditionalObjectPatch, KubeWritePort } from "../contracts/ports.js";
+
+export const maxMaintenanceWindowMs = 60 * 60 * 1000;
 
 interface MaintenanceCluster {
   kind: "Cluster";
@@ -7,7 +10,7 @@ interface MaintenanceCluster {
     namespace: string;
     uid: string;
     resourceVersion: string;
-    annotations?: Record<string, string>;
+    annotations: Readonly<Record<string, string>> | null;
   };
   spec: { instances: number; enablePDB?: boolean };
 }
@@ -25,11 +28,13 @@ export function planMaintenanceWindow({
   start,
   end,
   reason,
+  clock,
 }: {
   cluster: MaintenanceCluster;
   start: string;
   end: string;
   reason: string;
+  clock: ClockPort;
 }) {
   const { name, namespace, uid, resourceVersion, annotations } = cluster.metadata;
   const from = instant(start),
@@ -41,32 +46,39 @@ export function planMaintenanceWindow({
     !dnsLabel.test(namespace) ||
     !uid ||
     !resourceVersion ||
+    annotations === undefined ||
     cluster.spec.instances !== 1 ||
     cluster.spec.enablePDB === false ||
     annotations?.[annotation] !== undefined
   )
     throw new Error("Maintenance requires an observed, protected single-instance Cluster");
-  if (from >= until || !reason.trim()) throw new Error("Expected an ordered maintenance window and reason");
+  const duration = Date.parse(until) - Date.parse(from);
+  const now = clock.now().getTime();
+  if (!Number.isFinite(now) || Date.parse(until) <= now || duration <= 0 || duration > maxMaintenanceWindowMs || !reason.trim())
+    throw new Error("Expected a bounded, unexpired maintenance window and reason");
   const ref = { apiVersion: "postgresql.cnpg.io/v1", kind: "Cluster", namespace, name };
   const marker = JSON.stringify({ start: from, end: until, reason: reason.trim() });
   const path = "/metadata/annotations/opendb.io~1maintenance-window";
-  const identity = { op: "test", path: "/metadata/uid", value: uid };
+  const identity = { op: "test", path: "/metadata/uid", value: uid } as const;
   const pdb = "/spec/enablePDB";
   return {
     ref,
     reason: reason.trim(),
     relax: {
+      ref,
       at: from,
       expiresAt: until,
       patch: [
         identity,
         { op: "test", path: "/metadata/resourceVersion", value: resourceVersion },
-        ...(annotations ? [] : [{ op: "add", path: "/metadata/annotations", value: {} }]),
-        { op: "add", path, value: marker },
+        annotations === null
+          ? { op: "add", path: "/metadata/annotations", value: { [annotation]: marker } }
+          : { op: "add", path, value: marker },
         { op: "add", path: pdb, value: false },
-      ],
+      ] satisfies ConditionalObjectPatch["patch"],
     },
     restore: {
+      ref,
       at: until,
       patch: [
         identity,
@@ -76,7 +88,17 @@ export function planMaintenanceWindow({
           ? { op: "remove", path: pdb }
           : { op: "replace", path: pdb, value: true },
         { op: "remove", path },
-      ],
+      ] satisfies ConditionalObjectPatch["patch"],
     },
   };
+}
+
+export function applyMaintenanceStep(window: ReturnType<typeof planMaintenanceWindow>, phase: "relax" | "restore",
+  ports: { clock: ClockPort; kubeWrite: Pick<KubeWritePort, "patch"> }) {
+  const now = ports.clock.now().getTime();
+  if (!Number.isFinite(now) || now < Date.parse(window[phase].at) ||
+      (phase === "relax" && now >= Date.parse(window.relax.expiresAt)))
+    throw new Error("Maintenance step outside its execution window");
+  const { ref, patch } = window[phase];
+  return ports.kubeWrite.patch({ ref, patch });
 }

@@ -10,6 +10,7 @@ import {
   type Seal,
 } from "@sentropic/opendb-cloudnative/tenant";
 
+const contentDigest = "a".repeat(64);
 const seal: Seal = {
   lsn: "A/FFFFFFFE",
   commits: "9",
@@ -19,7 +20,6 @@ const seal: Seal = {
   writers: 0,
   prepared: 0,
   maxPrepared: "0",
-  content: "a".repeat(64),
   ddl: "d".repeat(64),
   sequences: "e".repeat(64),
 };
@@ -52,7 +52,7 @@ const evidence = {
   precreatedExtensions: ["postgis"],
   expectedDigest: "b".repeat(64),
   observedDigest: "b".repeat(64),
-  spatialCatalog: { sourceHash: seal.content, targetHash: seal.content },
+  spatialCatalog: { sourceHash: contentDigest, targetHash: contentDigest },
 };
 
 it("filters pre-created extension definitions, data and ACLs while retaining tenant objects", () => {
@@ -62,7 +62,7 @@ it("filters pre-created extension definitions, data and ACLs while retaining ten
 });
 it("accepts a sealed source across sibling WAL and read-only transaction activity", () => {
   expect(() => verifySeal(seal, { ...seal, lsn: "B/1", commits: "12" })).not.toThrow();
-  expect(() => verifyPostcheck(seal.content, seal.content)).not.toThrow();
+  expect(() => verifyPostcheck(contentDigest, contentDigest)).not.toThrow();
 });
 it.each([
   { writers: 1 },
@@ -74,8 +74,6 @@ it.each([
   { ddl: "b".repeat(64) },
   { ddl: "" },
   { reset: "changed" },
-  { content: "b".repeat(64) },
-  { content: "" },
   { lsn: "Z/12" },
   { lsn: "9/0" },
   { commits: "8" },
@@ -84,12 +82,13 @@ it.each([
 );
 it("rejects incomplete and mismatched post-check observations", () => {
   expect(() => verifyPostcheck("", "")).toThrow();
-  expect(() => verifyPostcheck(seal.content, "c".repeat(64))).toThrow();
+  expect(() => verifyPostcheck(contentDigest, "c".repeat(64))).toThrow();
 });
 it("generates ordered TLS allows and role-specific rejects, including the retained-slot rejection", () => {
   expect(buildPgHbaRules([{ database: "moving_return", role: "moving" }]).rules).toEqual([
     "hostssl moving_return moving all scram-sha-256",
     "host all moving all reject",
+    "host all all all reject",
   ]);
   expect(validatePgHbaRule("host moving moving all reject")).toBe("host moving moving all reject");
   expect(validatePgHbaRule("hostssl geo geo_ro 10.0.0.0/24 scram-sha-256")).toContain("/24");
@@ -148,7 +147,7 @@ it("refuses connection strings, unsafe paths, incomplete fences and unverified s
   expect(() => planDump(connection, "/work/dump", { ...seal, writers: 1 })).toThrow();
   expect(() => planDump(connection, "/work/dump", seal, { sourceHash: "a", targetHash: "b" })).toThrow();
   expect(
-    planDump(connection, "/work/dump", seal, { sourceHash: seal.content, targetHash: seal.content }).dump
+    planDump(connection, "/work/dump", seal, { sourceHash: contentDigest, targetHash: contentDigest }).dump
       .argv,
   ).toContain("--exclude-table-data=public.spatial_ref_sys");
 });
@@ -158,8 +157,8 @@ it.each([
   { targetSchemaToc: "6; 3079 12 EXTENSION - unexpected" },
   { targetSuperuser: true },
   { spatialCatalog: undefined },
-  { spatialCatalog: { sourceHash: seal.content, targetHash: "b".repeat(64) } },
-  { observedDigest: seal.content },
+  { spatialCatalog: { sourceHash: contentDigest, targetHash: "b".repeat(64) } },
+  { observedDigest: contentDigest },
   { expectedDigest: "", observedDigest: "" },
 ])("refuses an unsafe restore %j", (change) =>
   expect(() => planRestore(connection, "/work/dump", "/work/list", { ...evidence, ...change })).toThrow(),

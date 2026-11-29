@@ -1,5 +1,6 @@
 import { dnsLabel } from "../contracts/request.js";
-import { quantityBytes } from "../contracts/quantities.js";
+import { quantityNanos } from "../contracts/quantities.js";
+import type { ClusterTarget } from "./render.js";
 
 export const pluginName = "barman-cloud.cloudnative-pg.io";
 export interface NamespacePolicy {
@@ -9,6 +10,7 @@ export interface NamespacePolicy {
   requirePhysicalBackup?: boolean;
   assignedStore?: string;
   assignedBackupPrefix?: string;
+  credentialSecret?: string;
   // Read-only physical recovery in a scratch namespace without an archiver.
   recovery?: { store: string; prefix: string };
 }
@@ -20,7 +22,9 @@ export function namespaceParameters(policy: NamespacePolicy) {
     policy.maxInstances < 1
   )
     throw new Error("Invalid namespace or instance cap");
-  quantityBytes(policy.maxStorage);
+  if (policy.credentialSecret !== undefined && !dnsLabel.test(policy.credentialSecret))
+    throw new Error("Invalid archive credential name");
+  if (quantityNanos(policy.maxStorage) <= 0n) throw new Error("Expected a positive storage cap");
   if (typeof physical !== "boolean" || (physical && policy.namespace.startsWith("pg-shared-")))
     throw new Error("Shared namespaces require logical-only backups");
   const data: Record<string, string> = {
@@ -54,7 +58,8 @@ export function renderBackupFixtures(
   if (
     !data.assignedStore ||
     !dnsLabel.test(options.parameterName) ||
-    !dnsLabel.test(options.credentialSecret)
+    !dnsLabel.test(options.credentialSecret) ||
+    (policy.credentialSecret !== undefined && options.credentialSecret !== policy.credentialSecret)
   )
     throw new Error("Expected an assigned backup store and named credential");
   if (options.endpointURL) {
@@ -90,4 +95,21 @@ export function renderBackupFixtures(
       },
     },
   ];
+}
+
+export function physicalBackupSpec(target: Pick<ClusterTarget, "name" | "namespace" | "assignedStore">) {
+  if (![target.name, target.namespace, target.assignedStore ?? ""].every(n => dnsLabel.test(n)))
+    throw new Error("A physical backup requires a named cluster and assigned archive");
+  return { cluster: { name: target.name }, method: "plugin", pluginConfiguration: { name: pluginName } };
+}
+export function renderScheduledBackup(target: ClusterTarget) {
+  const cadences = target.slots.map(s => s.request.backup.schedule);
+  if (!cadences.length) throw new Error("Missing backup cadence");
+  // One physical schedule per cluster, at the most frequent cadence requested by a member.
+  const schedule = cadences.includes("hourly") ? "0 0 * * * *" : cadences.includes("daily") ? "0 0 0 * * *" : "0 0 0 * * 0";
+  return {
+    apiVersion: "postgresql.cnpg.io/v1", kind: "ScheduledBackup" as const,
+    metadata: { name: target.name, namespace: target.namespace, labels: { "cnpg.io/cluster": target.name } },
+    spec: { ...physicalBackupSpec(target), schedule, suspend: false, backupOwnerReference: "self" },
+  };
 }

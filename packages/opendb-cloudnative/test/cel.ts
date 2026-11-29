@@ -33,6 +33,8 @@ export function evaluate(expression: string, scope: Scope) {
           return lhs !== rhs();
         case ts.SyntaxKind.GreaterThanToken:
           return lhs > rhs();
+        case ts.SyntaxKind.PlusToken:
+          return lhs + rhs();
         case ts.SyntaxKind.InKeyword: {
           const collection = rhs();
           return Array.isArray(collection) ? collection.includes(lhs) : Object.hasOwn(collection, lhs);
@@ -51,6 +53,8 @@ export function evaluate(expression: string, scope: Scope) {
             return Object.keys(receiver).length;
           case "matches":
             return new RegExp(value(a!, vars).replace("[:space:]", "\\s")).test(receiver);
+          case "endsWith":
+            return receiver.endsWith(value(a!, vars));
           case "all":
             return receiver.every(predicate);
           case "exists":

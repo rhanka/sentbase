@@ -30,6 +30,7 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
     "ValidatingAdmissionPolicyBinding",
     "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
+    "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
     "ConfigMap",
     "ConfigMap",
@@ -56,9 +57,8 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
       failurePolicy: "Fail",
       matchConstraints: {
         resourceRules: [
-          { resources: ["clusters"], operations: ["CREATE", "UPDATE"] },
+          { resources: ["clusters", "backups", "scheduledbackups"], operations: ["CREATE", "UPDATE"] },
           { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"] },
-          { apiGroups: ["batch"], resources: ["jobs", "cronjobs"] },
         ],
       },
       paramKind: { apiVersion: "v1", kind: "ConfigMap" },
@@ -94,9 +94,12 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
   const batch = item("ValidatingAdmissionPolicyBinding", "job-images");
   expect(batch).toMatchObject({
     spec: {
-      policyName: "opendb-cnpg-shape",
+      policyName: "opendb-cnpg-job-images",
       validationActions: [stage === "warn" ? "Warn" : "Deny", "Audit"],
-      matchResources: { resourceRules: [{ apiGroups: ["batch"], resources: ["jobs", "cronjobs"] }] },
+      matchResources: {
+        namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: ["geo-preprod", "pg-shared-nonprod"] }] },
+        resourceRules: [{ apiGroups: ["batch"], resources: ["jobs", "cronjobs"] }],
+      },
     },
   });
   expect(batch).not.toHaveProperty("spec.paramRef");
@@ -110,6 +113,15 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
       data: { requirePhysicalBackup: "false" },
     },
   ]);
+});
+it("excludes lab-only digests and their aliases outside a deliberately selected lab", () => {
+  const pin = images.find(i => i.scope === "lab-only")!;
+  const ledger = [...images, { ...pin, scope: undefined, repository: "mirror.test/client" }];
+  for (const repo of [pin.repository, "mirror.test/client"])
+    expect(() => admittedImage(ledger, repo, pin.tag)).toThrow(/not admitted/);
+  expect(admittedImage(ledger, pin.repository, pin.tag, "lab")).toContain(pin.digest);
+  expect(JSON.stringify(renderAdmission({ ...config(), images: ledger }))).not.toContain(pin.digest);
+  expect(JSON.stringify(renderAdmission({ ...config(), images: ledger, imageScope: "lab" }))).toContain(pin.digest);
 });
 it("requires a store and prefix in physical mode and forbids physical backup in shared namespaces", () => {
   const physical = policy().namespacePolicy;

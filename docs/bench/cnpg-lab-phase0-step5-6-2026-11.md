@@ -25,7 +25,7 @@ Each fixture started with 32 parents, 8,192 children, one FK, three indexes and 
 
 The client binaries reported PG16.16 on Alpine and PG17.12 on standard Bookworm. SHA-256 prefixes for `pg_dump` / `pg_restore` / `psql` were `d7bf7ee82d93 / 44a4abbe259f / 3bc95c56300d` and `f51602b424e3 / c6c3469afe84 / 0ee77741106e`, respectively. [Image digests](../../tools/cnpg-lab/versions.json)
 
-For a fresh PG17-only rehearsal, run the guarded lab bootstrap, then `install.ts --operator-only`. Run `move-lab.ts` with `init`, `setup-pool`, `split`, `rollback`, `merge`, `broken-seal` and `measure` in order. Invoke each script with `node --import tsx tools/cnpg-lab/<script>` and append `--kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab`. The tenant-only CLI exposes `precheck`, `drain`, `transfer` and `postcheck` for provisioned fixtures.
+For a fresh PG17-only rehearsal, run the guarded lab bootstrap, then `install.ts --operator-only`. Run `move-lab.ts` with `init`, `setup-pool`, `split`, `rollback`, `merge`, `broken-seal` and `measure` in order. Invoke each script with `node --conditions=development --import tsx tools/cnpg-lab/<script>` and append `--kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab`. The tenant-only CLI exposes `precheck`, `drain`, `transfer` and `postcheck` for provisioned fixtures.
 
 ## Footprint
 
@@ -82,7 +82,7 @@ Teardown left zero lab containers. The default kubeconfig SHA-256 stayed `58269e
 
 ## Addendum — live revalidation after the review fixes (2026-11-29, 00:47–01:14 UTC)
 
-Run from branch `feat/opendb-cloudnative-package` at `8f8b7d5`, K3s v1.34.13, CNPG 1.30.2 operator only. The lab imports the package build output; a stale `dist/` from the first scaffold round made the first attempt fail at import (`guardKubectlCommand` missing) before any cluster was created. The package was rebuilt with `tsc` and the run repeated.
+Run from branch `feat/opendb-cloudnative-package` at `8f8b7d5`, K3s v1.34.13, CNPG 1.30.2 operator only. At that revision the lab imported the package build output. A stale `dist/` from the first scaffold round made the first attempt fail at import (`guardKubectlCommand` missing) before any cluster was created. The package was rebuilt with `tsc` and the run repeated.
 
 | Move | Freeze to switch (ms) | Restore (ms) | Seal unchanged during freeze | Restored digest = source |
 |---|---:|---:|---|---|

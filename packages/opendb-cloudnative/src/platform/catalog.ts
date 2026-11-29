@@ -5,6 +5,7 @@ export interface ImagePin {
   tag: string;
   digest: string;
   admission: "standard-python-free" | "d4-admitted-python" | "not-admitted";
+  scope?: "lab-only";
 }
 export interface CatalogDefinition {
   name: string;
@@ -12,21 +13,31 @@ export interface CatalogDefinition {
   images: readonly { major: number; repository: string; tag: string }[];
   resourceVersion?: string;
 }
-export function admittedImage(ledger: readonly ImagePin[], repository: string, tag: string): string {
+function eligible(ledger: readonly ImagePin[], pin: ImagePin, scope: "platform" | "lab") {
+  return /^sha256:[a-f0-9]{64}$/.test(pin.digest) &&
+    ["standard-python-free", "d4-admitted-python"].includes(pin.admission) &&
+    !ledger.some(other => other.digest === pin.digest &&
+      (other.admission === "not-admitted" || (scope !== "lab" && other.scope === "lab-only")));
+}
+function standardFamily(pin: ImagePin) {
+  return !pin.repository.endsWith("/postgresql") ||
+    (pin.admission === "standard-python-free" && /^(16|17)-standard-/.test(pin.tag));
+}
+export function approvedJobDigests(ledger: readonly ImagePin[], scope: "platform" | "lab") {
+  return [...new Set(ledger.filter(pin => eligible(ledger, pin, scope) && standardFamily(pin) &&
+    ledger.filter(other => other.repository === pin.repository && other.tag === pin.tag).length === 1)
+    .map(pin => pin.digest))].sort();
+}
+export function admittedImage(ledger: readonly ImagePin[], repository: string, tag: string, scope: "platform" | "lab" = "platform"): string {
   const matches = ledger.filter((image) => image.repository === repository && image.tag === tag);
   const pin = matches[0];
   if (
     matches.length !== 1 ||
     !pin ||
-    !/^sha256:[a-f0-9]{64}$/.test(pin.digest) ||
-    !["standard-python-free", "d4-admitted-python"].includes(pin.admission) ||
-    ledger.some((other) => other.digest === pin.digest && other.admission === "not-admitted")
+    !eligible(ledger, pin, scope)
   )
     throw new Error("Image digest is missing, ambiguous or not admitted");
-  if (
-    repository.endsWith("/postgresql") &&
-    (pin.admission !== "standard-python-free" || !/^(16|17)-standard-/.test(tag))
-  )
+  if (!standardFamily(pin))
     throw new Error("Plain PostgreSQL requires a standard Python-free operand");
   return repository + ":" + tag + "@" + pin.digest;
 }

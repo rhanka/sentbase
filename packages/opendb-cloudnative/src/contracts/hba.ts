@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 
 // Only the TLS/SCRAM allows and explicit host rejects used by the managed database roles.
 const reserved = new Set(["all", "sameuser", "samerole", "samegroup", "replication"]);
+export const finalHostReject = "host all all all reject";
 function named(value: string): boolean {
   return /^[a-z][a-z0-9_]{0,62}$/.test(value) && !reserved.has(value);
 }
@@ -21,6 +22,7 @@ export function validatePgHbaRule(line: string): string {
   const tokens = line.trim().split(/[ \t]+/);
   if (tokens.length !== 5) throw new Error("A managed pg_hba rule requires exactly five tokens");
   const [host, database, role, address, method] = tokens as [string, string, string, string, string];
+  if (tokens.join(" ") === finalHostReject) return finalHostReject;
   const allow = host === "hostssl" && method === "scram-sha-256" && named(database);
   const reject = host === "host" && method === "reject" && (database === "all" || named(database));
   if (!(allow || reject) || !named(role) || !validAddress(address))
@@ -68,5 +70,6 @@ export function buildPgHbaRules(allowed: readonly LoginPair[], retained: readonl
     }
     for (const database of denied) refusalProbes.push({ role, database });
   }
+  rules.push(finalHostReject);
   return { rules, refusalProbes };
 }

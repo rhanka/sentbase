@@ -47,6 +47,7 @@ export function policy(mode: PlacementMode = "dedicated"): PlatformPolicy {
       maxInstances: 3,
       ...(shared ? { requirePhysicalBackup: false } : {}),
       assignedStore: "geo-store",
+      credentialSecret: "archive-auth",
       assignedBackupPrefix: "s3://pg-archives/geo/cluster",
     },
     storageClass: "tenant-rwo",
@@ -54,7 +55,7 @@ export function policy(mode: PlacementMode = "dedicated"): PlatformPolicy {
     images,
   };
 }
-export const zero: Capacity = { pvcs: 0, pods: 0, cpuMillis: 0, memoryBytes: 0, storageBytes: 0 };
+export const zero: Capacity = { pvcs: 0, pods: 0, cpuMillis: 0, memoryBytes: 0, storageBytes: 0, cpuLimitMillis: 0, memoryLimitBytes: 0 };
 export const quota = (namespace = "geo-preprod"): QuotaSnapshot => ({
   namespace,
   used: { ...zero },

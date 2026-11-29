@@ -21,7 +21,7 @@ export async function withArchiveDirectory<T>(parent: string, use: (work: string
     await rm(work, { recursive: true, force: true });
   }
 }
-function file(path: string): string {
+export function archivePath(path: string): string {
   if (
     !isAbsolute(path) ||
     path === "/" ||
@@ -43,7 +43,7 @@ function environment(connection: PgConnection): Record<string, string> {
     PGHOST: connection.host,
     PGDATABASE: connection.database,
     PGUSER: connection.role,
-    PGPASSFILE: file(connection.passfile),
+    PGPASSFILE: archivePath(connection.passfile),
     PGSSLMODE: "require",
     PGCONNECT_TIMEOUT: "5",
     LC_ALL: "C",
@@ -67,7 +67,9 @@ export const extensionAclSql = `SELECT json_build_object('extension',e.extname,'
   JOIN LATERAL (
     SELECT c.relnamespace AS namespace, (CASE c.relkind WHEN 'S' THEN 'SEQUENCE ' ELSE 'TABLE ' END)||c.relname AS description
       FROM pg_class c WHERE d.classid='pg_class'::regclass AND c.oid=d.objid
-    UNION ALL SELECT p.pronamespace,(CASE p.prokind WHEN 'p' THEN 'PROCEDURE ' ELSE 'FUNCTION ' END)||p.proname||'('||oidvectortypes(p.proargtypes)||')'
+    UNION ALL SELECT p.pronamespace,(CASE p.prokind WHEN 'p' THEN 'PROCEDURE ' WHEN 'a' THEN 'AGGREGATE ' ELSE 'FUNCTION ' END)
+      ||quote_ident(p.proname)||'('||(CASE WHEN p.prokind='a' AND p.pronargs=0 THEN '*'
+        ELSE pg_get_function_identity_arguments(p.oid) END)||')'
       FROM pg_proc p WHERE d.classid='pg_proc'::regclass AND p.oid=d.objid
     UNION ALL SELECT t.typnamespace,(CASE t.typtype WHEN 'd' THEN 'DOMAIN ' ELSE 'TYPE ' END)||t.typname FROM pg_type t WHERE d.classid='pg_type'::regclass AND t.oid=d.objid
     UNION ALL SELECT NULL::oid,'SCHEMA '||ns.nspname FROM pg_namespace ns WHERE d.classid='pg_namespace'::regclass AND ns.oid=d.objid
@@ -131,7 +133,7 @@ export function planDump(
   }
   const dump: PgCommand = {
     executable: "pg_dump",
-    argv: ["-w", "-Fc", ...options, "-f", file(archive)],
+    argv: ["-w", "-Fc", ...options, "-f", archivePath(archive)],
     env: environment(connection),
   };
   const list: PgCommand = { executable: "pg_restore", argv: ["-l", archive], env: { LC_ALL: "C" } };
@@ -173,10 +175,10 @@ export function planRestore(
       "--exit-on-error",
       "--no-owner",
       "-L",
-      file(tocFile),
+      archivePath(tocFile),
       "-d",
       connection.database,
-      file(archive),
+      archivePath(archive),
     ],
     env,
   };

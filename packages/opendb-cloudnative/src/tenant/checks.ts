@@ -1,16 +1,5 @@
-export interface Seal {
-  lsn: string;
-  commits: string;
-  tuples: string;
-  reset: string | null;
-  limit: number;
-  writers: number;
-  prepared: number;
-  maxPrepared: string;
-  content: string;
-  ddl: string;
-  sequences: string;
-}
+import type { Seal } from "../contracts/ports.js";
+export type { Seal } from "../contracts/ports.js";
 const isHash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 function lsn(value: string): bigint {
   const [segment, offset] = value.split("/");
@@ -25,7 +14,7 @@ export function verifySeal(before: Seal, after: Seal): void {
       !/^\d+$/.test(s.commits) ||
       typeof s.tuples !== "string" ||
       !/^\d+\/\d+\/\d+$/.test(s.tuples) ||
-      ![s.content, s.ddl, s.sequences].every(isHash) ||
+      ![s.ddl, s.sequences].every(isHash) ||
       !(s.reset === null || (typeof s.reset === "string" && s.reset.length > 0))
     )
       throw new Error("Incomplete source seal");
@@ -39,8 +28,7 @@ export function verifySeal(before: Seal, after: Seal): void {
     before.reset !== after.reset ||
     before.tuples !== after.tuples ||
     before.ddl !== after.ddl ||
-    before.sequences !== after.sequences ||
-    before.content !== after.content
+    before.sequences !== after.sequences
   )
     throw new Error("Source changed across dump");
 }

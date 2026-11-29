@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { withArchiveDirectory } from "@sentropic/opendb-cloudnative/tenant";
 import { filterToc, sites, TenantMove, verifySeal, type Seal } from "../../tools/cnpg-lab/move.js";
 import { run } from "../../tools/cnpg-lab/common.js";
 
@@ -12,7 +16,6 @@ describe("tenant move gates", () => {
     writers: 0,
     prepared: 0,
     maxPrepared: "0",
-    content: "a".repeat(64),
     ddl: "d".repeat(64),
     sequences: "e".repeat(64),
   };
@@ -39,7 +42,7 @@ describe("tenant move gates", () => {
     { maxPrepared: "1" },
     { reset: "new epoch" },
     { tuples: "16/2/0" },
-    { content: "b".repeat(64) },
+    { ddl: "b".repeat(64) },
     { lsn: "bad" },
     { lsn: "A/12" },
     { commits: "8" },
@@ -64,9 +67,35 @@ describe("tenant move gates", () => {
     });
     vi.spyOn(tenant, "routed").mockResolvedValue(sites.pool);
     vi.spyOn(tenant, "snapshot").mockResolvedValue("different synthetic contents");
-    await expect(tenant.switch("moving", sites.pool, sites.single, before)).rejects.toThrow(
-      "Comparison rejected",
+    await expect(tenant.switch("moving", sites.pool, sites.single, { after: before, sourceContent: "a".repeat(64) })).rejects.toThrow(
+      "Post-restore comparison failed",
     );
+  });
+  it("scans each endpoint once and holds the source seal through a switch to a renamed owner", async () => {
+    await withArchiveDirectory(tmpdir(), async scratch => {
+      const hash = "a".repeat(64);
+      const source = sites.pool, target = { ...sites.single, owner: "app_fresh_slot" };
+      await writeFile(join(scratch, source.owner + "-route.json"), JSON.stringify(source));
+      const tenant = new TenantMove((_role, use) => use({
+        exec: async (command, ...args) => {
+          if (command === "sha256sum") return hash + "  db.dump";
+          if (command === "stat") return "10";
+          if (command === "pg_restore") return "9; 1259 29 TABLE public app_data moving";
+          if (args.includes("pg_dump")) return "";
+          throw Error("Unexpected client call");
+        },
+        download: async () => "", upload: async () => "",
+      }), scratch);
+      const snapshot = vi.spyOn(tenant, "snapshot").mockResolvedValue(hash);
+      const seal = vi.spyOn(tenant, "seal").mockResolvedValue(before);
+      await tenant.withDump(source, target, async archive => {
+        expect(archive.sourceContent).toBe(hash);
+        expect(await tenant.switch(source.owner, source, target, archive)).toBe(hash);
+      });
+      expect(await tenant.routed(source.owner)).toEqual(target);
+      expect(snapshot.mock.calls).toEqual([[source], [target]]);
+      expect(seal.mock.calls).toEqual([[source], [source], [source]]);
+    });
   });
   it("suppresses subprocess output, even when a failing command echoes a credential canary", async () => {
     const error = await run("sh", ["-c", "echo CREDENTIAL_CANARY >&2; exit 3"]).catch((e: Error) => e);

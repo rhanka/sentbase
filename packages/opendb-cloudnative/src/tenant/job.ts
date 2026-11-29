@@ -1,18 +1,22 @@
 import { dnsLabel } from "../contracts/request.js";
+import { quantityBytes } from "../contracts/quantities.js";
+import { tenantJobRequests, tenantJobLimits } from "../contracts/job-resources.js";
 import type { PgCommand } from "./transfer.js";
 
-export const tenantJobRequests = { cpu: "50m", memory: "64Mi" } as const;
+export { tenantJobRequests, tenantJobLimits };
 export const tenantWork = "/work/private";
-export const stagedPassfile = tenantWork + "/pgpass";
+export const stagedPassfile = "/run/pgpass/pgpass";
+const credentials = /postgres(?:ql)?:\/\/|\b(?:PGPASSWORD|PGSSLPASSWORD|POSTGRES_PASSWORD|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)\b|\b(?:ssl)?password\s*=|--password(?:\s|=|$)/i;
 
 export interface TenantJob {
   name: string;
   namespace: string;
   image: string;
   secretName: string;
+  workSize?: string;
   command: readonly [string, ...string[]] | PgCommand;
 }
-export function renderTenantJob({ name, namespace, image, secretName, command }: TenantJob) {
+export function renderTenantJob({ name, namespace, image, secretName, command, workSize = "16Gi" }: TenantJob) {
   const pg = "executable" in command ? command : undefined;
   const argv = "executable" in command ? [command.executable, ...command.argv] : command;
   if (
@@ -21,6 +25,9 @@ export function renderTenantJob({ name, namespace, image, secretName, command }:
     !argv[0]
   )
     throw new Error("Expected a named tenant job, one credential and a digest-pinned executable image");
+  if (quantityBytes(workSize) <= 0) throw new Error("Expected a positive work volume size");
+  if (argv.some(arg => credentials.test(arg)))
+    throw new Error("Credential-bearing job argument refused");
   const securityContext = {
     runAsNonRoot: true,
     runAsUser: 65532,
@@ -30,13 +37,16 @@ export function renderTenantJob({ name, namespace, image, secretName, command }:
     capabilities: { drop: ["ALL"] },
   };
   const work = { name: "work", mountPath: "/work" };
-  const base = { image, securityContext, resources: { requests: { ...tenantJobRequests } } };
+  const pass = { name: "pgpass", mountPath: "/run/pgpass" };
+  const base = { image, securityContext, resources: { requests: { ...tenantJobRequests }, limits: { ...tenantJobLimits } } };
   const env = [
     { name: "PGPASSFILE", value: stagedPassfile },
     { name: "TMPDIR", value: tenantWork },
   ];
   for (const key of ["PGHOST", "PGUSER", "PGDATABASE", "PGSSLMODE", "PGCONNECT_TIMEOUT", "LC_ALL"]) {
-    if (pg?.env[key]) env.push({ name: key, value: pg.env[key] });
+    const value = pg?.env[key];
+    if (value && credentials.test(value)) throw new Error("Credential-bearing job environment refused");
+    if (value) env.push({ name: key, value });
   }
   return {
     apiVersion: "batch/v1",
@@ -60,7 +70,8 @@ export function renderTenantJob({ name, namespace, image, secretName, command }:
               name: "source",
               secret: { secretName, defaultMode: 0o440, items: [{ key: "pgpass", path: "pgpass" }] },
             },
-            { name: "work", emptyDir: { medium: "Memory", sizeLimit: "128Mi" } },
+            { name: "pgpass", emptyDir: { medium: "Memory", sizeLimit: "1Mi" } },
+            { name: "work", emptyDir: { sizeLimit: workSize } },
           ],
           initContainers: [
             {
@@ -71,16 +82,16 @@ export function renderTenantJob({ name, namespace, image, secretName, command }:
                 "-ec",
                 [
                   "umask 077",
-                  "trap 'rm -rf /work/private' EXIT",
+                  "trap 'rm -rf /work/private /run/pgpass/pgpass' EXIT",
                   "mkdir -p /work/private",
                   "chmod 0700 /work/private",
                   "chmod g-s /work/private",
-                  "cp /source/pgpass /work/private/pgpass",
-                  "chmod 0600 /work/private/pgpass",
+                  "cp /source/pgpass /run/pgpass/pgpass",
+                  "chmod 0600 /run/pgpass/pgpass",
                   "trap - EXIT",
                 ].join("; "),
               ],
-              volumeMounts: [work, { name: "source", mountPath: "/source", readOnly: true }],
+              volumeMounts: [work, pass, { name: "source", mountPath: "/source", readOnly: true }],
             },
           ],
           containers: [
@@ -92,11 +103,11 @@ export function renderTenantJob({ name, namespace, image, secretName, command }:
               command: [
                 "sh",
                 "-ec",
-                "trap 'rm -rf /work/private' EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; umask 077; \"$@\"",
+                "trap 'rm -rf /work/private /run/pgpass/pgpass' EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; umask 077; \"$@\"",
                 "tenant-job",
                 ...argv,
               ],
-              volumeMounts: [work],
+              volumeMounts: [work, pass],
             },
           ],
         },

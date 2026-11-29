@@ -8,3 +8,5 @@ export type {
   ValidationResult,
 } from "./request.js";
 export type * from "./ports.js";
+export { ConditionalWriteConflict } from "./ports.js";
+export { readClusterStatus, readDatabaseStatus } from "./status.js";

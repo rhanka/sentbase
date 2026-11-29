@@ -40,6 +40,8 @@ export function admission(p: Pins, stage: "warn" | "deny") {
     images: p.images,
     catalogs: [definition("standard"), definition("postgis")],
     namespaces: [],
+    managedJobNamespaces: ["lab-dedicated", "lab-recovery", "lab-pool", "lab-moves"],
+    imageScope: "lab",
   });
 }
 

@@ -1,6 +1,7 @@
 // Platform and legacy DBA fixtures, separate from tenant-side move.ts.
 import {
   buildPgHbaRules,
+  finalHostReject,
   renderTenantJob,
   tenantWork,
   validatePgHbaRule,
@@ -232,7 +233,9 @@ export function fixtures(args: string[]) {
     const runId = (await readFile(join(dir, "cluster-id"), "utf8")).trim();
     for (const id of ["alpine", "gis"]) {
       const proof = JSON.parse(await readFile(join(dir, "move-" + id + ".json"), "utf8"));
-      if (proof.runId !== runId || proof.id !== id || proof.digestAfterRestore !== proof.after.content)
+      const sourceDigest = proof.sourceContent ?? proof.after?.content;
+      if (proof.runId !== runId || proof.id !== id || !/^[a-f0-9]{64}$/.test(sourceDigest) ||
+          proof.digestAfterRestore !== sourceDigest)
         throw Error("Missing legacy move receipt");
     }
     for (const name of ["plain", "spatial"])
@@ -397,7 +400,8 @@ export function fixtures(args: string[]) {
       "-p",
       JSON.stringify([
         { op: "test", path: "/spec/postgresql/pg_hba", value: before },
-        { op: "replace", path: "/spec/postgresql/pg_hba", value: [...checked, ...before] },
+        { op: "replace", path: "/spec/postgresql/pg_hba",
+          value: [...checked, ...before].filter((line) => line !== finalHostReject).concat(finalHostReject) },
       ]),
     );
   }

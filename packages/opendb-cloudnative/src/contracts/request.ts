@@ -1,4 +1,4 @@
-import { bytesPattern, cpuMillis, cpuPattern, quantityBytes } from "./quantities.js";
+import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos, quantityPattern } from "./quantities.js";
 
 export const placementModes = ["dedicated", "same-tenant-pool", "cross-tenant-pool"] as const;
 export type PlacementMode = (typeof placementModes)[number];
@@ -86,10 +86,10 @@ export const databaseRequestV1Schema = {
       placement: choice(...placementModes),
       databaseParameters: obj({ search_path: choice("public") }, []),
       size: obj({
-        storage: str(bytesPattern),
-        cpuRequest: str(cpuPattern),
-        memoryRequest: str(bytesPattern),
-        memoryLimit: str(bytesPattern),
+        storage: str(quantityPattern),
+        cpuRequest: str(quantityPattern),
+        memoryRequest: str(quantityPattern),
+        memoryLimit: str(quantityPattern),
       }),
       access: {
         type: "array",
@@ -192,12 +192,15 @@ export function validateDatabaseRequest(input: unknown): ValidationResult {
   const size = request.size;
   for (const key of ["storage", "cpuRequest", "memoryRequest", "memoryLimit"] as const) {
     try {
-      (key === "cpuRequest" ? cpuMillis : quantityBytes)(size[key]);
+      const value = size[key];
+      if ((key === "cpuRequest" ? cpuMillis : quantityBytes)(value) <= 0 ||
+          (key === "cpuRequest" && quantityNanos(value) % nanosPerMilli !== 0n))
+        throw new Error();
     } catch {
       refuse("$.size." + key, "Expected a positive representable quantity");
     }
   }
-  if (!diagnostics.length && quantityBytes(size.memoryLimit) < quantityBytes(size.memoryRequest))
+  if (!diagnostics.length && quantityNanos(size.memoryLimit) < quantityNanos(size.memoryRequest))
     refuse("$.size.memoryLimit", "Memory limit must cover the request");
   if (request.engine.flavor === "standard" && request.engine.extensions?.includes("postgis"))
     refuse("$.engine.extensions", "PostGIS requires the PostGIS image family");
