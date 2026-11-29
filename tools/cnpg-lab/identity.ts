@@ -78,6 +78,24 @@ export async function liveIdentity() {
   if (ports?.length !== 1 || ports[0]!.HostIp !== "127.0.0.1" || ports[0]!.HostPort !== new URL(server).port)
     throw new Error("Lab API port binding mismatch");
 }
+export async function prepareNodeLocalDir(
+  node: string,
+  path: string,
+  options: { clean?: boolean; exec?: Docker; getSavedId?: () => Promise<string | undefined> } = {},
+) {
+  const exec = options.exec ?? docker;
+  const id = await (options.getSavedId ?? savedId)();
+  if (!id || !nodeNames.includes(node)) throw new Error("Invalid lab storage node " + node);
+  if (!/^\/(?:var\/lib|run)\/cnpg-lab\/[a-z0-9-]+$/.test(path))
+    throw new Error("Invalid lab node-local path " + path);
+  const label = (
+    await exec("inspect", "--format", `{{index .Config.Labels "${runLabel}"}}`, node)
+  ).trim();
+  if (label !== id) throw new Error("Storage node ownership mismatch for " + node);
+  if (options.clean ?? true) await exec("exec", node, "rm", "-rf", path);
+  await exec("exec", node, "mkdir", "-p", path);
+  await exec("exec", node, "chown", "26:26", path);
+}
 export async function removeLabResources(exec: Docker, id: string | undefined, helper: string) {
   const containers = await members(exec);
   const runId = validateMembers(containers, id, helper);
