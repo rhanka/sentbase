@@ -1,10 +1,11 @@
 import { expect, it, vi } from "vitest";
-import { placementModes } from "@sentropic/opendb-cloudnative/contracts";
+import { placementModes, validateDatabaseRequest } from "@sentropic/opendb-cloudnative/contracts";
 import {
   capacityDimensions,
   plan,
   preflightQuota,
   quotaSnapshot,
+  renderBackupFixtures,
   renderCluster,
   renderDatabase,
   renderNetworkPolicy,
@@ -240,4 +241,58 @@ it("parses positive fractional and exponent ResourceQuota quantities in quotaSna
     capacity: { pods: 1, pvcs: 1, cpuMillis: 100, cpuLimitMillis: 100, memoryBytes: 512 * 1024 ** 2, memoryLimitBytes: 1024 ** 3, storageBytes: 8 * 1024 ** 3 },
   });
   expect(inUsePlan.quota.delta.pods).toBe(3);
+});
+
+it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resources in physical backup mode", () => {
+  const withCpuLimit = {
+    ...request(),
+    size: { ...request().size, cpuRequest: "20m", cpuLimit: "500m" },
+  };
+  expect(validateDatabaseRequest(withCpuLimit).ok).toBe(true);
+  expect(
+    validateDatabaseRequest({
+      ...request(),
+      size: { ...request().size, cpuRequest: "100m", cpuLimit: "50m" },
+    }).ok,
+  ).toBe(false);
+
+  const sidecarResources = {
+    requests: { cpu: "10m", memory: "32Mi" },
+    limits: { cpu: "250m", memory: "128Mi" },
+  };
+  const [, objectStore] = renderBackupFixtures(policy().namespacePolicy, {
+    parameterName: "opendb-cnpg-policy",
+    credentialSecret: "archive-auth",
+    sidecarResources,
+  });
+  expect(objectStore.spec.instanceSidecarConfiguration).toEqual({ resources: sidecarResources });
+  expect(() =>
+    renderBackupFixtures(policy().namespacePolicy, {
+      parameterName: "opendb-cnpg-policy",
+      credentialSecret: "archive-auth",
+      sidecarResources: { requests: { cpu: "100m" }, limits: { cpu: "50m" } },
+    }),
+  ).toThrow(/Sidecar CPU limit/);
+
+  const physicalPlan = plan(
+    withCpuLimit,
+    { ...policy(), instances: 2, sidecarResources },
+    quota(),
+  );
+  expect(physicalPlan.cluster.spec.resources).toEqual({
+    requests: { cpu: "20m", memory: "512Mi" },
+    limits: { cpu: "500m", memory: "1Gi" },
+  });
+  // 2 instances * (20m postgres + 10m sidecar) = 60m request; 2 * (500m + 250m) = 1500m limit
+  expect(physicalPlan.required.cpuMillis).toBe(60);
+  expect(physicalPlan.required.cpuLimitMillis).toBe(1500);
+  expect(physicalPlan.required.memoryBytes).toBe(2 * (512 + 32) * 1024 ** 2);
+  expect(physicalPlan.required.memoryLimitBytes).toBe(2 * (1024 + 128) * 1024 ** 2);
+  expect(physicalPlan.archiveStoreIntent?.sidecarResources).toEqual(sidecarResources);
+
+  // Logical-only shared pool does not inject the Barman sidecar, so sidecarResources are not charged:
+  const sharedPolicy = { ...policy("cross-tenant-pool"), sidecarResources };
+  const sharedPlan = plan(withCpuLimit, sharedPolicy, quota(sharedPolicy.namespacePolicy.namespace));
+  expect(sharedPlan.required.cpuMillis).toBe(20);
+  expect(sharedPlan.required.cpuLimitMillis).toBe(500);
 });

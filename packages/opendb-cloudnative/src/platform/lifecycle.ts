@@ -100,15 +100,17 @@ export function planRoleFence(cluster: SafeObservation, writers: readonly Writer
   const changes: PatchOperation[] = [];
   for (const { name, connectionLimit } of writers) {
     const index = roles.findIndex(role => role.name === name);
+    const preFence = connectionLimit ?? -1;
+    const observedLimit = roles[index]?.connectionLimit ?? -1;
     if (index < 0 || roles.filter(r => r.name === name).length !== 1 || !/^[a-z][a-z0-9_]{0,62}$/.test(name) ||
-        /_(?:ops|ro)$/.test(name) || (connectionLimit !== undefined &&
+        /_ro$/.test(name) || (connectionLimit !== undefined &&
           (!Number.isSafeInteger(connectionLimit) || connectionLimit < -1 || connectionLimit === 0)) ||
-        roles[index]!.connectionLimit !== (fence ? connectionLimit : 0))
+        observedLimit !== (fence ? preFence : 0))
       throw new Error("Unexpected writer role or connection limit");
     const path = "/spec/managed/roles/" + index;
     changes.push({ op: "test", path: path + "/name", value: name });
     changes.push(!fence && connectionLimit === undefined ? { op: "remove", path: path + "/connectionLimit" } :
-      { op: "add", path: path + "/connectionLimit", value: fence ? 0 : connectionLimit });
+      { op: "add", path: path + "/connectionLimit", value: fence ? 0 : preFence });
   }
   return clusterPatch(fence ? "role-fence" : "role-unfence", cluster, changes);
 }

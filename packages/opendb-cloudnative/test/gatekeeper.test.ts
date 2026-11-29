@@ -324,7 +324,24 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
   });
   expect(recovery.cluster.spec).not.toHaveProperty("backup");
   expect(recovery.cluster.spec).not.toHaveProperty("plugins");
-  expect(recovery.networkPolicy.spec.ingress).toHaveLength(1);
+  expect(recovery.networkPolicy.spec.ingress).toHaveLength(2);
+  expect(recovery.networkPolicy.spec.ingress[1]).toEqual({
+    from: [{ podSelector: { matchLabels: { "opendb.io/role": "recovery-drill" } } }],
+    ports: [{ protocol: "TCP", port: 5432 }],
+  });
+  const customDrill = planRecovery({
+    source: plan.target,
+    sourcePolicy,
+    scratch,
+    name: "geo-pitr-02",
+    targetTime: "2026-11-28T20:52:57.377790Z",
+    parameterName: "opendb-cnpg-policy",
+    drillPodSelector: { "job-name": "extract-single-db" },
+  });
+  expect(customDrill.networkPolicy.spec.ingress[1]).toEqual({
+    from: [{ podSelector: { matchLabels: { "job-name": "extract-single-db" } } }],
+    ports: [{ protocol: "TCP", port: 5432 }],
+  });
   for (const invalid of [
     { targetTime: "2026-11-28" },
     { targetTime: "2026-11-31T20:52:57Z" },
@@ -333,6 +350,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     { scratch: { ...scratch, requirePhysicalBackup: true } },
     { scratch: { ...scratch, recovery: { store: "geo-store", prefix: "s3://foreign/prefix" } } },
     { scratch: { ...scratch, maxStorage: "1Gi" } },
+    { drillPodSelector: {} },
   ]) {
     expect(() =>
       planRecovery({
@@ -348,20 +366,22 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
   }
 });
 
-it("fences and unfences app writer roles and patches Cluster hibernation annotations", () => {
+it("fences and unfences app and ops writer roles (including CRD-defaulted -1) and patches Cluster hibernation annotations", () => {
   const observed: SafeObservation = {
     ref: { kind: "Cluster", namespace, name: "geo-pool" },
     ...version,
     conditions: [],
     annotations: null,
     managedRoles: [
-      { name: "app_geo", connectionLimit: undefined },
+      { name: "app_geo", connectionLimit: -1 },
       { name: "app_geo_ops" },
+      { name: "app_geo_ro", connectionLimit: -1 },
       { name: "app_maps", connectionLimit: 25 },
     ],
   };
   const writers = [
     { name: "app_geo", connectionLimit: undefined },
+    { name: "app_geo_ops", connectionLimit: undefined },
     { name: "app_maps", connectionLimit: 25 },
   ];
   const fenced = planRoleFence(observed, writers, true);
@@ -375,8 +395,10 @@ it("fences and unfences app writer roles and patches Cluster hibernation annotat
         { op: "test", path: "/metadata/resourceVersion", value: version.resourceVersion },
         { op: "test", path: "/spec/managed/roles/0/name", value: "app_geo" },
         { op: "add", path: "/spec/managed/roles/0/connectionLimit", value: 0 },
-        { op: "test", path: "/spec/managed/roles/2/name", value: "app_maps" },
-        { op: "add", path: "/spec/managed/roles/2/connectionLimit", value: 0 },
+        { op: "test", path: "/spec/managed/roles/1/name", value: "app_geo_ops" },
+        { op: "add", path: "/spec/managed/roles/1/connectionLimit", value: 0 },
+        { op: "test", path: "/spec/managed/roles/3/name", value: "app_maps" },
+        { op: "add", path: "/spec/managed/roles/3/connectionLimit", value: 0 },
       ],
     },
   });
@@ -384,7 +406,8 @@ it("fences and unfences app writer roles and patches Cluster hibernation annotat
     ...observed,
     managedRoles: [
       { name: "app_geo", connectionLimit: 0 },
-      { name: "app_geo_ops" },
+      { name: "app_geo_ops", connectionLimit: 0 },
+      { name: "app_geo_ro", connectionLimit: -1 },
       { name: "app_maps", connectionLimit: 0 },
     ],
   };
@@ -395,11 +418,12 @@ it("fences and unfences app writer roles and patches Cluster hibernation annotat
     change: {
       patch: expect.arrayContaining([
         { op: "remove", path: "/spec/managed/roles/0/connectionLimit" },
-        { op: "add", path: "/spec/managed/roles/2/connectionLimit", value: 25 },
+        { op: "remove", path: "/spec/managed/roles/1/connectionLimit" },
+        { op: "add", path: "/spec/managed/roles/3/connectionLimit", value: 25 },
       ]),
     },
   });
-  expect(() => planRoleFence(observed, [{ name: "app_geo_ops" }], true)).toThrow();
+  expect(() => planRoleFence(observed, [{ name: "app_geo_ro" }], true)).toThrow();
   expect(() => planRoleFence(observed, [{ name: "missing" }], true)).toThrow();
   expect(() => planRoleFence(observed, writers, false)).toThrow();
 
@@ -427,11 +451,11 @@ it("fences and unfences app writer roles and patches Cluster hibernation annotat
 });
 
 it("plans pool split, merge and pooled app restore targets with routing and revision preconditions", async () => {
-  const { service, context, objects } = memoryKube();
+  const { service, context, objects, observations, apply } = memoryKube();
   const poolPolicy = policy("same-tenant-pool");
-  const first = request();
+  const first = { ...request(), migration: { from: "legacy/geo", method: "dump-restore" as const } };
   const second = { ...request(), app: "maps-api", name: "maps" };
-  const initialPool = service.plan([first, second], poolPolicy, quota());
+  const initialPool = service.plan([request(), second], poolPolicy, quota());
   const firstSlot = initialPool.target.slots.find((s) => s.request.name === "geo")!;
   const secondSlot = initialPool.target.slots.find((s) => s.request.name === "maps")!;
   const poolUsage = {
@@ -449,7 +473,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
     receiptDigest: "a".repeat(64),
   };
 
-  // 1. Split first app out of the pool to a fresh dedicated target.
+  // 1. Split first app out of the pool (even when existingRequests retain historical migration stanzas) to a fresh dedicated target.
   const split = planSplit({
     moveId: "split-geo-01",
     request: { ...first, placement: "dedicated" },
@@ -507,6 +531,68 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
     ["ScheduledBackup", revisions.scheduledBackup],
   ]);
 
+  // Partial-retry reconciliation on UidAndVersion pool delta changes (planMerge):
+  const mergeSecrets = merge.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
+  for (const s of mergeSecrets) objects.set(key(s), version);
+  const npRef = { kind: "NetworkPolicy", namespace, name: merge.networkPolicy.metadata.name };
+  const clRef = { kind: "Cluster", namespace, name: merge.cluster.metadata.name };
+  const sbRef = { kind: "ScheduledBackup", namespace, name: merge.scheduledBackup!.metadata.name };
+  objects.set(key(npRef), { ...revisions.networkPolicy });
+  objects.set(key(clRef), { ...revisions.cluster });
+  objects.set(key(sbRef), { ...revisions.scheduledBackup });
+  let mergeAttempt = 0;
+  apply.mockImplementation(async ({ object, expected }: ConditionalObjectChange): Promise<WriteResult> => {
+    const ref = { kind: object.kind, namespace: object.metadata.namespace, name: object.metadata.name };
+    const id = key(ref);
+    const live = objects.get(id);
+    if (expected === "absent") {
+      if (live) throw new ConditionalWriteConflict();
+      mergeAttempt++;
+      if (mergeAttempt === 1) throw new Error("transient kube error on added Database");
+      const created = { uid: "uid-" + ref.name, resourceVersion: "1" };
+      objects.set(id, created);
+      observations.set(id, {
+        ref,
+        ...created,
+        conditions: [],
+        labels: object.metadata.labels,
+        annotations: object.metadata.annotations ?? null,
+      });
+      return { ...created, disposition: "applied" };
+    }
+    if (!live || live.uid !== expected.uid || live.resourceVersion !== expected.resourceVersion) {
+      throw new ConditionalWriteConflict();
+    }
+    const updated = { uid: live.uid, resourceVersion: String(Number(live.resourceVersion) + 1) };
+    objects.set(id, updated);
+    observations.set(id, {
+      ref,
+      ...updated,
+      conditions: [],
+      labels: object.metadata.labels,
+      annotations: object.metadata.annotations ?? null,
+    });
+    return { ...updated, disposition: "applied" };
+  });
+  const mergeContext = { ...context, planDigest: merge.planDigest, expectedSecrets: mergeSecrets };
+  const firstMergeRun = await service.applyTarget(merge, mergeContext);
+  expect(firstMergeRun.outcome).toBe("partial");
+  expect(firstMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
+    ["NetworkPolicy", "applied"],
+    ["Cluster", "applied"],
+  ]);
+  const retryMergeRun = await service.applyTarget(merge, mergeContext);
+  expect(retryMergeRun.outcome).toBe("applied");
+  expect(retryMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
+    ["NetworkPolicy", "unchanged"],
+    ["Cluster", "unchanged"],
+    ["Database", "applied"],
+    ["ScheduledBackup", "applied"],
+  ]);
+  // If UID drifted on a UidAndVersion precondition, retry must refuse:
+  observations.set(key(npRef), { ...observations.get(key(npRef))!, uid: "replaced-uid" });
+  expect((await service.applyTarget(merge, mergeContext)).outcome).toBe("refused");
+
   // 3. Pooled app restore target: clean replacement slot in-pool with retained-slot pg_hba denial, plus dedicated mode.
   const replaced = planPooledAppRestoreTarget({
     moveId: "restore-geo-01",
@@ -530,8 +616,6 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   expect(replaced.refusalProbes).toContainEqual({ database: firstSlot.database, role: firstSlot.owner });
   expect(replaced.refusalProbes).toContainEqual({ database: firstSlot.database, role: replaced.replacementSlot.owner });
   // Ensure gatekeeper.applyTarget validates the computed planDigest of a pool delta plan.
-  const mergeSecrets = merge.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
-  for (const s of mergeSecrets) objects.set(key(s), version);
   expect(
     (
       await service.applyTarget(merge, {

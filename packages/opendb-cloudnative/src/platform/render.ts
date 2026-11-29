@@ -67,7 +67,7 @@ export function renderCluster(target: ClusterTarget) {
       storage: { size: size.storage, storageClass: target.storageClass },
       resources: {
         requests: { cpu: size.cpuRequest, memory: size.memoryRequest },
-        limits: { cpu: size.cpuRequest, memory: size.memoryLimit },
+        limits: { cpu: size.cpuLimit ?? size.cpuRequest, memory: size.memoryLimit },
       },
       managed: { roles: target.slots.flatMap(roles) },
       postgresql: {
@@ -103,7 +103,7 @@ export function renderDatabase(target: ClusterTarget, slot: DatabaseSlot) {
 const namespaceSelector = (name: string) => ({ matchLabels: { "kubernetes.io/metadata.name": name } });
 const tcp = (port: number) => [{ protocol: "TCP", port }];
 export function renderNetworkPolicy(target: ClusterTarget) {
-  const instancePods = { matchLabels: { "cnpg.io/cluster": target.name } };
+  const instancePods: { matchLabels: Record<string, string> } = { matchLabels: { "cnpg.io/cluster": target.name } };
   const clients = target.slots.flatMap(({ request }) =>
     request.access.map((access) => ({
       namespaceSelector: namespaceSelector(access.namespace),

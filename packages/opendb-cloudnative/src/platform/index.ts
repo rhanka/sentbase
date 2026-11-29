@@ -4,7 +4,12 @@ export * from "./render.js";
 export * from "./catalog.js";
 export * from "./images.js";
 export * from "./admission.js";
-export { renderBackupFixtures, renderScheduledBackup, type NamespacePolicy } from "./backup.js";
+export {
+  renderBackupFixtures,
+  renderScheduledBackup,
+  type NamespacePolicy,
+  type SidecarResources,
+} from "./backup.js";
 export * from "./quota.js";
 export * from "./maintenance.js";
 export * from "./guard.js";
