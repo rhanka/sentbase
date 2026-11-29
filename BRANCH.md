@@ -45,6 +45,10 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
   Impact: one new target. Rollback: revert.
 - `BR02-EX3` `Cargo.toml` / `Cargo.lock`: allow Cargo dependency updates and evaluation of major `schemars` 0.8.22 →
   1.2.1 (PR #21). Impact: workspace dependency manifest and lockfile. Rollback: revert to `0.8`.
+- `deferred` `schemars` 0.8.22 → 1.2.1 (Dependabot PR #21): `make build` fails on `opendb-operator` with
+  `error[E0433]: cannot find gen in schemars` at `crates/opendb-operator/src/crd.rs:30:10` inside the `CustomResource`
+  derive macro from `kube-derive v1.1.0` (`kube v1.1.0` / `k8s-openapi v0.25.0` require `schemars 0.8`'s
+  `schemars::gen` module, removed in `schemars 1.x`). Kept on `schemars 0.8.22` until `kube` upgrades to `schemars 1`.
 - `BR02-EX4` `Dockerfile.alpine` / `tools/Dockerfile.pins`: update toolchain digests (`rust:bookworm`, `rust:alpine`,
   `node:26-bookworm`, PR #11, #12) and runtime base `alpine:3.20` → `alpine:3.24` pinned by digest with preinstalled
   `ca-certificates-bundle` version verification (PR #10). Impact: toolchain and runtime base images. Rollback: revert.
@@ -84,12 +88,12 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
   - [x] Lot gate: `make npm-audit` (0 vulnerabilities), `make check-ts`, `make vitest` (58/58).
 - [ ] **Lot 2 — Consolidate open Dependabot updates**
   - [x] Extend `BRANCH.md` scope (`BR02-EX2`..`BR02-EX5`) and add `make cargo-update` target.
-  - [ ] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle` version in `Dockerfile.alpine` (#10).
+  - [x] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle-20261020-r0` in `Dockerfile.alpine` (#10).
   - [ ] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
   - [ ] npm minor/patch updates (`tsx` 4.22.4 → 4.23.15 #20, `postcss` 8.5.34 #27; `vitest` 4.1.11 #25 already ≥ 4.1.12) and major updates (`@types/node` 22 → 26 #14, `vitest` 4 → 5.1.2 #18).
   - [x] Cargo patch updates in `Cargo.lock`: `clap` 4.6.7 (#24), `serde` 1.0.229 (#22), `serde_json` 1.0.154 (#23), `async-trait` 0.1.92 (#19), `rustls` 0.23.46 (#28).
-  - [ ] Cargo major update evaluation: `schemars` 0.8.22 → 1.2.1 (#21).
+  - [x] Cargo major update evaluation: `schemars` 0.8.22 → 1.2.1 (#21) deferred (`error[E0433]: cannot find gen in schemars` in `kube::CustomResource` derive at `crates/opendb-operator/src/crd.rs:30:10`).
 - [ ] **Lot N — Final validation**
   - [ ] `make check`, `make image`, `make image-integration`, `make npm-audit`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; CI green; owner sign-off; remove `BRANCH.md` before merge.
