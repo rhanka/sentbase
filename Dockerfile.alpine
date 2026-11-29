@@ -2,11 +2,11 @@
 # normalized context containing only this file and the executable.
 # `make image-integration` validates SQL and recovery under USER opendb.
 
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Use the certificate bundle already frozen into the base digest. No live APK
 # repository or package resolution participates in this build.
-RUN test "$(apk info -v 2>/dev/null | grep '^ca-certificates-bundle-')" = 'ca-certificates-bundle-20260413-r0' && \
+RUN test "$(apk info -v 2>/dev/null | grep '^ca-certificates-bundle-')" = 'ca-certificates-bundle-20261020-r0' && \
     addgroup -S opendb && adduser -S -G opendb opendb && \
     mkdir -p /var/lib/opendb && chown opendb:opendb /var/lib/opendb
 
