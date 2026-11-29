@@ -1,6 +1,8 @@
 import {
   atomic,
   digestRE,
+  k3sMinor,
+  k3sTag,
   download,
   fail,
   hash,
@@ -122,9 +124,9 @@ async function main() {
   }
   const k3s = await registry("docker.io/rancher/k3s");
   const latest = (await k3s.tags())
-    .filter((t) => /^v1\.34\.\d+-k3s\d+$/.test(t))
+    .filter((t) => k3sTag.test(t))
     .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))[0];
-  if (!latest) throw new Error("No stable K3s 1.34 release");
+  if (!latest) throw new Error("No stable K3s " + k3sMinor + " release");
   images.push(await k3s.pin(latest));
   for (const family of ["postgresql", "postgis"]) {
     const r = await registry("ghcr.io/cloudnative-pg/" + family);

@@ -214,8 +214,8 @@
     },
     {
       "repository": "docker.io/rancher/k3s",
-      "tag": "v1.34.13-k3s1",
-      "digest": "sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a",
+      "tag": "v1.36.6-k3s1",
+      "digest": "sha256:c47f384b997da1718c009c95b5e3abb4bcb906ceeeae64c37ffa9cab1e3d9537",
       "admission": "standard-python-free"
     },
     {
@@ -253,8 +253,8 @@
   "legacy": {
     "k3s": {
       "repository": "docker.io/rancher/k3s",
-      "tag": "v1.32.13-k3s1",
-      "digest": "sha256:aedc150919a1f31779d0df489b1c0040f449b8e4eb74d8fa2d21ab21e3a1f637",
+      "tag": "v1.34.13-k3s1",
+      "digest": "sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a",
       "admission": "standard-python-free"
     }
   },

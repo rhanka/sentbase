@@ -11,6 +11,9 @@ export const dir = join(root, "tmp/cnpg-lab");
 export const config = join(dir, "kubeconfig");
 export const name = "opendb-cnpg-lab";
 export const context = "k3d-" + name;
+// Target Kubernetes minor for the lab; matches the production cluster (poc-ca 1.36.6, 2026-11-29).
+export const k3sMinor = "1.36";
+export const k3sTag = new RegExp("^v" + k3sMinor.replace(".", "\\.") + "\\.\\d+-k3s\\d+$");
 export const server = "https://127.0.0.1:16443";
 export const digestRE = /^sha256:[a-f0-9]{64}$/;
 export const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
