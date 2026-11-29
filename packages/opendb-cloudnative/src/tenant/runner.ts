@@ -105,11 +105,11 @@ export function createTenantOpsRunner({ sql, jobs, objectStore, clock, kubeRead 
       const localFile = archivePath(binding.localFile);
       const remote = scoped(binding.remote, binding.remote);
       const manifestKey = scoped(binding.manifestKey ?? { ...remote, key: remote.key + ".manifest.json" }, remote);
-      if (manifestKey.key === remote.key) return finish("refused");
+      if (!manifestKey.key.endsWith(".manifest.json") || remote.key.endsWith(".manifest.json") || manifestKey.key === remote.key) return finish("refused");
       const job = await jobs.run({ kind: "dump", db: act.db, artifact: localFile }, act.credential);
       if (job.exitCode !== 0 || !isDigest(job.artifactSha256)) return finish("failed");
       uploading = true;
-      const sent = await objectStore.transfer({ direction: "upload", localFile, remote }, binding.storageCredential);
+      const sent = await objectStore.transfer({ direction: "upload", localFile, remote, sha256: job.artifactSha256 }, binding.storageCredential);
       if (sent.sha256 !== job.artifactSha256 || !(sent.bytes > 0)) return finish("partial");
       const manifest: EvidenceManifest = {
         kind: "dump", succeeded: true, completedAt: clock.now().toISOString(), artifact: remote, artifactSha256: sent.sha256,
@@ -194,25 +194,25 @@ export function createTenantOpsRunner({ sql, jobs, objectStore, clock, kubeRead 
           else if (age > maxAgeMs) reason = "BACKUP_STALE";
           return finish(reason, lastSuccessfulBackup, execution.metadataHashes, execution.observedRefs);
         }
-        if (!objectStore?.list || !objectStore.head) return finish("UNKNOWN");
-        const prefix = { bucket: act.prefix.bucket, prefix: cleanPrefix(act.prefix) };
-        let latest: { time: number; manifest: NonNullable<ObjectMetadata["dumpManifest"]> } | undefined;
+        if (!objectStore?.list || !objectStore.readManifest || !objectStore.head) return finish("UNKNOWN");
+        const prefix = { bucket: act.prefix.bucket, prefix: cleanPrefix(act.prefix), suffix: ".manifest.json" as const };
+        const candidates = [];
         for (const entry of await objectStore.list(prefix, act.credential)) {
-          const key = scoped(entry.key, prefix);
-          const meta = await objectStore.head(key, act.credential);
-          if (!exactObject(meta, key)) return finish("UNKNOWN");
-          const manifest = meta.dumpManifest;
-          if (!manifest?.succeeded) continue;
+          if (!entry.key.key.endsWith(prefix.suffix) || entry.bytes === 0) continue;
+          const manifest = await objectStore.readManifest(scoped(entry.key, prefix), act.credential);
+          if (!manifest || manifest.kind !== "dump" || !manifest.succeeded) continue;
           const time = Date.parse(manifest.completedAt);
           if (!Number.isFinite(time) || time > now || !isDigest(manifest.artifactSha256)) return finish("UNKNOWN");
-          scoped(manifest.artifact, act.prefix);
-          if (!latest || time > latest.time) latest = { time, manifest };
+          candidates.push({ time, key: scoped(manifest.artifact, prefix), manifest });
         }
-        if (!latest) return finish("UNKNOWN");
-        const key = scoped(latest.manifest.artifact, act.prefix);
-        const artifact = await objectStore.head(key, act.credential);
-        if (!exactObject(artifact, key) || artifact.sha256 !== latest.manifest.artifactSha256) return finish("UNKNOWN");
-        return finish(now - latest.time > maxAgeMs ? "BACKUP_STALE" : null, latest.manifest.completedAt, [artifact.sha256]);
+        for (const { time, key, manifest } of candidates.sort((a, b) => b.time - a.time)) {
+          const artifact = await objectStore.head(key, act.credential);
+          if (!artifact || !artifact.bytes) continue;
+          if (!exactObject(artifact, key) || (artifact.sha256 !== undefined && artifact.sha256 !== manifest.artifactSha256))
+            return finish("UNKNOWN");
+          return finish(now - time > maxAgeMs ? "BACKUP_STALE" : null, manifest.completedAt, [manifest.artifactSha256]);
+        }
+        return finish("UNKNOWN");
       } catch { return finish("UNKNOWN"); }
     },
     async recordDrill(act: StorageAct, manifestKey: TenantObjectKey, evidence: DrillEvidence) {

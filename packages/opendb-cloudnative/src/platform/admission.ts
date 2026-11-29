@@ -201,7 +201,7 @@ export function renderAdmission(config: AdmissionConfig) {
     check(
       "variables.physical ? ((has(variables.s.backup) && has(variables.s.backup.barmanObjectStore) && " +
         destination("variables.s.backup.barmanObjectStore") +
-        " && variables.archivers.size() == 0) || (!has(variables.s.backup) && variables.archivers.size() == 1)) : (!has(variables.s.backup) && variables.archivers.size() == 0)",
+        " && variables.archivers.size() == 0) || ((!has(variables.s.backup) || (has(variables.s.backup.retentionPolicy) && !has(variables.s.backup.barmanObjectStore) && !has(variables.s.backup.volumeSnapshot))) && variables.archivers.size() == 1)) : (!has(variables.s.backup) && variables.archivers.size() == 0)",
       "Namespace backup mode or assigned prefix mismatch",
     ),
     check(
@@ -265,11 +265,19 @@ export function renderAdmission(config: AdmissionConfig) {
     databaseRules,
   );
   const names = [...new Set([...config.namespaces.map(n => n.namespace), ...(config.managedJobNamespaces ?? [])])].sort();
-  if (!names.every(n => dnsLabel.test(n))) throw new Error("Invalid managed job namespace");
+  if (!names.length || !names.every(n => dnsLabel.test(n)))
+    throw new Error("Expected named managed job namespaces");
+  if (names.some(n => n.startsWith("pg-shared-")) &&
+      !config.managedJobNamespaces?.some(n => !n.startsWith("pg-shared-")))
+    throw new Error("Shared pools require explicit consuming tenant job namespaces");
   const digests = approvedJobDigests(config.images, config.imageScope ?? "platform");
+  const operatorDigests = approvedJobDigests(config.images, config.imageScope ?? "platform", "operator")
+    .filter(d => !digests.includes(d));
+  const endsIn = (list: string[]) => JSON.stringify(list) + ".exists(d, c.image.endsWith('@' + d))";
   const pinned = "has(c.image) && c.image.matches('^[^@[:space:]]+@sha256:[a-f0-9]{64}$') && " +
-    JSON.stringify(digests) + ".exists(d, c.image.endsWith('@' + d))";
-  const jobs = names.length ? policy(prefix + "-job-images", {
+    "(" + endsIn(digests) + " || (request.userInfo.username == " + JSON.stringify(actors.operator) +
+    " && " + endsIn(operatorDigests) + "))";
+  const jobs = policy(prefix + "-job-images", {
     matchConstraints: {
       resourceRules: jobRules,
       namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: names }] },
@@ -283,7 +291,7 @@ export function renderAdmission(config: AdmissionConfig) {
       pinned + ") && (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c, " + pinned + "))",
       "Every container and init container requires an approved image digest",
     )],
-  }) : [];
+  });
   const parameters = config.namespaces.map((policy) => ({
     apiVersion: "v1",
     kind: "ConfigMap" as const,

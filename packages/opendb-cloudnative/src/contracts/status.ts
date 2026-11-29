@@ -40,7 +40,8 @@ export function readDatabaseStatus(port: Pick<KubeReadPort, "observe">, ref: Ref
 export function readClusterStatus(port: Pick<KubeReadPort, "observe" | "list">, ref: Ref<"Cluster">, op?: Operation) {
   return read(port, "Cluster", ref, op, async obj => {
     async function members(kind: "Backup" | "ScheduledBackup" | "Pod") {
-      const rows = await port.list({ kind, namespace: ref.namespace, labels: { "cnpg.io/cluster": ref.name } });
+      const rows = await port.list({ kind, namespace: ref.namespace, labels: { "cnpg.io/cluster": ref.name,
+        ...(kind === "Pod" && { "cnpg.io/podRole": "instance" }) } });
       if (rows.some(r => r.ref.kind !== kind || r.ref.namespace !== ref.namespace || r.clusterName !== ref.name))
         throw new Error("Unexpected cluster member");
       return rows;

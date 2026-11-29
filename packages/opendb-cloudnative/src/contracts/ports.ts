@@ -30,7 +30,7 @@ export interface UidAndVersion {
   uid: string;
   resourceVersion: string;
 }
-export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Pod" };
+export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Pod" | "NetworkPolicy" };
 export interface ScopedLabelQuery {
   namespace: string;
   kind: ProjectedResourceRef["kind"];
@@ -42,6 +42,8 @@ export interface SafeObservation extends UidAndVersion {
   conditions: readonly { type: string; status: "True" | "False" | "Unknown" }[];
   // An explicit null records a missing map. An omitted field was not observed.
   annotations?: Readonly<Record<string, string>> | null;
+  labels?: Readonly<Record<string, string>>;
+  managedRoles?: readonly { name: string; connectionLimit?: number }[];
   instances?: number;
   enablePDB?: boolean;
   clusterName?: string;
@@ -60,7 +62,7 @@ export interface KubeReadPort {
 export interface TargetManifest {
   apiVersion: string;
   kind: "Cluster" | "Database" | "NetworkPolicy" | "Backup" | "ScheduledBackup";
-  metadata: { name: string; namespace: string; labels?: Record<string, string> };
+  metadata: { name: string; namespace: string; labels?: Record<string, string>; annotations?: Record<string, string> };
   spec: object;
 }
 export interface ConditionalObjectChange {
@@ -158,7 +160,6 @@ export interface ObjectMetadata {
   bytes: number;
   lastModified: string;
   sha256?: string;
-  dumpManifest?: DumpManifest;
 }
 export interface DrillEvidence {
   mode: "logical" | "pitr";
@@ -175,12 +176,14 @@ export type EvidenceManifest = ({ kind: "dump" } & DumpManifest)
   | ({ kind: "drill"; passed: boolean; recordedAt: string } & DrillEvidence);
 export type ScopedCopy = {
   direction: "upload" | "download";
+  // Persist as S3 user metadata on archive upload.
+  sha256?: string;
   localFile: string;
   remote: TenantObjectKey;
 } | {
   direction: "upload";
   remote: TenantObjectKey;
-  // Upload the UTF-8 JSON representation and expose dump metadata through head().
+  // Upload the UTF-8 JSON representation.
   manifest: EvidenceManifest;
 };
 export interface TransferResult {
@@ -190,8 +193,10 @@ export interface TransferResult {
 }
 export interface ObjectStorePort {
   transfer(copy: ScopedCopy, credential: SecretHandle): Promise<TransferResult>;
-  list(prefix: TenantPrefix, credential: SecretHandle): Promise<readonly ObjectMetadata[]>;
-  head(key: TenantObjectKey, credential: SecretHandle): Promise<ObjectMetadata>;
+  list(prefix: TenantPrefix & { suffix?: ".manifest.json" }, credential: SecretHandle): Promise<readonly ObjectMetadata[]>;
+  head(key: TenantObjectKey, credential: SecretHandle): Promise<ObjectMetadata | null>;
+  // GET and parse a small JSON object. A concurrent NoSuchKey is returned as null, as for head.
+  readManifest(key: TenantObjectKey, credential: SecretHandle): Promise<EvidenceManifest | null>;
 }
 export interface ClockPort {
   now(): Date;

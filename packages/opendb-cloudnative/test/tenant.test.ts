@@ -4,6 +4,7 @@ import {
   filterToc,
   planDump,
   planRestore,
+  renderTenantCronJob,
   validatePgHbaRule,
   verifyPostcheck,
   verifySeal,
@@ -163,3 +164,45 @@ it.each([
 ])("refuses an unsafe restore %j", (change) =>
   expect(() => planRestore(connection, "/work/dump", "/work/list", { ...evidence, ...change })).toThrow(),
 );
+it.each(["checkBackupFreshness", "dump"] as const)(
+  "renders a digest-pinned %s CronJob with non-root 0600 credential staging",
+  (task) => {
+    const cron = renderTenantCronJob({
+      name: "geo-" + task.toLowerCase(),
+      namespace: "geo-preprod",
+      image: "ghcr.io/cloudnative-pg/postgresql@sha256:" + "a".repeat(64),
+      secretName: "app-geo-ro",
+      task,
+      schedule: "15 */6 * * *",
+      command: ["pg_isready", "-h", "geo-rw"],
+    });
+    expect(cron).toMatchObject({
+      apiVersion: "batch/v1",
+      kind: "CronJob",
+      metadata: { name: "geo-" + task.toLowerCase(), namespace: "geo-preprod", labels: { "opendb.io/task": task } },
+      spec: {
+        schedule: "15 */6 * * *",
+        timeZone: "Etc/UTC",
+        concurrencyPolicy: "Forbid",
+      },
+    });
+    const pod = cron.spec.jobTemplate.spec.template.spec;
+    expect(pod.containers[0]!.securityContext).toMatchObject({ runAsNonRoot: true, runAsUser: 65532 });
+    expect(pod.initContainers[0]!.securityContext).toEqual(pod.containers[0]!.securityContext);
+    expect(pod.volumes.find((v) => v.name === "pgpass")?.emptyDir).toEqual({ medium: "Memory", sizeLimit: "1Mi" });
+  },
+);
+it("refuses six-field or malformed CronJob schedules, overlong names and credential argv", () => {
+  const base = {
+    name: "geo-freshness",
+    namespace: "geo-preprod",
+    image: "ghcr.io/cloudnative-pg/postgresql@sha256:" + "a".repeat(64),
+    secretName: "app-geo-ro",
+    task: "checkBackupFreshness" as const,
+    schedule: "0 */4 * * *",
+    command: ["pg_isready"] as const,
+  };
+  expect(() => renderTenantCronJob({ ...base, schedule: "0 0 * * * *" })).toThrow(/five-field/);
+  expect(() => renderTenantCronJob({ ...base, name: "a".repeat(53) })).toThrow(/five-field/);
+  expect(() => renderTenantCronJob({ ...base, command: ["psql", "postgresql://user:pass@host/db"] })).toThrow();
+});

@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   admittedImage,
+  approvedJobDigests,
   plan,
   renderAdmission,
   renderCatalog,
@@ -18,6 +19,7 @@ function config(): AdmissionConfig {
     images,
     catalogs: [catalog],
     namespaces: [policy().namespacePolicy, policy("cross-tenant-pool").namespacePolicy],
+    managedJobNamespaces: ["geo-preprod", "rivers-dev"],
   };
 }
 it.each(["deny", "warn"] as const)("renders paired writer and shape policies for %s admission", (stage) => {
@@ -97,7 +99,7 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
       policyName: "opendb-cnpg-job-images",
       validationActions: [stage === "warn" ? "Warn" : "Deny", "Audit"],
       matchResources: {
-        namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: ["geo-preprod", "pg-shared-nonprod"] }] },
+        namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: ["geo-preprod", "pg-shared-nonprod", "rivers-dev"] }] },
         resourceRules: [{ apiGroups: ["batch"], resources: ["jobs", "cronjobs"] }],
       },
     },
@@ -123,7 +125,7 @@ it("excludes lab-only digests and their aliases outside a deliberately selected 
   expect(JSON.stringify(renderAdmission({ ...config(), images: ledger }))).not.toContain(pin.digest);
   expect(JSON.stringify(renderAdmission({ ...config(), images: ledger, imageScope: "lab" }))).toContain(pin.digest);
 });
-it("requires a store and prefix in physical mode and forbids physical backup in shared namespaces", () => {
+it("requires a store and prefix in physical mode, forbids physical backup in shared namespaces, and requires explicit tenant job namespaces", () => {
   const physical = policy().namespacePolicy;
   for (const params of [
     { ...physical, assignedStore: undefined },
@@ -131,6 +133,41 @@ it("requires a store and prefix in physical mode and forbids physical backup in 
     { ...physical, namespace: "pg-shared-prod" },
   ]) {
     expect(() => renderAdmission({ ...config(), namespaces: [params] })).toThrow();
+  }
+  expect(() => renderAdmission({ ...config(), namespaces: [], managedJobNamespaces: [] })).toThrow(/managed job namespaces/);
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [policy("cross-tenant-pool").namespacePolicy],
+      managedJobNamespaces: undefined,
+    }),
+  ).toThrow(/consuming tenant job namespaces/);
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [policy("cross-tenant-pool").namespacePolicy],
+      managedJobNamespaces: ["pg-shared-nonprod"],
+    }),
+  ).toThrow(/consuming tenant job namespaces/);
+});
+it("excludes d4-admitted-python and lab-only images from tenant job digests while preserving operator digests", () => {
+  const tenantDigests = approvedJobDigests(images, "platform");
+  const operatorDigests = approvedJobDigests(images, "platform", "operator");
+  for (const d4 of images.filter((i) => i.admission === "d4-admitted-python")) {
+    expect(tenantDigests).not.toContain(d4.digest);
+    expect(operatorDigests).toContain(d4.digest);
+  }
+  for (const [repo, tag] of [
+    ["ghcr.io/k3d-io/k3d-tools", "5.9.0"],
+    ["docker.io/library/postgres", "16-alpine"],
+    ["docker.io/library/postgres", "17-alpine"],
+    ["docker.io/postgis/postgis", "16-3.4"],
+    ["docker.io/rancher/k3s", "v1.36.6-k3s1"],
+  ] as const) {
+    const pin = images.find((i) => i.repository === repo && i.tag === tag);
+    expect(pin?.scope).toBe("lab-only");
+    expect(tenantDigests).not.toContain(pin?.digest);
+    expect(operatorDigests).not.toContain(pin?.digest);
   }
 });
 it("checks digest admission on every path including aliases of withdrawn images", () => {

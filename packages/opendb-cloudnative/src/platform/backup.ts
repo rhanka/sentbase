@@ -52,6 +52,7 @@ export function renderBackupFixtures(
     credentialSecret: string;
     endpointURL?: string;
     pathStyle?: boolean;
+    retentionPolicy?: string;
   },
 ) {
   const data = namespaceParameters(policy);
@@ -73,6 +74,8 @@ export function renderBackupFixtures(
     )
       throw new Error("Expected a credential-free backup endpoint");
   }
+  if (options.retentionPolicy !== undefined && (!/^[1-9]\d*d$/.test(options.retentionPolicy) || data.requirePhysicalBackup !== "true"))
+    throw new Error("Invalid physical retention policy");
   const namespace = policy.namespace;
   const selector = (key: string) => ({ name: options.credentialSecret, key });
   return [
@@ -82,6 +85,7 @@ export function renderBackupFixtures(
       kind: "ObjectStore",
       metadata: { name: data.assignedStore, namespace },
       spec: {
+        ...(options.retentionPolicy && { retentionPolicy: options.retentionPolicy }),
         configuration: {
           destinationPath: data.assignedBackupPrefix,
           ...(options.endpointURL && { endpointURL: options.endpointURL }),
@@ -94,7 +98,7 @@ export function renderBackupFixtures(
         },
       },
     },
-  ];
+  ] as const;
 }
 
 export function physicalBackupSpec(target: Pick<ClusterTarget, "name" | "namespace" | "assignedStore">) {
@@ -110,6 +114,6 @@ export function renderScheduledBackup(target: ClusterTarget) {
   return {
     apiVersion: "postgresql.cnpg.io/v1", kind: "ScheduledBackup" as const,
     metadata: { name: target.name, namespace: target.namespace, labels: { "cnpg.io/cluster": target.name } },
-    spec: { ...physicalBackupSpec(target), schedule, suspend: false, backupOwnerReference: "self" },
+    spec: { ...physicalBackupSpec(target), schedule, immediate: true, suspend: false, backupOwnerReference: "self" },
   };
 }

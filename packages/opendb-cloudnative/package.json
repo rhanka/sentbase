@@ -3,29 +3,43 @@
   "version": "0.1.0",
   "private": false,
   "type": "module",
-  "files": ["dist"],
-  "publishConfig": { "access": "restricted" },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "restricted"
+  },
   "exports": {
     "./platform": {
-      "development": "./src/platform/index.ts",
-      "types": "./dist/platform/index.d.ts",
+      "types": {
+        "@sentropic/source": "./src/platform/index.ts",
+        "default": "./dist/platform/index.d.ts"
+      },
+      "@sentropic/source": "./src/platform/index.ts",
       "import": "./dist/platform/index.js"
     },
     "./tenant": {
-      "development": "./src/tenant/index.ts",
-      "types": "./dist/tenant/index.d.ts",
+      "types": {
+        "@sentropic/source": "./src/tenant/index.ts",
+        "default": "./dist/tenant/index.d.ts"
+      },
+      "@sentropic/source": "./src/tenant/index.ts",
       "import": "./dist/tenant/index.js"
     },
     "./contracts": {
-      "development": "./src/contracts/index.ts",
-      "types": "./dist/contracts/index.d.ts",
+      "types": {
+        "@sentropic/source": "./src/contracts/index.ts",
+        "default": "./dist/contracts/index.d.ts"
+      },
+      "@sentropic/source": "./src/contracts/index.ts",
       "import": "./dist/contracts/index.js"
     }
   },
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "tsc -p tsconfig.json",
-    "prepack": "npm run build"
+    "prepack": "npm run build && node pack.mjs prepare",
+    "postpack": "node pack.mjs restore"
   },
   "dependencies": {
     "yaml": "^2.0.0"

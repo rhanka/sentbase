@@ -11,3 +11,5 @@ export * from "./guard.js";
 export * from "./gatekeeper.js";
 export * from "./lifecycle.js";
 export { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
+export * from "./recovery.js";
+export * from "./pool.js";

@@ -1,4 +1,5 @@
 import { digest } from "../contracts/outcome.js";
+import type { LoginPair } from "../contracts/hba.js";
 import {
   crossTenantRefusal,
   dnsLabel,
@@ -10,7 +11,7 @@ import type { ConditionalObjectChange } from "../contracts/ports.js";
 import { cpuMillis, nanosPerUnit, quantityBytes, quantityNanos } from "../contracts/quantities.js";
 import { namespaceParameters, renderScheduledBackup, type NamespacePolicy } from "./backup.js";
 import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
-import { preflightQuota, type MoveSource, type QuotaInput } from "./quota.js";
+import { preflightQuota, capacityDimensions, quotaSnapshot, type Capacity, type MoveSource, type QuotaInput } from "./quota.js";
 import {
   renderCluster,
   renderDatabase,
@@ -35,11 +36,13 @@ export interface PlatformPolicy {
   extensions?: readonly string[];
 }
 
-function slotFor(input: unknown): DatabaseSlot {
+export function slotFor(input: unknown, replacement?: string): DatabaseSlot {
   const result = validateDatabaseRequest(input);
   if (!result.ok) throw new Error(result.diagnostics.map((d) => d.path + " " + d.message).join(", "));
   const request = structuredClone(result.value);
-  const id = digest([request.tenant, request.environment, request.app, request.name]).slice(0, 16);
+  const identity = [request.tenant, request.environment, request.app, request.name];
+  if (replacement) identity.push(replacement);
+  const id = digest(identity).slice(0, 16);
   const slug = request.name.slice(0, 32).replace(/-+$/, "");
   // Physical identifiers stay distinct even when two tenants request the same logical DB name.
   const suffix = slug.replaceAll("-", "_") + "_" + id;
@@ -102,9 +105,12 @@ function resolvePlacement(slots: DatabaseSlot[], policy: PlatformPolicy) {
 
 // Plan a new target from its full membership. Existing pools require a separate revision-checked change.
 export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, moveSource?: MoveSource) {
-  const slots = (Array.isArray(input) ? input : [input])
-    .map(slotFor)
-    .sort((a, b) => a.name.localeCompare(b.name));
+  return planSlots((Array.isArray(input) ? input : [input]).map(r => slotFor(r)), policy, quota, moveSource);
+}
+
+export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, quota: QuotaInput, moveSource?: MoveSource,
+  existing?: Required<Capacity>, retained?: { storageBytes: number; logins: readonly LoginPair[] }) {
+  const slots = [...membership].sort((a, b) => a.name.localeCompare(b.name));
   if (!slots.length || new Set(slots.map((s) => s.name)).size !== slots.length)
     throw new Error("Expected distinct database requests");
   const placement = resolvePlacement(slots, policy);
@@ -122,7 +128,7 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
   let cpu = 0,
     memory = 0,
     limit = 0,
-    storage = 0;
+    storage = retained?.storageBytes ?? 0;
   for (const { request } of slots) {
     if (
       request.engine.major !== major ||
@@ -159,9 +165,21 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
   };
   if (!moveSource && slots.some(s => s.request.migration))
     throw new Error("Move preflight requires the source location and quota usage");
-  const quotaReport = preflightQuota(quota, placement.namespace, required, moveSource);
+  const snapshot = "metadata" in quota ? quotaSnapshot(quota) : quota;
+  const overlap = { ...snapshot.overlap };
+  if (existing) for (const key of capacityDimensions) {
+    const increase = required[key] - existing[key];
+    if (increase < 0) throw new Error("Pool growth cannot shrink existing allocations");
+    overlap[key] = (overlap[key] ?? 0) + increase;
+  }
+  const quotaReport = existing
+    ? preflightQuota({ ...snapshot, overlap: overlap as Capacity }, placement.namespace, { state: "in-use", capacity: existing }, moveSource)
+    : preflightQuota(snapshot, placement.namespace, required, moveSource);
+  const days = Math.max(...slots.map(s => s.request.backup.pitrDays ?? 0));
   const target: ClusterTarget = {
     ...placement,
+    ...(days > 0 && { retentionPolicy: days + "d" }),
+    ...(retained?.logins.length && { retainedLogins: retained.logins }),
     slots,
     instances,
     operatorNamespace,
@@ -214,5 +232,7 @@ export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, 
     networkPolicy,
     scheduledBackup,
     secretIntents,
+    archiveStoreIntent: target.assignedStore ? { name: target.assignedStore, namespace: target.namespace,
+      prefix: parameters.assignedBackupPrefix, credentialSecret: archiveSecret, retentionPolicy: target.retentionPolicy } : undefined,
   };
 }

@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
 import {
-  ConditionalWriteConflict, createGatekeeperService, planBackupTrigger, planRetirement, planScheduleSuspend,
-  planScratchTeardown, type GatekeeperPorts, type TargetExecutionContext,
+  ConditionalWriteConflict, createGatekeeperService, planBackupTrigger, planHibernation, planMerge,
+  planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
+  planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
 } from "@sentropic/opendb-cloudnative/platform";
 import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
@@ -23,7 +24,8 @@ function memoryKube() {
   const kubeRead: GatekeeperPorts["kubeRead"] = {
     secretMetadata, observe: vi.fn(async r => observations.get(key(r))!),
     list: vi.fn(async q => [...observations.values()].filter(o =>
-      o.ref.kind === q.kind && o.ref.namespace === q.namespace && o.clusterName === q.labels["cnpg.io/cluster"])),
+      o.ref.kind === q.kind && o.ref.namespace === q.namespace && o.clusterName === q.labels["cnpg.io/cluster"] &&
+      (!q.labels["cnpg.io/podRole"] || o.labels?.["cnpg.io/podRole"] === q.labels["cnpg.io/podRole"]))),
   };
   const apply = vi.fn(async ({ object, expected }: ConditionalObjectChange): Promise<WriteResult> => {
     const id = key({ ...object.metadata, kind: object.kind });
@@ -66,10 +68,64 @@ it("validates and plans offline, then checks named Secret revisions before the f
   expect(result).toMatchObject({ outcome: "applied", operationId: context.operationId, stepId: "apply-target", planDigest: plan.planDigest });
   expect(secretMetadata.mock.calls.map(([ref]) => ref)).toEqual(context.expectedSecrets.map(({ kind, namespace, name }) => ({ kind, namespace, name })));
   expect(secretMetadata.mock.invocationCallOrder.at(-1)!).toBeLessThan(apply.mock.invocationCallOrder[0]!);
-  expect(apply.mock.calls.map(([change]) => change)).toEqual(plan.changes);
+  const stamped = plan.changes.map((c) => ({
+    ...c,
+    object: {
+      ...c.object,
+      metadata: {
+        ...c.object.metadata,
+        labels: { ...c.object.metadata.labels, "opendb.io/owner": plan.requestDigest.slice(0, 32) },
+        annotations: { ...c.object.metadata.annotations, "opendb.io/plan-digest": plan.planDigest },
+      },
+    },
+  }));
+  expect(apply.mock.calls.map(([change]) => change)).toEqual(stamped);
   expect(result.writes?.map(w => w.ref.kind)).toEqual(["NetworkPolicy", "Cluster", "Database", "ScheduledBackup"]);
   expect(result.metadataHashes).toHaveLength(plan.changes.length);
   expect(result.metadataHashes.every(s => /^[a-f0-9]{64}$/.test(s))).toBe(true);
+  expect((await service.applyTarget(plan, context)).outcome).toBe("refused");
+});
+it("reconciles a partial apply on retry when already-created objects match the owner label and plan digest", async () => {
+  const { service, plan, context, objects, observations, apply } = memoryKube();
+  let callCount = 0;
+  apply.mockImplementation(async ({ object, expected }: ConditionalObjectChange): Promise<WriteResult> => {
+    callCount++;
+    const ref = { kind: object.kind, namespace: object.metadata.namespace, name: object.metadata.name };
+    const id = key(ref);
+    if (expected !== "absent" || objects.has(id)) throw new ConditionalWriteConflict();
+    if (callCount === 3) throw new Error("transient kube API timeout");
+    const created = { uid: "uid-" + object.metadata.name, resourceVersion: "1" };
+    objects.set(id, created);
+    observations.set(id, {
+      ref,
+      ...created,
+      conditions: [],
+      labels: object.metadata.labels,
+      annotations: object.metadata.annotations ?? null,
+    });
+    return { ...created, disposition: "applied" };
+  });
+  const first = await service.applyTarget(plan, context);
+  expect(first.outcome).toBe("partial");
+  expect(first.writes?.map((w) => w.ref.kind)).toEqual(["NetworkPolicy", "Cluster"]);
+  const retry = await service.applyTarget(plan, context);
+  expect(retry.outcome).toBe("applied");
+  expect(retry.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
+    ["NetworkPolicy", "unchanged"],
+    ["Cluster", "unchanged"],
+    ["Database", "applied"],
+    ["ScheduledBackup", "applied"],
+  ]);
+  // A foreign object without the matching plan-digest annotation is refused.
+  const firstRef = {
+    kind: plan.changes[0]!.object.kind,
+    namespace: plan.changes[0]!.object.metadata.namespace,
+    name: plan.changes[0]!.object.metadata.name,
+  };
+  observations.set(key(firstRef), {
+    ...observations.get(key(firstRef))!,
+    annotations: { "opendb.io/plan-digest": "0".repeat(64) },
+  });
   expect((await service.applyTarget(plan, context)).outcome).toBe("refused");
 });
 it.each(["scope", "digest", "manifest", "secret-name", "secret-version", "secret-uid", "missing"])(
@@ -102,18 +158,33 @@ it("stops at pending and failed writes and exposes only safe references and revi
   apply.mockResolvedValue({ ...version, disposition: "unchanged" });
   expect((await service.applyTarget(plan, context)).outcome).toBe("unchanged");
 });
-it("renders just one CNPG six-field physical schedule at the shortest pool cadence", () => {
+it("renders just one CNPG six-field physical schedule with immediate=true and pitrDays retention", () => {
   const { service } = memoryKube();
   for (const [cadence, schedule] of [["hourly", "0 0 * * * *"], ["daily", "0 0 0 * * *"], ["weekly", "0 0 0 * * 0"]] as const) {
-    const r = request();
-    r.backup.schedule = cadence;
-    const result = service.plan([r, { ...request(), name: "maps", backup: { ...r.backup, schedule: "weekly" } }],
+    const r = { ...request(), backup: { ...request().backup, schedule: cadence, pitrDays: 7 } };
+    const result = service.plan([r, { ...request(), name: "maps", backup: { ...r.backup, schedule: "weekly", pitrDays: 3 } }],
       policy("same-tenant-pool"), quota());
     expect(result.scheduledBackup).toMatchObject({ kind: "ScheduledBackup", spec: {
-      cluster: { name: result.target.name }, schedule, method: "plugin", pluginConfiguration: { name: "barman-cloud.cloudnative-pg.io" },
+      cluster: { name: result.target.name }, schedule, immediate: true, suspend: false, method: "plugin",
+      pluginConfiguration: { name: "barman-cloud.cloudnative-pg.io" },
     } });
+    expect(result.cluster.spec.backup).toEqual({ retentionPolicy: "7d" });
+    expect(result.archiveStoreIntent?.retentionPolicy).toBe("7d");
     expect(result.changes.filter(c => c.object.kind === "ScheduledBackup")).toHaveLength(1);
   }
+  const [, store] = renderBackupFixtures(policy().namespacePolicy, {
+    parameterName: "opendb-cnpg-policy",
+    credentialSecret: "archive-auth",
+    retentionPolicy: "7d",
+  });
+  expect(store?.spec?.retentionPolicy).toBe("7d");
+  expect(() =>
+    renderBackupFixtures(policy().namespacePolicy, {
+      parameterName: "opendb-cnpg-policy",
+      credentialSecret: "archive-auth",
+      retentionPolicy: "0d",
+    }),
+  ).toThrow(/retention/);
   const p = policy("cross-tenant-pool");
   expect(service.plan(request(), p, quota(p.namespacePolicy.namespace)).scheduledBackup).toBeUndefined();
 });
@@ -140,12 +211,19 @@ it("projects Cluster readiness, WAL, successful backup, recovery point, schedule
     { ref: { ...ref, kind: "Backup", name: "good" }, ...version, conditions: [], clusterName: ref.name, phase: "completed", stoppedAt: time },
     { ref: { ...ref, kind: "Backup", name: "bad" }, ...version, conditions: [], clusterName: ref.name, phase: "failed", stoppedAt: "2026-06-21T03:00:00Z" },
     { ref: { ...ref, kind: "ScheduledBackup" }, ...version, conditions: [], clusterName: ref.name, suspended: true },
-    { ref: { ...ref, kind: "Pod", name: "geo-1" }, ...version, conditions: [{ type: "Ready", status: "True" }], clusterName: ref.name },
+    { ref: { ...ref, kind: "Pod", name: "geo-1" }, ...version, conditions: [{ type: "Ready", status: "True" }], clusterName: ref.name, labels: { "cnpg.io/podRole": "instance" } },
+    { ref: { ...ref, kind: "Pod", name: "geo-1-initdb-xyz" }, ...version, conditions: [{ type: "Ready", status: "False" }], clusterName: ref.name, labels: { "job-name": "geo-1-initdb" } },
   ];
   for (const row of rows) observations.set(key(row.ref), row);
   const result = await service.readClusterStatus(ref);
   expect(result.observation).toMatchObject({ ready: true, archiveHealthy: false, lastSuccessfulBackup: time, earliestRecoveryTime: time,
     schedules: [{ suspended: true }], instances: [{ ready: true }] });
+  expect(result.observation?.instances).toHaveLength(1);
+  expect(kubeRead.list).toHaveBeenCalledWith({
+    kind: "Pod",
+    namespace,
+    labels: { "cnpg.io/cluster": ref.name, "cnpg.io/podRole": "instance" },
+  });
   expect(result.execution.outcome).toBe("observed");
   expect(JSON.stringify(result)).not.toContain("CREDENTIAL_CANARY");
   expect(kubeRead.list).toHaveBeenCalledTimes(3);
@@ -181,26 +259,298 @@ it("triggers only an assigned physical archive and applies suspend/resume at the
     expect((await service.applyLifecycle(action, op)).outcome).toBe("refused");
   }
 });
-it.each(["scratch", "retire"])("orphan-deletes only approved revisions with %s evidence and retains PVCs", async purpose => {
+it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
   const { service, context, objects, remove } = memoryKube();
   const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
   const db = { ref: { kind: "Database", namespace, name: "maps" }, expected: version };
+  const backup = { ref: { kind: "Backup", namespace, name: "geo-001" }, expected: version };
+  const schedule = { ref: { kind: "ScheduledBackup", namespace, name: "geo" }, expected: version };
+  const netpol = { ref: { kind: "NetworkPolicy", namespace, name: "geo-ingress" }, expected: version };
   const pvc = { ref: { kind: "PersistentVolumeClaim", namespace, name: "geo-1" }, expected: version };
   const build = (approvedObjects: typeof db[], evidence: string) => purpose === "scratch"
     ? planScratchTeardown({ cluster, approvedObjects, drillEvidenceHash: evidence })
     : planRetirement({ cluster, approvedObjects, acceptanceEvidenceHash: evidence });
   const evidence = "a".repeat(64);
-  for (const target of [db, cluster, pvc]) objects.set(key(target.ref), version);
+  for (const target of [netpol, cluster, db, backup, schedule, pvc]) objects.set(key(target.ref), version);
   expect(() => build([db, cluster], "")).toThrow();
   expect(() => build([db], evidence)).toThrow();
   expect(() => build([cluster, pvc], evidence)).toThrow();
   expect(() => build([cluster, { ...db, ref: { ...db.ref, namespace: "other" } }], evidence)).toThrow();
-  const action = build([db, cluster], evidence);
+  // Pass objects in reverse order; teardown must sort: ScheduledBackup, Backup, Database, Cluster, NetworkPolicy.
+  const action = build([netpol, cluster, db, backup, schedule], evidence);
+  expect(action.steps.map(s => s.verb === "delete" && s.change.ref.kind)).toEqual([
+    "ScheduledBackup", "Backup", "Database", "Cluster", "NetworkPolicy",
+  ]);
   const op = { ...context, planDigest: action.planDigest };
   expect((await service.applyLifecycle(action, { ...op, planDigest: "unapproved" })).outcome).toBe("refused");
   expect(remove).not.toHaveBeenCalled();
   expect((await service.applyLifecycle(action, op)).outcome).toBe("applied");
-  expect(remove.mock.calls.map(([s]) => s)).toEqual([db, cluster].map(t => ({ ...t, propagationPolicy: "Orphan" })));
+  expect(remove.mock.calls.map(([s]) => s)).toEqual([schedule, backup, db, cluster, netpol].map(t => ({ ...t, propagationPolicy: "Orphan" })));
   expect(objects.has(key(pvc.ref))).toBe(true);
   expect((await service.applyLifecycle(action, op)).outcome).toBe("refused");
+});
+
+it("plans PITR recovery to an isolated scratch namespace with a separate read-only identity", () => {
+  const { plan } = memoryKube();
+  const sourcePolicy = policy().namespacePolicy;
+  const scratch = {
+    namespace: "geo-scratch",
+    maxStorage: "16Gi",
+    maxInstances: 1,
+    requirePhysicalBackup: false,
+    credentialSecret: "restore-auth",
+    recovery: { store: "geo-store", prefix: sourcePolicy.assignedBackupPrefix! },
+  };
+  const recovery = planRecovery({
+    source: plan.target,
+    sourcePolicy,
+    scratch,
+    name: "geo-pitr-01",
+    targetTime: "2026-11-28T20:52:57.377790Z",
+    parameterName: "opendb-cnpg-policy",
+    endpointURL: "http://10.43.0.9:9000",
+    pathStyle: true,
+  });
+  expect(recovery.action).toBe("pitr-recovery");
+  expect(recovery.secretIntents).toEqual([{ namespace: "geo-scratch", name: "restore-auth", role: "restore-read-only" }]);
+  expect(recovery.cluster).toMatchObject({
+    metadata: { name: "geo-pitr-01", namespace: "geo-scratch" },
+    spec: {
+      instances: 1,
+      enableSuperuserAccess: false,
+      bootstrap: { recovery: { source: plan.target.name, recoveryTarget: { targetTime: "2026-11-28T20:52:57.377790Z" } } },
+      externalClusters: [{ name: plan.target.name, plugin: { name: "barman-cloud.cloudnative-pg.io", parameters: { barmanObjectName: "geo-store" } } }],
+    },
+  });
+  expect(recovery.cluster.spec).not.toHaveProperty("backup");
+  expect(recovery.cluster.spec).not.toHaveProperty("plugins");
+  expect(recovery.networkPolicy.spec.ingress).toHaveLength(1);
+  for (const invalid of [
+    { targetTime: "2026-11-28" },
+    { targetTime: "2026-11-31T20:52:57Z" },
+    { scratch: { ...scratch, namespace: sourcePolicy.namespace } },
+    { scratch: { ...scratch, credentialSecret: sourcePolicy.credentialSecret } },
+    { scratch: { ...scratch, requirePhysicalBackup: true } },
+    { scratch: { ...scratch, recovery: { store: "geo-store", prefix: "s3://foreign/prefix" } } },
+    { scratch: { ...scratch, maxStorage: "1Gi" } },
+  ]) {
+    expect(() =>
+      planRecovery({
+        source: plan.target,
+        sourcePolicy,
+        scratch,
+        name: "geo-pitr-01",
+        targetTime: "2026-11-28T20:52:57Z",
+        parameterName: "opendb-cnpg-policy",
+        ...invalid,
+      }),
+    ).toThrow(/PITR/);
+  }
+});
+
+it("fences and unfences app writer roles and patches Cluster hibernation annotations", () => {
+  const observed: SafeObservation = {
+    ref: { kind: "Cluster", namespace, name: "geo-pool" },
+    ...version,
+    conditions: [],
+    annotations: null,
+    managedRoles: [
+      { name: "app_geo", connectionLimit: undefined },
+      { name: "app_geo_ops" },
+      { name: "app_maps", connectionLimit: 25 },
+    ],
+  };
+  const writers = [
+    { name: "app_geo", connectionLimit: undefined },
+    { name: "app_maps", connectionLimit: 25 },
+  ];
+  const fenced = planRoleFence(observed, writers, true);
+  expect(fenced.action).toBe("role-fence");
+  expect(fenced.steps[0]).toMatchObject({
+    verb: "patch",
+    change: {
+      ref: observed.ref,
+      patch: [
+        { op: "test", path: "/metadata/uid", value: version.uid },
+        { op: "test", path: "/metadata/resourceVersion", value: version.resourceVersion },
+        { op: "test", path: "/spec/managed/roles/0/name", value: "app_geo" },
+        { op: "add", path: "/spec/managed/roles/0/connectionLimit", value: 0 },
+        { op: "test", path: "/spec/managed/roles/2/name", value: "app_maps" },
+        { op: "add", path: "/spec/managed/roles/2/connectionLimit", value: 0 },
+      ],
+    },
+  });
+  const afterFence: SafeObservation = {
+    ...observed,
+    managedRoles: [
+      { name: "app_geo", connectionLimit: 0 },
+      { name: "app_geo_ops" },
+      { name: "app_maps", connectionLimit: 0 },
+    ],
+  };
+  const unfenced = planRoleFence(afterFence, writers, false);
+  expect(unfenced.action).toBe("role-unfence");
+  expect(unfenced.steps[0]).toMatchObject({
+    verb: "patch",
+    change: {
+      patch: expect.arrayContaining([
+        { op: "remove", path: "/spec/managed/roles/0/connectionLimit" },
+        { op: "add", path: "/spec/managed/roles/2/connectionLimit", value: 25 },
+      ]),
+    },
+  });
+  expect(() => planRoleFence(observed, [{ name: "app_geo_ops" }], true)).toThrow();
+  expect(() => planRoleFence(observed, [{ name: "missing" }], true)).toThrow();
+  expect(() => planRoleFence(observed, writers, false)).toThrow();
+
+  const hibernateFromNull = planHibernation(observed, true);
+  expect(hibernateFromNull.action).toBe("hibernate");
+  expect(hibernateFromNull.steps[0]).toMatchObject({
+    verb: "patch",
+    change: {
+      patch: expect.arrayContaining([
+        { op: "add", path: "/metadata/annotations", value: { "cnpg.io/hibernation": "on" } },
+      ]),
+    },
+  });
+  const resumeFromMap = planHibernation({ ...observed, annotations: { "cnpg.io/hibernation": "on" } }, false);
+  expect(resumeFromMap.action).toBe("resume");
+  expect(resumeFromMap.steps[0]).toMatchObject({
+    verb: "patch",
+    change: {
+      patch: expect.arrayContaining([
+        { op: "add", path: "/metadata/annotations/cnpg.io~1hibernation", value: "off" },
+      ]),
+    },
+  });
+  expect(() => planHibernation({ ...observed, annotations: undefined }, true)).toThrow(/annotations/);
+});
+
+it("plans pool split, merge and pooled app restore targets with routing and revision preconditions", async () => {
+  const { service, context, objects } = memoryKube();
+  const poolPolicy = policy("same-tenant-pool");
+  const first = request();
+  const second = { ...request(), app: "maps-api", name: "maps" };
+  const initialPool = service.plan([first, second], poolPolicy, quota());
+  const firstSlot = initialPool.target.slots.find((s) => s.request.name === "geo")!;
+  const secondSlot = initialPool.target.slots.find((s) => s.request.name === "maps")!;
+  const poolUsage = {
+    ...quota(),
+    used: { ...initialPool.required, pods: initialPool.target.instances + 2 },
+  };
+  const receipt = {
+    tenant: first.tenant,
+    environment: first.environment,
+    app: first.app,
+    name: first.name,
+    cluster: { namespace, name: initialPool.target.name },
+    database: firstSlot.database,
+    owner: firstSlot.owner,
+    receiptDigest: "a".repeat(64),
+  };
+
+  // 1. Split first app out of the pool to a fresh dedicated target.
+  const split = planSplit({
+    moveId: "split-geo-01",
+    request: { ...first, placement: "dedicated" },
+    existingRequests: [first, second],
+    policy: policy("dedicated"),
+    sourcePolicy: poolPolicy,
+    quota: poolUsage,
+    activeRoutingReceipt: receipt,
+  });
+  expect(split.target.placement).toBe("dedicated");
+  expect(split.remainingSlots.map((s) => s.name)).toEqual([secondSlot.name]);
+  expect(() =>
+    planSplit({
+      moveId: "split-geo-01",
+      request: first,
+      existingRequests: [first, second],
+      policy: policy("dedicated"),
+      sourcePolicy: poolPolicy,
+      quota: poolUsage,
+      activeRoutingReceipt: { ...receipt, database: "wrong_db" },
+    }),
+  ).toThrow(/routing receipt/);
+
+  // 2. Merge a third app into the existing pool with revision checks on NetworkPolicy, Cluster and ScheduledBackup.
+  const third = { ...request(), app: "Elevation", name: "dem", access: first.access };
+  third.app = "dem-api";
+  const revisions = {
+    networkPolicy: { uid: "np-1", resourceVersion: "10" },
+    cluster: { uid: "cl-1", resourceVersion: "11" },
+    scheduledBackup: { uid: "sb-1", resourceVersion: "12" },
+  };
+  const merge = planMerge({
+    moveId: "merge-dem-01",
+    request: third,
+    existingRequests: [first, second],
+    revisions,
+    policy: poolPolicy,
+    quota: poolUsage,
+    activeRoutingReceipt: {
+      tenant: third.tenant,
+      environment: third.environment,
+      app: third.app,
+      name: third.name,
+      cluster: { namespace, name: "pg-legacy-dem" },
+      database: "dem",
+      owner: "dem",
+      receiptDigest: "b".repeat(64),
+    },
+    moveSource: { state: "external" },
+  });
+  expect(merge.changes.map((c) => [c.object.kind, c.expected])).toEqual([
+    ["NetworkPolicy", revisions.networkPolicy],
+    ["Cluster", revisions.cluster],
+    ["Database", "absent"],
+    ["ScheduledBackup", revisions.scheduledBackup],
+  ]);
+
+  // 3. Pooled app restore target: clean replacement slot in-pool with retained-slot pg_hba denial, plus dedicated mode.
+  const replaced = planPooledAppRestoreTarget({
+    moveId: "restore-geo-01",
+    request: first,
+    existingRequests: [first, second],
+    policy: poolPolicy,
+    quota: poolUsage,
+    activeRoutingReceipt: receipt,
+    replacementId: "slot-v2",
+    revisions,
+  });
+  expect(replaced.targetMode).toBe("pool-slot");
+  expect(replaced.replacementSlot.request).toEqual(first);
+  expect(replaced.replacementSlot.database).not.toBe(firstSlot.database);
+  expect(replaced.replacementSlot.owner).not.toBe(firstSlot.owner);
+  expect(replaced.cluster.spec.postgresql.pg_hba.slice(0, 3)).toEqual([
+    `host ${firstSlot.database} ${firstSlot.owner} all reject`,
+    `host ${firstSlot.database} ${firstSlot.owner}_ro all reject`,
+    `host ${firstSlot.database} ${firstSlot.owner}_ops all reject`,
+  ]);
+  expect(replaced.refusalProbes).toContainEqual({ database: firstSlot.database, role: firstSlot.owner });
+  expect(replaced.refusalProbes).toContainEqual({ database: firstSlot.database, role: replaced.replacementSlot.owner });
+  // Ensure gatekeeper.applyTarget validates the computed planDigest of a pool delta plan.
+  const mergeSecrets = merge.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
+  for (const s of mergeSecrets) objects.set(key(s), version);
+  expect(
+    (
+      await service.applyTarget(merge, {
+        ...context,
+        planDigest: "0".repeat(64),
+        expectedSecrets: mergeSecrets,
+      })
+    ).outcome,
+  ).toBe("refused");
+
+  const dedicatedRestore = planPooledAppRestoreTarget({
+    moveId: "restore-geo-dedicated",
+    request: first,
+    existingRequests: [first, second],
+    policy: poolPolicy,
+    quota: poolUsage,
+    activeRoutingReceipt: receipt,
+    targetMode: "dedicated",
+  });
+  expect(dedicatedRestore.targetMode).toBe("dedicated");
+  expect(dedicatedRestore.target.placement).toBe("dedicated");
 });

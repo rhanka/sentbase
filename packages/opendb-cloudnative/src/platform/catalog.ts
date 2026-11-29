@@ -23,8 +23,9 @@ function standardFamily(pin: ImagePin) {
   return !pin.repository.endsWith("/postgresql") ||
     (pin.admission === "standard-python-free" && /^(16|17)-standard-/.test(pin.tag));
 }
-export function approvedJobDigests(ledger: readonly ImagePin[], scope: "platform" | "lab") {
+export function approvedJobDigests(ledger: readonly ImagePin[], scope: "platform" | "lab", actor: "tenant" | "operator" = "tenant") {
   return [...new Set(ledger.filter(pin => eligible(ledger, pin, scope) && standardFamily(pin) &&
+    (actor === "operator" || !ledger.some(p => p.digest === pin.digest && p.admission === "d4-admitted-python")) &&
     ledger.filter(other => other.repository === pin.repository && other.tag === pin.tag).length === 1)
     .map(pin => pin.digest))].sort();
 }

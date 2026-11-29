@@ -1,7 +1,7 @@
 import { digest, namedRef, outcome } from "../contracts/outcome.js";
 import { ConditionalWriteConflict } from "../contracts/ports.js";
 import type {
-  ExecutionOutcome, ExpectedSecretRef, KubeReadPort, KubeWritePort, NamedRef, Operation,
+  ConditionalObjectChange, ExecutionOutcome, ExpectedSecretRef, KubeReadPort, KubeWritePort, NamedRef, Operation,
   ScopedCallerContext, UidAndVersion, WriteResult,
 } from "../contracts/ports.js";
 import { validateDatabaseRequest } from "../contracts/request.js";
@@ -82,7 +82,25 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
           return outcome(op, "apply-target", "failed");
         }
       }
-      return execute(kubeWrite, changes.map(change => ({ verb: "apply", change })), op, "apply-target");
+      // Stamp after validating the digest: a digest cannot include its own annotation.
+      const owner = requestDigest.slice(0, 32);
+      async function apply(change: ConditionalObjectChange): Promise<WriteResult> {
+        const { object } = change;
+        object.metadata.labels = { ...object.metadata.labels, "opendb.io/owner": owner };
+        object.metadata.annotations = { ...object.metadata.annotations, "opendb.io/plan-digest": planDigest };
+        try {
+          return await kubeWrite.apply(change);
+        } catch (error) {
+          if (!(error instanceof ConditionalWriteConflict) || change.expected !== "absent") throw error;
+          const { kind, metadata: { namespace, name } } = object;
+          const live = await kubeRead.observe({ kind, namespace, name });
+          if (!live || live.ref.kind !== kind || live.ref.namespace !== namespace || live.ref.name !== name ||
+              !live.uid || !live.resourceVersion || live.labels?.["opendb.io/owner"] !== owner ||
+              live.annotations?.["opendb.io/plan-digest"] !== planDigest) throw error;
+          return { uid: live.uid, resourceVersion: live.resourceVersion, disposition: "unchanged" };
+        }
+      }
+      return execute({ ...kubeWrite, apply }, changes.map(change => ({ verb: "apply", change })), op, "apply-target");
     },
     async applyLifecycle(input: LifecyclePlan, context: Operation & ScopedCallerContext): Promise<ExecutionOutcome> {
       const { action, steps, planDigest, evidenceHash } = structuredClone(input);
