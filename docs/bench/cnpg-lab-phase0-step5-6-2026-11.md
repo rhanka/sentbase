@@ -79,3 +79,17 @@ The rerun used 134 GB free, K3s v1.34.13, CNPG 1.30.2 with the operator only, an
 Every move recorded zero active writers and zero prepared transactions on the fenced role (`max_prepared_transactions = 0`), identical C locale on both sides, and the DB-owner `search_path=public` setting read back on a fresh connection. The post-switch row is carried by the rollback (inserted-tuple counter 8,329 → 8,331). The deliberately broken seal was refused (`Broken source seal refused`). The retained-slot probe observed an HBA refusal for `moving`. The rule at the time still allowed `moving_ops`. Unit coverage of the current rule set includes the owner and its login members.
 
 Teardown left zero lab containers. The default kubeconfig SHA-256 stayed `58269e98…`. The completed PG17 split ran its negative branch before switching routes. That branch sent SIGTERM to the data restore blocked on the table lock, required a nonzero exit and zero loaded rows, refused a retry on the partial scratch and rejected a changed target row. The run verifies interruption while COPY was blocked. It provides no timing evidence for interruption after rows have started loading.
+
+## Addendum — live revalidation after the review fixes (2026-11-29, 00:47–01:14 UTC)
+
+Run from branch `feat/opendb-cloudnative-package` at `8f8b7d5`, K3s v1.34.13, CNPG 1.30.2 operator only. The lab imports the package build output; a stale `dist/` from the first scaffold round made the first attempt fail at import (`guardKubectlCommand` missing) before any cluster was created. The package was rebuilt with `tsc` and the run repeated.
+
+| Move | Freeze to switch (ms) | Restore (ms) | Seal unchanged during freeze | Restored digest = source |
+|---|---:|---:|---|---|
+| Split | 26,941 | 563 | yes | yes |
+| Rollback after a post-switch write | 32,083 | 578 | yes | yes |
+| Merge | 22,272 | 2,705 | yes | yes |
+
+The seal now uses refreshed user-table mutation sums, sequence state, a catalog DDL digest and writer checks across every login member of the owner. The content comparison discovers relations and streams ordered per-row hashes. This explains the longer freeze windows compared with the earlier run (3–8 s): the cost is in the comparison, not in the restore. Rollback reported marker 1 on the new target and 0 on the retained slot. The deliberately broken seal was refused. Teardown left zero lab containers. The default kubeconfig SHA-256 stayed `58269e98…`.
+
+Not covered by this run: the PG16 legacy migrations (Alpine, PostGIS) with the new seal and the new `filterToc`, and an explicit runtime assertion of the non-root UID inside the move client pod. Both remain `unverified` live after the fixes; the unit tests cover the rendered security context and the TOC filter.
