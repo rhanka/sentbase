@@ -25,7 +25,7 @@ function lastDeclaredScope() {
   if (!match) throw Error(`BRANCH.md missing and SCOPE_RANGE is not a range: ${range}`);
   const head = match[3] || 'HEAD';
   const base = match[2] === '...' ? git('merge-base', match[1] || 'HEAD', head).trim() : match[1];
-  const deleted = git('log', '--format=%H', '--diff-filter=D', '-1', `${base}..${head}`, '--', 'BRANCH.md').trim();
+  const deleted = git('log', '--full-history', '--format=%H', '--diff-filter=D', '-1', `${base}..${head}`, '--', 'BRANCH.md').trim();
   if (!deleted) throw Error('BRANCH.md missing: this branch declares no scope');
   const changed = git('show', '--name-only', '--format=', deleted).split('\n').filter(Boolean);
   if (changed.length !== 1 || changed[0] !== 'BRANCH.md') {
