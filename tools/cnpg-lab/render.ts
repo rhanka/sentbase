@@ -1,3 +1,5 @@
+import { admittedImage } from "@sentropic/opendb-cloudnative/platform";
+import { buildPgHbaRules } from "@sentropic/opendb-cloudnative/tenant";
 import { isIPv4 } from "node:net";
 import { pathToFileURL } from "node:url";
 import { context, fail, pins, type Pins } from "./common.js";
@@ -8,19 +10,7 @@ const apiVersion = "postgresql.cnpg.io/v1";
 export const tenants = ["a", "b"] as const;
 
 export function imageRef(p: Pins, repository: string, tag: string) {
-  const pin = p.images.find((i) => i.repository === repository && i.tag === tag);
-  if (!pin) throw new Error("Image pin missing for " + repository + ":" + tag);
-  if (
-    !["standard-python-free", "d4-admitted-python"].includes(pin.admission) ||
-    p.images.some((other) => other.digest === pin.digest && other.admission === "not-admitted")
-  )
-    throw new Error("Image digest is not admitted: " + pin.digest);
-  if (
-    repository === "ghcr.io/cloudnative-pg/postgresql" &&
-    (pin.admission !== "standard-python-free" || !/^(16|17)-standard-/.test(tag))
-  )
-    throw new Error("Plain PostgreSQL requires a standard Python-free operand");
-  return repository + ":" + tag + "@" + pin.digest;
+  return admittedImage(p.images, repository, tag);
 }
 
 export function render(p: Pins, name: Placement, apiService: string, apiEndpoint: string) {
@@ -122,10 +112,7 @@ export function render(p: Pins, name: Placement, apiService: string, apiEndpoint
           })),
         },
         postgresql: {
-          pg_hba: tenants.flatMap((t) => [
-            "hostssl db_" + t + " role_" + t + " all scram-sha-256",
-            "host all role_" + t + " all reject",
-          ]),
+          pg_hba: buildPgHbaRules(tenants.map((t) => ({ database: "db_" + t, role: "role_" + t }))).rules,
         },
       }),
     },

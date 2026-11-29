@@ -1,6 +1,6 @@
 # CNPG phase 0 lab, step 2
 
-On 2026-11-28, all three single-instance clusters reached Ready. Both pooled roles connected to their own database and received a PostgreSQL HBA rejection on the other. The dedicated primary remained on its worker through a 120-second drain.
+On 2026-11-28, all three single-instance clusters reached Ready. Both pooled roles connected to their own database and received a PostgreSQL HBA rejection on the other. The dedicated primary remained on its worker through a 120-second drain. The network-policy port and label checks, PostGIS queries and drain were interactive checks in this run.
 
 ## Target and operator
 
@@ -12,7 +12,7 @@ The verified k3d v5.9.0 binary listed both create switches. Creation used `--kub
 | k3d-opendb-cnpg-lab-agent-0 | 172.22.0.4 | Ready, worker | PostGIS, operator |
 | k3d-opendb-cnpg-lab-agent-1 | 172.22.0.3 | Ready, worker | Dedicated |
 
-All nodes ran K3s `v1.32.13+k3s1`. Initial status counted zero PVCs. The CNPG v1.30.2 manifest matched SHA-256 `ea4cc355b394e10661d30c6b409cefb19029dd973bccb76b1ed8c789985bc68c` before server-side apply. All 11 CNPG CRDs reached Established and the operator Deployment reached Available. The running image index resolved to the pinned linux/amd64 manifest `7172ea6acc90…`. Only bundled metrics-server was enabled. The manager requested **100m CPU / 100Mi**, with limits of **100m / 200Mi**. Metrics-server samples were **17m / 16Mi** after installation and **44m / 27Mi** with three Ready clusters.
+All nodes ran K3s `v1.32.13+k3s1`. Initial status counted zero PVCs. The CNPG v1.30.2 manifest matched SHA-256 `ea4cc355b394e10661d30c6b409cefb19029dd973bccb76b1ed8c789985bc68c` before server-side apply. All 11 CNPG CRDs reached Established and the operator Deployment reached Available. The running image index resolved to the pinned linux/amd64 manifest `7172ea6acc90…`. The run sampled the bundled metrics-server. The current create arguments also enable CoreDNS. The manager requested **100m CPU / 100Mi**, with limits of **100m / 200Mi**. Metrics-server samples were **17m / 16Mi** after installation and **44m / 27Mi** with three Ready clusters.
 
 ## Quota inputs
 
@@ -37,7 +37,7 @@ Under default-deny ingress and egress, allowing only operator TCP 5432 produced 
 
 PostGIS bootstrap ran `CREATE EXTENSION IF NOT EXISTS postgis` in `app`. The SQL function `postgis_full_version()` returned PostGIS **3.4.3 e365945**, PGSQL 160, GEOS 3.9.0 and PROJ 7.2.1.
 
-Both Database objects reported `applied=true`. The pinned Python-free `postgres:17-alpine` client used TLS and two read-only Secret projections. Each password file measured 0600. Positive queries checked both `current_user` and `current_database()`. Negative probes required the server's explicit HBA rejection. Live HBA rules 6–9 put each role's TLS/SCRAM allow before its all-database reject and ahead of CNPG's rule 10 fallback. [Login probe](../../tools/cnpg-lab/pool-probe.ts)
+Both Database objects reported `applied=true`. The pinned Python-free `postgres:17-alpine` client used TLS and two read-only Secret projections. Each root-owned projected password file measured 0600 in that client. The current probe stages one credential per non-root Job. Positive queries checked both `current_user` and `current_database()`. Negative probes required the server's explicit HBA rejection. Live HBA rules 6–9 put each role's TLS/SCRAM allow before its all-database reject and ahead of CNPG's rule 10 fallback. [Login probe](../../tools/cnpg-lab/pool-probe.ts)
 
 | Login | db_a | db_b |
 |---|---|---|

@@ -1,7 +1,16 @@
 import { readFile, realpath, lstat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parse } from "yaml";
-import { config, context, hash, prepare, server } from "./common.js";
+import { guardKubectlCommand } from "@sentropic/opendb-cloudnative/platform";
+import { config, context, hash, prepare, run, server } from "./common.js";
+import { liveIdentity } from "./identity.js";
+
+export async function runLabKubectl(target: string[], cmd: string[]) {
+  guardKubectlCommand(cmd);
+  await readGuard(target);
+  await liveIdentity();
+  return run("kubectl", [...target, ...cmd]);
+}
 
 export function explicitTarget(args: string[]) {
   if (

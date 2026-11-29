@@ -1,0 +1,265 @@
+import { readFile } from "node:fs/promises";
+import { parse } from "yaml";
+import { expect, it, vi } from "vitest";
+import { guardKubectlCommand, pinWorkloadImages } from "@sentropic/opendb-cloudnative/platform";
+import { admission, actors } from "../../tools/cnpg-lab/admission.js";
+import { backupFixtures } from "../../tools/cnpg-lab/backup-fixtures.js";
+import { context, guardFilesystems, name, pins } from "../../tools/cnpg-lab/common.js";
+import { explicitTarget, runLabKubectl } from "../../tools/cnpg-lab/guard.js";
+import { removeLabResources, runLabel, validateMembers } from "../../tools/cnpg-lab/identity.js";
+import { withDefaultConfigStamp } from "../../tools/cnpg-lab/k3d.js";
+import { prepareRelease } from "../../tools/cnpg-lab/install.js";
+import { renderMoveClient } from "../../tools/cnpg-lab/move-fixtures.js";
+
+it.each(["warn", "deny"] as const)(
+  "renders the lab %s writer, source, parameter and job policies",
+  async (stage) => {
+    const { items } = admission(await pins(), stage);
+    const policies = items.filter((i) => i.kind === "ValidatingAdmissionPolicy");
+    expect(policies).toHaveLength(2);
+    for (const item of policies)
+      expect(items).toContainEqual(
+        expect.objectContaining({
+          kind: "ValidatingAdmissionPolicyBinding",
+          metadata: item.metadata,
+          spec: expect.objectContaining({
+            policyName: item.metadata.name,
+            validationActions: [stage === "warn" ? "Warn" : "Deny", "Audit"],
+          }),
+        }),
+      );
+    const [writer, shape] = policies;
+    expect(writer?.spec).toMatchObject({
+      failurePolicy: "Fail",
+      matchConstraints: {
+        resourceRules: [
+          { apiGroups: ["postgresql.cnpg.io"] },
+          { apiGroups: [""], resources: ["configmaps"] },
+          { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"] },
+        ],
+      },
+      matchConditions: [{ expression: expect.stringContaining("cnpg-lab-policy") }],
+      validations: expect.arrayContaining([
+        expect.objectContaining({ expression: expect.stringContaining(actors.gatekeeper) }),
+      ]),
+    });
+    expect(items).toContainEqual(
+      expect.objectContaining({
+        kind: "ValidatingAdmissionPolicyBinding",
+        metadata: shape?.metadata,
+        spec: expect.objectContaining({
+          paramRef: { name: "cnpg-lab-policy", parameterNotFoundAction: "Deny" },
+        }),
+      }),
+    );
+    expect(JSON.stringify(shape?.spec)).toContain("bootstrap.recovery.source");
+    expect(JSON.stringify(shape?.spec)).toContain("!has(object.spec.configuration.serverName)");
+    expect(JSON.stringify(shape?.spec)).toContain("variables.pod.initContainers.all");
+  },
+);
+it("renders two matching trusted stores, isolated archive/recovery credentials and both lab catalogs", async () => {
+  const p = await pins(),
+    { items } = backupFixtures(p, "10.43.0.9");
+  expect(items).toHaveLength(6);
+  expect(items.slice(0, 2)).toMatchObject([
+    { kind: "ClusterImageCatalog", metadata: { name: "lab-standard" } },
+    { kind: "ClusterImageCatalog", metadata: { name: "lab-postgis" } },
+  ]);
+  for (const [offset, ns, credential, physical] of [
+    [2, "lab-dedicated", "archive-auth", "true"],
+    [4, "lab-recovery", "restore-auth", "false"],
+  ] as const) {
+    const prefix = "s3://cnpg-lab/tenant-a";
+    expect(items[offset]).toMatchObject({
+      kind: "ConfigMap",
+      metadata: { name: "cnpg-lab-policy", namespace: ns },
+      data: { assignedStore: "tenant-a", assignedBackupPrefix: prefix, requirePhysicalBackup: physical },
+    });
+    expect(items[offset + 1]).toMatchObject({
+      kind: "ObjectStore",
+      metadata: { name: "tenant-a", namespace: ns },
+      spec: {
+        configuration: {
+          destinationPath: prefix,
+          endpointURL: "http://10.43.0.9:9000",
+          s3AddressingStyle: "path",
+          s3Credentials: {
+            accessKeyId: { name: credential, key: "accessKeyId" },
+            secretAccessKey: { name: credential, key: "secretAccessKey" },
+          },
+        },
+      },
+    });
+  }
+  expect(() => backupFixtures(p, "not-an-address")).toThrow();
+});
+it("uses a distinct, non-root job and a single projected passfile for each move role", () => {
+  for (const role of ["db_owner", "db_owner_ops", "db_owner_ro"]) {
+    const job = renderMoveClient("move-client", role, "client@sha256:" + "f".repeat(64));
+    const spec = job.spec.template.spec;
+    expect(spec.volumes.flatMap((v) => (v.secret ? [v.secret.secretName] : []))).toEqual([
+      role.replaceAll("_", "-"),
+    ]);
+    expect(spec.containers[0]!.securityContext).toMatchObject({ runAsNonRoot: true, runAsUser: 65532 });
+    expect(spec.initContainers[0]!.securityContext).toEqual(spec.containers[0]!.securityContext);
+    expect(spec.volumes.find((v) => v.emptyDir)?.emptyDir?.medium).toBe("Memory");
+  }
+});
+it.each([
+  "--server",
+  "--server=https://elsewhere",
+  "--kubeconfig",
+  "--kubeconfig=foreign",
+  "--context",
+  "--context=foreign",
+  "--token",
+  "--token=x",
+  "-s",
+  "-s=https://elsewhere",
+  "-shttps://elsewhere",
+  "-As=elsewhere",
+  "-its=elsewhere",
+])("blocks connection override %s before opening any config", async (flag) => {
+  expect(() => guardKubectlCommand(["get", "pods", flag])).toThrow(/override/);
+  await expect(runLabKubectl([], ["get", "pods", flag])).rejects.toThrow(/override/);
+});
+it("permits server-side apply and treats arguments after the exec separator as remote arguments", () => {
+  expect(() => guardKubectlCommand(["apply", "--server-side"])).not.toThrow();
+  expect(() => guardKubectlCommand(["exec", "client", "--", "psql", "-s", "--context=x"])).not.toThrow();
+  expect(() => explicitTarget([])).toThrow();
+});
+it("enforces the free-space floor independently for both filesystems", () => {
+  const floor = 50_000_000_000;
+  expect(() => guardFilesystems({ docker: floor, workspace: floor - 1 })).toThrow(/workspace/);
+  expect(() => guardFilesystems({ docker: floor - 1, workspace: floor })).toThrow(/docker/);
+  expect(() => guardFilesystems({ docker: floor, workspace: floor })).not.toThrow();
+});
+it.each([
+  "Pod",
+  "PodTemplate",
+  "Deployment",
+  "StatefulSet",
+  "ReplicaSet",
+  "DaemonSet",
+  "ReplicationController",
+  "Job",
+  "CronJob",
+  "CustomRunner",
+])("pins both container lists for %s and refuses any image missing from the ledger", async (kind) => {
+  const versions = await pins();
+  const known = "docker.io/library/postgres:17-alpine";
+  const pod = { containers: [{ image: known }], initContainers: [{ image: known }] };
+  const template = { spec: pod };
+  const object =
+    kind === "Pod"
+      ? { kind, spec: pod }
+      : kind === "PodTemplate"
+        ? { kind, template }
+        : kind === "CronJob"
+          ? { kind, spec: { jobTemplate: { spec: { template } } } }
+          : { kind, spec: { template } };
+  const pinned = pinWorkloadImages(versions.images, object);
+  expect(JSON.stringify(pinned).match(/@sha256:[a-f0-9]{64}/g)).toHaveLength(2);
+  expect(pinWorkloadImages(versions.images, pinned)).toEqual(pinned);
+  for (const list of [pod.containers, pod.initContainers]) {
+    list.push({ image: "example.test/unlisted:v1" });
+    expect(() => pinWorkloadImages(versions.images, { kind: "List", items: [object] })).toThrow(/ledger/);
+    list.pop();
+  }
+  expect(pod.containers[0]?.image).toBe(known);
+});
+it("records both catalog kinds and Barman ObjectStore metadata in the audit policy", async () => {
+  const policy = parse(await readFile(new URL("../../tools/cnpg-lab/audit.yaml", import.meta.url), "utf8"));
+  expect(policy.rules[0]).toMatchObject({
+    level: "Metadata",
+    resources: [
+      {
+        group: "postgresql.cnpg.io",
+        resources: expect.arrayContaining(["imagecatalogs", "clusterimagecatalogs"]),
+      },
+      { group: "barmancloud.cnpg.io", resources: ["objectstores"] },
+    ],
+  });
+});
+it("refuses the entire release when a later document contains an unknown init image", async () => {
+  const versions = await pins(),
+    image = "docker.io/library/postgres:17-alpine";
+  const job = {
+    kind: "Job",
+    spec: { template: { spec: { containers: [{ image }], initContainers: [{ image }] } } },
+  };
+  const yaml = [JSON.stringify({ kind: "ConfigMap" }), JSON.stringify(job)].join("\n---\n");
+  expect(JSON.stringify(prepareRelease(versions, yaml)).match(/@sha256:/g)).toHaveLength(2);
+  expect(() =>
+    prepareRelease(
+      versions,
+      yaml.replace('"initContainers":[{"image":"' + image, '"initContainers":[{"image":"other:test'),
+    ),
+  ).toThrow(/ledger/);
+});
+
+const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const helper = "tools@sha256:" + "a".repeat(64);
+function container(suffix: string, stamp: string | null = id) {
+  return {
+    Id: "immutable-" + suffix,
+    Name: "/" + context + "-" + suffix,
+    State: { Running: false },
+    Config: {
+      Labels: { "k3d.cluster": name, ...(stamp && { [runLabel]: stamp }) },
+      Image: suffix === "tools" ? helper : "k3s",
+    },
+    NetworkSettings: { Networks: { [context]: {} }, Ports: { "6443/tcp": null } },
+  };
+}
+it("accepts a partial, stopped run and its pinned helper, and rejects missing, mixed or foreign labels", () => {
+  expect(validateMembers([container("agent-1"), container("tools", null)], id, helper)).toBe(id);
+  expect(validateMembers([container("server-0")], undefined, helper)).toBe(id);
+  const detached = { ...container("tools", null), NetworkSettings: { Networks: {}, Ports: {} } };
+  expect(validateMembers([detached], id, helper)).toBe(id);
+  for (const candidate of [
+    container("server-0", other),
+    container("agent-0", null),
+    container("foreign"),
+    { ...container("agent-0"), Config: { Labels: { "k3d.cluster": "foreign" }, Image: "k3s" } },
+    { ...container("tools", null), Config: { Labels: { "k3d.cluster": name }, Image: "foreign" } },
+  ])
+    expect(() => validateMembers([candidate], id, helper)).toThrow();
+});
+it.each([true, false])(
+  "removes only validated IDs and orphan resources with surviving node=%s",
+  async (surviving) => {
+    let nodes = surviving ? [container("agent-0")] : [];
+    const exec = vi.fn(async (...cmd: string[]) => {
+      if (cmd[0] === "ps") return nodes.map((n) => n.Id).join("\n");
+      if (cmd[0] === "inspect") return nodes.map((n) => JSON.stringify(n)).join("\n");
+      if (cmd[0] === "rm") {
+        nodes = [];
+        return "";
+      }
+      const asset = cmd[0] === "network" ? context : context + "-images";
+      if (cmd[1] === "ls") return asset;
+      if (cmd[1] === "inspect")
+        return JSON.stringify([{ Id: "network-id", Name: asset, Labels: { app: "k3d" }, Containers: {} }]);
+      if (cmd[1] === "rm") return "";
+      throw Error("Unexpected fixture call");
+    });
+    await removeLabResources(exec, id, helper);
+    if (surviving) expect(exec).toHaveBeenCalledWith("rm", "-f", "-v", "immutable-agent-0");
+    expect(exec).toHaveBeenCalledWith("network", "rm", "network-id");
+    expect(exec).toHaveBeenCalledWith("volume", "rm", context + "-images");
+  },
+);
+it("checks the default-config stamp even when teardown fails", async () => {
+  const stamp = vi
+    .fn()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ mtimeNs: "2", sha256: "changed" });
+  await expect(
+    withDefaultConfigStamp(async () => {
+      throw Error("fixture removal failed");
+    }, stamp),
+  ).rejects.toThrow("Default kubeconfig changed");
+  expect(stamp).toHaveBeenCalledTimes(2);
+});

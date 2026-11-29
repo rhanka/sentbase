@@ -1,0 +1,285 @@
+import { dnsLabel } from "../contracts/request.js";
+import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
+import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
+
+const group = "postgresql.cnpg.io";
+const apiVersion = "admissionregistration.k8s.io/v1";
+export interface AdmissionConfig {
+  actors: { gatekeeper: string; operator: string };
+  images: readonly ImagePin[];
+  catalogs: readonly CatalogDefinition[];
+  namespaces: readonly NamespacePolicy[];
+  stage?: "warn" | "deny";
+  namePrefix?: string;
+}
+export function renderAdmission(config: AdmissionConfig) {
+  const { actors, stage = "deny", namePrefix: prefix = "opendb-cnpg" } = config;
+  if (
+    !actors.gatekeeper.trim() ||
+    !actors.operator.trim() ||
+    !dnsLabel.test(prefix) ||
+    !config.catalogs.length ||
+    new Set(config.catalogs.map((c) => c.name)).size !== config.catalogs.length ||
+    new Set(config.namespaces.map((p) => p.namespace)).size !== config.namespaces.length
+  )
+    throw new Error("Expected writer identities, distinct catalogs and namespace policies");
+  if (!["warn", "deny"].includes(stage)) throw new Error("Expected warn or deny");
+  const actions = stage === "warn" ? ["Warn", "Audit"] : ["Deny", "Audit"];
+  const mutations = ["CREATE", "UPDATE", "DELETE"];
+  const writes = ["CREATE", "UPDATE"];
+  const rule = (apiGroup: string, resources: string[], operations = writes) => ({
+    apiGroups: [apiGroup],
+    apiVersions: ["*"],
+    resources,
+    operations,
+  });
+  const paramKind = { apiVersion: "v1", kind: "ConfigMap" };
+  const storeGroup = "barmancloud.cnpg.io";
+  const parameterName = prefix + "-policy";
+  type NamedExpression = { name: string; expression: string };
+  const policy = (
+    name: string,
+    spec: {
+      matchConstraints: { resourceRules: ReturnType<typeof rule>[] };
+      matchConditions?: NamedExpression[];
+      variables?: NamedExpression[];
+      paramKind?: typeof paramKind;
+      validations: { expression: string; message: string }[];
+    },
+    parameterRules?: ReturnType<typeof rule>[],
+  ) => [
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicy" as const,
+      metadata: { name },
+      spec: { failurePolicy: "Fail", ...spec },
+    },
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicyBinding" as const,
+      metadata: { name },
+      spec: {
+        policyName: name,
+        validationActions: actions,
+        ...(parameterRules && {
+          matchResources: { resourceRules: parameterRules },
+          paramRef: { name: parameterName, parameterNotFoundAction: "Deny" },
+        }),
+      },
+    },
+  ];
+  const check = (expression: string, message: string) => ({ expression, message });
+  const catalogs = config.catalogs.map((c) => renderCatalog(c, config.images));
+  const catalogRules = catalogs.map(({ metadata, spec }) => {
+    const entries = spec.images.map(
+      (i) => "(i.major == " + i.major + " && i.image == " + JSON.stringify(i.image) + ")",
+    );
+    return (
+      "(object.metadata.name == '" +
+      metadata.name +
+      "' && object.spec.images.all(i, " +
+      entries.join(" || ") +
+      "))"
+    );
+  });
+  const refRules = catalogs.map(
+    ({ metadata, spec }) =>
+      "(variables.s.imageCatalogRef.name == '" +
+      metadata.name +
+      "' && variables.s.imageCatalogRef.major in " +
+      JSON.stringify(spec.images.map((i) => i.major)) +
+      ")",
+  );
+  const writer = policy(prefix + "-writer", {
+    // Main resources only. CNPG instances report via separately RBAC-controlled status subresources.
+    matchConstraints: {
+      resourceRules: [
+        rule(group, ["*"], mutations),
+        rule("", ["configmaps"], mutations),
+        rule(storeGroup, ["objectstores"], mutations),
+      ],
+    },
+    matchConditions: [
+      {
+        name: "cnpg-or-policy-parameter",
+        expression:
+          "request.resource.resource != 'configmaps' || (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == " +
+          JSON.stringify(parameterName),
+      },
+    ],
+    validations: [
+      check(
+        "request.userInfo.username in " +
+          JSON.stringify([actors.gatekeeper, actors.operator]) +
+          " && (request.resource.group == '" +
+          group +
+          "' || request.userInfo.username == " +
+          JSON.stringify(actors.gatekeeper) +
+          ")",
+        "CNPG writer identity required",
+      ),
+      check(
+        "request.operation == 'DELETE' || request.resource.resource != 'imagecatalogs'",
+        "Namespaced catalogs are disabled",
+      ),
+      check(
+        "request.operation == 'DELETE' || request.resource.resource != 'clusterimagecatalogs' || " +
+          "(object.spec.images.size() > 0 && (" +
+          catalogRules.join(" || ") +
+          "))",
+        "Catalog entries require approved major and digest",
+      ),
+    ],
+  });
+  const assigned = "'assignedBackupPrefix' in params.data && 'assignedStore' in params.data";
+  const destination = (config: string) =>
+    "(" +
+    assigned +
+    " && " +
+    config +
+    ".destinationPath == params.data.assignedBackupPrefix && !has(" +
+    config +
+    ".serverName))";
+  const pluginStore = (p: string) =>
+    "(" +
+    assigned +
+    " && " +
+    p +
+    ".name == '" +
+    pluginName +
+    "' && has(" +
+    p +
+    ".parameters) && " +
+    p +
+    ".parameters.size() == 1 && " +
+    p +
+    ".parameters.barmanObjectName == params.data.assignedStore)";
+  const clusterChecks = [
+    check(
+      "!('requirePhysicalBackup' in params.data) || params.data.requirePhysicalBackup in ['true','false']",
+      "Invalid backup mode",
+    ),
+    check("variables.s.instances <= int(params.data.maxInstances)", "Instance cap exceeded"),
+    check(
+      "quantity(variables.s.storage.size).compareTo(quantity(params.data.maxStorage)) <= 0 && !has(variables.s.walStorage) && !has(variables.s.tablespaces) && !has(variables.s.storage.pvcTemplate)",
+      "Storage outside namespace cap",
+    ),
+    check(
+      "has(variables.s.resources.requests) && ['cpu','memory'].all(k, k in variables.s.resources.requests && quantity(variables.s.resources.requests[k]).isGreaterThan(quantity('0')))",
+      "Positive CPU and memory requests required",
+    ),
+    check(
+      "has(variables.s.enableSuperuserAccess) && !variables.s.enableSuperuserAccess",
+      "Superuser access must be disabled",
+    ),
+    check(
+      "has(object.metadata.labels) && 'opendb.io/request' in object.metadata.labels && object.metadata.labels['opendb.io/request'] != ''",
+      "Request label required",
+    ),
+    check(
+      "!has(variables.s.imageName) && has(variables.s.imageCatalogRef) && variables.s.imageCatalogRef.apiGroup == '" +
+        group +
+        "' && variables.s.imageCatalogRef.kind == 'ClusterImageCatalog' && (" +
+        refRules.join(" || ") +
+        ")",
+      "Use the admitted cluster image catalog",
+    ),
+    // The plugin refers to a platform-owned, namespaced ObjectStore. Only the platform
+    // can change its destinationPath. Limit the selector and forbid serverName overrides.
+    check(
+      "!has(variables.s.plugins) || variables.s.plugins.all(p, has(p.isWALArchiver) && p.isWALArchiver && " +
+        pluginStore("p") +
+        ")",
+      "Unexpected archive plugin or ObjectStore",
+    ),
+    check(
+      "variables.physical ? ((has(variables.s.backup) && has(variables.s.backup.barmanObjectStore) && " +
+        destination("variables.s.backup.barmanObjectStore") +
+        " && variables.archivers.size() == 0) || (!has(variables.s.backup) && variables.archivers.size() == 1)) : (!has(variables.s.backup) && variables.archivers.size() == 0)",
+      "Namespace backup mode or assigned prefix mismatch",
+    ),
+    check(
+      "!has(variables.s.externalClusters) || variables.s.externalClusters.all(e, !has(e.connectionParameters) && " +
+        "((has(e.barmanObjectStore) && !has(e.plugin) && " +
+        destination("e.barmanObjectStore") +
+        ") || " +
+        "(has(e.plugin) && !has(e.barmanObjectStore) && " +
+        pluginStore("e.plugin") +
+        ")))",
+      "External clusters require an assigned archive source",
+    ),
+    check(
+      "!has(variables.s.bootstrap) || !has(variables.s.bootstrap.recovery) || " +
+        "(has(variables.s.bootstrap.recovery.source) && !has(variables.s.bootstrap.recovery.backup) && " +
+        "!has(variables.s.bootstrap.recovery.volumeSnapshots) && has(variables.s.externalClusters) && " +
+        "variables.s.externalClusters.exists(e, e.name == variables.s.bootstrap.recovery.source))",
+      "Recovery requires a named, validated external archive",
+    ),
+  ];
+  const databaseRules = [rule(group, ["clusters"]), rule(storeGroup, ["objectstores"])];
+  const jobRules = [rule("batch", ["jobs", "cronjobs"])];
+  const pinned = "has(c.image) && c.image.matches('^[^@[:space:]]+@sha256:[a-f0-9]{64}$')";
+  const shape = policy(
+    prefix + "-shape",
+    {
+      matchConstraints: { resourceRules: [...databaseRules, ...jobRules] },
+      paramKind,
+      variables: [
+        { name: "s", expression: "object.spec" },
+        {
+          name: "physical",
+          expression:
+            "!('requirePhysicalBackup' in params.data) || params.data.requirePhysicalBackup == 'true'",
+        },
+        {
+          name: "archivers",
+          expression:
+            "has(variables.s.plugins) ? variables.s.plugins.filter(p, has(p.isWALArchiver) && p.isWALArchiver) : []",
+        },
+        {
+          name: "pod",
+          expression:
+            "request.resource.resource == 'cronjobs' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec",
+        },
+      ],
+      validations: [
+        ...clusterChecks.map(({ expression, message }) =>
+          check("request.resource.resource != 'clusters' || (" + expression + ")", message),
+        ),
+        check(
+          "request.resource.resource != 'objectstores' || (has(object.spec.configuration) && " +
+            destination("object.spec.configuration") +
+            " && object.metadata.name == params.data.assignedStore)",
+          "ObjectStore requires the assigned name and destination",
+        ),
+        check(
+          "request.resource.group != 'batch' || (has(variables.pod.containers) && variables.pod.containers.size() > 0 && variables.pod.containers.all(c, " +
+            pinned +
+            ") && (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c, " +
+            pinned +
+            ")))",
+          "Every container and init container requires a digest-pinned image",
+        ),
+      ],
+    },
+    databaseRules,
+  );
+  // Batch admission uses the same shape policy but needs no namespace backup assignment.
+  const jobBinding = {
+    apiVersion,
+    kind: "ValidatingAdmissionPolicyBinding" as const,
+    metadata: { name: prefix + "-job-images" },
+    spec: {
+      policyName: prefix + "-shape",
+      validationActions: actions,
+      matchResources: { resourceRules: jobRules },
+    },
+  };
+  const parameters = config.namespaces.map((policy) => ({
+    apiVersion: "v1",
+    kind: "ConfigMap" as const,
+    metadata: { name: prefix + "-policy", namespace: policy.namespace },
+    data: namespaceParameters(policy),
+  }));
+  return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, jobBinding, ...parameters] };
+}

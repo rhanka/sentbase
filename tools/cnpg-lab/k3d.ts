@@ -83,3 +83,17 @@ export async function defaultConfigStamp() {
     throw error;
   }
 }
+
+export async function withDefaultConfigStamp<T>(
+  action: () => Promise<T>,
+  stamp = defaultConfigStamp,
+): Promise<T> {
+  const before = await stamp();
+  try {
+    return await action();
+  } finally {
+    const after = await stamp();
+    if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("Default kubeconfig changed");
+    console.log("Default kubeconfig unchanged", after);
+  }
+}

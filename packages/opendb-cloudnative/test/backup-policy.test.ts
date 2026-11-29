@@ -1,0 +1,143 @@
+import { expect, it } from "vitest";
+import { renderAdmission, renderBackupFixtures } from "@sentropic/opendb-cloudnative/platform";
+import { catalog, images, policy } from "./fixtures.js";
+import { evaluate } from "./cel.js";
+
+const params = policy().namespacePolicy;
+const actors = { gatekeeper: "control", operator: "operator" };
+const rendered = renderAdmission({ actors, images, catalogs: [catalog], namespaces: [params] });
+const configMap = rendered.items.find((i) => i.kind === "ConfigMap")!;
+function spec(suffix: string) {
+  const vap = rendered.items.find(
+    (i) => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name.endsWith("-" + suffix),
+  );
+  if (vap?.kind !== "ValidatingAdmissionPolicy") throw Error("Missing policy " + suffix);
+  return vap.spec;
+}
+const cluster = spec("shape");
+function backupAllowed(s: Record<string, unknown>, physical = true, data: object = configMap.data!) {
+  const vars: Record<string, unknown> = { s, physical };
+  const scope = {
+    variables: vars,
+    params: { data },
+    request: { resource: { resource: "clusters", group: "postgresql.cnpg.io" } },
+  };
+  vars.archivers = evaluate(cluster.variables!.find((v) => v.name === "archivers")!.expression, scope);
+  const checks = cluster.validations.filter((v) =>
+    /archive plugin|assigned prefix|External clusters|Recovery requires/.test(v.message!),
+  );
+  expect(checks).toHaveLength(4);
+  return checks.every((c) => evaluate(c.expression, scope));
+}
+const plugin = {
+  name: "barman-cloud.cloudnative-pg.io",
+  parameters: { barmanObjectName: params.assignedStore },
+};
+const archiver = { ...plugin, isWALArchiver: true };
+const store = { destinationPath: params.assignedBackupPrefix };
+const source = { name: "original", plugin };
+const recovery = { source: source.name };
+
+it.each(["CREATE", "UPDATE", "DELETE"])(
+  "restricts the parameter and ObjectStore writer on %s",
+  (operation) => {
+    const writer = spec("writer");
+    for (const [group, resource, name, protectedResource] of [
+      ["", "configmaps", "opendb-cnpg-policy", true],
+      ["", "configmaps", "other", false],
+      ["barmancloud.cnpg.io", "objectstores", "geo-store", true],
+    ] as const) {
+      const object = { metadata: { name } };
+      const scope = (username: string) => ({
+        request: { resource: { group, resource }, operation, userInfo: { username } },
+        object: operation === "DELETE" ? null : object,
+        oldObject: operation === "DELETE" ? object : null,
+      });
+      expect(evaluate(writer.matchConditions![0]!.expression, scope("tenant"))).toBe(protectedResource);
+      if (protectedResource) {
+        expect(evaluate(writer.validations[0]!.expression, scope("tenant"))).toBe(false);
+        expect(evaluate(writer.validations[0]!.expression, scope(actors.gatekeeper))).toBe(true);
+      }
+    }
+  },
+);
+it("renders the selected backup credentials and checks the store name, prefix and server identity", () => {
+  const [parameter, object] = renderBackupFixtures(params, {
+    parameterName: "opendb-cnpg-policy",
+    credentialSecret: "archive-auth",
+  });
+  expect(parameter).toEqual(configMap);
+  expect(object).toMatchObject({
+    metadata: { name: params.assignedStore, namespace: params.namespace },
+    spec: {
+      configuration: {
+        ...store,
+        s3Credentials: {
+          accessKeyId: { name: "archive-auth", key: "accessKeyId" },
+          secretAccessKey: { name: "archive-auth", key: "secretAccessKey" },
+        },
+      },
+    },
+  });
+  const expression = cluster.validations.find((v) =>
+    v.message.startsWith("ObjectStore requires"),
+  )!.expression;
+  const check = (configuration: object, name = params.assignedStore) =>
+    evaluate(expression, {
+      request: { resource: { resource: "objectstores", group: "barmancloud.cnpg.io" } },
+      params: parameter,
+      object: { metadata: { name }, spec: { configuration } },
+    });
+  expect(check(store)).toBe(true);
+  expect(check({ destinationPath: params.assignedBackupPrefix + "-other" })).toBe(false);
+  expect(check(store, "other")).toBe(false);
+  expect(check({ ...store, serverName: "override" })).toBe(false);
+});
+it("admits assigned inline and plugin sources and recovery-only scratch while isolating shared namespaces", () => {
+  expect(backupAllowed({ backup: { barmanObjectStore: store } })).toBe(true);
+  for (const external of [source, { name: source.name, barmanObjectStore: store }]) {
+    const input = { externalClusters: [external], bootstrap: { recovery } };
+    expect(backupAllowed({ ...input, plugins: [archiver] })).toBe(true);
+    expect(backupAllowed(input, false)).toBe(true);
+    expect(backupAllowed(input, false, { requirePhysicalBackup: "false" })).toBe(false);
+  }
+});
+it.each([
+  { backup: { barmanObjectStore: { ...store, serverName: "override" } } },
+  { backup: { barmanObjectStore: { destinationPath: params.assignedBackupPrefix + "/other" } } },
+  { plugins: [{ ...archiver, parameters: { ...archiver.parameters, serverName: "other" } }] },
+  { externalClusters: [{ ...source, plugin: { ...plugin, parameters: { barmanObjectName: "other" } } }] },
+  { externalClusters: [{ name: "a", barmanObjectStore: { destinationPath: "s3://foreign/archive" } }] },
+  { externalClusters: [{ name: "a", barmanObjectStore: { ...store, serverName: "other" } }] },
+  {
+    externalClusters: [
+      { ...source, plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "other" } } },
+    ],
+  },
+  { externalClusters: [{ ...source, connectionParameters: { host: "other" } }] },
+  { externalClusters: [source], bootstrap: { recovery: { source: "missing" } } },
+  { bootstrap: { recovery } },
+  { externalClusters: [source], bootstrap: { recovery: { ...recovery, backup: { name: "other" } } } },
+  { externalClusters: [source], bootstrap: { recovery: { ...recovery, volumeSnapshots: {} } } },
+])("denies the unassigned archive configuration %j", (input) => {
+  expect(backupAllowed({ ...("backup" in input ? {} : { plugins: [archiver] }), ...input })).toBe(false);
+});
+it.each(["jobs", "cronjobs"])("checks every container and init container in %s", (resource) => {
+  const rule = cluster.validations.find((v) => v.message.startsWith("Every container"))!;
+  const pinned = { image: "registry.test/tenant@sha256:" + "a".repeat(64) };
+  const check = (pod: object) => {
+    const job = { template: { spec: pod } };
+    const scope = {
+      request: { resource: { group: "batch", resource } },
+      object: { spec: resource === "jobs" ? job : { jobTemplate: { spec: job } } },
+    };
+    const variables = { pod: evaluate(cluster.variables!.find((v) => v.name === "pod")!.expression, scope) };
+    return evaluate(rule.expression, { ...scope, variables });
+  };
+  expect(check({ containers: [pinned] })).toBe(true);
+  expect(check({ containers: [pinned, pinned], initContainers: [pinned] })).toBe(true);
+  for (const bad of [{ image: "registry.test/tenant:latest" }, { image: pinned.image.slice(0, -1) }, {}]) {
+    expect(check({ containers: [pinned, bad] })).toBe(false);
+    expect(check({ containers: [pinned], initContainers: [pinned, bad] })).toBe(false);
+  }
+});

@@ -1,0 +1,218 @@
+import { expect, it, vi } from "vitest";
+import { placementModes } from "@sentropic/opendb-cloudnative/contracts";
+import {
+  capacityDimensions,
+  plan,
+  preflightQuota,
+  renderCluster,
+  renderDatabase,
+  renderNetworkPolicy,
+} from "@sentropic/opendb-cloudnative/platform";
+import { policy, quota, request, zero } from "./fixtures.js";
+
+it.each(placementModes)(
+  "renders configured %s with operator and app traffic scoped independently",
+  (mode) => {
+    const p = policy(mode);
+    const result = plan(request(), p, quota(p.namespacePolicy.namespace));
+    const { target, cluster, databases, networkPolicy } = result;
+    expect(target.placement).toBe(mode);
+    const name =
+      mode === "dedicated"
+        ? expect.stringMatching(/^pg-db-geo-/)
+        : mode === "same-tenant-pool"
+          ? "geo-pool"
+          : "nonprod-pool";
+    expect(cluster).toEqual(renderCluster(target));
+    expect(cluster).toMatchObject({
+      kind: "Cluster",
+      metadata: { namespace: p.namespacePolicy.namespace, name },
+      spec: {
+        enableSuperuserAccess: false,
+        imageCatalogRef: { name: "pg-standard", kind: "ClusterImageCatalog", major: 16 },
+      },
+    });
+    expect(cluster.spec).not.toHaveProperty("imageName");
+    expect(result.refusalProbes.length).toBeGreaterThan(0);
+    for (const { database, role } of result.refusalProbes) {
+      const first = cluster.spec.postgresql.pg_hba
+        .map((line) => line.split(" "))
+        .find(([, db, login]) => login === role && (db === database || db === "all"));
+      expect(first?.[4]).toBe("reject");
+    }
+    for (const slot of target.slots)
+      expect(cluster.spec.managed.roles).toContainEqual(
+        expect.objectContaining({
+          name: slot.owner + "_ops",
+          inherit: false,
+          inRoles: [slot.owner],
+        }),
+      );
+    if (mode === "dedicated") {
+      const { owner, database } = target.slots[0]!;
+      expect(cluster.spec.bootstrap?.initdb).toEqual({
+        database,
+        owner,
+        secret: { name: owner.replaceAll("_", "-") },
+      });
+    }
+    if (mode === "cross-tenant-pool") {
+      expect(cluster.spec).not.toHaveProperty("backup");
+      expect(cluster.spec).not.toHaveProperty("plugins");
+    } else {
+      expect(cluster.spec.plugins).toEqual([
+        {
+          name: "barman-cloud.cloudnative-pg.io",
+          isWALArchiver: true,
+          parameters: { barmanObjectName: "geo-store" },
+        },
+      ]);
+    }
+    expect(databases).toEqual([renderDatabase(target, target.slots[0]!)]);
+    expect(databases[0]).toMatchObject({
+      kind: "Database",
+      metadata: { namespace: target.namespace },
+      spec: { cluster: { name }, owner: target.slots[0]!.owner },
+    });
+    expect(networkPolicy).toEqual(renderNetworkPolicy(target));
+    expect(networkPolicy.spec).toEqual({
+      podSelector: { matchLabels: { "cnpg.io/cluster": target.name } },
+      policyTypes: ["Ingress"],
+      ingress: [
+        {
+          from: [
+            {
+              namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "cnpg-system" } },
+              podSelector: { matchLabels: { "app.kubernetes.io/name": "cloudnative-pg" } },
+            },
+          ],
+          ports: [{ protocol: "TCP", port: 8000 }],
+        },
+        {
+          from: [
+            {
+              namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "geo-preprod" } },
+              podSelector: { matchLabels: request().access[0]!.podSelector },
+            },
+          ],
+          ports: [{ protocol: "TCP", port: 5432 }],
+        },
+      ],
+    });
+    expect(result.changes.map((c) => c.object.kind)).toEqual(["NetworkPolicy", "Cluster", "Database"]);
+    expect(result.changes.every((c) => c.expected === "absent")).toBe(true);
+    expect(result.secretIntents).toHaveLength(3);
+  },
+);
+it("honors an explicit placement override and renders PostGIS on the admitted operand", () => {
+  const r = request();
+  r.placement = "same-tenant-pool";
+  r.engine = { major: 16, flavor: "postgis", extensions: ["postgis"] };
+  const p = policy();
+  p.catalog = {
+    name: "postgis16",
+    flavor: "postgis",
+    images: [{ major: 16, repository: "ghcr.io/cloudnative-pg/postgis", tag: "16-3.4" }],
+  };
+  const result = plan(r, p, quota());
+  expect(result.target.name).toBe("geo-pool");
+  expect(result.target.imageCatalog.image).toMatch(/16-3\.4@sha256:[0-9a-f]{64}$/);
+  expect(result.databases[0]?.spec.extensions).toEqual([{ name: "postgis" }]);
+});
+it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
+  "hosts two isolated DBs on one %s Cluster",
+  (mode) => {
+    const p = policy(mode);
+    const first = request();
+    const second = {
+      ...request(),
+      tenant: mode === "same-tenant-pool" ? first.tenant : "rivers",
+      app: "map-api",
+    };
+    const result = plan([first, second], p, quota(p.namespacePolicy.namespace));
+    expect(new Set(result.databases.map((d) => d.spec.name)).size).toBe(2);
+    expect(new Set(result.databases.map((d) => d.spec.owner)).size).toBe(2);
+    for (const db of result.databases)
+      expect(result.cluster.spec.postgresql.pg_hba.join("\n")).toContain(
+        "hostssl " +
+          db.spec.name +
+          " " +
+          db.spec.owner +
+          " all scram-sha-256\nhost all " +
+          db.spec.owner +
+          " all reject",
+      );
+    expect(result.required).toEqual({
+      pvcs: 1,
+      pods: 1,
+      cpuMillis: 200,
+      memoryBytes: 1024 ** 3,
+      storageBytes: 16 * 1024 ** 3,
+    });
+    expect(plan([second, first], p, quota(p.namespacePolicy.namespace)).planDigest).toBe(result.planDigest);
+  },
+);
+it("refuses incompatible pool members and shared placement without an eligible namespace", () => {
+  const same = policy("same-tenant-pool");
+  expect(() => plan([request(), { ...request(), tenant: "other" }], same, quota())).toThrow(
+    /tenant and environment/,
+  );
+  expect(() =>
+    plan(
+      [request(), { ...request(), app: "other", engine: { major: 17, flavor: "standard" } }],
+      same,
+      quota(),
+    ),
+  ).toThrow(/engine/);
+  expect(() => plan(request(), { ...same, defaultPlacement: "cross-tenant-pool" }, quota())).toThrow(
+    /opted-in/,
+  );
+  expect(() => plan(request(), { ...same, tenantNamespace: "elsewhere" }, quota())).toThrow(
+    /hosting namespace/,
+  );
+  const cross = policy("cross-tenant-pool");
+  expect(() =>
+    plan({ ...request(), environment: "prod" }, cross, quota(cross.namespacePolicy.namespace)),
+  ).toThrow(/dev or preprod/);
+  expect(() =>
+    plan(
+      { ...request(), backup: { ...request().backup, pitrDays: 3 } },
+      cross,
+      quota(cross.namespacePolicy.namespace),
+    ),
+  ).toThrow(/PITR/);
+});
+it("adds instance resources, used quota and simultaneous scratch to the peak", () => {
+  const snapshot = {
+    ...quota(),
+    used: { ...zero, pods: 1, pvcs: 1, storageBytes: 1024 ** 3 },
+    overlap: { ...zero, pods: 1, cpuMillis: 100 },
+  };
+  const result = plan(request(), { ...policy(), instances: 2 }, snapshot);
+  expect(result.peak).toEqual({
+    pvcs: 3,
+    pods: 4,
+    cpuMillis: 300,
+    memoryBytes: 1024 ** 3,
+    storageBytes: 17 * 1024 ** 3,
+  });
+});
+it.each(capacityDimensions)("refuses insufficient %s before any change reaches a writer", (dimension) => {
+  const snapshot = quota();
+  snapshot.hard[dimension] = 0;
+  const apply = vi.fn();
+  expect(() => plan(request(), policy(), snapshot).changes.forEach(apply)).toThrow(
+    "Insufficient quota for " + dimension,
+  );
+  expect(apply).not.toHaveBeenCalled();
+});
+it("refuses a foreign quota snapshot, invalid usage and namespace cap overruns", () => {
+  expect(() => plan(request(), policy(), quota("other"))).toThrow(/Quota snapshot namespace/);
+  expect(() => preflightQuota({ ...quota(), used: { ...zero, pods: NaN } }, "geo-preprod", zero)).toThrow(
+    /Invalid quota/,
+  );
+  expect(() => plan(request(), { ...policy(), instances: 4 }, quota())).toThrow(/caps/);
+  expect(() =>
+    plan({ ...request(), size: { ...request().size, storage: "65Gi" } }, policy(), quota()),
+  ).toThrow(/caps/);
+});
