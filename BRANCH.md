@@ -1,7 +1,7 @@
 # Fix: clear npm audit, bump @hono/node-server and hono past path-handling advisories
 
 ## Objective
-Replace the vulnerable `@hono/node-server` 2.0.2 with 2.1.6 and `hono` 4.12.25 with 4.13.18, clear every
+Replace the vulnerable `@hono/node-server` 2.0.2 with 2.1.11 and `hono` 4.12.25 with 4.13.23, clear every
 `npm audit` finding of the locked graph (dev toolchain included), keep a single runtime copy of each, and add a
 regression test that fails on 2.0.2 and passes on 2.1.6.
 
@@ -54,10 +54,10 @@ regression test that fails on 2.0.2 and passes on 2.1.6.
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline**
   - [x] Usage audit: only `tools/sentropic-poc/http-poc.ts` imports `@hono/node-server`.
-  - [x] Targets exist on npm, all MIT: `@hono/node-server@2.1.6`, `hono@4.13.18`, `vitest@4.1.12`.
+  - [x] Targets exist on npm, all MIT: `@hono/node-server@2.1.6`, `hono@4.13.23`, `vitest@4.1.12`.
 - [x] **Lot 1 — Bumps and regression test**
-  - [x] `make npm-install NPM_LIB=@hono/node-server@2.1.6`, `NPM_LIB=hono@4.13.17` then `NPM_LIB=hono@4.13.18` (supersedes dependabot #8), `NPM_LIB=vitest@4.1.12 NPM_DEV=1`.
-  - [x] Single copies in the lockfile: `@hono/node-server` 2.1.6, `hono` 4.13.18, `vitest` 4.1.12, `vite` 8.3.6.
+  - [x] `make npm-install NPM_LIB=@hono/node-server@2.1.6`, `NPM_LIB=hono@4.13.17` then `NPM_LIB=hono@4.13.23` (supersedes dependabot #8, #9, #13, #16; node-server then bumped to 2.1.11), `NPM_LIB=vitest@4.1.12 NPM_DEV=1`.
+  - [x] Single copies in the lockfile: `@hono/node-server` 2.1.11, `hono` 4.13.23, `vitest` 4.1.12, `vite` 8.3.6.
   - [x] `tests/security/hono-node-server-path.test.ts` (20 cases): fails on 2.0.2 (version floor, `%2541`
         double decode, two backslash proxy-bypass paths), passes on 2.1.6.
   - [x] Lot gate: `make npm-audit` (0 vulnerabilities), `make check-ts`, `make vitest` (58/58).
