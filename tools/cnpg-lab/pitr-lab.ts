@@ -26,8 +26,9 @@ import {
   type Pins,
 } from "./common.js";
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
-import { liveIdentity } from "./identity.js";
+import { liveIdentity, prepareNodeLocalDir } from "./identity.js";
 import { installReleases } from "./install.js";
+import { withDefaultConfigStamp } from "./k3d.js";
 import { imageRef, render } from "./render.js";
 
 export type S3Credential = {
@@ -343,6 +344,7 @@ export interface PitrFlowDeps {
   }>;
   runBaseBackupAndMarkers(): Promise<{
     scheduledBackupName: string;
+    scheduledBackupId: string;
     onDemandBackupId: string;
     markerAInsertedAt: string;
     targetTime: string;
@@ -531,6 +533,7 @@ async function main() {
         { apiVersion: "v1", kind: "Namespace", metadata: { name: ns, labels: { "kubernetes.io/metadata.name": ns } } },
       ]);
     }
+    await kube("-n", "lab-s3", "delete", "pod", "s3", "--wait=true", "--ignore-not-found");
     await create0600Secret(target, scratch, "lab-s3", "s3-root", {
       ROOT_ACCESS_KEY: ids.root.accessKeyId,
       ROOT_SECRET_KEY: ids.root.secretAccessKey,
@@ -577,6 +580,23 @@ async function main() {
         await sleep(2000);
       }
       throw new Error("Backup timed out: " + name);
+    };
+    const waitScheduledBackup = async (scheduledName: string) => {
+      const deadline = Date.now() + 240_000;
+      while (Date.now() < deadline) {
+        const list = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", "-o", "json"));
+        const owned = (list.items ?? []).find(
+          (b: { metadata?: { name?: string; ownerReferences?: { kind?: string; name?: string }[] }; status?: { phase?: string; backupId?: string } }) =>
+            b.metadata?.name !== "on-demand" &&
+            (b.metadata?.ownerReferences?.some((o) => o.kind === "ScheduledBackup" && o.name === scheduledName) ||
+              b.metadata?.name?.startsWith(scheduledName + "-")),
+        );
+        if (owned?.status?.phase === "completed") return owned.status;
+        if (owned?.status?.phase === "failed")
+          throw new Error("ScheduledBackup immediate backup failed: " + (owned.metadata?.name ?? scheduledName));
+        await sleep(2000);
+      }
+      throw new Error("ScheduledBackup immediate backup timed out: " + scheduledName);
     };
     const switchAndWait = async () => {
       const seg = (await sql("lab-dedicated", "dedicated-1", "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")).trim();
@@ -633,6 +653,15 @@ async function main() {
       },
       async runBaseBackupAndMarkers() {
         const manifests = renderPitrManifests(versions, serviceIP, apiService, apiEndpoint);
+        await kube("-n", "lab-dedicated", "delete", "scheduledbackup", "dedicated", "--ignore-not-found");
+        await kube("-n", "lab-dedicated", "delete", "backup", "--all", "--ignore-not-found");
+        await kube("-n", "lab-dedicated", "delete", "cluster", "dedicated", "--wait=true", "--ignore-not-found");
+        await kube("-n", "lab-recovery", "delete", "cluster", "recovered", "--wait=true", "--ignore-not-found");
+        await kube("-n", "lab-dedicated", "delete", "pvc", "dedicated-1", "--wait=true", "--ignore-not-found");
+        await kube("-n", "lab-recovery", "delete", "pvc", "recovered-1", "--wait=true", "--ignore-not-found");
+        await kube("delete", "pv", "lab-dedicated", "lab-recovery", "--ignore-not-found");
+        await prepareNodeLocalDir(context + "-agent-1", "/var/lib/cnpg-lab/dedicated", { clean: true });
+        await prepareNodeLocalDir(context + "-agent-1", "/var/lib/cnpg-lab/recovered", { clean: true });
         await applyList([
           ...manifests.fixtures,
           manifests.sourcePv,
@@ -641,7 +670,9 @@ async function main() {
           manifests.sourceCluster,
         ]);
         await kube("wait", "-n", "lab-dedicated", "--for=condition=Ready", "cluster/dedicated", "--timeout=240s");
-        await applyList([manifests.scheduledBackup, manifests.onDemandBackup!]);
+        await applyList([manifests.scheduledBackup]);
+        const scheduledStatus = await waitScheduledBackup(manifests.scheduledBackup.metadata.name);
+        await applyList([manifests.onDemandBackup!]);
         const status = await waitBackup("on-demand");
         await sql(
           "lab-dedicated",
@@ -666,6 +697,7 @@ async function main() {
         const archivedWalAfterB = await switchAndWait();
         return {
           scheduledBackupName: manifests.scheduledBackup.metadata.name,
+          scheduledBackupId: String(scheduledStatus.backupId ?? manifests.scheduledBackup.metadata.name),
           onDemandBackupId: String(status.backupId ?? "on-demand"),
           markerAInsertedAt,
           targetTime,
@@ -759,4 +791,4 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  exclusive(main).catch(fail);
+  exclusive(() => withDefaultConfigStamp(main)).catch(fail);

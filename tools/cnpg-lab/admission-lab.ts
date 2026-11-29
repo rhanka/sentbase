@@ -25,6 +25,7 @@ import {
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
 import { liveIdentity } from "./identity.js";
 import { installReleases } from "./install.js";
+import { withDefaultConfigStamp } from "./k3d.js";
 
 export type ActorKey = keyof typeof actors;
 export type AdmissionStage = "warn" | "deny";
@@ -129,13 +130,18 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       },
     },
   };
-  const serverNameStore = {
-    ...structuredClone(objectStoreBase),
+  const serverNameCluster = {
+    ...structuredClone(validCluster),
+    metadata: { ...validCluster.metadata, name: "servername-override-probe" },
     spec: {
-      configuration: {
-        ...objectStoreBase.spec.configuration,
-        serverName: "foreign-server-override",
-      },
+      ...validCluster.spec,
+      plugins: [
+        {
+          name: pluginName,
+          isWALArchiver: true,
+          parameters: { barmanObjectName: "tenant-a", serverName: "foreign-server-override" },
+        },
+      ],
     },
   };
   const foreignRecoveryCluster = {
@@ -245,10 +251,10 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       actor: "gatekeeper",
       verb: "apply",
       namespace,
-      object: serverNameStore,
+      object: serverNameCluster,
       expectAllow: false,
       expectedPolicy: "cnpg-lab-shape",
-      expectedMessage: "ObjectStore requires the assigned name, destination prefix and cluster server identity",
+      expectedMessage: "Unexpected archive plugin or ObjectStore",
     },
     {
       id: "foreign-prefix-recovery",
@@ -259,7 +265,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       object: foreignRecoveryCluster,
       expectAllow: false,
       expectedPolicy: "cnpg-lab-shape",
-      expectedMessage: "External clusters must reference the assigned store or prefix",
+      expectedMessage: "External clusters require an assigned archive source",
     },
     {
       id: "job-unapproved-digest",
@@ -400,6 +406,23 @@ function labRbacManifests() {
   return items;
 }
 
+const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images"] as const;
+
+async function cleanupAdmissionPolicies(target: string[]) {
+  await runLabKubectl(target, [
+    "delete",
+    "validatingadmissionpolicybinding",
+    ...admissionPolicyNames,
+    "--ignore-not-found",
+  ]);
+  await runLabKubectl(target, [
+    "delete",
+    "validatingadmissionpolicy",
+    ...admissionPolicyNames,
+    "--ignore-not-found",
+  ]);
+}
+
 async function main() {
   const target = explicitTarget(process.argv.slice(2));
   await readGuard(target);
@@ -411,6 +434,7 @@ async function main() {
   } catch {
     await installReleases(target, false);
   }
+  await cleanupAdmissionPolicies(target);
   const scratch = await mkdtemp(join(dir, "admission-lab-"));
   async function applyList(items: readonly object[]) {
     const path = join(scratch, "apply.json");
@@ -493,9 +517,13 @@ async function main() {
       },
     });
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    try {
+      await cleanupAdmissionPolicies(target);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  exclusive(main).catch(fail);
+  exclusive(() => withDefaultConfigStamp(main)).catch(fail);

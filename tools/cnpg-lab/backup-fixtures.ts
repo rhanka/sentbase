@@ -31,6 +31,7 @@ export function backupFixtures(p: Pins, serviceIP: string) {
           credentialSecret: credential,
           endpointURL: "http://" + serviceIP + ":9000",
           pathStyle: true,
+          ...(physical === "true" && { retentionPolicy: "7d" }),
         },
       ),
     );

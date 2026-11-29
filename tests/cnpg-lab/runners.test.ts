@@ -1,12 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { expect, it } from "vitest";
+import { admission } from "../../tools/cnpg-lab/admission.js";
 import {
   admissionCases,
   buildActorKubeconfig,
   evaluateCaseOutcome,
   runAdmissionMatrix,
 } from "../../tools/cnpg-lab/admission-lab.js";
-import { config, pins, server } from "../../tools/cnpg-lab/common.js";
+import { config, context, pins, server } from "../../tools/cnpg-lab/common.js";
+import { prepareNodeLocalDir } from "../../tools/cnpg-lab/identity.js";
 import {
   defaultIntervalMs,
   defaultSampleCount,
@@ -54,6 +56,18 @@ it("runs the 9-case admission matrix across Warn+Audit then Deny and writes a JS
     "job-unapproved-digest",
     "operator-reconciliation",
   ]);
+  const denyBundle = admission(versions, "deny");
+  const policiesByName = new Map(
+    denyBundle.items
+      .filter((i): i is Extract<(typeof denyBundle.items)[number], { kind: "ValidatingAdmissionPolicy" }> => i.kind === "ValidatingAdmissionPolicy")
+      .map((p) => [p.metadata.name, p.spec.validations.map((v) => v.message)]),
+  );
+  for (const c of cases) {
+    if (c.expectedPolicy !== null) {
+      const messages = policiesByName.get(c.expectedPolicy) ?? [];
+      expect(messages).toContain(c.expectedMessage);
+    }
+  }
   const appliedStages: string[] = [];
   const written = new Map<string, any>();
   const summary = await runAdmissionMatrix(versions, {
@@ -119,6 +133,14 @@ it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recov
   const manifests = renderPitrManifests(versions, "10.43.0.9", "10.43.0.1", "172.22.0.2", "2026-11-28T20:52:57.377790Z");
   expect(manifests.scheduledBackup.spec.immediate).toBe(true);
   expect(manifests.sourceCluster.spec.backup).toEqual({ retentionPolicy: "7d" });
+  const dedicatedStore = manifests.fixtures.find(
+    (o: any) => o.kind === "ObjectStore" && o.metadata?.namespace === "lab-dedicated",
+  ) as any;
+  const recoveryStore = manifests.fixtures.find(
+    (o: any) => o.kind === "ObjectStore" && o.metadata?.namespace === "lab-recovery",
+  ) as any;
+  expect(dedicatedStore.spec.retentionPolicy).toBe("7d");
+  expect(recoveryStore.spec).not.toHaveProperty("retentionPolicy");
   expect(manifests.recoveryPlan.cluster.metadata).toMatchObject({ name: "recovered", namespace: "lab-recovery" });
   expect(manifests.recoveryPlan.objectStore.spec.configuration).toMatchObject({
     destinationPath: "s3://cnpg-lab/tenant-a",
@@ -148,6 +170,7 @@ it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recov
     async runBaseBackupAndMarkers() {
       return {
         scheduledBackupName: "dedicated",
+        scheduledBackupId: "20261129T115900",
         onDemandBackupId: "20261129T120000",
         markerAInsertedAt: "2026-11-29T12:01:00.100000Z",
         targetTime: "2026-11-29T12:01:02.000000Z",
@@ -218,8 +241,46 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
   expect(defaultSampleCount).toBe(40);
   expect((defaultIntervalMs * defaultSampleCount) / 1000).toBe(600); // 10 minutes
   const clusters = renderFootprintClusters(versions);
+  expect(clusters.pg16Namespace.metadata.name).toBe("lab-dedicated");
+  expect(clusters.pg16Pv.spec.local.path).toBe("/var/lib/cnpg-lab/dedicated");
   expect(clusters.pg16Cluster.spec.imageCatalogRef.major).toBe(16);
+  expect(clusters.pg17Namespace.metadata.name).toBe("lab-footprint-pg17");
+  expect(clusters.pg17Pv.spec.local.path).toBe("/var/lib/cnpg-lab/pool");
   expect(clusters.pg17Cluster.spec.imageCatalogRef.major).toBe(17);
+
+  const dockerCalls: string[][] = [];
+  const runId = "12345678-1234-1234-1234-123456789abc";
+  await prepareNodeLocalDir(context + "-agent-1", "/var/lib/cnpg-lab/dedicated", {
+    getSavedId: async () => runId,
+    exec: async (...args) => {
+      dockerCalls.push(args);
+      return args[0] === "inspect" ? runId : "";
+    },
+  });
+  expect(dockerCalls).toEqual([
+    ["inspect", "--format", '{{index .Config.Labels "opendb.cnpg-lab.id"}}', context + "-agent-1"],
+    ["exec", context + "-agent-1", "rm", "-rf", "/var/lib/cnpg-lab/dedicated"],
+    ["exec", context + "-agent-1", "mkdir", "-p", "/var/lib/cnpg-lab/dedicated"],
+    ["exec", context + "-agent-1", "chown", "26:26", "/var/lib/cnpg-lab/dedicated"],
+  ]);
+  await expect(
+    prepareNodeLocalDir("foreign-node", "/var/lib/cnpg-lab/dedicated", {
+      getSavedId: async () => runId,
+      exec: async () => runId,
+    }),
+  ).rejects.toThrow(/Invalid lab storage node/);
+  await expect(
+    prepareNodeLocalDir(context + "-agent-1", "/etc/passwd", {
+      getSavedId: async () => runId,
+      exec: async () => runId,
+    }),
+  ).rejects.toThrow(/Invalid lab node-local path/);
+  await expect(
+    prepareNodeLocalDir(context + "-agent-1", "/var/lib/cnpg-lab/dedicated", {
+      getSavedId: async () => runId,
+      exec: async () => "different-id",
+    }),
+  ).rejects.toThrow(/ownership mismatch/);
 
   const sampleOutput = [
     "NAMESPACE          POD               NAME                  CPU(cores)   MEMORY(bytes)",
@@ -243,12 +304,14 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
   });
 
   const written = new Map<string, any>();
+  const callOrder: string[] = [];
   let tick = 0;
   const report = await runFootprintStudy({
     sampleCount: 4,
     intervalMs: 15_000,
     sleepFn: async () => {},
     async runBackupWithSampling() {
+      callOrder.push("backup");
       return [
         "lab-dedicated dedicated-1 postgres 190m 65Mi\nlab-dedicated dedicated-1 plugin-barman-cloud 410m 66Mi",
         "lab-dedicated dedicated-1 postgres 199m 65Mi\nlab-dedicated dedicated-1 plugin-barman-cloud 433m 68Mi",
@@ -256,6 +319,7 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
     },
     async sampleTop() {
       tick++;
+      callOrder.push(`idle-${tick}`);
       return [
         `lab-dedicated dedicated-1 postgres ${10 + tick}m ${50 + tick}Mi`,
         `lab-dedicated dedicated-1 plugin-barman-cloud ${tick === 4 ? 3 : 1}m 23Mi`,
@@ -266,6 +330,7 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
       written.set(filename, r);
     },
   });
+  expect(callOrder).toEqual(["idle-1", "idle-2", "idle-3", "idle-4", "backup"]);
   expect(written.has("footprint-report.json")).toBe(true);
   expect(report.nodeCapacityContext.existingNodeCpuReservationPct).toEqual([78, 90]);
   expect(report.highlights.pg16StandardIdle.cpuMillis).toEqual({ p50: 12, p95: 14, max: 14 });
