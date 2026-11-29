@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
-import { createArgs, defaultConfigStamp, install } from "./k3d.js";
+import { rm } from "node:fs/promises";
+import { createArgs, withDefaultConfigStamp, install } from "./k3d.js";
+import { pathToFileURL } from "node:url";
+import { docker, liveIdentity, members, removeLabResources, runLabel, savedId, state } from "./identity.js";
 import { join } from "node:path";
 import {
   atomic,
@@ -15,67 +17,41 @@ import {
   pins,
   preflight,
   run,
-  server,
   MissingImage,
 } from "./common.js";
-import { bootstrap, bootstrapGuard, explicitTarget, readGuard, validateConfig } from "./guard.js";
+import {
+  bootstrap,
+  bootstrapGuard,
+  explicitTarget,
+  readGuard,
+  runLabKubectl,
+  validateConfig,
+} from "./guard.js";
 
-const state = join(dir, "cluster-id");
-const label = "opendb.cnpg-lab.id";
-const docker = (...args: string[]) => run("docker", args);
-
-async function nodes() {
-  const out = await docker(
-    "ps",
-    "-a",
-    "--filter",
-    "label=k3d.cluster=" + name,
-    "--format",
-    '{{.Names}} {{.Label "opendb.cnpg-lab.id"}}',
-  );
-  return out ? out.split("\n") : [];
-}
-async function identity(helperImage: string) {
-  const id = (await readFile(state, "utf8")).trim();
-  const members = await nodes();
-  const helperName = context + "-tools";
-  // k3d creates its helper separately from the server/agent runtime-label filter.
-  const found = members.filter((member) => member.split(" ")[0] !== helperName).sort();
-  if (found.length !== members.length) {
-    const image = await docker("inspect", "--format", "{{.Config.Image}}", helperName);
-    const networks = JSON.parse(
-      await docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", helperName),
-    );
-    if (image !== helperImage || Object.keys(networks).length !== 1 || !networks[context]) {
-      throw new Error("Unexpected k3d tools container identity");
-    }
-  }
-  const expected = ["server-0", "agent-0", "agent-1"].map((s) => context + "-" + s + " " + id).sort();
-  if (!/^[a-f0-9-]{36}$/.test(id) || JSON.stringify(found) !== JSON.stringify(expected))
-    throw new Error("Docker lab node identity mismatch");
-  const ports = JSON.parse(
-    await docker(
-      "inspect",
-      "--format",
-      '{{json (index .NetworkSettings.Ports "6443/tcp")}}',
-      context + "-server-0",
-    ),
-  );
-  if (ports?.length !== 1 || ports[0].HostIp !== "127.0.0.1" || ports[0].HostPort !== new URL(server).port)
-    throw new Error("Lab API port binding mismatch");
-}
 async function main() {
   const [action, ...args] = process.argv.slice(2);
   const target = explicitTarget(args);
   if (!["up", "down", "status"].includes(action ?? "")) throw new Error("Expected up, down or status");
   const versions = await pins();
+  if (action === "down") {
+    const helper = versions.images.find((i) => i.repository === "ghcr.io/k3d-io/k3d-tools");
+    if (!helper) throw new Error("Missing k3d tools image");
+    await withDefaultConfigStamp(async () => {
+      await bootstrapGuard(target);
+      await removeLabResources(docker, await savedId(), helper.repository + "@" + helper.digest);
+      await atomic(config, bootstrap);
+      await rm(state, { force: true });
+    });
+    console.log("Removed cluster", name);
+    return;
+  }
   if (action === "up") {
     await bootstrapGuard(target);
     await preflight();
   } else {
     await readGuard(target);
   }
-  if (action !== "up" && !(await nodes()).length) {
+  if (action !== "up" && !(await members(docker)).length) {
     console.log("No Docker node containers for", name);
     return;
   }
@@ -88,16 +64,13 @@ async function main() {
     return run(binary, cmd, { K3D_IMAGE_TOOLS: helperImage });
   }
   async function kubectl(...cmd: string[]) {
-    await readGuard(target);
-    await identity(helperImage);
-    return run("kubectl", [
-      ...target,
+    return runLabKubectl(target, [
       cmd[0] === "wait" ? "--request-timeout=200s" : "--request-timeout=30s",
       ...cmd,
     ]);
   }
   if (action === "up") {
-    if ((await nodes()).length) throw new Error("Named cluster already exists");
+    if ((await members(docker)).length) throw new Error("Named cluster already exists");
     const help = await k3d("cluster", "create", "--help");
     for (const flag of ["--kubeconfig-update-default", "--kubeconfig-switch-context"]) {
       if (!help.includes(flag)) throw new Error("Missing k3d create flag " + flag);
@@ -124,15 +97,8 @@ async function main() {
     const id = randomUUID();
     await atomic(state, id);
     await preflight();
-    const before = await defaultConfigStamp();
-    try {
-      await k3d(...createArgs(ref(k3s), label + "=" + id));
-    } finally {
-      const after = await defaultConfigStamp();
-      if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("Default kubeconfig changed");
-      console.log("Default kubeconfig unchanged", after);
-    }
-    await identity(helperImage);
+    await withDefaultConfigStamp(() => k3d(...createArgs(ref(k3s), runLabel + "=" + id)));
+    await liveIdentity();
     const raw = await k3d("kubeconfig", "get", name);
     validateConfig(raw);
     await atomic(config, raw);
@@ -140,21 +106,6 @@ async function main() {
     for (const node of expected) await kubectl("wait", "--for=create", node, "--timeout=180s");
     console.log(await kubectl("wait", "--for=condition=Ready", ...expected, "--timeout=180s"));
     console.log(await kubectl("get", "nodes", "-o", "wide"));
-  } else if (action === "down") {
-    await identity(helperImage);
-    await k3d("cluster", "delete", name);
-    // k3d can return while a node container is still exiting: wait, then remove only
-    // containers that carry this lab's k3d.cluster label.
-    for (let i = 0; i < 30 && (await nodes()).length; i++) await new Promise((r) => setTimeout(r, 2000));
-    for (const member of await nodes()) {
-      const container = member.split(" ")[0] ?? "";
-      if (!container.startsWith(context + "-")) throw new Error("Unexpected container " + container);
-      await docker("rm", "-f", container);
-    }
-    if ((await nodes()).length) throw new Error("Lab containers remain");
-    await rm(state);
-    await atomic(config, bootstrap);
-    console.log("Removed cluster", name);
   } else {
     console.log(await kubectl("get", "nodes", "-o", "wide"));
     const namespaces = (await kubectl("get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}"))
@@ -173,4 +124,4 @@ async function main() {
     console.log("PVC count per namespace", Object.fromEntries(counts));
   }
 }
-exclusive(main).catch(fail);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) exclusive(main).catch(fail);

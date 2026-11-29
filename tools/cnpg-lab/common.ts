@@ -60,9 +60,13 @@ export function validatePins(p: Pins) {
 export async function pins(): Promise<Pins> {
   return validatePins(JSON.parse(await readFile(versionsFile, "utf8")));
 }
-export function guardDisk(bytes: number) {
+export function guardDisk(bytes: number, filesystem = "/var/lib/docker") {
   if (!Number.isSafeInteger(bytes) || bytes < 50_000_000_000)
-    throw new Error("Refusing to start: /var/lib/docker requires 50 GB free, measured " + bytes + " bytes");
+    throw new Error("Refusing to start: " + filesystem + " requires 50 GB free, measured " + bytes + " bytes");
+}
+export function guardFilesystems(space: { docker: number; workspace: number }) {
+  guardDisk(space.docker);
+  guardDisk(space.workspace, "workspace");
 }
 export async function disk() {
   const free = async (path: string) => {
@@ -74,7 +78,7 @@ export async function disk() {
 export async function preflight() {
   const space = await disk();
   console.log("Free bytes", space);
-  guardDisk(space.docker);
+  guardFilesystems(space);
 }
 export async function prepare() {
   const tmp = join(root, "tmp");

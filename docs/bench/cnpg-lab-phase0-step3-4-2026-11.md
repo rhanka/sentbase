@@ -6,7 +6,7 @@ CNPG 1.30.2 recovered a new PG16 cluster with a read-only S3 identity. SQL verif
 
 All three nodes ran `v1.34.13+k3s1`, the latest stable 1.34 release found. The linux/amd64 Rancher digest is `sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a`. The 1.32.13 pin is under `legacy.k3s`. CNPG 1.30.x lists Kubernetes 1.34, 1.35 and 1.36 as supported. The D4 exceptions are PostGIS 16-3.4 and Barman sidecar v0.16.0. Plain PG16/17 uses Python-free standard Bookworm digests. [Release matrix, line 92](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/supported_releases.md#L92) · [Image and manifest ledger](../../tools/cnpg-lab/versions.json)
 
-Lab RBAC granted both impersonated service accounts the tested verbs. The writer policy covers primary CNPG resources. Status subresources retain their separate RBAC. The Cluster shape policy reads the administrator’s namespace ConfigMap. The lab caps are one instance and 1Gi. For plugin archiving, CEL checks the assigned ObjectStore name. The administrator controls that store’s destination. [Policies](../../tools/cnpg-lab/admission.ts) · [Parameters and ObjectStores](../../tools/cnpg-lab/backup-fixtures.ts)
+Lab RBAC granted both impersonated service accounts the tested verbs. The writer policy in that run covered primary CNPG resources. Status subresources retain their separate RBAC. The Cluster shape policy reads the administrator’s namespace ConfigMap. The lab caps are one instance and 1Gi. For plugin archiving, CEL checks the assigned ObjectStore name. The historical writer policy omitted the parameter ConfigMap and ObjectStore. The current fixtures also protect those writes and validate the store’s destination. Unit tests exercise the rendered policies. The API-server matrix below records an interactive run. [Policies](../../tools/cnpg-lab/admission.ts) · [Parameters and ObjectStores](../../tools/cnpg-lab/backup-fixtures.ts)
 
 | API-server case | Warn + Audit | Deny + Audit |
 |---|---|---|
@@ -32,6 +32,8 @@ The plugin v0.16.0 manifest matched SHA-256 `aee614683892dd4b44ff9f7afaca55254f1
 | A committed, target T recorded, B committed | Separate SQL transactions. A insert 20:52:55.121818, T **20:52:57.377790**, B insert 20:52:57.607869. Recovery stopped before B’s commit at 20:52:57.608042 |
 | WAL switch after B | `000000010000000000000007` archived at 20:53:01.109805. Reader listed its compressed object |
 | Recovery in separate namespace | `lab-recovery/recovered` created 20:53:05, Ready 20:57:24 (4m19s). A/B SQL counts **1/0**. Its own 1Gi PVC used the same lab worker |
+
+The S3 service setup, key rotation, backup scheduling and PITR marker checks in this section were interactive. The fixture renders the parameter ConfigMaps, ObjectStores and credential references.
 
 The source used writer Secret `archive-auth`. Recovery used reader Secret `restore-auth`. Reader GET of the assigned control succeeded. Its PUT to that prefix and GET of an existing foreign-prefix control both returned **403 AccessDenied**. Explicit foreign-prefix listing also returned 403. Barman’s bucket HEAD initially returned 403 and WAL archiving stalled. Allowing the bucket check when the prefix was absent restored archiving. **An unprefixed listing then exposed foreign key names**.
 

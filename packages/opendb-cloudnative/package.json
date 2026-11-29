@@ -1,0 +1,31 @@
+{
+  "name": "@sentropic/opendb-cloudnative",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "files": ["src", "dist"],
+  "exports": {
+    "./platform": {
+      "types": "./src/platform/index.ts",
+      "development": "./src/platform/index.ts",
+      "import": "./dist/platform/index.js"
+    },
+    "./tenant": {
+      "types": "./src/tenant/index.ts",
+      "development": "./src/tenant/index.ts",
+      "import": "./dist/tenant/index.js"
+    },
+    "./contracts": {
+      "types": "./src/contracts/index.ts",
+      "development": "./src/contracts/index.ts",
+      "import": "./dist/contracts/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "yaml": "^2.0.0"
+  }
+}

@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node", "vitest/globals"]
   },
-  "include": ["tools/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+  "include": ["tools/**/*.ts", "tests/**/*.ts", "packages/*/test/**/*.ts", "vitest.config.ts"]
 }

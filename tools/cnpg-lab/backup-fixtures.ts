@@ -1,3 +1,4 @@
+import { renderBackupFixtures } from "@sentropic/opendb-cloudnative/platform";
 import { isIPv4 } from "node:net";
 import { pathToFileURL } from "node:url";
 import { catalog } from "./admission.js";
@@ -15,35 +16,23 @@ export function backupFixtures(p: Pins, serviceIP: string) {
     ["lab-recovery", "restore-auth", "false"],
   ] as const) {
     items.push(
-      {
-        apiVersion: "v1",
-        kind: "ConfigMap",
-        metadata: { name: "cnpg-lab-policy", namespace },
-        data: {
-          maxInstances: "1",
+      ...renderBackupFixtures(
+        {
+          namespace,
+          maxInstances: 1,
           maxStorage: "1Gi",
-          requirePhysicalBackup: physical,
-          assignedStore: store,
-          assignedBackupPrefix: prefix,
+          requirePhysicalBackup: physical === "true",
+          ...(physical === "true"
+            ? { assignedStore: store, assignedBackupPrefix: prefix }
+            : { recovery: { store, prefix } }),
         },
-      },
-      {
-        apiVersion: "barmancloud.cnpg.io/v1",
-        kind: "ObjectStore",
-        metadata: { name: store, namespace },
-        spec: {
-          configuration: {
-            destinationPath: prefix,
-            endpointURL: "http://" + serviceIP + ":9000",
-            s3AddressingStyle: "path",
-            s3Credentials: {
-              accessKeyId: { name: credential, key: "accessKeyId" },
-              secretAccessKey: { name: credential, key: "secretAccessKey" },
-            },
-            wal: { compression: "gzip" },
-          },
+        {
+          parameterName: "cnpg-lab-policy",
+          credentialSecret: credential,
+          endpointURL: "http://" + serviceIP + ":9000",
+          pathStyle: true,
         },
-      },
+      ),
     );
   }
   return { apiVersion: "v1", kind: "List", items };

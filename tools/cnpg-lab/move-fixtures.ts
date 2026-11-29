@@ -1,17 +1,96 @@
 // Platform and legacy DBA fixtures, separate from tenant-side move.ts.
-import { randomBytes } from "node:crypto";
+import {
+  buildPgHbaRules,
+  renderTenantJob,
+  tenantWork,
+  validatePgHbaRule,
+} from "@sentropic/opendb-cloudnative/tenant";
+import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { atomic, context, dir, disk, pins, preflight, run } from "./common.js";
 import { imageRef } from "./render.js";
-import { labKube, namespace, ops, reader, type Endpoint } from "./move.js";
+import { labKube, namespace, ops, reader, type Endpoint, type Kube } from "./move-endpoints.js";
 
 const node = context + "-agent-0";
 const cnpg = "postgresql.cnpg.io/v1";
-const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro"];
+const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro", owner + "_drain"];
 const accounts = [...["atlas", "carto", "moving", "merging"].flatMap(rolesFor), "sibling", "legacy_admin"];
 const secret = (role: string) => role.replaceAll("_", "-");
 const meta = (name: string) => ({ name, namespace });
+export interface ClientSession {
+  exec: Kube;
+  upload(localFile: string, remoteFile: string): Promise<string>;
+  download(remoteFile: string, localFile: string): Promise<string>;
+}
+export type WithClient = <T>(role: string, action: (session: ClientSession) => Promise<T>) => Promise<T>;
+export function renderMoveClient(name: string, role: string, image: string) {
+  const job = renderTenantJob({
+    name,
+    namespace,
+    image,
+    secretName: secret(role),
+    command: ["sh", "-ec", "while [ ! -f done ]; do sleep 1; done"],
+  });
+  return {
+    ...job,
+    spec: {
+      ...job.spec,
+      activeDeadlineSeconds: 1800,
+      ttlSecondsAfterFinished: 60,
+      template: { spec: { ...job.spec.template.spec, nodeName: node } },
+    },
+  };
+}
+export function moveClients(kube: Kube, major: 16 | 17): WithClient {
+  return async (role, action) => {
+    const p = await pins();
+    const image =
+      major === 16
+        ? imageRef(p, "docker.io/library/postgres", "16-alpine")
+        : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "17-standard-bookworm");
+    const name = "move-client-" + randomUUID(),
+      path = join(dir, name + ".json");
+    const job = renderMoveClient(name, role, image);
+    await preflight();
+    await atomic(path, JSON.stringify(job));
+    try {
+      await kube("create", "-f", path);
+      await kube("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
+      const pod = await kube(
+        "get",
+        "pods",
+        "-l",
+        "job-name=" + name,
+        "-o",
+        "jsonpath={.items[0].metadata.name}",
+      );
+      if (!pod.startsWith(name + "-")) throw Error("Missing move client pod");
+      const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
+      await exec(
+        "sh",
+        "-ec",
+        'test "$(stat -c %u:%a "$PGPASSFILE")" = "$(id -u):600" && test "$(stat -c %a .)" = 700',
+      );
+      try {
+        return await action({
+          exec,
+          upload: (local, remote) => kube("cp", "-c", "client", "--no-preserve", local, pod + ":" + remote),
+          download: (remote, local) => kube("cp", "-c", "client", pod + ":" + remote, local),
+        });
+      } finally {
+        await exec("touch", tenantWork + "/done");
+        await kube("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
+      }
+    } finally {
+      try {
+        await kube("delete", "job", name, "--cascade=foreground", "--wait=true", "--ignore-not-found");
+      } finally {
+        await rm(path, { force: true });
+      }
+    }
+  };
+}
 export function fixtures(args: string[]) {
   const kube = labKube(args);
   async function apply(obj: object, workload = false) {
@@ -50,53 +129,6 @@ export function fixtures(args: string[]) {
       })),
       volumeMounts: roles.map((role) => ({ name: secret(role), mountPath: "/auth/" + role, readOnly: true })),
     };
-  }
-  async function client(major: number) {
-    const pod = "move-client-" + major;
-    const { volumes, volumeMounts } = mounts(
-      accounts.filter((r) => r !== "legacy_admin"),
-      "pgpass",
-    );
-    const image =
-      major === 16
-        ? imageRef(await pins(), "docker.io/library/postgres", "16-alpine")
-        : imageRef(await pins(), "ghcr.io/cloudnative-pg/postgresql", "17-standard-bookworm");
-    await apply(
-      {
-        apiVersion: "v1",
-        kind: "Pod",
-        metadata: meta(pod),
-        spec: {
-          nodeName: node,
-          automountServiceAccountToken: false,
-          volumes: [...volumes, { name: "work", emptyDir: { sizeLimit: "128Mi" } }],
-          containers: [
-            {
-              name: "client",
-              image,
-              command: ["sleep", "infinity"],
-              volumeMounts: [...volumeMounts, { name: "work", mountPath: "/work" }],
-              securityContext: {
-                runAsUser: 0,
-                allowPrivilegeEscalation: false,
-                readOnlyRootFilesystem: true,
-                capabilities: { drop: ["ALL"] },
-              },
-            },
-          ],
-        },
-      },
-      true,
-    );
-    await kube("wait", "--for=condition=Ready", "pod/" + pod, "--timeout=240s");
-    await kube(
-      "exec",
-      pod,
-      "--",
-      "sh",
-      "-ec",
-      'for f in /auth/*/pgpass; do test -f "$f" && test "$(stat -Lc %a:%u "$f")" = "600:$(id -u)"; done',
-    );
   }
   async function legacy(e: Endpoint) {
     const image = imageRef(
@@ -155,7 +187,7 @@ export function fixtures(args: string[]) {
         q,
       );
     for (const role of rolesFor(e.owner)) {
-      await admin("postgres", "CREATE ROLE " + role + " LOGIN");
+      await admin("postgres", "CREATE ROLE " + role + " LOGIN" + (role === ops(e) ? " NOINHERIT" : ""));
       await kube(
         "exec",
         e.host,
@@ -167,17 +199,20 @@ export function fixtures(args: string[]) {
         role,
       );
     }
+    await admin("postgres", "GRANT pg_signal_backend TO " + e.owner + "_drain");
     await admin("postgres", "GRANT " + e.owner + " TO " + ops(e));
     await admin("postgres", "CREATE DATABASE " + e.db + " OWNER " + e.owner + " TEMPLATE template0");
     if (e.spatial) await admin(e.db, "CREATE EXTENSION postgis");
   }
-  function roles(names: string[]) {
+  function roles(e: Endpoint) {
+    const names = e.owner === "sibling" ? [e.owner] : rolesFor(e.owner);
     return names.map((name) => ({
       name,
       login: true,
       connectionLimit: -1,
       passwordSecret: { name: secret(name) },
-      ...(name.endsWith("_ops") && { inRoles: [name.slice(0, -4)] }),
+      ...(name === ops(e) && { inherit: false, inRoles: [e.owner] }),
+      ...(name === e.owner + "_drain" && { inRoles: ["pg_signal_backend"] }),
     }));
   }
   async function verifyNode() {
@@ -228,7 +263,7 @@ export function fixtures(args: string[]) {
       if (image) await run("docker", ["exec", node, "crictl", "--timeout=120s", "rmi", image.id]);
     }
   }
-  async function cluster(name: string, major: number, owners: string[], spatial = false) {
+  async function cluster(name: string, major: number, endpoints: Endpoint[], spatial = false) {
     await verifyNode();
     // The PG17 move rehearsal uses the disposable worker's /run tmpfs.
     const path = (major === 17 ? "/run/cnpg-lab/" : "/var/lib/cnpg-lab/") + name;
@@ -272,7 +307,7 @@ export function fixtures(args: string[]) {
           throw Error("Offline target image missing");
       console.log("Cached-only target, pull policy Never", name, await disk());
     }
-    const names = owners.flatMap((o) => (o === "sibling" ? [o] : rolesFor(o)));
+    const pairs = endpoints.flatMap((e) => roles(e).map((r) => ({ database: e.db, role: r.name })));
     await apply(
       {
         apiVersion: cnpg,
@@ -285,12 +320,9 @@ export function fixtures(args: string[]) {
           enableSuperuserAccess: false,
           storage: { size: "1Gi", storageClass: "lab-local" },
           resources: { requests: { cpu: "100m", memory: "256Mi" } },
-          managed: { roles: roles(names) },
+          managed: { roles: endpoints.flatMap(roles) },
           postgresql: {
-            pg_hba: names.flatMap((role) => [
-              "hostssl " + role.split("_")[0] + " " + role + " all scram-sha-256",
-              "host all " + role + " all reject",
-            ]),
+            pg_hba: buildPgHbaRules(pairs).rules,
           },
         },
       },
@@ -317,7 +349,9 @@ export function fixtures(args: string[]) {
       "--timeout=180s",
     );
   }
-  async function fence(e: Endpoint, limit: number) {
+  async function fence(e: Endpoint, limit: 0 | -1, members: string[]) {
+    if (!members.includes(e.owner) || members.some((r) => !/^[a-z][a-z0-9_]{0,62}$/.test(r)))
+      throw Error("Invalid writer inventory");
     if (e.host.startsWith("legacy-")) {
       await kube(
         "exec",
@@ -330,30 +364,27 @@ export function fixtures(args: string[]) {
         "-U",
         "postgres",
         "-c",
-        "ALTER ROLE " + e.owner + " CONNECTION LIMIT " + limit,
+        members.map((role) => "ALTER ROLE " + role + " CONNECTION LIMIT " + limit).join("; "),
       );
     } else {
       const cl = e.host.replace(/-rw$/, "");
       const spec = JSON.parse(await kube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}")) as {
         name: string;
       }[];
-      const index = spec.findIndex((r) => r.name === e.owner);
-      if (index < 0) throw Error("Missing managed writer");
-      const path = "/spec/managed/roles/" + index;
-      await kube(
-        "patch",
-        "cluster",
-        cl,
-        "--type=json",
-        "-p",
-        JSON.stringify([
-          { op: "test", path: path + "/name", value: e.owner },
-          { op: "replace", path: path + "/connectionLimit", value: limit },
-        ]),
-      );
+      const patch = members.flatMap((role) => {
+        const index = spec.findIndex((r) => r.name === role);
+        if (index < 0) throw Error("Missing managed writer " + role);
+        const path = "/spec/managed/roles/" + index;
+        return [
+          { op: "test", path: path + "/name", value: role },
+          { op: "add", path: path + "/connectionLimit", value: limit },
+        ];
+      });
+      await kube("patch", "cluster", cl, "--type=json", "-p", JSON.stringify(patch));
     }
   }
   async function hba(cluster: string, lines: string[]) {
+    const checked = lines.map(validatePgHbaRule);
     const before = JSON.parse(
       await kube("get", "cluster", cluster, "-o", "jsonpath={.spec.postgresql.pg_hba}"),
     ) as string[];
@@ -366,11 +397,11 @@ export function fixtures(args: string[]) {
       "-p",
       JSON.stringify([
         { op: "test", path: "/spec/postgresql/pg_hba", value: before },
-        { op: "replace", path: "/spec/postgresql/pg_hba", value: [...lines, ...before] },
+        { op: "replace", path: "/spec/postgresql/pg_hba", value: [...checked, ...before] },
       ]),
     );
   }
-  async function addMergeRoles() {
+  async function addMergeRoles(e: Endpoint) {
     const cl = "shared";
     const current = JSON.parse(await kube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}"));
     await kube(
@@ -381,16 +412,10 @@ export function fixtures(args: string[]) {
       "-p",
       JSON.stringify([
         { op: "test", path: "/spec/managed/roles", value: current },
-        ...roles(rolesFor("merging")).map((value) => ({ op: "add", path: "/spec/managed/roles/-", value })),
+        ...roles(e).map((value) => ({ op: "add", path: "/spec/managed/roles/-", value })),
       ]),
     );
-    await hba(
-      cl,
-      rolesFor("merging").flatMap((r) => [
-        "hostssl merging " + r + " all scram-sha-256",
-        "host all " + r + " all reject",
-      ]),
-    );
+    await hba(cl, buildPgHbaRules(roles(e).map((r) => ({ database: e.db, role: r.name }))).rules);
   }
-  return { kube, releaseLegacy, init, client, legacy, cluster, database, fence, hba, addMergeRoles };
+  return { kube, releaseLegacy, init, legacy, cluster, database, fence, hba, addMergeRoles };
 }

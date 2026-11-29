@@ -1,0 +1,217 @@
+import { createHash } from "node:crypto";
+import {
+  crossTenantRefusal,
+  dnsLabel,
+  validateDatabaseRequest,
+  type DatabaseRequestV1,
+  type PlacementMode,
+} from "../contracts/request.js";
+import type { ConditionalObjectChange } from "../contracts/ports.js";
+import { cpuMillis, quantityBytes } from "../contracts/quantities.js";
+import { namespaceParameters, type NamespacePolicy } from "./backup.js";
+import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
+import { preflightQuota, type MoveSource, type QuotaInput } from "./quota.js";
+import {
+  renderCluster,
+  renderDatabase,
+  renderNetworkPolicy,
+  clusterPgHba,
+  type DatabaseSlot,
+  type ClusterTarget,
+} from "./render.js";
+
+export interface PlatformPolicy {
+  defaultPlacement: PlacementMode;
+  tenantNamespace: string;
+  sameTenantPool?: string;
+  crossTenantPool?: { name: string; namespace: string };
+  namespacePolicy: NamespacePolicy;
+  instances?: number;
+  storageClass: string;
+  operatorNamespace?: string;
+  catalog: CatalogDefinition;
+  images: readonly ImagePin[];
+  // The host supplies additional extensions it has qualified for this catalog.
+  extensions?: readonly string[];
+}
+
+function digest(value: unknown): string {
+  const json = JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : v,
+  );
+  return createHash("sha256").update(json).digest("hex");
+}
+function slotFor(input: unknown): DatabaseSlot {
+  const result = validateDatabaseRequest(input);
+  if (!result.ok) throw new Error(result.diagnostics.map((d) => d.path + " " + d.message).join(", "));
+  const request = structuredClone(result.value);
+  const id = digest([request.tenant, request.environment, request.app, request.name]).slice(0, 16);
+  const slug = request.name.slice(0, 32).replace(/-+$/, "");
+  // Physical identifiers stay distinct even when two tenants request the same logical DB name.
+  const suffix = slug.replaceAll("-", "_") + "_" + id;
+  return { request, name: "db-" + slug + "-" + id, database: "db_" + suffix, owner: "app_" + suffix };
+}
+function byteQuantity(n: number) {
+  if (!Number.isSafeInteger(n)) throw new Error("Cluster size exceeds representable capacity");
+  for (const [unit, scale] of [
+    ["Ti", 1024 ** 4],
+    ["Gi", 1024 ** 3],
+    ["Mi", 1024 ** 2],
+    ["Ki", 1024],
+  ] as const)
+    if (n % scale === 0) return String(n / scale) + unit;
+  return String(n);
+}
+function resolvePlacement(slots: DatabaseSlot[], policy: PlatformPolicy) {
+  const first = slots[0]!;
+  const placement = first.request.placement ?? policy.defaultPlacement;
+  const namespace = policy.namespacePolicy.namespace;
+  const sameTenant = slots.every(
+    ({ request: r }) => r.tenant === first.request.tenant && r.environment === first.request.environment,
+  );
+  if (slots.some(({ request }) => (request.placement ?? policy.defaultPlacement) !== placement))
+    throw new Error("Requests select different placements");
+  let name: string | undefined;
+  switch (placement) {
+    case "dedicated":
+      if (slots.length !== 1) throw new Error("Dedicated placement requires one database");
+      name = "pg-" + first.name;
+      break;
+    case "same-tenant-pool":
+      if (!sameTenant) throw new Error("A same-tenant pool requires one tenant and environment");
+      name = policy.sameTenantPool;
+      break;
+    case "cross-tenant-pool":
+      if (
+        policy.crossTenantPool?.namespace !== namespace ||
+        !namespace.startsWith("pg-shared-") ||
+        policy.namespacePolicy.requirePhysicalBackup !== false
+      )
+        throw new Error("Cross-tenant pool requires an opted-in logical-only shared namespace");
+      for (const { request } of slots) {
+        const reason = crossTenantRefusal(request);
+        if (reason) throw new Error(reason);
+      }
+      name = policy.crossTenantPool.name;
+      break;
+    default:
+      throw new Error("Unknown placement mode");
+  }
+  if (!name || !dnsLabel.test(name)) throw new Error("A configured cluster name is required");
+  if (
+    placement !== "cross-tenant-pool" &&
+    (namespace !== policy.tenantNamespace || namespace.startsWith("pg-shared-"))
+  )
+    throw new Error("Tenant placement requires its hosting namespace");
+  return { name, namespace, placement };
+}
+
+// Plan a new target from its full membership. Existing pools require a separate revision-checked change.
+export function plan(input: unknown, policy: PlatformPolicy, quota: QuotaInput, moveSource?: MoveSource) {
+  const slots = (Array.isArray(input) ? input : [input])
+    .map(slotFor)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (!slots.length || new Set(slots.map((s) => s.name)).size !== slots.length)
+    throw new Error("Expected distinct database requests");
+  const placement = resolvePlacement(slots, policy);
+  const parameters = namespaceParameters(policy.namespacePolicy);
+  const catalog = renderCatalog(policy.catalog, policy.images);
+  const { major, flavor } = slots[0]!.request.engine;
+  const image = catalog.spec.images.find((i) => i.major === major);
+  if (!image || policy.catalog.flavor !== flavor)
+    throw new Error("No admitted image for the requested engine");
+  const extensions = new Set([
+    "plpgsql",
+    ...(flavor === "postgis" ? ["postgis"] : []),
+    ...(policy.extensions ?? []),
+  ]);
+  let cpu = 0,
+    memory = 0,
+    limit = 0,
+    storage = 0;
+  for (const { request } of slots) {
+    if (
+      request.engine.major !== major ||
+      request.engine.flavor !== flavor ||
+      request.engine.extensions?.some((e) => !extensions.has(e))
+    )
+      throw new Error("Incompatible engine or extension for catalog");
+    if (request.backup.pitrDays && parameters.requirePhysicalBackup !== "true")
+      throw new Error("PITR requires physical backups");
+    cpu += cpuMillis(request.size.cpuRequest);
+    memory += quantityBytes(request.size.memoryRequest);
+    limit += quantityBytes(request.size.memoryLimit);
+    storage += quantityBytes(request.size.storage);
+  }
+  const instances = policy.instances ?? 1;
+  if (
+    !Number.isSafeInteger(instances) ||
+    instances < 1 ||
+    instances > policy.namespacePolicy.maxInstances ||
+    storage > quantityBytes(policy.namespacePolicy.maxStorage)
+  )
+    throw new Error("Cluster exceeds namespace caps");
+  const operatorNamespace = policy.operatorNamespace ?? "cnpg-system";
+  if (!dnsLabel.test(operatorNamespace) || !dnsLabel.test(policy.storageClass))
+    throw new Error("Invalid operator namespace or storage class");
+  const required = {
+    pods: instances,
+    pvcs: instances,
+    cpuMillis: instances * cpu,
+    memoryBytes: instances * memory,
+    storageBytes: instances * storage,
+  };
+  if (!moveSource && slots.some(s => s.request.migration))
+    throw new Error("Move preflight requires the source location and quota usage");
+  const quotaReport = preflightQuota(quota, placement.namespace, required, moveSource);
+  const target: ClusterTarget = {
+    ...placement,
+    slots,
+    instances,
+    operatorNamespace,
+    storageClass: policy.storageClass,
+    size: {
+      cpuRequest: cpu + "m",
+      memoryRequest: byteQuantity(memory),
+      memoryLimit: byteQuantity(limit),
+      storage: byteQuantity(storage),
+    },
+    imageCatalog: {
+      name: catalog.metadata.name,
+      major,
+      image: image.image,
+      resourceVersion: policy.catalog.resourceVersion,
+    },
+    assignedStore: parameters.requirePhysicalBackup === "true" ? parameters.assignedStore : undefined,
+  };
+  const cluster = renderCluster(target);
+  const databases = slots.map((slot) => renderDatabase(target, slot));
+  const networkPolicy = renderNetworkPolicy(target);
+  const changes: ConditionalObjectChange[] = [networkPolicy, cluster, ...databases].map((object) => ({
+    object,
+    expected: "absent",
+  }));
+  const requestDigest = digest(slots.map((s) => s.request));
+  const policyDigest = digest(policy);
+  return {
+    requestDigest,
+    policyDigest,
+    planDigest: digest([requestDigest, policyDigest, changes]),
+    target,
+    required: quotaReport.delta,
+    peak: quotaReport.peak,
+    quota: quotaReport,
+    refusalProbes: clusterPgHba(target).refusalProbes,
+    changes,
+    cluster,
+    databases,
+    networkPolicy,
+    secretIntents: cluster.spec.managed.roles.map((r) => ({
+      namespace: target.namespace,
+      name: r.passwordSecret.name,
+      role: r.name,
+    })),
+  };
+}

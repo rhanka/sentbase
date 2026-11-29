@@ -65,4 +65,4 @@ After a native pull timed out, a temporary loopback registry served digest-verif
 
 `npm run check:ts` and `npm run check:no-python` passed. Vitest passed all 12 lab tests. A second pin run produced byte-identical JSON. No npm dependencies were added.
 
-Step 2 needs a decision on enforcing k3d targeting in the wrapper, then a live three-node run, digest review, DNS and storage provisioning, operator/CRD readiness, placement and isolation evidence. The step 1 create command disables bundled workloads to keep their image pulls out of node preflight.
+Step 2 needs a decision on enforcing k3d targeting in the wrapper, then a live three-node run, digest review, DNS and storage provisioning, operator/CRD readiness, placement and isolation evidence. The current create arguments disable Traefik, local storage and ServiceLB. CoreDNS and metrics-server remain enabled and their bundled images are outside the lab image ledger. [Create arguments](../../tools/cnpg-lab/k3d.ts)

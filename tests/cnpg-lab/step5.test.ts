@@ -13,16 +13,20 @@ describe("tenant move gates", () => {
     prepared: 0,
     maxPrepared: "0",
     content: "a".repeat(64),
+    ddl: "d".repeat(64),
+    sequences: "e".repeat(64),
   };
-  it("keeps ACLs, extension data and similarly named user objects in the restore list", () => {
+  it("keeps user ACLs and removes pre-created extension data and ACLs", () => {
     const entries = [
       "6; 3079 12 EXTENSION - postgis",
       "88; 0 0 COMMENT - EXTENSION postgis",
       "9; 1259 29 TABLE public extension_events app",
       "22; 0 2 TABLE DATA public spatial_ref_sys postgres",
       "97; 0 0 ACL public TABLE extension_events app",
+      "98; 0 0 ACL - EXTENSION postgis app",
+      "99; 0 0 ACL public TABLE spatial_ref_sys postgres",
     ];
-    expect(filterToc(entries.join("\n"))).toBe(entries.slice(2).join("\n"));
+    expect(filterToc(entries.join("\n"))).toBe([entries[2], entries[4]].join("\n"));
     expect(() => filterToc("; header only")).toThrow();
   });
   it("accepts sibling WAL and read transactions across a WAL segment boundary", () => {
@@ -44,18 +48,20 @@ describe("tenant move gates", () => {
   });
   it("refuses an existing user table before starting a restore", async () => {
     const kube = vi.fn(async () => "3; 1259 42 TABLE public previous_copy moving");
-    const tenant = new TenantMove(kube, "move-client-17");
+    const tenant = new TenantMove((_role, use) => use({ exec: kube, download: vi.fn(), upload: vi.fn() }));
     await expect(tenant.empty(sites.single)).rejects.toThrow("Occupied target refused: single-rw/moving");
     expect(kube).toHaveBeenCalledTimes(1);
   });
   it("rejects prepared transactions at precheck", async () => {
-    const tenant = new TenantMove(async () => "2|1", "move-client-17");
+    const tenant = new TenantMove((_role, use) =>
+      use({ exec: async () => "2|1", download: vi.fn(), upload: vi.fn() }),
+    );
     await expect(tenant.precheck(sites.pool)).rejects.toThrow("Prepared transactions prevent fencing");
   });
   it("rejects a mismatched target before updating the route", async () => {
     const tenant = new TenantMove(async () => {
       throw Error("Unexpected Kubernetes operation");
-    }, "move-client-17");
+    });
     vi.spyOn(tenant, "routed").mockResolvedValue(sites.pool);
     vi.spyOn(tenant, "snapshot").mockResolvedValue("different synthetic contents");
     await expect(tenant.switch("moving", sites.pool, sites.single, before)).rejects.toThrow(

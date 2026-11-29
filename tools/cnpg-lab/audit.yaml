@@ -5,5 +5,7 @@ rules:
   - level: Metadata
     resources:
       - group: postgresql.cnpg.io
-        resources: [clusters, databases, backups, scheduledbackups]
+        resources: [clusters, databases, backups, scheduledbackups, imagecatalogs, clusterimagecatalogs]
+      - group: barmancloud.cnpg.io
+        resources: [objectstores]
   - level: None
