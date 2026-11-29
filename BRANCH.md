@@ -1,35 +1,56 @@
-# Fix: clear npm audit, bump @hono/node-server and hono past path-handling advisories
+# Fix: dependency and security updates
 
 ## Objective
-Replace the vulnerable `@hono/node-server` 2.0.2 with 2.1.11 and `hono` 4.12.25 with 4.13.23, clear every
-`npm audit` finding of the locked graph (dev toolchain included), keep a single runtime copy of each, and add a
-regression test that fails on 2.0.2 and passes on 2.1.6.
+Dependency and security updates: replace vulnerable `@hono/node-server` 2.0.2 with 2.1.11 and `hono` 4.12.25 with
+4.13.23, clear every `npm audit` finding of the locked graph, add a path-handling regression test, and fold all open
+Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single branch.
 
 ## Scope / Guardrails
 - Based on `main` after PR #1 (harness) merged as df9c035.
-- Only the Node dependency graph, one regression test and two npm make targets change. No engine change.
+- Dependency manifests/lockfiles, toolchain/runtime Docker pins, CI action pins, one regression test and make targets
+  for dependency updates change. No engine change.
 - Make-only; worktree `tmp/fix-hono-node-server-ghsa`. Zero Python. English.
-- Request origin: s-conductor security notice, 2026-11-07 (references: sentropic PR #938, immo PR #1016).
+- Request origin: s-conductor security notice (2026-11-07) and owner consolidation decision (2026-11-29).
 
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
+  - `.h2a-lane.json`
   - `package.json`
   - `package-lock.json`
   - `tests/security/**`
-- **Forbidden Paths (must not change in this branch)**:
-  - `crates/**`
   - `Cargo.toml`
   - `Cargo.lock`
+  - `tools/Dockerfile.pins`
+  - `Dockerfile.alpine`
   - `.github/workflows/**`
+- **Forbidden Paths (must not change in this branch)**:
+  - `crates/**`
+  - `rust-toolchain.toml`
+  - `.githooks/**`
+  - `tools/check-attribution.sh`
+  - `LICENSE`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
-  - `Makefile` (BR02-EX1)
+  - `Makefile` (BR02-EX1, BR02-EX2)
+  - `Cargo.toml` (BR02-EX3)
+  - `Dockerfile.alpine` (BR02-EX4)
+  - `.github/workflows/**` (BR02-EX5)
 - **Exception process**:
   - Declare exception ID `BRxx-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
 
 ## Feedback Loop
 - `BR02-EX1` Makefile: add `npm-install` (NPM_LIB, NPM_DEV, pinned toolchain, `--save-exact`) and `npm-audit`
   (`--audit-level=high`) so dependency bumps and their audit go through make. Impact: two new targets. Rollback: revert.
+- `BR02-EX2` Makefile: add `cargo-update` (`CRATES`, pinned toolchain) so Cargo lockfile updates run in Docker via make.
+  Impact: one new target. Rollback: revert.
+- `BR02-EX3` `Cargo.toml` / `Cargo.lock`: allow Cargo dependency updates and evaluation of major `schemars` 0.8.22 →
+  1.2.1 (PR #21). Impact: workspace dependency manifest and lockfile. Rollback: revert to `0.8`.
+- `BR02-EX4` `Dockerfile.alpine` / `tools/Dockerfile.pins`: update toolchain digests (`rust:bookworm`, `rust:alpine`,
+  `node:26-bookworm`, PR #11, #12) and runtime base `alpine:3.20` → `alpine:3.24` pinned by digest with preinstalled
+  `ca-certificates-bundle` version verification (PR #10). Impact: toolchain and runtime base images. Rollback: revert.
+- `BR02-EX5` `.github/workflows/**`: bump `actions/checkout` from 6.1.0 to 7.0.1 (PR #15) and
+  `actions/upload-artifact` from 4.6.2 to 7.0.2 (PR #17), pinned by full SHA. Impact: CI workflow action pins.
+  Rollback: revert action SHAs.
 - Advisory register for `@hono/node-server` 2.0.2, all fixed by 2.1.6:
   - Repository advisories (honojs/node-server, published 2026-11-02, not yet in the global database: read with
     `gh api /repos/honojs/node-server/security-advisories`; `/advisories/<id>` returns 404):
@@ -61,5 +82,12 @@ regression test that fails on 2.0.2 and passes on 2.1.6.
   - [x] `tests/security/hono-node-server-path.test.ts` (20 cases): fails on 2.0.2 (version floor, `%2541`
         double decode, two backslash proxy-bypass paths), passes on 2.1.6.
   - [x] Lot gate: `make npm-audit` (0 vulnerabilities), `make check-ts`, `make vitest` (58/58).
+- [ ] **Lot 2 — Consolidate open Dependabot updates**
+  - [x] Extend `BRANCH.md` scope (`BR02-EX2`..`BR02-EX5`) and add `make cargo-update` target.
+  - [ ] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle` version in `Dockerfile.alpine` (#10).
+  - [ ] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
+  - [ ] GitHub Actions major updates in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15) and `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
+  - [ ] npm minor/patch updates (`tsx` 4.22.4 → 4.23.15 #20, `postcss` 8.5.34 #27; `vitest` 4.1.11 #25 already ≥ 4.1.12) and major updates (`@types/node` 22 → 26 #14, `vitest` 4 → 5.1.2 #18).
+  - [ ] Cargo patch updates (`clap` 4.6.7 #24, `serde` 1.0.229 #22, `serde_json` 1.0.154 #23, `async-trait` 0.1.92 #19, `rustls` 0.23.46 #28) and evaluate major `schemars` 0.8.22 → 1.2.1 (#21).
 - [ ] **Lot N — Final validation**
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=chore/harness-adopt..HEAD`; CI green; owner sign-off; remove `BRANCH.md` before merge.
+  - [ ] `make check`, `make image`, `make image-integration`, `make npm-audit`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; CI green; owner sign-off; remove `BRANCH.md` before merge.
