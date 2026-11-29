@@ -17,7 +17,30 @@ const files = [...new Set([
   git('diff', '--name-only', '-z', '--'),
   git('ls-files', '--others', '--exclude-standard', '-z'),
 ].flatMap(output => output.split('\0').filter(Boolean)))];
-const text = readFileSync('BRANCH.md', 'utf8');
+// The harness removes BRANCH.md in the last commit before merge. In that case the scope is the last version
+// declared in this range; a branch that never declared one, or whose deleting commit changes anything else,
+// still fails.
+function lastDeclaredScope() {
+  const match = /^(.*?)(\.{2,3})(.*)$/.exec(range);
+  if (!match) throw Error(`BRANCH.md missing and SCOPE_RANGE is not a range: ${range}`);
+  const head = match[3] || 'HEAD';
+  const base = match[2] === '...' ? git('merge-base', match[1] || 'HEAD', head).trim() : match[1];
+  const deleted = git('log', '--format=%H', '--diff-filter=D', '-1', `${base}..${head}`, '--', 'BRANCH.md').trim();
+  if (!deleted) throw Error('BRANCH.md missing: this branch declares no scope');
+  const changed = git('show', '--name-only', '--format=', deleted).split('\n').filter(Boolean);
+  if (changed.length !== 1 || changed[0] !== 'BRANCH.md') {
+    throw Error(`Commit ${deleted.slice(0, 7)} removes BRANCH.md together with other paths`);
+  }
+  console.log(`scope-check: BRANCH.md removed in ${deleted.slice(0, 7)}; using its last declared version`);
+  return git('show', `${deleted}^:BRANCH.md`);
+}
+let text;
+try {
+  text = readFileSync('BRANCH.md', 'utf8');
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+  text = lastDeclaredScope();
+}
 const parsed = parseBranchMd(text);
 if (!parsed.allowedPaths.length || !parsed.forbiddenPaths.length) throw Error('Incomplete BRANCH.md scope');
 const profile = JSON.parse(readFileSync('harness.profile.json', 'utf8'));
