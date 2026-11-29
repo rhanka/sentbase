@@ -1,0 +1,501 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parse, stringify } from "yaml";
+import { guardKubectlCommand, guardKubeTarget } from "@sentropic/opendb-cloudnative/platform";
+import { renderTenantJob } from "@sentropic/opendb-cloudnative/tenant";
+import { actors, admission, catalog, catalogName, pluginName } from "./admission.js";
+import { backupFixtures } from "./backup-fixtures.js";
+import {
+  atomic,
+  childEnv,
+  config,
+  context,
+  dir,
+  exclusive,
+  fail,
+  hash,
+  pins,
+  preflight,
+  server,
+  type Pins,
+} from "./common.js";
+import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
+import { liveIdentity } from "./identity.js";
+import { installReleases } from "./install.js";
+
+export type ActorKey = keyof typeof actors;
+export type AdmissionStage = "warn" | "deny";
+
+export interface AdmissionCase {
+  id:
+    | "valid-gatekeeper-write"
+    | "tenant-direct-write"
+    | "gatekeeper-bad-shape"
+    | "tenant-policy-configmap-edit"
+    | "tenant-objectstore-edit"
+    | "servername-override"
+    | "foreign-prefix-recovery"
+    | "job-unapproved-digest"
+    | "operator-reconciliation";
+  description: string;
+  actor: ActorKey;
+  verb: "apply";
+  namespace: string;
+  object: { apiVersion: string; kind: string; metadata: { name: string; namespace?: string; [k: string]: unknown }; [k: string]: unknown };
+  expectAllow: boolean;
+  expectedPolicy: "cnpg-lab-writer" | "cnpg-lab-shape" | "cnpg-lab-job-images" | null;
+  expectedMessage: string | null;
+}
+
+export interface AdmissionCaseReceipt {
+  caseId: AdmissionCase["id"];
+  stage: AdmissionStage;
+  actor: string;
+  resource: { kind: string; namespace: string; name: string };
+  decision: "accepted" | "warned" | "denied";
+  expectedDecision: "accepted" | "warned" | "denied";
+  matchedPolicy: string | null;
+  matchedMessage: string | null;
+  passed: boolean;
+  recordedAt: string;
+}
+
+export function buildActorKubeconfig(baseRaw: string, actorPath: string, token: string): string {
+  if (!token || /[\r\n\0\s]/.test(token)) throw new Error("Expected a single-line ServiceAccount token");
+  const parsed = parse(baseRaw);
+  const ca = parsed?.clusters?.[0]?.cluster?.["certificate-authority-data"];
+  if (typeof ca !== "string" || !ca) throw new Error("Missing lab CA data in base kubeconfig");
+  const doc = {
+    apiVersion: "v1",
+    kind: "Config",
+    "current-context": context,
+    clusters: [{ name: context, cluster: { server, "certificate-authority-data": ca } }],
+    contexts: [{ name: context, context: { cluster: context, user: context } }],
+    users: [{ name: context, user: { token } }],
+  };
+  const yaml = stringify(doc);
+  guardKubeTarget({ kubeconfig: actorPath, context, expectedServerFingerprint: hash(server) }, yaml);
+  return yaml;
+}
+
+export function admissionCases(versions: Pins): AdmissionCase[] {
+  const group = "postgresql.cnpg.io";
+  const apiVersion = group + "/v1";
+  const namespace = "lab-dedicated";
+  const validCluster = {
+    apiVersion,
+    kind: "Cluster",
+    metadata: { name: "admission-probe", namespace, labels: { "opendb.io/request": "req-probe-01" } },
+    spec: {
+      instances: 1,
+      enableSuperuserAccess: false,
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      storage: { storageClass: "lab-local", size: "1Gi" },
+      resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
+      plugins: [{ name: pluginName, isWALArchiver: true, parameters: { barmanObjectName: "tenant-a" } }],
+    },
+  };
+  const badShapeCluster = {
+    ...structuredClone(validCluster),
+    metadata: { ...validCluster.metadata, name: "bad-shape-probe" },
+    spec: { ...validCluster.spec, enableSuperuserAccess: true, instances: 2 },
+  };
+  const policyConfigMap = {
+    apiVersion: "v1",
+    kind: "ConfigMap",
+    metadata: { name: "cnpg-lab-policy", namespace },
+    data: {
+      maxInstances: "9",
+      maxStorage: "64Gi",
+      requirePhysicalBackup: "false",
+    },
+  };
+  const objectStoreBase = {
+    apiVersion: "barmancloud.cnpg.io/v1",
+    kind: "ObjectStore",
+    metadata: { name: "tenant-a", namespace },
+    spec: {
+      configuration: {
+        destinationPath: "s3://cnpg-lab/tenant-a",
+        endpointURL: "http://10.43.0.9:9000",
+        s3AddressingStyle: "path",
+        s3Credentials: {
+          accessKeyId: { name: "archive-auth", key: "accessKeyId" },
+          secretAccessKey: { name: "archive-auth", key: "secretAccessKey" },
+        },
+      },
+    },
+  };
+  const serverNameStore = {
+    ...structuredClone(objectStoreBase),
+    spec: {
+      configuration: {
+        ...objectStoreBase.spec.configuration,
+        serverName: "foreign-server-override",
+      },
+    },
+  };
+  const foreignRecoveryCluster = {
+    apiVersion,
+    kind: "Cluster",
+    metadata: { name: "foreign-recovery-probe", namespace: "lab-recovery", labels: { "opendb.io/request": "req-recovery-01" } },
+    spec: {
+      instances: 1,
+      enableSuperuserAccess: false,
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      storage: { storageClass: "lab-local", size: "1Gi" },
+      resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
+      bootstrap: { recovery: { source: "origin" } },
+      externalClusters: [
+        {
+          name: "origin",
+          barmanObjectStore: {
+            destinationPath: "s3://cnpg-lab/tenant-b",
+            s3Credentials: { inheritFromIAMRole: true },
+          },
+        },
+      ],
+    },
+  };
+  const d4Image = versions.images.find((i) => i.admission === "d4-admitted-python")!;
+  const unapprovedTenantJob = renderTenantJob({
+    name: "tenant-unapproved-job",
+    namespace,
+    image: d4Image.repository + "@" + d4Image.digest,
+    secretName: "archive-auth",
+    command: ["pg_isready"],
+  });
+  const operatorReconcileJob = {
+    ...renderTenantJob({
+      name: "operator-initdb-reconcile",
+      namespace,
+      image: d4Image.repository + "@" + d4Image.digest,
+      secretName: "archive-auth",
+      command: ["pg_isready"],
+    }),
+    metadata: {
+      name: "operator-initdb-reconcile",
+      namespace,
+      labels: { "cnpg.io/cluster": "admission-probe", "cnpg.io/jobRole": "initdb" },
+    },
+  };
+
+  return [
+    {
+      id: "valid-gatekeeper-write",
+      description: "Valid gatekeeper write accepted",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace,
+      object: validCluster,
+      expectAllow: true,
+      expectedPolicy: null,
+      expectedMessage: null,
+    },
+    {
+      id: "tenant-direct-write",
+      description: "Tenant direct write denied",
+      actor: "tenant",
+      verb: "apply",
+      namespace,
+      object: { ...structuredClone(validCluster), metadata: { ...validCluster.metadata, name: "tenant-direct-probe" } },
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-writer",
+      expectedMessage: "CNPG writer identity required",
+    },
+    {
+      id: "gatekeeper-bad-shape",
+      description: "Bad shape from the gatekeeper denied",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace,
+      object: badShapeCluster,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-shape",
+      expectedMessage: "Instance cap exceeded",
+    },
+    {
+      id: "tenant-policy-configmap-edit",
+      description: "Policy ConfigMap edit by tenant denied",
+      actor: "tenant",
+      verb: "apply",
+      namespace,
+      object: policyConfigMap,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-writer",
+      expectedMessage: "CNPG writer identity required",
+    },
+    {
+      id: "tenant-objectstore-edit",
+      description: "ObjectStore edit by tenant denied",
+      actor: "tenant",
+      verb: "apply",
+      namespace,
+      object: objectStoreBase,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-writer",
+      expectedMessage: "CNPG writer identity required",
+    },
+    {
+      id: "servername-override",
+      description: "serverName override denied",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace,
+      object: serverNameStore,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-shape",
+      expectedMessage: "ObjectStore requires the assigned name, destination prefix and cluster server identity",
+    },
+    {
+      id: "foreign-prefix-recovery",
+      description: "Recovery from a foreign prefix denied",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace: "lab-recovery",
+      object: foreignRecoveryCluster,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-shape",
+      expectedMessage: "External clusters must reference the assigned store or prefix",
+    },
+    {
+      id: "job-unapproved-digest",
+      description: "Job with a non-approved digest denied",
+      actor: "tenant",
+      verb: "apply",
+      namespace,
+      object: unapprovedTenantJob,
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-job-images",
+      expectedMessage: "Every container and init container requires an approved image digest",
+    },
+    {
+      id: "operator-reconciliation",
+      description: "Operator reconciliation unaffected",
+      actor: "operator",
+      verb: "apply",
+      namespace,
+      object: operatorReconcileJob,
+      expectAllow: true,
+      expectedPolicy: null,
+      expectedMessage: null,
+    },
+  ];
+}
+
+export function evaluateCaseOutcome(
+  stage: AdmissionStage,
+  testCase: AdmissionCase,
+  status: number,
+  stderr: string,
+  now = new Date().toISOString(),
+): AdmissionCaseReceipt {
+  const policyMatch = stderr.match(/cnpg-lab-(?:writer|shape|job-images)/)?.[0] ?? null;
+  const warned = status === 0 && (policyMatch !== null || /Warning:.*ValidatingAdmissionPolicy/i.test(stderr));
+  const decision: AdmissionCaseReceipt["decision"] =
+    status !== 0 ? "denied" : warned ? "warned" : "accepted";
+  const expectedDecision: AdmissionCaseReceipt["expectedDecision"] = testCase.expectAllow
+    ? "accepted"
+    : stage === "warn"
+      ? "warned"
+      : "denied";
+  const messageMatched =
+    testCase.expectedMessage === null ? policyMatch === null : stderr.includes(testCase.expectedMessage);
+  const policyMatched = testCase.expectedPolicy === null ? policyMatch === null : policyMatch === testCase.expectedPolicy;
+  const passed = decision === expectedDecision && policyMatched && messageMatched;
+  if (!passed) {
+    throw new Error(
+      `Admission case ${testCase.id} (${stage}) failed: got decision=${decision} policy=${policyMatch ?? "none"}, expected decision=${expectedDecision} policy=${testCase.expectedPolicy ?? "none"}`,
+    );
+  }
+  return {
+    caseId: testCase.id,
+    stage,
+    actor: actors[testCase.actor],
+    resource: {
+      kind: testCase.object.kind,
+      namespace: testCase.namespace,
+      name: testCase.object.metadata.name,
+    },
+    decision,
+    expectedDecision,
+    matchedPolicy: policyMatch,
+    matchedMessage: testCase.expectedMessage,
+    passed: true,
+    recordedAt: now,
+  };
+}
+
+export interface AdmissionLabRunnerDeps {
+  applyStage(stage: AdmissionStage, bundle: ReturnType<typeof admission>): Promise<void>;
+  executeCase(testCase: AdmissionCase, stage: AdmissionStage): Promise<{ status: number; stderr: string }>;
+  writeReceipt(filename: string, receipt: unknown): Promise<void>;
+  now?: () => string;
+}
+
+export async function runAdmissionMatrix(versions: Pins, deps: AdmissionLabRunnerDeps) {
+  const cases = admissionCases(versions);
+  const receipts: AdmissionCaseReceipt[] = [];
+  for (const stage of ["warn", "deny"] as const) {
+    const bundle = admission(versions, stage);
+    await deps.applyStage(stage, bundle);
+    for (const testCase of cases) {
+      const { status, stderr } = await deps.executeCase(testCase, stage);
+      const receipt = evaluateCaseOutcome(stage, testCase, status, stderr, deps.now?.());
+      receipts.push(receipt);
+      await deps.writeReceipt(`admission-${stage}-${testCase.id}.json`, receipt);
+    }
+  }
+  const summary = {
+    stages: ["warn", "deny"] as const,
+    totalCases: receipts.length,
+    passedCases: receipts.filter((r) => r.passed).length,
+    receipts,
+  };
+  await deps.writeReceipt("admission-summary.json", summary);
+  return summary;
+}
+
+function labRbacManifests() {
+  const namespaces = ["lab-control", "lab-dedicated", "lab-recovery", "lab-pool", "lab-moves", "cnpg-system"];
+  const items: object[] = namespaces.map((name) => ({
+    apiVersion: "v1",
+    kind: "Namespace",
+    metadata: { name, labels: { "kubernetes.io/metadata.name": name } },
+  }));
+  for (const [namespace, name] of [
+    ["lab-control", "gatekeeper"],
+    ["lab-control", "tenant"],
+    ["cnpg-system", "cnpg-manager"],
+  ] as const) {
+    items.push({ apiVersion: "v1", kind: "ServiceAccount", metadata: { name, namespace } });
+  }
+  items.push(
+    {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "ClusterRole",
+      metadata: { name: "cnpg-lab-admission-exercise" },
+      rules: [
+        { apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
+        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
+        { apiGroups: ["batch"], resources: ["jobs", "cronjobs"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
+        { apiGroups: [""], resources: ["configmaps"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
+      ],
+    },
+    {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "ClusterRoleBinding",
+      metadata: { name: "cnpg-lab-admission-exercise" },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "cnpg-lab-admission-exercise" },
+      subjects: [
+        { kind: "ServiceAccount", name: "gatekeeper", namespace: "lab-control" },
+        { kind: "ServiceAccount", name: "tenant", namespace: "lab-control" },
+        { kind: "ServiceAccount", name: "cnpg-manager", namespace: "cnpg-system" },
+      ],
+    },
+  );
+  return items;
+}
+
+async function main() {
+  const target = explicitTarget(process.argv.slice(2));
+  await readGuard(target);
+  await liveIdentity();
+  await preflight();
+  const versions = await pins();
+  try {
+    await runLabKubectl(target, ["get", "crd", "clusters.postgresql.cnpg.io", "objectstores.barmancloud.cnpg.io"]);
+  } catch {
+    await installReleases(target, false);
+  }
+  const scratch = await mkdtemp(join(dir, "admission-lab-"));
+  async function applyList(items: readonly object[]) {
+    const path = join(scratch, "apply.json");
+    await preflight();
+    await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "List", items }));
+    await runLabKubectl(target, ["apply", "--server-side", "--force-conflicts", "-f", path]);
+  }
+  try {
+    await applyList([
+      ...labRbacManifests(),
+      catalog(versions, "standard"),
+      catalog(versions, "postgis"),
+      ...backupFixtures(versions, "10.43.0.9").items,
+      {
+        apiVersion: "v1",
+        kind: "ConfigMap",
+        metadata: { name: "cnpg-lab-policy", namespace: "lab-pool" },
+        data: { maxInstances: "1", maxStorage: "1Gi", requirePhysicalBackup: "false" },
+      },
+    ]);
+    const baseRaw = await readFile(config, "utf8");
+    const actorConfigs: Record<ActorKey, string> = {
+      gatekeeper: join(scratch, "kubeconfig-gatekeeper"),
+      tenant: join(scratch, "kubeconfig-tenant"),
+      operator: join(scratch, "kubeconfig-operator"),
+    };
+    for (const [actor, ns, sa] of [
+      ["gatekeeper", "lab-control", "gatekeeper"],
+      ["tenant", "lab-control", "tenant"],
+      ["operator", "cnpg-system", "cnpg-manager"],
+    ] as const) {
+      const token = (await runLabKubectl(target, ["create", "token", sa, "-n", ns])).trim();
+      const yaml = buildActorKubeconfig(baseRaw, actorConfigs[actor], token);
+      await atomic(actorConfigs[actor], yaml);
+    }
+
+    await runAdmissionMatrix(versions, {
+      async applyStage(stage, bundle) {
+        await applyList(bundle.items);
+        await sleep(2000);
+        console.log("Installed admission stage", stage);
+      },
+      async executeCase(testCase) {
+        const manifestPath = join(scratch, `case-${testCase.id}.json`);
+        await atomic(manifestPath, JSON.stringify(testCase.object));
+        const cmd = [
+          "-n",
+          testCase.namespace,
+          "apply",
+          "--dry-run=server",
+          "-f",
+          manifestPath,
+        ];
+        guardKubectlCommand(cmd);
+        await readGuard(target);
+        await liveIdentity();
+        const actorConfig = actorConfigs[testCase.actor];
+        guardKubeTarget(
+          { kubeconfig: actorConfig, context, expectedServerFingerprint: hash(server) },
+          await readFile(actorConfig, "utf8"),
+        );
+        return new Promise<{ status: number; stderr: string }>((resolve) => {
+          execFile(
+            "kubectl",
+            ["--kubeconfig", actorConfig, "--context", context, ...cmd],
+            { env: childEnv, timeout: 60_000, maxBuffer: 2_000_000 },
+            (error, _stdout, stderr) => {
+              const code = error && typeof (error as { code?: unknown }).code === "number"
+                ? ((error as { code: number }).code)
+                : error
+                  ? 1
+                  : 0;
+              resolve({ status: code, stderr: stderr ?? "" });
+            },
+          );
+        });
+      },
+      async writeReceipt(filename, receipt) {
+        await atomic(join(dir, filename), JSON.stringify(receipt, null, 2));
+      },
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  exclusive(main).catch(fail);

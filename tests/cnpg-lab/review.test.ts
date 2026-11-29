@@ -155,7 +155,7 @@ it.each([
   "CustomRunner",
 ])("pins both container lists for %s and refuses any image missing from the ledger", async (kind) => {
   const versions = await pins();
-  const known = "docker.io/library/postgres:17-alpine";
+  const known = "ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm";
   const pod = { containers: [{ image: known }], initContainers: [{ image: known }] };
   const template = { spec: pod };
   const object =
@@ -172,6 +172,9 @@ it.each([
   for (const list of [pod.containers, pod.initContainers]) {
     list.push({ image: "example.test/unlisted:v1" });
     expect(() => pinWorkloadImages(versions.images, { kind: "List", items: [object] })).toThrow(/ledger/);
+    list.pop();
+    list.push({ image: "docker.io/library/postgres:17-alpine" });
+    expect(() => pinWorkloadImages(versions.images, { kind: "List", items: [object] })).toThrow(/not admitted/);
     list.pop();
   }
   expect(pod.containers[0]?.image).toBe(known);
@@ -191,7 +194,7 @@ it("records both catalog kinds and Barman ObjectStore metadata in the audit poli
 });
 it("refuses the entire release when a later document contains an unknown init image", async () => {
   const versions = await pins(),
-    image = "docker.io/library/postgres:17-alpine";
+    image = "ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm";
   const job = {
     kind: "Job",
     spec: { template: { spec: { containers: [{ image }], initContainers: [{ image }] } } },
