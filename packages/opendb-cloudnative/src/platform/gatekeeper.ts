@@ -1,0 +1,94 @@
+import { digest, namedRef, outcome } from "../contracts/outcome.js";
+import { ConditionalWriteConflict } from "../contracts/ports.js";
+import type {
+  ExecutionOutcome, ExpectedSecretRef, KubeReadPort, KubeWritePort, NamedRef, Operation,
+  ScopedCallerContext, UidAndVersion, WriteResult,
+} from "../contracts/ports.js";
+import { validateDatabaseRequest } from "../contracts/request.js";
+import { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
+import { plan } from "./plan.js";
+import type { LifecycleChange, LifecyclePlan } from "./lifecycle.js";
+
+export interface GatekeeperPorts {
+  kubeRead: KubeReadPort;
+  kubeWrite: KubeWritePort;
+}
+export interface TargetExecutionContext extends ScopedCallerContext, Operation {
+  expectedSecrets: readonly (ExpectedSecretRef & UidAndVersion)[];
+}
+export { ConditionalWriteConflict };
+
+function resource(step: LifecycleChange): NamedRef {
+  if (step.verb !== "apply") return namedRef(step.change.ref);
+  const { kind, metadata } = step.change.object;
+  return namedRef({ kind, ...metadata });
+}
+async function execute(port: KubeWritePort, steps: LifecycleChange[], op: Operation, stepId: string) {
+  const refs: NamedRef[] = [];
+  const hashes: string[] = [];
+  const writes: { ref: NamedRef; disposition: WriteResult["disposition"] }[] = [];
+  const finish = (state: ExecutionOutcome["outcome"]) => ({ ...outcome(op, stepId, state, refs, hashes), writes });
+  for (const step of steps) {
+    try {
+      let result: WriteResult;
+      switch (step.verb) {
+        case "apply":
+          result = await port.apply(step.change);
+          break;
+        case "patch":
+          result = await port.patch(step.change);
+          break;
+        case "delete":
+          result = await port.delete(step.change);
+          break;
+      }
+      const ref = resource(step);
+      refs.push(ref);
+      writes.push({ ref, disposition: result.disposition });
+      if (!result.uid || !result.resourceVersion || !["applied", "unchanged", "pending"].includes(result.disposition))
+        return finish("partial");
+      hashes.push(digest([result.uid, result.resourceVersion]));
+      if (result.disposition === "pending") return finish("partial");
+    } catch (error) {
+      if (writes.length) return finish("partial");
+      return finish(error instanceof ConditionalWriteConflict ? "refused" : "failed");
+    }
+  }
+  return finish(writes.some(w => w.disposition === "applied") ? "applied" : "unchanged");
+}
+export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts) {
+  return {
+    validate: validateDatabaseRequest,
+    plan,
+    readClusterStatus: (ref: Parameters<typeof readClusterStatus>[1], op?: Operation) => readClusterStatus(kubeRead, ref, op),
+    readDatabaseStatus: (ref: Parameters<typeof readDatabaseStatus>[1], op?: Operation) => readDatabaseStatus(kubeRead, ref, op),
+    async applyTarget(input: ReturnType<typeof plan>, context: TargetExecutionContext): Promise<ExecutionOutcome> {
+      const { changes, requestDigest, policyDigest, planDigest, secretIntents } = structuredClone(input);
+      const op = structuredClone(context);
+      const refused = () => outcome(op, "apply-target", "refused");
+      if (
+        op.planDigest !== planDigest || digest([requestDigest, policyDigest, changes, secretIntents]) !== planDigest ||
+        changes.some(c => !op.allowedNamespaces.includes(c.object.metadata.namespace)) ||
+        secretIntents.length !== op.expectedSecrets.length ||
+        (changes.some(c => c.object.kind === "ScheduledBackup") && !secretIntents.some(s => s.role === "archive"))
+      ) return refused();
+      for (const intent of secretIntents) {
+        const expected = op.expectedSecrets.find(s => s.kind === "Secret" && s.name === intent.name && s.namespace === intent.namespace);
+        if (!expected?.uid || !expected.resourceVersion || !op.allowedNamespaces.includes(intent.namespace)) return refused();
+        try {
+          const observed = await kubeRead.secretMetadata({ kind: "Secret", namespace: intent.namespace, name: intent.name });
+          if (observed.uid !== expected.uid || observed.resourceVersion !== expected.resourceVersion) return refused();
+        } catch {
+          return outcome(op, "apply-target", "failed");
+        }
+      }
+      return execute(kubeWrite, changes.map(change => ({ verb: "apply", change })), op, "apply-target");
+    },
+    async applyLifecycle(input: LifecyclePlan, context: Operation & ScopedCallerContext): Promise<ExecutionOutcome> {
+      const { action, steps, planDigest, evidenceHash } = structuredClone(input);
+      if (planDigest !== context.planDigest || planDigest !== digest([action, steps, evidenceHash]) ||
+          steps.some(s => !context.allowedNamespaces.includes(resource(s).namespace))) return outcome(context, action, "refused");
+      return execute(kubeWrite, steps, context, action);
+    },
+  };
+}

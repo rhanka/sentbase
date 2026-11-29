@@ -123,21 +123,37 @@ it.each([
   expect(backupAllowed({ ...("backup" in input ? {} : { plugins: [archiver] }), ...input })).toBe(false);
 });
 it.each(["jobs", "cronjobs"])("checks every container and init container in %s", (resource) => {
-  const rule = cluster.validations.find((v) => v.message.startsWith("Every container"))!;
-  const pinned = { image: "registry.test/tenant@sha256:" + "a".repeat(64) };
+  const jobs = spec("job-images");
+  const rule = jobs.validations.find((v) => v.message.startsWith("Every container"))!;
+  const pin = images.find(i => i.repository === "docker.io/library/postgres")!;
+  const pinned = { image: pin.repository + "@" + pin.digest };
   const check = (pod: object) => {
     const job = { template: { spec: pod } };
     const scope = {
       request: { resource: { group: "batch", resource } },
       object: { spec: resource === "jobs" ? job : { jobTemplate: { spec: job } } },
     };
-    const variables = { pod: evaluate(cluster.variables!.find((v) => v.name === "pod")!.expression, scope) };
+    const variables = { pod: evaluate(jobs.variables!.find((v) => v.name === "pod")!.expression, scope) };
     return evaluate(rule.expression, { ...scope, variables });
   };
   expect(check({ containers: [pinned] })).toBe(true);
   expect(check({ containers: [pinned, pinned], initContainers: [pinned] })).toBe(true);
-  for (const bad of [{ image: "registry.test/tenant:latest" }, { image: pinned.image.slice(0, -1) }, {}]) {
+  for (const bad of [{ image: "registry.test/tenant:latest" }, { image: "repo@sha256:" + "a".repeat(64) },
+    { image: pinned.image.slice(0, -1) }, {}]) {
     expect(check({ containers: [pinned, bad] })).toBe(false);
     expect(check({ containers: [pinned], initContainers: [pinned, bad] })).toBe(false);
   }
+});
+it.each(["backups", "scheduledbackups"])("checks the archive assignment and method for %s", resource => {
+  const expression = cluster.validations.find(v => v.message.startsWith("Physical backups"))!.expression;
+  const s = { cluster: { name: "geo" }, method: "plugin", pluginConfiguration: { name: plugin.name } };
+  const allow = (input: object, physical: boolean, data: object = configMap.data!) => evaluate(expression, {
+    request: { resource: { resource } }, variables: { physical, s: input }, params: { data },
+  });
+  expect(allow(s, true)).toBe(true);
+  expect(allow(s, false)).toBe(false);
+  expect(allow(s, true, {})).toBe(false);
+  for (const change of [{ method: "volumeSnapshot" }, { cluster: {} }, { pluginConfiguration: { name: "unassigned" } },
+    { pluginConfiguration: { name: plugin.name, parameters: { serverName: "other" } } }])
+    expect(allow({ ...s, ...change }, true)).toBe(false);
 });

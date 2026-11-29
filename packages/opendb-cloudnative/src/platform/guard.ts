@@ -11,7 +11,8 @@ export function guardKubectlCommand(args: readonly string[]) {
   for (const arg of args) {
     if (arg === "--") break; // The remaining argv belongs to the remote process.
     if (
-      /^--(?:server|kubeconfig|context|token|cluster|user|username|password|client-certificate|client-key|certificate-authority|tls-server-name|insecure-skip-tls-verify)(?:=|$)/.test(
+      arg.startsWith("--as") ||
+      /^--(?:proxy-url|server|kubeconfig|context|token|cluster|user|username|password|client-certificate|client-key|certificate-authority|tls-server-name|insecure-skip-tls-verify)(?:=|$)/.test(
         arg,
       ) ||
       /^-[AaiqtwhRfps]*s/.test(arg)

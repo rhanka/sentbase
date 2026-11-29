@@ -17,7 +17,9 @@ export interface ExecutionOutcome {
   outcome: "observed" | "applied" | "unchanged" | "refused" | "partial" | "failed";
   observedRefs: readonly NamedRef[];
   metadataHashes: readonly string[];
+  writes?: readonly { ref: NamedRef; disposition: WriteResult["disposition"] }[];
 }
+export type Operation = Pick<ExecutionOutcome, "operationId" | "planDigest">;
 
 // The host binds the handle to an identity and a purpose. Its contents are opaque to the library.
 declare const secretHandle: unique symbol;
@@ -28,7 +30,7 @@ export interface UidAndVersion {
   uid: string;
   resourceVersion: string;
 }
-export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" };
+export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Pod" };
 export interface ScopedLabelQuery {
   namespace: string;
   kind: ProjectedResourceRef["kind"];
@@ -38,6 +40,17 @@ export type ExpectedSecretRef = NamedRef & { kind: "Secret" };
 export interface SafeObservation extends UidAndVersion {
   ref: ProjectedResourceRef;
   conditions: readonly { type: string; status: "True" | "False" | "Unknown" }[];
+  // An explicit null records a missing map. An omitted field was not observed.
+  annotations?: Readonly<Record<string, string>> | null;
+  instances?: number;
+  enablePDB?: boolean;
+  clusterName?: string;
+  applied?: boolean;
+  lastSuccessfulBackup?: string;
+  firstRecoverabilityPoint?: string;
+  phase?: string;
+  stoppedAt?: string;
+  suspended?: boolean;
 }
 export interface KubeReadPort {
   observe(ref: ProjectedResourceRef): Promise<SafeObservation>;
@@ -46,8 +59,8 @@ export interface KubeReadPort {
 }
 export interface TargetManifest {
   apiVersion: string;
-  kind: "Cluster" | "Database" | "NetworkPolicy";
-  metadata: { name: string; namespace: string };
+  kind: "Cluster" | "Database" | "NetworkPolicy" | "Backup" | "ScheduledBackup";
+  metadata: { name: string; namespace: string; labels?: Record<string, string> };
   spec: object;
 }
 export interface ConditionalObjectChange {
@@ -59,11 +72,21 @@ export interface ConditionalObjectDelete {
   expected: UidAndVersion;
   propagationPolicy: "Orphan";
 }
+export type PatchTest = { op: "test"; path: string; value: unknown };
+export type PatchOperation = PatchTest | { op: "add" | "replace"; path: string; value: unknown } | { op: "remove"; path: string };
+export interface ConditionalObjectPatch {
+  ref: NamedRef;
+  // Submit the identity and revision (or ownership marker) tests and mutations in one JSON Patch.
+  patch: readonly [{ op: "test"; path: "/metadata/uid"; value: string }, PatchTest, ...PatchOperation[]];
+}
 export interface WriteResult extends UidAndVersion {
   disposition: "applied" | "unchanged" | "pending";
 }
+// An adapter can distinguish a rejected precondition from an uncertain transport failure.
+export class ConditionalWriteConflict extends Error {}
 export interface KubeWritePort {
   apply(change: ConditionalObjectChange): Promise<WriteResult>;
+  patch(change: ConditionalObjectPatch): Promise<WriteResult>;
   delete(target: ConditionalObjectDelete): Promise<WriteResult>;
 }
 
@@ -72,10 +95,30 @@ export interface DbRef {
   database: string;
 }
 export type AppLoginRef = string;
-export type CheckId = "precheck" | "seal" | "postcheck" | "empty" | "settings";
+export type CheckId = "probe" | "precheck" | "seal" | "postcheck" | "empty" | "settings";
+export interface Seal {
+  lsn: string;
+  commits: string;
+  tuples: string;
+  reset: string | null;
+  limit: number;
+  writers: number;
+  prepared: number;
+  maxPrepared: string;
+  ddl: string;
+  sequences: string;
+}
+export interface ProbeObservation {
+  databaseBytes: number;
+  connections: number;
+  oldestTransactionSeconds: number | null;
+  extensions: readonly string[];
+}
 export interface CheckResult {
   passed: boolean;
   evidenceHash: string;
+  probe?: ProbeObservation;
+  seal?: Seal;
 }
 export interface DrainResult {
   terminated: number;
@@ -92,7 +135,7 @@ export interface SqlPort {
 }
 export interface TenantJobPort {
   run(
-    task: { kind: "dump" | "restore" | "analyze"; db: DbRef; artifact: string },
+    task: { kind: "dump" | "restore"; db: DbRef; artifact: string } | { kind: "analyze"; db: DbRef },
     credential: SecretHandle,
   ): Promise<{ exitCode: number; durationMs: number; artifactSha256?: string }>;
 }
@@ -101,18 +144,45 @@ export interface TenantPrefix {
   prefix: string;
 }
 export interface TenantObjectKey extends TenantPrefix {
+  // Full object key, including the scoped prefix.
   key: string;
+}
+export interface DumpManifest {
+  succeeded: boolean;
+  completedAt: string;
+  artifact: TenantObjectKey;
+  artifactSha256: string;
 }
 export interface ObjectMetadata {
   key: TenantObjectKey;
   bytes: number;
   lastModified: string;
+  sha256?: string;
+  dumpManifest?: DumpManifest;
 }
-export interface ScopedCopy {
+export interface DrillEvidence {
+  mode: "logical" | "pitr";
+  backup: TenantObjectKey;
+  target: DbRef;
+  earlierMarkerPresent: boolean;
+  laterMarkerPresent?: boolean;
+  dataLossMs: number;
+  recoveryMs: number;
+  rpoMs: number;
+  rtoMs: number;
+}
+export type EvidenceManifest = ({ kind: "dump" } & DumpManifest)
+  | ({ kind: "drill"; passed: boolean; recordedAt: string } & DrillEvidence);
+export type ScopedCopy = {
   direction: "upload" | "download";
   localFile: string;
   remote: TenantObjectKey;
-}
+} | {
+  direction: "upload";
+  remote: TenantObjectKey;
+  // Upload the UTF-8 JSON representation and expose dump metadata through head().
+  manifest: EvidenceManifest;
+};
 export interface TransferResult {
   bytes: number;
   durationMs: number;

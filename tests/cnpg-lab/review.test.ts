@@ -16,7 +16,7 @@ it.each(["warn", "deny"] as const)(
   async (stage) => {
     const { items } = admission(await pins(), stage);
     const policies = items.filter((i) => i.kind === "ValidatingAdmissionPolicy");
-    expect(policies).toHaveLength(2);
+    expect(policies).toHaveLength(3);
     for (const item of policies)
       expect(items).toContainEqual(
         expect.objectContaining({
@@ -54,7 +54,9 @@ it.each(["warn", "deny"] as const)(
     );
     expect(JSON.stringify(shape?.spec)).toContain("bootstrap.recovery.source");
     expect(JSON.stringify(shape?.spec)).toContain("!has(object.spec.configuration.serverName)");
-    expect(JSON.stringify(shape?.spec)).toContain("variables.pod.initContainers.all");
+    const jobs = policies.find(p => p.metadata.name.endsWith("-job-images"))!;
+    expect(jobs.spec.matchConstraints.namespaceSelector?.matchExpressions[0]?.values).toContain("lab-moves");
+    expect(JSON.stringify(jobs.spec)).toContain("variables.pod.initContainers.all");
   },
 );
 it("renders two matching trusted stores, isolated archive/recovery credentials and both lab catalogs", async () => {
@@ -114,6 +116,12 @@ it.each([
   "--context=foreign",
   "--token",
   "--token=x",
+  "--as=system:admin",
+  "--as-group",
+  "--as-uid=x",
+  "--as-user-extra",
+  "--proxy-url",
+  "--proxy-url=https://elsewhere",
   "-s",
   "-s=https://elsewhere",
   "-shttps://elsewhere",

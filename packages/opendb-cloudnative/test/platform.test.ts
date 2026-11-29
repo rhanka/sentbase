@@ -99,9 +99,10 @@ it.each(placementModes)(
         },
       ],
     });
-    expect(result.changes.map((c) => c.object.kind)).toEqual(["NetworkPolicy", "Cluster", "Database"]);
+    expect(result.changes.map((c) => c.object.kind)).toEqual(["NetworkPolicy", "Cluster", "Database",
+      ...(mode === "cross-tenant-pool" ? [] : ["ScheduledBackup"])]);
     expect(result.changes.every((c) => c.expected === "absent")).toBe(true);
-    expect(result.secretIntents).toHaveLength(3);
+    expect(result.secretIntents).toHaveLength(mode === "cross-tenant-pool" ? 3 : 4);
   },
 );
 it("honors an explicit placement override and renders PostGIS on the admitted operand", () => {
@@ -144,9 +145,11 @@ it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
       );
     expect(result.required).toEqual({
       pvcs: 1,
-      pods: 1,
+      pods: 2,
       cpuMillis: 200,
       memoryBytes: 1024 ** 3,
+      cpuLimitMillis: 200,
+      memoryLimitBytes: 2 * 1024 ** 3,
       storageBytes: 16 * 1024 ** 3,
     });
     expect(plan([second, first], p, quota(p.namespacePolicy.namespace)).planDigest).toBe(result.planDigest);
@@ -191,9 +194,11 @@ it("adds instance resources, used quota and simultaneous scratch to the peak", (
   const result = plan(request(), { ...policy(), instances: 2 }, snapshot);
   expect(result.peak).toEqual({
     pvcs: 3,
-    pods: 4,
+    pods: 5,
     cpuMillis: 300,
     memoryBytes: 1024 ** 3,
+    cpuLimitMillis: 200,
+    memoryLimitBytes: 2 * 1024 ** 3,
     storageBytes: 17 * 1024 ** 3,
   });
 });

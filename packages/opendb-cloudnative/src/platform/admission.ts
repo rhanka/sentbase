@@ -1,5 +1,5 @@
 import { dnsLabel } from "../contracts/request.js";
-import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
+import { approvedJobDigests, renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
 
 const group = "postgresql.cnpg.io";
@@ -9,6 +9,8 @@ export interface AdmissionConfig {
   images: readonly ImagePin[];
   catalogs: readonly CatalogDefinition[];
   namespaces: readonly NamespacePolicy[];
+  managedJobNamespaces?: readonly string[];
+  imageScope?: "lab";
   stage?: "warn" | "deny";
   namePrefix?: string;
 }
@@ -40,7 +42,10 @@ export function renderAdmission(config: AdmissionConfig) {
   const policy = (
     name: string,
     spec: {
-      matchConstraints: { resourceRules: ReturnType<typeof rule>[] };
+      matchConstraints: {
+        resourceRules: ReturnType<typeof rule>[];
+        namespaceSelector?: { matchExpressions: { key: string; operator: string; values: string[] }[] };
+      };
       matchConditions?: NamedExpression[];
       variables?: NamedExpression[];
       paramKind?: typeof paramKind;
@@ -65,6 +70,7 @@ export function renderAdmission(config: AdmissionConfig) {
           matchResources: { resourceRules: parameterRules },
           paramRef: { name: parameterName, parameterNotFoundAction: "Deny" },
         }),
+        ...(spec.matchConstraints.namespaceSelector && { matchResources: spec.matchConstraints }),
       },
     },
   ];
@@ -216,13 +222,12 @@ export function renderAdmission(config: AdmissionConfig) {
       "Recovery requires a named, validated external archive",
     ),
   ];
-  const databaseRules = [rule(group, ["clusters"]), rule(storeGroup, ["objectstores"])];
+  const databaseRules = [rule(group, ["clusters", "backups", "scheduledbackups"]), rule(storeGroup, ["objectstores"])];
   const jobRules = [rule("batch", ["jobs", "cronjobs"])];
-  const pinned = "has(c.image) && c.image.matches('^[^@[:space:]]+@sha256:[a-f0-9]{64}$')";
   const shape = policy(
     prefix + "-shape",
     {
-      matchConstraints: { resourceRules: [...databaseRules, ...jobRules] },
+      matchConstraints: { resourceRules: databaseRules },
       paramKind,
       variables: [
         { name: "s", expression: "object.spec" },
@@ -236,11 +241,6 @@ export function renderAdmission(config: AdmissionConfig) {
           expression:
             "has(variables.s.plugins) ? variables.s.plugins.filter(p, has(p.isWALArchiver) && p.isWALArchiver) : []",
         },
-        {
-          name: "pod",
-          expression:
-            "request.resource.resource == 'cronjobs' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec",
-        },
       ],
       validations: [
         ...clusterChecks.map(({ expression, message }) =>
@@ -253,33 +253,42 @@ export function renderAdmission(config: AdmissionConfig) {
           "ObjectStore requires the assigned name and destination",
         ),
         check(
-          "request.resource.group != 'batch' || (has(variables.pod.containers) && variables.pod.containers.size() > 0 && variables.pod.containers.all(c, " +
-            pinned +
-            ") && (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c, " +
-            pinned +
-            ")))",
-          "Every container and init container requires a digest-pinned image",
+          "!(request.resource.resource in ['backups','scheduledbackups']) || (variables.physical && " +
+            assigned + " && has(variables.s.cluster.name) && variables.s.cluster.name != '' && " +
+            "(((!has(variables.s.method) || variables.s.method == 'barmanObjectStore') && !has(variables.s.pluginConfiguration)) || " +
+            "(variables.s.method == 'plugin' && has(variables.s.pluginConfiguration) && variables.s.pluginConfiguration.name == '" +
+            pluginName + "' && (!has(variables.s.pluginConfiguration.parameters) || variables.s.pluginConfiguration.parameters.size() == 0))))",
+          "Physical backups require the assigned cluster archive backend",
         ),
       ],
     },
     databaseRules,
   );
-  // Batch admission uses the same shape policy but needs no namespace backup assignment.
-  const jobBinding = {
-    apiVersion,
-    kind: "ValidatingAdmissionPolicyBinding" as const,
-    metadata: { name: prefix + "-job-images" },
-    spec: {
-      policyName: prefix + "-shape",
-      validationActions: actions,
-      matchResources: { resourceRules: jobRules },
+  const names = [...new Set([...config.namespaces.map(n => n.namespace), ...(config.managedJobNamespaces ?? [])])].sort();
+  if (!names.every(n => dnsLabel.test(n))) throw new Error("Invalid managed job namespace");
+  const digests = approvedJobDigests(config.images, config.imageScope ?? "platform");
+  const pinned = "has(c.image) && c.image.matches('^[^@[:space:]]+@sha256:[a-f0-9]{64}$') && " +
+    JSON.stringify(digests) + ".exists(d, c.image.endsWith('@' + d))";
+  const jobs = names.length ? policy(prefix + "-job-images", {
+    matchConstraints: {
+      resourceRules: jobRules,
+      namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: names }] },
     },
-  };
+    variables: [{
+      name: "pod",
+      expression: "request.resource.resource == 'cronjobs' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec",
+    }],
+    validations: [check(
+      "has(variables.pod.containers) && variables.pod.containers.size() > 0 && variables.pod.containers.all(c, " +
+      pinned + ") && (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c, " + pinned + "))",
+      "Every container and init container requires an approved image digest",
+    )],
+  }) : [];
   const parameters = config.namespaces.map((policy) => ({
     apiVersion: "v1",
     kind: "ConfigMap" as const,
     metadata: { name: prefix + "-policy", namespace: policy.namespace },
     data: namespaceParameters(policy),
   }));
-  return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, jobBinding, ...parameters] };
+  return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, ...jobs, ...parameters] };
 }

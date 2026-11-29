@@ -1,5 +1,5 @@
 import type { DatabaseRequestV1, PlacementMode } from "../contracts/request.js";
-import { buildPgHbaRules } from "../tenant/hba.js";
+import { buildPgHbaRules } from "../contracts/hba.js";
 import { pluginName } from "./backup.js";
 
 const group = "postgresql.cnpg.io";
@@ -64,7 +64,7 @@ export function renderCluster(target: ClusterTarget) {
       storage: { size: size.storage, storageClass: target.storageClass },
       resources: {
         requests: { cpu: size.cpuRequest, memory: size.memoryRequest },
-        limits: { memory: size.memoryLimit },
+        limits: { cpu: size.cpuRequest, memory: size.memoryLimit },
       },
       managed: { roles: target.slots.flatMap(roles) },
       postgresql: {

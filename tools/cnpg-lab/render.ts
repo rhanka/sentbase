@@ -10,7 +10,7 @@ const apiVersion = "postgresql.cnpg.io/v1";
 export const tenants = ["a", "b"] as const;
 
 export function imageRef(p: Pins, repository: string, tag: string) {
-  return admittedImage(p.images, repository, tag);
+  return admittedImage(p.images, repository, tag, "lab");
 }
 
 export function render(p: Pins, name: Placement, apiService: string, apiEndpoint: string) {

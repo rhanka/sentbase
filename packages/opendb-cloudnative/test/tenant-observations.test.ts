@@ -8,6 +8,8 @@ import { expect, it, vi } from "vitest";
 import {
   buildPgHbaRules,
   catalogSql,
+  catalogSqlFor,
+  extensionAclSql,
   filterToc,
   observeContent,
   observeSeal,
@@ -27,10 +29,7 @@ function sample(ddl = "definition", sequence = "5|f", data = "rows"): SnapshotRe
       if (sql.includes("json_build_object('lsn'"))
         return JSON.stringify({ tuples: "2/0/0", limit: 0, writers: 0 });
       if (sql.startsWith("SELECT last_value")) return sequence;
-      return [
-        JSON.stringify(["user schema", 'new"table', "r"]),
-        JSON.stringify(["user schema", "serial", "S"]),
-      ].join("\n");
+      return JSON.stringify(["user schema", sql.includes("WHERE relkind IN ('S')") ? "serial" : 'new"table']);
     }),
     hashRows: vi.fn(async (sql) => sha(sql === catalogSql ? ddl : data)),
   };
@@ -43,15 +42,31 @@ it("discovers arbitrary tables and sequences and compares row, catalog and seque
   expect(reader.hashRows).toHaveBeenCalledWith(tableHashSql("user schema", 'new"table'));
   expect(tableHashSql("user schema", 'new"table')).toContain('ONLY "user schema"."new""table"');
   expect(tableHashSql("s", "t")).toMatch(/sha256[\s\S]*ORDER BY h COLLATE "C"/);
+  expect(tableHashSql("s", "t")).toContain("ROW(t.*)::text");
+  expect(tableHashSql("s", "t")).not.toContain("to_jsonb");
   expect(catalogSql).toMatch(/pg_get_indexdef[\s\S]*pg_get_constraintdef[\s\S]*pg_get_triggerdef/);
   for (const other of [sample("ALTER"), sample(undefined, "5|t"), sample(undefined, undefined, "other")])
     expect((await observeContent(other)).content).not.toBe(content.content);
   expect((await observeContent(sample(undefined, "5|t"))).sequences).not.toBe(content.sequences);
   await expect(observeContent(sample(undefined, ""))).rejects.toThrow(/sequence/);
 });
+it("maps each endpoint's owner, reader, ops, ACL grants and policy roles to stable catalog identities", () => {
+  for (const owner of ["legacy_login", "app_geo_0123"]) {
+    const query = catalogSqlFor(owner);
+    expect(query).toContain("'" + owner + "'::text");
+    for (const token of ["$owner", "$ro", "$ops", "$public", "grantor.logical", "grantee.logical", "priv.is_grantable", "ANY(p.roles)"])
+      expect(query).toContain(token);
+    for (const acl of ["n.nspacl", "r.relacl", "a.attacl", "p.proacl"]) expect(query).toContain("aclexplode(coalesce(" + acl);
+  }
+  expect(() => catalogSqlFor("bad'role")).toThrow();
+});
 it("samples only user-table tuple counters and checks every actual login member, including an unlimited secondary", async () => {
   const reader = sample();
-  await observeSeal("owner_x", reader);
+  const seal = await observeSeal("owner_x", reader);
+  expect(seal).not.toHaveProperty("content");
+  expect(reader.hashRows).toHaveBeenCalledTimes(1);
+  expect(reader.hashRows).toHaveBeenCalledWith(catalogSqlFor("owner_x"));
+  expect(reader.read).not.toHaveBeenCalledWith(expect.stringContaining("WHERE relkind IN ('r','m')"));
   const sql = vi.mocked(reader.read).mock.calls[0]![0];
   expect(sql).toMatch(
     /pg_stat_clear_snapshot\(\)[\s\S]*sum\(n_tup_ins\)[\s\S]*sum\(n_tup_upd\)[\s\S]*sum\(n_tup_del\)[\s\S]*pg_stat_user_tables/,
@@ -85,14 +100,15 @@ it("produces a reachable denied probe for every HBA set, including every retaine
         .find(([, db, r]) => r === role && (db === database || db === "all"));
       expect(first?.[4]).toBe("reject");
     }
-    for (const role of new Set(rules.map((r) => r.split(" ")[2])))
+    expect(rules.at(-1)).toBe("host all all all reject");
+    for (const role of new Set(rules.slice(0,-1).map((r) => r.split(" ")[2])))
       expect(refusalProbes.some((p) => p.role === role)).toBe(true);
   }
   expect(buildPgHbaRules(paired, retained).refusalProbes).toEqual(retained);
   expect(() => buildPgHbaRules([])).toThrow();
   expect(() => buildPgHbaRules(paired, paired)).toThrow();
 });
-it("stages one credential as the job UID and cleans the private RAM directory on exit", () => {
+it("places the passfile on a small tmpfs and uses sized disk storage for archives", () => {
   const input = {
     name: "dump",
     namespace: "tenant",
@@ -105,14 +121,19 @@ it("stages one credential as the job UID and cleans the private RAM directory on
   expect(pod.volumes.filter((v) => v.secret).map((v) => v.secret)).toEqual([
     { secretName: "dump-reader", defaultMode: 0o440, items: [{ key: "pgpass", path: "pgpass" }] },
   ]);
-  expect(pod.volumes).toContainEqual({ name: "work", emptyDir: { medium: "Memory", sizeLimit: "128Mi" } });
+  expect(pod.volumes).toContainEqual({ name: "pgpass", emptyDir: { medium: "Memory", sizeLimit: "1Mi" } });
+  expect(pod.volumes).toContainEqual({ name: "work", emptyDir: { sizeLimit: "16Gi" } });
+  expect(renderTenantJob({ ...input, workSize: "32Gi" }).spec.template.spec.volumes)
+    .toContainEqual({ name: "work", emptyDir: { sizeLimit: "32Gi" } });
   const stage = pod.initContainers[0]!,
     run = pod.containers[0]!;
   expect(stage.command.join(" ")).toMatch(/chmod 0700.*cp \/source\/pgpass.*chmod 0600/);
-  expect(run.volumeMounts).toEqual([{ name: "work", mountPath: "/work" }]);
+  expect(run.volumeMounts).toEqual([{ name: "work", mountPath: "/work" }, { name: "pgpass", mountPath: "/run/pgpass" }]);
+  expect(run.resources.limits).toEqual({ cpu: "250m", memory: "256Mi" });
+  expect(stage.resources).toEqual(run.resources);
   expect(run.env).toContainEqual({ name: "PGPASSFILE", value: stagedPassfile });
   expect(run.workingDir).toBe(tenantWork);
-  expect(run.command.join(" ")).toContain("trap 'rm -rf /work/private' EXIT");
+  expect(run.command.join(" ")).toContain("trap 'rm -rf /work/private /run/pgpass/pgpass' EXIT");
   expect(run.command.slice(-2)).toEqual(input.command);
   const native = renderTenantJob({
     ...input,
@@ -131,6 +152,10 @@ it("stages one credential as the job UID and cleans the private RAM directory on
   expect(native.spec.template.spec.containers[0]!.env).toContainEqual({ name: "PGHOST", value: "source" });
   expect(JSON.stringify(native)).not.toMatch(/credential-canary|old\/host\/path/);
   expect(() => renderTenantJob({ ...input, image: "client:latest" })).toThrow();
+  for (const value of ["postgres://u:CANARY@host/db", "postgresql://host/db", "PGPASSWORD=CANARY", "host=db password = CANARY", "--password=CANARY"]) {
+    for (const command of [["client", value] as const, { executable: "pg_dump" as const, argv: [value], env: {} }])
+      expect(() => renderTenantJob({ ...input, command })).toThrowError(/^Credential-bearing job argument refused$/);
+  }
 });
 it.each([true, false])("removes the private artifact directory after success=%s", async (success) => {
   let path = "";
@@ -151,14 +176,22 @@ it("removes ACLs for inventoried extension members and keeps tenant names and un
   const members = [{ extension: "geo_tools", aclObject: "geo FUNCTION distance(point)" }];
   expect(filterToc(acl + "\n" + user, ["geo_tools"], members)).toBe(user);
   expect(filterToc(acl, ["postgis"], members)).toBe(acl);
+  expect(extensionAclSql).toContain("pg_get_function_identity_arguments(p.oid)");
+  expect(extensionAclSql).toContain("WHEN 'a' THEN 'AGGREGATE '");
+  for (const description of ["FUNCTION st_area(geom geometry)", "AGGREGATE st_union(geometry)"]) {
+    const member = { extension: "postgis", aclObject: "public " + description };
+    expect(filterToc("14; 0 0 ACL " + member.aclObject + " postgres\n" + user, ["postgis"], [member])).toBe(user);
+  }
 });
 
 it.each([0, 7])("stages a private copy and cleans it after the payload exits with %i", async (status) => {
   await withArchiveDirectory(tmpdir(), async (root) => {
     const projected = join(root, "source"),
+      passDir = join(root, "pgpass"),
       work = join(root, "work"),
       privateDir = join(work, "private");
     await mkdir(projected);
+    await mkdir(passDir);
     await mkdir(work, { mode: 0o2770 });
     await writeFile(join(projected, "pgpass"), "synthetic", { mode: 0o440 });
     const spec = renderTenantJob({
@@ -170,11 +203,11 @@ it.each([0, 7])("stages a private copy and cleans it after the payload exits wit
     }).spec.template.spec;
     // Run the emitted commands against temporary local mounts. Kubelet projection and fsGroup are live concerns.
     const local = (arg: string) =>
-      arg.replaceAll("/work/private", privateDir).replaceAll("/source/pgpass", join(projected, "pgpass"));
+      arg.replaceAll("/work/private", privateDir).replaceAll("/run/pgpass", passDir).replaceAll("/source/pgpass", join(projected, "pgpass"));
     const shell = promisify(execFile);
     const [stage, ...args] = spec.initContainers[0]!.command.map(local);
     await shell(stage!, args);
-    const passfile = join(privateDir, "pgpass");
+    const passfile = join(passDir, "pgpass");
     expect((await stat(privateDir)).mode & 0o7777).toBe(0o700);
     expect((await stat(passfile)).mode & 0o777).toBe(0o600);
     expect(await readFile(passfile, "utf8")).toBe("synthetic");
@@ -183,6 +216,7 @@ it.each([0, 7])("stages a private copy and cleans it after the payload exits wit
     if (status === 0) await result;
     else await expect(result).rejects.toMatchObject({ code: status });
     await expect(access(privateDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(passfile)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(projected, "pgpass"), "utf8")).toBe("synthetic");
   });
 });

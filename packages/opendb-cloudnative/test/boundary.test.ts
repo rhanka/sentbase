@@ -12,6 +12,7 @@ const packageName = "@sentropic/opendb-cloudnative";
 const options: ts.CompilerOptions = {
   module: ts.ModuleKind.NodeNext,
   moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  customConditions: ["development"],
 };
 
 function files(dir: string): string[] {

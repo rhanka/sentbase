@@ -36,6 +36,7 @@ it("renders each tenant's allow before its catch-all reject", async () => {
             "host all role_a all reject",
             "hostssl db_b role_b all scram-sha-256",
             "host all role_b all reject",
+            "host all all all reject",
           ],
         },
       }),

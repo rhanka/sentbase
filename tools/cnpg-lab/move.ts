@@ -8,6 +8,7 @@ import {
   tableHashSql,
   tenantWork,
   verifyEmptyTarget,
+  verifyPostcheck,
   verifySeal,
   withArchiveDirectory,
   writerRolesSql,
@@ -42,10 +43,11 @@ interface Archive {
   removed: number;
   before: Seal;
   after: Seal;
+  sourceContent: string;
   ms: number;
 }
 export class TenantMove {
-  constructor(readonly withClient: WithClient) {}
+  constructor(readonly withClient: WithClient, private readonly artifactDirectory = dir) {}
   connection(e: Endpoint, role: string) {
     if (![e.db, e.owner, role].every((v) => /^[a-z][a-z0-9_]*$/.test(v)) || !/^[a-z][a-z0-9-]*$/.test(e.host))
       throw Error("Invalid lab database reference");
@@ -80,7 +82,7 @@ export class TenantMove {
         // A FIFO preserves the psql exit status and bounds memory on both sides of the transport.
         const output = await client.exec(
           ...this.connection(e, role),
-          "PGOPTIONS=-c timezone=UTC -c row_security=off",
+          "PGOPTIONS=-c timezone=UTC -c datestyle=ISO,YMD -c intervalstyle=postgres -c extra_float_digits=3 -c bytea_output=hex -c row_security=off",
           "sh",
           "-ec",
           [
@@ -101,7 +103,7 @@ export class TenantMove {
   snapshot(e: Endpoint) {
     return this.withClient(
       reader(e),
-      async (c) => (await observeContent(this.sqlReader(e, reader(e), c))).content,
+      async (c) => (await observeContent(this.sqlReader(e, reader(e), c), e.owner)).content,
     );
   }
   seal(e: Endpoint) {
@@ -150,11 +152,12 @@ export class TenantMove {
     return drained ? drained.split("\n").length : 0;
   }
   async withDump<T>(e: Endpoint, target: Endpoint, use: (archive: Archive) => Promise<T>) {
-    return withArchiveDirectory(dir, async (work) => {
+    return withArchiveDirectory(this.artifactDirectory, async (work) => {
       const before = await this.seal(e);
       verifySeal(before, before);
       const start = Date.now(),
         options: string[] = [];
+      const sourceContent = await this.snapshot(e);
       if (e.spatial) {
         const srids = tableHashSql("public", "spatial_ref_sys");
         const source = await this.withClient(reader(e), (c) =>
@@ -186,7 +189,7 @@ export class TenantMove {
       });
       const after = await this.seal(e);
       verifySeal(before, after);
-      return await use({ work, before, after, ms: Date.now() - start, ...observed });
+      return await use({ work, before, after, sourceContent, ms: Date.now() - start, ...observed });
     });
   }
   async extensionAcls(e: Endpoint, client: ClientSession, role: string): Promise<ExtensionAcl[]> {
@@ -235,7 +238,7 @@ export class TenantMove {
     if ((await exec("sha256sum", file)).split(" ")[0] !== a.digest) throw Error("Archive digest changed");
     if ((await sql("SELECT rolsuper FROM pg_roles WHERE rolname=current_user")) !== "f")
       throw Error("Restore requires non-superuser");
-    const journal = join(dir, "move-restore-" + e.host + "-" + e.db + ".json");
+    const journal = join(this.artifactDirectory, "move-restore-" + e.host + "-" + e.db + ".json");
     const status = (state: string) =>
       atomic(journal, JSON.stringify({ target: recordRef(e), archive: a.digest, state }));
     await status("reserved");
@@ -321,16 +324,19 @@ export class TenantMove {
     await status("analyzed");
     return Date.now() - start;
   }
-  async switch(id: string, from: Endpoint, to: Endpoint, sealed: Seal) {
-    if (id !== from.owner || id !== to.owner || recordRef(await this.routed(id)) !== recordRef(from))
+  async switch(id: string, from: Endpoint, to: Endpoint, archive: Pick<Archive, "sourceContent" | "after">) {
+    const current = await this.routed(id);
+    if (current.owner !== from.owner || recordRef(current) !== recordRef(from))
       throw Error("Current route mismatch");
-    if ((await this.snapshot(to)) !== sealed.content) throw Error("Comparison rejected; freeze held");
-    verifySeal(sealed, await this.seal(from));
-    await atomic(join(dir, id + "-route.json"), JSON.stringify(to));
+    const restored = await this.snapshot(to);
+    verifyPostcheck(archive.sourceContent, restored);
+    verifySeal(archive.after, await this.seal(from));
+    await atomic(join(this.artifactDirectory, id + "-route.json"), JSON.stringify(to));
+    return restored;
   }
   async routed(id: string): Promise<Endpoint> {
     if (!/^[a-z][a-z0-9_]*$/.test(id)) throw Error("Invalid lab route name");
-    return JSON.parse(await readFile(join(dir, id + "-route.json"), "utf8"));
+    return JSON.parse(await readFile(join(this.artifactDirectory, id + "-route.json"), "utf8"));
   }
 }
 
@@ -363,7 +369,7 @@ async function main() {
       await tenant.sql(to, to.owner, "ALTER DATABASE " + to.db + " SET search_path=public");
       await tenant.withDump(from, to, async (archive) => {
         await tenant.restore(to, archive);
-        await tenant.switch(from.owner, from, to, archive.after);
+        await tenant.switch(from.owner, from, to, archive);
         console.log("Verified switch", recordRef(to), "archive SHA-256", archive.digest);
       });
       break;

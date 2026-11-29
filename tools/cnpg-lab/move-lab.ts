@@ -156,13 +156,12 @@ async function main() {
       await expectFailure(() => t.restore(to, archive), "Occupied target refused");
       if (negative) {
         await t.sql(to, to.owner, "UPDATE parent SET label='bad-comparison' WHERE id=1");
-        await expectFailure(() => t.switch(e.owner, e, to, archive.after), "Comparison rejected");
+        await expectFailure(() => t.switch(e.owner, e, to, archive), "Post-restore comparison failed");
         if ((await t.fenceDenied(e)) !== "fenced" || recordRef(await t.routed(e.owner)) !== recordRef(e))
           throw Error("Comparison released source");
         await t.sql(to, to.owner, "UPDATE parent SET label='fixture-1' WHERE id=1");
       }
-      const source = await t.snapshot(e);
-      await t.switch(e.owner, e, to, archive.after);
+      const restored = await t.switch(e.owner, e, to, archive);
       const dest = await t.routed(e.owner);
       const result = {
         id,
@@ -178,8 +177,8 @@ async function main() {
         pulseAfter,
         start,
         end: await footprint(),
-        sourceCatalog: source,
-        digestAfterRestore: await t.snapshot(dest),
+        sourceCatalog: archive.sourceContent,
+        digestAfterRestore: restored,
         freshOwnerSetting: await t.sql(dest, dest.owner, "SHOW search_path"),
       };
       await record(id, result);
