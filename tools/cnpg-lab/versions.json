@@ -42,25 +42,29 @@
       "repository": "ghcr.io/k3d-io/k3d-tools",
       "tag": "5.9.0",
       "digest": "sha256:f18c1e21aba123fe6ff315c514a0feffc005f587aa3db773e89489c2118842dd",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     },
     {
       "repository": "docker.io/library/postgres",
       "tag": "16-alpine",
       "digest": "sha256:9d9e487c1bd6413c52ccb3c02f46c8e37fa1e1d1a32a84519eb4e68d0ad1da30",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     },
     {
       "repository": "docker.io/library/postgres",
       "tag": "17-alpine",
       "digest": "sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     },
     {
       "repository": "docker.io/postgis/postgis",
       "tag": "16-3.4",
       "digest": "sha256:44126d872ac91993766c341e369c539e8196614321765d36a6f1bab0419a5fa5",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     },
     {
       "repository": "ghcr.io/cloudnative-pg/postgresql",
@@ -216,7 +220,8 @@
       "repository": "docker.io/rancher/k3s",
       "tag": "v1.36.6-k3s1",
       "digest": "sha256:c47f384b997da1718c009c95b5e3abb4bcb906ceeeae64c37ffa9cab1e3d9537",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     },
     {
       "repository": "docker.io/versity/versitygw",
@@ -255,7 +260,8 @@
       "repository": "docker.io/rancher/k3s",
       "tag": "v1.34.13-k3s1",
       "digest": "sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a",
-      "admission": "standard-python-free"
+      "admission": "standard-python-free",
+      "scope": "lab-only"
     }
   },
   "certManager": {

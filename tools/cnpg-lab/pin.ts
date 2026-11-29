@@ -108,7 +108,7 @@ async function main() {
   const sha256 = checks.toString().match(/^([\da-f]{64})\s+(?:_dist\/)?k3d-linux-amd64$/m)?.[1];
   if (!sha256) throw new Error("Release checksum missing");
   const images: ImagePin[] = [];
-  for (const ref of [
+  for (const ref of new Set([
     ...operator.images,
     ...plugin.images,
     "ghcr.io/k3d-io/k3d-tools:5.9.0",
@@ -116,9 +116,9 @@ async function main() {
     "docker.io/library/postgres:17-alpine",
     "docker.io/postgis/postgis:16-3.4",
     ...previous.images
-      .filter((i) => i.scope === "lab-only" || i.repository.startsWith("quay.io/jetstack/"))
+      .filter((i) => (i.scope === "lab-only" && i.repository !== "docker.io/rancher/k3s") || i.repository.startsWith("quay.io/jetstack/"))
       .map((i) => i.repository + ":" + i.tag),
-  ]) {
+  ])) {
     const [repo, tag] = ref.split(":") as [string, string];
     images.push(await (await registry(repo)).pin(tag));
   }
@@ -155,7 +155,7 @@ async function main() {
       const old = previous.images.find((o) => o.repository === i.repository && o.tag === i.tag);
       return {
         ...i,
-        ...(old?.scope && { scope: old.scope }),
+        ...((old?.scope || i.repository === "docker.io/rancher/k3s") && { scope: "lab-only" as const }),
         admission: old?.digest === i.digest ? old.admission : "not-admitted",
       };
     }),

@@ -35,10 +35,7 @@ export function prepareRelease(versions: Pins, yaml: string, plugin = false) {
 }
 
 // Check every release before the first apply, then install in dependency order.
-async function install() {
-  const args = process.argv.slice(2);
-  const operatorOnly = args[0] === "--operator-only";
-  const target = explicitTarget(operatorOnly ? args.slice(1) : args);
+export async function installReleases(target: string[], operatorOnly = false) {
   await readGuard(target);
   const versions = await pins();
   const scratch = await mkdtemp(join(dir, "install-"));
@@ -89,6 +86,13 @@ async function install() {
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+}
+
+async function install() {
+  const args = process.argv.slice(2);
+  const operatorOnly = args[0] === "--operator-only";
+  const target = explicitTarget(operatorOnly ? args.slice(1) : args);
+  await installReleases(target, operatorOnly);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   exclusive(install).catch(fail);
