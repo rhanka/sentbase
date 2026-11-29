@@ -23,6 +23,11 @@ Source plan: rhanka/k8s-ops `docs/studies/cnpg-cluster-mesh-convergence-plan.md`
 
 All decisions are in the study `docs/studies/cloudnative-boundary-and-packages-2026-11.md` §8.
 
+**Owner amendment (2026-11-29, after this handover was written)** — verbatim: « meme les rôles de plateforme pris par sentropic devraient l'être par sentbase. on devrait pas les appeler opendb-... mais sentbase-... ».
+- The platform roles that the convergence plan assigned to sentropic (decision D3: tenancy, secrets, authority libraries) are taken by sentbase as well.
+- Packages are named `sentbase-…`, not `opendb-…`. The package `@sentropic/opendb-cloudnative` is to be renamed accordingly; the exact name and scope are for sentbase to propose to the owner.
+- Earlier precision (same day): opendb has no ops role; opendb develops the bases (code). sentbase organises and conducts the lane, including the contact with the k8s lane.
+
 ## 3. Repository state (nothing pushed)
 
 | Branch | Head | Content |
