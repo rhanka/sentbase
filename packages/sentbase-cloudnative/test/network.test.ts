@@ -82,14 +82,14 @@ it("renders a pod-scoped job egress for move/dump jobs without a namespace-wide 
   const job = renderJobEgress({
     namespace: "geo-preprod",
     name: "move-dump-01",
-    podSelector: { "opendb.io/task": "move-dump-01" },
+    podSelector: { "sentbase.io/task": "move-dump-01" },
     clusterName: t.name,
     egress,
   });
   expect(job).toMatchObject({
     kind: "NetworkPolicy",
     metadata: { name: "move-dump-01-egress", namespace: "geo-preprod" },
-    spec: { podSelector: { matchLabels: { "opendb.io/task": "move-dump-01" } }, policyTypes: ["Egress"] },
+    spec: { podSelector: { matchLabels: { "sentbase.io/task": "move-dump-01" } }, policyTypes: ["Egress"] },
   });
   const dumped = JSON.stringify(job.spec.egress);
   expect(dumped).toContain("10.10.0.0/24");

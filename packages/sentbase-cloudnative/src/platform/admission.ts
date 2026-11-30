@@ -18,7 +18,7 @@ export interface AdmissionConfig {
   namePrefix?: string;
 }
 export function renderAdmission(config: AdmissionConfig) {
-  const { actors, stage = "deny", namePrefix: prefix = "opendb-cnpg" } = config;
+  const { actors, stage = "deny", namePrefix: prefix = "sentbase-cnpg" } = config;
   if (
     !actors.gatekeeper.trim() ||
     !actors.operator.trim() ||
@@ -228,7 +228,7 @@ export function renderAdmission(config: AdmissionConfig) {
       "Superuser access must be disabled",
     ),
     check(
-      "has(object.metadata.labels) && 'opendb.io/request' in object.metadata.labels && object.metadata.labels['opendb.io/request'] != ''",
+      "has(object.metadata.labels) && 'sentbase.io/request' in object.metadata.labels && object.metadata.labels['sentbase.io/request'] != ''",
       "Request label required",
     ),
     check(

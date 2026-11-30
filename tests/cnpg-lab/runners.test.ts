@@ -322,7 +322,7 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
     },
   });
   expect(dockerCalls).toEqual([
-    ["inspect", "--format", '{{index .Config.Labels "opendb.cnpg-lab.id"}}', context + "-agent-1"],
+    ["inspect", "--format", '{{index .Config.Labels "sentbase.cnpg-lab.id"}}', context + "-agent-1"],
     ["exec", context + "-agent-1", "rm", "-rf", "/var/lib/cnpg-lab/dedicated"],
     ["exec", context + "-agent-1", "mkdir", "-p", "/var/lib/cnpg-lab/dedicated"],
     ["exec", context + "-agent-1", "chown", "26:26", "/var/lib/cnpg-lab/dedicated"],

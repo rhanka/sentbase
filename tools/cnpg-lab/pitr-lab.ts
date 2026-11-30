@@ -299,7 +299,7 @@ export function renderPitrManifests(
   const sourceCluster = {
     apiVersion: "postgresql.cnpg.io/v1",
     kind: "Cluster" as const,
-    metadata: { name: "dedicated", namespace: "lab-dedicated", labels: { "opendb.io/request": "phase0-pitr" } },
+    metadata: { name: "dedicated", namespace: "lab-dedicated", labels: { "sentbase.io/request": "phase0-pitr" } },
     spec: {
       instances: 1,
       enableSuperuserAccess: false,

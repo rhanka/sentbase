@@ -90,7 +90,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
   const validCluster = {
     apiVersion,
     kind: "Cluster",
-    metadata: { name: "admission-probe", namespace, labels: { "opendb.io/request": "req-probe-01" } },
+    metadata: { name: "admission-probe", namespace, labels: { "sentbase.io/request": "req-probe-01" } },
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
@@ -148,7 +148,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
   const validRecoveryCluster = {
     apiVersion,
     kind: "Cluster",
-    metadata: { name: "valid-recovery-probe", namespace: "lab-recovery", labels: { "opendb.io/request": "req-recovery-00" } },
+    metadata: { name: "valid-recovery-probe", namespace: "lab-recovery", labels: { "sentbase.io/request": "req-recovery-00" } },
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
@@ -170,7 +170,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
   const foreignRecoveryCluster = {
     apiVersion,
     kind: "Cluster",
-    metadata: { name: "foreign-recovery-probe", namespace: "lab-recovery", labels: { "opendb.io/request": "req-recovery-01" } },
+    metadata: { name: "foreign-recovery-probe", namespace: "lab-recovery", labels: { "sentbase.io/request": "req-recovery-01" } },
     spec: {
       instances: 1,
       enableSuperuserAccess: false,

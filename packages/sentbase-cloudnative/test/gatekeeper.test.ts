@@ -74,8 +74,8 @@ it("validates and plans offline, then checks named Secret revisions before the f
       ...c.object,
       metadata: {
         ...c.object.metadata,
-        labels: { ...c.object.metadata.labels, "opendb.io/owner": plan.requestDigest.slice(0, 32) },
-        annotations: { ...c.object.metadata.annotations, "opendb.io/plan-digest": plan.planDigest },
+        labels: { ...c.object.metadata.labels, "sentbase.io/owner": plan.requestDigest.slice(0, 32) },
+        annotations: { ...c.object.metadata.annotations, "sentbase.io/plan-digest": plan.planDigest },
       },
     },
   }));
@@ -124,7 +124,7 @@ it("reconciles a partial apply on retry when already-created objects match the o
   };
   observations.set(key(firstRef), {
     ...observations.get(key(firstRef))!,
-    annotations: { "opendb.io/plan-digest": "0".repeat(64) },
+    annotations: { "sentbase.io/plan-digest": "0".repeat(64) },
   });
   expect((await service.applyTarget(plan, context)).outcome).toBe("refused");
 });
@@ -173,14 +173,14 @@ it("renders just one CNPG six-field physical schedule with immediate=true and pi
     expect(result.changes.filter(c => c.object.kind === "ScheduledBackup")).toHaveLength(1);
   }
   const [, store] = renderBackupFixtures(policy().namespacePolicy, {
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     credentialSecret: "archive-auth",
     retentionPolicy: "7d",
   });
   expect(store?.spec?.retentionPolicy).toBe("7d");
   expect(() =>
     renderBackupFixtures(policy().namespacePolicy, {
-      parameterName: "opendb-cnpg-policy",
+      parameterName: "sentbase-cnpg-policy",
       credentialSecret: "archive-auth",
       retentionPolicy: "0d",
     }),
@@ -307,7 +307,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     scratch,
     name: "geo-pitr-01",
     targetTime: "2026-11-28T20:52:57.377790Z",
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     endpointURL: "http://10.43.0.9:9000",
     pathStyle: true,
   });
@@ -334,7 +334,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
   expect(recovery.cluster.spec).not.toHaveProperty("plugins");
   expect(recovery.networkPolicy.spec.ingress).toHaveLength(2);
   expect(recovery.networkPolicy.spec.ingress[1]).toEqual({
-    from: [{ podSelector: { matchLabels: { "opendb.io/role": "recovery-drill" } } }],
+    from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
   const egress = { apiService: "10.2.0.1", apiEndpoint: "10.3.0.1", s3CIDR: "10.10.0.0/24" };
@@ -344,7 +344,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     scratch,
     name: "geo-pitr-03",
     targetTime: "2026-11-28T20:52:57.377790Z",
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     egress,
   });
   expect(egressRecovery.clusterEgress).toMatchObject({
@@ -356,7 +356,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     kind: "NetworkPolicy",
     metadata: { name: "geo-pitr-03-drill-egress", namespace: "geo-scratch" },
     spec: {
-      podSelector: { matchLabels: { "opendb.io/role": "recovery-drill" } },
+      podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } },
       policyTypes: ["Egress"],
     },
   });
@@ -370,7 +370,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     scratch,
     name: "geo-pitr-02",
     targetTime: "2026-11-28T20:52:57.377790Z",
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     drillPodSelector: { "job-name": "extract-single-db" },
   });
   expect(customDrill.networkPolicy.spec.ingress[1]).toEqual({
@@ -394,7 +394,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
         scratch,
         name: "geo-pitr-01",
         targetTime: "2026-11-28T20:52:57Z",
-        parameterName: "opendb-cnpg-policy",
+        parameterName: "sentbase-cnpg-policy",
         ...invalid,
       }),
     ).toThrow(/PITR/);

@@ -24,7 +24,7 @@ it("resolves all workspace entrypoints to the development sources", () => {
 
 it("builds from an empty dist and imports and typechecks the dist-only consumer package", async () => {
   await mkdir(join(root, "tmp"), { recursive: true });
-  const directory = await mkdtemp(join(root, "tmp/opendb-pack-"));
+  const directory = await mkdtemp(join(root, "tmp/sentbase-pack-"));
   const build = join(directory, "build/packages/sentbase-cloudnative");
   const consumer = join(directory, "consumer");
   const installed = join(consumer, "node_modules/@sentropic/sentbase-cloudnative");

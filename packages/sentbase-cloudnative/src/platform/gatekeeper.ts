@@ -86,8 +86,8 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const owner = requestDigest.slice(0, 32);
       async function apply(change: ConditionalObjectChange): Promise<WriteResult> {
         const { object } = change;
-        object.metadata.labels = { ...object.metadata.labels, "opendb.io/owner": owner };
-        object.metadata.annotations = { ...object.metadata.annotations, "opendb.io/plan-digest": planDigest };
+        object.metadata.labels = { ...object.metadata.labels, "sentbase.io/owner": owner };
+        object.metadata.annotations = { ...object.metadata.annotations, "sentbase.io/plan-digest": planDigest };
         try {
           return await kubeWrite.apply(change);
         } catch (error) {
@@ -96,8 +96,8 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
           const live = await kubeRead.observe({ kind, namespace, name });
           if (!live || live.ref.kind !== kind || live.ref.namespace !== namespace || live.ref.name !== name ||
               !live.uid || !live.resourceVersion || (change.expected !== "absent" && live.uid !== change.expected.uid) ||
-              live.labels?.["opendb.io/owner"] !== owner ||
-              live.annotations?.["opendb.io/plan-digest"] !== planDigest) throw error;
+              live.labels?.["sentbase.io/owner"] !== owner ||
+              live.annotations?.["sentbase.io/plan-digest"] !== planDigest) throw error;
           return { uid: live.uid, resourceVersion: live.resourceVersion, disposition: "unchanged" };
         }
       }

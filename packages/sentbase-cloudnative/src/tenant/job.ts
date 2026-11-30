@@ -139,6 +139,6 @@ export function renderTenantCronJob({ schedule, task, ...job }: TenantCronJob) {
       (task !== "checkBackupFreshness" && task !== "dump"))
     throw new Error("Expected a scheduled tenant dump or freshness check and a five-field cron schedule");
   const { metadata, spec } = renderTenantJob(job);
-  return { apiVersion: "batch/v1", kind: "CronJob", metadata: { ...metadata, labels: { ...job.labels, "opendb.io/task": task } },
+  return { apiVersion: "batch/v1", kind: "CronJob", metadata: { ...metadata, labels: { ...job.labels, "sentbase.io/task": task } },
     spec: { schedule, timeZone: "Etc/UTC", concurrencyPolicy: "Forbid", jobTemplate: { spec } } };
 }

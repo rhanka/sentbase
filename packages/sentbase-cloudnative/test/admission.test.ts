@@ -26,7 +26,7 @@ function config(): AdmissionConfig {
 it.each(["deny", "warn"] as const)("renders paired writer and shape policies for %s admission", (stage) => {
   const { items } = renderAdmission({ ...config(), stage });
   const item = (kind: string, name: string) =>
-    items.find((i) => i.kind === kind && i.metadata.name === "opendb-cnpg-" + name);
+    items.find((i) => i.kind === kind && i.metadata.name === "sentbase-cnpg-" + name);
   const validation = (part: string) => expect.objectContaining({ expression: expect.stringContaining(part) });
   expect(items.map((i) => i.kind)).toEqual([
     "ValidatingAdmissionPolicy",
@@ -75,7 +75,7 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
         validation("params.data.maxInstances"),
         validation("params.data.maxStorage"),
         validation("!variables.s.enableSuperuserAccess"),
-        validation("opendb.io/request"),
+        validation("sentbase.io/request"),
         validation("!has(variables.s.imageName)"),
         validation("ClusterImageCatalog"),
         validation("params.data.assignedStore"),
@@ -87,17 +87,17 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
   for (const name of ["writer", "shape"])
     expect(item("ValidatingAdmissionPolicyBinding", name)).toMatchObject({
       spec: {
-        policyName: "opendb-cnpg-" + name,
+        policyName: "sentbase-cnpg-" + name,
         validationActions: [stage === "warn" ? "Warn" : "Deny", "Audit"],
       },
     });
   expect(item("ValidatingAdmissionPolicyBinding", "shape")).toMatchObject({
-    spec: { paramRef: { name: "opendb-cnpg-policy", parameterNotFoundAction: "Deny" } },
+    spec: { paramRef: { name: "sentbase-cnpg-policy", parameterNotFoundAction: "Deny" } },
   });
   const batch = item("ValidatingAdmissionPolicyBinding", "job-images");
   expect(batch).toMatchObject({
     spec: {
-      policyName: "opendb-cnpg-job-images",
+      policyName: "sentbase-cnpg-job-images",
       validationActions: [stage === "warn" ? "Warn" : "Deny", "Audit"],
       matchResources: {
         namespaceSelector: { matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: ["geo-preprod", "pg-shared-nonprod", "rivers-dev"] }] },
@@ -108,11 +108,11 @@ it.each(["deny", "warn"] as const)("renders paired writer and shape policies for
   expect(batch).not.toHaveProperty("spec.paramRef");
   expect(items.slice(-2)).toMatchObject([
     {
-      metadata: { name: "opendb-cnpg-policy", namespace: "geo-preprod" },
+      metadata: { name: "sentbase-cnpg-policy", namespace: "geo-preprod" },
       data: { requirePhysicalBackup: "true", assignedStore: "geo-store" },
     },
     {
-      metadata: { name: "opendb-cnpg-policy", namespace: "pg-shared-nonprod" },
+      metadata: { name: "sentbase-cnpg-policy", namespace: "pg-shared-nonprod" },
       data: { requirePhysicalBackup: "false" },
     },
   ]);
@@ -206,7 +206,7 @@ it("rejects Clusters whose storageClass is absent or outside the Retain allow-li
   const shape = (options?: Partial<AdmissionConfig>) => {
     const { items } = renderAdmission({ ...config(), ...options });
     return items.find(
-      (i): i is Vap => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name === "opendb-cnpg-shape",
+      (i): i is Vap => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name === "sentbase-cnpg-shape",
     )!;
   };
   const check = (expression: string, storageClass?: string) =>
@@ -234,7 +234,7 @@ it("scopes the writer and shape bindings to managed database namespaces", () => 
   type Binding = Extract<(typeof items)[number], { kind: "ValidatingAdmissionPolicyBinding" }>;
   const binding = (name: string) =>
     items.find((i): i is Binding => i.kind === "ValidatingAdmissionPolicyBinding" && i.metadata.name === name)!;
-  for (const name of ["opendb-cnpg-writer", "opendb-cnpg-shape"]) {
+  for (const name of ["sentbase-cnpg-writer", "sentbase-cnpg-shape"]) {
     expect(binding(name)).toMatchObject({
       spec: {
         matchResources: {
