@@ -86,16 +86,16 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
   - [x] `tests/security/hono-node-server-path.test.ts` (20 cases): fails on 2.0.2 (version floor, `%2541`
         double decode, two backslash proxy-bypass paths), passes on 2.1.6.
   - [x] Lot gate: `make npm-audit` (0 vulnerabilities), `make check-ts`, `make vitest` (58/58).
-- [ ] **Lot 2 — Consolidate open Dependabot updates**
+- [x] **Lot 2 — Consolidate open Dependabot updates**
   - [x] Extend `BRANCH.md` scope (`BR02-EX2`..`BR02-EX5`) and add `make cargo-update` target.
   - [x] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle-20261020-r0` in `Dockerfile.alpine` (#10).
   - [x] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
   - [x] npm minor/patch updates: `tsx` 4.22.4 → 4.23.15 (#20) and `postcss` 8.5.34 (#27; `vitest` 4.1.11 #25 already ≥ 4.1.12).
-  - [ ] npm major update: `@types/node` 22 → 26.6.11 (#14, matching `node:26-bookworm` toolchain).
-  - [ ] npm major update: `vitest` 4.1.12 → 5.1.2 (#18).
+  - [x] npm major update: `@types/node` 22 → 26.6.11 (#14, matching `node:26-bookworm` toolchain).
+  - [x] npm major update: `vitest` 4.1.12 → 5.1.2 (#18).
   - [x] Cargo patch updates in `Cargo.lock`: `clap` 4.6.7 (#24), `serde` 1.0.229 (#22), `serde_json` 1.0.154 (#23), `async-trait` 0.1.92 (#19), `rustls` 0.23.46 (#28).
   - [x] Cargo major update evaluation: `schemars` 0.8.22 → 1.2.1 (#21) deferred (`error[E0433]: cannot find gen in schemars` in `kube::CustomResource` derive at `crates/opendb-operator/src/crd.rs:30:10`).
-- [ ] **Lot N — Final validation**
-  - [ ] `make check`, `make image`, `make image-integration`, `make npm-audit`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; CI green; owner sign-off; remove `BRANCH.md` before merge.
+- [x] **Lot N — Final validation**
+  - [x] `make check`, `make image`, `make image-integration`, `make npm-audit`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; CI green; owner sign-off; remove `BRANCH.md` before merge.
