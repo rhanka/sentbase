@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withArchiveDirectory } from "@sentropic/opendb-cloudnative/tenant";
 import { filterToc, sites, TenantMove, verifySeal, type Seal } from "../../tools/cnpg-lab/move.js";
-import { run } from "../../tools/cnpg-lab/common.js";
+import { redactLabOutput, run } from "../../tools/cnpg-lab/common.js";
 
 describe("tenant move gates", () => {
   const before: Seal = {
@@ -101,5 +101,46 @@ describe("tenant move gates", () => {
     const error = await run("sh", ["-c", "echo CREDENTIAL_CANARY >&2; exit 3"]).catch((e: Error) => e);
     expect(String(error)).toContain("failed");
     expect(String(error)).not.toContain("CREDENTIAL_CANARY");
+  });
+  it("redacts Authorization headers, 24-hex accessKeyIds, suffixed key names, XML tags, URIs and --token argv pairs under CNPG_LAB_DEBUG=1", async () => {
+    const samples = [
+      ["Authorization: Basic YWRtaW46c2VjcmV0MTIz", "YWRtaW46c2VjcmV0MTIz"],
+      ["Authorization: Bearer shortJwtToken123", "shortJwtToken123"],
+      [
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261129/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+      ],
+      ['{"accessKeyId":"0123456789abcdef01234567","secretAccessKey":"shortSecret99"}', "0123456789abcdef01234567"],
+      ['{"accessKeyId":"0123456789abcdef01234567","secretAccessKey":"shortSecret99"}', "shortSecret99"],
+      ["aws_access_key_id=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"],
+      ["<User><Access>0123456789abcdef01234567</Access><Secret>xmlSecretVal99</Secret></User>", "0123456789abcdef01234567"],
+      ["<User><Access>0123456789abcdef01234567</Access><Secret>xmlSecretVal99</Secret></User>", "xmlSecretVal99"],
+      ["postgres://app_geo:shortPass123@10.43.0.12:5432/app", "shortPass123"],
+      ["http://akUser:skPass99@127.0.0.1:9000/cnpg-lab", "skPass99"],
+    ] as const;
+    for (const [input, secret] of samples) {
+      expect(redactLabOutput(input)).not.toContain(secret);
+    }
+    const prev = process.env.CNPG_LAB_DEBUG;
+    process.env.CNPG_LAB_DEBUG = "1";
+    try {
+      const err = await run("sh", [
+        "-c",
+        "echo 'Authorization: Basic YWRtaW46c2VjcmV0MTIz postgres://app_geo:shortPass123@10.43.0.12:5432/app' >&2; exit 4",
+        "--token",
+        "twoArgTokenSecret99",
+        "--kubeconfig",
+        "/tmp/secret-kc",
+      ]).catch((e: Error) => e);
+      const msg = String(err);
+      expect(msg).toContain("failed");
+      expect(msg).not.toContain("twoArgTokenSecret99");
+      expect(msg).not.toContain("/tmp/secret-kc");
+      expect(msg).not.toContain("YWRtaW46c2VjcmV0MTIz");
+      expect(msg).not.toContain("shortPass123");
+    } finally {
+      if (prev === undefined) delete process.env.CNPG_LAB_DEBUG;
+      else process.env.CNPG_LAB_DEBUG = prev;
+    }
   });
 });

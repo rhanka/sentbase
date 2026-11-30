@@ -15,6 +15,14 @@ export const context = "k3d-" + name;
 export const k3sMinor = "1.36";
 export const k3sTag = new RegExp("^v" + k3sMinor.replace(".", "\\.") + "\\.\\d+-k3s\\d+$");
 export const server = "https://127.0.0.1:16443";
+export const bootstrap = JSON.stringify({
+  apiVersion: "v1",
+  kind: "Config",
+  "current-context": context,
+  clusters: [{ name: context, cluster: { server } }],
+  contexts: [{ name: context, context: { cluster: context, user: context } }],
+  users: [{ name: context, user: {} }],
+});
 export const digestRE = /^sha256:[a-f0-9]{64}$/;
 export const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 export const versionsFile = join(root, "tools/cnpg-lab/versions.json");
@@ -128,6 +136,20 @@ export const childEnv = {
   DOCKER_HOST: "unix:///var/run/docker.sock",
 };
 export class MissingImage extends Error {}
+function redactArgs(binary: string, args: readonly string[]): string {
+  const kept: string[] = [];
+  const isShell = /(?:^|\/)(?:ba|da|z)?sh$/.test(binary);
+  for (let i = 0; i < args.length && kept.length < 6; i++) {
+    const a = args[i]!;
+    if (/^--(?:kubeconfig|token|password|username)$/.test(a) || (isShell && a === "-c")) {
+      i++;
+      continue;
+    }
+    if (/^--(?:kubeconfig|token|password|username)=/.test(a)) continue;
+    kept.push(a);
+  }
+  return redactLabOutput(kept.join(" "));
+}
 export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {}) {
   try {
     const r = await promisify(execFile)(binary, args, {
@@ -155,10 +177,7 @@ export async function run(binary: string, args: string[], overrides: { K3D_IMAGE
     const detail =
       process.env.CNPG_LAB_DEBUG === "1"
         ? " [" +
-          args
-            .filter((a) => !a.startsWith("--kubeconfig") && !a.startsWith("--token"))
-            .slice(0, 6)
-            .join(" ") +
+          redactArgs(binary, args) +
           "] " +
           redactLabOutput((err.stderr ?? "").split("\n").find((l) => l.trim()) ?? "")
         : "";
@@ -178,7 +197,11 @@ export function fail(e: unknown) {
 }
 export function redactLabOutput(line: string) {
   return line
-    .replace(/(token|password|secret|key|authorization)(["'=:\s]+)[^\s"',}]+/gi, "$1$2<redacted>")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^@\s/]+@/gi, "$1<redacted>@")
+    .replace(/(authorization["'=:\s]+(?:bearer|basic|aws4-hmac-sha256)\s+)[^\r\n"',}]+/gi, "$1<redacted>")
+    .replace(/<((?:[a-z0-9_.-]*?(?:token|password|secret|key|credential|access))[a-z0-9_.-]*)>[^<]+<\//gi, "<$1><redacted></")
+    .replace(/\b([a-z0-9_.-]*?(?:token|password|secret|key|credential|authorization)[a-z0-9_.-]*)(["'=:\s]+)[^\s"',;>}]+/gi, "$1$2<redacted>")
     .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, "<redacted>")
+    .replace(/\b[0-9a-f]{24,}\b/gi, "<redacted>")
     .slice(0, 400);
 }

@@ -242,6 +242,7 @@ it.each([true, false])(
   "removes only validated IDs and orphan resources with surviving node=%s",
   async (surviving) => {
     let nodes = surviving ? [container("agent-0")] : [];
+    const removedAssets = new Set<string>();
     const exec = vi.fn(async (...cmd: string[]) => {
       if (cmd[0] === "ps") return nodes.map((n) => n.Id).join("\n");
       if (cmd[0] === "inspect") return nodes.map((n) => JSON.stringify(n)).join("\n");
@@ -250,10 +251,13 @@ it.each([true, false])(
         return "";
       }
       const asset = cmd[0] === "network" ? context : context + "-images";
-      if (cmd[1] === "ls") return asset;
+      if (cmd[1] === "ls") return removedAssets.has(asset) ? "" : asset;
       if (cmd[1] === "inspect")
         return JSON.stringify([{ Id: "network-id", Name: asset, Labels: { app: "k3d" }, Containers: {} }]);
-      if (cmd[1] === "rm") return "";
+      if (cmd[1] === "rm") {
+        removedAssets.add(asset);
+        return "";
+      }
       throw Error("Unexpected fixture call");
     });
     await removeLabResources(exec, id, helper);
@@ -262,6 +266,90 @@ it.each([true, false])(
     expect(exec).toHaveBeenCalledWith("volume", "rm", context + "-images");
   },
 );
+it("stops running nodes (agents before server-0), retries transient docker rm exit-event failures with backoff, and fails closed on leftover container, network or kubeconfig context", async () => {
+  const srv = { ...container("server-0"), State: { Running: true } };
+  const ag0 = { ...container("agent-0"), State: { Running: true } };
+  let nodes = [srv, ag0];
+  const removedAssets = new Set<string>();
+  const backoffs: number[] = [];
+  const callLog: string[] = [];
+  let serverRmAttempts = 0;
+  let kubeconfigRaw = "live-client-cert-context";
+  const exec = vi.fn(async (...cmd: string[]) => {
+    if (cmd[0] === "ps") return nodes.map((n) => n.Id).join("\n");
+    if (cmd[0] === "inspect") return nodes.map((n) => JSON.stringify(n)).join("\n");
+    if (cmd[0] === "stop") {
+      callLog.push(`stop:${cmd[3]}`);
+      return "";
+    }
+    if (cmd[0] === "rm") {
+      const targetId = cmd[3]!;
+      callLog.push(`rm:${targetId}`);
+      if (targetId === srv.Id && serverRmAttempts++ === 0) {
+        throw new Error("could not kill container: tried to kill container, but did not receive an exit event");
+      }
+      nodes = nodes.filter((n) => n.Id !== targetId);
+      return "";
+    }
+    const asset = cmd[0] === "network" ? context : context + "-images";
+    if (cmd[1] === "ls") return removedAssets.has(asset) ? "" : asset;
+    if (cmd[1] === "inspect")
+      return JSON.stringify([{ Id: "network-id", Name: asset, Labels: { app: "k3d" }, Containers: {} }]);
+    if (cmd[1] === "rm") {
+      removedAssets.add(asset);
+      return "";
+    }
+    throw Error("Unexpected fixture call: " + cmd.join(" "));
+  });
+  await removeLabResources(exec, id, helper, {
+    sleep: async (ms) => {
+      backoffs.push(ms);
+    },
+    resetKubeconfig: async () => {
+      kubeconfigRaw = undefined as unknown as string;
+    },
+    readKubeconfig: async () => kubeconfigRaw,
+    readSavedId: async () => undefined,
+  });
+  expect(callLog).toEqual([
+    "stop:immutable-agent-0",
+    "stop:immutable-server-0",
+    "rm:immutable-agent-0",
+    "rm:immutable-server-0",
+    "rm:immutable-server-0",
+  ]);
+  expect(backoffs).toEqual([2000]);
+
+  // Fail closed when network remains after network rm:
+  await expect(
+    removeLabResources(
+      async (...cmd: string[]) => {
+        if (cmd[0] === "ps") return "";
+        if (cmd[0] === "network" && cmd[1] === "ls") return context;
+        if (cmd[0] === "network" && cmd[1] === "inspect")
+          return JSON.stringify([{ Id: "network-id", Name: context, Labels: { app: "k3d" }, Containers: {} }]);
+        if (cmd[0] === "network" && cmd[1] === "rm") return "";
+        return "";
+      },
+      id,
+      helper,
+    ),
+  ).rejects.toThrow(/network.*remains/i);
+
+  // Fail closed when active lab kubeconfig context remains after reset:
+  await expect(
+    removeLabResources(
+      async (...cmd: string[]) => (cmd[0] === "ps" || cmd[1] === "ls" ? "" : ""),
+      id,
+      helper,
+      {
+        resetKubeconfig: async () => {},
+        readKubeconfig: async () => "still-has-live-cert-context",
+        readSavedId: async () => undefined,
+      },
+    ),
+  ).rejects.toThrow(/kubeconfig context remains/i);
+});
 it("checks the default-config stamp even when teardown fails", async () => {
   const stamp = vi
     .fn()
