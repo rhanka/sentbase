@@ -17,6 +17,30 @@ import {
 } from "./common.js";
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
 
+export function isCertManagerInstalled(crdListOutput: string): boolean {
+  return crdListOutput
+    .split("\n")
+    .some((line) => /(?:^|\/)certificates\.cert-manager\.io$/.test(line.trim()));
+}
+
+export interface InstallSelection {
+  assets: Pins["operator"][];
+  skippedCertManager: boolean;
+}
+
+// poc-ca already runs platform-installed cert-manager v1.21.3: the installer
+// detects it and skips the pinned cert-manager release (no re-apply). The lab
+// runs on a fresh cluster, so detection finds nothing and it keeps installing it.
+export function selectInstallAssets(
+  versions: Pins,
+  options: { operatorOnly?: boolean; certManagerPresent?: boolean } = {},
+): InstallSelection {
+  if (options.operatorOnly) return { assets: [versions.operator], skippedCertManager: false };
+  if (options.certManagerPresent)
+    return { assets: [versions.operator, versions.plugin], skippedCertManager: true };
+  return { assets: [versions.operator, versions.certManager, versions.plugin], skippedCertManager: false };
+}
+
 export function prepareRelease(versions: Pins, yaml: string, plugin = false) {
   const objects = parseAllDocuments(yaml)
     .map((doc) => {
@@ -49,9 +73,14 @@ export async function installReleases(target: string[], operatorOnly = false) {
     await kube("apply", "--server-side", "-f", path);
   }
   try {
-    const assets = operatorOnly
-      ? [versions.operator]
-      : [versions.operator, versions.certManager, versions.plugin];
+    // Detect a platform-installed cert-manager before downloading anything. A probe
+    // failure aborts the install instead of blindly re-applying the pinned release.
+    const certManagerPresent = operatorOnly
+      ? false
+      : isCertManagerInstalled(await kube("get", "crd", "-o", "name"));
+    const { assets, skippedCertManager } = selectInstallAssets(versions, { operatorOnly, certManagerPresent });
+    if (skippedCertManager)
+      console.log("Skipping pinned cert-manager release: certificates.cert-manager.io already installed");
     const releases = [];
     for (const asset of assets) {
       const bytes = await download(asset.url);

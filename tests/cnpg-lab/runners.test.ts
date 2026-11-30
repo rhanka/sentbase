@@ -129,6 +129,35 @@ it("runs the 10-case admission matrix across Warn+Audit then Deny and writes a J
   ).toThrow(/failed/);
 });
 
+it("scopes the lab writer/shape bindings to the lab database namespaces with the lab storage class", async () => {
+  const versions = await pins();
+  const { items } = admission(versions, "deny");
+  type Vap = Extract<(typeof items)[number], { kind: "ValidatingAdmissionPolicy" }>;
+  type Binding = Extract<(typeof items)[number], { kind: "ValidatingAdmissionPolicyBinding" }>;
+  const binding = (name: string) =>
+    items.find((i): i is Binding => i.kind === "ValidatingAdmissionPolicyBinding" && i.metadata.name === name);
+  for (const name of ["cnpg-lab-writer", "cnpg-lab-shape"]) {
+    expect(binding(name)).toMatchObject({
+      spec: {
+        matchResources: {
+          namespaceSelector: {
+            matchExpressions: [
+              {
+                key: "kubernetes.io/metadata.name",
+                operator: "In",
+                values: ["lab-dedicated", "lab-recovery"],
+              },
+            ],
+          },
+        },
+      },
+    });
+  }
+  const shape = items.find((i): i is Vap => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name === "cnpg-lab-shape");
+  const storage = shape?.spec.validations.find((v: { message: string }) => v.message.includes("Retain"))?.expression ?? "";
+  expect(storage).toContain("lab-local");
+  expect(storage).not.toContain("block-standard");
+});
 it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recovery, and records rotation receipts", async () => {
   const versions = await pins();
   const signed = signS3Request({

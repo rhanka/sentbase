@@ -280,6 +280,7 @@ export function renderPitrManifests(
       tenantNamespace: "lab-dedicated",
       namespacePolicy: sourcePolicy,
       storageClass: "lab-local",
+      retainedStorageClasses: ["lab-local"],
       catalog: {
         name: catalogName,
         flavor: "standard",
