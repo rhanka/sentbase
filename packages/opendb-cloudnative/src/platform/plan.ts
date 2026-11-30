@@ -169,17 +169,23 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   const physical = parameters.requirePhysicalBackup === "true";
   const sidecar = policy.sidecarResources ?? policy.namespacePolicy.sidecarResources;
   if (sidecar !== undefined) validateSidecarResources(sidecar);
-  const sidecarCpuReq = physical && sidecar?.requests?.cpu ? cpuMillis(sidecar.requests.cpu) : 0;
-  const sidecarCpuLim = physical && sidecar?.limits?.cpu ? cpuMillis(sidecar.limits.cpu) : sidecarCpuReq;
-  const sidecarMemReq = physical && sidecar?.requests?.memory ? quantityBytes(sidecar.requests.memory) : 0;
-  const sidecarMemLim = physical && sidecar?.limits?.memory ? quantityBytes(sidecar.limits.memory) : sidecarMemReq;
+  const sidecarCpuLim = physical && sidecar?.limits?.cpu ? cpuMillis(sidecar.limits.cpu) : 0;
+  const sidecarCpuReq = physical
+    ? sidecar?.requests?.cpu ? cpuMillis(sidecar.requests.cpu) : sidecarCpuLim
+    : 0;
+  const effectiveSidecarCpuLim = sidecar?.limits?.cpu ? sidecarCpuLim : sidecarCpuReq;
+  const sidecarMemLim = physical && sidecar?.limits?.memory ? quantityBytes(sidecar.limits.memory) : 0;
+  const sidecarMemReq = physical
+    ? sidecar?.requests?.memory ? quantityBytes(sidecar.requests.memory) : sidecarMemLim
+    : 0;
+  const effectiveSidecarMemLim = sidecar?.limits?.memory ? sidecarMemLim : sidecarMemReq;
   const required = {
     pods: instances,
     pvcs: instances,
     cpuMillis: instances * (cpu + sidecarCpuReq),
-    cpuLimitMillis: instances * (cpuLimit + sidecarCpuLim),
+    cpuLimitMillis: instances * (cpuLimit + effectiveSidecarCpuLim),
     memoryBytes: instances * (memory + sidecarMemReq),
-    memoryLimitBytes: instances * (limit + sidecarMemLim),
+    memoryLimitBytes: instances * (limit + effectiveSidecarMemLim),
     storageBytes: instances * storage,
   };
   if (!moveSource && slots.some(s => s.request.migration))
