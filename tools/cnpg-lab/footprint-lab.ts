@@ -285,6 +285,52 @@ export function renderFootprintClusters(versions: Pins) {
   };
 }
 
+export interface BackupSamplingDeps {
+  sampleTop(): Promise<string>;
+  getBackupPhase(): Promise<string | undefined>;
+  sleepFn?: (ms: number) => Promise<void>;
+  pollIntervalMs?: number;
+  postCompletionSamples?: number;
+  postCompletionIntervalMs?: number;
+  minScrapeCount?: number;
+  scrapeIntervalMs?: number;
+}
+
+export async function collectBackupSamples(deps: BackupSamplingDeps): Promise<string[]> {
+  const sleepFn = deps.sleepFn ?? ((ms: number) => sleep(ms));
+  const pollIntervalMs = deps.pollIntervalMs ?? 2000;
+  const postCompletionSamples = deps.postCompletionSamples ?? 2;
+  const postCompletionIntervalMs = deps.postCompletionIntervalMs ?? 10_000;
+  const minScrapeCount = deps.minScrapeCount ?? 2;
+  const scrapeIntervalMs = deps.scrapeIntervalMs ?? defaultIntervalMs;
+  const minElapsedMs = minScrapeCount * scrapeIntervalMs;
+
+  const samples: string[] = [];
+  let completed = false;
+  let elapsedMs = 0;
+  for (let i = 0; i < 120; i++) {
+    samples.push(await deps.sampleTop());
+    const phase = await deps.getBackupPhase();
+    if (phase === "completed") {
+      completed = true;
+      break;
+    }
+    if (phase === "failed") throw new Error("Footprint backup failed");
+    await sleepFn(pollIntervalMs);
+    elapsedMs += pollIntervalMs;
+  }
+  if (!completed) throw new Error("Footprint backup timed out");
+
+  let postCount = 0;
+  while (postCount < postCompletionSamples || elapsedMs < minElapsedMs) {
+    await sleepFn(postCompletionIntervalMs);
+    elapsedMs += postCompletionIntervalMs;
+    samples.push(await deps.sampleTop());
+    postCount++;
+  }
+  return samples;
+}
+
 export interface FootprintStudyDeps {
   sampleTop(): Promise<string>;
   runBackupWithSampling(): Promise<readonly string[]>;
@@ -553,6 +599,7 @@ async function main() {
       await sleep(3000);
     }
     if (!warmedUp) throw new Error("Timed out waiting for metrics-server container metrics");
+    await sleep(20_000);
 
     await runFootprintStudy({
       sampleTop: () => kube("top", "pod", "-A", "--containers", "--no-headers"),
@@ -571,21 +618,13 @@ async function main() {
           await kube("-n", "lab-dedicated", "delete", "backup", backupName, "--ignore-not-found");
           await applyList([step.change.object]);
         }
-        const samples: string[] = [];
-        let completed = false;
-        for (let i = 0; i < 120; i++) {
-          const top = await kube("top", "pod", "-A", "--containers", "--no-headers");
-          samples.push(top);
-          const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", backupName, "-o", "json"));
-          if (raw.status?.phase === "completed") {
-            completed = true;
-            break;
-          }
-          if (raw.status?.phase === "failed") throw new Error("Footprint backup failed");
-          await sleep(2000);
-        }
-        if (!completed) throw new Error("Footprint backup timed out");
-        return samples;
+        return collectBackupSamples({
+          sampleTop: () => kube("top", "pod", "-A", "--containers", "--no-headers"),
+          async getBackupPhase() {
+            const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", backupName, "-o", "json"));
+            return raw.status?.phase;
+          },
+        });
       },
       async writeReceipt(filename, report) {
         await atomic(join(dir, filename), JSON.stringify(report, null, 2));

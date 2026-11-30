@@ -2,8 +2,9 @@ import { readFile, realpath, lstat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parse } from "yaml";
 import { guardKubectlCommand } from "@sentropic/opendb-cloudnative/platform";
-import { config, context, hash, prepare, run, server } from "./common.js";
+import { bootstrap, config, context, hash, prepare, run, server } from "./common.js";
 import { liveIdentity } from "./identity.js";
+export { bootstrap };
 
 export async function runLabKubectl(target: string[], cmd: string[]) {
   guardKubectlCommand(cmd);
@@ -71,15 +72,6 @@ export async function readGuard(args: string[]) {
   console.log("Lab kubeconfig server URL SHA-256", fingerprint);
   return fingerprint;
 }
-export const bootstrap = JSON.stringify({
-  apiVersion: "v1",
-  kind: "Config",
-  "current-context": context,
-  clusters: [{ name: context, cluster: { server } }],
-  contexts: [{ name: context, context: { cluster: context, user: context } }],
-  users: [{ name: context, user: {} }],
-});
-
 export async function bootstrapGuard(args: string[]) {
   explicitTarget(args);
   await prepare();

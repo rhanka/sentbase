@@ -10,6 +10,7 @@ import {
 import { config, context, pins, server } from "../../tools/cnpg-lab/common.js";
 import { prepareNodeLocalDir } from "../../tools/cnpg-lab/identity.js";
 import {
+  collectBackupSamples,
   defaultIntervalMs,
   defaultSampleCount,
   footprintMarginPolicy,
@@ -377,4 +378,32 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
   expect(scripts["lab:cnpg:admission"]).toContain("tools/cnpg-lab/admission-lab.ts");
   expect(scripts["lab:cnpg:pitr"]).toContain("tools/cnpg-lab/pitr-lab.ts");
   expect(scripts["lab:cnpg:footprint"]).toContain("tools/cnpg-lab/footprint-lab.ts");
+
+  // Fast 4s backup completion still samples across >= 2 metrics-server 15s scrapes (30s) so delayed sidecar CPU is captured.
+  let elapsed = 0;
+  const sleeps: number[] = [];
+  const backupSamples = await collectBackupSamples({
+    sleepFn: async (ms) => {
+      sleeps.push(ms);
+      elapsed += ms;
+    },
+    async getBackupPhase() {
+      return elapsed >= 4000 ? "completed" : "running";
+    },
+    async sampleTop() {
+      const sidecarCpu = elapsed < 15_000 ? "0m" : elapsed < 30_000 ? "410m" : "433m";
+      return `lab-dedicated dedicated-1 postgres 190m 65Mi\nlab-dedicated dedicated-1 plugin-barman-cloud ${sidecarCpu} 68Mi`;
+    },
+  });
+  expect(elapsed).toBeGreaterThanOrEqual(2 * defaultIntervalMs);
+  expect(sleeps).toEqual([2000, 2000, 10_000, 10_000, 10_000]);
+  expect(backupSamples).toHaveLength(6);
+  const parsedSidecarMax = Math.max(
+    ...backupSamples.flatMap((raw) =>
+      parseTopContainers(raw)
+        .filter((s) => s.container === "plugin-barman-cloud")
+        .map((s) => s.cpuMillis),
+    ),
+  );
+  expect(parsedSidecarMax).toBe(433);
 });
