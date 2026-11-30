@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import { placementModes, validateDatabaseRequest } from "@sentropic/opendb-cloudnative/contracts";
 import {
   capacityDimensions,
+  defaultSidecarResources,
   plan,
   preflightQuota,
   quotaSnapshot,
@@ -151,8 +152,8 @@ it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
       pods: 2,
       cpuMillis: physical ? 230 : 200,
       memoryBytes: physical ? 1024 ** 3 + 32 * 1024 ** 2 : 1024 ** 3,
-      cpuLimitMillis: physical ? 350 : 200,
-      memoryLimitBytes: physical ? 2 * 1024 ** 3 + 64 * 1024 ** 2 : 2 * 1024 ** 3,
+      cpuLimitMillis: physical ? 700 : 200,
+      memoryLimitBytes: physical ? 2 * 1024 ** 3 + 128 * 1024 ** 2 : 2 * 1024 ** 3,
       storageBytes: 16 * 1024 ** 3,
     });
     expect(plan([second, first], p, quota(p.namespacePolicy.namespace)).planDigest).toBe(result.planDigest);
@@ -200,8 +201,8 @@ it("adds instance resources, used quota and simultaneous scratch to the peak", (
     pods: 5,
     cpuMillis: 360,
     memoryBytes: 1024 ** 3 + 64 * 1024 ** 2,
-    cpuLimitMillis: 500,
-    memoryLimitBytes: 2 * 1024 ** 3 + 128 * 1024 ** 2,
+    cpuLimitMillis: 1200,
+    memoryLimitBytes: 2 * 1024 ** 3 + 256 * 1024 ** 2,
     storageBytes: 17 * 1024 ** 3,
   });
 });
@@ -272,20 +273,23 @@ it("charges the default Barman sidecar footprint in physical backup mode", () =>
     metadata: { name: "opendb-cnpg-policy", namespace: "geo-preprod" },
     data: expect.objectContaining({ assignedStore: "geo-store" }),
   });
+  // Lab-measured sidecar backup peak is 433m/68Mi (idle 3m/23Mi), so the default
+  // limits must clear that peak with headroom: 64Mi OOMKills the sidecar and
+  // the in-pod gRPC socket dies with EOF.
   expect(objectStore.spec.instanceSidecarConfiguration).toEqual({
     resources: {
       requests: { cpu: "30m", memory: "32Mi" },
-      limits: { cpu: "150m", memory: "64Mi" },
+      limits: { cpu: "500m", memory: "128Mi" },
     },
   });
   const physicalPlan = plan(request(), policy(), quota());
   expect(physicalPlan.required.cpuMillis).toBe(130);
-  expect(physicalPlan.required.cpuLimitMillis).toBe(250);
+  expect(physicalPlan.required.cpuLimitMillis).toBe(600);
   expect(physicalPlan.required.memoryBytes).toBe((512 + 32) * 1024 ** 2);
-  expect(physicalPlan.required.memoryLimitBytes).toBe((1024 + 64) * 1024 ** 2);
+  expect(physicalPlan.required.memoryLimitBytes).toBe((1024 + 128) * 1024 ** 2);
   expect(physicalPlan.archiveStoreIntent?.sidecarResources).toEqual({
     requests: { cpu: "30m", memory: "32Mi" },
-    limits: { cpu: "150m", memory: "64Mi" },
+    limits: { cpu: "500m", memory: "128Mi" },
   });
   const sharedPlan = plan(
     request(),
@@ -294,6 +298,15 @@ it("charges the default Barman sidecar footprint in physical backup mode", () =>
   );
   expect(sharedPlan.required.cpuMillis).toBe(100);
   expect(sharedPlan.archiveStoreIntent).toBeUndefined();
+});
+it("keeps the default Barman sidecar limits above the lab-measured backup peak", () => {
+  // Lab footprint fixtures measure the sidecar at 433m/68Mi during backup
+  // (idle 3m/23Mi): a limit at or below that peak OOMKills the sidecar and the
+  // in-pod gRPC socket dies with EOF, failing every backup.
+  expect(defaultSidecarResources).toEqual({
+    requests: { cpu: "30m", memory: "32Mi" },
+    limits: { cpu: "500m", memory: "128Mi" },
+  });
 });
 it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resources in physical backup mode", () => {
   const withCpuLimit = {

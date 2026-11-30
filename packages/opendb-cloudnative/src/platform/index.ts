@@ -6,6 +6,7 @@ export * from "./catalog.js";
 export * from "./images.js";
 export * from "./admission.js";
 export {
+  defaultSidecarResources,
   renderBackupFixtures,
   renderScheduledBackup,
   type NamespacePolicy,
