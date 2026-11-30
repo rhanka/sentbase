@@ -8,6 +8,7 @@ import {
   type AdmissionConfig,
 } from "@sentropic/opendb-cloudnative/platform";
 import { catalog, images, policy, quota, request } from "./fixtures.js";
+import { evaluate } from "./cel.js";
 
 const actors = {
   gatekeeper: "system:serviceaccount:control:gatekeeper",
@@ -199,6 +200,66 @@ it("requires a store and prefix in physical mode, forbids physical backup in sha
       ],
     }),
   ).not.toThrow();
+});
+it("rejects Clusters whose storageClass is absent or outside the Retain allow-list", () => {
+  type Vap = Extract<ReturnType<typeof renderAdmission>["items"][number], { kind: "ValidatingAdmissionPolicy" }>;
+  const shape = (options?: Partial<AdmissionConfig>) => {
+    const { items } = renderAdmission({ ...config(), ...options });
+    return items.find(
+      (i): i is Vap => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name === "opendb-cnpg-shape",
+    )!;
+  };
+  const check = (expression: string, storageClass?: string) =>
+    evaluate(expression, {
+      request: { resource: { resource: "clusters" } },
+      variables: { s: { storage: storageClass === undefined ? {} : { storageClass } } },
+    });
+  const expression = shape().spec.validations.find((v) => v.message.includes("Retain"))!.expression;
+  expect(expression).toContain("block-standard");
+  expect(expression).toContain("block-fast");
+  expect(check(expression, "block-standard")).toBe(true);
+  expect(check(expression, "rwx-standard")).toBe(true);
+  expect(check(expression, undefined)).toBe(false);
+  expect(check(expression, "csi-cinder-high-speed-gen2")).toBe(false);
+  const lab = shape({ storageClasses: ["lab-local"] }).spec.validations.find((v) =>
+    v.message.includes("Retain"),
+  )!.expression;
+  expect(check(lab, "lab-local")).toBe(true);
+  expect(check(lab, "block-standard")).toBe(false);
+  expect(() => renderAdmission({ ...config(), storageClasses: [] })).toThrow(/storage/i);
+  expect(() => renderAdmission({ ...config(), storageClasses: ["bad class!"] })).toThrow(/storage/i);
+});
+it("scopes the writer and shape bindings to managed database namespaces", () => {
+  const { items } = renderAdmission(config());
+  type Binding = Extract<(typeof items)[number], { kind: "ValidatingAdmissionPolicyBinding" }>;
+  const binding = (name: string) =>
+    items.find((i): i is Binding => i.kind === "ValidatingAdmissionPolicyBinding" && i.metadata.name === name)!;
+  for (const name of ["opendb-cnpg-writer", "opendb-cnpg-shape"]) {
+    expect(binding(name)).toMatchObject({
+      spec: {
+        matchResources: {
+          namespaceSelector: {
+            matchExpressions: [
+              {
+                key: "kubernetes.io/metadata.name",
+                operator: "In",
+                values: ["geo-preprod", "pg-shared-nonprod"],
+              },
+            ],
+          },
+        },
+      },
+    });
+  }
+  expect(() => renderAdmission({ ...config(), namespaces: [] })).toThrow(/database namespaces/);
+});
+it("renders no monitoring scrape objects", () => {
+  const { items } = renderAdmission(config());
+  const kinds = items.map((i) => i.kind);
+  for (const kind of ["PodMonitor", "ServiceMonitor", "PrometheusRule", "ScrapeConfig"]) {
+    expect(kinds).not.toContain(kind);
+    expect(JSON.stringify(items)).not.toContain(kind);
+  }
 });
 it("excludes d4-admitted-python and lab-only images from tenant job digests while preserving operator digests", () => {
   const tenantDigests = approvedJobDigests(images, "platform");

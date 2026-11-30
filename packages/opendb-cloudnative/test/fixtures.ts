@@ -50,7 +50,7 @@ export function policy(mode: PlacementMode = "dedicated"): PlatformPolicy {
       credentialSecret: "archive-auth",
       assignedBackupPrefix: "s3://pg-archives/geo/cluster",
     },
-    storageClass: "tenant-rwo",
+    storageClass: "block-standard",
     catalog,
     images,
   };

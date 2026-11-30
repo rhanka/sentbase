@@ -14,9 +14,13 @@ export interface TenantJob {
   image: string;
   secretName: string;
   workSize?: string;
+  // Labels applied to the Job and its pod template so scoped egress policies can
+  // select move/dump pods without ever matching a whole namespace.
+  labels?: Record<string, string>;
   command: readonly [string, ...string[]] | PgCommand;
 }
-export function renderTenantJob({ name, namespace, image, secretName, command, workSize = "16Gi" }: TenantJob) {
+const labelValue = /^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$/;
+export function renderTenantJob({ name, namespace, image, secretName, command, workSize = "16Gi", labels = {} }: TenantJob) {
   const pg = "executable" in command ? command : undefined;
   const argv = "executable" in command ? [command.executable, ...command.argv] : command;
   if (
@@ -26,6 +30,15 @@ export function renderTenantJob({ name, namespace, image, secretName, command, w
   )
     throw new Error("Expected a named tenant job, one credential and a digest-pinned executable image");
   if (quantityBytes(workSize) <= 0) throw new Error("Expected a positive work volume size");
+  if (
+    Object.entries(labels).some(
+      ([k, v]) =>
+        !/^[a-zA-Z0-9](?:[-_.a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(?:\/[a-zA-Z0-9](?:[-_.a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)?$/.test(k) ||
+        typeof v !== "string" ||
+        !labelValue.test(v),
+    )
+  )
+    throw new Error("Expected valid job label keys and values");
   if (argv.some(arg => credentials.test(arg)))
     throw new Error("Credential-bearing job argument refused");
   const securityContext = {
@@ -51,10 +64,11 @@ export function renderTenantJob({ name, namespace, image, secretName, command, w
   return {
     apiVersion: "batch/v1",
     kind: "Job",
-    metadata: { name, namespace },
+    metadata: { name, namespace, ...(Object.keys(labels).length && { labels: { ...labels } }) },
     spec: {
       backoffLimit: 0,
       template: {
+        metadata: { ...(Object.keys(labels).length && { labels: { ...labels } }) },
         spec: {
           restartPolicy: "Never",
           automountServiceAccountToken: false,
@@ -125,6 +139,6 @@ export function renderTenantCronJob({ schedule, task, ...job }: TenantCronJob) {
       (task !== "checkBackupFreshness" && task !== "dump"))
     throw new Error("Expected a scheduled tenant dump or freshness check and a five-field cron schedule");
   const { metadata, spec } = renderTenantJob(job);
-  return { apiVersion: "batch/v1", kind: "CronJob", metadata: { ...metadata, labels: { "opendb.io/task": task } },
+  return { apiVersion: "batch/v1", kind: "CronJob", metadata: { ...metadata, labels: { ...job.labels, "opendb.io/task": task } },
     spec: { schedule, timeZone: "Etc/UTC", concurrencyPolicy: "Forbid", jobTemplate: { spec } } };
 }

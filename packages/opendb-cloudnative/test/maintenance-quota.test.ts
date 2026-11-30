@@ -30,7 +30,7 @@ const source = {
 const resources: NamespaceResourceQuota = {
   metadata: { namespace: "geo-preprod" },
   status: {
-    hard: { pods: "9", persistentvolumeclaims: "4", "requests.cpu": "1", "requests.memory": "2Gi" },
+    hard: { pods: "9", persistentvolumeclaims: "4", "requests.cpu": "1.1", "requests.memory": "2200Mi" },
     used: { pods: "5", persistentvolumeclaims: "0", "requests.cpu": "750m", "requests.memory": "1472Mi" },
   },
 };
@@ -41,19 +41,19 @@ it("reserves both planned instances, the initdb pod and the move client", () => 
   expect(planned.quota.peak).toEqual({
     pods: 9,
     pvcs: 2,
-    cpuMillis: 1000,
-    memoryBytes: 2 * Gi,
-    cpuLimitMillis: 450,
-    memoryLimitBytes: 1280 * Mi,
+    cpuMillis: 1030,
+    memoryBytes: 2080 * Mi,
+    cpuLimitMillis: 600,
+    memoryLimitBytes: 1344 * Mi,
     storageBytes: 2 * Gi,
   });
   expect(planned.quota.delta).toEqual({
     pods: 4,
     pvcs: 2,
-    cpuMillis: 250,
-    memoryBytes: 576 * Mi,
-    cpuLimitMillis: 450,
-    memoryLimitBytes: 1280 * Mi,
+    cpuMillis: 280,
+    memoryBytes: 608 * Mi,
+    cpuLimitMillis: 600,
+    memoryLimitBytes: 1344 * Mi,
     storageBytes: 2 * Gi,
   });
   expect(planned.quota.shortfall).toEqual(zero);
@@ -94,8 +94,8 @@ it("reports every shortage on a fully used tenant quota before apply", () => {
   }
   expect(error).toBeInstanceOf(InsufficientQuota);
   expect((error as InsufficientQuota).report).toMatchObject({
-    peak: { pods: 12, pvcs: 5, cpuMillis: 1150, memoryBytes: 2 * Gi + 320 * Mi },
-    shortfall: { pods: 3, pvcs: 1, cpuMillis: 150, memoryBytes: 320 * Mi, storageBytes: 0 },
+    peak: { pods: 12, pvcs: 5, cpuMillis: 1280, memoryBytes: 2200 * Mi + 352 * Mi },
+    shortfall: { pods: 3, pvcs: 1, cpuMillis: 180, memoryBytes: 352 * Mi, storageBytes: 0 },
   });
   expect(apply).not.toHaveBeenCalled();
   expect(() => quotaSnapshot({ ...resources, status: { ...resources.status, used: {} } })).toThrow(/Missing/);
@@ -259,6 +259,6 @@ it("rejects independently exhausted CPU/memory limits and pod count with an exte
     expect.fail("accepted an over-quota move");
   } catch (error) {
     expect(error).toBeInstanceOf(InsufficientQuota);
-    expect((error as InsufficientQuota).report.shortfall).toMatchObject({ pods: 1, cpuLimitMillis: 50, memoryLimitBytes: 256 * Mi });
+    expect((error as InsufficientQuota).report.shortfall).toMatchObject({ pods: 1, cpuLimitMillis: 200, memoryLimitBytes: 320 * Mi });
   }
 });
