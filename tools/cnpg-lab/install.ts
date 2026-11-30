@@ -1,4 +1,4 @@
-import { pinImageReference, pinWorkloadImages } from "@sentropic/opendb-cloudnative/platform";
+import { pinImageReference, pinWorkloadImages } from "@sentropic/sentbase-cloudnative/platform";
 import { pathToFileURL } from "node:url";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";

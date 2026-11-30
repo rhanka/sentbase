@@ -15,7 +15,7 @@ import {
   type Seal,
   type SnapshotReader,
   type ExtensionAcl,
-} from "@sentropic/opendb-cloudnative/tenant";
+} from "@sentropic/sentbase-cloudnative/tenant";
 import { atomic, dir, exclusive, fail } from "./common.js";
 import { labKube, sites, reader, type Endpoint } from "./move-endpoints.js";
 import { moveClients, type ClientSession, type WithClient } from "./move-fixtures.js";

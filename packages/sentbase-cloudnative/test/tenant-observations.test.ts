@@ -20,7 +20,7 @@ import {
   tenantWork,
   withArchiveDirectory,
   type SnapshotReader,
-} from "@sentropic/opendb-cloudnative/tenant";
+} from "@sentropic/sentbase-cloudnative/tenant";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function sample(ddl = "definition", sequence = "5|f", data = "rows"): SnapshotReader {

@@ -6,7 +6,7 @@ import {
   renderAdmission,
   renderCatalog,
   type AdmissionConfig,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import { catalog, images, policy, quota, request } from "./fixtures.js";
 import { evaluate } from "./cel.js";
 

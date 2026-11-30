@@ -1,5 +1,5 @@
-import { admittedImage } from "@sentropic/opendb-cloudnative/platform";
-import { buildPgHbaRules } from "@sentropic/opendb-cloudnative/tenant";
+import { admittedImage } from "@sentropic/sentbase-cloudnative/platform";
+import { buildPgHbaRules } from "@sentropic/sentbase-cloudnative/tenant";
 import { isIPv4 } from "node:net";
 import { pathToFileURL } from "node:url";
 import { context, fail, pins, type Pins } from "./common.js";

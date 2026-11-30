@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
-import { guardKubeTarget } from "@sentropic/opendb-cloudnative/platform";
+import { guardKubeTarget } from "@sentropic/sentbase-cloudnative/platform";
 
 const server = "https://db-api.example.test:6443";
 const target = {

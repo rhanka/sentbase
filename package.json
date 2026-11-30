@@ -6,10 +6,10 @@
   "workspaces": ["packages/*"],
   "scripts": {
     "check:no-python": "tsx tools/no-python.ts",
-    "check:ts": "tsc --noEmit && tsc -p packages/opendb-cloudnative --noEmit",
+    "check:ts": "tsc --noEmit && tsc -p packages/sentbase-cloudnative --noEmit",
     "check:manifests": "tsx tools/check-manifests.ts",
     "test": "vitest run",
-    "test:cloudnative": "vitest run packages/opendb-cloudnative/test",
+    "test:cloudnative": "vitest run packages/sentbase-cloudnative/test",
     "test:parity": "vitest run tests/parity",
     "test:cluster": "vitest run tests/cluster",
     "smoke:k3s": "tsx tools/k3s-smoke.ts",

@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { placementModes, validateDatabaseRequest } from "@sentropic/opendb-cloudnative/contracts";
+import { placementModes, validateDatabaseRequest } from "@sentropic/sentbase-cloudnative/contracts";
 import {
   capacityDimensions,
   defaultSidecarResources,
@@ -10,7 +10,7 @@ import {
   renderCluster,
   renderDatabase,
   renderNetworkPolicy,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import { policy, quota, request, zero } from "./fixtures.js";
 
 it.each(placementModes)(

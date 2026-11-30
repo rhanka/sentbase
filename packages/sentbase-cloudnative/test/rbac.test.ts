@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { renderActorRbac } from "@sentropic/opendb-cloudnative/platform";
+import { renderActorRbac } from "@sentropic/sentbase-cloudnative/platform";
 import { policy } from "./fixtures.js";
 
 const actors = {

@@ -48,8 +48,8 @@ Replay the 26 opendb `feat/opendb-cloudnative-package` patches onto sentbase mai
 - [ ] **Lot 1 — Replay 26 opendb patches**
   - [ ] `git am -3 --committer-date-is-author-date` all patches, resolving conflicts for sentbase main.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-- [ ] **Lot 2 — Rename to sentbase-cloudnative**
-  - [ ] `git mv packages/opendb-cloudnative packages/sentbase-cloudnative`, rename package + references.
+- [x] **Lot 2 — Rename to sentbase-cloudnative**
+  - [x] `git mv packages/opendb-cloudnative packages/sentbase-cloudnative`, rename package + references.
   - [ ] Rename lab identifiers and sentbase-owned rendered prefixes; keep CNPG/upstream names.
 - [ ] **Lot N — Final validation**
   - [ ] `make check`

@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import type {
   CheckResult, DrillEvidence, EvidenceManifest, ObjectMetadata, ObjectStorePort, SecretHandle, SqlPort, TenantJobPort,
-} from "@sentropic/opendb-cloudnative/contracts";
-import { createTenantOpsRunner, type Seal } from "@sentropic/opendb-cloudnative/tenant";
+} from "@sentropic/sentbase-cloudnative/contracts";
+import { createTenantOpsRunner, type Seal } from "@sentropic/sentbase-cloudnative/tenant";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const hash = sha("dump bytes");

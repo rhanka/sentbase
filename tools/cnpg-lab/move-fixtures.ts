@@ -5,7 +5,7 @@ import {
   renderTenantJob,
   tenantWork,
   validatePgHbaRule,
-} from "@sentropic/opendb-cloudnative/tenant";
+} from "@sentropic/sentbase-cloudnative/tenant";
 import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";

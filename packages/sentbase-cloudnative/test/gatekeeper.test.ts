@@ -3,11 +3,11 @@ import {
   ConditionalWriteConflict, createGatekeeperService, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
   planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
   type ExpectedSecretRef, type NamedRef, type SafeObservation, type UidAndVersion, type WriteResult,
-} from "@sentropic/opendb-cloudnative/contracts";
+} from "@sentropic/sentbase-cloudnative/contracts";
 import { policy, quota, request } from "./fixtures.js";
 
 const namespace = "geo-preprod";

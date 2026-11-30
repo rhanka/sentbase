@@ -5,15 +5,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import ts from "typescript";
 import { expect, it } from "vitest";
-import * as platform from "@sentropic/opendb-cloudnative/platform";
-import * as tenant from "@sentropic/opendb-cloudnative/tenant";
-import * as contracts from "@sentropic/opendb-cloudnative/contracts";
+import * as platform from "@sentropic/sentbase-cloudnative/platform";
+import * as tenant from "@sentropic/sentbase-cloudnative/tenant";
+import * as contracts from "@sentropic/sentbase-cloudnative/contracts";
 import { createGatekeeperService } from "../src/platform/index.js";
 import { createTenantOpsRunner } from "../src/tenant/index.js";
 import { validateDatabaseRequest } from "../src/contracts/index.js";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const workspace = join(root, "packages/opendb-cloudnative");
+const workspace = join(root, "packages/sentbase-cloudnative");
 const run = promisify(execFile);
 
 it("resolves all workspace entrypoints to the development sources", () => {
@@ -25,9 +25,9 @@ it("resolves all workspace entrypoints to the development sources", () => {
 it("builds from an empty dist and imports and typechecks the dist-only consumer package", async () => {
   await mkdir(join(root, "tmp"), { recursive: true });
   const directory = await mkdtemp(join(root, "tmp/opendb-pack-"));
-  const build = join(directory, "build/packages/opendb-cloudnative");
+  const build = join(directory, "build/packages/sentbase-cloudnative");
   const consumer = join(directory, "consumer");
-  const installed = join(consumer, "node_modules/@sentropic/opendb-cloudnative");
+  const installed = join(consumer, "node_modules/@sentropic/sentbase-cloudnative");
   try {
     await mkdir(build, { recursive: true });
     await mkdir(consumer);
@@ -49,7 +49,7 @@ it("builds from an empty dist and imports and typechecks the dist-only consumer 
     const api = { platform, tenant, contracts };
     const probe = join(consumer, "consumer.mts");
     await writeFile(probe, Object.keys(api).map(part =>
-      'export * as ' + part + ' from "@sentropic/opendb-cloudnative/' + part + '";').join("\n"));
+      'export * as ' + part + ' from "@sentropic/sentbase-cloudnative/' + part + '";').join("\n"));
     const options = { strict: true, noEmit: true, module: ts.ModuleKind.NodeNext, types: [] };
     for (const part of Object.keys(api)) {
       const name = pkg.name + "/" + part;

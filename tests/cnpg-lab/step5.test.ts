@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withArchiveDirectory } from "@sentropic/opendb-cloudnative/tenant";
+import { withArchiveDirectory } from "@sentropic/sentbase-cloudnative/tenant";
 import { filterToc, sites, TenantMove, verifySeal, type Seal } from "../../tools/cnpg-lab/move.js";
 import { redactLabOutput, run } from "../../tools/cnpg-lab/common.js";
 

@@ -1,4 +1,4 @@
-import { buildPgHbaRules, renderTenantJob } from "@sentropic/opendb-cloudnative/tenant";
+import { buildPgHbaRules, renderTenantJob } from "@sentropic/sentbase-cloudnative/tenant";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
