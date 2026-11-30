@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { planBackupTrigger } from "@sentropic/opendb-cloudnative/platform";
+import { planBackupTrigger } from "@sentropic/sentbase-cloudnative/platform";
 import { catalog, catalogName, pluginName } from "./admission.js";
 import { backupFixtures } from "./backup-fixtures.js";
 import {

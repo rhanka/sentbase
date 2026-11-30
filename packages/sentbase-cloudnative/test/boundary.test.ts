@@ -8,7 +8,7 @@ import { expect, it } from "vitest";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const src = join(root, "src");
 const platform = join(src, "platform");
-const packageName = "@sentropic/opendb-cloudnative";
+const packageName = "@sentropic/sentbase-cloudnative";
 const options: ts.CompilerOptions = {
   module: ts.ModuleKind.NodeNext,
   moduleResolution: ts.ModuleResolutionKind.NodeNext,
@@ -54,7 +54,7 @@ it("exports exactly the three actor and contract entrypoints", () => {
 it("detects type-only imports, re-exports and deferred loads", () => {
   const source = [
     'import type { A } from "../platform/index.js";',
-    'export * from "@sentropic/opendb-cloudnative/platform";',
+    'export * from "@sentropic/sentbase-cloudnative/platform";',
     'type B = import("../platform/plan.js").PlatformPolicy;',
     'const load = () => import("../platform/catalog.js");',
     'const c = require("../platform/render.js");',
@@ -78,7 +78,7 @@ it.each(["tenant", "contracts"])("keeps the complete %s import graph independent
     visited.add(file);
     for (const spec of specifiers(file)) {
       const edge = relative(src, file) + " imports " + spec;
-      expect(spec, edge).not.toMatch(/^@sentropic\/opendb-cloudnative\/platform(?:\/|$)/);
+      expect(spec, edge).not.toMatch(/^@sentropic\/sentbase-cloudnative\/platform(?:\/|$)/);
       if (isBuiltin(spec)) continue;
       const target = ts.resolveModuleName(spec, file, options, ts.sys).resolvedModule?.resolvedFileName;
       if (!target) throw new Error("Could not resolve " + edge);

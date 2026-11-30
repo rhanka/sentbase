@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parse, stringify } from "yaml";
-import { guardKubectlCommand, guardKubeTarget } from "@sentropic/opendb-cloudnative/platform";
-import { renderTenantJob } from "@sentropic/opendb-cloudnative/tenant";
+import { guardKubectlCommand, guardKubeTarget } from "@sentropic/sentbase-cloudnative/platform";
+import { renderTenantJob } from "@sentropic/sentbase-cloudnative/tenant";
 import { actors, admission, catalog, catalogName, pluginName } from "./admission.js";
 import { backupFixtures } from "./backup-fixtures.js";
 import {

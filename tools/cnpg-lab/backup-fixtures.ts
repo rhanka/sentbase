@@ -1,4 +1,4 @@
-import { renderBackupFixtures } from "@sentropic/opendb-cloudnative/platform";
+import { renderBackupFixtures } from "@sentropic/sentbase-cloudnative/platform";
 import { isIPv4 } from "node:net";
 import { pathToFileURL } from "node:url";
 import { catalog } from "./admission.js";

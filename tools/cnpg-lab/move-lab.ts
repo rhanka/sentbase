@@ -1,4 +1,4 @@
-import { buildPgHbaRules, retainedSlotLogins } from "@sentropic/opendb-cloudnative/tenant";
+import { buildPgHbaRules, retainedSlotLogins } from "@sentropic/sentbase-cloudnative/tenant";
 import { pathToFileURL } from "node:url";
 // Disposable lab conductor. Set up each legacy pair, then the shared/dedicated PG17 pair.
 import { join } from "node:path";

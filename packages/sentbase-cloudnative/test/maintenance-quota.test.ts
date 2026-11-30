@@ -11,9 +11,9 @@ import {
   type MaintenanceCluster,
   type MaintenanceWindowInput,
   type NamespaceResourceQuota,
-} from "@sentropic/opendb-cloudnative/platform";
-import { tenantJobRequests } from "@sentropic/opendb-cloudnative/tenant";
-import type { KubeWritePort, SafeObservation } from "@sentropic/opendb-cloudnative/contracts";
+} from "@sentropic/sentbase-cloudnative/platform";
+import { tenantJobRequests } from "@sentropic/sentbase-cloudnative/tenant";
+import type { KubeWritePort, SafeObservation } from "@sentropic/sentbase-cloudnative/contracts";
 import { policy, quota, request, zero } from "./fixtures.js";
 
 const Mi = 1024 ** 2,

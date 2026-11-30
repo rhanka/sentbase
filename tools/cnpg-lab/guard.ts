@@ -1,7 +1,7 @@
 import { readFile, realpath, lstat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parse } from "yaml";
-import { guardKubectlCommand } from "@sentropic/opendb-cloudnative/platform";
+import { guardKubectlCommand } from "@sentropic/sentbase-cloudnative/platform";
 import { bootstrap, config, context, hash, prepare, run, server } from "./common.js";
 import { liveIdentity } from "./identity.js";
 export { bootstrap };

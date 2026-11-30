@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { renderAdmission, renderBackupFixtures } from "@sentropic/opendb-cloudnative/platform";
+import { renderAdmission, renderBackupFixtures } from "@sentropic/sentbase-cloudnative/platform";
 import { catalog, images, policy } from "./fixtures.js";
 import { evaluate } from "./cel.js";
 

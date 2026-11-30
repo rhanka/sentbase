@@ -2,7 +2,7 @@ import {
   renderAdmission,
   renderCatalog,
   type CatalogDefinition,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import { pathToFileURL } from "node:url";
 import { fail, pins, type Pins } from "./common.js";
 

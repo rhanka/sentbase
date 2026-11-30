@@ -1,11 +1,11 @@
 import ledger from "../../../tools/cnpg-lab/versions.json" with { type: "json" };
-import type { DatabaseRequestV1, PlacementMode } from "@sentropic/opendb-cloudnative/contracts";
+import type { DatabaseRequestV1, PlacementMode } from "@sentropic/sentbase-cloudnative/contracts";
 import type {
   Capacity,
   ImagePin,
   PlatformPolicy,
   QuotaSnapshot,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 
 export const images = ledger.images as ImagePin[];
 export const catalog = {

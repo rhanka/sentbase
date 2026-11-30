@@ -9,7 +9,7 @@ import {
   verifyPostcheck,
   verifySeal,
   type Seal,
-} from "@sentropic/opendb-cloudnative/tenant";
+} from "@sentropic/sentbase-cloudnative/tenant";
 
 const contentDigest = "a".repeat(64);
 const seal: Seal = {

@@ -10,7 +10,7 @@ import {
   planBackupTrigger,
   planRecovery,
   renderScheduledBackup,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import { catalog, catalogName, pluginName } from "./admission.js";
 import { backupFixtures } from "./backup-fixtures.js";
 import {

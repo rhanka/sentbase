@@ -6,7 +6,7 @@ import {
   renderNetworkPolicy,
   renderWebhookIngress,
   type ClusterEgressConfig,
-} from "@sentropic/opendb-cloudnative/platform";
+} from "@sentropic/sentbase-cloudnative/platform";
 import { policy, quota, request } from "./fixtures.js";
 
 const egress: ClusterEgressConfig = {

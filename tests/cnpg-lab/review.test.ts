@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
-import { guardKubectlCommand, pinWorkloadImages } from "@sentropic/opendb-cloudnative/platform";
+import { guardKubectlCommand, pinWorkloadImages } from "@sentropic/sentbase-cloudnative/platform";
 import { admission, actors } from "../../tools/cnpg-lab/admission.js";
 import { backupFixtures } from "../../tools/cnpg-lab/backup-fixtures.js";
 import { context, guardFilesystems, name, pins } from "../../tools/cnpg-lab/common.js";

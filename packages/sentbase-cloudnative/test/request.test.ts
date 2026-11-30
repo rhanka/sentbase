@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { databaseRequestV1Schema, validateDatabaseRequest } from "@sentropic/opendb-cloudnative/contracts";
-import { validate } from "@sentropic/opendb-cloudnative/platform";
+import { databaseRequestV1Schema, validateDatabaseRequest } from "@sentropic/sentbase-cloudnative/contracts";
+import { validate } from "@sentropic/sentbase-cloudnative/platform";
 import { request } from "./fixtures.js";
 
 describe("DatabaseRequest v1", () => {
