@@ -150,8 +150,20 @@ export async function run(binary: string, args: string[], overrides: { K3D_IMAGE
     const flag = err.stderr?.match(/unknown flag: (--(?:kubeconfig|context))\b/);
     if (flag)
       throw new Error("k3d rejected required target flag " + flag[1] + ". Cluster operation refused.");
+    // Opt-in diagnosis (CNPG_LAB_DEBUG=1): show the subcommand and the first stderr line, with token-like
+    // values, long base64 runs and credential assignments redacted. Never enabled by default.
+    const detail =
+      process.env.CNPG_LAB_DEBUG === "1"
+        ? " [" +
+          args
+            .filter((a) => !a.startsWith("--kubeconfig") && !a.startsWith("--token"))
+            .slice(0, 6)
+            .join(" ") +
+          "] " +
+          redactLabOutput((err.stderr ?? "").split("\n").find((l) => l.trim()) ?? "")
+        : "";
     throw new Error(
-      binary.split("/").pop() + " " + args[0] + " failed (" + (e as NodeJS.ErrnoException).code + ")",
+      binary.split("/").pop() + " " + args[0] + " failed (" + (e as NodeJS.ErrnoException).code + ")" + detail,
     );
   }
 }
@@ -163,4 +175,10 @@ export async function download(url: string) {
 export function fail(e: unknown) {
   console.error(e instanceof Error ? e.message : "Lab operation failed");
   process.exitCode = 1;
+}
+export function redactLabOutput(line: string) {
+  return line
+    .replace(/(token|password|secret|key|authorization)(["'=:\s]+)[^\s"',}]+/gi, "$1$2<redacted>")
+    .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, "<redacted>")
+    .slice(0, 400);
 }

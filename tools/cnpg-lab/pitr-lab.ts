@@ -168,7 +168,9 @@ export function renderVersityGw(versions: Pins) {
         automountServiceAccountToken: false,
         volumes: [
           { name: "root-secret", secret: { secretName: "s3-root", defaultMode: 0o600 } },
-          { name: "data", emptyDir: {} },
+          // VersityGW posix needs both directories to exist before start (it chdirs into them).
+          { name: "s3-objects", emptyDir: {} },
+          { name: "s3-iam", emptyDir: {} },
         ],
         containers: [
           {
@@ -189,7 +191,8 @@ export function renderVersityGw(versions: Pins) {
             envFrom: [{ secretRef: { name: "s3-root" } }],
             volumeMounts: [
               { name: "root-secret", mountPath: "/run/s3-root", readOnly: true },
-              { name: "data", mountPath: "/data" },
+              { name: "s3-objects", mountPath: "/data/vgw" },
+              { name: "s3-iam", mountPath: "/data/iam" },
             ],
             readinessProbe: { tcpSocket: { port: 9000 }, periodSeconds: 2 },
           },
