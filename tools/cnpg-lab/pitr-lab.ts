@@ -395,7 +395,10 @@ export async function collectBackupFailureDiag(
       podLabels = pod.metadata.labels as Record<string, string>;
       diag.podLabels = podLabels;
     }
-    const statuses = Array.isArray(pod?.status?.containerStatuses) ? pod.status.containerStatuses : [];
+    const statuses = [
+      ...(Array.isArray(pod?.status?.initContainerStatuses) ? pod.status.initContainerStatuses : []),
+      ...(Array.isArray(pod?.status?.containerStatuses) ? pod.status.containerStatuses : []),
+    ];
     const entry = statuses.find((c: { name?: string }) => c?.name === container);
     if (!entry) {
       diag.sidecarStatus = { missing: statuses.map((c: { name?: string }) => String(c?.name ?? "?")) };
@@ -860,7 +863,7 @@ async function main() {
       async rotateAndRevokeWriteKey() {
         const podBefore = JSON.parse(await kube("-n", "lab-dedicated", "get", "pod", "dedicated-1", "-o", "json"));
         const sourcePodUidBefore = String(podBefore.metadata.uid);
-        const restartsBefore = (podBefore.status?.containerStatuses ?? []).reduce(
+        const restartsBefore = [...(podBefore.status?.initContainerStatuses ?? []), ...(podBefore.status?.containerStatuses ?? [])].reduce(
           (sum: number, c: { restartCount?: number }) => sum + (c.restartCount ?? 0),
           0,
         );
@@ -894,7 +897,7 @@ async function main() {
         const walArchivedAfterRevoke = await switchAndWait();
         const podAfter = JSON.parse(await kube("-n", "lab-dedicated", "get", "pod", "dedicated-1", "-o", "json"));
         const sourcePodUidAfter = String(podAfter.metadata.uid);
-        const restartsAfter = (podAfter.status?.containerStatuses ?? []).reduce(
+        const restartsAfter = [...(podAfter.status?.initContainerStatuses ?? []), ...(podAfter.status?.containerStatuses ?? [])].reduce(
           (sum: number, c: { restartCount?: number }) => sum + (c.restartCount ?? 0),
           0,
         );
