@@ -38,6 +38,7 @@ export interface AdmissionCase {
     | "tenant-policy-configmap-edit"
     | "tenant-objectstore-edit"
     | "servername-override"
+    | "recovery-servername-source"
     | "foreign-prefix-recovery"
     | "job-unapproved-digest"
     | "operator-reconciliation";
@@ -140,6 +141,28 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
           name: pluginName,
           isWALArchiver: true,
           parameters: { barmanObjectName: "tenant-a", serverName: "foreign-server-override" },
+        },
+      ],
+    },
+  };
+  const validRecoveryCluster = {
+    apiVersion,
+    kind: "Cluster",
+    metadata: { name: "valid-recovery-probe", namespace: "lab-recovery", labels: { "opendb.io/request": "req-recovery-00" } },
+    spec: {
+      instances: 1,
+      enableSuperuserAccess: false,
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      storage: { storageClass: "lab-local", size: "1Gi" },
+      resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
+      bootstrap: { recovery: { source: "dedicated", recoveryTarget: { targetTime: "2026-11-28T20:52:57.377790Z" } } },
+      externalClusters: [
+        {
+          name: "dedicated",
+          plugin: {
+            name: pluginName,
+            parameters: { barmanObjectName: "tenant-a", serverName: "dedicated" },
+          },
         },
       ],
     },
@@ -255,6 +278,17 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       expectAllow: false,
       expectedPolicy: "cnpg-lab-shape",
       expectedMessage: "Unexpected archive plugin or ObjectStore",
+    },
+    {
+      id: "recovery-servername-source",
+      description: "Recovery serverName equal to source accepted",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace: "lab-recovery",
+      object: validRecoveryCluster,
+      expectAllow: true,
+      expectedPolicy: null,
+      expectedMessage: null,
     },
     {
       id: "foreign-prefix-recovery",

@@ -22,7 +22,7 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
   const selector = drillPodSelector ?? { "opendb.io/role": "recovery-drill" };
-  if (!dnsLabel.test(name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
+  if (!dnsLabel.test(name) || !dnsLabel.test(source.name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
       source.assignedStore !== archive.assignedStore || archive.requirePhysicalBackup !== "true" ||
       scratch.namespace === source.namespace || !scratch.recovery || scratch.requirePhysicalBackup !== false ||
       scratch.recovery.prefix !== archive.assignedBackupPrefix || !sourcePolicy.credentialSecret ||
@@ -39,9 +39,9 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
   const { imageCatalogRef, storage, resources } = rendered.spec;
   const cluster = { ...rendered, spec: {
     instances: 1, enableSuperuserAccess: false, imageCatalogRef, storage, resources,
-    // The plugin uses the external cluster's name as the archive server name.
+    // Pass the source cluster's archiving serverName explicitly so recovery into a renamed cluster finds the catalog.
     bootstrap: { recovery: { source: source.name, recoveryTarget: { targetTime } } },
-    externalClusters: [{ name: source.name, plugin: { name: pluginName, parameters: { barmanObjectName: scratch.recovery.store } } }],
+    externalClusters: [{ name: source.name, plugin: { name: pluginName, parameters: { barmanObjectName: scratch.recovery.store, serverName: source.name } } }],
   } };
   const networkPolicy = renderNetworkPolicy(target);
   networkPolicy.spec.ingress = [

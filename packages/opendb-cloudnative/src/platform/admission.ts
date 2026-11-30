@@ -146,7 +146,7 @@ export function renderAdmission(config: AdmissionConfig) {
     ".destinationPath == params.data.assignedBackupPrefix && !has(" +
     config +
     ".serverName))";
-  const pluginStore = (p: string) =>
+  const pluginStore = (p: string, sourceName?: string) =>
     "(" +
     assigned +
     " && " +
@@ -155,9 +155,25 @@ export function renderAdmission(config: AdmissionConfig) {
     pluginName +
     "' && has(" +
     p +
-    ".parameters) && " +
+    ".parameters) && (" +
     p +
-    ".parameters.size() == 1 && " +
+    ".parameters.size() == 1" +
+    (sourceName
+      ? " || (" +
+        p +
+        ".parameters.size() == 2 && has(" +
+        p +
+        ".parameters.serverName) && " +
+        p +
+        ".parameters.serverName == " +
+        sourceName +
+        " && " +
+        p +
+        ".parameters.serverName.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'))"
+      : "") +
+    ") && has(" +
+    p +
+    ".parameters.barmanObjectName) && " +
     p +
     ".parameters.barmanObjectName == params.data.assignedStore)";
   const clusterChecks = [
@@ -210,7 +226,7 @@ export function renderAdmission(config: AdmissionConfig) {
         destination("e.barmanObjectStore") +
         ") || " +
         "(has(e.plugin) && !has(e.barmanObjectStore) && " +
-        pluginStore("e.plugin") +
+        pluginStore("e.plugin", "e.name") +
         ")))",
       "External clusters require an assigned archive source",
     ),
