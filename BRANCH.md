@@ -89,7 +89,7 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
 - [ ] **Lot 2 — Consolidate open Dependabot updates**
   - [x] Extend `BRANCH.md` scope (`BR02-EX2`..`BR02-EX5`) and add `make cargo-update` target.
   - [x] Docker non-major updates: `rust:bookworm` and `rust:alpine` digests in `tools/Dockerfile.pins` (#12); runtime `alpine:3.24` digest and `ca-certificates-bundle-20261020-r0` in `Dockerfile.alpine` (#10).
-  - [ ] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
+  - [x] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
   - [ ] npm minor/patch updates (`tsx` 4.22.4 → 4.23.15 #20, `postcss` 8.5.34 #27; `vitest` 4.1.11 #25 already ≥ 4.1.12) and major updates (`@types/node` 22 → 26 #14, `vitest` 4 → 5.1.2 #18).
