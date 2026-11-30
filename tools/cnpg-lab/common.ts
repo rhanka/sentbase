@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const dir = join(root, "tmp/cnpg-lab");
 export const config = join(dir, "kubeconfig");
-export const name = "opendb-cnpg-lab";
+export const name = "sentbase-cnpg-lab";
 export const context = "k3d-" + name;
 // Target Kubernetes minor for the lab; matches the production cluster (poc-ca 1.36.6, 2026-11-29).
 export const k3sMinor = "1.36";
@@ -121,7 +121,7 @@ export async function exclusive(action: () => Promise<void>) {
           : e,
       ),
     );
-    lock.listen("\0opendb-cnpg-lab", resolve);
+    lock.listen("\0sentbase-cnpg-lab", resolve);
   });
   try {
     await action();
