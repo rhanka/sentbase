@@ -45,16 +45,16 @@ Replay the 26 opendb `feat/opendb-cloudnative-package` patches onto sentbase mai
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/feat-sentbase-cloudnative` and scope boundaries.
   - [x] Write BRANCH.md and commit it first.
-- [ ] **Lot 1 — Replay 26 opendb patches**
-  - [ ] `git am -3 --committer-date-is-author-date` all patches, resolving conflicts for sentbase main.
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+- [x] **Lot 1 — Replay 26 opendb patches**
+  - [x] `git am -3 --committer-date-is-author-date` all patches, resolving conflicts for sentbase main.
+  - [x] Lot gate: full `make check` green + `make check-attribution ATTRIBUTION_RANGE=main...HEAD` (31 commits OK)
 - [x] **Lot 2 — Rename to sentbase-cloudnative**
   - [x] `git mv packages/opendb-cloudnative packages/sentbase-cloudnative`, rename package + references.
   - [x] Rename lab identifiers and sentbase-owned rendered prefixes; keep CNPG/upstream names.
-- [ ] **Lot N — Final validation**
-  - [ ] `make check`
-  - [ ] `make scope-check`
-  - [ ] Package build + pack dry-run through make if a target exists, else report it.
+- [x] **Lot N — Final validation**
+  - [x] `make check`
+  - [x] `make scope-check`
+  - [x] Package build + pack dry-run: no make target exists; covered by `distribution.test.ts` (`npm pack` + tarball assert) inside `make vitest`.
   - [ ] Write migrate report to `tmp/dossiers/cnpg-lane/migrate-report.md` (outside branch scope).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
