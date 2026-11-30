@@ -3,11 +3,14 @@ import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos } from "../contr
 import type { ClusterTarget } from "./render.js";
 
 export const pluginName = "barman-cloud.cloudnative-pg.io";
-// Single Barman sidecar footprint (poc-ca p95 during backup 103m/18Mi):
-// requests 30m/32Mi, limits 150m/64Mi. Default for every physical backup.
+// Single Barman sidecar footprint (lab-measured: idle 3m/23Mi, during backup
+// 433m/68Mi): requests cover idle, limits clear the backup peak with headroom.
+// A memory limit at or below the backup peak OOMKills the sidecar and the
+// in-pod gRPC socket dies with EOF, failing every backup. Default for every
+// physical backup.
 export const defaultSidecarResources = {
   requests: { cpu: "30m", memory: "32Mi" },
-  limits: { cpu: "150m", memory: "64Mi" },
+  limits: { cpu: "500m", memory: "128Mi" },
 } as const;
 export interface SidecarResources {
   requests?: { cpu?: string; memory?: string };
