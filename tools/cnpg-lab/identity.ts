@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { atomic, bootstrap, config, context, dir, name, pins, run, server } from "./common.js";
 
 export const state = join(dir, "cluster-id");
-export const runLabel = "opendb.cnpg-lab.id";
+export const runLabel = "sentbase.cnpg-lab.id";
 type Docker = (...args: string[]) => Promise<string>;
 export const docker: Docker = (...args) => run("docker", args);
 const nodeNames = ["server-0", "agent-0", "agent-1"].map((suffix) => context + "-" + suffix);

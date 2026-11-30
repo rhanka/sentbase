@@ -31,7 +31,7 @@ export interface RecoveryInput {
 export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector, egress }: RecoveryInput) {
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
-  const selector = drillPodSelector ?? { "opendb.io/role": "recovery-drill" };
+  const selector = drillPodSelector ?? { "sentbase.io/role": "recovery-drill" };
   if (!dnsLabel.test(name) || !dnsLabel.test(source.name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
       source.assignedStore !== archive.assignedStore || archive.requirePhysicalBackup !== "true" ||
       scratch.namespace === source.namespace || !scratch.recovery || scratch.requirePhysicalBackup !== false ||

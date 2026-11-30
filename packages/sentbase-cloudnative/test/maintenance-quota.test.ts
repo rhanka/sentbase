@@ -165,7 +165,7 @@ it.each([
   { end: window.start },
   { clock: { now: () => new Date(window.end) } },
   { end: new Date(Date.parse(window.start) + maxMaintenanceWindowMs + 1).toISOString() },
-  { cluster: { ...cluster, metadata: { ...cluster.metadata, annotations: { "opendb.io/maintenance-window": "active" } } } },
+  { cluster: { ...cluster, metadata: { ...cluster.metadata, annotations: { "sentbase.io/maintenance-window": "active" } } } },
   { cluster: { ...cluster, spec: { instances: 2 } } },
   { cluster: { ...cluster, spec: { instances: 1, enablePDB: false } } },
 ])("refuses an inapplicable maintenance window %j", (change) => {
@@ -180,7 +180,7 @@ it("distinguishes observed absence from unknown annotations, allows early restor
   const planned = planMaintenanceWindow({ ...window, cluster: without });
   const context = callerContext(planned.planDigest);
   expect(planned.relax.patch).toContainEqual({ op: "add", path: "/metadata/annotations", value: {
-    "opendb.io/maintenance-window": expect.stringContaining(window.reason),
+    "sentbase.io/maintenance-window": expect.stringContaining(window.reason),
   } });
   let now = Date.parse(window.start) - 1;
   const ports = {
@@ -218,7 +218,7 @@ it("projects decimal, binary, exponent and fractional quantities without losing 
 it("preserves concurrent annotations, rejects stale relaxation and restores only its own window", async () => {
   const planned = planMaintenanceWindow(window);
   const context = callerContext(planned.planDigest);
-  const marker = "/metadata/annotations/opendb.io~1maintenance-window";
+  const marker = "/metadata/annotations/sentbase.io~1maintenance-window";
   const state = new Map<string, unknown>([
     ["/metadata/uid", cluster.metadata.uid], ["/metadata/resourceVersion", "43"],
     ["/metadata/annotations/cnpg.io~1existing", "keep"],

@@ -223,7 +223,7 @@ export function fixtures(args: string[]) {
       (await run("docker", [
         "inspect",
         "--format",
-        '{{index .Config.Labels "opendb.cnpg-lab.id"}}',
+        '{{index .Config.Labels "sentbase.cnpg-lab.id"}}',
         node,
       ])) !== id
     )

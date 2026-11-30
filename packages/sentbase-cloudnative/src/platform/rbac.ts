@@ -28,7 +28,7 @@ const readVerbs = ["get", "list", "watch"];
 // operator ServiceAccount (cnpg-manager in cnpg-system) already exists via the
 // CNPG release; server-side apply keeps re-applying it idempotent.
 export function renderActorRbac(config: ActorRbacConfig) {
-  const prefix = config.namePrefix ?? "opendb-cnpg";
+  const prefix = config.namePrefix ?? "sentbase-cnpg";
   if (!dnsLabel.test(prefix)) throw new Error("Expected a DNS-label RBAC name prefix");
   const gatekeeper = parseServiceAccount(config.actors.gatekeeper);
   const operator = parseServiceAccount(config.actors.operator);

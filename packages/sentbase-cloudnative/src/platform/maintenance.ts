@@ -47,7 +47,7 @@ export function planMaintenanceWindow({
   const { name, namespace, kind } = observation.ref;
   const from = instant(start),
     until = instant(end);
-  const annotation = "opendb.io/maintenance-window";
+  const annotation = "sentbase.io/maintenance-window";
   if (
     kind !== "Cluster" ||
     !dnsLabel.test(name) ||
@@ -66,7 +66,7 @@ export function planMaintenanceWindow({
     throw new Error("Expected a bounded, unexpired maintenance window and reason");
   const ref = { apiVersion: "postgresql.cnpg.io/v1", kind: "Cluster", namespace, name };
   const marker = JSON.stringify({ start: from, end: until, reason: reason.trim() });
-  const path = "/metadata/annotations/opendb.io~1maintenance-window";
+  const path = "/metadata/annotations/sentbase.io~1maintenance-window";
   const identity = { op: "test", path: "/metadata/uid", value: uid } as const;
   const pdb = "/spec/enablePDB";
   const steps = {

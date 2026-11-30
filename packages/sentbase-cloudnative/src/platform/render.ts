@@ -60,7 +60,7 @@ export function renderCluster(target: ClusterTarget) {
   return {
     apiVersion: group + "/v1",
     kind: "Cluster" as const,
-    metadata: { name, namespace, labels: { "opendb.io/request": first.name } },
+    metadata: { name, namespace, labels: { "sentbase.io/request": first.name } },
     spec: {
       instances: target.instances,
       enableSuperuserAccess: false,
@@ -105,7 +105,7 @@ export function renderDatabase(target: ClusterTarget, slot: DatabaseSlot) {
   return {
     apiVersion: group + "/v1",
     kind: "Database" as const,
-    metadata: { namespace: target.namespace, name: slot.name, labels: { "opendb.io/request": slot.name } },
+    metadata: { namespace: target.namespace, name: slot.name, labels: { "sentbase.io/request": slot.name } },
     spec: {
       name: slot.database,
       owner: slot.owner,

@@ -43,7 +43,7 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
   (operation) => {
     const writer = spec("writer");
     for (const [group, resource, name, protectedResource] of [
-      ["", "configmaps", "opendb-cnpg-policy", true],
+      ["", "configmaps", "sentbase-cnpg-policy", true],
       ["", "configmaps", "other", false],
       ["barmancloud.cnpg.io", "objectstores", "geo-store", true],
     ] as const) {
@@ -63,7 +63,7 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
 );
 it("renders the selected backup credentials and checks the store name, prefix and server identity", () => {
   const [parameter, object] = renderBackupFixtures(params, {
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     credentialSecret: "archive-auth",
   });
   expect(parameter).toEqual(configMap);

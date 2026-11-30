@@ -260,7 +260,7 @@ export function renderFootprintClusters(versions: Pins) {
     pg17Cluster: {
       apiVersion,
       kind: "Cluster",
-      metadata: { name: "pg17-standard", namespace: pg17Namespace, labels: { "opendb.io/request": "footprint-pg17" } },
+      metadata: { name: "pg17-standard", namespace: pg17Namespace, labels: { "sentbase.io/request": "footprint-pg17" } },
       spec: {
         instances: 1,
         enableSuperuserAccess: false,
@@ -272,7 +272,7 @@ export function renderFootprintClusters(versions: Pins) {
     pg16Cluster: {
       apiVersion,
       kind: "Cluster",
-      metadata: { name: "dedicated", namespace: pg16Namespace, labels: { "opendb.io/request": "footprint-pg16" } },
+      metadata: { name: "dedicated", namespace: pg16Namespace, labels: { "sentbase.io/request": "footprint-pg16" } },
       spec: {
         instances: 1,
         enableSuperuserAccess: false,

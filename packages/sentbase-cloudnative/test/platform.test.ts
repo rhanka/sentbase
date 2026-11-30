@@ -264,13 +264,13 @@ it("renders no monitoring scrape objects in plan changes", () => {
 });
 it("charges the default Barman sidecar footprint in physical backup mode", () => {
   const [parameter, objectStore] = renderBackupFixtures(policy().namespacePolicy, {
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     credentialSecret: "archive-auth",
   });
   expect(parameter).toEqual({
     apiVersion: "v1",
     kind: "ConfigMap",
-    metadata: { name: "opendb-cnpg-policy", namespace: "geo-preprod" },
+    metadata: { name: "sentbase-cnpg-policy", namespace: "geo-preprod" },
     data: expect.objectContaining({ assignedStore: "geo-store" }),
   });
   // Lab-measured sidecar backup peak is 433m/68Mi (idle 3m/23Mi), so the default
@@ -326,14 +326,14 @@ it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resourc
     limits: { cpu: "250m", memory: "128Mi" },
   };
   const [, objectStore] = renderBackupFixtures(policy().namespacePolicy, {
-    parameterName: "opendb-cnpg-policy",
+    parameterName: "sentbase-cnpg-policy",
     credentialSecret: "archive-auth",
     sidecarResources,
   });
   expect(objectStore.spec.instanceSidecarConfiguration).toEqual({ resources: sidecarResources });
   expect(() =>
     renderBackupFixtures(policy().namespacePolicy, {
-      parameterName: "opendb-cnpg-policy",
+      parameterName: "sentbase-cnpg-policy",
       credentialSecret: "archive-auth",
       sidecarResources: { requests: { cpu: "100m" }, limits: { cpu: "50m" } },
     }),

@@ -179,7 +179,7 @@ it.each(["checkBackupFreshness", "dump"] as const)(
     expect(cron).toMatchObject({
       apiVersion: "batch/v1",
       kind: "CronJob",
-      metadata: { name: "geo-" + task.toLowerCase(), namespace: "geo-preprod", labels: { "opendb.io/task": task } },
+      metadata: { name: "geo-" + task.toLowerCase(), namespace: "geo-preprod", labels: { "sentbase.io/task": task } },
       spec: {
         schedule: "15 */6 * * *",
         timeZone: "Etc/UTC",
@@ -202,11 +202,11 @@ it("labels job pods so scoped egress can select move/dump pods", () => {
     schedule: "0 */4 * * *",
     command: ["pg_dump"] as const,
   };
-  const cron = renderTenantCronJob({ ...base, labels: { "opendb.io/task": "geo-dump" } });
-  expect(cron.metadata.labels).toMatchObject({ "opendb.io/task": "dump" });
-  expect(cron.spec.jobTemplate.spec.template.metadata.labels).toEqual({ "opendb.io/task": "geo-dump" });
+  const cron = renderTenantCronJob({ ...base, labels: { "sentbase.io/task": "geo-dump" } });
+  expect(cron.metadata.labels).toMatchObject({ "sentbase.io/task": "dump" });
+  expect(cron.spec.jobTemplate.spec.template.metadata.labels).toEqual({ "sentbase.io/task": "geo-dump" });
   expect(() => renderTenantCronJob({ ...base, labels: { "bad key!": "v" } })).toThrow(/label/);
-  expect(() => renderTenantCronJob({ ...base, labels: { "opendb.io/task": "has space" } })).toThrow(/label/);
+  expect(() => renderTenantCronJob({ ...base, labels: { "sentbase.io/task": "has space" } })).toThrow(/label/);
 });
 it("refuses six-field or malformed CronJob schedules, overlong names and credential argv", () => {
   const base = {
