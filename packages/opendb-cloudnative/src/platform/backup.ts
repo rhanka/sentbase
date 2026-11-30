@@ -10,7 +10,7 @@ export const pluginName = "barman-cloud.cloudnative-pg.io";
 // physical backup.
 export const defaultSidecarResources = {
   requests: { cpu: "30m", memory: "32Mi" },
-  limits: { cpu: "500m", memory: "128Mi" },
+  limits: { cpu: "500m", memory: "256Mi" },
 } as const;
 export interface SidecarResources {
   requests?: { cpu?: string; memory?: string };

@@ -153,7 +153,7 @@ it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
       cpuMillis: physical ? 230 : 200,
       memoryBytes: physical ? 1024 ** 3 + 32 * 1024 ** 2 : 1024 ** 3,
       cpuLimitMillis: physical ? 700 : 200,
-      memoryLimitBytes: physical ? 2 * 1024 ** 3 + 128 * 1024 ** 2 : 2 * 1024 ** 3,
+      memoryLimitBytes: physical ? 2 * 1024 ** 3 + 256 * 1024 ** 2 : 2 * 1024 ** 3,
       storageBytes: 16 * 1024 ** 3,
     });
     expect(plan([second, first], p, quota(p.namespacePolicy.namespace)).planDigest).toBe(result.planDigest);
@@ -202,7 +202,7 @@ it("adds instance resources, used quota and simultaneous scratch to the peak", (
     cpuMillis: 360,
     memoryBytes: 1024 ** 3 + 64 * 1024 ** 2,
     cpuLimitMillis: 1200,
-    memoryLimitBytes: 2 * 1024 ** 3 + 256 * 1024 ** 2,
+    memoryLimitBytes: 2 * 1024 ** 3 + 512 * 1024 ** 2,
     storageBytes: 17 * 1024 ** 3,
   });
 });
@@ -279,17 +279,17 @@ it("charges the default Barman sidecar footprint in physical backup mode", () =>
   expect(objectStore.spec.instanceSidecarConfiguration).toEqual({
     resources: {
       requests: { cpu: "30m", memory: "32Mi" },
-      limits: { cpu: "500m", memory: "128Mi" },
+      limits: { cpu: "500m", memory: "256Mi" },
     },
   });
   const physicalPlan = plan(request(), policy(), quota());
   expect(physicalPlan.required.cpuMillis).toBe(130);
   expect(physicalPlan.required.cpuLimitMillis).toBe(600);
   expect(physicalPlan.required.memoryBytes).toBe((512 + 32) * 1024 ** 2);
-  expect(physicalPlan.required.memoryLimitBytes).toBe((1024 + 128) * 1024 ** 2);
+  expect(physicalPlan.required.memoryLimitBytes).toBe((1024 + 256) * 1024 ** 2);
   expect(physicalPlan.archiveStoreIntent?.sidecarResources).toEqual({
     requests: { cpu: "30m", memory: "32Mi" },
-    limits: { cpu: "500m", memory: "128Mi" },
+    limits: { cpu: "500m", memory: "256Mi" },
   });
   const sharedPlan = plan(
     request(),
@@ -305,7 +305,7 @@ it("keeps the default Barman sidecar limits above the lab-measured backup peak",
   // in-pod gRPC socket dies with EOF, failing every backup.
   expect(defaultSidecarResources).toEqual({
     requests: { cpu: "30m", memory: "32Mi" },
-    limits: { cpu: "500m", memory: "128Mi" },
+    limits: { cpu: "500m", memory: "256Mi" },
   });
 });
 it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resources in physical backup mode", () => {

@@ -44,7 +44,7 @@ it("reserves both planned instances, the initdb pod and the move client", () => 
     cpuMillis: 1030,
     memoryBytes: 2080 * Mi,
     cpuLimitMillis: 950,
-    memoryLimitBytes: 1408 * Mi,
+    memoryLimitBytes: 1536 * Mi,
     storageBytes: 2 * Gi,
   });
   expect(planned.quota.delta).toEqual({
@@ -53,7 +53,7 @@ it("reserves both planned instances, the initdb pod and the move client", () => 
     cpuMillis: 280,
     memoryBytes: 608 * Mi,
     cpuLimitMillis: 950,
-    memoryLimitBytes: 1408 * Mi,
+    memoryLimitBytes: 1536 * Mi,
     storageBytes: 2 * Gi,
   });
   expect(planned.quota.shortfall).toEqual(zero);
@@ -259,6 +259,6 @@ it("rejects independently exhausted CPU/memory limits and pod count with an exte
     expect.fail("accepted an over-quota move");
   } catch (error) {
     expect(error).toBeInstanceOf(InsufficientQuota);
-    expect((error as InsufficientQuota).report.shortfall).toMatchObject({ pods: 1, cpuLimitMillis: 550, memoryLimitBytes: 384 * Mi });
+    expect((error as InsufficientQuota).report.shortfall).toMatchObject({ pods: 1, cpuLimitMillis: 550, memoryLimitBytes: 512 * Mi });
   }
 });
