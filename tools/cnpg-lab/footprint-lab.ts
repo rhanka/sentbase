@@ -22,7 +22,7 @@ import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
 import { liveIdentity, prepareNodeLocalDir } from "./identity.js";
 import { installReleases } from "./install.js";
 import { withDefaultConfigStamp } from "./k3d.js";
-import { renderVersityGw, signS3Request, type S3Credential } from "./pitr-lab.js";
+import { collectBackupFailureDiag, renderVersityGw, signS3Request, type S3Credential } from "./pitr-lab.js";
 
 export const defaultIntervalMs = 15_000;
 export const defaultSampleCount = 40; // 40 * 15s = 600s (10 min)
@@ -618,13 +618,27 @@ async function main() {
           await kube("-n", "lab-dedicated", "delete", "backup", backupName, "--ignore-not-found");
           await applyList([step.change.object]);
         }
-        return collectBackupSamples({
-          sampleTop: () => kube("top", "pod", "-A", "--containers", "--no-headers"),
-          async getBackupPhase() {
-            const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", backupName, "-o", "json"));
-            return raw.status?.phase;
-          },
-        });
+        try {
+          return await collectBackupSamples({
+            sampleTop: () => kube("top", "pod", "-A", "--containers", "--no-headers"),
+            async getBackupPhase() {
+              const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", backupName, "-o", "json"));
+              return raw.status?.phase;
+            },
+          });
+        } catch (e) {
+          let suffix = "";
+          try {
+            const diag = await collectBackupFailureDiag(kube, {
+              namespace: "lab-dedicated",
+              pod: "dedicated-1",
+            });
+            suffix = " diag=" + JSON.stringify(diag).slice(0, 4000);
+          } catch {
+            suffix = "";
+          }
+          throw new Error((e instanceof Error ? e.message : String(e)) + suffix);
+        }
       },
       async writeReceipt(filename, report) {
         await atomic(join(dir, filename), JSON.stringify(report, null, 2));

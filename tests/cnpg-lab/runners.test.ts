@@ -22,6 +22,7 @@ import {
 } from "../../tools/cnpg-lab/footprint-lab.js";
 import {
   buildBucketPolicy,
+  collectBackupFailureDiag,
   renderPitrManifests,
   renderVersityGw,
   runPitrFlow,
@@ -435,4 +436,77 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
     ),
   );
   expect(parsedSidecarMax).toBe(433);
+});
+
+it("captures redacted sidecar status, previous logs and selecting NetworkPolicies on backup failure", async () => {
+  const secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const pod = {
+    metadata: { labels: { "cnpg.io/cluster": "dedicated" } },
+    status: {
+      containerStatuses: [
+        { name: "postgres", ready: true, restartCount: 0, state: { running: {} } },
+        {
+          name: "plugin-barman-cloud",
+          ready: false,
+          restartCount: 2,
+          state: { waiting: { reason: "CrashLoopBackOff" } },
+          lastState: { terminated: { reason: "OOMKilled", exitCode: 137 } },
+        },
+      ],
+    },
+  };
+  const netpols = {
+    items: [
+      {
+        metadata: { name: "instance", namespace: "lab-dedicated" },
+        spec: {
+          podSelector: { matchLabels: { "cnpg.io/cluster": "dedicated" } },
+          policyTypes: ["Ingress", "Egress"],
+        },
+      },
+      {
+        metadata: { name: "default-deny", namespace: "lab-dedicated" },
+        spec: { podSelector: {}, policyTypes: ["Ingress", "Egress"] },
+      },
+      {
+        metadata: { name: "app-to-db", namespace: "lab-dedicated" },
+        spec: {
+          podSelector: { matchLabels: { app: "lab-client" } },
+          policyTypes: ["Egress"],
+        },
+      },
+    ],
+  };
+  const kube = async (...args: string[]) => {
+    if (args.includes("networkpolicy")) return JSON.stringify(netpols);
+    if (args.includes("logs")) return `backup failed with token ${secret}\nretrying archive`;
+    if (args.includes("dedicated-1")) return JSON.stringify(pod);
+    throw new Error("unexpected kubectl call " + args.join(" "));
+  };
+  const diag = await collectBackupFailureDiag(kube, { namespace: "lab-dedicated", pod: "dedicated-1" });
+  expect(diag.sidecarStatus).toMatchObject({
+    name: "plugin-barman-cloud",
+    restartCount: 2,
+    lastReason: "OOMKilled",
+    lastExitCode: 137,
+  });
+  expect(JSON.stringify(diag.sidecarPreviousLogTail)).toContain("retrying archive");
+  expect(JSON.stringify(diag.sidecarPreviousLogTail)).not.toContain(secret);
+  expect((diag.networkPolicies as { name: string }[]).map((p) => p.name).sort()).toEqual([
+    "default-deny",
+    "instance",
+  ]);
+
+  // A missing previous container must not lose the status and policy evidence.
+  const withoutPrevious = async (...args: string[]) => {
+    if (args.includes("logs")) throw new Error("previous terminated container not found");
+    return kube(...args);
+  };
+  const degraded = await collectBackupFailureDiag(withoutPrevious, {
+    namespace: "lab-dedicated",
+    pod: "dedicated-1",
+  });
+  expect(degraded.sidecarStatus).toMatchObject({ lastReason: "OOMKilled" });
+  expect(degraded.sidecarPreviousLogError).toBeTruthy();
+  expect((degraded.networkPolicies as { name: string }[] | undefined)?.length).toBe(2);
 });
