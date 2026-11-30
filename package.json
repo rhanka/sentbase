@@ -30,12 +30,12 @@
     "poc:sentropic:bench-concurrent": "tsx tools/sentropic-poc/bench-concurrent.ts",
     "lab:cnpg:pin": "tsx --conditions=@sentropic/source tools/cnpg-lab/pin.ts",
     "lab:cnpg:inventory": "tsx --conditions=@sentropic/source tools/cnpg-lab/inventory.ts",
-    "lab:cnpg:up": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts up --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
-    "lab:cnpg:down": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts down --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
-    "lab:cnpg:status": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts status --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
-    "lab:cnpg:admission": "tsx --conditions=@sentropic/source tools/cnpg-lab/admission-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
-    "lab:cnpg:pitr": "tsx --conditions=@sentropic/source tools/cnpg-lab/pitr-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab",
-    "lab:cnpg:footprint": "tsx --conditions=@sentropic/source tools/cnpg-lab/footprint-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-opendb-cnpg-lab"
+    "lab:cnpg:up": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts up --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:cnpg:down": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts down --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:cnpg:status": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts status --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:cnpg:admission": "tsx --conditions=@sentropic/source tools/cnpg-lab/admission-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:cnpg:pitr": "tsx --conditions=@sentropic/source tools/cnpg-lab/pitr-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:cnpg:footprint": "tsx --conditions=@sentropic/source tools/cnpg-lab/footprint-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

@@ -5,7 +5,7 @@ import { render } from "../../tools/cnpg-lab/render.js";
 
 it("targets the named k3d cluster and prevents default kubeconfig updates", () => {
   const args = createArgs("image@digest", "identity=lab");
-  expect(args.slice(0, 3)).toEqual(["cluster", "create", "opendb-cnpg-lab"]);
+  expect(args.slice(0, 3)).toEqual(["cluster", "create", "sentbase-cnpg-lab"]);
   for (const [flag, value] of Object.entries({
     "--servers": "1",
     "--agents": "2",

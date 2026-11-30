@@ -33,9 +33,9 @@ it("builds a guard-validated token kubeconfig for lab admission actors without -
   const baseRaw = JSON.stringify({
     apiVersion: "v1",
     kind: "Config",
-    "current-context": "k3d-opendb-cnpg-lab",
-    clusters: [{ name: "k3d-opendb-cnpg-lab", cluster: { server, "certificate-authority-data": "LS0tLS1CRUdJTi==" } }],
-    contexts: [{ name: "k3d-opendb-cnpg-lab", context: { cluster: "k3d-opendb-cnpg-lab", user: "admin" } }],
+    "current-context": "k3d-sentbase-cnpg-lab",
+    clusters: [{ name: "k3d-sentbase-cnpg-lab", cluster: { server, "certificate-authority-data": "LS0tLS1CRUdJTi==" } }],
+    contexts: [{ name: "k3d-sentbase-cnpg-lab", context: { cluster: "k3d-sentbase-cnpg-lab", user: "admin" } }],
     users: [{ name: "admin", user: { "client-certificate-data": "Y2VydA==", "client-key-data": "a2V5" } }],
   });
   const yaml = buildActorKubeconfig(baseRaw, config + "-gatekeeper", "eyJhbGciOiJSUzI1NiJ9.token");
