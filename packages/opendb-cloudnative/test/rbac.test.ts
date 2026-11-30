@@ -1,0 +1,127 @@
+import { expect, it } from "vitest";
+import { renderActorRbac } from "@sentropic/opendb-cloudnative/platform";
+import { policy } from "./fixtures.js";
+
+const actors = {
+  gatekeeper: "system:serviceaccount:platform-control:sentbase-gatekeeper",
+  operator: "system:serviceaccount:cnpg-system:sentbase-operator",
+};
+const config = {
+  actors,
+  namePrefix: "sentbase-cnpg",
+  policies: [
+    { ...policy().namespacePolicy, namespace: "geo-preprod" },
+    {
+      ...policy("cross-tenant-pool").namespacePolicy,
+      namespace: "pg-shared-nonprod",
+      assignedStore: undefined,
+      assignedBackupPrefix: undefined,
+      credentialSecret: undefined,
+    },
+  ],
+};
+interface RbacItem {
+  kind: string;
+  metadata: { name: string; namespace?: string };
+  rules?: Record<string, unknown>[];
+  subjects?: { kind: string; name: string; namespace: string }[];
+  roleRef?: { kind: string; name: string };
+  spec?: { matchResources?: { namespaceSelector?: unknown }; podSelector?: unknown; policyTypes?: string[] };
+}
+function rendered() {
+  return { items: renderActorRbac(config).items as unknown as RbacItem[] };
+}
+
+it("renders the gatekeeper and operator ServiceAccounts parsed from the actor usernames", () => {
+  const sas = rendered().items.filter((i) => i.kind === "ServiceAccount");
+  expect(sas).toEqual([
+    {
+      apiVersion: "v1",
+      kind: "ServiceAccount",
+      metadata: { name: "sentbase-gatekeeper", namespace: "platform-control" },
+      automountServiceAccountToken: false,
+    },
+    {
+      apiVersion: "v1",
+      kind: "ServiceAccount",
+      metadata: { name: "sentbase-operator", namespace: "cnpg-system" },
+      automountServiceAccountToken: false,
+    },
+  ]);
+  expect(() => renderActorRbac({ ...config, actors: { ...actors, gatekeeper: "not-a-serviceaccount" } })).toThrow();
+});
+
+it("renders namespaced Roles and RoleBindings per managed namespace and nothing cluster-scoped", () => {
+  const { items } = rendered();
+  for (const item of items) {
+    expect(item.kind).not.toMatch(/ClusterRole/);
+    expect(item.metadata.namespace).toBeTruthy();
+  }
+  expect(items.map((i) => i.kind).sort()).toEqual([
+    "Role",
+    "Role",
+    "Role",
+    "Role",
+    "RoleBinding",
+    "RoleBinding",
+    "RoleBinding",
+    "RoleBinding",
+    "ServiceAccount",
+    "ServiceAccount",
+  ]);
+  const role = (namespace: string, actor: string) =>
+    items.find(
+      (i) => i.kind === "Role" && i.metadata.namespace === namespace && i.metadata.name.includes(actor),
+    )!;
+  expect(role("geo-preprod", "gatekeeper").rules).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        apiGroups: ["postgresql.cnpg.io"],
+        resources: ["*"],
+        verbs: expect.arrayContaining(["create", "update", "delete"]),
+      }),
+      expect.objectContaining({
+        apiGroups: [""],
+        resources: ["configmaps"],
+        resourceNames: ["sentbase-cnpg-policy"],
+      }),
+      expect.objectContaining({
+        apiGroups: ["barmancloud.cnpg.io"],
+        resources: ["objectstores"],
+        resourceNames: ["geo-store"],
+      }),
+    ]),
+  );
+  // The logical-only shared pool has no assigned store: no ObjectStore rule there.
+  expect(role("pg-shared-nonprod", "gatekeeper").rules).not.toContainEqual(
+    expect.objectContaining({ apiGroups: ["barmancloud.cnpg.io"] }),
+  );
+  // The operator writes CNPG CRs only: no policy ConfigMap or ObjectStore writes.
+  const operatorRules = role("geo-preprod", "operator").rules as Record<string, unknown>[];
+  expect(operatorRules).toContainEqual(
+    expect.objectContaining({ apiGroups: ["postgresql.cnpg.io"], resources: ["*"] }),
+  );
+  expect(operatorRules).not.toContainEqual(expect.objectContaining({ resources: ["configmaps"] }));
+  expect(operatorRules).not.toContainEqual(
+    expect.objectContaining({ apiGroups: ["barmancloud.cnpg.io"] }),
+  );
+  const binding = (namespace: string, actor: string) =>
+    items.find(
+      (i) => i.kind === "RoleBinding" && i.metadata.namespace === namespace && i.metadata.name.includes(actor),
+    )!;
+  expect(binding("geo-preprod", "gatekeeper")).toMatchObject({
+    subjects: [{ kind: "ServiceAccount", name: "sentbase-gatekeeper", namespace: "platform-control" }],
+    roleRef: { kind: "Role", name: expect.stringContaining("gatekeeper") },
+  });
+  expect(binding("pg-shared-nonprod", "operator")).toMatchObject({
+    subjects: [{ kind: "ServiceAccount", name: "sentbase-operator", namespace: "cnpg-system" }],
+    roleRef: { kind: "Role", name: expect.stringContaining("operator") },
+  });
+});
+
+it("requires at least one managed namespace and distinct actor identities", () => {
+  expect(() => renderActorRbac({ ...config, policies: [] })).toThrow(/namespace/);
+  expect(() =>
+    renderActorRbac({ ...config, actors: { gatekeeper: actors.gatekeeper, operator: actors.gatekeeper } }),
+  ).toThrow(/distinct/);
+});

@@ -10,19 +10,23 @@ import {
 import type { ConditionalObjectChange } from "../contracts/ports.js";
 import { cpuMillis, nanosPerUnit, quantityBytes, quantityNanos } from "../contracts/quantities.js";
 import {
+  defaultSidecarResources,
   namespaceParameters,
   renderScheduledBackup,
   validateSidecarResources,
   type NamespacePolicy,
   type SidecarResources,
 } from "./backup.js";
+import { defaultStorageClass, retainStorageClasses } from "./storage.js";
 import { renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { preflightQuota, capacityDimensions, quotaSnapshot, type Capacity, type MoveSource, type QuotaInput } from "./quota.js";
 import {
   renderCluster,
+  renderClusterEgress,
   renderDatabase,
   renderNetworkPolicy,
   clusterPgHba,
+  type ClusterEgressConfig,
   type DatabaseSlot,
   type ClusterTarget,
 } from "./render.js";
@@ -34,7 +38,13 @@ export interface PlatformPolicy {
   crossTenantPool?: { name: string; namespace: string };
   namespacePolicy: NamespacePolicy;
   instances?: number;
-  storageClass: string;
+  // poc-ca Retain default. The shape VAP independently rejects any Cluster whose
+  // storageClass is absent or outside retainedStorageClasses.
+  storageClass?: string;
+  retainedStorageClasses?: readonly string[];
+  // Scoped egress for the managed database namespace. Absent by default: tenant
+  // namespaces keep open egress unless the platform config supplies these inputs.
+  egress?: ClusterEgressConfig;
   operatorNamespace?: string;
   catalog: CatalogDefinition;
   images: readonly ImagePin[];
@@ -164,10 +174,14 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   )
     throw new Error("Cluster exceeds namespace caps");
   const operatorNamespace = policy.operatorNamespace ?? "cnpg-system";
-  if (!dnsLabel.test(operatorNamespace) || !dnsLabel.test(policy.storageClass))
-    throw new Error("Invalid operator namespace or storage class");
+  const retainedClasses = policy.retainedStorageClasses ?? retainStorageClasses;
+  const storageClass = policy.storageClass ?? defaultStorageClass;
+  if (!dnsLabel.test(operatorNamespace) || !retainedClasses.length || !retainedClasses.every((c) => dnsLabel.test(c)))
+    throw new Error("Invalid operator namespace or storage class allow-list");
+  if (!retainedClasses.includes(storageClass)) throw new Error("Storage class must be an approved Retain class");
   const physical = parameters.requirePhysicalBackup === "true";
-  const sidecar = policy.sidecarResources ?? policy.namespacePolicy.sidecarResources;
+  const sidecar =
+    policy.sidecarResources ?? policy.namespacePolicy.sidecarResources ?? (physical ? defaultSidecarResources : undefined);
   if (sidecar !== undefined) validateSidecarResources(sidecar);
   const sidecarCpuLim = physical && sidecar?.limits?.cpu ? cpuMillis(sidecar.limits.cpu) : 0;
   const sidecarCpuReq = physical
@@ -208,7 +222,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
     slots,
     instances,
     operatorNamespace,
-    storageClass: policy.storageClass,
+    storageClass,
     size: {
       cpuRequest: cpu + "m",
       ...(hasCpuLimit && { cpuLimit: cpuLimit + "m" }),
@@ -227,8 +241,9 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   const cluster = renderCluster(target);
   const databases = slots.map((slot) => renderDatabase(target, slot));
   const networkPolicy = renderNetworkPolicy(target);
+  const clusterEgress = policy.egress ? renderClusterEgress(target, policy.egress) : undefined;
   const scheduledBackup = target.assignedStore ? renderScheduledBackup(target) : undefined;
-  const changes: ConditionalObjectChange[] = [networkPolicy, cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
+  const changes: ConditionalObjectChange[] = [networkPolicy, ...(clusterEgress ? [clusterEgress] : []), cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
     object,
     expected: "absent",
   }));
@@ -256,6 +271,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
     cluster,
     databases,
     networkPolicy,
+    clusterEgress,
     scheduledBackup,
     secretIntents,
     archiveStoreIntent: target.assignedStore ? { name: target.assignedStore, namespace: target.namespace,

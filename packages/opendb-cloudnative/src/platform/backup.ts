@@ -3,6 +3,12 @@ import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos } from "../contr
 import type { ClusterTarget } from "./render.js";
 
 export const pluginName = "barman-cloud.cloudnative-pg.io";
+// Single Barman sidecar footprint (poc-ca p95 during backup 103m/18Mi):
+// requests 30m/32Mi, limits 150m/64Mi. Default for every physical backup.
+export const defaultSidecarResources = {
+  requests: { cpu: "30m", memory: "32Mi" },
+  limits: { cpu: "150m", memory: "64Mi" },
+} as const;
 export interface SidecarResources {
   requests?: { cpu?: string; memory?: string };
   limits?: { cpu?: string; memory?: string };
@@ -116,7 +122,9 @@ export function renderBackupFixtures(
   }
   if (options.retentionPolicy !== undefined && (!/^[1-9]\d*d$/.test(options.retentionPolicy) || data.requirePhysicalBackup !== "true"))
     throw new Error("Invalid physical retention policy");
-  const sidecarResources = options.sidecarResources ?? policy.sidecarResources;
+  const physical = data.requirePhysicalBackup === "true";
+  const sidecarResources =
+    options.sidecarResources ?? policy.sidecarResources ?? (physical ? defaultSidecarResources : undefined);
   if (sidecarResources !== undefined) validateSidecarResources(sidecarResources);
   const namespace = policy.namespace;
   const selector = (key: string) => ({ name: options.credentialSecret, key });

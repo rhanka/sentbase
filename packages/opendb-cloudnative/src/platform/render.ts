@@ -1,4 +1,5 @@
-import type { DatabaseRequestV1, PlacementMode } from "../contracts/request.js";
+import { isIPv4 } from "node:net";
+import { dnsLabel, type DatabaseRequestV1, type PlacementMode } from "../contracts/request.js";
 import { buildPgHbaRules, type LoginPair } from "../contracts/hba.js";
 import { pluginName } from "./backup.js";
 
@@ -22,6 +23,20 @@ export interface ClusterTarget {
   operatorNamespace: string;
   slots: readonly DatabaseSlot[];
   retainedLogins?: readonly LoginPair[];
+}
+// Scoped egress inputs for a managed database namespace. Every address is a render
+// input; nothing defaults to 0.0.0.0/0 and every omission throws (fail closed).
+export interface ClusterEgressConfig {
+  // ClusterIP of kubernetes.default (rendered as a /32 on 443).
+  apiService: string;
+  // Apiserver endpoint IP reachable from pods (e.g. 10.3.0.1 on OVH MKS).
+  apiEndpoint: string;
+  // Apiserver endpoint port (default 6443).
+  apiPort?: number;
+  // Tenant-assigned S3 CIDR for WAL/base-backup traffic (never 0.0.0.0/0).
+  s3CIDR: string;
+  // Namespace hosting kube-dns (default kube-system).
+  dnsNamespace?: string;
 }
 
 function roles(slot: DatabaseSlot) {
@@ -102,6 +117,162 @@ export function renderDatabase(target: ClusterTarget, slot: DatabaseSlot) {
 }
 const namespaceSelector = (name: string) => ({ matchLabels: { "kubernetes.io/metadata.name": name } });
 const tcp = (port: number) => [{ protocol: "TCP", port }];
+function validLabels(selector: unknown): selector is Record<string, string> {
+  return (
+    !!selector &&
+    typeof selector === "object" &&
+    Object.keys(selector).length > 0 &&
+    Object.entries(selector).every(
+      ([k, v]) =>
+        /^[a-zA-Z0-9](?:[-_.a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(?:\/[a-zA-Z0-9](?:[-_.a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)?$/.test(k) &&
+        typeof v === "string" &&
+        /^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$/.test(v) &&
+        v.length > 0,
+    )
+  );
+}
+function checkedCidr(cidr: string): string {
+  const [address, prefix] = cidr.split("/");
+  if (!address || !isIPv4(address) || prefix === undefined) throw new Error("Expected an IPv4 CIDR egress input");
+  const bits = Number(prefix);
+  if (!Number.isSafeInteger(bits) || bits < 1 || bits > 32) throw new Error("Expected an IPv4 CIDR egress input");
+  if (bits === 0 || cidr === "0.0.0.0/0") throw new Error("Open egress to 0.0.0.0/0 is refused");
+  return address + "/" + bits;
+}
+function egressInputs(config: ClusterEgressConfig) {
+  if (!isIPv4(config.apiService) || !isIPv4(config.apiEndpoint))
+    throw new Error("Expected the API Service ClusterIP and endpoint IPv4 inputs");
+  const apiPort = config.apiPort ?? 6443;
+  if (!Number.isSafeInteger(apiPort) || apiPort < 1 || apiPort > 65535)
+    throw new Error("Expected a valid API endpoint port");
+  const dnsNamespace = config.dnsNamespace ?? "kube-system";
+  if (!dnsLabel.test(dnsNamespace)) throw new Error("Expected a DNS namespace");
+  const s3CIDR = checkedCidr(config.s3CIDR);
+  if (s3CIDR === "0.0.0.0/0") throw new Error("Open egress to 0.0.0.0/0 is refused");
+  return { apiPort, dnsNamespace, s3CIDR };
+}
+function dnsEgress(dnsNamespace: string) {
+  return {
+    to: [
+      {
+        namespaceSelector: namespaceSelector(dnsNamespace),
+        podSelector: { matchLabels: { "k8s-app": "kube-dns" } },
+      },
+    ],
+    ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
+  };
+}
+function apiEgress(apiService: string, apiEndpoint: string, apiPort: number) {
+  return {
+    to: [{ ipBlock: { cidr: apiService + "/32" } }, { ipBlock: { cidr: apiEndpoint + "/32" } }],
+    ports: [{ protocol: "TCP", port: 443 }, { protocol: "TCP", port: apiPort }],
+  };
+}
+export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgressConfig) {
+  const { apiPort, dnsNamespace, s3CIDR } = egressInputs(egress);
+  const clusterPods = { matchLabels: { "cnpg.io/cluster": target.name } };
+  return {
+    apiVersion: "networking.k8s.io/v1",
+    kind: "NetworkPolicy" as const,
+    metadata: { name: target.name + "-egress", namespace: target.namespace },
+    spec: {
+      podSelector: clusterPods,
+      policyTypes: ["Egress"],
+      egress: [
+        dnsEgress(dnsNamespace),
+        apiEgress(egress.apiService, egress.apiEndpoint, apiPort),
+        {
+          to: [{ podSelector: clusterPods }],
+          ports: [...tcp(5432), ...tcp(8000)],
+        },
+        {
+          to: [{ ipBlock: { cidr: s3CIDR } }],
+          ports: tcp(443),
+        },
+      ],
+    },
+  };
+}
+export interface JobEgressInput {
+  namespace: string;
+  name: string;
+  // Label selector of the move/dump Job pods. Must be non-empty: never namespace-wide.
+  podSelector: Record<string, string>;
+  clusterName: string;
+  egress: ClusterEgressConfig;
+}
+export function renderJobEgress({ namespace, name, podSelector, clusterName, egress }: JobEgressInput) {
+  if (!dnsLabel.test(namespace) || !dnsLabel.test(name) || !dnsLabel.test(clusterName))
+    throw new Error("Expected named job egress, namespace and cluster");
+  if (!validLabels(podSelector)) throw new Error("Expected a non-empty job podSelector");
+  const { apiPort, dnsNamespace, s3CIDR } = egressInputs(egress);
+  return {
+    apiVersion: "networking.k8s.io/v1",
+    kind: "NetworkPolicy" as const,
+    metadata: { name: name + "-egress", namespace },
+    spec: {
+      podSelector: { matchLabels: podSelector },
+      policyTypes: ["Egress"],
+      egress: [
+        dnsEgress(dnsNamespace),
+        apiEgress(egress.apiService, egress.apiEndpoint, apiPort),
+        {
+          to: [{ podSelector: { matchLabels: { "cnpg.io/cluster": clusterName } } }],
+          ports: tcp(5432),
+        },
+        {
+          to: [{ ipBlock: { cidr: s3CIDR } }],
+          ports: tcp(443),
+        },
+      ],
+    },
+  };
+}
+export interface WebhookIngressInput {
+  // Namespace hosting the CNPG webhook pods (default cnpg-system).
+  operatorNamespace?: string;
+  // Pod selector of the CNPG webhook pods.
+  webhookPodSelector?: Record<string, string>;
+  // Namespace hosting the konnectivity agent (default kube-system).
+  konnectivityNamespace?: string;
+  // Pod selector of the ovhcloud-konnectivity-agent Deployment (required render input).
+  konnectivityPodSelector: Record<string, string>;
+  // Webhook port (default 9443).
+  port?: number;
+}
+// OVH MKS has no apiserver CIDR: the apiserver reaches webhooks through konnectivity,
+// so ingress comes from the agent pods by selectors, never by IP.
+export function renderWebhookIngress(input: WebhookIngressInput) {
+  const operatorNamespace = input.operatorNamespace ?? "cnpg-system";
+  const webhookPodSelector = input.webhookPodSelector ?? { "app.kubernetes.io/name": "cloudnative-pg" };
+  const konnectivityNamespace = input.konnectivityNamespace ?? "kube-system";
+  const port = input.port ?? 9443;
+  if (!dnsLabel.test(operatorNamespace) || !dnsLabel.test(konnectivityNamespace))
+    throw new Error("Expected webhook and konnectivity namespaces");
+  if (!validLabels(webhookPodSelector) || !validLabels(input.konnectivityPodSelector))
+    throw new Error("Expected non-empty webhook and konnectivity podSelectors");
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("Expected a valid webhook port");
+  return {
+    apiVersion: "networking.k8s.io/v1",
+    kind: "NetworkPolicy" as const,
+    metadata: { name: "cnpg-webhook-ingress", namespace: operatorNamespace },
+    spec: {
+      podSelector: { matchLabels: webhookPodSelector },
+      policyTypes: ["Ingress"],
+      ingress: [
+        {
+          from: [
+            {
+              namespaceSelector: namespaceSelector(konnectivityNamespace),
+              podSelector: { matchLabels: input.konnectivityPodSelector },
+            },
+          ],
+          ports: tcp(port),
+        },
+      ],
+    },
+  };
+}
 export function renderNetworkPolicy(target: ClusterTarget) {
   const instancePods: { matchLabels: Record<string, string> } = { matchLabels: { "cnpg.io/cluster": target.name } };
   const clients = target.slots.flatMap(({ request }) =>

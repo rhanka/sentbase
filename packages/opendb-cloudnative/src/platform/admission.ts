@@ -1,6 +1,7 @@
 import { dnsLabel } from "../contracts/request.js";
 import { approvedJobDigests, renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
+import { retainStorageClasses } from "./storage.js";
 
 const group = "postgresql.cnpg.io";
 const apiVersion = "admissionregistration.k8s.io/v1";
@@ -9,6 +10,8 @@ export interface AdmissionConfig {
   images: readonly ImagePin[];
   catalogs: readonly CatalogDefinition[];
   namespaces: readonly NamespacePolicy[];
+  // poc-ca Retain allow-list enforced on every Cluster storageClass.
+  storageClasses?: readonly string[];
   managedJobNamespaces?: readonly string[];
   imageScope?: "lab";
   stage?: "warn" | "deny";
@@ -96,9 +99,34 @@ export function renderAdmission(config: AdmissionConfig) {
       JSON.stringify(spec.images.map((i) => i.major)) +
       ")",
   );
+  const jobNames = [...new Set([...config.namespaces.map(n => n.namespace), ...(config.managedJobNamespaces ?? [])])].sort();
+  if (!jobNames.length || !jobNames.every(n => dnsLabel.test(n)))
+    throw new Error("Expected named managed job namespaces");
+  if (jobNames.some(n => n.startsWith("pg-shared-")) &&
+      !config.managedJobNamespaces?.some(n => !n.startsWith("pg-shared-")))
+    throw new Error("Shared pools require explicit consuming tenant job namespaces");
+  const dbNamespaces = [...new Set(config.namespaces.map((p) => p.namespace))].sort();
+  if (!dbNamespaces.length || !dbNamespaces.every((n) => dnsLabel.test(n)))
+    throw new Error("Expected managed database namespaces");
+  const allowedStorage = config.storageClasses ?? retainStorageClasses;
+  if (
+    !allowedStorage.length ||
+    !allowedStorage.every(
+      (c) => typeof c === "string" && /^[a-z0-9](?:[a-z0-9-.]{0,61}[a-z0-9])?$/.test(c),
+    )
+  )
+    throw new Error("Expected approved storage classes");
+  // Writer and shape stay scoped to managed database namespaces: a CEL error must
+  // never be able to block kube-system or any unmanaged namespace.
+  const dbSelector = {
+    namespaceSelector: {
+      matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "In", values: dbNamespaces }],
+    },
+  };
   const writer = policy(prefix + "-writer", {
     // Main resources only. CNPG instances report via separately RBAC-controlled status subresources.
     matchConstraints: {
+      ...dbSelector,
       resourceRules: [
         rule(group, ["*"], mutations),
         rule("", ["configmaps"], mutations),
@@ -187,6 +215,11 @@ export function renderAdmission(config: AdmissionConfig) {
       "Storage outside namespace cap",
     ),
     check(
+      "has(variables.s.storage) && has(variables.s.storage.storageClass) && variables.s.storage.storageClass in " +
+        JSON.stringify(allowedStorage),
+      "Storage class must be an approved Retain class",
+    ),
+    check(
       "has(variables.s.resources.requests) && ['cpu','memory'].all(k, k in variables.s.resources.requests && quantity(variables.s.resources.requests[k]).isGreaterThan(quantity('0')))",
       "Positive CPU and memory requests required",
     ),
@@ -243,7 +276,7 @@ export function renderAdmission(config: AdmissionConfig) {
   const shape = policy(
     prefix + "-shape",
     {
-      matchConstraints: { resourceRules: databaseRules },
+      matchConstraints: { ...dbSelector, resourceRules: databaseRules },
       paramKind,
       variables: [
         { name: "s", expression: "object.spec" },
@@ -280,12 +313,7 @@ export function renderAdmission(config: AdmissionConfig) {
     },
     databaseRules,
   );
-  const names = [...new Set([...config.namespaces.map(n => n.namespace), ...(config.managedJobNamespaces ?? [])])].sort();
-  if (!names.length || !names.every(n => dnsLabel.test(n)))
-    throw new Error("Expected named managed job namespaces");
-  if (names.some(n => n.startsWith("pg-shared-")) &&
-      !config.managedJobNamespaces?.some(n => !n.startsWith("pg-shared-")))
-    throw new Error("Shared pools require explicit consuming tenant job namespaces");
+  const names = jobNames;
   const digests = approvedJobDigests(config.images, config.imageScope ?? "platform");
   const operatorDigests = approvedJobDigests(config.images, config.imageScope ?? "platform", "operator")
     .filter(d => !digests.includes(d));

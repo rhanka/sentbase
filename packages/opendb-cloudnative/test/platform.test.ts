@@ -145,13 +145,14 @@ it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
           db.spec.owner +
           " all reject",
       );
+    const physical = mode === "same-tenant-pool";
     expect(result.required).toEqual({
       pvcs: 1,
       pods: 2,
-      cpuMillis: 200,
-      memoryBytes: 1024 ** 3,
-      cpuLimitMillis: 200,
-      memoryLimitBytes: 2 * 1024 ** 3,
+      cpuMillis: physical ? 230 : 200,
+      memoryBytes: physical ? 1024 ** 3 + 32 * 1024 ** 2 : 1024 ** 3,
+      cpuLimitMillis: physical ? 350 : 200,
+      memoryLimitBytes: physical ? 2 * 1024 ** 3 + 64 * 1024 ** 2 : 2 * 1024 ** 3,
       storageBytes: 16 * 1024 ** 3,
     });
     expect(plan([second, first], p, quota(p.namespacePolicy.namespace)).planDigest).toBe(result.planDigest);
@@ -197,10 +198,10 @@ it("adds instance resources, used quota and simultaneous scratch to the peak", (
   expect(result.peak).toEqual({
     pvcs: 3,
     pods: 5,
-    cpuMillis: 300,
-    memoryBytes: 1024 ** 3,
-    cpuLimitMillis: 200,
-    memoryLimitBytes: 2 * 1024 ** 3,
+    cpuMillis: 360,
+    memoryBytes: 1024 ** 3 + 64 * 1024 ** 2,
+    cpuLimitMillis: 500,
+    memoryLimitBytes: 2 * 1024 ** 3 + 128 * 1024 ** 2,
     storageBytes: 17 * 1024 ** 3,
   });
 });
@@ -243,6 +244,57 @@ it("parses positive fractional and exponent ResourceQuota quantities in quotaSna
   expect(inUsePlan.quota.delta.pods).toBe(3);
 });
 
+it("defaults the Cluster storageClass to block-standard and keeps it explicit", () => {
+  const { storageClass: _dropped, ...withoutClass } = policy();
+  const defaulted = plan(request(), withoutClass, quota());
+  expect(defaulted.target.storageClass).toBe("block-standard");
+  expect(defaulted.cluster.spec.storage).toEqual({ size: "8Gi", storageClass: "block-standard" });
+  const explicit = plan(request(), { ...withoutClass, storageClass: "block-fast" }, quota());
+  expect(explicit.cluster.spec.storage.storageClass).toBe("block-fast");
+  expect(() => plan(request(), { ...withoutClass, storageClass: "bad class!" }, quota())).toThrow();
+});
+it("renders no monitoring scrape objects in plan changes", () => {
+  const result = plan(request(), policy(), quota());
+  const kinds = result.changes.map((c) => c.object.kind);
+  for (const kind of ["PodMonitor", "ServiceMonitor", "PrometheusRule", "ScrapeConfig"]) {
+    expect(kinds).not.toContain(kind);
+  }
+  expect(JSON.stringify(result.changes)).not.toMatch(/PodMonitor|ServiceMonitor|PrometheusRule/);
+});
+it("charges the default Barman sidecar footprint in physical backup mode", () => {
+  const [parameter, objectStore] = renderBackupFixtures(policy().namespacePolicy, {
+    parameterName: "opendb-cnpg-policy",
+    credentialSecret: "archive-auth",
+  });
+  expect(parameter).toEqual({
+    apiVersion: "v1",
+    kind: "ConfigMap",
+    metadata: { name: "opendb-cnpg-policy", namespace: "geo-preprod" },
+    data: expect.objectContaining({ assignedStore: "geo-store" }),
+  });
+  expect(objectStore.spec.instanceSidecarConfiguration).toEqual({
+    resources: {
+      requests: { cpu: "30m", memory: "32Mi" },
+      limits: { cpu: "150m", memory: "64Mi" },
+    },
+  });
+  const physicalPlan = plan(request(), policy(), quota());
+  expect(physicalPlan.required.cpuMillis).toBe(130);
+  expect(physicalPlan.required.cpuLimitMillis).toBe(250);
+  expect(physicalPlan.required.memoryBytes).toBe((512 + 32) * 1024 ** 2);
+  expect(physicalPlan.required.memoryLimitBytes).toBe((1024 + 64) * 1024 ** 2);
+  expect(physicalPlan.archiveStoreIntent?.sidecarResources).toEqual({
+    requests: { cpu: "30m", memory: "32Mi" },
+    limits: { cpu: "150m", memory: "64Mi" },
+  });
+  const sharedPlan = plan(
+    request(),
+    { ...policy("cross-tenant-pool"), storageClass: "block-standard" },
+    quota("pg-shared-nonprod"),
+  );
+  expect(sharedPlan.required.cpuMillis).toBe(100);
+  expect(sharedPlan.archiveStoreIntent).toBeUndefined();
+});
 it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resources in physical backup mode", () => {
   const withCpuLimit = {
     ...request(),

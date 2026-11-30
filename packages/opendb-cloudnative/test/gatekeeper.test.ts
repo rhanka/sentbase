@@ -337,6 +337,33 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     from: [{ podSelector: { matchLabels: { "opendb.io/role": "recovery-drill" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
+  const egress = { apiService: "10.2.0.1", apiEndpoint: "10.3.0.1", s3CIDR: "10.10.0.0/24" };
+  const egressRecovery = planRecovery({
+    source: plan.target,
+    sourcePolicy,
+    scratch,
+    name: "geo-pitr-03",
+    targetTime: "2026-11-28T20:52:57.377790Z",
+    parameterName: "opendb-cnpg-policy",
+    egress,
+  });
+  expect(egressRecovery.clusterEgress).toMatchObject({
+    kind: "NetworkPolicy",
+    metadata: { namespace: "geo-scratch" },
+    spec: { podSelector: { matchLabels: { "cnpg.io/cluster": "geo-pitr-03" } }, policyTypes: ["Egress"] },
+  });
+  expect(egressRecovery.drillEgress).toMatchObject({
+    kind: "NetworkPolicy",
+    metadata: { name: "geo-pitr-03-drill-egress", namespace: "geo-scratch" },
+    spec: {
+      podSelector: { matchLabels: { "opendb.io/role": "recovery-drill" } },
+      policyTypes: ["Egress"],
+    },
+  });
+  expect(egressRecovery.clusterEgress?.spec.podSelector).not.toEqual({});
+  expect(JSON.stringify([egressRecovery.clusterEgress, egressRecovery.drillEgress])).not.toContain("0.0.0.0/0");
+  expect(recovery.clusterEgress).toBeUndefined();
+  expect(recovery.drillEgress).toBeUndefined();
   const customDrill = planRecovery({
     source: plan.target,
     sourcePolicy,

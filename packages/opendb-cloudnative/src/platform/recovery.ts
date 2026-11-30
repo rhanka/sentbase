@@ -3,7 +3,14 @@ import { quantityNanos } from "../contracts/quantities.js";
 import { dnsLabel } from "../contracts/request.js";
 import { namespaceParameters, pluginName, renderBackupFixtures, type NamespacePolicy } from "./backup.js";
 import { lifecycle } from "./lifecycle.js";
-import { renderCluster, renderNetworkPolicy, type ClusterTarget } from "./render.js";
+import {
+  renderCluster,
+  renderClusterEgress,
+  renderJobEgress,
+  renderNetworkPolicy,
+  type ClusterEgressConfig,
+  type ClusterTarget,
+} from "./render.js";
 
 export interface RecoveryInput {
   source: ClusterTarget;
@@ -15,10 +22,13 @@ export interface RecoveryInput {
   endpointURL?: string;
   pathStyle?: boolean;
   drillPodSelector?: Record<string, string>;
+  // Scoped egress for the scratch namespace (cluster + drill pods). Absent by
+  // default; namespace-wide default-deny Egress there stays k8s-applied.
+  egress?: ClusterEgressConfig;
 }
 
 // The host binds a read-only S3 identity and materializes the returned ObjectStore before apply.
-export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector }: RecoveryInput) {
+export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector, egress }: RecoveryInput) {
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
   const selector = drillPodSelector ?? { "opendb.io/role": "recovery-drill" };
@@ -48,8 +58,12 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
     networkPolicy.spec.ingress[0]!,
     { from: [{ podSelector: { matchLabels: { ...selector } } }], ports: [{ protocol: "TCP", port: 5432 }] },
   ];
-  const steps = [networkPolicy, cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
+  const clusterEgress = egress ? renderClusterEgress(target, egress) : undefined;
+  const drillEgress = egress
+    ? renderJobEgress({ namespace: target.namespace, name: name + "-drill", podSelector: selector, clusterName: target.name, egress })
+    : undefined;
+  const steps = [networkPolicy, ...(clusterEgress ? [clusterEgress] : []), ...(drillEgress ? [drillEgress] : []), cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
   const secretIntents = [{ namespace: scratch.namespace, name: readSecret, role: "restore-read-only" }];
   return { ...lifecycle("pitr-recovery", steps, digest([sourcePolicy, scratch, objectStore, secretIntents])), target, cluster, networkPolicy,
-    parameter, objectStore, secretIntents };
+    clusterEgress, drillEgress, parameter, objectStore, secretIntents };
 }

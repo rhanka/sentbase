@@ -192,6 +192,22 @@ it.each(["checkBackupFreshness", "dump"] as const)(
     expect(pod.volumes.find((v) => v.name === "pgpass")?.emptyDir).toEqual({ medium: "Memory", sizeLimit: "1Mi" });
   },
 );
+it("labels job pods so scoped egress can select move/dump pods", () => {
+  const base = {
+    name: "geo-dump",
+    namespace: "geo-preprod",
+    image: "ghcr.io/cloudnative-pg/postgresql@sha256:" + "a".repeat(64),
+    secretName: "app-geo-ro",
+    task: "dump" as const,
+    schedule: "0 */4 * * *",
+    command: ["pg_dump"] as const,
+  };
+  const cron = renderTenantCronJob({ ...base, labels: { "opendb.io/task": "geo-dump" } });
+  expect(cron.metadata.labels).toMatchObject({ "opendb.io/task": "dump" });
+  expect(cron.spec.jobTemplate.spec.template.metadata.labels).toEqual({ "opendb.io/task": "geo-dump" });
+  expect(() => renderTenantCronJob({ ...base, labels: { "bad key!": "v" } })).toThrow(/label/);
+  expect(() => renderTenantCronJob({ ...base, labels: { "opendb.io/task": "has space" } })).toThrow(/label/);
+});
 it("refuses six-field or malformed CronJob schedules, overlong names and credential argv", () => {
   const base = {
     name: "geo-freshness",
