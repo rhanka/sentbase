@@ -295,4 +295,15 @@ it("supports decoupled cpuLimit >= cpuRequest and charges Barman sidecar resourc
   const sharedPlan = plan(withCpuLimit, sharedPolicy, quota(sharedPolicy.namespacePolicy.namespace));
   expect(sharedPlan.required.cpuMillis).toBe(20);
   expect(sharedPlan.required.cpuLimitMillis).toBe(500);
+
+  // Kubernetes defaults requests = limits when sidecarResources provides limits without requests:
+  const limitsOnlyPlan = plan(
+    withCpuLimit,
+    { ...policy(), instances: 2, sidecarResources: { limits: { cpu: "250m", memory: "128Mi" } } },
+    quota(),
+  );
+  expect(limitsOnlyPlan.required.cpuMillis).toBe(2 * (20 + 250));
+  expect(limitsOnlyPlan.required.cpuLimitMillis).toBe(2 * (500 + 250));
+  expect(limitsOnlyPlan.required.memoryBytes).toBe(2 * (512 + 128) * 1024 ** 2);
+  expect(limitsOnlyPlan.required.memoryLimitBytes).toBe(2 * (1024 + 128) * 1024 ** 2);
 });

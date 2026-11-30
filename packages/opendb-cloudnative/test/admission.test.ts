@@ -149,6 +149,56 @@ it("requires a store and prefix in physical mode, forbids physical backup in sha
       managedJobNamespaces: ["pg-shared-nonprod"],
     }),
   ).toThrow(/consuming tenant job namespaces/);
+  // Reject trailing or double slashes in assignedBackupPrefix:
+  for (const badPrefix of ["s3://pg-archives/geo/cluster/", "s3://pg-archives//geo", "s3://pg-archives///"]) {
+    expect(() =>
+      renderAdmission({
+        ...config(),
+        namespaces: [{ ...physical, assignedBackupPrefix: badPrefix }],
+      }),
+    ).toThrow(/S3 prefix/);
+  }
+  // Reject equal or ancestor/descendant assignedBackupPrefix across non-recovery physical namespaces:
+  const secondPhysical = {
+    ...physical,
+    namespace: "rivers-prod",
+    assignedStore: "rivers-store",
+  };
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [physical, { ...secondPhysical, assignedBackupPrefix: physical.assignedBackupPrefix }],
+    }),
+  ).toThrow(/disjoint assignedBackupPrefix/);
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [physical, { ...secondPhysical, assignedBackupPrefix: physical.assignedBackupPrefix + "/sub" }],
+    }),
+  ).toThrow(/disjoint assignedBackupPrefix/);
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [{ ...secondPhysical, assignedBackupPrefix: "s3://pg-archives/geo" }, physical],
+    }),
+  ).toThrow(/disjoint assignedBackupPrefix/);
+  // Permit disjoint non-recovery physical prefixes and a recovery scratch namespace sharing the source prefix:
+  expect(() =>
+    renderAdmission({
+      ...config(),
+      namespaces: [
+        physical,
+        { ...secondPhysical, assignedBackupPrefix: "s3://pg-archives/rivers/cluster" },
+        {
+          namespace: "geo-scratch",
+          maxInstances: 1,
+          maxStorage: "16Gi",
+          requirePhysicalBackup: false,
+          recovery: { store: "geo-store", prefix: physical.assignedBackupPrefix! },
+        },
+      ],
+    }),
+  ).not.toThrow();
 });
 it("excludes d4-admitted-python and lab-only images from tenant job digests while preserving operator digests", () => {
   const tenantDigests = approvedJobDigests(images, "platform");

@@ -314,5 +314,17 @@ export function renderAdmission(config: AdmissionConfig) {
     metadata: { name: prefix + "-policy", namespace: policy.namespace },
     data: namespaceParameters(policy),
   }));
+  const physicalPrefixes = config.namespaces
+    .filter((p) => !p.recovery && (p.requirePhysicalBackup ?? true))
+    .map((p) => p.assignedBackupPrefix!);
+  for (let i = 0; i < physicalPrefixes.length; i++) {
+    const a = physicalPrefixes[i]!;
+    for (let j = i + 1; j < physicalPrefixes.length; j++) {
+      const b = physicalPrefixes[j]!;
+      if (a === b || a.startsWith(b + "/") || b.startsWith(a + "/")) {
+        throw new Error("Non-recovery physical namespaces require disjoint assignedBackupPrefix values");
+      }
+    }
+  }
   return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, ...jobs, ...parameters] };
 }

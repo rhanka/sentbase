@@ -71,7 +71,12 @@ export function namespaceParameters(policy: NamespacePolicy) {
   if (physical || policy.recovery) {
     const store = policy.recovery?.store ?? policy.assignedStore;
     const prefix = policy.recovery?.prefix ?? policy.assignedBackupPrefix;
-    if (!store || !dnsLabel.test(store) || !prefix || !/^s3:\/\/[a-z0-9.-]+\/[a-zA-Z0-9/_-]+$/.test(prefix))
+    if (
+      !store ||
+      !dnsLabel.test(store) ||
+      !prefix ||
+      !/^s3:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?:\/[a-zA-Z0-9_-]+)+$/.test(prefix)
+    )
       throw new Error("Physical backups require the assigned ObjectStore and S3 prefix");
     data.assignedStore = store;
     data.assignedBackupPrefix = prefix;
