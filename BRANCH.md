@@ -92,7 +92,9 @@ Dependabot updates across npm, Cargo, Docker and GitHub Actions into this single
   - [x] Docker major update: `node:24-bookworm` → `node:26-bookworm` in `tools/Dockerfile.pins` (#11).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/checkout` 6.1.0 → 7.0.1 (#15).
   - [x] GitHub Actions major update in `.github/workflows/ci.yml`: `actions/upload-artifact` 4.6.2 → 7.0.2 (#17).
-  - [ ] npm minor/patch updates (`tsx` 4.22.4 → 4.23.15 #20, `postcss` 8.5.34 #27; `vitest` 4.1.11 #25 already ≥ 4.1.12) and major updates (`@types/node` 22 → 26 #14, `vitest` 4 → 5.1.2 #18).
+  - [x] npm minor/patch updates: `tsx` 4.22.4 → 4.23.15 (#20) and `postcss` 8.5.34 (#27; `vitest` 4.1.11 #25 already ≥ 4.1.12).
+  - [ ] npm major update: `@types/node` 22 → 26.6.11 (#14, matching `node:26-bookworm` toolchain).
+  - [ ] npm major update: `vitest` 4.1.12 → 5.1.2 (#18).
   - [x] Cargo patch updates in `Cargo.lock`: `clap` 4.6.7 (#24), `serde` 1.0.229 (#22), `serde_json` 1.0.154 (#23), `async-trait` 0.1.92 (#19), `rustls` 0.23.46 (#28).
   - [x] Cargo major update evaluation: `schemars` 0.8.22 → 1.2.1 (#21) deferred (`error[E0433]: cannot find gen in schemars` in `kube::CustomResource` derive at `crates/opendb-operator/src/crd.rs:30:10`).
 - [ ] **Lot N — Final validation**
