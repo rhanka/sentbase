@@ -23,6 +23,7 @@ import {
   hash,
   pins,
   preflight,
+  redactLabOutput,
   type Pins,
 } from "./common.js";
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
@@ -334,6 +335,119 @@ export function renderPitrManifests(
   };
 }
 
+export interface BackupFailureDiagOptions {
+  namespace: string;
+  pod: string;
+  container?: string;
+  logTailLines?: number;
+}
+
+export interface SidecarContainerDiag {
+  name: string;
+  ready?: boolean;
+  restartCount?: number;
+  stateReason?: string;
+  lastReason?: string;
+  lastExitCode?: number;
+}
+
+export interface SelectingNetworkPolicy {
+  name: string;
+  podSelector: unknown;
+  policyTypes: unknown;
+}
+
+export interface BackupFailureDiag {
+  namespace: string;
+  pod: string;
+  container: string;
+  podLabels?: Record<string, string>;
+  podError?: string;
+  sidecarStatus?: SidecarContainerDiag | { missing: string[] };
+  sidecarPreviousLogTail?: string;
+  sidecarPreviousLogError?: string;
+  networkPolicies?: SelectingNetworkPolicy[];
+  networkPolicyError?: string;
+}
+
+const policySelectsPod = (spec: any, labels: Record<string, string>): boolean => {
+  const match = spec?.podSelector?.matchLabels;
+  if (match === undefined) return true;
+  if (typeof match !== "object" || match === null || Array.isArray(match)) return false;
+  return Object.entries(match).every(([k, v]) => labels[k] === v);
+};
+
+// Best-effort backup-failure evidence for the lab runners. Every kubectl call
+// is guarded: a missing previous container or an unreachable API must never
+// hide the sidecar status and policy evidence that did come back. All strings
+// go through redactLabOutput before they reach logs or receipts.
+export async function collectBackupFailureDiag(
+  kube: (...args: string[]) => Promise<string>,
+  options: BackupFailureDiagOptions,
+): Promise<BackupFailureDiag> {
+  const container = options.container ?? "plugin-barman-cloud";
+  const tail = options.logTailLines ?? 30;
+  const diag: BackupFailureDiag = { namespace: options.namespace, pod: options.pod, container };
+  let podLabels: Record<string, string> = {};
+  try {
+    const pod = JSON.parse(await kube("-n", options.namespace, "get", "pod", options.pod, "-o", "json"));
+    if (pod?.metadata?.labels && typeof pod.metadata.labels === "object") {
+      podLabels = pod.metadata.labels as Record<string, string>;
+      diag.podLabels = podLabels;
+    }
+    const statuses = Array.isArray(pod?.status?.containerStatuses) ? pod.status.containerStatuses : [];
+    const entry = statuses.find((c: { name?: string }) => c?.name === container);
+    if (!entry) {
+      diag.sidecarStatus = { missing: statuses.map((c: { name?: string }) => String(c?.name ?? "?")) };
+    } else {
+      diag.sidecarStatus = {
+        name: container,
+        ready: entry.ready,
+        restartCount: entry.restartCount,
+        stateReason: entry.state?.waiting?.reason ?? entry.state?.terminated?.reason,
+        lastReason: entry.lastState?.terminated?.reason ?? entry.lastState?.waiting?.reason,
+        lastExitCode: entry.lastState?.terminated?.exitCode,
+      };
+    }
+  } catch (e) {
+    diag.podError = redactLabOutput(e instanceof Error ? e.message : String(e));
+  }
+  try {
+    const logs = await kube(
+      "-n",
+      options.namespace,
+      "logs",
+      options.pod,
+      "-c",
+      container,
+      "--previous",
+      `--tail=${tail}`,
+    );
+    diag.sidecarPreviousLogTail = logs
+      .split("\n")
+      .slice(-tail)
+      .map((line) => redactLabOutput(line))
+      .join("\n")
+      .slice(0, 2000);
+  } catch (e) {
+    diag.sidecarPreviousLogError = redactLabOutput(e instanceof Error ? e.message : String(e));
+  }
+  try {
+    const list = JSON.parse(await kube("-n", options.namespace, "get", "networkpolicy", "-o", "json"));
+    const items = Array.isArray(list?.items) ? list.items : [];
+    diag.networkPolicies = items
+      .filter((p: any) => policySelectsPod(p?.spec, podLabels))
+      .map((p: any) => ({
+        name: String(p?.metadata?.name ?? "?"),
+        podSelector: p?.spec?.podSelector ?? {},
+        policyTypes: p?.spec?.policyTypes ?? [],
+      }));
+  } catch (e) {
+    diag.networkPolicyError = redactLabOutput(e instanceof Error ? e.message : String(e));
+  }
+  return diag;
+}
+
 export interface PitrFlowDeps {
   setupS3AndTestIdentities(): Promise<{
     writer1KeySha256: string;
@@ -575,15 +689,23 @@ async function main() {
         "-c",
         query,
       );
+    const withBackupDiag = async (message: string) => {
+      try {
+        const diag = await collectBackupFailureDiag(kube, { namespace: "lab-dedicated", pod: "dedicated-1" });
+        return new Error(message + " diag=" + JSON.stringify(diag).slice(0, 4000));
+      } catch {
+        return new Error(message);
+      }
+    };
     const waitBackup = async (name: string) => {
       const deadline = Date.now() + 240_000;
       while (Date.now() < deadline) {
         const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", name, "-o", "json"));
         if (raw.status?.phase === "completed") return raw.status;
-        if (raw.status?.phase === "failed") throw new Error("Backup failed: " + name);
+        if (raw.status?.phase === "failed") throw await withBackupDiag("Backup failed: " + name);
         await sleep(2000);
       }
-      throw new Error("Backup timed out: " + name);
+      throw await withBackupDiag("Backup timed out: " + name);
     };
     const waitScheduledBackup = async (scheduledName: string) => {
       const deadline = Date.now() + 240_000;
@@ -597,7 +719,9 @@ async function main() {
         );
         if (owned?.status?.phase === "completed") return owned.status;
         if (owned?.status?.phase === "failed")
-          throw new Error("ScheduledBackup immediate backup failed: " + (owned.metadata?.name ?? scheduledName));
+          throw await withBackupDiag(
+            "ScheduledBackup immediate backup failed: " + (owned.metadata?.name ?? scheduledName),
+          );
         await sleep(2000);
       }
       throw new Error("ScheduledBackup immediate backup timed out: " + scheduledName);
