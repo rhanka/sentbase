@@ -319,7 +319,15 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
       instances: 1,
       enableSuperuserAccess: false,
       bootstrap: { recovery: { source: plan.target.name, recoveryTarget: { targetTime: "2026-11-28T20:52:57.377790Z" } } },
-      externalClusters: [{ name: plan.target.name, plugin: { name: "barman-cloud.cloudnative-pg.io", parameters: { barmanObjectName: "geo-store" } } }],
+      externalClusters: [
+        {
+          name: plan.target.name,
+          plugin: {
+            name: "barman-cloud.cloudnative-pg.io",
+            parameters: { barmanObjectName: "geo-store", serverName: plan.target.name },
+          },
+        },
+      ],
     },
   });
   expect(recovery.cluster.spec).not.toHaveProperty("backup");

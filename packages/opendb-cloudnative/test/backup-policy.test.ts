@@ -97,7 +97,11 @@ it("admits assigned inline and plugin sources and recovery-only scratch while is
   expect(backupAllowed({ backup: { barmanObjectStore: store } })).toBe(true);
   expect(backupAllowed({ backup: { retentionPolicy: "7d" }, plugins: [archiver] })).toBe(true);
   expect(backupAllowed({ backup: { retentionPolicy: "7d" } })).toBe(false);
-  for (const external of [source, { name: source.name, barmanObjectStore: store }]) {
+  const pluginWithServerName = {
+    ...source,
+    plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: source.name } },
+  };
+  for (const external of [source, pluginWithServerName, { name: source.name, barmanObjectStore: store }]) {
     const input = { externalClusters: [external], bootstrap: { recovery } };
     expect(backupAllowed({ ...input, plugins: [archiver] })).toBe(true);
     expect(backupAllowed(input, false)).toBe(true);
@@ -108,12 +112,41 @@ it.each([
   { backup: { barmanObjectStore: { ...store, serverName: "override" } } },
   { backup: { barmanObjectStore: { destinationPath: params.assignedBackupPrefix + "/other" } } },
   { plugins: [{ ...archiver, parameters: { ...archiver.parameters, serverName: "other" } }] },
+  { plugins: [{ ...archiver, parameters: { ...archiver.parameters, serverName: source.name } }] },
   { externalClusters: [{ ...source, plugin: { ...plugin, parameters: { barmanObjectName: "other" } } }] },
+  {
+    externalClusters: [
+      { ...source, plugin: { ...plugin, parameters: { barmanObjectName: "other", serverName: source.name } } },
+    ],
+  },
   { externalClusters: [{ name: "a", barmanObjectStore: { destinationPath: "s3://foreign/archive" } }] },
   { externalClusters: [{ name: "a", barmanObjectStore: { ...store, serverName: "other" } }] },
   {
     externalClusters: [
       { ...source, plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "other" } } },
+    ],
+  },
+  {
+    externalClusters: [
+      { name: "../x", plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "../x" } } },
+    ],
+  },
+  {
+    externalClusters: [
+      { name: "a/b", plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "a/b" } } },
+    ],
+  },
+  {
+    externalClusters: [
+      { name: "Upper", plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "Upper" } } },
+    ],
+  },
+  {
+    externalClusters: [
+      {
+        name: "a".repeat(64),
+        plugin: { ...plugin, parameters: { ...plugin.parameters, serverName: "a".repeat(64) } },
+      },
     ],
   },
   { externalClusters: [{ ...source, connectionParameters: { host: "other" } }] },

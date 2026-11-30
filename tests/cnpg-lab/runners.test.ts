@@ -42,7 +42,7 @@ it("builds a guard-validated token kubeconfig for lab admission actors without -
   expect(() => buildActorKubeconfig("{}", config + "-gatekeeper", "token")).toThrow();
 });
 
-it("runs the 9-case admission matrix across Warn+Audit then Deny and writes a JSON receipt per case", async () => {
+it("runs the 10-case admission matrix across Warn+Audit then Deny and writes a JSON receipt per case", async () => {
   const versions = await pins();
   const cases = admissionCases(versions);
   expect(cases.map((c) => c.id)).toEqual([
@@ -52,10 +52,34 @@ it("runs the 9-case admission matrix across Warn+Audit then Deny and writes a JS
     "tenant-policy-configmap-edit",
     "tenant-objectstore-edit",
     "servername-override",
+    "recovery-servername-source",
     "foreign-prefix-recovery",
     "job-unapproved-digest",
     "operator-reconciliation",
   ]);
+  const recoveryCase = cases.find((c) => c.id === "recovery-servername-source");
+  expect(recoveryCase).toMatchObject({
+    description: "Recovery serverName equal to source accepted",
+    actor: "gatekeeper",
+    namespace: "lab-recovery",
+    expectAllow: true,
+    expectedPolicy: null,
+    expectedMessage: null,
+    object: {
+      spec: {
+        bootstrap: { recovery: { source: "dedicated" } },
+        externalClusters: [
+          {
+            name: "dedicated",
+            plugin: {
+              name: "barman-cloud.cloudnative-pg.io",
+              parameters: { barmanObjectName: "tenant-a", serverName: "dedicated" },
+            },
+          },
+        ],
+      },
+    },
+  });
   const denyBundle = admission(versions, "deny");
   const policiesByName = new Map(
     denyBundle.items
@@ -88,9 +112,9 @@ it("runs the 9-case admission matrix across Warn+Audit then Deny and writes a JS
     },
   });
   expect(appliedStages).toEqual(["warn", "deny"]);
-  expect(summary.totalCases).toBe(18);
-  expect(summary.passedCases).toBe(18);
-  expect(written.size).toBe(19); // 9 warn + 9 deny + 1 summary
+  expect(summary.totalCases).toBe(20);
+  expect(summary.passedCases).toBe(20);
+  expect(written.size).toBe(21); // 10 warn + 10 deny + 1 summary
   for (const c of cases) {
     const warnReceipt = written.get(`admission-warn-${c.id}.json`);
     const denyReceipt = written.get(`admission-deny-${c.id}.json`);
@@ -142,6 +166,15 @@ it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recov
   expect(dedicatedStore.spec.retentionPolicy).toBe("7d");
   expect(recoveryStore.spec).not.toHaveProperty("retentionPolicy");
   expect(manifests.recoveryPlan.cluster.metadata).toMatchObject({ name: "recovered", namespace: "lab-recovery" });
+  expect(manifests.recoveryPlan.cluster.spec.externalClusters).toEqual([
+    {
+      name: "dedicated",
+      plugin: {
+        name: "barman-cloud.cloudnative-pg.io",
+        parameters: { barmanObjectName: "tenant-a", serverName: "dedicated" },
+      },
+    },
+  ]);
   expect(manifests.recoveryPlan.objectStore.spec.configuration).toMatchObject({
     destinationPath: "s3://cnpg-lab/tenant-a",
     endpointURL: "http://10.43.0.9:9000",
