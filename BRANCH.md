@@ -30,7 +30,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
   - Declare a `BRxx-EXn` in the feedback loop with rationale, impact and rollback before changing an exceptional path.
 
 ## Feedback Loop
-- [ ] Record any verification blockers or scope exceptions.
+- Host gates used the installed toolchains and a worktree-local Cargo cache. Full test suites passed with `TMPDIR=/dev/shm` after disk-backed timeout failures.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline and constraints**
@@ -45,7 +45,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] **Lot 8 — Exact API and approved S3 egress** (`network.test.ts`)
 - [x] **Lot 9 — Installer bootstrap and explicit CNPG RBAC** (`rbac.test.ts`, `backup-policy.test.ts`)
 - [x] **Lot 10 — cert-manager readiness** (`install.test.ts`)
-- [ ] **Final validation**
-  - [ ] Record a failing and passing regression test for each finding.
-  - [ ] Run `make check-ts`, `make vitest`, `make lint`, `make check-no-python`, `make scope-check` and the range attribution check.
-  - [ ] Deliver the fix report and Kubernetes handoff changes.
+- [x] **Final validation**
+  - [x] Record a failing and passing regression test for each finding.
+  - [x] Run `make check-ts`, `make vitest`, `make lint`, `make check-no-python`, `make scope-check` and the range attribution check.
+  - [x] Deliver the fix report and Kubernetes handoff changes.
