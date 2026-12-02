@@ -57,6 +57,21 @@ async function execute(port: KubeWritePort, steps: LifecycleChange[], op: Operat
   return finish(writes.some(w => w.disposition === "applied") ? "applied" : "unchanged");
 }
 export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts) {
+  async function verifyPolicies(changes: readonly ConditionalObjectChange[]) {
+    for (const { object, expected } of changes) {
+      if (object.kind !== "NetworkPolicy") continue;
+      const { namespace, name } = object.metadata;
+      try {
+        const live = await kubeRead.observe({ kind: "NetworkPolicy", namespace, name });
+        if (!live?.uid || !live.resourceVersion || !live.networkPolicySpec ||
+            live.ref.kind !== object.kind || live.ref.namespace !== namespace || live.ref.name !== name ||
+            (expected !== "absent" && live.uid !== expected.uid) ||
+            digest(live.networkPolicySpec) !== digest(object.spec)) return "refused";
+      } catch {
+        return "failed";
+      }
+    }
+  }
   return {
     validate: validateDatabaseRequest,
     plan,
@@ -72,6 +87,8 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
         secretIntents.length !== op.expectedSecrets.length ||
         (changes.some(c => c.object.kind === "ScheduledBackup") && !secretIntents.some(s => s.role === "archive"))
       ) return refused();
+      const policyFailure = await verifyPolicies(changes);
+      if (policyFailure) return outcome(op, "apply-target", policyFailure);
       for (const intent of secretIntents) {
         const expected = op.expectedSecrets.find(s => s.kind === "Secret" && s.name === intent.name && s.namespace === intent.namespace);
         if (!expected?.uid || !expected.resourceVersion || !op.allowedNamespaces.includes(intent.namespace)) return refused();
@@ -101,13 +118,18 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
           return { uid: live.uid, resourceVersion: live.resourceVersion, disposition: "unchanged" };
         }
       }
-      return execute({ ...kubeWrite, apply }, changes.map(change => ({ verb: "apply", change })), op, "apply-target");
+      const writes = changes.filter(c => c.object.kind !== "NetworkPolicy");
+      return execute({ ...kubeWrite, apply }, writes.map(change => ({ verb: "apply", change })), op, "apply-target");
     },
     async applyLifecycle(input: LifecyclePlan, context: Operation & ScopedCallerContext): Promise<ExecutionOutcome> {
       const { action, steps, planDigest, evidenceHash } = structuredClone(input);
       if (planDigest !== context.planDigest || planDigest !== digest([action, steps, evidenceHash]) ||
           steps.some(s => !context.allowedNamespaces.includes(resource(s).namespace))) return outcome(context, action, "refused");
-      return execute(kubeWrite, steps, context, action);
+      const policyApplies = steps.flatMap(step => step.verb === "apply" && step.change.object.kind === "NetworkPolicy"
+        ? [step.change] : []);
+      const policyFailure = await verifyPolicies(policyApplies);
+      if (policyFailure) return outcome(context, action, policyFailure);
+      return execute(kubeWrite, steps.filter(step => resource(step).kind !== "NetworkPolicy"), context, action);
     },
   };
 }

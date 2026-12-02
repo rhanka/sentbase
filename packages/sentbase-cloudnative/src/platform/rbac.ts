@@ -55,6 +55,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
         kind: "Role",
         metadata: { name: prefix + "-gatekeeper", namespace: policy.namespace },
         rules: [
+          { apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] },
           { apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: [...crVerbs] },
           { apiGroups: [""], resources: ["secrets"], verbs: [...readVerbs] },
           {
