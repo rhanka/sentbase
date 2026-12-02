@@ -65,13 +65,13 @@ authentication are still pending, so this branch adds no secrets and no workflow
     cache only when missing, then `cargo audit` on `Cargo.lock`.
   - [x] Run `make cargo-audit` and record the audit result in this file (a finding is reported,
     not fixed here).
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
 - [ ] **Lot 2 — Pilot scope doc**
   - [x] `docs/security/CYBER-AUTOFIX-PILOT.md` (≤ 60 lines): ecosystems, detection, one PR per run,
     CI gates, owner GO, zero Python, licence gate D-A, open owner decisions, owners.
 - [ ] **Lot N — Final validation**
-  - [ ] Gates: `make lint`, `make test`, `make scope-check`,
+  - [x] Gates: `make lint`, `make test`, `make scope-check`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Report to `tmp/packets/cyber-pilot-report.md` (outside the branch; `tmp/` is ignored).
+  - [x] Report to `tmp/packets/cyber-pilot-report.md` (outside the branch; `tmp/` is ignored).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
