@@ -42,9 +42,8 @@ export interface PlatformPolicy {
   // storageClass is absent or outside retainedStorageClasses.
   storageClass?: string;
   retainedStorageClasses?: readonly string[];
-  // Scoped egress for the managed database namespace. Absent by default: tenant
-  // namespaces keep open egress unless the platform config supplies these inputs.
-  egress?: ClusterEgressConfig;
+  // Platform-supplied, pod-scoped egress for the managed target.
+  egress: ClusterEgressConfig;
   operatorNamespace?: string;
   catalog: CatalogDefinition;
   images: readonly ImagePin[];
@@ -241,9 +240,10 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   const cluster = renderCluster(target);
   const databases = slots.map((slot) => renderDatabase(target, slot));
   const networkPolicy = renderNetworkPolicy(target);
-  const clusterEgress = policy.egress ? renderClusterEgress(target, policy.egress) : undefined;
+  if (!policy.egress) throw new Error("Managed targets require platform egress inputs");
+  const clusterEgress = renderClusterEgress(target, policy.egress);
   const scheduledBackup = target.assignedStore ? renderScheduledBackup(target) : undefined;
-  const changes: ConditionalObjectChange[] = [networkPolicy, ...(clusterEgress ? [clusterEgress] : []), cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
+  const changes: ConditionalObjectChange[] = [networkPolicy, clusterEgress, cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
     object,
     expected: "absent",
   }));
