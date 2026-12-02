@@ -23,7 +23,6 @@ import {
   hash,
   pins,
   preflight,
-  redactLabOutput,
   type Pins,
 } from "./common.js";
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
@@ -352,36 +351,54 @@ export interface SidecarContainerDiag {
   lastExitCode?: number;
 }
 
-export interface SelectingNetworkPolicy {
-  name: string;
-  podSelector: unknown;
-  policyTypes: unknown;
-}
-
 export interface BackupFailureDiag {
   namespace: string;
   pod: string;
   container: string;
-  podLabels?: Record<string, string>;
-  podError?: string;
-  sidecarStatus?: SidecarContainerDiag | { missing: string[] };
-  sidecarPreviousLogTail?: string;
-  sidecarPreviousLogError?: string;
-  networkPolicies?: SelectingNetworkPolicy[];
-  networkPolicyError?: string;
+  podError?: "pod-unavailable";
+  sidecarStatus?: SidecarContainerDiag | { missing: true };
+  logFailureCodes?: string[];
+  sidecarPreviousLogError?: "previous-log-unavailable";
+  networkPolicies?: string[];
+  networkPolicyError?: "network-policies-unavailable";
 }
 
-const policySelectsPod = (spec: any, labels: Record<string, string>): boolean => {
-  const match = spec?.podSelector?.matchLabels;
-  if (match === undefined) return true;
-  if (typeof match !== "object" || match === null || Array.isArray(match)) return false;
-  return Object.entries(match).every(([k, v]) => labels[k] === v);
-};
+interface PodSelector {
+  matchLabels?: Record<string, string>;
+  matchExpressions?: { key: string; operator: string; values?: string[] }[];
+}
+function policySelectsPod(selector: PodSelector | undefined, labels: Record<string, string>): boolean {
+  return !!selector &&
+    Object.entries(selector.matchLabels ?? {}).every(([k, v]) => labels[k] === v) &&
+    (selector.matchExpressions ?? []).every(({ key, operator, values = [] }) => {
+      const present = Object.hasOwn(labels, key);
+      switch (operator) {
+        case "In": return present && values.includes(labels[key]!);
+        case "NotIn": return !present || !values.includes(labels[key]!);
+        case "Exists": return present;
+        case "DoesNotExist": return !present;
+        default: return false;
+      }
+    });
+}
 
-// Best-effort backup-failure evidence for the lab runners. Every kubectl call
-// is guarded: a missing previous container or an unreachable API must never
-// hide the sidecar status and policy evidence that did come back. All strings
-// go through redactLabOutput before they reach logs or receipts.
+const knownReasons = new Set([
+  "OOMKilled", "CrashLoopBackOff", "Error", "Completed", "ContainerCannotRun",
+  "CreateContainerConfigError", "CreateContainerError", "ContainerStatusUnknown",
+  "ErrImagePull", "ImagePullBackOff", "RunContainerError",
+]);
+const safeReason = (value: unknown) => typeof value === "string" && knownReasons.has(value) ? value : undefined;
+const safeCount = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const logFailures = [
+  ["archive-retry", /retrying archive/i],
+  ["s3-access-denied", /\b(?:AccessDenied|Forbidden)\b/i],
+  ["connection-refused", /connection refused/i],
+  ["connection-timeout", /i\/o timeout|context deadline exceeded/i],
+  ["dns-failure", /no such host/i],
+  ["unexpected-eof", /\bEOF\b/],
+] as const;
+
+// Project fixed fields and failure codes. Labels and log lines stay local.
 export async function collectBackupFailureDiag(
   kube: (...args: string[]) => Promise<string>,
   options: BackupFailureDiagOptions,
@@ -389,32 +406,29 @@ export async function collectBackupFailureDiag(
   const container = options.container ?? "plugin-barman-cloud";
   const tail = options.logTailLines ?? 30;
   const diag: BackupFailureDiag = { namespace: options.namespace, pod: options.pod, container };
-  let podLabels: Record<string, string> = {};
+  let podLabels: Record<string, string> | undefined;
   try {
     const pod = JSON.parse(await kube("-n", options.namespace, "get", "pod", options.pod, "-o", "json"));
-    if (pod?.metadata?.labels && typeof pod.metadata.labels === "object") {
-      podLabels = pod.metadata.labels as Record<string, string>;
-      diag.podLabels = podLabels;
-    }
+    podLabels = pod?.metadata?.labels ?? {};
     const statuses = [
       ...(Array.isArray(pod?.status?.initContainerStatuses) ? pod.status.initContainerStatuses : []),
       ...(Array.isArray(pod?.status?.containerStatuses) ? pod.status.containerStatuses : []),
     ];
     const entry = statuses.find((c: { name?: string }) => c?.name === container);
     if (!entry) {
-      diag.sidecarStatus = { missing: statuses.map((c: { name?: string }) => String(c?.name ?? "?")) };
+      diag.sidecarStatus = { missing: true };
     } else {
       diag.sidecarStatus = {
         name: container,
-        ready: entry.ready,
-        restartCount: entry.restartCount,
-        stateReason: entry.state?.waiting?.reason ?? entry.state?.terminated?.reason,
-        lastReason: entry.lastState?.terminated?.reason ?? entry.lastState?.waiting?.reason,
-        lastExitCode: entry.lastState?.terminated?.exitCode,
+        ready: typeof entry.ready === "boolean" ? entry.ready : undefined,
+        restartCount: safeCount(entry.restartCount),
+        stateReason: safeReason(entry.state?.waiting?.reason ?? entry.state?.terminated?.reason),
+        lastReason: safeReason(entry.lastState?.terminated?.reason ?? entry.lastState?.waiting?.reason),
+        lastExitCode: safeCount(entry.lastState?.terminated?.exitCode),
       };
     }
-  } catch (e) {
-    diag.podError = redactLabOutput(e instanceof Error ? e.message : String(e));
+  } catch {
+    diag.podError = "pod-unavailable";
   }
   try {
     const logs = await kube(
@@ -427,29 +441,59 @@ export async function collectBackupFailureDiag(
       "--previous",
       `--tail=${tail}`,
     );
-    diag.sidecarPreviousLogTail = logs
-      .split("\n")
-      .slice(-tail)
-      .map((line) => redactLabOutput(line))
-      .join("\n")
-      .slice(0, 2000);
-  } catch (e) {
-    diag.sidecarPreviousLogError = redactLabOutput(e instanceof Error ? e.message : String(e));
+    const lines = logs.split("\n").slice(-tail);
+    diag.logFailureCodes = logFailures.filter(([, pattern]) => lines.some(line => pattern.test(line))).map(([code]) => code);
+  } catch {
+    diag.sidecarPreviousLogError = "previous-log-unavailable";
   }
   try {
     const list = JSON.parse(await kube("-n", options.namespace, "get", "networkpolicy", "-o", "json"));
     const items = Array.isArray(list?.items) ? list.items : [];
-    diag.networkPolicies = items
-      .filter((p: any) => policySelectsPod(p?.spec, podLabels))
-      .map((p: any) => ({
-        name: String(p?.metadata?.name ?? "?"),
-        podSelector: p?.spec?.podSelector ?? {},
-        policyTypes: p?.spec?.policyTypes ?? [],
-      }));
-  } catch (e) {
-    diag.networkPolicyError = redactLabOutput(e instanceof Error ? e.message : String(e));
+    const labels = podLabels;
+    if (labels) {
+      diag.networkPolicies = items.flatMap((policy: { metadata?: { name?: string }; spec?: { podSelector?: PodSelector } }) => {
+        const name = policy.metadata?.name;
+        return typeof name === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(name) &&
+          policySelectsPod(policy.spec?.podSelector, labels) ? [name] : [];
+      }).slice(0, 20);
+    }
+  } catch {
+    diag.networkPolicyError = "network-policies-unavailable";
   }
   return diag;
+}
+
+export class BackupWaitFailure extends Error {
+  constructor(readonly code: "backup-failed" | "backup-timeout") {
+    super(code);
+  }
+}
+
+export async function withBackupDiagnostics<T>(
+  kube: (...args: string[]) => Promise<string>, runner: "pitr" | "footprint", work: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    const diag = await collectBackupFailureDiag(kube, { namespace: "lab-dedicated", pod: "dedicated-1" });
+    const code = error instanceof BackupWaitFailure ? error.code : "backup-check-failed";
+    throw new Error(runner + " " + code + " diag=" + JSON.stringify(diag));
+  }
+}
+
+export function waitPitrBackup<T extends { phase?: string }>(
+  kube: (...args: string[]) => Promise<string>, getStatus: () => Promise<T | undefined>,
+): Promise<T> {
+  return withBackupDiagnostics(kube, "pitr", async () => {
+    const deadline = Date.now() + 240_000;
+    while (Date.now() < deadline) {
+      const status = await getStatus();
+      if (status?.phase === "completed") return status;
+      if (status?.phase === "failed") throw new BackupWaitFailure("backup-failed");
+      await sleep(2000);
+    }
+    throw new BackupWaitFailure("backup-timeout");
+  });
 }
 
 export interface PitrFlowDeps {
@@ -693,43 +737,21 @@ async function main() {
         "-c",
         query,
       );
-    const withBackupDiag = async (message: string) => {
-      try {
-        const diag = await collectBackupFailureDiag(kube, { namespace: "lab-dedicated", pod: "dedicated-1" });
-        return new Error(message + " diag=" + JSON.stringify(diag).slice(0, 4000));
-      } catch {
-        return new Error(message);
-      }
-    };
-    const waitBackup = async (name: string) => {
-      const deadline = Date.now() + 240_000;
-      while (Date.now() < deadline) {
-        const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", name, "-o", "json"));
-        if (raw.status?.phase === "completed") return raw.status;
-        if (raw.status?.phase === "failed") throw await withBackupDiag("Backup failed: " + name);
-        await sleep(2000);
-      }
-      throw await withBackupDiag("Backup timed out: " + name);
-    };
-    const waitScheduledBackup = async (scheduledName: string) => {
-      const deadline = Date.now() + 240_000;
-      while (Date.now() < deadline) {
-        const list = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", "-o", "json"));
-        const owned = (list.items ?? []).find(
-          (b: { metadata?: { name?: string; ownerReferences?: { kind?: string; name?: string }[] }; status?: { phase?: string; backupId?: string } }) =>
-            b.metadata?.name !== "on-demand" &&
-            (b.metadata?.ownerReferences?.some((o) => o.kind === "ScheduledBackup" && o.name === scheduledName) ||
-              b.metadata?.name?.startsWith(scheduledName + "-")),
-        );
-        if (owned?.status?.phase === "completed") return owned.status;
-        if (owned?.status?.phase === "failed")
-          throw await withBackupDiag(
-            "ScheduledBackup immediate backup failed: " + (owned.metadata?.name ?? scheduledName),
-          );
-        await sleep(2000);
-      }
-      throw new Error("ScheduledBackup immediate backup timed out: " + scheduledName);
-    };
+    type BackupStatus = { phase?: string; backupId?: string };
+    const waitBackup = (name: string) => waitPitrBackup<BackupStatus>(kube, async () => {
+      const raw = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", name, "-o", "json"));
+      return raw.status;
+    });
+    const waitScheduledBackup = (scheduledName: string) => waitPitrBackup<BackupStatus>(kube, async () => {
+      const list = JSON.parse(await kube("-n", "lab-dedicated", "get", "backup", "-o", "json"));
+      const owned = (list.items ?? []).find(
+        (b: { metadata?: { name?: string; ownerReferences?: { kind?: string; name?: string }[] }; status?: BackupStatus }) =>
+          b.metadata?.name !== "on-demand" &&
+          (b.metadata?.ownerReferences?.some((o) => o.kind === "ScheduledBackup" && o.name === scheduledName) ||
+            b.metadata?.name?.startsWith(scheduledName + "-")),
+      );
+      return owned?.status;
+    });
     const switchAndWait = async () => {
       const seg = (await sql("lab-dedicated", "dedicated-1", "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")).trim();
       await sql("lab-dedicated", "dedicated-1", "SELECT pg_switch_wal()");
