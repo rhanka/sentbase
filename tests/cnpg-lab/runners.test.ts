@@ -10,6 +10,8 @@ import {
 } from "../../tools/cnpg-lab/admission-lab.js";
 import { config, context, pins, server } from "../../tools/cnpg-lab/common.js";
 import { prepareNodeLocalDir } from "../../tools/cnpg-lab/identity.js";
+import * as footprintLab from "../../tools/cnpg-lab/footprint-lab.js";
+import * as pitrLab from "../../tools/cnpg-lab/pitr-lab.js";
 import {
   collectBackupSamples,
   defaultIntervalMs,
@@ -464,7 +466,7 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
   expect(parsedSidecarMax).toBe(433);
 });
 
-it("captures redacted sidecar status, previous logs and selecting NetworkPolicies on backup failure", async () => {
+it("classifies sidecar failures and reports only the names of selecting NetworkPolicies", async () => {
   const secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
   const pod = {
     metadata: { labels: { "cnpg.io/cluster": "dedicated" } },
@@ -516,9 +518,8 @@ it("captures redacted sidecar status, previous logs and selecting NetworkPolicie
     lastReason: "OOMKilled",
     lastExitCode: 137,
   });
-  expect(JSON.stringify(diag.sidecarPreviousLogTail)).toContain("retrying archive");
-  expect(JSON.stringify(diag.sidecarPreviousLogTail)).not.toContain(secret);
-  expect((diag.networkPolicies as { name: string }[]).map((p) => p.name).sort()).toEqual([
+  expect(diag.logFailureCodes).toEqual(["archive-retry"]);
+  expect(diag.networkPolicies?.sort()).toEqual([
     "default-deny",
     "instance",
   ]);
@@ -533,6 +534,36 @@ it("captures redacted sidecar status, previous logs and selecting NetworkPolicie
     pod: "dedicated-1",
   });
   expect(degraded.sidecarStatus).toMatchObject({ lastReason: "OOMKilled" });
-  expect(degraded.sidecarPreviousLogError).toBeTruthy();
-  expect((degraded.networkPolicies as { name: string }[] | undefined)?.length).toBe(2);
+  expect(degraded.sidecarPreviousLogError).toBe("previous-log-unavailable");
+  expect(degraded.networkPolicies).toHaveLength(2);
+});
+
+it.each(["PITR", "footprint"])("keeps short canaries out of the serialized %s backup error", async runner => {
+  const kube = async (...args: string[]) => {
+    if (args.includes("logs")) return "connection refused x7Log\nother message";
+    if (args.includes("networkpolicy")) return JSON.stringify({ items: [{
+      metadata: { name: "instance" },
+      spec: { podSelector: { matchExpressions: [{ key: "selection", operator: "In", values: ["sel9"] }] } },
+    }, {
+      metadata: { name: "wrong-peer" },
+      spec: { podSelector: { matchExpressions: [{ key: "selection", operator: "In", values: ["sel8"] }] } },
+    }] });
+    return JSON.stringify({
+      metadata: { labels: { selection: "sel9", payload: "lbl8" } },
+      status: { containerStatuses: [{
+        name: "plugin-barman-cloud", ready: false, restartCount: 2,
+        state: { waiting: { reason: "why5" } },
+        lastState: { terminated: { reason: "OOMKilled", exitCode: 137 } },
+      }] },
+    });
+  };
+  const failRead = async () => { throw new Error("raw error err6"); };
+  const run = runner === "PITR"
+    ? () => pitrLab.waitPitrBackup(kube, failRead)
+    : () => footprintLab.sampleFootprintBackup(kube, { sampleTop: failRead, getBackupPhase: failRead });
+  const serialized = await run().catch((error: Error) => error.message);
+  expect(serialized).toContain('"networkPolicies":["instance"]');
+  expect(serialized).toContain('"logFailureCodes":["connection-refused"]');
+  expect(serialized).toContain('"lastReason":"OOMKilled"');
+  for (const canary of ["sel9", "sel8", "lbl8", "x7Log", "why5", "err6"]) expect(serialized).not.toContain(canary);
 });
