@@ -365,7 +365,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
-  const egress = { apiService: "10.2.0.1", apiEndpoint: "10.3.0.1", s3CIDR: "10.10.0.0/24" };
+  const { egress } = policy();
   const egressRecovery = planRecovery({
     source: plan.target,
     sourcePolicy,

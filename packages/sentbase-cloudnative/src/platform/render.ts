@@ -35,6 +35,8 @@ export interface ClusterEgressConfig {
   apiPort?: number;
   // Tenant-assigned S3 CIDR for WAL/base-backup traffic (never 0.0.0.0/0).
   s3CIDR: string;
+  // Exact endpoint CIDRs or provider ranges approved by the platform installer.
+  approvedS3CIDRs: readonly string[];
   // Namespace hosting kube-dns (default kube-system).
   dnsNamespace?: string;
 }
@@ -131,13 +133,11 @@ function validLabels(selector: unknown): selector is Record<string, string> {
     )
   );
 }
-function checkedCidr(cidr: string): string {
-  const [address, prefix] = cidr.split("/");
-  if (!address || !isIPv4(address) || prefix === undefined) throw new Error("Expected an IPv4 CIDR egress input");
-  const bits = Number(prefix);
-  if (!Number.isSafeInteger(bits) || bits < 1 || bits > 32) throw new Error("Expected an IPv4 CIDR egress input");
-  if (bits === 0 || cidr === "0.0.0.0/0") throw new Error("Open egress to 0.0.0.0/0 is refused");
-  return address + "/" + bits;
+function checkCidr(cidr: string) {
+  const match = typeof cidr === "string" && /^([^/]+)\/([1-9]|[12][0-9]|3[0-2])$/.exec(cidr);
+  if (!match || !isIPv4(match[1]!)) throw new Error("Expected an IPv4 CIDR egress input with a nonzero prefix");
+  const ip = match[1]!.split(".").reduce((value, octet) => value * 256 + Number(octet), 0);
+  if (ip % 2 ** (32 - Number(match[2])) !== 0) throw new Error("Expected a canonical IPv4 CIDR egress input");
 }
 function egressInputs(config: ClusterEgressConfig) {
   if (!isIPv4(config.apiService) || !isIPv4(config.apiEndpoint))
@@ -147,8 +147,10 @@ function egressInputs(config: ClusterEgressConfig) {
     throw new Error("Expected a valid API endpoint port");
   const dnsNamespace = config.dnsNamespace ?? "kube-system";
   if (!dnsLabel.test(dnsNamespace)) throw new Error("Expected a DNS namespace");
-  const s3CIDR = checkedCidr(config.s3CIDR);
-  if (s3CIDR === "0.0.0.0/0") throw new Error("Open egress to 0.0.0.0/0 is refused");
+  const { s3CIDR, approvedS3CIDRs } = config;
+  checkCidr(s3CIDR);
+  if (!Array.isArray(approvedS3CIDRs) || !approvedS3CIDRs.includes(s3CIDR))
+    throw new Error("Expected an approved S3 endpoint CIDR");
   return { apiPort, dnsNamespace, s3CIDR };
 }
 function dnsEgress(dnsNamespace: string) {
@@ -162,11 +164,11 @@ function dnsEgress(dnsNamespace: string) {
     ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
   };
 }
+function ipEgress(cidr: string, port: number) {
+  return { to: [{ ipBlock: { cidr } }], ports: tcp(port) };
+}
 function apiEgress(apiService: string, apiEndpoint: string, apiPort: number) {
-  return {
-    to: [{ ipBlock: { cidr: apiService + "/32" } }, { ipBlock: { cidr: apiEndpoint + "/32" } }],
-    ports: [{ protocol: "TCP", port: 443 }, { protocol: "TCP", port: apiPort }],
-  };
+  return [ipEgress(apiService + "/32", 443), ipEgress(apiEndpoint + "/32", apiPort)];
 }
 export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgressConfig) {
   const { apiPort, dnsNamespace, s3CIDR } = egressInputs(egress);
@@ -180,15 +182,12 @@ export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgress
       policyTypes: ["Egress"],
       egress: [
         dnsEgress(dnsNamespace),
-        apiEgress(egress.apiService, egress.apiEndpoint, apiPort),
+        ...apiEgress(egress.apiService, egress.apiEndpoint, apiPort),
         {
           to: [{ podSelector: clusterPods }],
           ports: [...tcp(5432), ...tcp(8000)],
         },
-        {
-          to: [{ ipBlock: { cidr: s3CIDR } }],
-          ports: tcp(443),
-        },
+        ipEgress(s3CIDR, 443),
       ],
     },
   };
@@ -233,8 +232,8 @@ export function renderJobEgress({ namespace, name, podSelector, sqlPeers, egress
         dnsEgress(extra?.dnsNamespace ?? "kube-system"),
         { to, ports: tcp(5432) },
         ...(egress && extra ? [
-          apiEgress(egress.apiService, egress.apiEndpoint, extra.apiPort),
-          { to: [{ ipBlock: { cidr: extra.s3CIDR } }], ports: tcp(443) },
+          ...apiEgress(egress.apiService, egress.apiEndpoint, extra.apiPort),
+          ipEgress(extra.s3CIDR, 443),
         ] : []),
       ],
     },
