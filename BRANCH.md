@@ -51,8 +51,8 @@ authentication are still pending, so this branch adds no secrets and no workflow
   trusts OpenSSL's default CA store besides the cluster CA) and RUSTSEC-2026-0235 (rkyv 0.7.46:
   insufficient archive validation, out-of-bounds reads with Rc/Arc). 8 allowed warnings:
   unmaintained chrono, rustls-pemfile, unsafe-libyaml; unsound anyhow, event-listener, rustix,
-  tokio; yanked validit. The binary and advisory-db are cached under `tmp/`; the second run
-  skipped the reinstall and re-reported the same result.
+  tokio; yanked validit. After the Astra review (2026-12-02, B-P1), nothing is cached: each run installs
+  cargo-audit fresh in a throwaway container (about 8.5 minutes) and reported the same result.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -61,8 +61,8 @@ authentication are still pending, so this branch adds no secrets and no workflow
   - [x] Confirm worktree `tmp/cyber-pilot` and `harness check branch` (PASS C1).
   - [x] Confirm scope boundaries and declare `BR05-EX1` (Makefile) for the cargo-audit target.
 - [ ] **Lot 1 — Detection: `make cargo-audit` (BR05-EX1)**
-  - [x] Add the phony target: cargo-audit 0.23.0 installed `--locked` into the `tmp/` CARGO_HOME
-    cache only when missing, then `cargo audit` on `Cargo.lock`.
+  - [x] Add the phony target: cargo-audit 0.23.0 installed `--locked` on every run in a throwaway
+    container (CARGO_HOME, binary and advisory-db in the container /tmp); only `Cargo.lock` is mounted, read-only.
   - [x] Run `make cargo-audit` and record the audit result in this file (a finding is reported,
     not fixed here).
   - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
