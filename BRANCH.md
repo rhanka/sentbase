@@ -44,7 +44,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] **Lot 7 — Safe failure diagnostics** (`runners.test.ts`)
 - [x] **Lot 8 — Exact API and approved S3 egress** (`network.test.ts`)
 - [x] **Lot 9 — Installer bootstrap and explicit CNPG RBAC** (`rbac.test.ts`, `backup-policy.test.ts`)
-- [ ] **Lot 10 — cert-manager readiness** (`install.test.ts`)
+- [x] **Lot 10 — cert-manager readiness** (`install.test.ts`)
 - [ ] **Final validation**
   - [ ] Record a failing and passing regression test for each finding.
   - [ ] Run `make check-ts`, `make vitest`, `make lint`, `make check-no-python`, `make scope-check` and the range attribution check.
