@@ -46,6 +46,13 @@ authentication are still pending, so this branch adds no secrets and no workflow
 - `attention` Tool licence: cargo-audit 0.23.0 (crates.io metadata, published 2026-11-10) is
   `Apache-2.0 OR MIT` — permissive, accepted by the repo licence policy; check tooling only,
   not a product dependency.
+- `attention` First `make cargo-audit` run (2026-12-01): 2 vulnerabilities, reported for the pilot
+  backlog and not fixed on this branch — RUSTSEC-2026-0600 (kube-client 1.1.0, medium: `openssl-tls`
+  trusts OpenSSL's default CA store besides the cluster CA) and RUSTSEC-2026-0235 (rkyv 0.7.46:
+  insufficient archive validation, out-of-bounds reads with Rc/Arc). 8 allowed warnings:
+  unmaintained chrono, rustls-pemfile, unsafe-libyaml; unsound anyhow, event-listener, rustix,
+  tokio; yanked validit. The binary and advisory-db are cached under `tmp/`; the second run
+  skipped the reinstall and re-reported the same result.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -54,9 +61,9 @@ authentication are still pending, so this branch adds no secrets and no workflow
   - [x] Confirm worktree `tmp/cyber-pilot` and `harness check branch` (PASS C1).
   - [x] Confirm scope boundaries and declare `BR05-EX1` (Makefile) for the cargo-audit target.
 - [ ] **Lot 1 — Detection: `make cargo-audit` (BR05-EX1)**
-  - [ ] Add the phony target: cargo-audit 0.23.0 installed `--locked` into the `tmp/` CARGO_HOME
+  - [x] Add the phony target: cargo-audit 0.23.0 installed `--locked` into the `tmp/` CARGO_HOME
     cache only when missing, then `cargo audit` on `Cargo.lock`.
-  - [ ] Run `make cargo-audit` and record the audit result in this file (a finding is reported,
+  - [x] Run `make cargo-audit` and record the audit result in this file (a finding is reported,
     not fixed here).
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
 - [ ] **Lot 2 — Pilot scope doc**

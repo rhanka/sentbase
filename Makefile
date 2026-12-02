@@ -67,6 +67,18 @@ npm-install: toolchain ## Build: add or bump a Node dependency in Docker (NPM_LI
 npm-audit: npm-ci ## Check: npm audit of the locked dependency graph (fails on high or critical)
 	$(TOOLCHAIN_RUN) $(NPM) audit --audit-level=high
 
+# cargo-audit is pinned and installed into the CARGO_HOME cache under tmp/ only when
+# missing, so repeated runs do not reinstall it.
+CARGO_AUDIT_VERSION := 0.23.0
+CARGO_AUDIT_STAMP := tmp/toolchain/cargo-audit-$(CARGO_AUDIT_VERSION).stamp
+
+.PHONY: cargo-audit
+cargo-audit: toolchain ## Check: RustSec audit of Cargo.lock (fails on vulnerabilities)
+	@if [ ! -x tmp/toolchain/target/cargo/bin/cargo-audit ] || [ ! -f $(CARGO_AUDIT_STAMP) ]; then \
+	  $(TOOLCHAIN_RUN) $(CARGO) install --locked cargo-audit --version $(CARGO_AUDIT_VERSION) && touch $(CARGO_AUDIT_STAMP); \
+	fi
+	$(TOOLCHAIN_RUN) $(CARGO) audit
+
 .PHONY: cargo-update
 cargo-update: toolchain ## Build: update locked Cargo dependencies in Docker (CRATES="-p pkg --precise x.y.z")
 	@if [ -z "$(CRATES)" ]; then echo 'CRATES is required: make cargo-update CRATES="-p pkg"'; exit 1; fi
