@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
 import { guardKubectlCommand, pinWorkloadImages } from "@sentropic/sentbase-cloudnative/platform";
@@ -9,7 +11,7 @@ import { explicitTarget, runLabKubectl } from "../../tools/cnpg-lab/guard.js";
 import { removeLabResources, runLabel, validateMembers } from "../../tools/cnpg-lab/identity.js";
 import { withDefaultConfigStamp } from "../../tools/cnpg-lab/k3d.js";
 import { prepareRelease } from "../../tools/cnpg-lab/install.js";
-import { renderMoveClient } from "../../tools/cnpg-lab/move-fixtures.js";
+import * as moveFixtures from "../../tools/cnpg-lab/move-fixtures.js";
 
 it.each(["warn", "deny"] as const)(
   "renders the lab %s writer, source, parameter and job policies",
@@ -97,7 +99,9 @@ it("renders two matching trusted stores, isolated archive/recovery credentials a
 });
 it("uses a distinct, non-root job and a single projected passfile for each move role", () => {
   for (const role of ["db_owner", "db_owner_ops", "db_owner_ro"]) {
-    const job = renderMoveClient("move-client", role, "client@sha256:" + "f".repeat(64));
+    const { job } = moveFixtures.renderMoveClient("move-client", role, "client@sha256:" + "f".repeat(64), [
+      { namespace: "lab-moves", podSelector: { app: "legacy-alpine" } },
+    ]);
     const spec = job.spec.template.spec;
     expect(spec.volumes.flatMap((v) => (v.secret ? [v.secret.secretName] : []))).toEqual([
       role.replaceAll("_", "-"),
@@ -105,6 +109,27 @@ it("uses a distinct, non-root job and a single projected passfile for each move 
     expect(spec.containers[0]!.securityContext).toMatchObject({ runAsNonRoot: true, runAsUser: 65532 });
     expect(spec.initContainers[0]!.securityContext).toEqual(spec.containers[0]!.securityContext);
     expect(spec.volumes.find((v) => v.emptyDir)?.emptyDir?.medium).toBe("Memory");
+  }
+});
+it("creates the selecting egress policy before the actual move client Job", async () => {
+  const bundle = moveFixtures.renderMoveClient("move-client", "atlas", "client@sha256:" + "f".repeat(64), [
+    { namespace: "lab-moves", podSelector: { app: "legacy-alpine" } },
+    { namespace: "pg-shared-lab", podSelector: { "cnpg.io/cluster": "shared" } },
+  ]);
+  expect(bundle.job.spec.template.metadata.labels).toEqual({ "sentbase.io/task": "move-client" });
+  expect(bundle.policy.spec.podSelector.matchLabels).toEqual(bundle.job.spec.template.metadata.labels);
+  expect(bundle.policy.spec.egress.flatMap(rule => rule.ports.map(p => p.port))).toEqual([53, 53, 5432]);
+  const scratch = await mkdtemp(join(tmpdir(), "move-client-test-"));
+  try {
+    const submitted: unknown[] = [];
+    const kube = vi.fn(async (...args: string[]) => {
+      submitted.push(JSON.parse(await readFile(args.at(-1)!, "utf8")));
+      return "";
+    });
+    await moveFixtures.createMoveClient(kube, join(scratch, "object.json"), bundle);
+    expect(submitted).toEqual([bundle.policy, bundle.job]);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
 });
 it.each([

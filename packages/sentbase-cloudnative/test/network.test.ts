@@ -83,7 +83,11 @@ it("renders a pod-scoped job egress for move/dump jobs without a namespace-wide 
     namespace: "geo-preprod",
     name: "move-dump-01",
     podSelector: { "sentbase.io/task": "move-dump-01" },
-    clusterName: t.name,
+    sqlPeers: [
+      { namespace: "geo-preprod", podSelector: { "cnpg.io/cluster": t.name } },
+      { namespace: "pg-shared-nonprod", podSelector: { "cnpg.io/cluster": "nonprod-pool" } },
+      { approvedLegacyIPv4: "192.0.2.5" },
+    ],
     egress,
   });
   expect(job).toMatchObject({
@@ -93,10 +97,19 @@ it("renders a pod-scoped job egress for move/dump jobs without a namespace-wide 
   });
   const dumped = JSON.stringify(job.spec.egress);
   expect(dumped).toContain("10.10.0.0/24");
-  expect(dumped).toContain("5432");
+  expect(job.spec.egress.filter(rule => rule.ports.some(p => p.port === 5432))).toEqual([{
+    to: [
+      { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "geo-preprod" } },
+        podSelector: { matchLabels: { "cnpg.io/cluster": t.name } } },
+      { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "pg-shared-nonprod" } },
+        podSelector: { matchLabels: { "cnpg.io/cluster": "nonprod-pool" } } },
+      { ipBlock: { cidr: "192.0.2.5/32" } },
+    ],
+    ports: [{ protocol: "TCP", port: 5432 }],
+  }]);
   expect(dumped).not.toContain("0.0.0.0/0");
   expect(() =>
-    renderJobEgress({ namespace: "geo-preprod", name: "x", podSelector: {}, clusterName: t.name, egress }),
+    renderJobEgress({ namespace: "geo-preprod", name: "x", podSelector: {}, sqlPeers: [], egress }),
   ).toThrow(/podSelector/);
 });
 

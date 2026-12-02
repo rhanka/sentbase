@@ -37,7 +37,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
   - [x] Confirm branch and scope with the harness.
 - [x] **Lot 1 — Managed target egress** (`network.test.ts`)
 - [x] **Lot 2 — Pool egress revisions** (`gatekeeper.test.ts`)
-- [ ] **Lot 3 — Move SQL peers and policy ordering** (`network.test.ts`, lab tests)
+- [x] **Lot 3 — Move SQL peers and policy ordering** (`network.test.ts`, `review.test.ts`)
 - [ ] **Lot 4 — Installer-owned NetworkPolicies** (`gatekeeper.test.ts`, `rbac.test.ts`)
 - [ ] **Lot 5 — Named Secret reads** (`rbac.test.ts`)
 - [ ] **Lot 6 — Pool admission and scoped lab grants** (lab admission tests)

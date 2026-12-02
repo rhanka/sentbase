@@ -60,7 +60,10 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
   ];
   const clusterEgress = egress ? renderClusterEgress(target, egress) : undefined;
   const drillEgress = egress
-    ? renderJobEgress({ namespace: target.namespace, name: name + "-drill", podSelector: selector, clusterName: target.name, egress })
+    ? renderJobEgress({
+      namespace: target.namespace, name: name + "-drill", podSelector: selector, egress,
+      sqlPeers: [{ namespace: target.namespace, podSelector: { "cnpg.io/cluster": target.name } }],
+    })
     : undefined;
   const steps = [networkPolicy, ...(clusterEgress ? [clusterEgress] : []), ...(drillEgress ? [drillEgress] : []), cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
   const secretIntents = [{ namespace: scratch.namespace, name: readSecret, role: "restore-read-only" }];

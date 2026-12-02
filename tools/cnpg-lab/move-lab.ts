@@ -117,7 +117,7 @@ async function main() {
         await sleep(200);
       }
       await action();
-    });
+    }, [s.sibling]);
   }
   async function move(id: string, e: Endpoint, to: Endpoint, negative = false, held = false) {
     if (recordRef(await t.routed(e.owner)) !== recordRef(e)) throw Error("Current route mismatch");
@@ -131,7 +131,7 @@ async function main() {
           await markWriter(e, c);
           await f.fence(e, 0, await t.loginMembers(e));
           return t.drain(e);
-        });
+        }, [e]);
     if (drained !== (held ? 0 : 1)) throw Error("Unexpected held writer count");
     const start = await footprint();
     const pulseBefore = major === 17 ? await sibling() : null;
@@ -362,7 +362,7 @@ async function main() {
           nodeUsage: await f.kube("top", "nodes"),
           footprint: await footprint(),
         });
-      });
+      }, [s.sibling]);
       break;
     }
     default:

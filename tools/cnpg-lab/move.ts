@@ -63,11 +63,11 @@ export class TenantMove {
     ];
   }
   sql(e: Endpoint, role: string, query: string, client?: ClientSession): Promise<string> {
-    if (!client) return this.withClient(role, (c) => this.sql(e, role, query, c));
+    if (!client) return this.withClient(role, (c) => this.sql(e, role, query, c), [e]);
     return client.exec(...this.connection(e, role), "psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", "-c", query);
   }
   async fenceDenied(e: Endpoint, role = e.owner, client?: ClientSession): Promise<string> {
-    if (!client) return this.withClient(role, (c) => this.fenceDenied(e, role, c));
+    if (!client) return this.withClient(role, (c) => this.fenceDenied(e, role, c), [e]);
     return client.exec(
       ...this.connection(e, role),
       "sh",
@@ -104,10 +104,11 @@ export class TenantMove {
     return this.withClient(
       reader(e),
       async (c) => (await observeContent(this.sqlReader(e, reader(e), c), e.owner)).content,
+      [e],
     );
   }
   seal(e: Endpoint) {
-    return this.withClient(reader(e), (c) => observeSeal(e.owner, this.sqlReader(e, reader(e), c)));
+    return this.withClient(reader(e), (c) => observeSeal(e.owner, this.sqlReader(e, reader(e), c)), [e]);
   }
   loginMembers(e: Endpoint, client?: ClientSession) {
     return this.sql(
@@ -140,7 +141,7 @@ export class TenantMove {
           await pause(1000);
         }
         throw Error("Writer reconnect did not reach the engine fence for " + role);
-      });
+      }, [e]);
     }
     const drained = await this.sql(
       e,
@@ -162,12 +163,14 @@ export class TenantMove {
         const srids = tableHashSql("public", "spatial_ref_sys");
         const source = await this.withClient(reader(e), (c) =>
           this.sqlReader(e, reader(e), c).hashRows(srids),
+          [e],
         );
         if (
           !target.spatial ||
           source !==
             (await this.withClient(target.owner, (c) =>
               this.sqlReader(target, target.owner, c).hashRows(srids),
+              [target],
             ))
         )
           throw Error("Spatial reference catalogs differ");
@@ -186,7 +189,7 @@ export class TenantMove {
         await atomic(join(work, "list"), kept);
         await c.download(file, join(work, "db.dump"));
         return { digest, bytes, removed: toc.split("\n").length - kept.split("\n").length };
-      });
+      }, [e]);
       const after = await this.seal(e);
       verifySeal(before, after);
       return await use({ work, before, after, sourceContent, ms: Date.now() - start, ...observed });
@@ -201,7 +204,7 @@ export class TenantMove {
       .map((line) => JSON.parse(line) as ExtensionAcl);
   }
   async empty(e: Endpoint, client?: ClientSession): Promise<void> {
-    if (!client) return this.withClient(e.owner, (c) => this.empty(e, c));
+    if (!client) return this.withClient(e.owner, (c) => this.empty(e, c), [e]);
     const toc = await client.exec(
       ...this.connection(e, e.owner),
       "sh",
@@ -227,7 +230,7 @@ export class TenantMove {
       throw Error("Target PostGIS extension missing");
   }
   async restore(e: Endpoint, a: Archive, interrupt = false, client?: ClientSession): Promise<number> {
-    if (!client) return this.withClient(e.owner, (c) => this.restore(e, a, interrupt, c));
+    if (!client) return this.withClient(e.owner, (c) => this.restore(e, a, interrupt, c), [e]);
     await this.empty(e, client);
     await client.upload(join(a.work, "db.dump"), tenantWork + "/db.dump");
     await client.upload(join(a.work, "list"), tenantWork + "/list");
