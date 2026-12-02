@@ -35,7 +35,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline and constraints**
   - [x] Confirm branch and scope with the harness.
-- [ ] **Lot 1 — Managed target egress** (`platform.test.ts`)
+- [x] **Lot 1 — Managed target egress** (`network.test.ts`)
 - [ ] **Lot 2 — Pool egress revisions** (`platform.test.ts`)
 - [ ] **Lot 3 — Move SQL peers and policy ordering** (`network.test.ts`, lab tests)
 - [ ] **Lot 4 — Installer-owned NetworkPolicies** (`gatekeeper.test.ts`, `rbac.test.ts`)

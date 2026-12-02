@@ -100,15 +100,17 @@ it("renders a pod-scoped job egress for move/dump jobs without a namespace-wide 
   ).toThrow(/podSelector/);
 });
 
-it("includes the cluster egress in plan changes when the platform config carries egress inputs", () => {
+it("includes the required cluster egress before provisioning", () => {
   const result = plan(request(), { ...policy(), egress }, quota());
   const kinds = result.changes.map((c) => [c.object.kind, c.object.metadata.name]);
   expect(kinds[0]).toEqual(["NetworkPolicy", expect.stringMatching(/-ingress$/)]);
   expect(kinds[1]).toEqual(["NetworkPolicy", expect.stringMatching(/-egress$/)]);
   expect(kinds[2]?.[0]).toBe("Cluster");
-  const without = plan(request(), policy(), quota());
-  expect(without.changes.map((c) => c.object.kind)).not.toContain("egress");
-  expect(JSON.stringify(without.changes)).not.toContain("-egress");
+});
+
+it("refuses a managed target when the entire egress block is omitted", () => {
+  const { egress: _omitted, ...withoutEgress } = policy();
+  expect(() => plan(request(), withoutEgress as ReturnType<typeof policy>, quota())).toThrow(/egress inputs/i);
 });
 
 it("never renders a namespace-wide Egress deny in tenant namespaces", () => {

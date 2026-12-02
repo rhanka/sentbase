@@ -282,6 +282,7 @@ export function renderPitrManifests(
       namespacePolicy: sourcePolicy,
       storageClass: "lab-local",
       retainedStorageClasses: ["lab-local"],
+      egress: { apiService, apiEndpoint, s3CIDR: serviceIP + "/32" },
       catalog: {
         name: catalogName,
         flavor: "standard",

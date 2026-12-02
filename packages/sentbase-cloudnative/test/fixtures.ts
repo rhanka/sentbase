@@ -51,6 +51,7 @@ export function policy(mode: PlacementMode = "dedicated"): PlatformPolicy {
       assignedBackupPrefix: "s3://pg-archives/geo/cluster",
     },
     storageClass: "block-standard",
+    egress: { apiService: "10.2.0.1", apiEndpoint: "10.3.0.1", s3CIDR: "10.10.0.0/24" },
     catalog,
     images,
   };

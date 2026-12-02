@@ -102,7 +102,7 @@ it.each(placementModes)(
         },
       ],
     });
-    expect(result.changes.map((c) => c.object.kind)).toEqual(["NetworkPolicy", "Cluster", "Database",
+    expect(result.changes.map((c) => c.object.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "Cluster", "Database",
       ...(mode === "cross-tenant-pool" ? [] : ["ScheduledBackup"])]);
     expect(result.changes.every((c) => c.expected === "absent")).toBe(true);
     expect(result.secretIntents).toHaveLength(mode === "cross-tenant-pool" ? 3 : 4);
