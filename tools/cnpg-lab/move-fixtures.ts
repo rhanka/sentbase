@@ -1,4 +1,5 @@
 // Platform and legacy DBA fixtures, separate from tenant-side move.ts.
+import { renderJobEgress, type SqlEgressPeer } from "@sentropic/sentbase-cloudnative/platform";
 import {
   buildPgHbaRules,
   finalHostReject,
@@ -11,7 +12,7 @@ import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { atomic, context, dir, disk, pins, preflight, run } from "./common.js";
 import { imageRef } from "./render.js";
-import { labKube, namespace, ops, reader, type Endpoint, type Kube } from "./move-endpoints.js";
+import { labKube, namespace, ops, reader, sites, type Endpoint, type Kube } from "./move-endpoints.js";
 
 const node = context + "-agent-0";
 const cnpg = "postgresql.cnpg.io/v1";
@@ -24,27 +25,38 @@ export interface ClientSession {
   upload(localFile: string, remoteFile: string): Promise<string>;
   download(remoteFile: string, localFile: string): Promise<string>;
 }
-export type WithClient = <T>(role: string, action: (session: ClientSession) => Promise<T>) => Promise<T>;
-export function renderMoveClient(name: string, role: string, image: string) {
+export type WithClient = <T>(role: string, action: (session: ClientSession) => Promise<T>, endpoints: readonly Endpoint[]) => Promise<T>;
+export function renderMoveClient(name: string, role: string, image: string, sqlPeers: readonly SqlEgressPeer[]) {
+  const labels = { "sentbase.io/task": name };
   const job = renderTenantJob({
     name,
     namespace,
     image,
+    labels,
     secretName: secret(role),
     command: ["sh", "-ec", "while [ ! -f done ]; do sleep 1; done"],
   });
   return {
-    ...job,
-    spec: {
-      ...job.spec,
-      activeDeadlineSeconds: 1800,
-      ttlSecondsAfterFinished: 60,
-      template: { spec: { ...job.spec.template.spec, nodeName: node } },
+    policy: renderJobEgress({ namespace, name, podSelector: labels, sqlPeers }),
+    job: {
+      ...job,
+      spec: {
+        ...job.spec,
+        activeDeadlineSeconds: 1800,
+        ttlSecondsAfterFinished: 60,
+        template: { ...job.spec.template, spec: { ...job.spec.template.spec, nodeName: node } },
+      },
     },
   };
 }
+export async function createMoveClient(kube: Kube, path: string, { policy, job }: ReturnType<typeof renderMoveClient>) {
+  for (const object of [policy, job]) {
+    await atomic(path, JSON.stringify(object));
+    await kube("create", "-f", path);
+  }
+}
 export function moveClients(kube: Kube, major: 16 | 17): WithClient {
-  return async (role, action) => {
+  return async (role, action, endpoints) => {
     const p = await pins();
     const image =
       major === 16
@@ -52,11 +64,16 @@ export function moveClients(kube: Kube, major: 16 | 17): WithClient {
         : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "17-standard-bookworm");
     const name = "move-client-" + randomUUID(),
       path = join(dir, name + ".json");
-    const job = renderMoveClient(name, role, image);
+    const sqlPeers = [...new Set(endpoints.map(e => e.host))].map<SqlEgressPeer>(host => {
+      if (!Object.values(sites).some(e => e.host === host)) throw Error("Unknown lab SQL endpoint");
+      const podSelector: Record<string, string> = host.startsWith("legacy-")
+        ? { app: host } : { "cnpg.io/cluster": host.replace(/-rw$/, "") };
+      return { namespace, podSelector };
+    });
+    const bundle = renderMoveClient(name, role, image, sqlPeers);
     await preflight();
-    await atomic(path, JSON.stringify(job));
     try {
-      await kube("create", "-f", path);
+      await createMoveClient(kube, path, bundle);
       await kube("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
       const pod = await kube(
         "get",
@@ -86,6 +103,7 @@ export function moveClients(kube: Kube, major: 16 | 17): WithClient {
     } finally {
       try {
         await kube("delete", "job", name, "--cascade=foreground", "--wait=true", "--ignore-not-found");
+        await kube("delete", "networkpolicy", bundle.policy.metadata.name, "--ignore-not-found");
       } finally {
         await rm(path, { force: true });
       }

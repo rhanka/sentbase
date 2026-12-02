@@ -193,19 +193,35 @@ export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgress
     },
   };
 }
+export type SqlEgressPeer =
+  | { namespace: string; podSelector: Record<string, string> }
+  | { approvedLegacyIPv4: string };
+
 export interface JobEgressInput {
   namespace: string;
   name: string;
   // Label selector of the move/dump Job pods. Must be non-empty: never namespace-wide.
   podSelector: Record<string, string>;
-  clusterName: string;
-  egress: ClusterEgressConfig;
+  // Supplied by the platform from the approved move endpoints.
+  sqlPeers: readonly SqlEgressPeer[];
+  egress?: ClusterEgressConfig;
 }
-export function renderJobEgress({ namespace, name, podSelector, clusterName, egress }: JobEgressInput) {
-  if (!dnsLabel.test(namespace) || !dnsLabel.test(name) || !dnsLabel.test(clusterName))
-    throw new Error("Expected named job egress, namespace and cluster");
+export function renderJobEgress({ namespace, name, podSelector, sqlPeers, egress }: JobEgressInput) {
+  if (!dnsLabel.test(namespace) || !dnsLabel.test(name))
+    throw new Error("Expected named job egress and namespace");
   if (!validLabels(podSelector)) throw new Error("Expected a non-empty job podSelector");
-  const { apiPort, dnsNamespace, s3CIDR } = egressInputs(egress);
+  if (!sqlPeers?.length) throw new Error("Expected approved SQL peers");
+  const to = sqlPeers.map(peer => {
+    if ("approvedLegacyIPv4" in peer) {
+      if (!isIPv4(peer.approvedLegacyIPv4) || peer.approvedLegacyIPv4 === "0.0.0.0")
+        throw new Error("Expected a verified legacy SQL IPv4 endpoint");
+      return { ipBlock: { cidr: peer.approvedLegacyIPv4 + "/32" } };
+    }
+    if (!dnsLabel.test(peer.namespace) || !validLabels(peer.podSelector))
+      throw new Error("Expected a namespace and non-empty SQL podSelector");
+    return { namespaceSelector: namespaceSelector(peer.namespace), podSelector: { matchLabels: { ...peer.podSelector } } };
+  });
+  const extra = egress && egressInputs(egress);
   return {
     apiVersion: "networking.k8s.io/v1",
     kind: "NetworkPolicy" as const,
@@ -214,16 +230,12 @@ export function renderJobEgress({ namespace, name, podSelector, clusterName, egr
       podSelector: { matchLabels: podSelector },
       policyTypes: ["Egress"],
       egress: [
-        dnsEgress(dnsNamespace),
-        apiEgress(egress.apiService, egress.apiEndpoint, apiPort),
-        {
-          to: [{ podSelector: { matchLabels: { "cnpg.io/cluster": clusterName } } }],
-          ports: tcp(5432),
-        },
-        {
-          to: [{ ipBlock: { cidr: s3CIDR } }],
-          ports: tcp(443),
-        },
+        dnsEgress(extra?.dnsNamespace ?? "kube-system"),
+        { to, ports: tcp(5432) },
+        ...(egress && extra ? [
+          apiEgress(egress.apiService, egress.apiEndpoint, extra.apiPort),
+          { to: [{ ipBlock: { cidr: extra.s3CIDR } }], ports: tcp(443) },
+        ] : []),
       ],
     },
   };
