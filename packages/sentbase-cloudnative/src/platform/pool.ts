@@ -21,6 +21,7 @@ export interface SignedRoutingReceipt {
 export interface PoolRevisions {
   cluster: UidAndVersion;
   networkPolicy: UidAndVersion;
+  clusterEgress: "absent" | UidAndVersion;
   scheduledBackup?: UidAndVersion;
 }
 
@@ -92,6 +93,8 @@ function deltaChanges(
   addedSlot: DatabaseSlot,
   revisions: PoolRevisions,
 ) {
+  if (revisions.clusterEgress !== "absent" && !validRevision(revisions.clusterEgress))
+    throw new Error("Pool update requires the observed cluster egress revision or absence");
   if (
     !validRevision(revisions.cluster) ||
     !validRevision(revisions.networkPolicy) ||
@@ -102,6 +105,7 @@ function deltaChanges(
   if (!addedDatabase) throw new Error("Missing rendered Database for added pool slot");
   const changes: ConditionalObjectChange[] = [
     { object: after.networkPolicy, expected: { ...revisions.networkPolicy } },
+    { object: after.clusterEgress, expected: revisions.clusterEgress === "absent" ? "absent" : { ...revisions.clusterEgress } },
     { object: after.cluster, expected: { ...revisions.cluster } },
     { object: addedDatabase, expected: "absent" },
     ...(after.scheduledBackup

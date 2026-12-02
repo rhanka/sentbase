@@ -537,10 +537,11 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   third.app = "dem-api";
   const revisions = {
     networkPolicy: { uid: "np-1", resourceVersion: "10" },
+    clusterEgress: { uid: "egress-1", resourceVersion: "9" },
     cluster: { uid: "cl-1", resourceVersion: "11" },
     scheduledBackup: { uid: "sb-1", resourceVersion: "12" },
   };
-  const merge = planMerge({
+  const mergeInput = {
     moveId: "merge-dem-01",
     request: third,
     existingRequests: [first, second],
@@ -557,14 +558,22 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
       owner: "dem",
       receiptDigest: "b".repeat(64),
     },
-    moveSource: { state: "external" },
-  });
+    moveSource: { state: "external" as const },
+  };
+  const merge = planMerge(mergeInput);
   expect(merge.changes.map((c) => [c.object.kind, c.expected])).toEqual([
     ["NetworkPolicy", revisions.networkPolicy],
+    ["NetworkPolicy", revisions.clusterEgress],
     ["Cluster", revisions.cluster],
     ["Database", "absent"],
     ["ScheduledBackup", revisions.scheduledBackup],
   ]);
+  expect(merge.changes[1]?.object).toEqual(merge.clusterEgress);
+  const legacy = planMerge({ ...mergeInput, revisions: { ...revisions, clusterEgress: "absent" } } as Parameters<typeof planMerge>[0]);
+  expect(legacy.changes[1]).toEqual({ object: legacy.clusterEgress, expected: "absent" });
+  expect(legacy.planDigest).not.toBe(merge.planDigest);
+  const { clusterEgress: _unobserved, ...unobserved } = revisions;
+  expect(() => planMerge({ ...mergeInput, revisions: unobserved } as Parameters<typeof planMerge>[0])).toThrow(/egress/i);
 
   // Partial-retry reconciliation on UidAndVersion pool delta changes (planMerge):
   const mergeSecrets = merge.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
@@ -573,6 +582,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   const clRef = { kind: "Cluster", namespace, name: merge.cluster.metadata.name };
   const sbRef = { kind: "ScheduledBackup", namespace, name: merge.scheduledBackup!.metadata.name };
   objects.set(key(npRef), { ...revisions.networkPolicy });
+  objects.set(key({ kind: "NetworkPolicy", ...merge.clusterEgress.metadata }), revisions.clusterEgress);
   objects.set(key(clRef), { ...revisions.cluster });
   objects.set(key(sbRef), { ...revisions.scheduledBackup });
   let mergeAttempt = 0;
@@ -614,11 +624,13 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   expect(firstMergeRun.outcome).toBe("partial");
   expect(firstMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
     ["NetworkPolicy", "applied"],
+    ["NetworkPolicy", "applied"],
     ["Cluster", "applied"],
   ]);
   const retryMergeRun = await service.applyTarget(merge, mergeContext);
   expect(retryMergeRun.outcome).toBe("applied");
   expect(retryMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
+    ["NetworkPolicy", "unchanged"],
     ["NetworkPolicy", "unchanged"],
     ["Cluster", "unchanged"],
     ["Database", "applied"],
@@ -640,6 +652,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
     revisions,
   });
   expect(replaced.targetMode).toBe("pool-slot");
+  expect(replaced.changes[1]).toEqual({ object: replaced.clusterEgress, expected: revisions.clusterEgress });
   expect(replaced.replacementSlot.request).toEqual(first);
   expect(replaced.replacementSlot.database).not.toBe(firstSlot.database);
   expect(replaced.replacementSlot.owner).not.toBe(firstSlot.owner);
