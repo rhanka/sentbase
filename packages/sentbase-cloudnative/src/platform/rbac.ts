@@ -8,6 +8,9 @@ export interface ActorRbacConfig {
   // Managed database namespaces. The ObjectStore rule is scoped per namespace to
   // its assigned (or recovery) store; logical-only namespaces get no store rule.
   policies: readonly NamespacePolicy[];
+  // Approved login, archive and recovery Secret intents from the active plans.
+  // Reapply the Role whenever the installer changes this set.
+  secretIntents: readonly { namespace: string; name: string }[];
 }
 
 function parseServiceAccount(username: unknown): { namespace: string; name: string } {
@@ -21,7 +24,6 @@ function parseServiceAccount(username: unknown): { namespace: string; name: stri
 }
 
 const crVerbs = ["get", "list", "watch", "create", "update", "patch", "delete"];
-const readVerbs = ["get", "list", "watch"];
 
 // Rendered objects k8s creates for the two VAP actors. Everything is namespaced:
 // no ClusterRole or ClusterRoleBinding beyond what CNPG itself requires. The
@@ -37,6 +39,13 @@ export function renderActorRbac(config: ActorRbacConfig) {
   const namespaces = [...new Set(config.policies.map((p) => p.namespace))].sort();
   if (!namespaces.length || !namespaces.every((n) => dnsLabel.test(n)))
     throw new Error("Expected managed database namespaces");
+  const secrets = new Map(namespaces.map(namespace => [namespace, new Set<string>()]));
+  for (const { namespace, name } of config.secretIntents) {
+    const approved = secrets.get(namespace);
+    if (!approved || name.length > 253 || !name.split(".").every(label => dnsLabel.test(label)))
+      throw new Error("Expected a named Secret in a managed namespace");
+    approved.add(name);
+  }
   const serviceAccounts = [gatekeeper, operator].filter(
     (sa, i, all) => all.findIndex((o) => o.namespace === sa.namespace && o.name === sa.name) === i,
   );
@@ -47,6 +56,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
     automountServiceAccountToken: false,
   }));
   for (const policy of config.policies) {
+    const secretNames = [...secrets.get(policy.namespace)!].sort();
     const store = policy.assignedStore ?? policy.recovery?.store;
     if (store !== undefined && !dnsLabel.test(store)) throw new Error("Expected a named assigned ObjectStore");
     const roles: Record<"gatekeeper" | "operator", object> = {
@@ -57,7 +67,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
         rules: [
           { apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] },
           { apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: [...crVerbs] },
-          { apiGroups: [""], resources: ["secrets"], verbs: [...readVerbs] },
+          ...(secretNames.length ? [{ apiGroups: [""], resources: ["secrets"], resourceNames: secretNames, verbs: ["get"] }] : []),
           {
             apiGroups: [""],
             resources: ["configmaps"],
