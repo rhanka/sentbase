@@ -6,7 +6,8 @@ import { retainStorageClasses } from "./storage.js";
 const group = "postgresql.cnpg.io";
 const apiVersion = "admissionregistration.k8s.io/v1";
 export interface AdmissionConfig {
-  actors: { gatekeeper: string; operator: string };
+  // The existing platform installer may bootstrap named parameters and stores after admission is enabled.
+  actors: { gatekeeper: string; operator: string; installer?: string };
   images: readonly ImagePin[];
   catalogs: readonly CatalogDefinition[];
   namespaces: readonly NamespacePolicy[];
@@ -22,6 +23,7 @@ export function renderAdmission(config: AdmissionConfig) {
   if (
     !actors.gatekeeper.trim() ||
     !actors.operator.trim() ||
+    (actors.installer !== undefined && (!actors.installer.trim() || [actors.gatekeeper, actors.operator].includes(actors.installer))) ||
     !dnsLabel.test(prefix) ||
     !config.catalogs.length ||
     new Set(config.catalogs.map((c) => c.name)).size !== config.catalogs.length ||
@@ -143,13 +145,12 @@ export function renderAdmission(config: AdmissionConfig) {
     ],
     validations: [
       check(
-        "request.userInfo.username in " +
+        "request.resource.group == '" + group + "' ? request.userInfo.username in " +
           JSON.stringify([actors.gatekeeper, actors.operator]) +
-          " && (request.resource.group == '" +
-          group +
-          "' || request.userInfo.username == " +
-          JSON.stringify(actors.gatekeeper) +
-          ")",
+          " : ((request.operation == 'UPDATE' && request.userInfo.username == " +
+          JSON.stringify(actors.gatekeeper) + ")" +
+          (actors.installer ? " || (request.operation == 'CREATE' && request.userInfo.username == " +
+            JSON.stringify(actors.installer) + ")" : "") + ")",
         "CNPG writer identity required",
       ),
       check(

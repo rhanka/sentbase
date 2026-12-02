@@ -71,7 +71,7 @@ it("renders the gatekeeper and operator ServiceAccounts parsed from the actor us
   expect(() => renderActorRbac({ ...config, actors: { ...actors, gatekeeper: "not-a-serviceaccount" } })).toThrow();
 });
 
-it("renders namespaced Roles and RoleBindings per managed namespace and nothing cluster-scoped", () => {
+it("renders namespaced Roles and RoleBindings with explicit CNPG resources and named non-create operations", () => {
   const { items } = rendered();
   for (const item of items) {
     expect(item.kind).not.toMatch(/ClusterRole/);
@@ -97,18 +97,20 @@ it("renders namespaced Roles and RoleBindings per managed namespace and nothing 
     expect.arrayContaining([
       expect.objectContaining({
         apiGroups: ["postgresql.cnpg.io"],
-        resources: ["*"],
-        verbs: expect.arrayContaining(["create", "update", "delete"]),
+        resources: ["clusters", "databases"],
+        verbs: ["get", "create", "update", "patch", "delete"],
       }),
       expect.objectContaining({
         apiGroups: [""],
         resources: ["configmaps"],
         resourceNames: ["sentbase-cnpg-policy"],
+        verbs: ["get", "update", "patch"],
       }),
       expect.objectContaining({
         apiGroups: ["barmancloud.cnpg.io"],
         resources: ["objectstores"],
         resourceNames: ["geo-store"],
+        verbs: ["get", "update", "patch"],
       }),
     ]),
   );
@@ -118,9 +120,16 @@ it("renders namespaced Roles and RoleBindings per managed namespace and nothing 
   );
   // The operator writes CNPG CRs only: no policy ConfigMap or ObjectStore writes.
   const operatorRules = role("geo-preprod", "operator").rules as Record<string, unknown>[];
-  expect(operatorRules).toContainEqual(
-    expect.objectContaining({ apiGroups: ["postgresql.cnpg.io"], resources: ["*"] }),
-  );
+  expect(operatorRules).toContainEqual({
+    apiGroups: ["postgresql.cnpg.io"],
+    resources: ["clusters/status", "databases/status", "backups/status", "scheduledbackups/status"],
+    verbs: ["update", "patch"],
+  });
+  const gatekeeperRules = role("geo-preprod", "gatekeeper").rules!;
+  expect(gatekeeperRules).toContainEqual({ apiGroups: [""], resources: ["pods"], verbs: ["list"] });
+  for (const rules of [gatekeeperRules, operatorRules]) {
+    expect(rules.some(rule => Array.isArray(rule.resources) && rule.resources.includes("*"))).toBe(false);
+  }
   expect(operatorRules).not.toContainEqual(expect.objectContaining({ resources: ["configmaps"] }));
   expect(operatorRules).not.toContainEqual(
     expect.objectContaining({ apiGroups: ["barmancloud.cnpg.io"] }),

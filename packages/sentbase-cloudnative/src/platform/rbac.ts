@@ -23,12 +23,14 @@ function parseServiceAccount(username: unknown): { namespace: string; name: stri
   return { namespace: match[1]!, name: match[2]! };
 }
 
-const crVerbs = ["get", "list", "watch", "create", "update", "patch", "delete"];
+const cnpgGroup = "postgresql.cnpg.io";
+const targetVerbs = ["get", "create", "update", "patch", "delete"];
+const namedVerbs = ["get", "update", "patch"];
+const operandResources = ["clusters", "databases", "backups", "scheduledbackups"];
 
 // Rendered objects k8s creates for the two VAP actors. Everything is namespaced:
 // no ClusterRole or ClusterRoleBinding beyond what CNPG itself requires. The
-// operator ServiceAccount (cnpg-manager in cnpg-system) already exists via the
-// CNPG release; server-side apply keeps re-applying it idempotent.
+// release's own permissions continue to cover its other controllers.
 export function renderActorRbac(config: ActorRbacConfig) {
   const prefix = config.namePrefix ?? "sentbase-cnpg";
   if (!dnsLabel.test(prefix)) throw new Error("Expected a DNS-label RBAC name prefix");
@@ -66,13 +68,15 @@ export function renderActorRbac(config: ActorRbacConfig) {
         metadata: { name: prefix + "-gatekeeper", namespace: policy.namespace },
         rules: [
           { apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] },
-          { apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: [...crVerbs] },
+          { apiGroups: [cnpgGroup], resources: ["clusters", "databases"], verbs: [...targetVerbs] },
+          { apiGroups: [cnpgGroup], resources: ["backups", "scheduledbackups"], verbs: [...targetVerbs, "list"] },
+          { apiGroups: [""], resources: ["pods"], verbs: ["list"] },
           ...(secretNames.length ? [{ apiGroups: [""], resources: ["secrets"], resourceNames: secretNames, verbs: ["get"] }] : []),
           {
             apiGroups: [""],
             resources: ["configmaps"],
             resourceNames: [prefix + "-policy"],
-            verbs: [...crVerbs],
+            verbs: [...namedVerbs],
           },
           ...(store
             ? [
@@ -80,7 +84,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
                   apiGroups: ["barmancloud.cnpg.io"],
                   resources: ["objectstores"],
                   resourceNames: [store],
-                  verbs: [...crVerbs],
+                  verbs: [...namedVerbs],
                 },
               ]
             : []),
@@ -90,7 +94,13 @@ export function renderActorRbac(config: ActorRbacConfig) {
         apiVersion: "rbac.authorization.k8s.io/v1",
         kind: "Role",
         metadata: { name: prefix + "-operator", namespace: policy.namespace },
-        rules: [{ apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: [...crVerbs] }],
+        rules: [
+          { apiGroups: [cnpgGroup], resources: [...operandResources], verbs: ["get", "list", "watch"] },
+          { apiGroups: [cnpgGroup], resources: [...operandResources], verbs: ["update", "patch"] },
+          { apiGroups: [cnpgGroup], resources: ["backups"], verbs: ["create", "delete"] },
+          { apiGroups: [cnpgGroup], resources: operandResources.map(resource => resource + "/status"), verbs: ["update", "patch"] },
+          { apiGroups: [cnpgGroup], resources: ["clusters/finalizers"], verbs: ["update"] },
+        ],
       },
     };
     const subjects = { gatekeeper, operator } as const;
