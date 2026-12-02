@@ -4,7 +4,7 @@ import { catalog, images, policy } from "./fixtures.js";
 import { evaluate } from "./cel.js";
 
 const params = policy().namespacePolicy;
-const actors = { gatekeeper: "control", operator: "operator" };
+const actors = { gatekeeper: "control", operator: "operator", installer: "platform-installer" };
 const rendered = renderAdmission({ actors, images, catalogs: [catalog], namespaces: [params] });
 const configMap = rendered.items.find((i) => i.kind === "ConfigMap")!;
 function spec(suffix: string) {
@@ -39,7 +39,7 @@ const source = { name: "original", plugin };
 const recovery = { source: source.name };
 
 it.each(["CREATE", "UPDATE", "DELETE"])(
-  "restricts the parameter and ObjectStore writer on %s",
+  "reserves parameter and ObjectStore creation for the installer and updates for the gatekeeper on %s",
   (operation) => {
     const writer = spec("writer");
     for (const [group, resource, name, protectedResource] of [
@@ -56,9 +56,13 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
       expect(evaluate(writer.matchConditions![0]!.expression, scope("tenant"))).toBe(protectedResource);
       if (protectedResource) {
         expect(evaluate(writer.validations[0]!.expression, scope("tenant"))).toBe(false);
-        expect(evaluate(writer.validations[0]!.expression, scope(actors.gatekeeper))).toBe(true);
+        expect(evaluate(writer.validations[0]!.expression, scope(actors.gatekeeper))).toBe(operation === "UPDATE");
+        expect(evaluate(writer.validations[0]!.expression, scope(actors.installer))).toBe(operation === "CREATE");
       }
     }
+    expect(evaluate(writer.validations[0]!.expression, {
+      request: { resource: { group: "postgresql.cnpg.io", resource: "clusters" }, operation, userInfo: { username: actors.installer } },
+    })).toBe(false);
   },
 );
 it("renders the selected backup credentials and checks the store name, prefix and server identity", () => {
