@@ -39,8 +39,7 @@ export function admission(p: Pins, stage: "warn" | "deny") {
     namePrefix: "cnpg-lab",
     images: p.images,
     catalogs: [definition("standard"), definition("postgis")],
-    // Same params as backupFixtures: the bundle ConfigMaps are identical to the
-    // applied fixtures, and writer/shape stay scoped to these two namespaces.
+    // Physical and recovery parameters match backupFixtures.
     namespaces: [
       {
         namespace: "lab-dedicated",
@@ -49,6 +48,12 @@ export function admission(p: Pins, stage: "warn" | "deny") {
         assignedStore: "tenant-a",
         assignedBackupPrefix: "s3://cnpg-lab/tenant-a",
         credentialSecret: "archive-auth",
+      },
+      {
+        namespace: "lab-pool",
+        maxInstances: 1,
+        maxStorage: "1Gi",
+        requirePhysicalBackup: false,
       },
       {
         namespace: "lab-recovery",
