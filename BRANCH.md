@@ -67,7 +67,7 @@ authentication are still pending, so this branch adds no secrets and no workflow
     not fixed here).
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
 - [ ] **Lot 2 — Pilot scope doc**
-  - [ ] `docs/security/CYBER-AUTOFIX-PILOT.md` (≤ 60 lines): ecosystems, detection, one PR per run,
+  - [x] `docs/security/CYBER-AUTOFIX-PILOT.md` (≤ 60 lines): ecosystems, detection, one PR per run,
     CI gates, owner GO, zero Python, licence gate D-A, open owner decisions, owners.
 - [ ] **Lot N — Final validation**
   - [ ] Gates: `make lint`, `make test`, `make scope-check`,
