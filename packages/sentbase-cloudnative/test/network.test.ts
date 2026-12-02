@@ -12,7 +12,9 @@ import { policy, quota, request } from "./fixtures.js";
 const egress: ClusterEgressConfig = {
   apiService: "10.2.0.1",
   apiEndpoint: "10.3.0.1",
+  apiPort: 8443,
   s3CIDR: "10.10.0.0/24",
+  approvedS3CIDRs: ["10.10.0.0/24"],
 };
 function target() {
   return plan(request(), { ...policy(), egress }, quota()).target;
@@ -31,7 +33,7 @@ it("renders a pod-scoped cluster egress with DNS, API, replication and the assig
   const dumped = JSON.stringify(policy);
   expect(dumped).not.toContain("0.0.0.0/0");
   const rules = policy.spec.egress as Record<string, unknown>[];
-  expect(rules).toHaveLength(4);
+  expect(rules).toHaveLength(5);
   // DNS via kube-dns.
   expect(rules[0]).toMatchObject({
     to: [
@@ -45,21 +47,25 @@ it("renders a pod-scoped cluster egress with DNS, API, replication and the assig
       { protocol: "TCP", port: 53 },
     ],
   });
-  // Kubernetes API: Service ClusterIP 443 AND endpoint 6443, both as render inputs.
-  expect(rules[1]).toMatchObject({
-    to: [{ ipBlock: { cidr: "10.2.0.1/32" } }, { ipBlock: { cidr: "10.3.0.1/32" } }],
-    ports: [{ protocol: "TCP", port: 443 }, { protocol: "TCP", port: 6443 }],
-  });
+  expect(rules.slice(1, 3)).toEqual([
+    { to: [{ ipBlock: { cidr: "10.2.0.1/32" } }], ports: [{ protocol: "TCP", port: 443 }] },
+    { to: [{ ipBlock: { cidr: "10.3.0.1/32" } }], ports: [{ protocol: "TCP", port: 8443 }] },
+  ]);
   // Intra-cluster replication.
-  expect(rules[2]).toMatchObject({
+  expect(rules[3]).toMatchObject({
     to: [{ podSelector: { matchLabels: { "cnpg.io/cluster": expect.any(String) } } }],
     ports: [{ protocol: "TCP", port: 5432 }, { protocol: "TCP", port: 8000 }],
   });
   // Assigned S3 endpoint only.
-  expect(rules[3]).toMatchObject({
+  expect(rules[4]).toMatchObject({
     to: [{ ipBlock: { cidr: "10.10.0.0/24" } }],
     ports: [{ protocol: "TCP", port: 443 }],
   });
+});
+
+it("refuses a valid S3 CIDR absent from the platform approval list", () => {
+  expect(() => renderClusterEgress(target(), { ...egress, s3CIDR: "10.20.0.0/24" })).toThrow(/approved S3/i);
+  expect(() => renderClusterEgress(target(), { ...egress, s3CIDR: "0.0.0.0/1" })).toThrow(/approved S3/i);
 });
 
 it("fails closed when S3 or API inputs are missing or open", () => {
@@ -108,6 +114,10 @@ it("renders a pod-scoped job egress for move/dump jobs without a namespace-wide 
     ports: [{ protocol: "TCP", port: 5432 }],
   }]);
   expect(dumped).not.toContain("0.0.0.0/0");
+  expect(job.spec.egress.slice(2, 4)).toEqual([
+    { to: [{ ipBlock: { cidr: "10.2.0.1/32" } }], ports: [{ protocol: "TCP", port: 443 }] },
+    { to: [{ ipBlock: { cidr: "10.3.0.1/32" } }], ports: [{ protocol: "TCP", port: 8443 }] },
+  ]);
   expect(() =>
     renderJobEgress({ namespace: "geo-preprod", name: "x", podSelector: {}, sqlPeers: [], egress }),
   ).toThrow(/podSelector/);
