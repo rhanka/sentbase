@@ -9,6 +9,7 @@ const actors = {
 const config = {
   actors,
   namePrefix: "sentbase-cnpg",
+  secretIntents: ["archive-auth", "app-geo", "app-geo-ro", "app-geo-ops"].map(name => ({ name, namespace: "geo-preprod" })),
   policies: [
     { ...policy().namespacePolicy, namespace: "geo-preprod" },
     {
@@ -36,6 +37,19 @@ it("allows the gatekeeper to verify NetworkPolicies without writing them", () =>
   const role = rendered().items.find(i => i.kind === "Role" && i.metadata.name.endsWith("-gatekeeper"))!;
   expect(role.rules?.filter(rule => rule.apiGroups instanceof Array && rule.apiGroups.includes("networking.k8s.io")))
     .toEqual([{ apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] }]);
+});
+it("authorizes named archive and login Secret GETs and denies unrelated or collection reads", () => {
+  const role = rendered().items.find(i => i.kind === "Role" && i.metadata.namespace === "geo-preprod" &&
+    i.metadata.name.endsWith("-gatekeeper"))!;
+  expect(role.rules?.filter(rule => Array.isArray(rule.resources) && rule.resources.includes("secrets"))).toEqual([{
+    apiGroups: [""], resources: ["secrets"], verbs: ["get"],
+    resourceNames: ["app-geo", "app-geo-ops", "app-geo-ro", "archive-auth"],
+  }]);
+  const updated = renderActorRbac({ ...config, secretIntents: [{ name: "replacement", namespace: "pg-shared-nonprod" }] })
+    .items as RbacItem[];
+  const secretGrants = updated.flatMap(i => (i.rules ?? []).filter(rule =>
+    Array.isArray(rule.resources) && rule.resources.includes("secrets")).map(rule => [i.metadata.namespace, rule.resourceNames]));
+  expect(secretGrants).toEqual([["pg-shared-nonprod", ["replacement"]]]);
 });
 
 it("renders the gatekeeper and operator ServiceAccounts parsed from the actor usernames", () => {
