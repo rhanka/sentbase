@@ -67,17 +67,18 @@ npm-install: toolchain ## Build: add or bump a Node dependency in Docker (NPM_LI
 npm-audit: npm-ci ## Check: npm audit of the locked dependency graph (fails on high or critical)
 	$(TOOLCHAIN_RUN) $(NPM) audit --audit-level=high
 
-# cargo-audit is pinned and installed into the CARGO_HOME cache under tmp/ only when
-# missing, so repeated runs do not reinstall it.
+# cargo-audit is installed fresh on every run (exact version, --locked) inside a throwaway container.
+# Nothing from the checkout is executed: only Cargo.lock is mounted, read-only, and the binary, the
+# registry cache and the RustSec database live in the container's /tmp, discarded with --rm.
 CARGO_AUDIT_VERSION := 0.23.0
-CARGO_AUDIT_STAMP := tmp/toolchain/cargo-audit-$(CARGO_AUDIT_VERSION).stamp
 
 .PHONY: cargo-audit
 cargo-audit: toolchain ## Check: RustSec audit of Cargo.lock (fails on vulnerabilities)
-	@if [ ! -x tmp/toolchain/target/cargo/bin/cargo-audit ] || [ ! -f $(CARGO_AUDIT_STAMP) ]; then \
-	  $(TOOLCHAIN_RUN) $(CARGO) install --locked cargo-audit --version $(CARGO_AUDIT_VERSION) && touch $(CARGO_AUDIT_STAMP); \
-	fi
-	$(TOOLCHAIN_RUN) $(CARGO) audit
+	docker run --rm --init --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+	  -v "$(WORKTREE)/Cargo.lock:/audit/Cargo.lock:ro" -w /tmp $(TOOLCHAIN_IMAGE) \
+	  sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; \
+	    cargo install --quiet --locked --root /tmp/audit cargo-audit --version $(CARGO_AUDIT_VERSION); \
+	    exec /tmp/audit/bin/cargo-audit audit --file /audit/Cargo.lock --db /tmp/advisory-db'
 
 .PHONY: cargo-update
 cargo-update: toolchain ## Build: update locked Cargo dependencies in Docker (CRATES="-p pkg --precise x.y.z")
