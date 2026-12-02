@@ -43,6 +43,8 @@ export interface SafeObservation extends UidAndVersion {
   // An explicit null records a missing map. An omitted field was not observed.
   annotations?: Readonly<Record<string, string>> | null;
   labels?: Readonly<Record<string, string>>;
+  // For NetworkPolicy observations, project the complete live spec for verification.
+  networkPolicySpec?: object;
   managedRoles?: readonly { name: string; connectionLimit?: number }[];
   instances?: number;
   enablePDB?: boolean;

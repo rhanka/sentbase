@@ -51,6 +51,7 @@ function memoryKube() {
   });
   const service = createGatekeeperService({ kubeRead, kubeWrite: { apply, patch, delete: remove } });
   const plan = service.plan(request(), policy(), quota());
+  installPolicies(plan, observations);
   const expectedSecrets = plan.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
   for (const secret of expectedSecrets) objects.set(key(secret), version);
   const context: TargetExecutionContext = {
@@ -59,6 +60,33 @@ function memoryKube() {
   };
   return { service, plan, objects, observations, kubeRead, secretMetadata, apply, patch, remove, context };
 }
+function installPolicies(plan: ReturnType<typeof memoryKube>["plan"], observations: Map<string, SafeObservation>) {
+  for (const { object, expected } of plan.changes) {
+    if (object.kind !== "NetworkPolicy") continue;
+    const ref = { kind: object.kind, ...object.metadata };
+    observations.set(key(ref), {
+      ref, uid: expected === "absent" ? version.uid : expected.uid,
+      resourceVersion: "20", conditions: [], networkPolicySpec: object.spec,
+    });
+  }
+}
+it.each(["missing", "drift", "ready"])("verifies installer-owned NetworkPolicies before provisioning (%s)", async mode => {
+  const { service, plan, context, observations, apply } = memoryKube();
+  observations.clear();
+  for (const object of [plan.networkPolicy, plan.clusterEgress]) {
+    if (mode === "missing" && object === plan.clusterEgress) continue;
+    const ref = { kind: object.kind, ...object.metadata };
+    observations.set(key(ref), {
+      ref, ...version, conditions: [],
+      networkPolicySpec: mode === "drift" ? {} : object.spec,
+    });
+  }
+  const result = await service.applyTarget(plan, context);
+  expect(result.outcome).toBe(mode === "ready" ? "applied" : "refused");
+  expect(apply.mock.calls.map(([{ object }]) => object.kind)).toEqual(
+    mode === "ready" ? ["Cluster", "Database", "ScheduledBackup"] : [],
+  );
+});
 it("validates and plans offline, then checks named Secret revisions before the first conditional write", async () => {
   const { service, plan, context, secretMetadata, apply } = memoryKube();
   expect(service.validate(request()).ok).toBe(true);
@@ -68,7 +96,7 @@ it("validates and plans offline, then checks named Secret revisions before the f
   expect(result).toMatchObject({ outcome: "applied", operationId: context.operationId, stepId: "apply-target", planDigest: plan.planDigest });
   expect(secretMetadata.mock.calls.map(([ref]) => ref)).toEqual(context.expectedSecrets.map(({ kind, namespace, name }) => ({ kind, namespace, name })));
   expect(secretMetadata.mock.invocationCallOrder.at(-1)!).toBeLessThan(apply.mock.invocationCallOrder[0]!);
-  const stamped = plan.changes.map((c) => ({
+  const stamped = plan.changes.filter(c => c.object.kind !== "NetworkPolicy").map((c) => ({
     ...c,
     object: {
       ...c.object,
@@ -80,8 +108,8 @@ it("validates and plans offline, then checks named Secret revisions before the f
     },
   }));
   expect(apply.mock.calls.map(([change]) => change)).toEqual(stamped);
-  expect(result.writes?.map(w => w.ref.kind)).toEqual(["NetworkPolicy", "Cluster", "Database", "ScheduledBackup"]);
-  expect(result.metadataHashes).toHaveLength(plan.changes.length);
+  expect(result.writes?.map(w => w.ref.kind)).toEqual(["Cluster", "Database", "ScheduledBackup"]);
+  expect(result.metadataHashes).toHaveLength(stamped.length);
   expect(result.metadataHashes.every(s => /^[a-f0-9]{64}$/.test(s))).toBe(true);
   expect((await service.applyTarget(plan, context)).outcome).toBe("refused");
 });
@@ -93,7 +121,7 @@ it("reconciles a partial apply on retry when already-created objects match the o
     const ref = { kind: object.kind, namespace: object.metadata.namespace, name: object.metadata.name };
     const id = key(ref);
     if (expected !== "absent" || objects.has(id)) throw new ConditionalWriteConflict();
-    if (callCount === 3) throw new Error("transient kube API timeout");
+    if (callCount === 2) throw new Error("transient kube API timeout");
     const created = { uid: "uid-" + object.metadata.name, resourceVersion: "1" };
     objects.set(id, created);
     observations.set(id, {
@@ -107,20 +135,19 @@ it("reconciles a partial apply on retry when already-created objects match the o
   });
   const first = await service.applyTarget(plan, context);
   expect(first.outcome).toBe("partial");
-  expect(first.writes?.map((w) => w.ref.kind)).toEqual(["NetworkPolicy", "Cluster"]);
+  expect(first.writes?.map((w) => w.ref.kind)).toEqual(["Cluster"]);
   const retry = await service.applyTarget(plan, context);
   expect(retry.outcome).toBe("applied");
   expect(retry.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
-    ["NetworkPolicy", "unchanged"],
     ["Cluster", "unchanged"],
     ["Database", "applied"],
     ["ScheduledBackup", "applied"],
   ]);
   // A foreign object without the matching plan-digest annotation is refused.
   const firstRef = {
-    kind: plan.changes[0]!.object.kind,
-    namespace: plan.changes[0]!.object.metadata.namespace,
-    name: plan.changes[0]!.object.metadata.name,
+    kind: plan.cluster.kind,
+    namespace: plan.cluster.metadata.namespace,
+    name: plan.cluster.metadata.name,
   };
   observations.set(key(firstRef), {
     ...observations.get(key(firstRef))!,
@@ -285,7 +312,8 @@ it.each(["scratch", "retire"])("orphan-deletes only approved revisions in depend
   expect((await service.applyLifecycle(action, { ...op, planDigest: "unapproved" })).outcome).toBe("refused");
   expect(remove).not.toHaveBeenCalled();
   expect((await service.applyLifecycle(action, op)).outcome).toBe("applied");
-  expect(remove.mock.calls.map(([s]) => s)).toEqual([schedule, backup, db, cluster, netpol].map(t => ({ ...t, propagationPolicy: "Orphan" })));
+  expect(remove.mock.calls.map(([s]) => s)).toEqual([schedule, backup, db, cluster].map(t => ({ ...t, propagationPolicy: "Orphan" })));
+  expect(objects.has(key(netpol.ref))).toBe(true);
   expect(objects.has(key(pvc.ref))).toBe(true);
   expect((await service.applyLifecycle(action, op)).outcome).toBe("refused");
 });
@@ -573,7 +601,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   expect(legacy.changes[1]).toEqual({ object: legacy.clusterEgress, expected: "absent" });
   expect(legacy.planDigest).not.toBe(merge.planDigest);
   const { clusterEgress: _unobserved, ...unobserved } = revisions;
-  expect(() => planMerge({ ...mergeInput, revisions: unobserved } as Parameters<typeof planMerge>[0])).toThrow(/egress/i);
+  expect(() => planMerge({ ...mergeInput, revisions: unobserved } as unknown as Parameters<typeof planMerge>[0])).toThrow(/egress/i);
 
   // Partial-retry reconciliation on UidAndVersion pool delta changes (planMerge):
   const mergeSecrets = merge.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
@@ -581,8 +609,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   const npRef = { kind: "NetworkPolicy", namespace, name: merge.networkPolicy.metadata.name };
   const clRef = { kind: "Cluster", namespace, name: merge.cluster.metadata.name };
   const sbRef = { kind: "ScheduledBackup", namespace, name: merge.scheduledBackup!.metadata.name };
-  objects.set(key(npRef), { ...revisions.networkPolicy });
-  objects.set(key({ kind: "NetworkPolicy", ...merge.clusterEgress.metadata }), revisions.clusterEgress);
+  installPolicies(merge, observations);
   objects.set(key(clRef), { ...revisions.cluster });
   objects.set(key(sbRef), { ...revisions.scheduledBackup });
   let mergeAttempt = 0;
@@ -623,15 +650,11 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   const firstMergeRun = await service.applyTarget(merge, mergeContext);
   expect(firstMergeRun.outcome).toBe("partial");
   expect(firstMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
-    ["NetworkPolicy", "applied"],
-    ["NetworkPolicy", "applied"],
     ["Cluster", "applied"],
   ]);
   const retryMergeRun = await service.applyTarget(merge, mergeContext);
   expect(retryMergeRun.outcome).toBe("applied");
   expect(retryMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
-    ["NetworkPolicy", "unchanged"],
-    ["NetworkPolicy", "unchanged"],
     ["Cluster", "unchanged"],
     ["Database", "applied"],
     ["ScheduledBackup", "applied"],

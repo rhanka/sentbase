@@ -32,6 +32,12 @@ function rendered() {
   return { items: renderActorRbac(config).items as unknown as RbacItem[] };
 }
 
+it("allows the gatekeeper to verify NetworkPolicies without writing them", () => {
+  const role = rendered().items.find(i => i.kind === "Role" && i.metadata.name.endsWith("-gatekeeper"))!;
+  expect(role.rules?.filter(rule => rule.apiGroups instanceof Array && rule.apiGroups.includes("networking.k8s.io")))
+    .toEqual([{ apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] }]);
+});
+
 it("renders the gatekeeper and operator ServiceAccounts parsed from the actor usernames", () => {
   const sas = rendered().items.filter((i) => i.kind === "ServiceAccount");
   expect(sas).toEqual([

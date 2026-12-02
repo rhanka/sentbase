@@ -243,6 +243,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   if (!policy.egress) throw new Error("Managed targets require platform egress inputs");
   const clusterEgress = renderClusterEgress(target, policy.egress);
   const scheduledBackup = target.assignedStore ? renderScheduledBackup(target) : undefined;
+  // The installer applies NetworkPolicies with these preconditions before gatekeeper execution.
   const changes: ConditionalObjectChange[] = [networkPolicy, clusterEgress, cluster, ...databases, ...(scheduledBackup ? [scheduledBackup] : [])].map((object) => ({
     object,
     expected: "absent",

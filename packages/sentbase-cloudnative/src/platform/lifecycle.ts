@@ -52,6 +52,7 @@ function teardown(action: string, { cluster, approvedObjects }: TeardownTarget, 
   const seen = new Set<string>();
   let includesCluster = false;
   const steps: LifecycleChange[] = [];
+  // The installer deletes the policies after the gatekeeper completes teardown.
   const order = ["ScheduledBackup", "Backup", "Database", "Cluster", "NetworkPolicy"];
   for (const { ref, expected } of [...approvedObjects].sort((a, b) =>
     order.indexOf(a.ref.kind) - order.indexOf(b.ref.kind) || a.ref.name.localeCompare(b.ref.name))) {
