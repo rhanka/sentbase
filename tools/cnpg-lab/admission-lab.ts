@@ -34,6 +34,8 @@ export interface AdmissionCase {
   id:
     | "valid-gatekeeper-write"
     | "tenant-direct-write"
+    | "pool-tenant-direct-write"
+    | "pool-physical-backup"
     | "gatekeeper-bad-shape"
     | "tenant-policy-configmap-edit"
     | "tenant-objectstore-edit"
@@ -105,6 +107,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     metadata: { ...validCluster.metadata, name: "bad-shape-probe" },
     spec: { ...validCluster.spec, enableSuperuserAccess: true, instances: 2 },
   };
+  const { plugins: _physical, ...logicalSpec } = validCluster.spec;
   const policyConfigMap = {
     apiVersion: "v1",
     kind: "ConfigMap",
@@ -234,6 +237,33 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       expectAllow: false,
       expectedPolicy: "cnpg-lab-writer",
       expectedMessage: "CNPG writer identity required",
+    },
+    {
+      id: "pool-tenant-direct-write",
+      description: "Tenant direct write to the logical-only pool denied",
+      actor: "tenant",
+      verb: "apply",
+      namespace: "lab-pool",
+      object: { apiVersion, kind: "Cluster", metadata: { name: "pool-tenant-probe", namespace: "lab-pool" }, spec: logicalSpec },
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-writer",
+      expectedMessage: "CNPG writer identity required",
+    },
+    {
+      id: "pool-physical-backup",
+      description: "Physical backup in the logical-only pool denied",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace: "lab-pool",
+      object: {
+        apiVersion,
+        kind: "Backup",
+        metadata: { name: "pool-backup-probe", namespace: "lab-pool" },
+        spec: { cluster: { name: "pool-tenant-probe" }, method: "plugin", pluginConfiguration: { name: pluginName } },
+      },
+      expectAllow: false,
+      expectedPolicy: "cnpg-lab-shape",
+      expectedMessage: "Physical backups require the assigned cluster archive backend",
     },
     {
       id: "gatekeeper-bad-shape",
@@ -399,7 +429,8 @@ export async function runAdmissionMatrix(versions: Pins, deps: AdmissionLabRunne
   return summary;
 }
 
-function labRbacManifests() {
+const exerciseRole = "cnpg-lab-admission-exercise";
+export function labRbacManifests() {
   const namespaces = ["lab-control", "lab-dedicated", "lab-recovery", "lab-pool", "lab-moves", "cnpg-system"];
   const items: object[] = namespaces.map((name) => ({
     apiVersion: "v1",
@@ -413,30 +444,31 @@ function labRbacManifests() {
   ] as const) {
     items.push({ apiVersion: "v1", kind: "ServiceAccount", metadata: { name, namespace } });
   }
-  items.push(
-    {
-      apiVersion: "rbac.authorization.k8s.io/v1",
-      kind: "ClusterRole",
-      metadata: { name: "cnpg-lab-admission-exercise" },
-      rules: [
-        { apiGroups: ["postgresql.cnpg.io"], resources: ["*"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
-        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
-        { apiGroups: ["batch"], resources: ["jobs", "cronjobs"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
-        { apiGroups: [""], resources: ["configmaps"], verbs: ["create", "update", "patch", "delete", "get", "list"] },
-      ],
-    },
-    {
-      apiVersion: "rbac.authorization.k8s.io/v1",
-      kind: "ClusterRoleBinding",
-      metadata: { name: "cnpg-lab-admission-exercise" },
-      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "cnpg-lab-admission-exercise" },
-      subjects: [
-        { kind: "ServiceAccount", name: "gatekeeper", namespace: "lab-control" },
-        { kind: "ServiceAccount", name: "tenant", namespace: "lab-control" },
-        { kind: "ServiceAccount", name: "cnpg-manager", namespace: "cnpg-system" },
-      ],
-    },
-  );
+  const applyRule = (group: string, resource: string, existingName?: string) => ({
+    apiGroups: [group], resources: [resource],
+    ...(existingName ? { resourceNames: [existingName], verbs: ["get", "patch"] } : { verbs: ["get", "create", "patch"] }),
+  });
+  const cluster = applyRule("postgresql.cnpg.io", "clusters");
+  const job = applyRule("batch", "jobs");
+  for (const [namespace, actor, rules] of [
+    ["lab-dedicated", "gatekeeper", [cluster]],
+    ["lab-dedicated", "tenant", [cluster, job,
+      applyRule("", "configmaps", "cnpg-lab-policy"), applyRule("barmancloud.cnpg.io", "objectstores", "tenant-a")]],
+    ["lab-dedicated", "operator", [job]],
+    ["lab-pool", "tenant", [cluster]],
+    ["lab-pool", "gatekeeper", [applyRule("postgresql.cnpg.io", "backups")]],
+    ["lab-recovery", "gatekeeper", [cluster]],
+  ] as const) {
+    const name = exerciseRole + "-" + actor;
+    const apiGroup = "rbac.authorization.k8s.io";
+    const [, , subjectNamespace, subjectName] = actors[actor].split(":");
+    const metadata = { namespace, name };
+    items.push(
+      { apiVersion: apiGroup + "/v1", kind: "Role", metadata, rules },
+      { apiVersion: apiGroup + "/v1", kind: "RoleBinding", metadata, roleRef: { apiGroup, kind: "Role", name },
+        subjects: [{ kind: "ServiceAccount", namespace: subjectNamespace, name: subjectName }] },
+    );
+  }
   return items;
 }
 
@@ -469,6 +501,7 @@ async function main() {
     await installReleases(target, false);
   }
   await cleanupAdmissionPolicies(target);
+  await runLabKubectl(target, ["delete", "clusterrolebinding,clusterrole", exerciseRole, "--ignore-not-found"]);
   const scratch = await mkdtemp(join(dir, "admission-lab-"));
   async function applyList(items: readonly object[]) {
     const path = join(scratch, "apply.json");
@@ -482,12 +515,6 @@ async function main() {
       catalog(versions, "standard"),
       catalog(versions, "postgis"),
       ...backupFixtures(versions, "10.43.0.9").items,
-      {
-        apiVersion: "v1",
-        kind: "ConfigMap",
-        metadata: { name: "cnpg-lab-policy", namespace: "lab-pool" },
-        data: { maxInstances: "1", maxStorage: "1Gi", requirePhysicalBackup: "false" },
-      },
     ]);
     const baseRaw = await readFile(config, "utf8");
     const actorConfigs: Record<ActorKey, string> = {
@@ -507,7 +534,8 @@ async function main() {
 
     await runAdmissionMatrix(versions, {
       async applyStage(stage, bundle) {
-        await applyList(bundle.items);
+        if (stage === "warn") await applyList(bundle.items.filter(item => item.kind === "ConfigMap"));
+        await applyList(bundle.items.filter(item => item.kind !== "ConfigMap"));
         await sleep(2000);
         console.log("Installed admission stage", stage);
       },

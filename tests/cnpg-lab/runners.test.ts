@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expect, it } from "vitest";
 import { admission } from "../../tools/cnpg-lab/admission.js";
+import * as admissionLab from "../../tools/cnpg-lab/admission-lab.js";
 import {
   admissionCases,
   buildActorKubeconfig,
@@ -44,12 +45,14 @@ it("builds a guard-validated token kubeconfig for lab admission actors without -
   expect(() => buildActorKubeconfig("{}", config + "-gatekeeper", "token")).toThrow();
 });
 
-it("runs the 10-case admission matrix across Warn+Audit then Deny and writes a JSON receipt per case", async () => {
+it("runs both admission stages including denied tenant writes and physical backups in the logical pool", async () => {
   const versions = await pins();
   const cases = admissionCases(versions);
   expect(cases.map((c) => c.id)).toEqual([
     "valid-gatekeeper-write",
     "tenant-direct-write",
+    "pool-tenant-direct-write",
+    "pool-physical-backup",
     "gatekeeper-bad-shape",
     "tenant-policy-configmap-edit",
     "tenant-objectstore-edit",
@@ -59,6 +62,13 @@ it("runs the 10-case admission matrix across Warn+Audit then Deny and writes a J
     "job-unapproved-digest",
     "operator-reconciliation",
   ]);
+  expect(cases.find(c => c.id === "pool-tenant-direct-write")).toMatchObject({
+    actor: "tenant", namespace: "lab-pool", expectAllow: false, expectedPolicy: "cnpg-lab-writer",
+  });
+  expect(cases.find(c => c.id === "pool-physical-backup")).toMatchObject({
+    actor: "gatekeeper", namespace: "lab-pool", expectAllow: false,
+    object: { kind: "Backup" }, expectedPolicy: "cnpg-lab-shape",
+  });
   const recoveryCase = cases.find((c) => c.id === "recovery-servername-source");
   expect(recoveryCase).toMatchObject({
     description: "Recovery serverName equal to source accepted",
@@ -114,9 +124,9 @@ it("runs the 10-case admission matrix across Warn+Audit then Deny and writes a J
     },
   });
   expect(appliedStages).toEqual(["warn", "deny"]);
-  expect(summary.totalCases).toBe(20);
-  expect(summary.passedCases).toBe(20);
-  expect(written.size).toBe(21); // 10 warn + 10 deny + 1 summary
+  expect(summary.totalCases).toBe(24);
+  expect(summary.passedCases).toBe(24);
+  expect(written.size).toBe(25);
   for (const c of cases) {
     const warnReceipt = written.get(`admission-warn-${c.id}.json`);
     const denyReceipt = written.get(`admission-deny-${c.id}.json`);
@@ -146,7 +156,7 @@ it("scopes the lab writer/shape bindings to the lab database namespaces with the
               {
                 key: "kubernetes.io/metadata.name",
                 operator: "In",
-                values: ["lab-dedicated", "lab-recovery"],
+                values: ["lab-dedicated", "lab-pool", "lab-recovery"],
               },
             ],
           },
@@ -158,6 +168,22 @@ it("scopes the lab writer/shape bindings to the lab database namespaces with the
   const storage = shape?.spec.validations.find((v: { message: string }) => v.message.includes("Retain"))?.expression ?? "";
   expect(storage).toContain("lab-local");
   expect(storage).not.toContain("block-standard");
+  expect(items).toContainEqual(expect.objectContaining({
+    kind: "ConfigMap", metadata: { name: "cnpg-lab-policy", namespace: "lab-pool" },
+    data: expect.objectContaining({ requirePhysicalBackup: "false" }),
+  }));
+});
+it("scopes admission exercise permissions to the actor and namespace used by each case", () => {
+  const items = admissionLab.labRbacManifests() as {
+    kind: string; metadata: { name: string; namespace?: string }; subjects?: { name: string }[];
+    rules?: { resources: string[]; verbs: string[] }[];
+  }[];
+  expect(items.some(i => i.kind.startsWith("ClusterRole"))).toBe(false);
+  const tenantBindings = items.filter(i => i.subjects?.some(s => s.name === "tenant"));
+  expect(tenantBindings.map(i => i.metadata.namespace).sort()).toEqual(["lab-dedicated", "lab-pool"]);
+  const poolGatekeeper = items.find(i => i.kind === "Role" && i.metadata.namespace === "lab-pool" &&
+    i.metadata.name.endsWith("-gatekeeper"));
+  expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["backups"]);
 });
 it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recovery, and records rotation receipts", async () => {
   const versions = await pins();
