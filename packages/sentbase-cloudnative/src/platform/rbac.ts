@@ -1,8 +1,9 @@
 import { dnsLabel } from "../contracts/request.js";
-import type { NamespacePolicy } from "./backup.js";
+import { namespaceParameters, type NamespacePolicy } from "./backup.js";
 
 export interface ActorRbacConfig {
-  actors: { gatekeeper: string; operator: string };
+  // The optional installer is an existing account managed by the platform.
+  actors: { gatekeeper: string; operator: string; installer?: string };
   // Prefix shared with the admission bundle (<prefix>-policy ConfigMap, <prefix>-writer VAP).
   namePrefix?: string;
   // Managed database namespaces. The ObjectStore rule is scoped per namespace to
@@ -36,8 +37,9 @@ export function renderActorRbac(config: ActorRbacConfig) {
   if (!dnsLabel.test(prefix)) throw new Error("Expected a DNS-label RBAC name prefix");
   const gatekeeper = parseServiceAccount(config.actors.gatekeeper);
   const operator = parseServiceAccount(config.actors.operator);
-  if (config.actors.gatekeeper === config.actors.operator)
-    throw new Error("Expected distinct gatekeeper and operator identities");
+  const installer = config.actors.installer === undefined ? undefined : parseServiceAccount(config.actors.installer);
+  const identities = Object.values(config.actors).filter(identity => identity !== undefined);
+  if (new Set(identities).size !== identities.length) throw new Error("Expected distinct actor identities");
   const namespaces = [...new Set(config.policies.map((p) => p.namespace))].sort();
   if (!namespaces.length || !namespaces.every((n) => dnsLabel.test(n)))
     throw new Error("Expected managed database namespaces");
@@ -59,9 +61,16 @@ export function renderActorRbac(config: ActorRbacConfig) {
   }));
   for (const policy of config.policies) {
     const secretNames = [...secrets.get(policy.namespace)!].sort();
-    const store = policy.assignedStore ?? policy.recovery?.store;
-    if (store !== undefined && !dnsLabel.test(store)) throw new Error("Expected a named assigned ObjectStore");
-    const roles: Record<"gatekeeper" | "operator", object> = {
+    const store = namespaceParameters(policy).assignedStore;
+    const installerRules = [
+      { apiGroups: [""], resources: ["configmaps"], verbs: ["create"] },
+      { apiGroups: [""], resources: ["configmaps"], resourceNames: [prefix + "-policy"], verbs: ["delete"] },
+      ...(store ? [
+        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], verbs: ["create"] },
+        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: [store], verbs: ["delete"] },
+      ] : []),
+    ];
+    const roles = {
       gatekeeper: {
         apiVersion: "rbac.authorization.k8s.io/v1",
         kind: "Role",
@@ -102,15 +111,23 @@ export function renderActorRbac(config: ActorRbacConfig) {
           { apiGroups: [cnpgGroup], resources: ["clusters/finalizers"], verbs: ["update"] },
         ],
       },
+      installer: {
+        apiVersion: "rbac.authorization.k8s.io/v1",
+        kind: "Role",
+        metadata: { name: prefix + "-installer", namespace: policy.namespace },
+        rules: installerRules,
+      },
     };
-    const subjects = { gatekeeper, operator } as const;
-    for (const actor of ["gatekeeper", "operator"] as const) {
+    const subjects = { gatekeeper, operator, installer };
+    for (const actor of ["gatekeeper", "operator", "installer"] as const) {
+      const subject = subjects[actor];
+      if (!subject) continue;
       items.push(roles[actor]);
       items.push({
         apiVersion: "rbac.authorization.k8s.io/v1",
         kind: "RoleBinding",
         metadata: { name: prefix + "-" + actor, namespace: policy.namespace },
-        subjects: [{ kind: "ServiceAccount", name: subjects[actor].name, namespace: subjects[actor].namespace }],
+        subjects: [{ kind: "ServiceAccount", ...subject }],
         roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: prefix + "-" + actor },
       });
     }
