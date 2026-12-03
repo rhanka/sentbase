@@ -29,6 +29,8 @@ import { withDefaultConfigStamp } from "./k3d.js";
 export type ActorKey = keyof typeof actors;
 export type AdmissionStage = "warn" | "deny";
 
+const exerciseActors = { ...actors, operator: "system:serviceaccount:lab-control:admission-operator" };
+
 export interface AdmissionCase {
   id:
     | "valid-gatekeeper-write"
@@ -398,7 +400,7 @@ export function evaluateCaseOutcome(
   return {
     caseId: testCase.id,
     stage,
-    actor: actors[testCase.actor],
+    actor: exerciseActors[testCase.actor],
     resource: {
       kind: testCase.object.kind,
       namespace: testCase.namespace,
@@ -424,7 +426,7 @@ export async function runAdmissionMatrix(versions: Pins, deps: AdmissionLabRunne
   const cases = admissionCases(versions);
   const receipts: AdmissionCaseReceipt[] = [];
   for (const stage of ["warn", "deny"] as const) {
-    const bundle = admission(versions, stage);
+    const bundle = admission(versions, stage, exerciseActors.operator);
     await deps.applyStage(stage, bundle);
     for (const testCase of cases) {
       const { status, stderr } = await deps.executeCase(testCase, stage);
@@ -452,11 +454,8 @@ export function labRbacManifests() {
     kind: "Namespace",
     metadata: { name, labels: { "kubernetes.io/metadata.name": name } },
   }));
-  for (const [namespace, name] of [
-    ["lab-control", "gatekeeper"],
-    ["lab-control", "tenant"],
-    ["cnpg-system", "cnpg-manager"],
-  ] as const) {
+  for (const identity of Object.values(exerciseActors)) {
+    const [, , namespace, name] = identity.split(":");
     items.push({ apiVersion: "v1", kind: "ServiceAccount", metadata: { name, namespace } });
   }
   const applyRule = (group: string, resource: string, existingName?: string) => ({
@@ -477,7 +476,7 @@ export function labRbacManifests() {
   ] as const) {
     const name = exerciseRole + "-" + actor;
     const apiGroup = "rbac.authorization.k8s.io";
-    const [, , subjectNamespace, subjectName] = actors[actor].split(":");
+    const [, , subjectNamespace, subjectName] = exerciseActors[actor].split(":");
     const metadata = { namespace, name };
     items.push(
       { apiVersion: apiGroup + "/v1", kind: "Role", metadata, rules },
@@ -488,7 +487,42 @@ export function labRbacManifests() {
   return items;
 }
 
-const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images"] as const;
+const dryRunGuard = "cnpg-lab-exercise-dry-run";
+const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images", dryRunGuard] as const;
+
+export async function installAdmissionExerciseRbac(apply: (items: readonly object[]) => Promise<void>) {
+  const apiVersion = "admissionregistration.k8s.io/v1";
+  const metadata = { name: dryRunGuard };
+  await apply([
+    {
+      apiVersion, kind: "ValidatingAdmissionPolicy", metadata,
+      spec: {
+        failurePolicy: "Fail",
+        matchConstraints: {
+          resourceRules: ([
+            ["postgresql.cnpg.io", ["clusters", "backups"]],
+            ["", ["configmaps"]],
+            ["barmancloud.cnpg.io", ["objectstores"]],
+            ["batch", ["jobs"]],
+          ] as const).map(([group, resources]) => ({
+            apiGroups: [group], apiVersions: ["*"], resources, scope: "Namespaced",
+            operations: ["CREATE", "UPDATE", "DELETE"],
+          })),
+        },
+        matchConditions: [
+          { name: "exercise-identity", expression: "request.userInfo.username in " + JSON.stringify(Object.values(exerciseActors)) },
+          { name: "exercise-namespace", expression: "request.namespace in " + JSON.stringify(exerciseNamespaces) },
+        ],
+        validations: [{ expression: "request.dryRun == true", message: "Admission exercise mutations require dry-run" }],
+      },
+    },
+    {
+      apiVersion, kind: "ValidatingAdmissionPolicyBinding", metadata,
+      spec: { policyName: dryRunGuard, validationActions: ["Deny"] },
+    },
+  ]);
+  await apply(labRbacManifests());
+}
 
 export async function withAdmissionExercise(kube: (...args: string[]) => Promise<string>, exercise: () => Promise<void>) {
   const names = Object.keys(actors).map(actor => exerciseRole + "-" + actor);
@@ -531,8 +565,8 @@ async function main() {
     } catch {
       await installReleases(target, false);
     }
+    await installAdmissionExerciseRbac(applyList);
     await applyList([
-      ...labRbacManifests(),
       catalog(versions, "standard"),
       catalog(versions, "postgis"),
       ...backupFixtures(versions, "10.43.0.9").items,
@@ -543,12 +577,9 @@ async function main() {
       tenant: join(scratch, "kubeconfig-tenant"),
       operator: join(scratch, "kubeconfig-operator"),
     };
-    for (const [actor, ns, sa] of [
-      ["gatekeeper", "lab-control", "gatekeeper"],
-      ["tenant", "lab-control", "tenant"],
-      ["operator", "cnpg-system", "cnpg-manager"],
-    ] as const) {
-      const token = (await runLabKubectl(target, ["create", "token", sa, "-n", ns])).trim();
+    for (const actor of Object.keys(actorConfigs) as ActorKey[]) {
+      const [, , ns, sa] = exerciseActors[actor].split(":");
+      const token = (await runLabKubectl(target, ["create", "token", sa!, "-n", ns!])).trim();
       const yaml = buildActorKubeconfig(baseRaw, actorConfigs[actor], token);
       await atomic(actorConfigs[actor], yaml);
     }

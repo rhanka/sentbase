@@ -32,7 +32,7 @@ function definition(flavor: "standard" | "postgis"): CatalogDefinition {
 export function catalog(p: Pins, flavor: "standard" | "postgis" = "standard") {
   return renderCatalog(definition(flavor), p.images);
 }
-export function admission(p: Pins, stage: "warn" | "deny") {
+export function admission(p: Pins, stage: "warn" | "deny", operatorProbe?: string) {
   if (stage !== "warn" && stage !== "deny") throw new Error("Expected warn or deny");
   return renderAdmission({
     actors,
@@ -67,6 +67,7 @@ export function admission(p: Pins, stage: "warn" | "deny") {
     ],
     storageClasses: ["lab-local"],
     managedJobNamespaces: ["lab-dedicated", "lab-recovery", "lab-pool", "lab-moves", admissionJobsNamespace],
+    ...(operatorProbe ? { jobImageProbe: { username: operatorProbe, namespace: admissionJobsNamespace } } : {}),
     imageScope: "lab",
   });
 }

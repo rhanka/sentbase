@@ -14,6 +14,7 @@ export interface AdmissionConfig {
   // poc-ca Retain allow-list enforced on every Cluster storageClass.
   storageClasses?: readonly string[];
   managedJobNamespaces?: readonly string[];
+  jobImageProbe?: { username: string; namespace: string };
   imageScope?: "lab";
   stage?: "warn" | "deny";
   namePrefix?: string;
@@ -330,13 +331,18 @@ export function renderAdmission(config: AdmissionConfig) {
     databaseRules,
   );
   const names = jobNames;
+  const probe = config.jobImageProbe;
+  if (probe && (config.imageScope !== "lab" || !probe.username.trim() || !names.includes(probe.namespace)))
+    throw new Error("Expected a Job image probe in a managed lab namespace");
   const digests = approvedJobDigests(config.images, config.imageScope ?? "platform");
   const operatorDigests = approvedJobDigests(config.images, config.imageScope ?? "platform", "operator")
     .filter(d => !digests.includes(d));
   const endsIn = (list: string[]) => JSON.stringify(list) + ".exists(d, c.image.endsWith('@' + d))";
+  const operatorJob = "(request.userInfo.username == " + JSON.stringify(actors.operator) +
+    (probe ? " || (request.dryRun == true && request.namespace == " + JSON.stringify(probe.namespace) +
+      " && request.userInfo.username == " + JSON.stringify(probe.username) + ")" : "") + ")";
   const pinned = "has(c.image) && c.image.matches('^[^@[:space:]]+@sha256:[a-f0-9]{64}$') && " +
-    "(" + endsIn(digests) + " || (request.userInfo.username == " + JSON.stringify(actors.operator) +
-    " && " + endsIn(operatorDigests) + "))";
+    "(" + endsIn(digests) + " || (" + operatorJob + " && " + endsIn(operatorDigests) + "))";
   const jobs = policy(prefix + "-job-images", {
     matchConstraints: {
       resourceRules: jobRules,
