@@ -1,5 +1,5 @@
 import { digest } from "../contracts/outcome.js";
-import type { ConditionalObjectChange } from "../contracts/ports.js";
+import type { ConditionalObjectChange, NamedRef, UidAndVersion } from "../contracts/ports.js";
 
 // Bump when approvals rendered under older isolation rules must be replanned.
 export const isolationPolicyVersion = "cnpg-isolation-v2";
@@ -16,8 +16,22 @@ export function isolationPolicyNames(cluster: string, scratch: boolean) {
 export function policyPodLabels(spec: object | undefined): Record<string, string> | undefined {
   const selector = (spec as { podSelector?: { matchLabels?: Record<string, string> } } | undefined)?.podSelector;
   const labels = selector?.matchLabels;
-  if (labels && Object.keys(labels).length && Object.values(labels).every(value => typeof value === "string") &&
+  if (labels && !Array.isArray(labels) && Object.keys(labels).length && Object.values(labels).every(value => typeof value === "string") &&
       digest(selector) === digest({ matchLabels: labels })) return labels;
+}
+
+export interface InstalledPolicy extends UidAndVersion {
+  ref: NamedRef & { kind: "NetworkPolicy" };
+  podLabels: Record<string, string>;
+}
+
+export function matchesPolicyInventory(cluster: NamedRef, scratch: boolean, policies: readonly InstalledPolicy[]) {
+  const names = isolationPolicyNames(cluster.name, scratch);
+  return names.length === policies.length && names.every((name, index) => policies.some(policy =>
+    policy.ref.kind === "NetworkPolicy" && policy.ref.namespace === cluster.namespace && policy.ref.name === name &&
+    policy.uid && policy.resourceVersion &&
+    policyPodLabels({ podSelector: { matchLabels: policy.podLabels } }) &&
+    (index === 2 || digest(policy.podLabels) === digest({ "cnpg.io/cluster": cluster.name }))));
 }
 
 export function hasClusterIsolation(changes: readonly ConditionalObjectChange[], scratch = false) {
