@@ -1,5 +1,6 @@
 import { retainedSlotLogins, type LoginPair } from "../contracts/hba.js";
 import { digest, isDigest } from "../contracts/outcome.js";
+import { targetPlanDigest } from "./isolation.js";
 import type { ConditionalObjectChange, UidAndVersion } from "../contracts/ports.js";
 import { quantityBytes } from "../contracts/quantities.js";
 import { dnsLabel, type DatabaseRequestV1 } from "../contracts/request.js";
@@ -115,7 +116,7 @@ function deltaChanges(
   return {
     addedDatabase,
     changes,
-    planDigest: digest([after.requestDigest, after.policyDigest, changes, after.secretIntents]),
+    planDigest: targetPlanDigest(after.requestDigest, after.policyDigest, changes, after.secretIntents),
   };
 }
 

@@ -64,3 +64,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 
 ## Astra second re-review
 - [x] F1 · Verify the approved plan and all policy scopes before the installer writes.
+- [x] F4 · Bind the current isolation-policy version into approvals and refuse obsolete plans at both ports.
