@@ -67,3 +67,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] F2 · Require complete installed policy inventory and selector-level quiescence for teardown.
 - [x] F4 · Bind the current isolation-policy version into approvals and refuse obsolete plans at both ports.
 - [x] F6 · Constrain installer ConfigMap creation to the assigned name and allow named store cleanup reads.
+- [x] F7 · Bootstrap a confirmed-absent CNPG namespace from the verified release before cert-manager probes.
