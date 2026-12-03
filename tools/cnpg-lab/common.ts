@@ -150,7 +150,8 @@ function redactArgs(binary: string, args: readonly string[]): string {
   }
   return redactLabOutput(kept.join(" "));
 }
-export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {}) {
+export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {},
+  classifyError?: (stderr: string) => Error | undefined) {
   try {
     const r = await promisify(execFile)(binary, args, {
       env: { ...childEnv, ...overrides },
@@ -160,7 +161,9 @@ export async function run(binary: string, args: string[], overrides: { K3D_IMAGE
     return r.stdout.trim();
   } catch (e) {
     // Child errors can include credentials (especially kubeconfig get).
-    const err = e as NodeJS.ErrnoException & { stderr?: string };
+    const err = e as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+    const classified = typeof err.code === "number" && !err.killed ? classifyError?.(err.stderr ?? "") : undefined;
+    if (classified) throw classified;
     if (
       binary === "docker" &&
       args[0] === "image" &&

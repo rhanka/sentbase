@@ -19,25 +19,68 @@ import {
 import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
 
 type CertManagerState = { state: "absent" | "ready" } | { state: "partial"; reason: string };
+const releaseNamespace = "cnpg-system";
+const validator = "webhook.cert-manager.io";
+const certApiVersion = "cert-manager.io/v1";
+type CertProbeKind = "Issuer" | "Certificate";
+type CertProbeResult = "accepted" | "cert-manager-denied";
+interface CertProbe {
+  apiVersion: typeof certApiVersion;
+  kind: CertProbeKind;
+  metadata: { name: string; namespace: string };
+  spec: object;
+}
+interface LabelSelector {
+  matchLabels?: Record<string, string>;
+  matchExpressions?: { key: string; operator: string; values?: string[] }[];
+}
 interface Webhook {
   name: string;
   failurePolicy?: string;
   clientConfig?: { service?: { name: string; namespace: string } };
-  rules?: { apiGroups: string[]; apiVersions: string[]; operations: string[]; resources: string[] }[];
+  rules?: { apiGroups: string[]; apiVersions: string[]; operations: string[]; resources: string[]; scope?: string }[];
+  namespaceSelector?: LabelSelector;
+  objectSelector?: LabelSelector;
+  matchConditions?: object[];
+}
+
+function selectsNamespace(selector: LabelSelector | undefined, labels: Record<string, string>) {
+  return Object.entries(selector?.matchLabels ?? {}).every(([key, value]) => labels[key] === value) &&
+    (selector?.matchExpressions ?? []).every(({ key, operator, values }) => {
+      const hasLabel = Object.hasOwn(labels, key);
+      switch (operator) {
+        case "In": return hasLabel && values?.includes(labels[key]!);
+        case "NotIn": return values !== undefined && (!hasLabel || !values.includes(labels[key]!));
+        case "Exists": return hasLabel;
+        case "DoesNotExist": return !hasLabel;
+        default: return false;
+      }
+    });
+}
+
+export function isCertManagerDenial(kind: CertProbeKind, stderr: string) {
+  const expected = kind === "Issuer" ? "may not specify more than one issuer type" : "must be greater than renewBefore";
+  return stderr.split("\n").some(line => line.includes(`admission webhook "${validator}" denied the request:`) &&
+    line.includes(expected));
 }
 
 export async function probeCertManager(
-  kube: (...args: string[]) => Promise<string>, dryRun: () => Promise<unknown>,
+  kube: (...args: string[]) => Promise<string>, dryRun: (object: CertProbe) => Promise<CertProbeResult>,
 ): Promise<CertManagerState> {
-  const crds = await kube("get", "crd", "-o", "name");
-  const configs: { items: { webhooks?: Webhook[] }[] } = JSON.parse(
-    await kube("get", "validatingwebhookconfigurations", "-o", "json"),
-  );
-  const webhooks = configs.items.flatMap(config => config.webhooks ?? [])
-    .filter(webhook => webhook.name === "webhook.cert-manager.io");
+  const partial = (reason: string): CertManagerState => ({ state: "partial", reason });
+  let crds: string;
+  let webhooks: Webhook[];
+  try {
+    crds = await kube("get", "crd", "-o", "name");
+    const configs: { items: { webhooks?: Webhook[] }[] } = JSON.parse(
+      await kube("get", "validatingwebhookconfigurations", "-o", "json"),
+    );
+    webhooks = configs.items.flatMap(config => config.webhooks ?? []).filter(webhook => webhook.name === validator);
+  } catch {
+    return partial("cert-manager installation discovery failed");
+  }
   if (!webhooks.length && !crds.split("\n").some(line => /\.cert-manager\.io$/.test(line.trim())))
     return { state: "absent" };
-  const partial = (reason: string): CertManagerState => ({ state: "partial", reason });
   const resources = ["certificates", "issuers"];
   try {
     const api: { resources: { name: string; namespaced: boolean }[] } = JSON.parse(
@@ -48,16 +91,28 @@ export async function probeCertManager(
   } catch {
     return partial("Certificate and Issuer API discovery failed");
   }
+  let labels: Record<string, string>;
+  try {
+    const result = JSON.parse(await kube("get", "namespace", releaseNamespace, "-o", "json"));
+    labels = result.metadata.labels;
+    if (labels["kubernetes.io/metadata.name"] !== releaseNamespace) return partial("Release namespace identity is unknown");
+  } catch {
+    return partial("Cannot verify cert-manager validation in the release namespace");
+  }
   const matches = (entries: string[], value: string) => entries.includes(value) || entries.includes("*");
   const webhook = webhooks.find(w => {
     const service = w.clientConfig?.service;
     return service?.name && service.namespace && (w.failurePolicy ?? "Fail") === "Fail" &&
+      selectsNamespace(w.namespaceSelector, labels) &&
+      !Object.keys(w.objectSelector?.matchLabels ?? {}).length && !w.objectSelector?.matchExpressions?.length &&
+      !w.matchConditions?.length &&
       resources.every(resource => w.rules?.some(rule =>
+        (!rule.scope || rule.scope === "*" || rule.scope === "Namespaced") &&
         matches(rule.apiGroups, "cert-manager.io") && matches(rule.apiVersions, "v1") &&
         matches(rule.operations, "CREATE") && (matches(rule.resources, resource) || rule.resources.includes("*/*"))));
   });
   const service = webhook?.clientConfig?.service;
-  if (!service) return partial("cert-manager validating webhook is missing or does not enforce both APIs");
+  if (!service) return partial("cert-manager validating webhook applicability in the release namespace is unconfirmed");
   try {
     const slices: { items: { endpoints?: { conditions?: { ready?: boolean } }[] }[] } = JSON.parse(
       await kube("get", "endpointslices", "-n", service.namespace, "-l", "kubernetes.io/service-name=" + service.name, "-o", "json"),
@@ -68,7 +123,30 @@ export async function probeCertManager(
     return partial("cert-manager webhook endpoint discovery failed");
   }
   try {
-    await dryRun();
+    const deployments: { items: { metadata: { generation?: number }; status?: {
+      observedGeneration?: number; availableReplicas?: number; conditions?: { type: string; status: string }[];
+    } }[] } = JSON.parse(await kube("get", "deployments", "-n", service.namespace, "-l",
+      "app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller", "-o", "json"));
+    if (!deployments.items.some(({ metadata, status }) => metadata.generation !== undefined &&
+      status?.observedGeneration === metadata.generation && (status.availableReplicas ?? 0) > 0 &&
+      status.conditions?.some(c => c.type === "Available" && c.status === "True")))
+      return partial("cert-manager controller is unavailable");
+  } catch {
+    return partial("cert-manager controller discovery failed");
+  }
+  try {
+    const name = "cnpg-cert-check-" + randomUUID();
+    const metadata = { name, namespace: releaseNamespace };
+    const issuer = { apiVersion: certApiVersion, kind: "Issuer", metadata, spec: { selfSigned: {} } } as const;
+    const certificate = { apiVersion: certApiVersion, kind: "Certificate", metadata, spec: {
+      dnsNames: ["cnpg-cert-check.invalid"], secretName: name, issuerRef: { name },
+    } } as const;
+    if (await dryRun(issuer) !== "accepted" || await dryRun(certificate) !== "accepted")
+      return partial("cert-manager dry-run denied valid release-namespace probes");
+    // Both specs pass schema decoding but violate a cert-manager webhook validation.
+    if (await dryRun({ ...issuer, spec: { ...issuer.spec, ca: { secretName: name } } }) !== "cert-manager-denied" ||
+        await dryRun({ ...certificate, spec: { ...certificate.spec, duration: "1h", renewBefore: "2h" } }) !== "cert-manager-denied")
+      return partial("cert-manager webhook validation was not observed for both dry-runs");
   } catch {
     return partial("cert-manager webhook server-side dry-run failed");
   }
@@ -124,27 +202,34 @@ export async function installReleases(target: string[], operatorOnly = false) {
     await kube("apply", "--server-side", "-f", path);
   }
   try {
-    const certManager = await probeCertManager(kube, async () => {
-      const name = "cnpg-cert-check-" + randomUUID();
-      const metadata = { name, namespace: "default" };
-      const apiVersion = "cert-manager.io/v1";
+    const certManager = await probeCertManager(kube, async object => {
       const path = join(scratch, "cert-manager-probe.json");
-      await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "List", items: [
-        { apiVersion, kind: "Issuer", metadata, spec: { selfSigned: {} } },
-        { apiVersion, kind: "Certificate", metadata, spec: {
-          dnsNames: ["cnpg-cert-check.invalid"], secretName: name, issuerRef: { name },
-        } },
-      ] }));
-      await kube("create", "--dry-run=server", "-f", path);
+      await atomic(path, JSON.stringify(object));
+      await preflight();
+      const denied = new Error("cert-manager validation observed");
+      try {
+        await runLabKubectl(target, ["create", "--dry-run=server", "-f", path],
+          stderr => isCertManagerDenial(object.kind, stderr) ? denied : undefined);
+        return "accepted";
+      } catch (error) {
+        if (error === denied) return "cert-manager-denied";
+        throw error;
+      }
     });
     const { assets, skippedCertManager } = selectInstallAssets(versions, { operatorOnly, certManager });
     if (skippedCertManager)
-      console.log("Skipping pinned cert-manager release: Certificate and Issuer APIs and webhook are ready");
+      console.log("Skipping pinned cert-manager release: controller and validation are ready in", releaseNamespace);
     const releases = [];
     for (const asset of assets) {
       const bytes = await download(asset.url);
       if (hash(bytes) !== asset.sha256) throw new Error("Manifest checksum mismatch for " + asset.version);
-      releases.push(prepareRelease(versions, bytes.toString(), asset === versions.plugin));
+      const plugin = asset === versions.plugin;
+      const objects = prepareRelease(versions, bytes.toString(), plugin);
+      if (plugin && !["Issuer", "Certificate"].every(kind => {
+        const resources = objects.filter(object => object.kind === kind && object.apiVersion === certApiVersion);
+        return resources.length && resources.every(object => object.metadata.namespace === releaseNamespace);
+      })) throw new Error("Plugin certificate resources must use the verified release namespace");
+      releases.push(objects);
     }
     for (const objects of releases) {
       const deployments = objects.filter((o) => o.kind === "Deployment");
