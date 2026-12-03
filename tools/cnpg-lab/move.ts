@@ -18,7 +18,7 @@ import {
 } from "@sentropic/sentbase-cloudnative/tenant";
 import { atomic, dir, exclusive, fail } from "./common.js";
 import { labKube, sites, sqlHost, reader, type Endpoint } from "./move-endpoints.js";
-import { moveClients, type ClientSession, type WithClient } from "./move-fixtures.js";
+import { moveClients, withMoveTenant, type ClientSession, type WithClient } from "./move-fixtures.js";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
@@ -349,7 +349,7 @@ export class TenantMove {
   }
 }
 
-// Tenant-only CLI for a provisioned fixture. The conductor owns the CNPG fence and the initial route.
+// The lab installer owns the client isolation, CNPG fence and initial route.
 async function main() {
   const [operation, scenario, ...flags] = process.argv.slice(2);
   const plans = {
@@ -362,7 +362,11 @@ async function main() {
   if (!scenario || !Object.hasOwn(plans, scenario))
     throw Error("Expected alpine, gis, split, merge or rollback");
   const [major, from, to] = plans[scenario as keyof typeof plans];
-  const tenant = new TenantMove(moveClients(labKube(flags), major));
+  const installer = labKube(flags);
+  await withMoveTenant(flags, installer, kube => runTenantMove(new TenantMove(moveClients(installer, kube, major)), operation, from, to));
+}
+
+async function runTenantMove(tenant: TenantMove, operation: string | undefined, from: Endpoint, to: Endpoint) {
   switch (operation) {
     case "precheck":
       await tenant.precheck(from);

@@ -12,7 +12,7 @@ async function main() {
   const [action, ...args] = process.argv.slice(2);
   const f = fixtures(args);
   const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(action ?? "") ? 16 : 17;
-  const t = new TenantMove(moveClients(f.kube, major));
+  const t = new TenantMove(moveClients(f.kube, f.kube, major));
   const record = (key: string, value: unknown) =>
     atomic(join(dir, "move-" + key + ".json"), JSON.stringify(value, null, 2));
   async function seed(e: Endpoint) {

@@ -1,5 +1,5 @@
 // Platform and legacy DBA fixtures, separate from tenant-side move.ts.
-import { renderJobEgress, type SqlEgressPeer } from "@sentropic/sentbase-cloudnative/platform";
+import { guardKubectlCommand, renderJobEgress, type SqlEgressPeer } from "@sentropic/sentbase-cloudnative/platform";
 import {
   buildPgHbaRules,
   finalHostReject,
@@ -11,7 +11,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
-import { atomic, context, dir, disk, pins, preflight, run } from "./common.js";
+import { buildActorKubeconfig } from "./admission-lab.js";
+import { atomic, config, context, dir, disk, pins, preflight, run } from "./common.js";
+import { explicitTarget, readGuard } from "./guard.js";
+import { liveIdentity } from "./identity.js";
 import { imageRef } from "./render.js";
 import { labKube, namespace, ops, reader, sharedNamespace, sites, type Endpoint, type Kube } from "./move-endpoints.js";
 
@@ -21,6 +24,25 @@ const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro", owner
 const accounts = [...["atlas", "carto", "moving", "merging"].flatMap(rolesFor), "sibling", "legacy_admin"];
 const secret = (role: string) => role.replaceAll("_", "-");
 const meta = (name: string, targetNamespace = namespace) => ({ name, namespace: targetNamespace });
+const moveTenant = "cnpg-lab-move-tenant";
+
+export async function withMoveTenant(flags: string[], installer: Kube, action: (tenant: Kube) => Promise<void>) {
+  const target = explicitTarget(flags);
+  const scratch = await mkdtemp(join(dir, "move-tenant-"));
+  try {
+    await readGuard(target);
+    const path = join(scratch, "kubeconfig");
+    const token = await installer("create", "token", moveTenant);
+    await atomic(path, buildActorKubeconfig(await readFile(config, "utf8"), path, token));
+    await action(async (...args) => {
+      guardKubectlCommand(args);
+      await liveIdentity();
+      return run("kubectl", ["--kubeconfig", path, "--context", context, "-n", namespace, ...args]);
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 export interface ClientSession {
   exec: Kube;
   upload(localFile: string, remoteFile: string): Promise<string>;
@@ -50,13 +72,7 @@ export function renderMoveClient(name: string, role: string, image: string, sqlP
     },
   };
 }
-export async function createMoveClient(kube: Kube, path: string, { policy, job }: ReturnType<typeof renderMoveClient>) {
-  for (const object of [policy, job]) {
-    await atomic(path, JSON.stringify(object));
-    await kube("create", "-f", path);
-  }
-}
-export function moveClients(kube: Kube, major: 16 | 17, artifactDirectory = dir): WithClient {
+export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artifactDirectory = dir): WithClient {
   return async (role, action, endpoints) => {
     const p = await pins();
     const image =
@@ -75,42 +91,50 @@ export function moveClients(kube: Kube, major: 16 | 17, artifactDirectory = dir)
     const bundle = renderMoveClient(name, role, image, sqlPeers);
     await preflight();
     try {
-      await createMoveClient(kube, path, bundle);
-      await kube("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
-      const pod = await kube(
-        "get",
-        "pods",
-        "-l",
-        "job-name=" + name,
-        "-o",
-        "jsonpath={.items[0].metadata.name}",
-      );
-      if (!pod.startsWith(name + "-")) throw Error("Missing move client pod");
-      const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
-      await exec(
-        "sh",
-        "-ec",
-        'test "$(stat -c %u:%a "$PGPASSFILE")" = "$(id -u):600" && test "$(stat -c %a .)" = 700',
-      );
+      await atomic(path, JSON.stringify(bundle.policy));
+      const receipt = JSON.parse(await installer("create", "-f", path, "-o", "json"));
+      const { uid, resourceVersion } = receipt.metadata ?? {};
+      if (receipt.kind !== "NetworkPolicy" || receipt.metadata?.name !== bundle.policy.metadata.name ||
+          receipt.metadata.namespace !== namespace || !uid || !resourceVersion || receipt.metadata.deletionTimestamp ||
+          !isDeepStrictEqual(receipt.spec, bundle.policy.spec)) throw Error("Invalid move egress policy receipt");
       try {
-        return await action({
-          exec,
-          upload: (local, remote) => kube("cp", "-c", "client", "--no-preserve", local, pod + ":" + remote),
-          download: (remote, local) => kube("cp", "-c", "client", pod + ":" + remote, local),
-        });
+        await atomic(path, JSON.stringify(bundle.job));
+        await tenant("create", "-f", path);
+        return await runMoveClient(tenant, name, action);
       } finally {
-        await exec("touch", tenantWork + "/done");
-        await kube("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
+        await installer("delete", "job", name, "--cascade=foreground", "--wait=true", "--ignore-not-found");
+        if (await installer("get", "pods", "-l", "sentbase.io/task=" + name, "-o", "name"))
+          throw Error("Move client pods remain; retaining egress policy");
+        await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion } }));
+        await installer("delete", "--raw", "/apis/networking.k8s.io/v1/namespaces/" + namespace +
+          "/networkpolicies/" + bundle.policy.metadata.name, "-f", path);
       }
     } finally {
-      try {
-        await kube("delete", "job", name, "--cascade=foreground", "--wait=true", "--ignore-not-found");
-        await kube("delete", "networkpolicy", bundle.policy.metadata.name, "--ignore-not-found");
-      } finally {
-        await rm(path, { force: true });
-      }
+      await rm(path, { force: true });
     }
   };
+}
+
+async function runMoveClient<T>(kube: Kube, name: string, action: (session: ClientSession) => Promise<T>): Promise<T> {
+  await kube("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
+  const pod = await kube("get", "pods", "-l", "job-name=" + name, "-o", "jsonpath={.items[0].metadata.name}");
+  if (!pod.startsWith(name + "-")) throw Error("Missing move client pod");
+  const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
+  await exec(
+    "sh",
+    "-ec",
+    'test "$(stat -c %u:%a "$PGPASSFILE")" = "$(id -u):600" && test "$(stat -c %a .)" = 700',
+  );
+  try {
+    return await action({
+      exec,
+      upload: (local, remote) => kube("cp", "-c", "client", "--no-preserve", local, pod + ":" + remote),
+      download: (remote, local) => kube("cp", "-c", "client", pod + ":" + remote, local),
+    });
+  } finally {
+    await exec("touch", tenantWork + "/done");
+    await kube("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
+  }
 }
 export function fixtures(args: string[]) {
   const kube = labKube(args);
@@ -126,6 +150,17 @@ export function fixtures(args: string[]) {
   async function init() {
     await kube("create", "namespace", namespace);
     await kube("create", "namespace", sharedNamespace);
+    const apiVersion = "rbac.authorization.k8s.io/v1", metadata = meta(moveTenant);
+    await apply({ apiVersion: "v1", kind: "ServiceAccount", metadata });
+    await apply({ apiVersion, kind: "Role", metadata, rules: [
+      { apiGroups: ["batch"], resources: ["jobs"], verbs: ["create", "get", "list", "watch"] },
+      { apiGroups: [""], resources: ["pods"], verbs: ["get", "list"] },
+      { apiGroups: [""], resources: ["pods/exec"], verbs: ["create", "get"] },
+    ] });
+    await apply({ apiVersion, kind: "RoleBinding", metadata,
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: moveTenant },
+      subjects: [{ kind: "ServiceAccount", name: moveTenant, namespace }],
+    });
     const poolRoles = new Set([sites.pool, sites.sibling, sites.mergeTo].flatMap(roles).map(role => role.name));
     for (const role of accounts) {
       const tmp = await mkdtemp(join(dir, "move-credential-"));
