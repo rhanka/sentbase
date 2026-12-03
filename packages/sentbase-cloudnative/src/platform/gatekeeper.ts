@@ -7,6 +7,7 @@ import type {
 import { validateDatabaseRequest } from "../contracts/request.js";
 import { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 import { plan } from "./plan.js";
+import { hasClusterIsolation } from "./isolation.js";
 import type { LifecycleChange, LifecyclePlan } from "./lifecycle.js";
 import type { PolicyInstallation } from "./policy-installation.js";
 import { approvedTeardown, clusterQuiescent, isTeardown, teardownDelete, type PolicyCleanup } from "./teardown.js";
@@ -29,20 +30,6 @@ function resource(step: LifecycleChange): NamedRef {
   if (step.verb !== "apply") return namedRef(step.change.ref);
   const { kind, metadata } = step.change.object;
   return namedRef({ kind, ...metadata });
-}
-function hasClusterIsolation(changes: readonly ConditionalObjectChange[]) {
-  return changes.every(({ object: cluster }) => {
-    if (cluster.kind !== "Cluster") return true;
-    const { namespace, name } = cluster.metadata;
-    const selector = digest({ matchLabels: { "cnpg.io/cluster": name } });
-    return (["Ingress", "Egress"] as const).every(direction => changes.some(({ object }) => {
-      if (object.kind !== "NetworkPolicy" || object.metadata.namespace !== namespace ||
-          object.metadata.name !== name + "-" + direction.toLowerCase()) return false;
-      const spec = object.spec as { policyTypes?: string[]; podSelector?: object; ingress?: object[]; egress?: object[] };
-      return spec.policyTypes?.includes(direction) && spec.podSelector && digest(spec.podSelector) === selector &&
-        Array.isArray(spec[direction === "Ingress" ? "ingress" : "egress"]);
-    }));
-  });
 }
 async function execute(port: KubeWritePort, steps: LifecycleChange[], op: Operation, stepId: string) {
   const refs: NamedRef[] = [];
@@ -179,7 +166,7 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       if (steps.some(step => step.verb !== "apply" && resource(step).kind === "NetworkPolicy"))
         return outcome(context, action, "refused");
       const applies = steps.flatMap(step => step.verb === "apply" ? [step.change] : []);
-      if (!hasClusterIsolation(applies)) return outcome(context, action, "refused");
+      if (!hasClusterIsolation(applies, action === "pitr-recovery")) return outcome(context, action, "refused");
       const policyFailure = await verifyPolicies(applies, context);
       if (policyFailure) return outcome(context, action, policyFailure);
       return execute(kubeWrite, steps.filter(step => resource(step).kind !== "NetworkPolicy"), context, action);

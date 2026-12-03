@@ -103,7 +103,8 @@ it.each(["lost create race", "revision conflict", "post-write drift", "terminati
     expect(apply).not.toHaveBeenCalled();
     if (!handoff) {
       const reject = vi.fn(async () => { throw new ConditionalWriteConflict(); });
-      await expect(installNetworkPolicies(plan.planDigest, plan.changes, { apply: reject })).rejects.toBeInstanceOf(ConditionalWriteConflict);
+      await expect(installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, { apply: reject }))
+        .rejects.toBeInstanceOf(ConditionalWriteConflict);
       expect(reject).toHaveBeenCalledExactlyOnceWith(plan.changes[0]);
     }
   },
@@ -116,11 +117,27 @@ it("accepts the installer's post-write revision for a conditional policy update"
   const write = vi.fn(async ({ object }: ConditionalObjectChange) => ({
     ...observations.get(key({ kind: object.kind, ...object.metadata }))!, disposition: "applied" as const,
   }));
-  const receipt = await installNetworkPolicies(plan.planDigest, plan.changes, { apply: write });
+  const receipt = await installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, { apply: write });
   expect(receipt).toEqual(policyInstallation);
   expect(write.mock.calls.map(([change]) => change.expected)).toEqual([version, "absent"]);
   expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation: receipt })).outcome).toBe("applied");
 });
+it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second policy"])(
+  "refuses %s before any installer policy write", async scenario => {
+    const { plan, context } = memoryKube();
+    const second = plan.changes[1]!.object;
+    if (scenario === "mismatched bytes") Object.assign(second.spec, { egress: [] });
+    if (scenario === "out-of-scope second policy") second.metadata.namespace = "foreign";
+    if (scenario === "unrelated second policy") second.metadata.name = "other-cluster-egress";
+    const approved = scenario === "mismatched bytes" ? context.planDigest :
+      digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+    plan.planDigest = approved;
+    const write = vi.fn(async () => ({ ...version, disposition: "applied" as const }));
+    const result = installNetworkPolicies(plan, { ...context, planDigest: approved }, { apply: write });
+    await expect(result).rejects.toThrow(/approved|isolation/i);
+    expect(write).not.toHaveBeenCalled();
+  },
+);
 it("refuses an intact ingress-only target digest on execution and retry", async () => {
   const { service, plan, context, observations, kubeRead, apply } = memoryKube();
   plan.changes = plan.changes.filter(c => c.object.metadata.name !== plan.clusterEgress.metadata.name);
@@ -146,12 +163,17 @@ it("refuses recovery without its planned scratch network baseline", async () => 
   })).outcome).toBe("refused");
   expect(kubeRead.observe).not.toHaveBeenCalled();
 
+  const drill = { ...plan.clusterEgress, metadata: { namespace, name: plan.cluster.metadata.name + "-drill-egress" },
+    spec: { ...plan.clusterEgress.spec, podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } } } };
   const approved = lifecycle("pitr-recovery", [
     { verb: "apply", change: { object: plan.networkPolicy, expected: "absent" } },
     { verb: "apply", change: { object: plan.clusterEgress, expected: "absent" } },
+    { verb: "apply", change: { object: drill, expected: "absent" } },
     { verb: "apply", change: { object: plan.cluster, expected: "absent" } },
   ]);
-  const policyInstallation = installPolicies({ ...approved, changes: plan.changes }, observations);
+  const policyInstallation = installPolicies({
+    ...approved, changes: approved.steps.flatMap(step => step.verb === "apply" ? [step.change] : []),
+  }, observations);
   const egressId = key({ kind: "NetworkPolicy", ...plan.clusterEgress.metadata });
   const egress = observations.get(egressId)!;
   observations.delete(egressId);
