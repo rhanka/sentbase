@@ -12,6 +12,8 @@ import { removeLabResources, runLabel, validateMembers } from "../../tools/cnpg-
 import { withDefaultConfigStamp } from "../../tools/cnpg-lab/k3d.js";
 import { prepareRelease } from "../../tools/cnpg-lab/install.js";
 import * as moveFixtures from "../../tools/cnpg-lab/move-fixtures.js";
+import * as lab from "../../tools/cnpg-lab/common.js";
+import { sites, TenantMove } from "../../tools/cnpg-lab/move.js";
 
 it.each(["warn", "deny"] as const)(
   "renders the lab %s writer, source, parameter and job policies",
@@ -129,6 +131,34 @@ it("creates the selecting egress policy before the actual move client Job", asyn
     await moveFixtures.createMoveClient(kube, join(scratch, "object.json"), bundle);
     expect(submitted).toEqual([bundle.policy, bundle.job]);
   } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+it("runs a tenant move client with SQL egress to the shared-pool namespace", async () => {
+  expect(sites.pool).toMatchObject({ peer: { namespace: "pg-shared-lab" } });
+  const scratch = await mkdtemp(join(tmpdir(), "move-pool-test-"));
+  const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
+  try {
+    const submitted: { kind: string; metadata: { name: string } }[] = [];
+    const kube = vi.fn(async (...args: string[]) => {
+      if (args[0] === "create") submitted.push(JSON.parse(await readFile(args.at(-1)!, "utf8")));
+      if (args[0] === "get") return submitted[1]!.metadata.name + "-pod";
+      if (args.includes("psql")) return "1";
+      return "";
+    });
+    const tenant = new TenantMove(moveFixtures.moveClients(kube, 17, scratch));
+    expect(await tenant.sql(sites.pool, "moving", "SELECT 1")).toBe("1");
+    expect(submitted.map(item => item.kind)).toEqual(["NetworkPolicy", "Job"]);
+    expect(submitted[0]).toMatchObject({
+      metadata: { namespace: "lab-moves" },
+      spec: { egress: expect.arrayContaining([{ to: [{
+        namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "pg-shared-lab" } },
+        podSelector: { matchLabels: { "cnpg.io/cluster": "shared" } },
+      }], ports: [{ protocol: "TCP", port: 5432 }] }]) },
+    });
+    expect(kube.mock.calls.find(args => args.includes("psql"))).toContain("PGHOST=shared-rw.pg-shared-lab.svc");
+  } finally {
+    preflight.mockRestore();
     await rm(scratch, { recursive: true, force: true });
   }
 });

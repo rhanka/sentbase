@@ -17,7 +17,7 @@ import {
   type ExtensionAcl,
 } from "@sentropic/sentbase-cloudnative/tenant";
 import { atomic, dir, exclusive, fail } from "./common.js";
-import { labKube, sites, reader, type Endpoint } from "./move-endpoints.js";
+import { labKube, sites, sqlHost, reader, type Endpoint } from "./move-endpoints.js";
 import { moveClients, type ClientSession, type WithClient } from "./move-fixtures.js";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
@@ -33,7 +33,7 @@ export function filterToc(
   return packageFilterToc(toc, extensions, acls);
 }
 export function recordRef(e: Endpoint) {
-  return e.host + "/" + e.db;
+  return sqlHost(e) + "/" + e.db;
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 interface Archive {
@@ -53,7 +53,7 @@ export class TenantMove {
       throw Error("Invalid lab database reference");
     return [
       "env",
-      "PGHOST=" + e.host,
+      "PGHOST=" + sqlHost(e),
       "PGUSER=" + role,
       "PGDATABASE=" + e.db,
       "PGPASSFILE=" + stagedPassfile,
@@ -339,7 +339,13 @@ export class TenantMove {
   }
   async routed(id: string): Promise<Endpoint> {
     if (!/^[a-z][a-z0-9_]*$/.test(id)) throw Error("Invalid lab route name");
-    return JSON.parse(await readFile(join(this.artifactDirectory, id + "-route.json"), "utf8"));
+    const route = JSON.parse(await readFile(join(this.artifactDirectory, id + "-route.json"), "utf8"));
+    if (route.peer === undefined) {
+      const site = Object.values(sites).find(site => site.host === route.host);
+      if (!site) throw Error("Unknown lab SQL endpoint");
+      route.peer = site.peer;
+    }
+    return route;
   }
 }
 
