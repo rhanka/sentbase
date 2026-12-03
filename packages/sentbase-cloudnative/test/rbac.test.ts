@@ -38,7 +38,7 @@ it("allows the gatekeeper to verify NetworkPolicies without writing them", () =>
   expect(role.rules?.filter(rule => rule.apiGroups instanceof Array && rule.apiGroups.includes("networking.k8s.io")))
     .toEqual([{ apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] }]);
 });
-it("grants the existing installer deletion only on the assigned parameter and store names", () => {
+it("grants the existing installer named deletes and a named ObjectStore cleanup read", () => {
   const items = renderActorRbac({
     ...config, actors: { ...actors, installer: "system:serviceaccount:platform-control:installer" },
   }).items as RbacItem[];
@@ -46,7 +46,10 @@ it("grants the existing installer deletion only on the assigned parameter and st
   const role = (namespace: string) => forInstaller.find(i => i.kind === "Role" && i.metadata.namespace === namespace);
   expect(role("geo-preprod")?.rules?.filter(r => (r.verbs as string[]).includes("delete"))).toEqual([
     { apiGroups: [""], resources: ["configmaps"], resourceNames: ["sentbase-cnpg-policy"], verbs: ["delete"] },
-    { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: ["geo-store"], verbs: ["delete"] },
+    { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: ["geo-store"], verbs: ["get", "delete"] },
+  ]);
+  expect(role("geo-preprod")?.rules?.filter(r => (r.verbs as string[]).includes("get"))).toEqual([
+    { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: ["geo-store"], verbs: ["get", "delete"] },
   ]);
   expect(role("pg-shared-nonprod")?.rules?.flatMap(r => r.resources)).toEqual(["configmaps", "configmaps"]);
   expect(forInstaller.find(item => item.kind === "RoleBinding")?.subjects).toEqual([

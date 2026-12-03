@@ -43,6 +43,8 @@ export function renderAdmission(config: AdmissionConfig) {
   const paramKind = { apiVersion: "v1", kind: "ConfigMap" };
   const storeGroup = "barmancloud.cnpg.io";
   const parameterName = prefix + "-policy";
+  const assignedParameter = "(has(object.metadata.name) && object.metadata.name == " + JSON.stringify(parameterName) + ")";
+  const installerIdentity = actors.installer && "request.userInfo.username == " + JSON.stringify(actors.installer);
   const parameters = config.namespaces.map(policy => ({
     apiVersion: "v1",
     kind: "ConfigMap" as const,
@@ -150,8 +152,9 @@ export function renderAdmission(config: AdmissionConfig) {
       {
         name: "cnpg-or-policy-parameter",
         expression:
-          "request.resource.resource != 'configmaps' || (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == " +
-          JSON.stringify(parameterName),
+          "request.resource.resource != 'configmaps' || (request.operation == 'DELETE' ? oldObject.metadata.name == " +
+          JSON.stringify(parameterName) + " : " + assignedParameter + ")" +
+          (installerIdentity ? " || (request.operation == 'CREATE' && " + installerIdentity + ")" : ""),
       },
     ],
     validations: [
@@ -160,8 +163,9 @@ export function renderAdmission(config: AdmissionConfig) {
           JSON.stringify([actors.gatekeeper, actors.operator]) +
           " : ((request.operation == 'UPDATE' && request.userInfo.username == " +
           JSON.stringify(actors.gatekeeper) + ")" +
-          (actors.installer ? " || (request.userInfo.username == " + JSON.stringify(actors.installer) +
-            " && (request.operation == 'CREATE' || (request.operation == 'DELETE' && " + assignedDelete + ")))" : "") + ")",
+          (installerIdentity ? " || (" + installerIdentity +
+            " && ((request.operation == 'CREATE' && (request.resource.resource != 'configmaps' || " + assignedParameter +
+            ")) || (request.operation == 'DELETE' && " + assignedDelete + ")))" : "") + ")",
         "CNPG writer identity required",
       ),
       check(

@@ -67,7 +67,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
       { apiGroups: [""], resources: ["configmaps"], resourceNames: [prefix + "-policy"], verbs: ["delete"] },
       ...(store ? [
         { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], verbs: ["create"] },
-        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: [store], verbs: ["delete"] },
+        { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: [store], verbs: ["get", "delete"] },
       ] : []),
     ];
     const roles = {
