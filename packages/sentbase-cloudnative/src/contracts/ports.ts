@@ -45,7 +45,7 @@ export interface SafeObservation extends UidAndVersion {
   labels?: Readonly<Record<string, string>>;
   // For NetworkPolicy observations, project the complete live spec for verification.
   networkPolicySpec?: object;
-  // NetworkPolicy observations must project deletionTimestamp, including null for a live object.
+  // Project deletionTimestamp for NetworkPolicy verification and teardown, with null for a live object.
   deletionTimestamp?: string | null;
   managedRoles?: readonly { name: string; connectionLimit?: number }[];
   instances?: number;
@@ -59,7 +59,8 @@ export interface SafeObservation extends UidAndVersion {
   suspended?: boolean;
 }
 export interface KubeReadPort {
-  observe(ref: ProjectedResourceRef): Promise<SafeObservation>;
+  // Resolve undefined only when the API confirms the named object is absent.
+  observe(ref: ProjectedResourceRef): Promise<SafeObservation | undefined>;
   list(query: ScopedLabelQuery): Promise<readonly SafeObservation[]>;
   secretMetadata(ref: ExpectedSecretRef): Promise<UidAndVersion>;
 }
@@ -94,6 +95,7 @@ export interface KubeWritePort {
   // Enforce expected atomically: create only on absence, otherwise compare both UID and resourceVersion.
   apply(change: ConditionalObjectChange): Promise<WriteResult>;
   patch(change: ConditionalObjectPatch): Promise<WriteResult>;
+  // Send both UID and resourceVersion as Kubernetes DeleteOptions preconditions.
   delete(target: ConditionalObjectDelete): Promise<WriteResult>;
 }
 

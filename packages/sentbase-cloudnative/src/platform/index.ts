@@ -19,6 +19,7 @@ export * from "./rbac.js";
 export * from "./gatekeeper.js";
 export * from "./policy-installation.js";
 export * from "./lifecycle.js";
+export { cleanupNetworkPolicies, type PolicyCleanup } from "./teardown.js";
 export { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 export * from "./recovery.js";
 export * from "./pool.js";

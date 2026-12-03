@@ -21,7 +21,7 @@ async function read<K extends "Cluster" | "Database", T>(port: Pick<KubeReadPort
   try {
     if (ref.kind !== kind) throw new Error("Incorrect projection");
     const obj = await port.observe(ref);
-    if (obj.ref.kind !== kind || ref.namespace !== obj.ref.namespace || ref.name !== obj.ref.name)
+    if (!obj || obj.ref.kind !== kind || ref.namespace !== obj.ref.namespace || ref.name !== obj.ref.name)
       throw new Error("Unexpected observed resource");
     const { status, objects } = await project(obj);
     return { observation: status, execution: outcome(op, step, "observed",
