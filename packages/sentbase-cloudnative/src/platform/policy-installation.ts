@@ -1,12 +1,12 @@
 import { namedRef } from "../contracts/outcome.js";
-import type { KubeWritePort, NamedRef, Operation, ScopedCallerContext, UidAndVersion } from "../contracts/ports.js";
-import { hasClusterIsolation, targetPlanDigest } from "./isolation.js";
+import type { KubeWritePort, Operation, ScopedCallerContext } from "../contracts/ports.js";
+import { hasClusterIsolation, policyPodLabels, targetPlanDigest, type InstalledPolicy } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
 import type { plan } from "./plan.js";
 
 export interface PolicyInstallation {
   planDigest: string;
-  policies: readonly (UidAndVersion & { ref: NamedRef & { kind: "NetworkPolicy" } })[];
+  policies: readonly InstalledPolicy[];
 }
 
 // Run on the trusted installer side. A conflicted or uncertain write cannot
@@ -34,7 +34,7 @@ export async function installNetworkPolicies(input: ReturnType<typeof plan> | Li
     if (!uid || !resourceVersion || (disposition !== "applied" && disposition !== "unchanged") ||
         (change.expected === "absent" ? disposition !== "applied" : change.expected.uid !== uid))
       throw new Error("Installer did not confirm the conditional NetworkPolicy write");
-    policies.push({ ref, uid, resourceVersion });
+    policies.push({ ref, uid, resourceVersion, podLabels: policyPodLabels(change.object.spec)! });
   }
   return { planDigest, policies };
 }

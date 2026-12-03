@@ -4,13 +4,14 @@ import type {
 } from "../contracts/ports.js";
 import { dnsLabel } from "../contracts/request.js";
 import { physicalBackupSpec } from "./backup.js";
-import { isolationPolicyVersion } from "./isolation.js";
+import { isolationPolicyVersion, matchesPolicyInventory } from "./isolation.js";
+import type { PolicyInstallation } from "./policy-installation.js";
 import type { ClusterTarget } from "./render.js";
 
 export type LifecycleChange =
   | { verb: "apply"; change: ConditionalObjectChange }
   | { verb: "patch"; change: ConditionalObjectPatch }
-  | { verb: "delete"; change: ConditionalObjectDelete };
+  | { verb: "delete"; change: ConditionalObjectDelete; podLabels?: Record<string, string> };
 export function lifecyclePlanDigest(action: string, steps: LifecycleChange[], evidenceHash?: string) {
   const usesIsolation = steps.some(step => step.verb === "apply" && ["Cluster", "NetworkPolicy"].includes(step.change.object.kind));
   const inputs = [action, steps, evidenceHash];
@@ -51,10 +52,17 @@ export function planScheduleSuspend(schedule: ObservedTarget<"ScheduledBackup">,
 export interface TeardownTarget {
   cluster: ObservedTarget<"Cluster">;
   approvedObjects: readonly ObservedTarget[];
+  // Retain the trusted installer's current receipt after provisioning or updating isolation.
+  policyInstallation: PolicyInstallation;
 }
-function teardown(action: string, { cluster, approvedObjects }: TeardownTarget, evidence: string) {
+function teardown(action: string, { cluster, approvedObjects, policyInstallation }: TeardownTarget, evidence: string) {
   if (!isDigest(evidence) || cluster.ref.kind !== "Cluster" || !observed(cluster))
     throw new Error("Expected scoped evidence and an observed Cluster");
+  const policies = policyInstallation?.policies;
+  if (!policies || !isDigest(policyInstallation.planDigest) ||
+      !matchesPolicyInventory(cluster.ref, action === "scratch-teardown", policies) ||
+      approvedObjects.filter(({ ref }) => ref.kind === "NetworkPolicy").length !== policies.length)
+    throw new Error("Expected the complete installed NetworkPolicy inventory");
   const seen = new Set<string>();
   let includesCluster = false;
   const steps: LifecycleChange[] = [];
@@ -73,7 +81,15 @@ function teardown(action: string, { cluster, approvedObjects }: TeardownTarget, 
     } else if (!order.includes(ref.kind)) {
       throw new Error("Object outside gatekeeper teardown");
     }
-    steps.push({ verb: "delete", change: { ref: namedRef(ref), expected: { ...expected }, propagationPolicy: "Orphan" } });
+    const change = { ref: namedRef(ref), expected: { ...expected }, propagationPolicy: "Orphan" as const };
+    if (ref.kind === "NetworkPolicy") {
+      const entry = policies.find(policy => policy.ref.name === ref.name);
+      if (entry?.uid !== expected.uid || entry.resourceVersion !== expected.resourceVersion)
+        throw new Error("NetworkPolicy revision is outside the installed inventory");
+      steps.push({ verb: "delete", change, podLabels: { ...entry.podLabels } });
+    } else {
+      steps.push({ verb: "delete", change });
+    }
   }
   if (!includesCluster) throw new Error("Cluster missing from approved objects");
   return lifecycle(action, steps, evidence);

@@ -7,10 +7,10 @@ import type {
 import { validateDatabaseRequest } from "../contracts/request.js";
 import { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 import { plan } from "./plan.js";
-import { hasClusterIsolation, targetPlanDigest } from "./isolation.js";
+import { hasClusterIsolation, policyPodLabels, targetPlanDigest } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecycleChange, type LifecyclePlan } from "./lifecycle.js";
 import type { PolicyInstallation } from "./policy-installation.js";
-import { approvedTeardown, clusterQuiescent, isTeardown, teardownDelete, type PolicyCleanup } from "./teardown.js";
+import { approvedTeardown, isTeardown, teardownDelete, teardownQuiescent, type PolicyCleanup } from "./teardown.js";
 
 export interface GatekeeperPorts {
   kubeRead: KubeReadPort;
@@ -75,7 +75,8 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const matches = policyInstallation.policies.filter(({ ref }) => ref.kind === "NetworkPolicy" &&
         ref.namespace === namespace && ref.name === name);
       const receipt = matches[0];
-      if (matches.length !== 1 || !receipt?.uid || !receipt.resourceVersion ||
+      if (matches.length !== 1 || !receipt?.uid || !receipt.resourceVersion || !receipt.podLabels ||
+          digest(receipt.podLabels) !== digest(policyPodLabels(object.spec)) ||
           (expected !== "absent" && receipt.uid !== expected.uid)) return "refused";
       try {
         const live = await kubeRead.observe({ kind: "NetworkPolicy", namespace, name });
@@ -153,9 +154,8 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
         ) }, deletes.map(change => ({ verb: "delete", change })), context, action);
         if (result.outcome !== "applied" && result.outcome !== "unchanged") return result;
         try {
-          if (!await clusterQuiescent(kubeRead, teardown.cluster)) return { ...result, outcome: "partial" };
-          if (!teardown.policies.length) return result;
-          if (context.policyCleanup?.planDigest !== planDigest) return { ...result, outcome: "partial" };
+          if (!await teardownQuiescent(kubeRead, teardown) || context.policyCleanup?.planDigest !== planDigest ||
+              context.policyCleanup.inventoryDigest !== digest(teardown.policies)) return { ...result, outcome: "partial" };
           for (const { ref } of teardown.policies)
             if (await kubeRead.observe(ref)) return { ...result, outcome: "partial" };
           return { ...result, outcome: "applied" };
