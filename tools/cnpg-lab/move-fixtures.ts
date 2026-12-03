@@ -10,16 +10,17 @@ import {
 import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { atomic, context, dir, disk, pins, preflight, run } from "./common.js";
 import { imageRef } from "./render.js";
-import { labKube, namespace, ops, reader, sites, type Endpoint, type Kube } from "./move-endpoints.js";
+import { labKube, namespace, ops, reader, sharedNamespace, sites, type Endpoint, type Kube } from "./move-endpoints.js";
 
 const node = context + "-agent-0";
 const cnpg = "postgresql.cnpg.io/v1";
 const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro", owner + "_drain"];
 const accounts = [...["atlas", "carto", "moving", "merging"].flatMap(rolesFor), "sibling", "legacy_admin"];
 const secret = (role: string) => role.replaceAll("_", "-");
-const meta = (name: string) => ({ name, namespace });
+const meta = (name: string, targetNamespace = namespace) => ({ name, namespace: targetNamespace });
 export interface ClientSession {
   exec: Kube;
   upload(localFile: string, remoteFile: string): Promise<string>;
@@ -55,7 +56,7 @@ export async function createMoveClient(kube: Kube, path: string, { policy, job }
     await kube("create", "-f", path);
   }
 }
-export function moveClients(kube: Kube, major: 16 | 17): WithClient {
+export function moveClients(kube: Kube, major: 16 | 17, artifactDirectory = dir): WithClient {
   return async (role, action, endpoints) => {
     const p = await pins();
     const image =
@@ -63,13 +64,14 @@ export function moveClients(kube: Kube, major: 16 | 17): WithClient {
         ? imageRef(p, "docker.io/library/postgres", "16-alpine")
         : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "17-standard-bookworm");
     const name = "move-client-" + randomUUID(),
-      path = join(dir, name + ".json");
-    const sqlPeers = [...new Set(endpoints.map(e => e.host))].map<SqlEgressPeer>(host => {
-      if (!Object.values(sites).some(e => e.host === host)) throw Error("Unknown lab SQL endpoint");
-      const podSelector: Record<string, string> = host.startsWith("legacy-")
-        ? { app: host } : { "cnpg.io/cluster": host.replace(/-rw$/, "") };
-      return { namespace, podSelector };
-    });
+      path = join(artifactDirectory, name + ".json");
+    const approved = new Map<string, SqlEgressPeer>();
+    for (const { host, peer } of endpoints) {
+      const site = Object.values(sites).find(e => e.host === host && isDeepStrictEqual(e.peer, peer));
+      if (!site) throw Error("Unknown lab SQL endpoint");
+      approved.set(host, site.peer);
+    }
+    const sqlPeers = [...approved.values()];
     const bundle = renderMoveClient(name, role, image, sqlPeers);
     await preflight();
     try {
@@ -112,14 +114,19 @@ export function moveClients(kube: Kube, major: 16 | 17): WithClient {
 }
 export function fixtures(args: string[]) {
   const kube = labKube(args);
-  async function apply(obj: object, workload = false) {
+  const poolKube = labKube(args, sharedNamespace);
+  const forNamespace = (targetNamespace?: string) => targetNamespace === sharedNamespace ? poolKube : kube;
+  const forEndpoint = (e: Endpoint) => forNamespace("namespace" in e.peer ? e.peer.namespace : undefined);
+  async function apply<T extends { metadata: { name: string; namespace?: string } }>(obj: T, workload = false) {
     const path = join(dir, "move-object.json");
     await atomic(path, JSON.stringify(obj));
     if (workload) await preflight();
-    await kube("apply", "--server-side", "-f", path);
+    await forNamespace(obj.metadata.namespace)("apply", "--server-side", "-f", path);
   }
   async function init() {
     await kube("create", "namespace", namespace);
+    await kube("create", "namespace", sharedNamespace);
+    const poolRoles = new Set([sites.pool, sites.sibling, sites.mergeTo].flatMap(roles).map(role => role.name));
     for (const role of accounts) {
       const tmp = await mkdtemp(join(dir, "move-credential-"));
       try {
@@ -127,14 +134,16 @@ export function fixtures(args: string[]) {
         const files = { username: role, password, pgpass: "*:*:*:" + role + ":" + password + "\n" };
         for (const [key, value] of Object.entries(files))
           await writeFile(join(tmp, key), value, { mode: 0o600, flag: "wx" });
-        await kube(
+        const create = [
           "create",
           "secret",
           "generic",
           secret(role),
           "--type=kubernetes.io/basic-auth",
           ...Object.keys(files).map((k) => "--from-file=" + k + "=" + join(tmp, k)),
-        );
+        ];
+        await kube(...create);
+        if (poolRoles.has(role)) await poolKube(...create);
       } finally {
         await rm(tmp, { recursive: true, force: true });
       }
@@ -285,6 +294,7 @@ export function fixtures(args: string[]) {
     }
   }
   async function cluster(name: string, major: number, endpoints: Endpoint[], spatial = false) {
+    const targetNamespace = name === "shared" ? sharedNamespace : namespace;
     await verifyNode();
     // The PG17 move rehearsal uses the disposable worker's /run tmpfs.
     const path = (major === 17 ? "/run/cnpg-lab/" : "/var/lib/cnpg-lab/") + name;
@@ -300,7 +310,7 @@ export function fixtures(args: string[]) {
         accessModes: ["ReadWriteOnce"],
         persistentVolumeReclaimPolicy: "Retain",
         local: { path },
-        claimRef: { namespace, name: name + "-1" },
+        claimRef: { namespace: targetNamespace, name: name + "-1" },
         nodeAffinity: {
           required: {
             nodeSelectorTerms: [
@@ -333,7 +343,7 @@ export function fixtures(args: string[]) {
       {
         apiVersion: cnpg,
         kind: "Cluster",
-        metadata: meta(name),
+        metadata: meta(name, targetNamespace),
         spec: {
           instances: 1,
           imageName: image,
@@ -349,13 +359,13 @@ export function fixtures(args: string[]) {
       },
       true,
     );
-    await kube("wait", "--for=condition=Ready", "cluster/" + name, "--timeout=540s");
+    await forNamespace(targetNamespace)("wait", "--for=condition=Ready", "cluster/" + name, "--timeout=540s");
   }
   async function database(e: Endpoint) {
     await apply({
       apiVersion: cnpg,
       kind: "Database",
-      metadata: meta(e.host + "-" + secret(e.db)),
+      metadata: meta(e.host + "-" + secret(e.db), "namespace" in e.peer ? e.peer.namespace : undefined),
       spec: {
         cluster: { name: e.host.replace(/-rw$/, "") },
         name: e.db,
@@ -363,7 +373,7 @@ export function fixtures(args: string[]) {
         ...(e.spatial && { extensions: [{ name: "postgis" }] }),
       },
     });
-    await kube(
+    await forEndpoint(e)(
       "wait",
       "--for=jsonpath={.status.applied}=true",
       "database/" + e.host + "-" + secret(e.db),
@@ -388,8 +398,9 @@ export function fixtures(args: string[]) {
         members.map((role) => "ALTER ROLE " + role + " CONNECTION LIMIT " + limit).join("; "),
       );
     } else {
+      const endpointKube = forEndpoint(e);
       const cl = e.host.replace(/-rw$/, "");
-      const spec = JSON.parse(await kube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}")) as {
+      const spec = JSON.parse(await endpointKube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}")) as {
         name: string;
       }[];
       const patch = members.flatMap((role) => {
@@ -401,16 +412,17 @@ export function fixtures(args: string[]) {
           { op: "add", path: path + "/connectionLimit", value: limit },
         ];
       });
-      await kube("patch", "cluster", cl, "--type=json", "-p", JSON.stringify(patch));
+      await endpointKube("patch", "cluster", cl, "--type=json", "-p", JSON.stringify(patch));
     }
   }
   async function hba(cluster: string, lines: string[]) {
+    const clusterKube = cluster === "shared" ? poolKube : kube;
     const checked = lines.map(validatePgHbaRule);
     const before = JSON.parse(
-      await kube("get", "cluster", cluster, "-o", "jsonpath={.spec.postgresql.pg_hba}"),
+      await clusterKube("get", "cluster", cluster, "-o", "jsonpath={.spec.postgresql.pg_hba}"),
     ) as string[];
     // New explicit rules precede the existing deny for each login.
-    await kube(
+    await clusterKube(
       "patch",
       "cluster",
       cluster,
@@ -425,8 +437,8 @@ export function fixtures(args: string[]) {
   }
   async function addMergeRoles(e: Endpoint) {
     const cl = "shared";
-    const current = JSON.parse(await kube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}"));
-    await kube(
+    const current = JSON.parse(await poolKube("get", "cluster", cl, "-o", "jsonpath={.spec.managed.roles}"));
+    await poolKube(
       "patch",
       "cluster",
       cl,
