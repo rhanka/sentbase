@@ -60,3 +60,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] R7 · Assign named parameter and store deletion.
   - [x] After workload teardown, the installer deletes the assigned ObjectStore before the parameter ConfigMap. Remove the parameter after confirming that the store is gone.
 - [x] R8 · Verify cert-manager admission in the release namespace.
+- [x] Exercise obsolete digests with matching installer receipts and confirm teardown waits for API deletion as well as pod removal.
