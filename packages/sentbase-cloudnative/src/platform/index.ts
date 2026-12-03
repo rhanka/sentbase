@@ -17,6 +17,7 @@ export * from "./maintenance.js";
 export * from "./guard.js";
 export * from "./rbac.js";
 export * from "./gatekeeper.js";
+export * from "./policy-installation.js";
 export * from "./lifecycle.js";
 export { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 export * from "./recovery.js";

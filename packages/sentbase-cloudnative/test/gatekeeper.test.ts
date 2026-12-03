@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
-  ConditionalWriteConflict, createGatekeeperService, lifecycle, planBackupTrigger, planHibernation, planMerge,
+  ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
   planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
 } from "@sentropic/sentbase-cloudnative/platform";
@@ -52,41 +52,73 @@ function memoryKube() {
   });
   const service = createGatekeeperService({ kubeRead, kubeWrite: { apply, patch, delete: remove } });
   const plan = service.plan(request(), policy(), quota());
-  installPolicies(plan, observations);
+  const policyInstallation = installPolicies(plan, observations);
   const expectedSecrets = plan.secretIntents.map(({ namespace, name }) => ({ kind: "Secret" as const, namespace, name, ...version }));
   for (const secret of expectedSecrets) objects.set(key(secret), version);
   const context: TargetExecutionContext = {
     tenantId: "geo", environment: "preprod", allowedNamespaces: [namespace], operationId: "provision-123",
-    planDigest: plan.planDigest, expectedSecrets,
+    planDigest: plan.planDigest, expectedSecrets, policyInstallation,
   };
   return { service, plan, objects, observations, kubeRead, secretMetadata, apply, patch, remove, context };
 }
 function installPolicies(plan: ReturnType<typeof memoryKube>["plan"], observations: Map<string, SafeObservation>) {
-  for (const { object, expected } of plan.changes) {
-    if (object.kind !== "NetworkPolicy") continue;
-    const ref = { kind: object.kind, ...object.metadata };
-    observations.set(key(ref), {
+  const policies = plan.changes.filter(({ object }) => object.kind === "NetworkPolicy").map(({ object, expected }) => {
+    const ref = { kind: "NetworkPolicy" as const, ...object.metadata };
+    const live = {
       ref, uid: expected === "absent" ? version.uid : expected.uid,
-      resourceVersion: "20", conditions: [], networkPolicySpec: object.spec,
-    });
-  }
+      resourceVersion: "20", conditions: [], networkPolicySpec: object.spec, deletionTimestamp: null,
+    };
+    observations.set(key(ref), live);
+    return { ref, uid: live.uid, resourceVersion: live.resourceVersion };
+  });
+  return { planDigest: plan.planDigest, policies };
 }
 it.each(["missing", "drift", "ready"])("verifies installer-owned NetworkPolicies before provisioning (%s)", async mode => {
   const { service, plan, context, observations, apply } = memoryKube();
-  observations.clear();
-  for (const object of [plan.networkPolicy, plan.clusterEgress]) {
-    if (mode === "missing" && object === plan.clusterEgress) continue;
-    const ref = { kind: object.kind, ...object.metadata };
-    observations.set(key(ref), {
-      ref, ...version, conditions: [],
-      networkPolicySpec: mode === "drift" ? {} : object.spec,
-    });
-  }
+  const id = key({ kind: "NetworkPolicy", ...plan.clusterEgress.metadata });
+  if (mode === "missing") observations.delete(id);
+  if (mode === "drift") observations.set(id, { ...observations.get(id)!, networkPolicySpec: {} });
   const result = await service.applyTarget(plan, context);
   expect(result.outcome).toBe(mode === "ready" ? "applied" : "refused");
   expect(apply.mock.calls.map(([{ object }]) => object.kind)).toEqual(
     mode === "ready" ? ["Cluster", "Database", "ScheduledBackup"] : [],
   );
+});
+it.each(["lost create race", "revision conflict", "post-write drift", "terminating", "unobserved deletion", "wrong digest"])(
+  "refuses a policy handoff with %s", async scenario => {
+    const { service, plan, context, observations, apply } = memoryKube();
+    if (scenario === "revision conflict") {
+      plan.changes[0]!.expected = version;
+      plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+    }
+    const first = observations.values().next().value!;
+    if (scenario === "post-write drift") first.resourceVersion = "21";
+    if (scenario === "terminating") Object.assign(first, { deletionTimestamp: "2026-12-03T12:00:00Z" });
+    if (scenario === "unobserved deletion") Reflect.deleteProperty(first, "deletionTimestamp");
+    const handoff = scenario === "wrong digest" ? { ...context.policyInstallation!, planDigest: "0".repeat(64) }
+      : scenario === "lost create race" || scenario === "revision conflict" ? undefined : context.policyInstallation;
+    const result = await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation: handoff });
+    expect(result.outcome).toBe("refused");
+    expect(apply).not.toHaveBeenCalled();
+    if (!handoff) {
+      const reject = vi.fn(async () => { throw new ConditionalWriteConflict(); });
+      await expect(installNetworkPolicies(plan.planDigest, plan.changes, { apply: reject })).rejects.toBeInstanceOf(ConditionalWriteConflict);
+      expect(reject).toHaveBeenCalledExactlyOnceWith(plan.changes[0]);
+    }
+  },
+);
+it("accepts the installer's post-write revision for a conditional policy update", async () => {
+  const { service, plan, context, observations } = memoryKube();
+  plan.changes[0]!.expected = version;
+  plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  const policyInstallation = installPolicies(plan, observations);
+  const write = vi.fn(async ({ object }: ConditionalObjectChange) => ({
+    ...observations.get(key({ kind: object.kind, ...object.metadata }))!, disposition: "applied" as const,
+  }));
+  const receipt = await installNetworkPolicies(plan.planDigest, plan.changes, { apply: write });
+  expect(receipt).toEqual(policyInstallation);
+  expect(write.mock.calls.map(([change]) => change.expected)).toEqual([version, "absent"]);
+  expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation: receipt })).outcome).toBe("applied");
 });
 it("refuses an intact ingress-only target digest on execution and retry", async () => {
   const { service, plan, context, apply } = memoryKube();
@@ -630,7 +662,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
   const npRef = { kind: "NetworkPolicy", namespace, name: merge.networkPolicy.metadata.name };
   const clRef = { kind: "Cluster", namespace, name: merge.cluster.metadata.name };
   const sbRef = { kind: "ScheduledBackup", namespace, name: merge.scheduledBackup!.metadata.name };
-  installPolicies(merge, observations);
+  const policyInstallation = installPolicies(merge, observations);
   objects.set(key(clRef), { ...revisions.cluster });
   objects.set(key(sbRef), { ...revisions.scheduledBackup });
   let mergeAttempt = 0;
@@ -667,7 +699,7 @@ it("plans pool split, merge and pooled app restore targets with routing and revi
     });
     return { ...updated, disposition: "applied" };
   });
-  const mergeContext = { ...context, planDigest: merge.planDigest, expectedSecrets: mergeSecrets };
+  const mergeContext = { ...context, planDigest: merge.planDigest, expectedSecrets: mergeSecrets, policyInstallation };
   const firstMergeRun = await service.applyTarget(merge, mergeContext);
   expect(firstMergeRun.outcome).toBe("partial");
   expect(firstMergeRun.writes?.map((w) => [w.ref.kind, w.disposition])).toEqual([
