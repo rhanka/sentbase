@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
-  ConditionalWriteConflict, createGatekeeperService, planBackupTrigger, planHibernation, planMerge,
+  ConditionalWriteConflict, createGatekeeperService, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
   planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
 } from "@sentropic/sentbase-cloudnative/platform";
@@ -8,6 +8,7 @@ import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
   type ExpectedSecretRef, type NamedRef, type SafeObservation, type UidAndVersion, type WriteResult,
 } from "@sentropic/sentbase-cloudnative/contracts";
+import { digest } from "../src/contracts/outcome.js";
 import { policy, quota, request } from "./fixtures.js";
 
 const namespace = "geo-preprod";
@@ -86,6 +87,24 @@ it.each(["missing", "drift", "ready"])("verifies installer-owned NetworkPolicies
   expect(apply.mock.calls.map(([{ object }]) => object.kind)).toEqual(
     mode === "ready" ? ["Cluster", "Database", "ScheduledBackup"] : [],
   );
+});
+it("refuses an intact ingress-only target digest on execution and retry", async () => {
+  const { service, plan, context, apply } = memoryKube();
+  plan.changes = plan.changes.filter(c => c.object.metadata.name !== plan.clusterEgress.metadata.name);
+  plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  for (let attempt = 0; attempt < 2; attempt++)
+    expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest })).outcome).toBe("refused");
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it("refuses recovery without its planned scratch network baseline", async () => {
+  const { service, plan, context, apply } = memoryKube();
+  const action = lifecycle("pitr-recovery", [
+    { verb: "apply", change: { object: plan.networkPolicy, expected: "absent" } },
+    { verb: "apply", change: { object: plan.cluster, expected: "absent" } },
+  ]);
+  expect((await service.applyLifecycle(action, { ...context, planDigest: action.planDigest })).outcome).toBe("refused");
+  expect(apply).not.toHaveBeenCalled();
 });
 it("validates and plans offline, then checks named Secret revisions before the first conditional write", async () => {
   const { service, plan, context, secretMetadata, apply } = memoryKube();
@@ -329,7 +348,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     credentialSecret: "restore-auth",
     recovery: { store: "geo-store", prefix: sourcePolicy.assignedBackupPrefix! },
   };
-  const recovery = planRecovery({
+  const recoveryInput = {
     source: plan.target,
     sourcePolicy,
     scratch,
@@ -338,7 +357,10 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     parameterName: "sentbase-cnpg-policy",
     endpointURL: "http://10.43.0.9:9000",
     pathStyle: true,
-  });
+  };
+  expect(() => planRecovery({ ...recoveryInput, egress: undefined! })).toThrow(/egress/i);
+  const { egress } = policy();
+  const recovery = planRecovery({ ...recoveryInput, egress });
   expect(recovery.action).toBe("pitr-recovery");
   expect(recovery.secretIntents).toEqual([{ namespace: "geo-scratch", name: "restore-auth", role: "restore-read-only" }]);
   expect(recovery.cluster).toMatchObject({
@@ -365,7 +387,6 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
-  const { egress } = policy();
   const egressRecovery = planRecovery({
     source: plan.target,
     sourcePolicy,
@@ -390,8 +411,6 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
   });
   expect(egressRecovery.clusterEgress?.spec.podSelector).not.toEqual({});
   expect(JSON.stringify([egressRecovery.clusterEgress, egressRecovery.drillEgress])).not.toContain("0.0.0.0/0");
-  expect(recovery.clusterEgress).toBeUndefined();
-  expect(recovery.drillEgress).toBeUndefined();
   const customDrill = planRecovery({
     source: plan.target,
     sourcePolicy,
@@ -400,6 +419,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     targetTime: "2026-11-28T20:52:57.377790Z",
     parameterName: "sentbase-cnpg-policy",
     drillPodSelector: { "job-name": "extract-single-db" },
+    egress,
   });
   expect(customDrill.networkPolicy.spec.ingress[1]).toEqual({
     from: [{ podSelector: { matchLabels: { "job-name": "extract-single-db" } } }],
@@ -423,6 +443,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
         name: "geo-pitr-01",
         targetTime: "2026-11-28T20:52:57Z",
         parameterName: "sentbase-cnpg-policy",
+        egress,
         ...invalid,
       }),
     ).toThrow(/PITR/);

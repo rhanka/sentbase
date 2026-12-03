@@ -23,6 +23,20 @@ function resource(step: LifecycleChange): NamedRef {
   const { kind, metadata } = step.change.object;
   return namedRef({ kind, ...metadata });
 }
+function hasClusterIsolation(changes: readonly ConditionalObjectChange[]) {
+  return changes.every(({ object: cluster }) => {
+    if (cluster.kind !== "Cluster") return true;
+    const { namespace, name } = cluster.metadata;
+    const selector = digest({ matchLabels: { "cnpg.io/cluster": name } });
+    return (["Ingress", "Egress"] as const).every(direction => changes.some(({ object }) => {
+      if (object.kind !== "NetworkPolicy" || object.metadata.namespace !== namespace ||
+          object.metadata.name !== name + "-" + direction.toLowerCase()) return false;
+      const spec = object.spec as { policyTypes?: string[]; podSelector?: object; ingress?: object[]; egress?: object[] };
+      return spec.policyTypes?.includes(direction) && spec.podSelector && digest(spec.podSelector) === selector &&
+        Array.isArray(spec[direction === "Ingress" ? "ingress" : "egress"]);
+    }));
+  });
+}
 async function execute(port: KubeWritePort, steps: LifecycleChange[], op: Operation, stepId: string) {
   const refs: NamedRef[] = [];
   const hashes: string[] = [];
@@ -84,6 +98,7 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       if (
         op.planDigest !== planDigest || digest([requestDigest, policyDigest, changes, secretIntents]) !== planDigest ||
         changes.some(c => !op.allowedNamespaces.includes(c.object.metadata.namespace)) ||
+        !hasClusterIsolation(changes) ||
         secretIntents.length !== op.expectedSecrets.length ||
         (changes.some(c => c.object.kind === "ScheduledBackup") && !secretIntents.some(s => s.role === "archive"))
       ) return refused();
@@ -125,9 +140,9 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const { action, steps, planDigest, evidenceHash } = structuredClone(input);
       if (planDigest !== context.planDigest || planDigest !== digest([action, steps, evidenceHash]) ||
           steps.some(s => !context.allowedNamespaces.includes(resource(s).namespace))) return outcome(context, action, "refused");
-      const policyApplies = steps.flatMap(step => step.verb === "apply" && step.change.object.kind === "NetworkPolicy"
-        ? [step.change] : []);
-      const policyFailure = await verifyPolicies(policyApplies);
+      const applies = steps.flatMap(step => step.verb === "apply" ? [step.change] : []);
+      if (!hasClusterIsolation(applies)) return outcome(context, action, "refused");
+      const policyFailure = await verifyPolicies(applies);
       if (policyFailure) return outcome(context, action, policyFailure);
       return execute(kubeWrite, steps.filter(step => resource(step).kind !== "NetworkPolicy"), context, action);
     },

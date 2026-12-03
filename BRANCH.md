@@ -49,3 +49,13 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
   - [x] Record a failing and passing regression test for each finding.
   - [x] Run `make check-ts`, `make vitest`, `make lint`, `make check-no-python`, `make scope-check` and the range attribution check.
   - [x] Deliver the fix report and Kubernetes handoff changes.
+
+## Astra re-review
+- [x] R1 · Reject obsolete Cluster plans and install the scratch isolation baseline.
+- [ ] R2 · Bind policy write receipts to the plan and live revision.
+- [ ] R3 · Revoke exercise bindings before removing admission.
+- [ ] R4 · Keep isolation until teardown and installer cleanup are confirmed.
+- [ ] R5 · Resolve approved move peers in the runnable path.
+- [ ] R6 · Exercise pool writer denial independently from shape.
+- [ ] R7 · Assign named parameter and store deletion.
+- [ ] R8 · Verify cert-manager admission in the release namespace.
