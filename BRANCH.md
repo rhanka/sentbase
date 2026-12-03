@@ -56,6 +56,6 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] R3 · Revoke exercise bindings before removing admission.
 - [x] R4 · Keep isolation until teardown and installer cleanup are confirmed.
 - [x] R5 · Resolve approved move peers in the runnable path.
-- [ ] R6 · Exercise pool writer denial independently from shape.
+- [x] R6 · Exercise pool writer denial independently from shape.
 - [ ] R7 · Assign named parameter and store deletion.
 - [ ] R8 · Verify cert-manager admission in the release namespace.

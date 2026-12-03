@@ -53,6 +53,7 @@ it("runs both admission stages including denied tenant writes and physical backu
   expect(cases.map((c) => c.id)).toEqual([
     "valid-gatekeeper-write",
     "tenant-direct-write",
+    "pool-shape-gatekeeper",
     "pool-tenant-direct-write",
     "pool-physical-backup",
     "gatekeeper-bad-shape",
@@ -64,8 +65,13 @@ it("runs both admission stages including denied tenant writes and physical backu
     "job-unapproved-digest",
     "operator-reconciliation",
   ]);
-  expect(cases.find(c => c.id === "pool-tenant-direct-write")).toMatchObject({
+  const tenantPool = cases.find(c => c.id === "pool-tenant-direct-write")!;
+  expect(tenantPool).toMatchObject({
     actor: "tenant", namespace: "lab-pool", expectAllow: false, expectedPolicy: "cnpg-lab-writer",
+    object: { metadata: { labels: { "sentbase.io/request": "req-probe-01" } } },
+  });
+  expect(cases.find(c => c.id === "pool-shape-gatekeeper")).toMatchObject({
+    actor: "gatekeeper", namespace: "lab-pool", expectAllow: true, object: tenantPool.object,
   });
   expect(cases.find(c => c.id === "pool-physical-backup")).toMatchObject({
     actor: "gatekeeper", namespace: "lab-pool", expectAllow: false,
@@ -126,9 +132,9 @@ it("runs both admission stages including denied tenant writes and physical backu
     },
   });
   expect(appliedStages).toEqual(["warn", "deny"]);
-  expect(summary.totalCases).toBe(24);
-  expect(summary.passedCases).toBe(24);
-  expect(written.size).toBe(25);
+  expect(summary.totalCases).toBe(26);
+  expect(summary.passedCases).toBe(26);
+  expect(written.size).toBe(27);
   for (const c of cases) {
     const warnReceipt = written.get(`admission-warn-${c.id}.json`);
     const denyReceipt = written.get(`admission-deny-${c.id}.json`);
@@ -140,6 +146,13 @@ it("runs both admission stages including denied tenant writes and physical backu
   expect(() =>
     evaluateCaseOutcome("deny", cases.find((c) => c.id === "tenant-direct-write")!, 0, ""),
   ).toThrow(/failed/);
+});
+it("rejects a pool denial that mentions both writer and shape policies", async () => {
+  const tenantPool = admissionCases(await pins()).find(c => c.id === "pool-tenant-direct-write")!;
+  expect(() => evaluateCaseOutcome("deny", tenantPool, 1,
+    "ValidatingAdmissionPolicy 'cnpg-lab-writer': CNPG writer identity required\n" +
+    "ValidatingAdmissionPolicy 'cnpg-lab-shape': Request label required",
+  )).toThrow(/failed/);
 });
 
 it("scopes the lab writer/shape bindings to the lab database namespaces with the lab storage class", async () => {
@@ -195,7 +208,7 @@ it("scopes admission exercise permissions to the actor and namespace used by eac
   ] } } } });
   const poolGatekeeper = items.find(i => i.kind === "Role" && i.metadata.namespace === "lab-pool" &&
     i.metadata.name.endsWith("-gatekeeper"));
-  expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["backups"]);
+  expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["clusters", "backups"]);
 });
 it.each([false, true])("revokes all exercise bindings before admission on startup and cleanup (case failed: %s)", async failed => {
   const calls: string[][] = [];

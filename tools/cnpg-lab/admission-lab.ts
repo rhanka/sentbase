@@ -33,6 +33,7 @@ export interface AdmissionCase {
   id:
     | "valid-gatekeeper-write"
     | "tenant-direct-write"
+    | "pool-shape-gatekeeper"
     | "pool-tenant-direct-write"
     | "pool-physical-backup"
     | "gatekeeper-bad-shape"
@@ -107,6 +108,11 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     spec: { ...validCluster.spec, enableSuperuserAccess: true, instances: 2 },
   };
   const { plugins: _physical, ...logicalSpec } = validCluster.spec;
+  const poolCluster = {
+    ...validCluster,
+    metadata: { ...validCluster.metadata, name: "pool-tenant-probe", namespace: "lab-pool" },
+    spec: logicalSpec,
+  };
   const policyConfigMap = {
     apiVersion: "v1",
     kind: "ConfigMap",
@@ -235,12 +241,23 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       expectedMessage: "CNPG writer identity required",
     },
     {
+      id: "pool-shape-gatekeeper",
+      description: "Logical-only Cluster accepted for the gatekeeper",
+      actor: "gatekeeper",
+      verb: "apply",
+      namespace: "lab-pool",
+      object: poolCluster,
+      expectAllow: true,
+      expectedPolicy: null,
+      expectedMessage: null,
+    },
+    {
       id: "pool-tenant-direct-write",
       description: "Tenant direct write to the logical-only pool denied",
       actor: "tenant",
       verb: "apply",
       namespace: "lab-pool",
-      object: { apiVersion, kind: "Cluster", metadata: { name: "pool-tenant-probe", namespace: "lab-pool" }, spec: logicalSpec },
+      object: poolCluster,
       expectAllow: false,
       expectedPolicy: "cnpg-lab-writer",
       expectedMessage: "CNPG writer identity required",
@@ -359,7 +376,8 @@ export function evaluateCaseOutcome(
   stderr: string,
   now = new Date().toISOString(),
 ): AdmissionCaseReceipt {
-  const policyMatch = stderr.match(/cnpg-lab-(?:writer|shape|job-images)/)?.[0] ?? null;
+  const policies = [...new Set(stderr.match(/\bcnpg-lab-(?:writer|shape|job-images)\b/g))];
+  const policyMatch = policies[0] ?? null;
   const warned = status === 0 && (policyMatch !== null || /Warning:.*ValidatingAdmissionPolicy/i.test(stderr));
   const decision: AdmissionCaseReceipt["decision"] =
     status !== 0 ? "denied" : warned ? "warned" : "accepted";
@@ -370,11 +388,11 @@ export function evaluateCaseOutcome(
       : "denied";
   const messageMatched =
     testCase.expectedMessage === null ? policyMatch === null : stderr.includes(testCase.expectedMessage);
-  const policyMatched = testCase.expectedPolicy === null ? policyMatch === null : policyMatch === testCase.expectedPolicy;
+  const policyMatched = policies.length <= 1 && policyMatch === testCase.expectedPolicy;
   const passed = decision === expectedDecision && policyMatched && messageMatched;
   if (!passed) {
     throw new Error(
-      `Admission case ${testCase.id} (${stage}) failed: got decision=${decision} policy=${policyMatch ?? "none"}, expected decision=${expectedDecision} policy=${testCase.expectedPolicy ?? "none"}`,
+      `Admission case ${testCase.id} (${stage}) failed: got decision=${decision} policies=${policies.join(",") || "none"}, expected decision=${expectedDecision} policy=${testCase.expectedPolicy ?? "none"}`,
     );
   }
   return {
@@ -454,7 +472,7 @@ export function labRbacManifests() {
     [admissionJobsNamespace, "tenant", [job]],
     [admissionJobsNamespace, "operator", [job]],
     ["lab-pool", "tenant", [cluster]],
-    ["lab-pool", "gatekeeper", [applyRule("postgresql.cnpg.io", "backups")]],
+    ["lab-pool", "gatekeeper", [cluster, applyRule("postgresql.cnpg.io", "backups")]],
     ["lab-recovery", "gatekeeper", [cluster]],
   ] as const) {
     const name = exerciseRole + "-" + actor;
