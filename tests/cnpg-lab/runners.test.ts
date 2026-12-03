@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { admission } from "../../tools/cnpg-lab/admission.js";
 import * as admissionLab from "../../tools/cnpg-lab/admission-lab.js";
 import {
@@ -175,17 +175,57 @@ it("scopes the lab writer/shape bindings to the lab database namespaces with the
     data: expect.objectContaining({ requirePhysicalBackup: "false" }),
   }));
 });
-it("scopes admission exercise permissions to the actor and namespace used by each case", () => {
+it("scopes admission exercise permissions to the actor and namespace used by each case", async () => {
   const items = admissionLab.labRbacManifests() as {
     kind: string; metadata: { name: string; namespace?: string }; subjects?: { name: string }[];
     rules?: { resources: string[]; verbs: string[] }[];
   }[];
   expect(items.some(i => i.kind.startsWith("ClusterRole"))).toBe(false);
   const tenantBindings = items.filter(i => i.subjects?.some(s => s.name === "tenant"));
-  expect(tenantBindings.map(i => i.metadata.namespace).sort()).toEqual(["lab-dedicated", "lab-pool"]);
+  expect(tenantBindings.map(i => i.metadata.namespace).sort()).toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool"]);
+  const jobRoles = items.filter(i => i.rules?.some(r => r.resources.includes("jobs")));
+  expect(jobRoles.map(i => i.metadata.namespace)).toEqual(["lab-admission-jobs", "lab-admission-jobs"]);
+  const versions = await pins();
+  expect(admissionCases(versions).filter(c => c.object.kind === "Job").map(c => c.namespace))
+    .toEqual(["lab-admission-jobs", "lab-admission-jobs"]);
+  expect(admission(versions, "deny").items.find(
+    item => item.kind === "ValidatingAdmissionPolicyBinding" && item.metadata.name === "cnpg-lab-job-images",
+  )).toMatchObject({ spec: { matchResources: { namespaceSelector: { matchExpressions: [
+    { values: expect.arrayContaining(["lab-admission-jobs"]) },
+  ] } } } });
   const poolGatekeeper = items.find(i => i.kind === "Role" && i.metadata.namespace === "lab-pool" &&
     i.metadata.name.endsWith("-gatekeeper"));
   expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["backups"]);
+});
+it.each([false, true])("revokes all exercise bindings before admission on startup and cleanup (case failed: %s)", async failed => {
+  const calls: string[][] = [];
+  const kube = async (...args: string[]) => { calls.push(args); return ""; };
+  const result = admissionLab.withAdmissionExercise(kube, async () => {
+    calls.push(["exercise"]);
+    if (failed) throw Error("case failed");
+  });
+  if (failed) await expect(result).rejects.toThrow("case failed");
+  else await result;
+  const run = calls.findIndex(([verb]) => verb === "exercise");
+  expect(run).toBeGreaterThan(0);
+  for (const phase of [calls.slice(0, run), calls.slice(run + 1)]) {
+    const kinds = phase.map(args => args[args.indexOf("delete") + 1]);
+    const firstPolicy = kinds.indexOf("validatingadmissionpolicybinding");
+    expect(kinds.slice(0, firstPolicy)).toContain("clusterrolebinding");
+    const revoked = phase.slice(0, firstPolicy).filter(args => args.includes("rolebinding"));
+    expect(revoked.map(args => args[args.indexOf("-n") + 1]).sort())
+      .toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "lab-recovery"]);
+    expect(kinds[firstPolicy + 1]).toBe("validatingadmissionpolicy");
+    expect(kinds.slice(firstPolicy + 2)).toEqual(["role", "role", "role", "role", "clusterrole"]);
+  }
+});
+it("preserves exercise admission if a binding revocation fails", async () => {
+  const kube = vi.fn(async (...args: string[]) => {
+    if (args.includes("rolebinding")) throw Error("revocation failed");
+    return "";
+  });
+  await expect(admissionLab.withAdmissionExercise(kube, async () => {})).rejects.toThrow("revocation failed");
+  expect(kube.mock.calls.flat()).not.toContain("validatingadmissionpolicy");
 });
 it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recovery, and records rotation receipts", async () => {
   const versions = await pins();

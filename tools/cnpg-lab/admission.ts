@@ -13,6 +13,7 @@ export const actors = {
   tenant: "system:serviceaccount:lab-control:tenant",
 };
 export const catalogName = "lab-standard";
+export const admissionJobsNamespace = "lab-admission-jobs";
 
 function definition(flavor: "standard" | "postgis"): CatalogDefinition {
   return {
@@ -65,7 +66,7 @@ export function admission(p: Pins, stage: "warn" | "deny") {
       },
     ],
     storageClasses: ["lab-local"],
-    managedJobNamespaces: ["lab-dedicated", "lab-recovery", "lab-pool", "lab-moves"],
+    managedJobNamespaces: ["lab-dedicated", "lab-recovery", "lab-pool", "lab-moves", admissionJobsNamespace],
     imageScope: "lab",
   });
 }

@@ -5,8 +5,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parse, stringify } from "yaml";
 import { guardKubectlCommand, guardKubeTarget } from "@sentropic/sentbase-cloudnative/platform";
-import { renderTenantJob } from "@sentropic/sentbase-cloudnative/tenant";
-import { actors, admission, catalog, catalogName, pluginName } from "./admission.js";
+import { actors, admission, admissionJobsNamespace, catalog, catalogName, pluginName } from "./admission.js";
 import { backupFixtures } from "./backup-fixtures.js";
 import {
   atomic,
@@ -193,24 +192,21 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     },
   };
   const d4Image = versions.images.find((i) => i.admission === "d4-admitted-python")!;
-  const unapprovedTenantJob = renderTenantJob({
-    name: "tenant-unapproved-job",
-    namespace,
-    image: d4Image.repository + "@" + d4Image.digest,
-    secretName: "archive-auth",
-    command: ["pg_isready"],
-  });
+  const unapprovedTenantJob = {
+    apiVersion: "batch/v1",
+    kind: "Job",
+    metadata: { name: "tenant-unapproved-job", namespace: admissionJobsNamespace },
+    spec: { template: { spec: {
+      automountServiceAccountToken: false,
+      restartPolicy: "Never",
+      containers: [{ name: "probe", image: d4Image.repository + "@" + d4Image.digest, command: ["pg_isready"] }],
+    } } },
+  };
   const operatorReconcileJob = {
-    ...renderTenantJob({
-      name: "operator-initdb-reconcile",
-      namespace,
-      image: d4Image.repository + "@" + d4Image.digest,
-      secretName: "archive-auth",
-      command: ["pg_isready"],
-    }),
+    ...unapprovedTenantJob,
     metadata: {
       name: "operator-initdb-reconcile",
-      namespace,
+      namespace: admissionJobsNamespace,
       labels: { "cnpg.io/cluster": "admission-probe", "cnpg.io/jobRole": "initdb" },
     },
   };
@@ -336,7 +332,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       description: "Job with a non-approved digest denied",
       actor: "tenant",
       verb: "apply",
-      namespace,
+      namespace: admissionJobsNamespace,
       object: unapprovedTenantJob,
       expectAllow: false,
       expectedPolicy: "cnpg-lab-job-images",
@@ -347,7 +343,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       description: "Operator reconciliation unaffected",
       actor: "operator",
       verb: "apply",
-      namespace,
+      namespace: admissionJobsNamespace,
       object: operatorReconcileJob,
       expectAllow: true,
       expectedPolicy: null,
@@ -430,8 +426,9 @@ export async function runAdmissionMatrix(versions: Pins, deps: AdmissionLabRunne
 }
 
 const exerciseRole = "cnpg-lab-admission-exercise";
+const exerciseNamespaces = [admissionJobsNamespace, "lab-dedicated", "lab-pool", "lab-recovery"];
 export function labRbacManifests() {
-  const namespaces = ["lab-control", "lab-dedicated", "lab-recovery", "lab-pool", "lab-moves", "cnpg-system"];
+  const namespaces = ["lab-control", ...exerciseNamespaces, "lab-moves", "cnpg-system"];
   const items: object[] = namespaces.map((name) => ({
     apiVersion: "v1",
     kind: "Namespace",
@@ -452,9 +449,10 @@ export function labRbacManifests() {
   const job = applyRule("batch", "jobs");
   for (const [namespace, actor, rules] of [
     ["lab-dedicated", "gatekeeper", [cluster]],
-    ["lab-dedicated", "tenant", [cluster, job,
+    ["lab-dedicated", "tenant", [cluster,
       applyRule("", "configmaps", "cnpg-lab-policy"), applyRule("barmancloud.cnpg.io", "objectstores", "tenant-a")]],
-    ["lab-dedicated", "operator", [job]],
+    [admissionJobsNamespace, "tenant", [job]],
+    [admissionJobsNamespace, "operator", [job]],
     ["lab-pool", "tenant", [cluster]],
     ["lab-pool", "gatekeeper", [applyRule("postgresql.cnpg.io", "backups")]],
     ["lab-recovery", "gatekeeper", [cluster]],
@@ -474,19 +472,26 @@ export function labRbacManifests() {
 
 const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images"] as const;
 
-async function cleanupAdmissionPolicies(target: string[]) {
-  await runLabKubectl(target, [
-    "delete",
-    "validatingadmissionpolicybinding",
-    ...admissionPolicyNames,
-    "--ignore-not-found",
-  ]);
-  await runLabKubectl(target, [
-    "delete",
-    "validatingadmissionpolicy",
-    ...admissionPolicyNames,
-    "--ignore-not-found",
-  ]);
+export async function withAdmissionExercise(kube: (...args: string[]) => Promise<string>, exercise: () => Promise<void>) {
+  const names = Object.keys(actors).map(actor => exerciseRole + "-" + actor);
+  const ignore = "--ignore-not-found";
+  async function cleanup() {
+    // Include every previous namespaced grant and the legacy cluster-wide grant.
+    await kube("delete", "clusterrolebinding", exerciseRole, ignore);
+    for (const namespace of exerciseNamespaces)
+      await kube("-n", namespace, "delete", "rolebinding", ...names, ignore);
+    await kube("delete", "validatingadmissionpolicybinding", ...admissionPolicyNames, ignore);
+    await kube("delete", "validatingadmissionpolicy", ...admissionPolicyNames, ignore);
+    for (const namespace of exerciseNamespaces)
+      await kube("-n", namespace, "delete", "role", ...names, ignore);
+    await kube("delete", "clusterrole", exerciseRole, ignore);
+  }
+  await cleanup();
+  try {
+    await exercise();
+  } finally {
+    await cleanup();
+  }
 }
 
 async function main() {
@@ -495,13 +500,6 @@ async function main() {
   await liveIdentity();
   await preflight();
   const versions = await pins();
-  try {
-    await runLabKubectl(target, ["get", "crd", "clusters.postgresql.cnpg.io", "objectstores.barmancloud.cnpg.io"]);
-  } catch {
-    await installReleases(target, false);
-  }
-  await cleanupAdmissionPolicies(target);
-  await runLabKubectl(target, ["delete", "clusterrolebinding,clusterrole", exerciseRole, "--ignore-not-found"]);
   const scratch = await mkdtemp(join(dir, "admission-lab-"));
   async function applyList(items: readonly object[]) {
     const path = join(scratch, "apply.json");
@@ -509,7 +507,12 @@ async function main() {
     await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "List", items }));
     await runLabKubectl(target, ["apply", "--server-side", "--force-conflicts", "-f", path]);
   }
-  try {
+  await withAdmissionExercise((...cmd) => runLabKubectl(target, cmd), async () => {
+    try {
+      await runLabKubectl(target, ["get", "crd", "clusters.postgresql.cnpg.io", "objectstores.barmancloud.cnpg.io"]);
+    } catch {
+      await installReleases(target, false);
+    }
     await applyList([
       ...labRbacManifests(),
       catalog(versions, "standard"),
@@ -578,13 +581,7 @@ async function main() {
         await atomic(join(dir, filename), JSON.stringify(receipt, null, 2));
       },
     });
-  } finally {
-    try {
-      await cleanupAdmissionPolicies(target);
-    } finally {
-      await rm(scratch, { recursive: true, force: true });
-    }
-  }
+  }).finally(() => rm(scratch, { recursive: true, force: true }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
