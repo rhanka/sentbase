@@ -7,8 +7,8 @@ import type {
 import { validateDatabaseRequest } from "../contracts/request.js";
 import { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 import { plan } from "./plan.js";
-import { hasClusterIsolation } from "./isolation.js";
-import type { LifecycleChange, LifecyclePlan } from "./lifecycle.js";
+import { hasClusterIsolation, targetPlanDigest } from "./isolation.js";
+import { lifecyclePlanDigest, type LifecycleChange, type LifecyclePlan } from "./lifecycle.js";
 import type { PolicyInstallation } from "./policy-installation.js";
 import { approvedTeardown, clusterQuiescent, isTeardown, teardownDelete, type PolicyCleanup } from "./teardown.js";
 
@@ -98,7 +98,7 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const op = structuredClone(context);
       const refused = () => outcome(op, "apply-target", "refused");
       if (
-        op.planDigest !== planDigest || digest([requestDigest, policyDigest, changes, secretIntents]) !== planDigest ||
+        op.planDigest !== planDigest || targetPlanDigest(requestDigest, policyDigest, changes, secretIntents) !== planDigest ||
         changes.some(c => !op.allowedNamespaces.includes(c.object.metadata.namespace)) ||
         !hasClusterIsolation(changes) ||
         secretIntents.length !== op.expectedSecrets.length ||
@@ -142,7 +142,7 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const context = structuredClone(execution);
       const plan = structuredClone(input);
       const { action, steps, planDigest, evidenceHash } = plan;
-      if (planDigest !== context.planDigest || planDigest !== digest([action, steps, evidenceHash]) ||
+      if (planDigest !== context.planDigest || planDigest !== lifecyclePlanDigest(action, steps, evidenceHash) ||
           steps.some(s => !context.allowedNamespaces.includes(resource(s).namespace))) return outcome(context, action, "refused");
       if (isTeardown(action)) {
         const teardown = approvedTeardown(plan, context);

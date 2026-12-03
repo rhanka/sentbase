@@ -1,7 +1,7 @@
-import { digest, namedRef } from "../contracts/outcome.js";
+import { namedRef } from "../contracts/outcome.js";
 import type { KubeWritePort, NamedRef, Operation, ScopedCallerContext, UidAndVersion } from "../contracts/ports.js";
-import { hasClusterIsolation } from "./isolation.js";
-import type { LifecyclePlan } from "./lifecycle.js";
+import { hasClusterIsolation, targetPlanDigest } from "./isolation.js";
+import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
 import type { plan } from "./plan.js";
 
 export interface PolicyInstallation {
@@ -16,10 +16,10 @@ export async function installNetworkPolicies(input: ReturnType<typeof plan> | Li
   const plan = structuredClone(input);
   const { planDigest, allowedNamespaces } = structuredClone(execution);
   const lifecycle = "steps" in plan;
-  const computed = lifecycle ? digest([plan.action, plan.steps, plan.evidenceHash])
-    : digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  const computed = lifecycle ? lifecyclePlanDigest(plan.action, plan.steps, plan.evidenceHash)
+    : targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
   if (plan.planDigest !== planDigest || computed !== planDigest)
-    throw new Error("Expected an approved plan digest");
+    throw new Error("Expected an approved plan digest under current isolation rules; replan before installing policies");
   const changes = lifecycle ? plan.steps.flatMap(step => step.verb === "apply" ? [step.change] : []) : plan.changes;
   const namespaces = lifecycle ? plan.steps.map(step => step.verb === "apply"
     ? step.change.object.metadata.namespace : step.change.ref.namespace) : changes.map(change => change.object.metadata.namespace);

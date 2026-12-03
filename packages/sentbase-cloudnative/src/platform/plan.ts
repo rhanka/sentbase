@@ -1,4 +1,5 @@
 import { digest } from "../contracts/outcome.js";
+import { targetPlanDigest } from "./isolation.js";
 import type { LoginPair } from "../contracts/hba.js";
 import {
   crossTenantRefusal,
@@ -262,7 +263,7 @@ export function planSlots(membership: DatabaseSlot[], policy: PlatformPolicy, qu
   return {
     requestDigest,
     policyDigest,
-    planDigest: digest([requestDigest, policyDigest, changes, secretIntents]),
+    planDigest: targetPlanDigest(requestDigest, policyDigest, changes, secretIntents),
     target,
     required: quotaReport.delta,
     peak: quotaReport.peak,

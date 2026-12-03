@@ -9,6 +9,7 @@ import {
   type ExpectedSecretRef, type NamedRef, type SafeObservation, type UidAndVersion, type WriteResult,
 } from "@sentropic/sentbase-cloudnative/contracts";
 import { digest } from "../src/contracts/outcome.js";
+import { targetPlanDigest } from "../src/platform/isolation.js";
 import { policy, quota, request } from "./fixtures.js";
 
 const namespace = "geo-preprod";
@@ -90,7 +91,7 @@ it.each(["lost create race", "revision conflict", "post-write drift", "terminati
     const { service, plan, context, observations, apply } = memoryKube();
     if (scenario === "revision conflict") {
       plan.changes[0]!.expected = version;
-      plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+      plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
     }
     const first = observations.values().next().value!;
     if (scenario === "post-write drift") first.resourceVersion = "21";
@@ -112,7 +113,7 @@ it.each(["lost create race", "revision conflict", "post-write drift", "terminati
 it("accepts the installer's post-write revision for a conditional policy update", async () => {
   const { service, plan, context, observations } = memoryKube();
   plan.changes[0]!.expected = version;
-  plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
   const policyInstallation = installPolicies(plan, observations);
   const write = vi.fn(async ({ object }: ConditionalObjectChange) => ({
     ...observations.get(key({ kind: object.kind, ...object.metadata }))!, disposition: "applied" as const,
@@ -130,7 +131,7 @@ it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second pol
     if (scenario === "out-of-scope second policy") second.metadata.namespace = "foreign";
     if (scenario === "unrelated second policy") second.metadata.name = "other-cluster-egress";
     const approved = scenario === "mismatched bytes" ? context.planDigest :
-      digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+      targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
     plan.planDigest = approved;
     const write = vi.fn(async () => ({ ...version, disposition: "applied" as const }));
     const result = installNetworkPolicies(plan, { ...context, planDigest: approved }, { apply: write });
@@ -141,11 +142,38 @@ it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second pol
 it("refuses an intact ingress-only target digest on execution and retry", async () => {
   const { service, plan, context, observations, kubeRead, apply } = memoryKube();
   plan.changes = plan.changes.filter(c => c.object.metadata.name !== plan.clusterEgress.metadata.name);
-  plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
   const policyInstallation = installPolicies(plan, observations);
   for (let attempt = 0; attempt < 2; attempt++)
     expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation })).outcome).toBe("refused");
   expect(kubeRead.observe).not.toHaveBeenCalled();
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it.each(["target", "lifecycle"])("requires replanning a pre-fix %s with explicit egress", async kind => {
+  const { service, plan, context, observations, apply } = memoryKube();
+  const { apiService, apiEndpoint, apiPort = 6443 } = policy().egress;
+  const [dns, , , intraCluster] = plan.clusterEgress.spec.egress;
+  // Reproduce the aecac85 renderer: both API ports on both peers, with an unassigned S3 range.
+  plan.clusterEgress.spec.egress = [dns!, {
+    to: [{ ipBlock: { cidr: apiService + "/32" } }, { ipBlock: { cidr: apiEndpoint + "/32" } }],
+    ports: [{ protocol: "TCP", port: 443 }, { protocol: "TCP", port: apiPort }],
+  }, intraCluster!, { to: [{ ipBlock: { cidr: "192.0.2.0/24" } }], ports: [{ protocol: "TCP", port: 443 }] }];
+  const steps = plan.changes.map(change => ({ verb: "apply" as const, change }));
+  const historical = kind === "target" ? {
+    ...plan, planDigest: digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]),
+  } : {
+    action: "provision", steps, evidenceHash: undefined, planDigest: digest(["provision", steps, undefined]),
+  };
+  const { planDigest } = historical;
+  const policyInstallation = installPolicies({ planDigest, changes: plan.changes }, observations);
+  const execution = { ...context, planDigest, policyInstallation };
+  const write = vi.fn(async () => ({ ...version, disposition: "applied" as const }));
+  const result = "steps" in historical ? await service.applyLifecycle(historical, execution)
+    : await service.applyTarget(historical, execution);
+  await expect(installNetworkPolicies(historical, execution, { apply: write })).rejects.toThrow(/replan/i);
+  expect(result.outcome).toBe("refused");
+  expect(write).not.toHaveBeenCalled();
   expect(apply).not.toHaveBeenCalled();
 });
 

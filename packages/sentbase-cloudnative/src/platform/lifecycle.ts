@@ -4,14 +4,20 @@ import type {
 } from "../contracts/ports.js";
 import { dnsLabel } from "../contracts/request.js";
 import { physicalBackupSpec } from "./backup.js";
+import { isolationPolicyVersion } from "./isolation.js";
 import type { ClusterTarget } from "./render.js";
 
 export type LifecycleChange =
   | { verb: "apply"; change: ConditionalObjectChange }
   | { verb: "patch"; change: ConditionalObjectPatch }
   | { verb: "delete"; change: ConditionalObjectDelete };
+export function lifecyclePlanDigest(action: string, steps: LifecycleChange[], evidenceHash?: string) {
+  const usesIsolation = steps.some(step => step.verb === "apply" && ["Cluster", "NetworkPolicy"].includes(step.change.object.kind));
+  const inputs = [action, steps, evidenceHash];
+  return digest(usesIsolation ? [isolationPolicyVersion, ...inputs] : inputs);
+}
 export function lifecycle(action: string, steps: LifecycleChange[], evidenceHash?: string) {
-  return { action, steps, evidenceHash, planDigest: digest([action, steps, evidenceHash]) };
+  return { action, steps, evidenceHash, planDigest: lifecyclePlanDigest(action, steps, evidenceHash) };
 }
 export type LifecyclePlan = ReturnType<typeof lifecycle>;
 export function planBackupTrigger(target: Pick<ClusterTarget, "name" | "namespace" | "assignedStore">, backupName: string) {

@@ -1,6 +1,14 @@
 import { digest } from "../contracts/outcome.js";
 import type { ConditionalObjectChange } from "../contracts/ports.js";
 
+// Bump when approvals rendered under older isolation rules must be replanned.
+export const isolationPolicyVersion = "cnpg-isolation-v2";
+
+export function targetPlanDigest(requestDigest: string, policyDigest: string, changes: readonly ConditionalObjectChange[],
+  secretIntents: readonly object[]) {
+  return digest([isolationPolicyVersion, requestDigest, policyDigest, changes, secretIntents]);
+}
+
 export function isolationPolicyNames(cluster: string, scratch: boolean) {
   return [cluster + "-ingress", cluster + "-egress", ...(scratch ? [cluster + "-drill-egress"] : [])];
 }
