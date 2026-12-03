@@ -2,7 +2,7 @@ import { namedRef } from "../contracts/outcome.js";
 import type { KubeWritePort, Operation, ScopedCallerContext } from "../contracts/ports.js";
 import { hasClusterIsolation, policyPodLabels, targetPlanDigest, type InstalledPolicy } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
-import type { plan } from "./plan.js";
+import type { plan as planTarget } from "./plan.js";
 
 export interface PolicyInstallation {
   planDigest: string;
@@ -11,7 +11,7 @@ export interface PolicyInstallation {
 
 // Run on the trusted installer side. A conflicted or uncertain write cannot
 // produce a receipt. Re-observe and replan if the original preconditions are lost.
-export async function installNetworkPolicies(input: ReturnType<typeof plan> | LifecyclePlan, execution: ScopedCallerContext & Operation,
+export async function installNetworkPolicies(input: ReturnType<typeof planTarget> | LifecyclePlan, execution: ScopedCallerContext & Operation,
   writer: Pick<KubeWritePort, "apply">): Promise<PolicyInstallation> {
   const plan = structuredClone(input);
   const { planDigest, allowedNamespaces } = structuredClone(execution);
