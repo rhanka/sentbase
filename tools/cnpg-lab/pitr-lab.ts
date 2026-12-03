@@ -148,8 +148,10 @@ export function buildBucketPolicy(
   return { Version: "2012-10-17", Statement: statements };
 }
 
+const s3ServiceBackend = { namespace: "lab-s3", podSelector: { app: "s3" } };
+
 export function renderVersityGw(versions: Pins) {
-  const namespace = "lab-s3";
+  const { namespace, podSelector } = s3ServiceBackend;
   const name = "s3";
   const image = imageRef(versions, "docker.io/versity/versitygw", "v1.11.0");
   return [
@@ -158,12 +160,12 @@ export function renderVersityGw(versions: Pins) {
       apiVersion: "v1",
       kind: "Service",
       metadata: { name, namespace },
-      spec: { selector: { app: name }, ports: [{ port: 9000, targetPort: 9000 }] },
+      spec: { selector: podSelector, ports: [{ port: 9000, targetPort: 9000 }] },
     },
     {
       apiVersion: "v1",
       kind: "Pod",
-      metadata: { name, namespace, labels: { app: name } },
+      metadata: { name, namespace, labels: podSelector },
       spec: {
         automountServiceAccountToken: false,
         volumes: [
@@ -241,8 +243,8 @@ export function renderPitrManifests(
     {
       to: [
         {
-          namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "lab-s3" } },
-          podSelector: { matchLabels: { app: "s3" } },
+          namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": s3ServiceBackend.namespace } },
+          podSelector: { matchLabels: s3ServiceBackend.podSelector },
         },
       ],
       ports: [{ protocol: "TCP", port: 9000 }],
@@ -322,6 +324,7 @@ export function renderPitrManifests(
     endpointURL,
     pathStyle: true,
     egress: { apiService, apiEndpoint, s3CIDR: serviceIP + "/32", approvedS3CIDRs: [serviceIP + "/32"], s3Port: 9000 },
+    s3ServiceBackend,
   });
   return {
     fixtures,
