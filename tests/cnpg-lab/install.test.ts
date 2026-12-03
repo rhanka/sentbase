@@ -10,7 +10,7 @@ const webhook = {
   rules: [{ apiGroups: ["cert-manager.io"], apiVersions: ["v1"], operations: ["CREATE"], resources: ["*/*"] }],
 };
 function cluster(options: { crds: string; webhook?: object; resources?: string[]; endpointReady?: boolean;
-  controllerReady?: boolean; namespacePresent?: boolean }) {
+  controllerReady?: boolean; namespacePresent?: boolean; namespaceLabels?: Record<string, string> }) {
   return vi.fn(async (...args: string[]) => {
     if (args.includes("crd")) return options.crds;
     if (args.includes("validatingwebhookconfigurations"))
@@ -21,7 +21,7 @@ function cluster(options: { crds: string; webhook?: object; resources?: string[]
       return JSON.stringify({ items: [{ endpoints: [{ conditions: { ready: options.endpointReady ?? true } }] }] });
     if (args.includes("namespace") && args.includes("cnpg-system")) {
       if (options.namespacePresent === false) throw Error("Namespace missing");
-      return JSON.stringify({ metadata: { labels: { "kubernetes.io/metadata.name": "cnpg-system" } } });
+      return JSON.stringify({ metadata: { labels: { "kubernetes.io/metadata.name": "cnpg-system", ...options.namespaceLabels } } });
     }
     if (args.includes("deployments"))
       return JSON.stringify({ items: options.controllerReady === false ? [] : [{
@@ -31,6 +31,30 @@ function cluster(options: { crds: string; webhook?: object; resources?: string[]
     throw Error("Unexpected readiness query");
   });
 }
+
+it("bootstraps the verified CNPG release namespace before reusing healthy cert-manager", async () => {
+  const namespace = { apiVersion: "v1", kind: "Namespace", metadata: { name: "cnpg-system", labels: { release: "cnpg" } } };
+  const options = { crds: crd("certificates"), resources: ["certificates", "issuers"],
+    webhook: { ...webhook, namespaceSelector: { matchLabels: { release: "cnpg" } } }, namespacePresent: false,
+    namespaceLabels: {} as Record<string, string> };
+  const existing = cluster(options);
+  const kube = vi.fn(async (...args: string[]) => args[1] === "namespace" && !options.namespacePresent &&
+    args.includes("--ignore-not-found") ? "" : existing(...args));
+  const create = vi.fn(async (object: { metadata?: { labels?: Record<string, string> } }) => {
+    options.namespacePresent = true;
+    options.namespaceLabels = object.metadata?.labels ?? {};
+  });
+  const bootstrap = () => installer.bootstrapReleaseNamespace([namespace, { kind: "Deployment" }], create);
+  const dryRun = vi.fn(async (object: { spec: object }) =>
+    "ca" in object.spec || "renewBefore" in object.spec ? "cert-manager-denied" as const : "accepted" as const);
+  await expect(installer.probeCertManager(kube, dryRun, bootstrap)).resolves.toEqual({ state: "ready" });
+  expect(create).toHaveBeenCalledExactlyOnceWith(namespace);
+  expect(dryRun).toHaveBeenCalledTimes(4);
+  expect(create.mock.invocationCallOrder[0]!).toBeLessThan(dryRun.mock.invocationCallOrder[0]!);
+  expect(installer.selectInstallAssets(await pins(), { certManager: { state: "ready" } }).skippedCertManager).toBe(true);
+  await expect(installer.bootstrapReleaseNamespace([{ kind: "Deployment" }], create)).rejects.toThrow(/pinned operator release/);
+  expect(create).toHaveBeenCalledTimes(1);
+});
 
 it("keeps fresh cert-manager installation when neither the CRDs nor the webhook exist", async () => {
   const dryRun = vi.fn();
@@ -60,7 +84,7 @@ it("requires both served APIs and both cert-manager validation denials before sk
 
 it.each([
   ["controller absent", { controllerReady: false }],
-  ["release namespace absent", { namespacePresent: false }],
+  ["release namespace unreadable", { namespacePresent: false }],
   ["namespace selector excludes the release", { webhook: { ...webhook, namespaceSelector: {
     matchExpressions: [{ key: "kubernetes.io/metadata.name", operator: "NotIn", values: ["cnpg-system"] }],
   } } }],
@@ -69,7 +93,9 @@ it.each([
 ])("classifies cert-manager as partial when %s", async (_reason, overrides) => {
   const kube = cluster({ crds: crd("certificates"), webhook, resources: ["certificates", "issuers"], ...overrides });
   const dryRun = vi.fn(async () => "accepted" as const);
-  await expect(installer.probeCertManager(kube, dryRun)).resolves.toMatchObject({ state: "partial" });
+  const bootstrap = vi.fn();
+  await expect(installer.probeCertManager(kube, dryRun, bootstrap)).resolves.toMatchObject({ state: "partial" });
+  expect(bootstrap).not.toHaveBeenCalled();
   expect(dryRun).not.toHaveBeenCalled();
 });
 

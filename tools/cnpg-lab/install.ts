@@ -66,6 +66,7 @@ export function isCertManagerDenial(kind: CertProbeKind, stderr: string) {
 
 export async function probeCertManager(
   kube: (...args: string[]) => Promise<string>, dryRun: (object: CertProbe) => Promise<CertProbeResult>,
+  bootstrapNamespace?: () => Promise<void>,
 ): Promise<CertManagerState> {
   const partial = (reason: string): CertManagerState => ({ state: "partial", reason });
   let crds: string;
@@ -93,9 +94,16 @@ export async function probeCertManager(
   }
   let labels: Record<string, string>;
   try {
-    const result = JSON.parse(await kube("get", "namespace", releaseNamespace, "-o", "json"));
+    const readNamespace = () => kube("get", "namespace", releaseNamespace, "--ignore-not-found", "-o", "json");
+    let raw = await readNamespace();
+    if (!raw.trim() && bootstrapNamespace) {
+      await bootstrapNamespace();
+      raw = await readNamespace();
+    }
+    const result = JSON.parse(raw);
     labels = result.metadata.labels;
-    if (labels["kubernetes.io/metadata.name"] !== releaseNamespace) return partial("Release namespace identity is unknown");
+    if (labels["kubernetes.io/metadata.name"] !== releaseNamespace || result.metadata.deletionTimestamp)
+      return partial("Release namespace identity or readiness is unknown");
   } catch {
     return partial("Cannot verify cert-manager validation in the release namespace");
   }
@@ -187,6 +195,19 @@ export function prepareRelease(versions: Pins, yaml: string, plugin = false) {
   return objects;
 }
 
+interface ReleaseObject {
+  apiVersion?: string;
+  kind?: string;
+  metadata?: { name?: string; labels?: Record<string, string> };
+}
+
+export async function bootstrapReleaseNamespace(objects: readonly ReleaseObject[], create: (namespace: ReleaseObject) => Promise<unknown>) {
+  const namespaces = objects.filter(object => object.apiVersion === "v1" && object.kind === "Namespace" &&
+    object.metadata?.name === releaseNamespace);
+  if (namespaces.length !== 1) throw new Error("Expected the pinned operator release namespace");
+  await create(namespaces[0]!);
+}
+
 // Check every release before the first apply, then install in dependency order.
 export async function installReleases(target: string[], operatorOnly = false) {
   await readGuard(target);
@@ -202,6 +223,18 @@ export async function installReleases(target: string[], operatorOnly = false) {
     await kube("apply", "--server-side", "-f", path);
   }
   try {
+    async function loadRelease(asset: Pins["operator"]) {
+      const bytes = await download(asset.url);
+      if (hash(bytes) !== asset.sha256) throw new Error("Manifest checksum mismatch for " + asset.version);
+      const plugin = asset === versions.plugin;
+      const objects = prepareRelease(versions, bytes.toString(), plugin);
+      if (plugin && !["Issuer", "Certificate"].every(kind => {
+        const resources = objects.filter(object => object.kind === kind && object.apiVersion === certApiVersion);
+        return resources.length && resources.every(object => object.metadata.namespace === releaseNamespace);
+      })) throw new Error("Plugin certificate resources must use the verified release namespace");
+      return objects;
+    }
+    const operator = await loadRelease(versions.operator);
     const certManager = await probeCertManager(kube, async object => {
       const path = join(scratch, "cert-manager-probe.json");
       await atomic(path, JSON.stringify(object));
@@ -215,22 +248,16 @@ export async function installReleases(target: string[], operatorOnly = false) {
         if (error === denied) return "cert-manager-denied";
         throw error;
       }
-    });
+    }, () => bootstrapReleaseNamespace(operator, async object => {
+      const path = join(scratch, "release-namespace.json");
+      await atomic(path, JSON.stringify(object));
+      await kube("create", "-f", path);
+    }));
     const { assets, skippedCertManager } = selectInstallAssets(versions, { operatorOnly, certManager });
     if (skippedCertManager)
       console.log("Skipping pinned cert-manager release: controller and validation are ready in", releaseNamespace);
     const releases = [];
-    for (const asset of assets) {
-      const bytes = await download(asset.url);
-      if (hash(bytes) !== asset.sha256) throw new Error("Manifest checksum mismatch for " + asset.version);
-      const plugin = asset === versions.plugin;
-      const objects = prepareRelease(versions, bytes.toString(), plugin);
-      if (plugin && !["Issuer", "Certificate"].every(kind => {
-        const resources = objects.filter(object => object.kind === kind && object.apiVersion === certApiVersion);
-        return resources.length && resources.every(object => object.metadata.namespace === releaseNamespace);
-      })) throw new Error("Plugin certificate resources must use the verified release namespace");
-      releases.push(objects);
-    }
+    for (const asset of assets) releases.push(asset === versions.operator ? operator : await loadRelease(asset));
     for (const objects of releases) {
       const deployments = objects.filter((o) => o.kind === "Deployment");
       // cert-manager can call its webhook as soon as the controller starts.
