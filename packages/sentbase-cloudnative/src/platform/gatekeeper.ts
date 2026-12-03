@@ -9,6 +9,7 @@ import { readClusterStatus, readDatabaseStatus } from "../contracts/status.js";
 import { plan } from "./plan.js";
 import type { LifecycleChange, LifecyclePlan } from "./lifecycle.js";
 import type { PolicyInstallation } from "./policy-installation.js";
+import { approvedTeardown, clusterQuiescent, isTeardown, teardownDelete, type PolicyCleanup } from "./teardown.js";
 
 export interface GatekeeperPorts {
   kubeRead: KubeReadPort;
@@ -17,6 +18,7 @@ export interface GatekeeperPorts {
 export interface LifecycleExecutionContext extends ScopedCallerContext, Operation {
   // Supplied by the trusted installer, never by the tenant requesting the Cluster.
   policyInstallation?: PolicyInstallation;
+  policyCleanup?: PolicyCleanup;
 }
 export interface TargetExecutionContext extends LifecycleExecutionContext {
   expectedSecrets: readonly (ExpectedSecretRef & UidAndVersion)[];
@@ -149,10 +151,33 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       const writes = changes.filter(c => c.object.kind !== "NetworkPolicy");
       return execute({ ...kubeWrite, apply }, writes.map(change => ({ verb: "apply", change })), op, "apply-target");
     },
-    async applyLifecycle(input: LifecyclePlan, context: LifecycleExecutionContext): Promise<ExecutionOutcome> {
-      const { action, steps, planDigest, evidenceHash } = structuredClone(input);
+    async applyLifecycle(input: LifecyclePlan, execution: LifecycleExecutionContext): Promise<ExecutionOutcome> {
+      const context = structuredClone(execution);
+      const plan = structuredClone(input);
+      const { action, steps, planDigest, evidenceHash } = plan;
       if (planDigest !== context.planDigest || planDigest !== digest([action, steps, evidenceHash]) ||
           steps.some(s => !context.allowedNamespaces.includes(resource(s).namespace))) return outcome(context, action, "refused");
+      if (isTeardown(action)) {
+        const teardown = approvedTeardown(plan, context);
+        if (!teardown) return outcome(context, action, "refused");
+        const deletes = teardown.targets.filter(target => target.ref.kind !== "NetworkPolicy");
+        const result = await execute({ ...kubeWrite, delete: target => teardownDelete(
+          target as typeof deletes[number], kubeRead, kubeWrite,
+        ) }, deletes.map(change => ({ verb: "delete", change })), context, action);
+        if (result.outcome !== "applied" && result.outcome !== "unchanged") return result;
+        try {
+          if (!await clusterQuiescent(kubeRead, teardown.cluster)) return { ...result, outcome: "partial" };
+          if (!teardown.policies.length) return result;
+          if (context.policyCleanup?.planDigest !== planDigest) return { ...result, outcome: "partial" };
+          for (const { ref } of teardown.policies)
+            if (await kubeRead.observe(ref)) return { ...result, outcome: "partial" };
+          return { ...result, outcome: "applied" };
+        } catch {
+          return { ...result, outcome: "partial" };
+        }
+      }
+      if (steps.some(step => step.verb !== "apply" && resource(step).kind === "NetworkPolicy"))
+        return outcome(context, action, "refused");
       const applies = steps.flatMap(step => step.verb === "apply" ? [step.change] : []);
       if (!hasClusterIsolation(applies)) return outcome(context, action, "refused");
       const policyFailure = await verifyPolicies(applies, context);

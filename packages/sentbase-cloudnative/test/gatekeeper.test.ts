@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
-  ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
+  cleanupNetworkPolicies, ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
   planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
 } from "@sentropic/sentbase-cloudnative/platform";
@@ -48,6 +48,7 @@ function memoryKube() {
     if (!live || live.uid !== target.expected.uid || live.resourceVersion !== target.expected.resourceVersion)
       throw new ConditionalWriteConflict();
     objects.delete(key(target.ref));
+    observations.delete(key(target.ref));
     return { ...live, disposition: "applied" };
   });
   const service = createGatekeeperService({ kubeRead, kubeWrite: { apply, patch, delete: remove } });
@@ -338,7 +339,7 @@ it("triggers only an assigned physical archive and applies suspend/resume at the
   }
 });
 it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
-  const { service, context, objects, remove } = memoryKube();
+  const { service, context, objects, observations, kubeRead, remove } = memoryKube();
   const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
   const db = { ref: { kind: "Database", namespace, name: "maps" }, expected: version };
   const backup = { ref: { kind: "Backup", namespace, name: "geo-001" }, expected: version };
@@ -350,6 +351,8 @@ it.each(["scratch", "retire"])("orphan-deletes only approved revisions in depend
     : planRetirement({ cluster, approvedObjects, acceptanceEvidenceHash: evidence });
   const evidence = "a".repeat(64);
   for (const target of [netpol, cluster, db, backup, schedule, pvc]) objects.set(key(target.ref), version);
+  for (const target of [netpol, cluster, db, backup, schedule])
+    observations.set(key(target.ref), { ref: target.ref as SafeObservation["ref"], ...version, conditions: [] });
   expect(() => build([db, cluster], "")).toThrow();
   expect(() => build([db], evidence)).toThrow();
   expect(() => build([cluster, pvc], evidence)).toThrow();
@@ -362,11 +365,42 @@ it.each(["scratch", "retire"])("orphan-deletes only approved revisions in depend
   const op = { ...context, planDigest: action.planDigest };
   expect((await service.applyLifecycle(action, { ...op, planDigest: "unapproved" })).outcome).toBe("refused");
   expect(remove).not.toHaveBeenCalled();
-  expect((await service.applyLifecycle(action, op)).outcome).toBe("applied");
+  expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
   expect(remove.mock.calls.map(([s]) => s)).toEqual([schedule, backup, db, cluster].map(t => ({ ...t, propagationPolicy: "Orphan" })));
   expect(objects.has(key(netpol.ref))).toBe(true);
   expect(objects.has(key(pvc.ref))).toBe(true);
-  expect((await service.applyLifecycle(action, op)).outcome).toBe("refused");
+  const installerDelete = vi.fn(remove.getMockImplementation()!);
+  const policyCleanup = await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete });
+  expect(installerDelete).toHaveBeenCalledExactlyOnceWith({ ...netpol, propagationPolicy: "Orphan" });
+  expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
+  expect((await service.applyLifecycle(action, { ...op, policyCleanup })).outcome).toBe("applied");
+  expect(remove).toHaveBeenCalledTimes(4);
+});
+
+it("keeps teardown isolation for surviving pods and refuses a same-name policy replacement", async () => {
+  const { service, context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const policyRef = { kind: "NetworkPolicy" as const, namespace, name: "geo-egress" };
+  const policy = { ref: policyRef, expected: version };
+  const action = planRetirement({ cluster, approvedObjects: [cluster, policy], acceptanceEvidenceHash: "a".repeat(64) });
+  const op = { ...context, planDigest: action.planDigest };
+  objects.set(key(cluster.ref), version);
+  observations.set(key(cluster.ref), { ref: cluster.ref, ...version, conditions: [] });
+  const pod = { ref: { kind: "Pod" as const, namespace, name: "geo-1" }, ...version, conditions: [], clusterName: "geo" };
+  observations.set(key(pod.ref), pod);
+
+  expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
+  expect(kubeRead.list).toHaveBeenCalledWith({ kind: "Pod", namespace, labels: { "cnpg.io/cluster": "geo" } });
+  const installerDelete = vi.fn(remove.getMockImplementation()!);
+  const replacement = { uid: "replacement", resourceVersion: "26" };
+  objects.set(key(policyRef), replacement);
+  observations.set(key(policyRef), { ref: policyRef, ...replacement, conditions: [] });
+  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).toBeUndefined();
+  expect(installerDelete).not.toHaveBeenCalled();
+  observations.delete(key(pod.ref));
+  await expect(cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).rejects.toBeInstanceOf(ConditionalWriteConflict);
+  expect(objects.get(key(policyRef))).toEqual(replacement);
+  expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
 });
 
 it("plans PITR recovery to an isolated scratch namespace with a separate read-only identity", () => {

@@ -54,7 +54,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] R1 · Reject obsolete Cluster plans and install the scratch isolation baseline.
 - [x] R2 · Bind policy write receipts to the plan and live revision.
 - [x] R3 · Revoke exercise bindings before removing admission.
-- [ ] R4 · Keep isolation until teardown and installer cleanup are confirmed.
+- [x] R4 · Keep isolation until teardown and installer cleanup are confirmed.
 - [ ] R5 · Resolve approved move peers in the runnable path.
 - [ ] R6 · Exercise pool writer denial independently from shape.
 - [ ] R7 · Assign named parameter and store deletion.
