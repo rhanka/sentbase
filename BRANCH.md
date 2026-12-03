@@ -57,5 +57,6 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] R4 · Keep isolation until teardown and installer cleanup are confirmed.
 - [x] R5 · Resolve approved move peers in the runnable path.
 - [x] R6 · Exercise pool writer denial independently from shape.
-- [ ] R7 · Assign named parameter and store deletion.
+- [x] R7 · Assign named parameter and store deletion.
+  - [x] After workload teardown, the installer deletes the assigned ObjectStore before the parameter ConfigMap. Remove the parameter after confirming that the store is gone.
 - [ ] R8 · Verify cert-manager admission in the release namespace.

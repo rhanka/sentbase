@@ -38,6 +38,22 @@ it("allows the gatekeeper to verify NetworkPolicies without writing them", () =>
   expect(role.rules?.filter(rule => rule.apiGroups instanceof Array && rule.apiGroups.includes("networking.k8s.io")))
     .toEqual([{ apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get"] }]);
 });
+it("grants the existing installer deletion only on the assigned parameter and store names", () => {
+  const items = renderActorRbac({
+    ...config, actors: { ...actors, installer: "system:serviceaccount:platform-control:installer" },
+  }).items as RbacItem[];
+  const forInstaller = items.filter(item => item.metadata.name === "sentbase-cnpg-installer");
+  const role = (namespace: string) => forInstaller.find(i => i.kind === "Role" && i.metadata.namespace === namespace);
+  expect(role("geo-preprod")?.rules?.filter(r => (r.verbs as string[]).includes("delete"))).toEqual([
+    { apiGroups: [""], resources: ["configmaps"], resourceNames: ["sentbase-cnpg-policy"], verbs: ["delete"] },
+    { apiGroups: ["barmancloud.cnpg.io"], resources: ["objectstores"], resourceNames: ["geo-store"], verbs: ["delete"] },
+  ]);
+  expect(role("pg-shared-nonprod")?.rules?.flatMap(r => r.resources)).toEqual(["configmaps", "configmaps"]);
+  expect(forInstaller.find(item => item.kind === "RoleBinding")?.subjects).toEqual([
+    { kind: "ServiceAccount", namespace: "platform-control", name: "installer" },
+  ]);
+  expect(items.filter(item => item.kind === "ServiceAccount")).toHaveLength(2);
+});
 it("authorizes named archive and login Secret GETs and denies unrelated or collection reads", () => {
   const role = rendered().items.find(i => i.kind === "Role" && i.metadata.namespace === "geo-preprod" &&
     i.metadata.name.endsWith("-gatekeeper"))!;

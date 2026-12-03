@@ -43,6 +43,17 @@ export function renderAdmission(config: AdmissionConfig) {
   const paramKind = { apiVersion: "v1", kind: "ConfigMap" };
   const storeGroup = "barmancloud.cnpg.io";
   const parameterName = prefix + "-policy";
+  const parameters = config.namespaces.map(policy => ({
+    apiVersion: "v1",
+    kind: "ConfigMap" as const,
+    metadata: { name: parameterName, namespace: policy.namespace },
+    data: namespaceParameters(policy),
+  }));
+  const assignedStoreDeletes = parameters.filter(parameter => parameter.data.assignedStore)
+    .map(({ metadata, data }) => "(request.namespace == " + JSON.stringify(metadata.namespace) +
+      " && oldObject.metadata.name == " + JSON.stringify(data.assignedStore) + ")");
+  const assignedDelete = "(request.resource.resource == 'configmaps' ? oldObject.metadata.name == " +
+    JSON.stringify(parameterName) + " : (" + (assignedStoreDeletes.join(" || ") || "false") + "))";
   type NamedExpression = { name: string; expression: string };
   const policy = (
     name: string,
@@ -149,8 +160,8 @@ export function renderAdmission(config: AdmissionConfig) {
           JSON.stringify([actors.gatekeeper, actors.operator]) +
           " : ((request.operation == 'UPDATE' && request.userInfo.username == " +
           JSON.stringify(actors.gatekeeper) + ")" +
-          (actors.installer ? " || (request.operation == 'CREATE' && request.userInfo.username == " +
-            JSON.stringify(actors.installer) + ")" : "") + ")",
+          (actors.installer ? " || (request.userInfo.username == " + JSON.stringify(actors.installer) +
+            " && (request.operation == 'CREATE' || (request.operation == 'DELETE' && " + assignedDelete + ")))" : "") + ")",
         "CNPG writer identity required",
       ),
       check(
@@ -337,12 +348,6 @@ export function renderAdmission(config: AdmissionConfig) {
       "Every container and init container requires an approved image digest",
     )],
   });
-  const parameters = config.namespaces.map((policy) => ({
-    apiVersion: "v1",
-    kind: "ConfigMap" as const,
-    metadata: { name: prefix + "-policy", namespace: policy.namespace },
-    data: namespaceParameters(policy),
-  }));
   const physicalPrefixes = config.namespaces
     .filter((p) => !p.recovery && (p.requirePhysicalBackup ?? true))
     .map((p) => p.assignedBackupPrefix!);

@@ -42,14 +42,15 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
   "reserves parameter and ObjectStore creation for the installer and updates for the gatekeeper on %s",
   (operation) => {
     const writer = spec("writer");
-    for (const [group, resource, name, protectedResource] of [
-      ["", "configmaps", "sentbase-cnpg-policy", true],
-      ["", "configmaps", "other", false],
-      ["barmancloud.cnpg.io", "objectstores", "geo-store", true],
+    for (const [group, resource, name, protectedResource, assigned] of [
+      ["", "configmaps", "sentbase-cnpg-policy", true, true],
+      ["", "configmaps", "other", false, false],
+      ["barmancloud.cnpg.io", "objectstores", "geo-store", true, true],
+      ["barmancloud.cnpg.io", "objectstores", "other", true, false],
     ] as const) {
       const object = { metadata: { name } };
       const scope = (username: string) => ({
-        request: { resource: { group, resource }, operation, userInfo: { username } },
+        request: { resource: { group, resource }, operation, namespace: params.namespace, userInfo: { username } },
         object: operation === "DELETE" ? null : object,
         oldObject: operation === "DELETE" ? object : null,
       });
@@ -57,7 +58,8 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
       if (protectedResource) {
         expect(evaluate(writer.validations[0]!.expression, scope("tenant"))).toBe(false);
         expect(evaluate(writer.validations[0]!.expression, scope(actors.gatekeeper))).toBe(operation === "UPDATE");
-        expect(evaluate(writer.validations[0]!.expression, scope(actors.installer))).toBe(operation === "CREATE");
+        expect(evaluate(writer.validations[0]!.expression, scope(actors.installer)))
+          .toBe(operation === "CREATE" || (operation === "DELETE" && assigned));
       }
     }
     expect(evaluate(writer.validations[0]!.expression, {
