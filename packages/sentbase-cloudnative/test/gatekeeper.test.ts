@@ -62,7 +62,7 @@ function memoryKube() {
   };
   return { service, plan, objects, observations, kubeRead, secretMetadata, apply, patch, remove, context };
 }
-function installPolicies(plan: ReturnType<typeof memoryKube>["plan"], observations: Map<string, SafeObservation>) {
+function installPolicies(plan: { planDigest: string; changes: readonly ConditionalObjectChange[] }, observations: Map<string, SafeObservation>) {
   const policies = plan.changes.filter(({ object }) => object.kind === "NetworkPolicy").map(({ object, expected }) => {
     const ref = { kind: "NetworkPolicy" as const, ...object.metadata };
     const live = {
@@ -122,22 +122,44 @@ it("accepts the installer's post-write revision for a conditional policy update"
   expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation: receipt })).outcome).toBe("applied");
 });
 it("refuses an intact ingress-only target digest on execution and retry", async () => {
-  const { service, plan, context, apply } = memoryKube();
+  const { service, plan, context, observations, kubeRead, apply } = memoryKube();
   plan.changes = plan.changes.filter(c => c.object.metadata.name !== plan.clusterEgress.metadata.name);
   plan.planDigest = digest([plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents]);
+  const policyInstallation = installPolicies(plan, observations);
   for (let attempt = 0; attempt < 2; attempt++)
-    expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest })).outcome).toBe("refused");
+    expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation })).outcome).toBe("refused");
+  expect(kubeRead.observe).not.toHaveBeenCalled();
   expect(apply).not.toHaveBeenCalled();
 });
 
 it("refuses recovery without its planned scratch network baseline", async () => {
-  const { service, plan, context, apply } = memoryKube();
-  const action = lifecycle("pitr-recovery", [
+  const { service, plan, context, observations, kubeRead, apply } = memoryKube();
+  const ingressOnly = lifecycle("pitr-recovery", [
     { verb: "apply", change: { object: plan.networkPolicy, expected: "absent" } },
     { verb: "apply", change: { object: plan.cluster, expected: "absent" } },
   ]);
-  expect((await service.applyLifecycle(action, { ...context, planDigest: action.planDigest })).outcome).toBe("refused");
+  const legacyHandoff = installPolicies({ ...ingressOnly, changes: [
+    { object: plan.networkPolicy, expected: "absent" },
+  ] }, observations);
+  expect((await service.applyLifecycle(ingressOnly, {
+    ...context, planDigest: ingressOnly.planDigest, policyInstallation: legacyHandoff,
+  })).outcome).toBe("refused");
+  expect(kubeRead.observe).not.toHaveBeenCalled();
+
+  const approved = lifecycle("pitr-recovery", [
+    { verb: "apply", change: { object: plan.networkPolicy, expected: "absent" } },
+    { verb: "apply", change: { object: plan.clusterEgress, expected: "absent" } },
+    { verb: "apply", change: { object: plan.cluster, expected: "absent" } },
+  ]);
+  const policyInstallation = installPolicies({ ...approved, changes: plan.changes }, observations);
+  const egressId = key({ kind: "NetworkPolicy", ...plan.clusterEgress.metadata });
+  const egress = observations.get(egressId)!;
+  observations.delete(egressId);
+  const op = { ...context, planDigest: approved.planDigest, policyInstallation };
+  expect((await service.applyLifecycle(approved, op)).outcome).toBe("refused");
   expect(apply).not.toHaveBeenCalled();
+  observations.set(egressId, egress);
+  expect((await service.applyLifecycle(approved, op)).outcome).toBe("applied");
 });
 it("validates and plans offline, then checks named Secret revisions before the first conditional write", async () => {
   const { service, plan, context, secretMetadata, apply } = memoryKube();
@@ -370,6 +392,11 @@ it.each(["scratch", "retire"])("orphan-deletes only approved revisions in depend
   expect(objects.has(key(netpol.ref))).toBe(true);
   expect(objects.has(key(pvc.ref))).toBe(true);
   const installerDelete = vi.fn(remove.getMockImplementation()!);
+  observations.set(key(cluster.ref), { ref: cluster.ref, ...version, conditions: [], deletionTimestamp: "2026-12-03T12:00:00Z" });
+  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).toBeUndefined();
+  expect(installerDelete).not.toHaveBeenCalled();
+  observations.delete(key(cluster.ref));
+
   const policyCleanup = await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete });
   expect(installerDelete).toHaveBeenCalledExactlyOnceWith({ ...netpol, propagationPolicy: "Orphan" });
   expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
