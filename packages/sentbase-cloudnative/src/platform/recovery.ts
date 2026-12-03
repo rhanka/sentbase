@@ -10,6 +10,7 @@ import {
   renderNetworkPolicy,
   type ClusterEgressConfig,
   type ClusterTarget,
+  type SqlEgressPeer,
 } from "./render.js";
 
 export interface RecoveryInput {
@@ -24,10 +25,14 @@ export interface RecoveryInput {
   drillPodSelector?: Record<string, string>;
   // Scoped egress for the scratch Cluster and drill pods.
   egress: ClusterEgressConfig;
+  // Trusted backend for the assigned S3 Service when policy is enforced after DNAT.
+  s3ServiceBackend?: Extract<SqlEgressPeer, { namespace: string }>;
 }
 
 // The host binds a read-only S3 identity and materializes the returned ObjectStore before apply.
-export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector, egress }: RecoveryInput) {
+export function planRecovery({
+  source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector, egress, s3ServiceBackend,
+}: RecoveryInput) {
   if (!egress) throw new Error("PITR requires approved scratch egress inputs");
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
@@ -58,7 +63,7 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
     networkPolicy.spec.ingress[0]!,
     { from: [{ podSelector: { matchLabels: { ...selector } } }], ports: [{ protocol: "TCP", port: 5432 }] },
   ];
-  const clusterEgress = renderClusterEgress(target, egress);
+  const clusterEgress = renderClusterEgress(target, egress, s3ServiceBackend);
   const drillEgress = renderJobEgress({
     namespace: target.namespace, name: name + "-drill", podSelector: selector, egress,
     sqlPeers: [{ namespace: target.namespace, podSelector: { "cnpg.io/cluster": target.name } }],

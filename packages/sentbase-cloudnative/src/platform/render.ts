@@ -175,8 +175,12 @@ function ipEgress(cidr: string, port: number) {
 function apiEgress(apiService: string, apiEndpoint: string, apiPort: number) {
   return [ipEgress(apiService + "/32", 443), ipEgress(apiEndpoint + "/32", apiPort)];
 }
-export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgressConfig) {
+export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgressConfig,
+  s3ServiceBackend?: Extract<SqlEgressPeer, { namespace: string }>) {
   const { apiPort, dnsNamespace, s3CIDR, s3Port } = egressInputs(egress);
+  if (s3ServiceBackend && (!dnsLabel.test(s3ServiceBackend.namespace) || !validLabels(s3ServiceBackend.podSelector)))
+    throw new Error("Expected a namespace and pod selector for the assigned S3 Service backend");
+  // CNPG labels both instance pods and bootstrap Job pod templates with the Cluster name.
   const clusterPods = { matchLabels: { "cnpg.io/cluster": target.name } };
   return {
     apiVersion: "networking.k8s.io/v1",
@@ -193,6 +197,14 @@ export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgress
           ports: [...tcp(5432), ...tcp(8000)],
         },
         ipEgress(s3CIDR, s3Port),
+        // Service traffic can be evaluated by the CNI after DNAT to the backend pod.
+        ...(s3ServiceBackend ? [{
+          to: [{
+            namespaceSelector: namespaceSelector(s3ServiceBackend.namespace),
+            podSelector: { matchLabels: { ...s3ServiceBackend.podSelector } },
+          }],
+          ports: tcp(s3Port),
+        }] : []),
       ],
     },
   };

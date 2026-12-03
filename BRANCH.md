@@ -70,3 +70,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] F5 · Install and retire move egress through the platform client and create the Job through the scoped tenant client.
 - [x] F6 · Constrain installer ConfigMap creation to the assigned name and allow named store cleanup reads.
 - [x] F7 · Bootstrap a confirmed-absent CNPG namespace from the verified release before cert-manager probes.
+- [x] PITR · Allow the assigned S3 Service backend for the recovery Cluster and its CNPG full-recovery Job pods before bootstrap.

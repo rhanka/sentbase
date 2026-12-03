@@ -446,6 +446,28 @@ it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recov
   ).rejects.toThrow(/rotation/);
 });
 
+it("installs S3 egress for CNPG instance and full-recovery Job pods before creating the scratch Cluster", async () => {
+  const { recoveryPlan } = renderPitrManifests(await pins(), "10.43.0.9", "10.43.0.1", "172.22.0.2");
+  const s3Rules = recoveryPlan.clusterEgress.spec.egress.filter(rule => rule.ports.some(port => port.port === 9000));
+  expect(s3Rules).toEqual([
+    { to: [{ ipBlock: { cidr: "10.43.0.9/32" } }], ports: [{ protocol: "TCP", port: 9000 }] },
+    { to: [{
+      namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "lab-s3" } },
+      podSelector: { matchLabels: { app: "s3" } },
+    }], ports: [{ protocol: "TCP", port: 9000 }] },
+  ]);
+  const labels = Object.entries(recoveryPlan.clusterEgress.spec.podSelector.matchLabels);
+  const selects = (podLabels: Record<string, string>) => labels.every(([key, value]) => podLabels[key] === value);
+  expect(selects({ "cnpg.io/cluster": "recovered", "cnpg.io/instanceName": "recovered-1" })).toBe(true);
+  expect(selects({ "cnpg.io/cluster": "recovered", "cnpg.io/jobRole": "full-recovery" })).toBe(true);
+  expect(selects({ "cnpg.io/cluster": "other", "cnpg.io/jobRole": "full-recovery" })).toBe(false);
+  expect(recoveryPlan.clusterEgress.metadata.namespace).toBe("lab-recovery");
+  const apply = vi.fn(async (_items: readonly object[]) => {});
+  await pitrLab.applyPitrRecovery(recoveryPlan, apply);
+  expect(apply.mock.calls[0]?.[0]).toContain(recoveryPlan.clusterEgress);
+  expect(apply.mock.calls[1]?.[0]).toEqual([recoveryPlan.cluster]);
+});
+
 it("samples kubectl top --containers, computes p50/p95/max and proposes minimal requests for 78%/90% reserved nodes", async () => {
   const versions = await pins();
   expect(defaultIntervalMs).toBe(15_000);
