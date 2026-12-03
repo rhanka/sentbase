@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { renderAdmission, renderBackupFixtures } from "@sentropic/sentbase-cloudnative/platform";
+import { renderActorRbac, renderAdmission, renderBackupFixtures } from "@sentropic/sentbase-cloudnative/platform";
 import { catalog, images, policy } from "./fixtures.js";
 import { evaluate } from "./cel.js";
 
@@ -67,6 +67,31 @@ it.each(["CREATE", "UPDATE", "DELETE"])(
     })).toBe(false);
   },
 );
+it("admits only the assigned ConfigMap under the installer's collection CREATE grant", () => {
+  const identity = "system:serviceaccount:platform-control:installer";
+  const serviceAccounts = { installer: identity, gatekeeper: "system:serviceaccount:platform-control:gatekeeper",
+    operator: "system:serviceaccount:cnpg-system:operator" };
+  const { items } = renderActorRbac({
+    actors: serviceAccounts,
+    policies: [params], secretIntents: [],
+  });
+  const role = items.find(item => (item as { kind: string }).kind === "Role" &&
+    (item as { metadata: { name: string } }).metadata.name.endsWith("-installer")) as
+    { rules: { apiGroups: string[]; resources: string[]; verbs: string[]; resourceNames?: string[] }[] };
+  expect(role.rules).toContainEqual({ apiGroups: [""], resources: ["configmaps"], verbs: ["create"] });
+  const writer = renderAdmission({ actors: serviceAccounts, images, catalogs: [catalog], namespaces: [params] }).items.find(item =>
+    item.kind === "ValidatingAdmissionPolicy" && item.metadata.name === "sentbase-cnpg-writer")!;
+  if (writer.kind !== "ValidatingAdmissionPolicy") throw Error("Writer policy missing");
+  const admits = (name: string | undefined, username: string) => {
+    const scope = { request: { resource: { group: "", resource: "configmaps" }, operation: "CREATE",
+      namespace: params.namespace, userInfo: { username } }, object: { metadata: name ? { name } : { generateName: "other-" } } };
+    return !evaluate(writer.spec.matchConditions![0]!.expression, scope) || evaluate(writer.spec.validations[0]!.expression, scope);
+  };
+  expect(admits("sentbase-cnpg-policy", identity)).toBe(true);
+  expect(admits("other", identity)).toBe(false);
+  expect(admits(undefined, identity)).toBe(false);
+  expect(admits("other", "unrelated-actor")).toBe(true);
+});
 it("renders the selected backup credentials and checks the store name, prefix and server identity", () => {
   const [parameter, object] = renderBackupFixtures(params, {
     parameterName: "sentbase-cnpg-policy",
