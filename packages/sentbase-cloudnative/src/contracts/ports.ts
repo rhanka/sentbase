@@ -45,6 +45,8 @@ export interface SafeObservation extends UidAndVersion {
   labels?: Readonly<Record<string, string>>;
   // For NetworkPolicy observations, project the complete live spec for verification.
   networkPolicySpec?: object;
+  // NetworkPolicy observations must project deletionTimestamp, including null for a live object.
+  deletionTimestamp?: string | null;
   managedRoles?: readonly { name: string; connectionLimit?: number }[];
   instances?: number;
   enablePDB?: boolean;
@@ -89,6 +91,7 @@ export interface WriteResult extends UidAndVersion {
 // An adapter can distinguish a rejected precondition from an uncertain transport failure.
 export class ConditionalWriteConflict extends Error {}
 export interface KubeWritePort {
+  // Enforce expected atomically: create only on absence, otherwise compare both UID and resourceVersion.
   apply(change: ConditionalObjectChange): Promise<WriteResult>;
   patch(change: ConditionalObjectPatch): Promise<WriteResult>;
   delete(target: ConditionalObjectDelete): Promise<WriteResult>;
