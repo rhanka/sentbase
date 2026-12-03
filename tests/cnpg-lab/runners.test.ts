@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expect, it, vi } from "vitest";
-import { admission } from "../../tools/cnpg-lab/admission.js";
+import { evaluate } from "../../packages/sentbase-cloudnative/test/cel.js";
+import { actors, admission } from "../../tools/cnpg-lab/admission.js";
 import * as admissionLab from "../../tools/cnpg-lab/admission-lab.js";
 import {
   admissionCases,
@@ -119,6 +120,20 @@ it("runs both admission stages including denied tenant writes and physical backu
     async applyStage(stage, bundle) {
       appliedStages.push(stage);
       expect(bundle.items.filter((i) => i.kind === "ValidatingAdmissionPolicy")).toHaveLength(3);
+      const images = bundle.items.find(i => i.kind === "ValidatingAdmissionPolicy" && i.metadata.name === "cnpg-lab-job-images");
+      if (images?.kind !== "ValidatingAdmissionPolicy") throw Error("Missing Job image policy");
+      const imageCheck = images.spec.validations[0]!.expression;
+      const reconcile = cases.find(c => c.id === "operator-reconciliation")!.object as { spec?: { template: { spec: object } } };
+      const acceptsOperatorImage = (username: string, namespace: string, dryRun: boolean) =>
+        evaluate(imageCheck, {
+          request: { userInfo: { username }, namespace, dryRun },
+          variables: { pod: reconcile.spec!.template.spec },
+        });
+      const probe = "system:serviceaccount:lab-control:admission-operator";
+      expect(acceptsOperatorImage(actors.operator, "lab-dedicated", false)).toBe(true);
+      expect(acceptsOperatorImage(probe, "lab-admission-jobs", true)).toBe(true);
+      expect(acceptsOperatorImage(probe, "lab-dedicated", true)).toBe(false);
+      expect(acceptsOperatorImage(probe, "lab-admission-jobs", false)).toBe(false);
     },
     async executeCase(testCase, stage) {
       if (testCase.expectAllow) return { status: 0, stderr: "" };
@@ -210,6 +225,47 @@ it("scopes admission exercise permissions to the actor and namespace used by eac
     i.metadata.name.endsWith("-gatekeeper"));
   expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["clusters", "backups"]);
 });
+it("installs a dry-run-only guard before granting any exercise binding", async () => {
+  const applied: (readonly any[])[] = [];
+  await admissionLab.installAdmissionExerciseRbac(async items => { applied.push(items); });
+  const [guardItems, grants] = applied;
+  const guard = guardItems!.find(item => item.kind === "ValidatingAdmissionPolicy");
+  const binding = guardItems!.find(item => item.kind === "ValidatingAdmissionPolicyBinding");
+  expect(guard?.metadata.name).toBe("cnpg-lab-exercise-dry-run");
+  expect(guard.spec.failurePolicy).toBe("Fail");
+  expect(binding.spec).toMatchObject({ policyName: guard.metadata.name, validationActions: ["Deny"] });
+  expect(guardItems!.some(item => item.kind === "RoleBinding")).toBe(false);
+  expect(grants!.filter(item => item.kind === "RoleBinding")).toHaveLength(7);
+
+  const usernames = { ...actors, operator: "system:serviceaccount:lab-control:admission-operator" };
+  const resources = { Cluster: "clusters", Backup: "backups", ConfigMap: "configmaps", ObjectStore: "objectstores", Job: "jobs" };
+  for (const testCase of admissionCases(await pins())) {
+    const { object, namespace, actor } = testCase;
+    const group = object.apiVersion.includes("/") ? object.apiVersion.split("/")[0] : "";
+    const resource = resources[object.kind as keyof typeof resources];
+    for (const operation of ["CREATE", "UPDATE", "DELETE"]) {
+      const request = { operation, namespace, resource: { group, resource }, userInfo: { username: usernames[actor] }, dryRun: false };
+      const matches = () => guard.spec.matchConditions.every(({ expression }: { expression: string }) => evaluate(expression, { request }));
+      const permits = () => guard.spec.validations.every(({ expression }: { expression: string }) => evaluate(expression, { request }));
+      expect(guard.spec.matchConstraints.resourceRules).toContainEqual(expect.objectContaining({
+        apiGroups: [group], resources: expect.arrayContaining([resource]), operations: expect.arrayContaining([operation]),
+      }));
+      expect(matches()).toBe(true);
+      expect(permits()).toBe(false);
+      request.dryRun = true;
+      expect(permits()).toBe(true);
+      request.userInfo.username = actors.operator;
+      expect(matches()).toBe(false);
+    }
+  }
+  expect(grants!.flatMap(item => item.subjects ?? [])).toContainEqual({
+    kind: "ServiceAccount", namespace: "lab-control", name: "admission-operator",
+  });
+  expect(grants!.flatMap(item => item.subjects ?? []).some(subject => subject.name === "cnpg-manager")).toBe(false);
+  const refused = vi.fn(async () => { throw Error("guard rejected"); });
+  await expect(admissionLab.installAdmissionExerciseRbac(refused)).rejects.toThrow("guard rejected");
+  expect(refused).toHaveBeenCalledTimes(1);
+});
 it.each([false, true])("revokes all exercise bindings before admission on startup and cleanup (case failed: %s)", async failed => {
   const calls: string[][] = [];
   const kube = async (...args: string[]) => { calls.push(args); return ""; };
@@ -229,6 +285,8 @@ it.each([false, true])("revokes all exercise bindings before admission on startu
     expect(revoked.map(args => args[args.indexOf("-n") + 1]).sort())
       .toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "lab-recovery"]);
     expect(kinds[firstPolicy + 1]).toBe("validatingadmissionpolicy");
+    expect(phase[firstPolicy]).toContain("cnpg-lab-exercise-dry-run");
+    expect(phase[firstPolicy + 1]).toContain("cnpg-lab-exercise-dry-run");
     expect(kinds.slice(firstPolicy + 2)).toEqual(["role", "role", "role", "role", "clusterrole"]);
   }
 });
