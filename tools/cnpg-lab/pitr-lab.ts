@@ -321,6 +321,7 @@ export function renderPitrManifests(
     parameterName: "cnpg-lab-policy",
     endpointURL,
     pathStyle: true,
+    egress: { apiService, apiEndpoint, s3CIDR: serviceIP + "/32", approvedS3CIDRs: [serviceIP + "/32"], s3Port: 9000 },
   });
   return {
     fixtures,
@@ -333,6 +334,11 @@ export function renderPitrManifests(
     onDemandBackup: onDemandBackup.verb === "apply" ? onDemandBackup.change.object : undefined,
     recoveryPlan,
   };
+}
+
+export async function applyPitrRecovery(plan: ReturnType<typeof planRecovery>, apply: (items: readonly object[]) => Promise<void>) {
+  await apply([plan.parameter, plan.objectStore, plan.networkPolicy, plan.clusterEgress, plan.drillEgress]);
+  await apply([plan.cluster]);
 }
 
 export interface BackupFailureDiagOptions {
@@ -861,11 +867,7 @@ async function main() {
       },
       async recoverInScratchAndVerify(targetTime) {
         const manifests = renderPitrManifests(versions, serviceIP, apiService, apiEndpoint, targetTime);
-        await applyList([
-          manifests.recoveryPlan.parameter,
-          manifests.recoveryPlan.objectStore,
-          manifests.recoveryPlan.cluster,
-        ]);
+        await applyPitrRecovery(manifests.recoveryPlan, applyList);
         await kube("wait", "-n", "lab-recovery", "--for=condition=Ready", "cluster/recovered", "--timeout=300s");
         const counts = (
           await sql(

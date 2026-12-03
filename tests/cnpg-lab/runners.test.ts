@@ -214,6 +214,14 @@ it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recov
   expect(readerObjectStmt.Action).toEqual(["s3:GetObject"]);
 
   const manifests = renderPitrManifests(versions, "10.43.0.9", "10.43.0.1", "172.22.0.2", "2026-11-28T20:52:57.377790Z");
+  expect(manifests.recoveryPlan.clusterEgress?.spec.egress).toContainEqual({
+    to: [{ ipBlock: { cidr: "10.43.0.9/32" } }], ports: [{ protocol: "TCP", port: 9000 }],
+  });
+  const applied: (readonly object[])[] = [];
+  await pitrLab.applyPitrRecovery(manifests.recoveryPlan, async items => { applied.push(items); });
+  expect(applied.map(items => items.map(object => Reflect.get(object, "kind")))).toEqual([
+    ["ConfigMap", "ObjectStore", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"], ["Cluster"],
+  ]);
   expect(manifests.scheduledBackup.spec.immediate).toBe(true);
   expect(manifests.sourceCluster.spec.backup).toEqual({ retentionPolicy: "7d" });
   const dedicatedStore = manifests.fixtures.find(

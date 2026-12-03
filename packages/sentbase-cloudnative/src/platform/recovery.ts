@@ -22,13 +22,13 @@ export interface RecoveryInput {
   endpointURL?: string;
   pathStyle?: boolean;
   drillPodSelector?: Record<string, string>;
-  // Scoped egress for the scratch namespace (cluster + drill pods). Absent by
-  // default; namespace-wide default-deny Egress there stays k8s-applied.
-  egress?: ClusterEgressConfig;
+  // Scoped egress for the scratch Cluster and drill pods.
+  egress: ClusterEgressConfig;
 }
 
 // The host binds a read-only S3 identity and materializes the returned ObjectStore before apply.
 export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, parameterName, endpointURL, pathStyle, drillPodSelector, egress }: RecoveryInput) {
+  if (!egress) throw new Error("PITR requires approved scratch egress inputs");
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
   const selector = drillPodSelector ?? { "sentbase.io/role": "recovery-drill" };
@@ -58,14 +58,12 @@ export function planRecovery({ source, sourcePolicy, scratch, name, targetTime, 
     networkPolicy.spec.ingress[0]!,
     { from: [{ podSelector: { matchLabels: { ...selector } } }], ports: [{ protocol: "TCP", port: 5432 }] },
   ];
-  const clusterEgress = egress ? renderClusterEgress(target, egress) : undefined;
-  const drillEgress = egress
-    ? renderJobEgress({
-      namespace: target.namespace, name: name + "-drill", podSelector: selector, egress,
-      sqlPeers: [{ namespace: target.namespace, podSelector: { "cnpg.io/cluster": target.name } }],
-    })
-    : undefined;
-  const steps = [networkPolicy, ...(clusterEgress ? [clusterEgress] : []), ...(drillEgress ? [drillEgress] : []), cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
+  const clusterEgress = renderClusterEgress(target, egress);
+  const drillEgress = renderJobEgress({
+    namespace: target.namespace, name: name + "-drill", podSelector: selector, egress,
+    sqlPeers: [{ namespace: target.namespace, podSelector: { "cnpg.io/cluster": target.name } }],
+  });
+  const steps = [networkPolicy, clusterEgress, drillEgress, cluster].map(object => ({ verb: "apply" as const, change: { object, expected: "absent" as const } }));
   const secretIntents = [{ namespace: scratch.namespace, name: readSecret, role: "restore-read-only" }];
   return { ...lifecycle("pitr-recovery", steps, digest([sourcePolicy, scratch, objectStore, secretIntents])), target, cluster, networkPolicy,
     clusterEgress, drillEgress, parameter, objectStore, secretIntents };

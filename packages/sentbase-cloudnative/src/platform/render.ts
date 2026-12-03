@@ -35,6 +35,8 @@ export interface ClusterEgressConfig {
   apiPort?: number;
   // Tenant-assigned S3 CIDR for WAL/base-backup traffic (never 0.0.0.0/0).
   s3CIDR: string;
+  // S3 endpoint TCP port (default 443).
+  s3Port?: number;
   // Exact endpoint CIDRs or provider ranges approved by the platform installer.
   approvedS3CIDRs: readonly string[];
   // Namespace hosting kube-dns (default kube-system).
@@ -145,13 +147,16 @@ function egressInputs(config: ClusterEgressConfig) {
   const apiPort = config.apiPort ?? 6443;
   if (!Number.isSafeInteger(apiPort) || apiPort < 1 || apiPort > 65535)
     throw new Error("Expected a valid API endpoint port");
+  const s3Port = config.s3Port ?? 443;
+  if (!Number.isSafeInteger(s3Port) || s3Port < 1 || s3Port > 65535)
+    throw new Error("Expected a valid S3 endpoint port");
   const dnsNamespace = config.dnsNamespace ?? "kube-system";
   if (!dnsLabel.test(dnsNamespace)) throw new Error("Expected a DNS namespace");
   const { s3CIDR, approvedS3CIDRs } = config;
   checkCidr(s3CIDR);
   if (!Array.isArray(approvedS3CIDRs) || !approvedS3CIDRs.includes(s3CIDR))
     throw new Error("Expected an approved S3 endpoint CIDR");
-  return { apiPort, dnsNamespace, s3CIDR };
+  return { apiPort, dnsNamespace, s3CIDR, s3Port };
 }
 function dnsEgress(dnsNamespace: string) {
   return {
@@ -171,7 +176,7 @@ function apiEgress(apiService: string, apiEndpoint: string, apiPort: number) {
   return [ipEgress(apiService + "/32", 443), ipEgress(apiEndpoint + "/32", apiPort)];
 }
 export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgressConfig) {
-  const { apiPort, dnsNamespace, s3CIDR } = egressInputs(egress);
+  const { apiPort, dnsNamespace, s3CIDR, s3Port } = egressInputs(egress);
   const clusterPods = { matchLabels: { "cnpg.io/cluster": target.name } };
   return {
     apiVersion: "networking.k8s.io/v1",
@@ -187,7 +192,7 @@ export function renderClusterEgress(target: ClusterTarget, egress: ClusterEgress
           to: [{ podSelector: clusterPods }],
           ports: [...tcp(5432), ...tcp(8000)],
         },
-        ipEgress(s3CIDR, 443),
+        ipEgress(s3CIDR, s3Port),
       ],
     },
   };
@@ -233,7 +238,7 @@ export function renderJobEgress({ namespace, name, podSelector, sqlPeers, egress
         { to, ports: tcp(5432) },
         ...(egress && extra ? [
           ...apiEgress(egress.apiService, egress.apiEndpoint, extra.apiPort),
-          ipEgress(extra.s3CIDR, 443),
+          ipEgress(extra.s3CIDR, extra.s3Port),
         ] : []),
       ],
     },
