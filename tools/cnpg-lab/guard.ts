@@ -6,11 +6,11 @@ import { bootstrap, config, context, hash, prepare, run, server } from "./common
 import { liveIdentity } from "./identity.js";
 export { bootstrap };
 
-export async function runLabKubectl(target: string[], cmd: string[]) {
+export async function runLabKubectl(target: string[], cmd: string[], classifyError?: (stderr: string) => Error | undefined) {
   guardKubectlCommand(cmd);
   await readGuard(target);
   await liveIdentity();
-  return run("kubectl", [...target, ...cmd]);
+  return run("kubectl", [...target, ...cmd], undefined, classifyError);
 }
 
 export function explicitTarget(args: string[]) {

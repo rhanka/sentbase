@@ -59,4 +59,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] R6 · Exercise pool writer denial independently from shape.
 - [x] R7 · Assign named parameter and store deletion.
   - [x] After workload teardown, the installer deletes the assigned ObjectStore before the parameter ConfigMap. Remove the parameter after confirming that the store is gone.
-- [ ] R8 · Verify cert-manager admission in the release namespace.
+- [x] R8 · Verify cert-manager admission in the release namespace.
