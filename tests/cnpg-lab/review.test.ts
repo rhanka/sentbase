@@ -113,7 +113,7 @@ it("uses a distinct, non-root job and a single projected passfile for each move 
     expect(spec.volumes.find((v) => v.emptyDir)?.emptyDir?.medium).toBe("Memory");
   }
 });
-it("creates the selecting egress policy before the actual move client Job", async () => {
+it("renders move egress selecting exactly the Job's task label", () => {
   const bundle = moveFixtures.renderMoveClient("move-client", "atlas", "client@sha256:" + "f".repeat(64), [
     { namespace: "lab-moves", podSelector: { app: "legacy-alpine" } },
     { namespace: "pg-shared-lab", podSelector: { "cnpg.io/cluster": "shared" } },
@@ -121,33 +121,45 @@ it("creates the selecting egress policy before the actual move client Job", asyn
   expect(bundle.job.spec.template.metadata.labels).toEqual({ "sentbase.io/task": "move-client" });
   expect(bundle.policy.spec.podSelector.matchLabels).toEqual(bundle.job.spec.template.metadata.labels);
   expect(bundle.policy.spec.egress.flatMap(rule => rule.ports.map(p => p.port))).toEqual([53, 53, 5432]);
-  const scratch = await mkdtemp(join(tmpdir(), "move-client-test-"));
-  try {
-    const submitted: unknown[] = [];
-    const kube = vi.fn(async (...args: string[]) => {
-      submitted.push(JSON.parse(await readFile(args.at(-1)!, "utf8")));
-      return "";
-    });
-    await moveFixtures.createMoveClient(kube, join(scratch, "object.json"), bundle);
-    expect(submitted).toEqual([bundle.policy, bundle.job]);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
 });
-it("runs a tenant move client with SQL egress to the shared-pool namespace", async () => {
+it.each([false, true])("runs a tenant move with installer egress to the shared pool (pod survives: %s)", async survives => {
   expect(sites.pool).toMatchObject({ peer: { namespace: "pg-shared-lab" } });
   const scratch = await mkdtemp(join(tmpdir(), "move-pool-test-"));
   const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
   try {
     const submitted: { kind: string; metadata: { name: string } }[] = [];
+    const cleanup: string[] = [];
+    const installer = vi.fn(async (...args: string[]) => {
+      if (args[0] === "create") {
+        const policy = JSON.parse(await readFile(args[2]!, "utf8"));
+        submitted.push(policy);
+        return JSON.stringify({ ...policy, metadata: { ...policy.metadata, uid: "uid", resourceVersion: "42" } });
+      }
+      if (args[0] === "get") {
+        expect(args).toContain("sentbase.io/task=" + submitted[1]!.metadata.name);
+        cleanup.push("list-pods");
+        return survives ? "pod/still-running" : "";
+      }
+      if (args[1] === "--raw") {
+        cleanup.push("delete-policy");
+        expect(JSON.parse(await readFile(args.at(-1)!, "utf8")).preconditions)
+          .toEqual({ uid: "uid", resourceVersion: "42" });
+      } else {
+        expect(args).toContain("--cascade=foreground");
+        cleanup.push("delete-job");
+      }
+      return "";
+    });
     const kube = vi.fn(async (...args: string[]) => {
-      if (args[0] === "create") submitted.push(JSON.parse(await readFile(args.at(-1)!, "utf8")));
+      if (args[0] === "create") submitted.push(JSON.parse(await readFile(args[2]!, "utf8")));
       if (args[0] === "get") return submitted[1]!.metadata.name + "-pod";
       if (args.includes("psql")) return "1";
       return "";
     });
-    const tenant = new TenantMove(moveFixtures.moveClients(kube, 17, scratch));
-    expect(await tenant.sql(sites.pool, "moving", "SELECT 1")).toBe("1");
+    const tenant = new TenantMove(moveFixtures.moveClients(installer, kube, 17, scratch));
+    const query = tenant.sql(sites.pool, "moving", "SELECT 1");
+    if (survives) await expect(query).rejects.toThrow(/pods.*remain/i);
+    else expect(await query).toBe("1");
     expect(submitted.map(item => item.kind)).toEqual(["NetworkPolicy", "Job"]);
     expect(submitted[0]).toMatchObject({
       metadata: { namespace: "lab-moves" },
@@ -157,6 +169,12 @@ it("runs a tenant move client with SQL egress to the shared-pool namespace", asy
       }], ports: [{ protocol: "TCP", port: 5432 }] }]) },
     });
     expect(kube.mock.calls.find(args => args.includes("psql"))).toContain("PGHOST=shared-rw.pg-shared-lab.svc");
+    expect(kube.mock.calls.filter(([verb]) => ["apply", "delete", "patch", "replace"].includes(verb!))).toEqual([]);
+    expect(cleanup).toEqual(survives ? ["delete-job", "list-pods"] : ["delete-job", "list-pods", "delete-policy"]);
+    installer.mockResolvedValueOnce(JSON.stringify({ ...submitted[0], spec: { egress: [] } }));
+    kube.mockClear();
+    await expect(tenant.sql(sites.pool, "moving", "SELECT 1")).rejects.toThrow(/policy receipt/i);
+    expect(kube).not.toHaveBeenCalled();
   } finally {
     preflight.mockRestore();
     await rm(scratch, { recursive: true, force: true });
