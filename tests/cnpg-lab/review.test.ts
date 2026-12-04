@@ -187,6 +187,45 @@ it("fails closed when the tenant sandbox tool is unavailable", async () => {
   }
 });
 
+it("refuses a second concurrent standalone move before its first mutation", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "move-lock-test-"));
+  const kubeconfig = join(scratch, "scoped");
+  const sessions = join(scratch, "sessions.json");
+  const run = vi.spyOn(lab, "runScoped").mockResolvedValue("0|0");
+  const installer = vi.spyOn(moveFixtures, "fixtures").mockImplementation(() => { throw Error("Installer unavailable"); });
+  const read = vi.spyOn(TenantMove.prototype, "routed").mockResolvedValue(sites.alpine);
+  const empty = vi.spyOn(TenantMove.prototype, "empty").mockResolvedValue(undefined);
+  const transfer = vi.spyOn(TenantMove.prototype, "withDump").mockResolvedValue(undefined);
+  try {
+    await writeFile(kubeconfig, JSON.stringify({
+      apiVersion: "v1", kind: "Config", "current-context": context,
+      clusters: [{ name: context, cluster: { server: lab.server, "certificate-authority-data": "Y2E=" } }],
+      contexts: [{ name: context, context: { cluster: context, user: context } }],
+      users: [{ name: context, user: { token: "scoped-token" } }],
+    }));
+    await writeFile(sessions, JSON.stringify([
+      { endpoint: sites.alpine, role: "atlas_ro", kubeconfig, pod: "move-client-123-pod" },
+      { endpoint: sites.pg16, role: "atlas", kubeconfig, pod: "move-client-123-pod" },
+      { endpoint: sites.pg16, role: "atlas_ro", kubeconfig, pod: "move-client-123-pod" },
+    ]));
+    // While another move for the same route holds the lock, the standalone CLI is refused
+    // before it even reads its approved sessions, route or any pod file.
+    await lab.exclusiveLock("sentbase-cnpg-move-" + sites.alpine.owner, async () => {
+      await expect(runScopedTenantMove(["transfer", "alpine", "--sessions", join(scratch, "absent.json")]))
+        .rejects.toThrow(/another CNPG lab move/i);
+      expect(read).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+    await runScopedTenantMove(["transfer", "alpine", "--sessions", sessions]);
+    expect(read).toHaveBeenCalledWith(sites.alpine.owner);
+    expect(run).toHaveBeenCalled();
+    expect(installer).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 it.each(["warn", "deny"] as const)(
   "renders the lab %s writer, source, parameter and job policies",
   async (stage) => {
