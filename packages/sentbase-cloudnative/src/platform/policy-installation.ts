@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { digest, namedRef } from "../contracts/outcome.js";
 import { ConditionalWriteConflict } from "../contracts/ports.js";
-import type { KubeReadPort, KubeWritePort, Operation, ScopedCallerContext, UidAndVersion } from "../contracts/ports.js";
+import type { ConditionalObjectChange, KubeReadPort, KubeWritePort, Operation, ScopedCallerContext, UidAndVersion } from "../contracts/ports.js";
 import { hasClusterIsolation, policyPodLabels, targetPlanDigest, type InstalledPolicy } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
 import type { plan as planTarget } from "./plan.js";
@@ -10,11 +11,22 @@ export interface PolicyInstallation {
   policies: readonly InstalledPolicy[];
 }
 
-export interface PolicyInstallationJournal {
-  read(planDigest: string, ref: InstalledPolicy["ref"]): Promise<UidAndVersion | undefined>;
-  // Return only after persisting the confirmed revision in trusted durable storage.
-  save(planDigest: string, ref: InstalledPolicy["ref"], revision: UidAndVersion): Promise<void>;
+export interface PendingPolicyWrite {
+  state: "pending";
+  id: string;
+  expected: ConditionalObjectChange["expected"];
 }
+type JournalEntry = UidAndVersion | PendingPolicyWrite;
+export interface PolicyInstallationJournal {
+  read(planDigest: string, ref: InstalledPolicy["ref"]): Promise<JournalEntry | undefined>;
+  // Atomically persist the pending entry if absent, or return the existing entry.
+  begin(planDigest: string, ref: InstalledPolicy["ref"], pending: PendingPolicyWrite): Promise<JournalEntry>;
+  // Confirm only the matching pending id. Repeating the same confirmation is idempotent.
+  save(planDigest: string, ref: InstalledPolicy["ref"], revision: UidAndVersion, pendingId: string): Promise<void>;
+}
+
+const operationAnnotation = "sentbase.io/policy-operation";
+const planAnnotation = "sentbase.io/policy-plan-digest";
 
 // Run on the trusted installer side. A write without a confirmed, durable
 // receipt still needs reconciliation if its original precondition is lost.
@@ -37,19 +49,41 @@ export async function installNetworkPolicies(input: ReturnType<typeof planTarget
   for (const change of changes) {
     if (change.object.kind !== "NetworkPolicy") continue;
     const ref = { ...namedRef({ ...change.object.metadata, kind: "NetworkPolicy" }), kind: "NetworkPolicy" as const };
-    let revision = await installer.journal.read(planDigest, ref);
-    if (revision) {
-      const live = await installer.observe(ref);
-      if (!live || live.uid !== revision.uid || live.resourceVersion !== revision.resourceVersion ||
-          live.deletionTimestamp !== null || digest(live.ref) !== digest(ref) ||
-          digest(live.networkPolicySpec ?? null) !== digest(change.object.spec)) throw new ConditionalWriteConflict();
+    const expected = change.expected;
+    const entry = await installer.journal.read(planDigest, ref) ?? await installer.journal.begin(planDigest, ref, {
+      state: "pending", id: randomUUID(), expected: structuredClone(expected),
+    });
+    const live = await installer.observe(ref);
+    const matchesPolicy = live && live.uid && live.resourceVersion && live.deletionTimestamp === null &&
+      digest(live.ref) === digest(ref) && digest(live.networkPolicySpec ?? null) === digest(change.object.spec);
+    let revision: UidAndVersion;
+    if (!("state" in entry)) {
+      if (!matchesPolicy || live.uid !== entry.uid || live.resourceVersion !== entry.resourceVersion)
+        throw new ConditionalWriteConflict();
+      revision = entry;
     } else {
-      const { uid, resourceVersion, disposition } = await installer.apply(structuredClone(change));
-      if (!uid || !resourceVersion || (disposition !== "applied" && disposition !== "unchanged") ||
-          (change.expected === "absent" ? disposition !== "applied" : change.expected.uid !== uid))
-        throw new Error("Installer did not confirm the conditional NetworkPolicy write");
-      revision = { uid, resourceVersion };
-      await installer.journal.save(planDigest, ref, revision);
+      if (!entry.id || digest(entry.expected) !== digest(expected)) throw new ConditionalWriteConflict();
+      const owned = live?.annotations?.[operationAnnotation] === entry.id;
+      if (owned) {
+        if (!matchesPolicy || live.annotations?.[planAnnotation] !== planDigest ||
+            Object.entries(change.object.metadata.labels ?? {}).some(([key, value]) => live.labels?.[key] !== value) ||
+            (expected !== "absent" && (live.uid !== expected.uid || live.resourceVersion === expected.resourceVersion)))
+          throw new ConditionalWriteConflict();
+        revision = { uid: live.uid, resourceVersion: live.resourceVersion };
+      } else {
+        if (live && (expected === "absent" || live.uid !== expected.uid || live.resourceVersion !== expected.resourceVersion ||
+            live.deletionTimestamp !== null || digest(live.ref) !== digest(ref))) throw new ConditionalWriteConflict();
+        const write = structuredClone(change);
+        write.object.metadata.annotations = {
+          ...write.object.metadata.annotations, [operationAnnotation]: entry.id, [planAnnotation]: planDigest,
+        };
+        const { uid, resourceVersion, disposition } = await installer.apply(write);
+        if (!uid || !resourceVersion || disposition !== "applied" ||
+            (expected !== "absent" && (uid !== expected.uid || resourceVersion === expected.resourceVersion)))
+          throw new Error("Installer did not confirm the conditional NetworkPolicy write");
+        revision = { uid, resourceVersion };
+      }
+      await installer.journal.save(planDigest, ref, revision, entry.id);
     }
     policies.push({ ref, ...revision, podLabels: policyPodLabels(change.object.spec)! });
   }
