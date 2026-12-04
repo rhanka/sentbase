@@ -574,8 +574,18 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
   expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove })).toBeUndefined();
   expect(remove).not.toHaveBeenCalled();
   observations.delete(key(pod.ref));
-  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove })).toBeDefined();
+  // A plan without approved Jobs reconciles no grant and never grants Job DELETE, even
+  // when the adapter supplies the teardown worker port on every cleanup.
+  const jobs = {
+    actor: "system:serviceaccount:platform-control:teardown-worker",
+    grant: vi.fn<TeardownJobPort["grant"]>(async () => {}),
+    revoke: vi.fn<TeardownJobPort["revoke"]>(async () => {}),
+    delete: vi.fn(remove),
+  };
+  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, jobs })).toBeDefined();
   expect(remove).toHaveBeenCalledTimes(3);
+  expect(jobs.grant).not.toHaveBeenCalled();
+  expect(jobs.revoke).not.toHaveBeenCalled();
 });
 
 it.each(["CronJob", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet", "ReplicationController", "Cluster"] as const)(
@@ -671,8 +681,74 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
   expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeDefined();
   expect(active.size).toBe(0);
-  expect(jobs.revoke).toHaveBeenCalledTimes(jobs.grant.mock.calls.length);
+  // Every run first reconciles the plan-deterministic grant before granting anew.
+  expect(jobs.revoke).toHaveBeenCalledTimes(jobs.grant.mock.calls.length + 4);
+  expect(jobs.grant.mock.calls.every(([grant]) =>
+    grant.items.every(item => item.metadata.name === "sentbase-teardown-" + plan.planDigest.slice(0, 45)))).toBe(true);
+  expect(jobs.revoke.mock.calls.every(([grant]) =>
+    grant.items[0].metadata.annotations?.["sentbase.io/teardown-plan"] === plan.planDigest)).toBe(true);
   expect(remove.mock.calls.slice(3).map(([target]) => target.ref.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
+});
+
+it("expires and reconciles the teardown Job grant across an interrupted run", async () => {
+  const { context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  const ref = { kind: "Job" as const, namespace, name: "geo-drill" };
+  const job = { ref, expected: version };
+  objects.set(key(ref), version);
+  const live: SafeObservation = { ref, ...version, conditions: [], jobPodLabels: {} };
+  observations.set(key(ref), live);
+  const plan = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects, job],
+    policyInstallation, drillEvidenceHash: "a".repeat(64) });
+  const execution = { ...context, planDigest: plan.planDigest };
+  const active = new Map<string, readonly { resourceNames: string[] }[]>();
+  let lostRevocation = true;
+  const jobs = {
+    actor: "system:serviceaccount:platform-control:teardown-worker",
+    grant: vi.fn<TeardownJobPort["grant"]>(async ({ items }) => {
+      const [role, binding] = items;
+      // The grant identity is tied to the approved plan and carries its own bounded expiry.
+      expect(role!.metadata.annotations).toMatchObject({ "sentbase.io/teardown-plan": plan.planDigest });
+      expect(binding!.metadata.annotations).toMatchObject({ "sentbase.io/teardown-plan": plan.planDigest });
+      const expires = Date.parse(role!.metadata.annotations!["sentbase.io/teardown-expires"]!);
+      expect(expires).toBeGreaterThan(Date.now());
+      expect(expires).toBeLessThanOrEqual(Date.now() + 16 * 60_000);
+      active.set(role!.metadata.name, role!.rules);
+    }),
+    revoke: vi.fn<TeardownJobPort["revoke"]>(async ({ items }) => {
+      // Process loss: revoking the grant that is currently active is what gets lost.
+      if (lostRevocation && active.has(items[0].metadata.name)) throw Error("binding delete refused");
+      active.delete(items[0].metadata.name);
+    }),
+    delete: vi.fn(async (target: ConditionalObjectDelete) => {
+      const allows = (name: string) => [...active.values()].flat().some(rule => rule.resourceNames.includes(name));
+      expect(allows(target.ref.name)).toBe(true);
+      return remove(target);
+    }),
+  };
+  // First run: the Job delete is granted, then the process is lost before revocation.
+  await expect(cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs }))
+    .rejects.toThrow(/binding delete refused/);
+  expect(active.size).toBe(1);
+  const grantName = jobs.grant.mock.calls[0]![0].items[0]!.metadata.name;
+  expect(grantName).toMatch(/^sentbase-teardown-[a-f0-9]{45}$/);
+  // Retry with the Job already gone: the surviving grant is revoked before any new teardown.
+  lostRevocation = false;
+  const receipt = await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs });
+  expect(receipt).toBeDefined();
+  expect(jobs.grant).toHaveBeenCalledTimes(1);
+  expect(jobs.revoke).toHaveBeenCalledWith(expect.objectContaining({
+    items: [expect.objectContaining({ metadata: expect.objectContaining({ name: grantName }) }),
+      expect.objectContaining({ metadata: expect.objectContaining({ name: grantName }) })],
+  }));
+  expect(active.size).toBe(0);
+  expect(remove.mock.calls.map(([target]) => target.ref.kind)).toEqual(["Job", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
 });
 
 it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
