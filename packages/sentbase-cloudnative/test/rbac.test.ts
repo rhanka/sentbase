@@ -145,6 +145,9 @@ it("renders namespaced Roles and RoleBindings with explicit CNPG resources and n
     verbs: ["update", "patch"],
   });
   const gatekeeperRules = role("geo-preprod", "gatekeeper").rules!;
+  expect(gatekeeperRules.filter(rule => (rule.resources as string[]).includes("jobs"))).toEqual([
+    { apiGroups: ["batch"], resources: ["jobs"], verbs: ["get", "list"] },
+  ]);
   expect(gatekeeperRules).toContainEqual({ apiGroups: [""], resources: ["pods"], verbs: ["list"] });
   for (const rules of [gatekeeperRules, operatorRules]) {
     expect(rules.some(rule => Array.isArray(rule.resources) && rule.resources.includes("*"))).toBe(false);

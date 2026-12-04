@@ -148,7 +148,7 @@ export function createGatekeeperService({ kubeRead, kubeWrite }: GatekeeperPorts
       if (isTeardown(action)) {
         const teardown = approvedTeardown(plan, context);
         if (!teardown) return outcome(context, action, "refused");
-        const deletes = teardown.targets.filter(target => target.ref.kind !== "NetworkPolicy");
+        const deletes = teardown.targets.filter(target => target.ref.kind !== "NetworkPolicy" && target.ref.kind !== "Job");
         const result = await execute({ ...kubeWrite, delete: target => teardownDelete(
           target as typeof deletes[number], kubeRead, kubeWrite,
         ) }, deletes.map(change => ({ verb: "delete", change })), context, action);

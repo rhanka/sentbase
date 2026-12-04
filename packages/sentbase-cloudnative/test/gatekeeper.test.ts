@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import {
   cleanupNetworkPolicies, ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
-  planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext,
+  planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext, type TeardownJobPort,
 } from "@sentropic/sentbase-cloudnative/platform";
 import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
@@ -527,14 +527,45 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
   expect(remove).not.toHaveBeenCalled();
   const plan = build([...approvedObjects, job]);
   const execution = { ...context, planDigest: plan.planDigest };
-  remove.mockResolvedValueOnce({ ...version, disposition: "pending" });
   expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
-  expect(remove).toHaveBeenCalledExactlyOnceWith({ ...job, propagationPolicy: "Foreground" });
+  expect(remove).not.toHaveBeenCalled();
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeUndefined();
-  expect(remove).toHaveBeenCalledTimes(1);
+  const active = new Map<string, readonly { resourceNames: string[] }[]>();
+  const jobs = {
+    actor: "system:serviceaccount:platform-control:teardown-worker",
+    grant: vi.fn<TeardownJobPort["grant"]>(async ({ items }) => {
+      const [role, binding] = items;
+      expect(binding).toMatchObject({ kind: "RoleBinding", roleRef: { name: role!.metadata.name },
+        subjects: [{ kind: "ServiceAccount", namespace: "platform-control", name: "teardown-worker" }] });
+      expect(role).toMatchObject({ kind: "Role", metadata: { namespace }, rules: [
+        { apiGroups: ["batch"], resources: ["jobs"], verbs: ["delete"], resourceNames: [name] },
+      ] });
+      active.set(role.metadata.name, role.rules);
+    }),
+    revoke: vi.fn<TeardownJobPort["revoke"]>(async ({ items }) => {
+      active.delete(items[0].metadata.name);
+    }),
+    delete: vi.fn(async (target: ConditionalObjectDelete) => {
+      const allows = (name: string) => [...active.values()].flat().some(rule => rule.resourceNames.includes(name));
+      expect(allows(target.ref.name)).toBe(true);
+      expect(allows("sibling")).toBe(false);
+      return remove(target);
+    }),
+  };
+  const installer = { delete: remove, jobs };
+  remove.mockResolvedValueOnce({ ...version, disposition: "pending" });
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeUndefined();
+  expect(remove).toHaveBeenCalledExactlyOnceWith({ ...job, propagationPolicy: "Foreground" });
+  expect(active.size).toBe(0);
+  objects.set(key(ref), { ...version, resourceVersion: "15" });
+  await expect(cleanupNetworkPolicies(plan, execution, kubeRead, installer)).rejects.toBeInstanceOf(ConditionalWriteConflict);
+  expect(active.size).toBe(0);
+  objects.set(key(ref), version);
   expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
-  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeDefined();
-  expect(remove.mock.calls.slice(2).map(([target]) => target.ref.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeDefined();
+  expect(active.size).toBe(0);
+  expect(jobs.revoke).toHaveBeenCalledTimes(jobs.grant.mock.calls.length);
+  expect(remove.mock.calls.slice(3).map(([target]) => target.ref.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
 });
 
 it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
