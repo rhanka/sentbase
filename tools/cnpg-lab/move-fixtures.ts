@@ -17,6 +17,7 @@ import { explicitTarget, readGuard } from "./guard.js";
 import { liveIdentity } from "./identity.js";
 import { imageRef } from "./render.js";
 import { labKube, namespace, ops, reader, sharedNamespace, sites, type Endpoint, type Kube } from "./move-endpoints.js";
+export type { Kube } from "./move-endpoints.js";
 
 const node = context + "-agent-0";
 const cnpg = "postgresql.cnpg.io/v1";
@@ -24,24 +25,59 @@ const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro", owner
 const accounts = [...["atlas", "carto", "moving", "merging"].flatMap(rolesFor), "sibling", "legacy_admin"];
 const secret = (role: string) => role.replaceAll("_", "-");
 const meta = (name: string, targetNamespace = namespace) => ({ name, namespace: targetNamespace });
-const moveTenant = "cnpg-lab-move-tenant";
+export interface MovePod {
+  name: string;
+  uid: string;
+  jobName: string;
+  jobUid: string;
+}
+type MovePodAccess = <T>(pod: MovePod, action: (tenant: Kube) => Promise<T>) => Promise<T>;
 
-export async function withMoveTenant(flags: string[], installer: Kube, action: (tenant: Kube) => Promise<void>) {
+export function renderMovePodGrant(pod: MovePod) {
+  const apiGroup = "rbac.authorization.k8s.io";
+  const apiVersion = apiGroup + "/v1";
+  const metadata = {
+    ...meta(pod.jobName), ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", name: pod.jobName, uid: pod.jobUid }],
+  };
+  return [
+    { apiVersion: "v1", kind: "ServiceAccount", metadata, automountServiceAccountToken: false },
+    { apiVersion, kind: "Role", metadata, rules: [
+      { apiGroups: [""], resources: ["pods"], resourceNames: [pod.name], verbs: ["get"] },
+      { apiGroups: [""], resources: ["pods/exec"], resourceNames: [pod.name], verbs: ["create", "get"] },
+    ] },
+    { apiVersion, kind: "RoleBinding", metadata,
+      roleRef: { apiGroup, kind: "Role", name: pod.jobName },
+      subjects: [{ kind: "ServiceAccount", name: pod.jobName, namespace }],
+    },
+  ] as const;
+}
+
+export function movePodTokenRequest(pod: MovePod) {
+  return ["create", "token", pod.jobName, "--duration=30m", "--bound-object-kind=Pod",
+    "--bound-object-name=" + pod.name, "--bound-object-uid=" + pod.uid];
+}
+
+export function grantMovePod(flags: string[], installer: Kube): MovePodAccess {
   const target = explicitTarget(flags);
-  const scratch = await mkdtemp(join(dir, "move-tenant-"));
-  try {
+  return async (pod, action) => {
     await readGuard(target);
-    const path = join(scratch, "kubeconfig");
-    const token = await installer("create", "token", moveTenant);
-    await atomic(path, buildActorKubeconfig(await readFile(config, "utf8"), path, token));
-    await action(async (...args) => {
-      guardKubectlCommand(args);
-      await liveIdentity();
-      return run("kubectl", ["--kubeconfig", path, "--context", context, "-n", namespace, ...args]);
-    });
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+    const scratch = await mkdtemp(join(dir, "move-tenant-"));
+    try {
+      const manifest = join(scratch, "grant.json");
+      await atomic(manifest, JSON.stringify({ apiVersion: "v1", kind: "List", items: renderMovePodGrant(pod) }));
+      await installer("create", "-f", manifest);
+      const path = join(scratch, "kubeconfig");
+      const token = await installer(...movePodTokenRequest(pod));
+      await atomic(path, buildActorKubeconfig(await readFile(config, "utf8"), path, token));
+      return await action(async (...args) => {
+        guardKubectlCommand(args);
+        await liveIdentity();
+        return run("kubectl", ["--kubeconfig", path, "--context", context, "-n", namespace, ...args]);
+      });
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  };
 }
 export interface ClientSession {
   exec: Kube;
@@ -84,8 +120,17 @@ function matchesManifest(expected: unknown, observed: unknown): boolean {
   return expected === observed;
 }
 
-export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artifactDirectory = dir): WithClient {
+export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 17,
+  approvedEndpoints: readonly Endpoint[], artifactDirectory = dir): WithClient {
+  const move = structuredClone(approvedEndpoints);
   return async (role, action, endpoints) => {
+    const approved = new Map<string, SqlEgressPeer>();
+    for (const { host, owner, peer } of endpoints) {
+      const site = move.find(e => e.host === host && e.owner === owner && isDeepStrictEqual(e.peer, peer));
+      if (!site || !roles(site).some(login => login.name === role)) throw Error("Credential or endpoint outside the approved move");
+      approved.set(host, site.peer);
+    }
+    if (!approved.size) throw Error("Expected an approved move endpoint");
     const p = await pins();
     const image =
       major === 16
@@ -93,12 +138,6 @@ export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artif
         : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "17-standard-bookworm");
     const name = "move-client-" + randomUUID(),
       path = join(artifactDirectory, name + ".json");
-    const approved = new Map<string, SqlEgressPeer>();
-    for (const { host, peer } of endpoints) {
-      const site = Object.values(sites).find(e => e.host === host && isDeepStrictEqual(e.peer, peer));
-      if (!site) throw Error("Unknown lab SQL endpoint");
-      approved.set(host, site.peer);
-    }
     const sqlPeers = [...approved.values()];
     const bundle = renderMoveClient(name, role, image, sqlPeers);
     await preflight();
@@ -124,7 +163,7 @@ export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artif
       try {
         await atomic(path, JSON.stringify(job));
         try {
-          jobUid = ownedUid(await tenant("create", "-f", path, "-o", "json"));
+          jobUid = ownedUid(await installer("create", "-f", path, "-o", "json"));
         } catch (error) {
           // A rejected or lost response proves nothing about ownership.
           const live = await installer("get", "job", name, "--ignore-not-found", "-o", "json");
@@ -133,7 +172,19 @@ export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artif
           }
           throw error;
         }
-        return await runMoveClient(tenant, name, action);
+        await installer("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
+        const { items } = JSON.parse(await installer("get", "pods", "-l", "sentbase.io/task=" + name, "-o", "json"));
+        const pods = items.filter(({ metadata, status }: {
+          metadata: { deletionTimestamp?: string; ownerReferences?: { kind: string; uid: string; name: string; controller: boolean }[] };
+          status: { phase?: string };
+        }) => status.phase === "Running" && !metadata.deletionTimestamp &&
+          metadata.ownerReferences?.some(owner => owner.kind === "Job" && owner.controller && owner.uid === jobUid && owner.name === name));
+        if (pods.length !== 1 || !pods[0].metadata.name.startsWith(name + "-") || !pods[0].metadata.uid)
+          throw Error("Missing owned move client pod");
+        const { name: pod, uid: podUid } = pods[0].metadata;
+        const result = await grant({ name: pod, uid: podUid, jobName: name, jobUid }, tenant => runMoveClient(tenant, pod, action));
+        await installer("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
+        return result;
       } finally {
         if (jobUid) {
           await atomic(path, JSON.stringify({
@@ -154,10 +205,7 @@ export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artif
   };
 }
 
-async function runMoveClient<T>(kube: Kube, name: string, action: (session: ClientSession) => Promise<T>): Promise<T> {
-  await kube("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
-  const pod = await kube("get", "pods", "-l", "job-name=" + name, "-o", "jsonpath={.items[0].metadata.name}");
-  if (!pod.startsWith(name + "-")) throw Error("Missing move client pod");
+async function runMoveClient<T>(kube: Kube, pod: string, action: (session: ClientSession) => Promise<T>): Promise<T> {
   const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
   await exec(
     "sh",
@@ -172,7 +220,6 @@ async function runMoveClient<T>(kube: Kube, name: string, action: (session: Clie
     });
   } finally {
     await exec("touch", tenantWork + "/done");
-    await kube("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
   }
 }
 export function fixtures(args: string[]) {
@@ -189,17 +236,6 @@ export function fixtures(args: string[]) {
   async function init() {
     await kube("create", "namespace", namespace);
     await kube("create", "namespace", sharedNamespace);
-    const apiVersion = "rbac.authorization.k8s.io/v1", metadata = meta(moveTenant);
-    await apply({ apiVersion: "v1", kind: "ServiceAccount", metadata });
-    await apply({ apiVersion, kind: "Role", metadata, rules: [
-      { apiGroups: ["batch"], resources: ["jobs"], verbs: ["create", "get", "list", "watch"] },
-      { apiGroups: [""], resources: ["pods"], verbs: ["get", "list"] },
-      { apiGroups: [""], resources: ["pods/exec"], verbs: ["create", "get"] },
-    ] });
-    await apply({ apiVersion, kind: "RoleBinding", metadata,
-      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: moveTenant },
-      subjects: [{ kind: "ServiceAccount", name: moveTenant, namespace }],
-    });
     const poolRoles = new Set([sites.pool, sites.sibling, sites.mergeTo].flatMap(roles).map(role => role.name));
     for (const role of accounts) {
       const tmp = await mkdtemp(join(dir, "move-credential-"));

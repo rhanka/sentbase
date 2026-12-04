@@ -5,14 +5,32 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { atomic, dir, exclusive, fail } from "./common.js";
-import { fixtures, moveClients, type ClientSession } from "./move-fixtures.js";
-import { sites as s, TenantMove, ops, reader, recordRef, verifySeal, type Endpoint } from "./move.js";
+import { fixtures, grantMovePod, moveClients, type ClientSession } from "./move-fixtures.js";
+import { sites as s, TenantMove, ops, reader, recordRef, runTenantMove, verifySeal, type Endpoint } from "./move.js";
 
 async function main() {
-  const [action, ...args] = process.argv.slice(2);
+  const [action, ...rest] = process.argv.slice(2);
+  const tenantOperation = action && ["precheck", "drain", "transfer", "postcheck"].includes(action);
+  const [scenario, ...flags] = rest;
+  const args = tenantOperation ? flags : rest;
+  const plans = {
+    alpine: [s.alpine, s.pg16], gis: [s.gis, s.postgis], split: [s.pool, s.single],
+    merge: [s.mergeFrom, s.mergeTo], rollback: [s.single, s.reverse],
+  } as const;
+  const selected = tenantOperation ? scenario : action === "gis-retry" ? "gis" : action === "broken-seal" ? "merge" : action;
+  const approved = selected && Object.hasOwn(plans, selected) ? plans[selected as keyof typeof plans] : undefined;
+  if (tenantOperation && !approved) throw Error("Expected alpine, gis, split, merge or rollback");
   const f = fixtures(args);
-  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(action ?? "") ? 16 : 17;
-  const t = new TenantMove(moveClients(f.kube, f.kube, major));
+  await f.kube("delete", "rolebinding", "cnpg-lab-move-tenant", "--ignore-not-found");
+  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes((tenantOperation ? scenario : action) ?? "") ? 16 : 17;
+  const grant = grantMovePod(args, f.kube);
+  const t = new TenantMove(moveClients(f.kube, grant, major, approved ?? []));
+  const siblingTenant = new TenantMove(moveClients(f.kube, grant, major, [s.sibling]));
+  if (tenantOperation && approved) {
+    const [from, to] = approved;
+    await runTenantMove(t, action, from, to);
+    return;
+  }
   const record = (key: string, value: unknown) =>
     atomic(join(dir, "move-" + key + ".json"), JSON.stringify(value, null, 2));
   async function seed(e: Endpoint) {
@@ -97,17 +115,17 @@ async function main() {
   }
   let pulseStart = 0;
   async function sibling() {
-    return t.sql(
+    return siblingTenant.sql(
       s.sibling,
       "sibling",
       "SELECT count(*),min(pid),max(pid) FROM pulse WHERE n > " + pulseStart,
     );
   }
   async function withPulse(action: () => Promise<void>) {
-    await t.withClient("sibling", async (c) => {
-      pulseStart = Number(await t.sql(s.sibling, "sibling", "SELECT coalesce(max(n),0) FROM pulse", c));
+    await siblingTenant.withClient("sibling", async (c) => {
+      pulseStart = Number(await siblingTenant.sql(s.sibling, "sibling", "SELECT coalesce(max(n),0) FROM pulse", c));
       await c.exec(
-        ...t.connection(s.sibling, "sibling"),
+        ...siblingTenant.connection(s.sibling, "sibling"),
         "sh",
         "-ec",
         'echo "INSERT INTO pulse(pid) VALUES(pg_backend_pid());" > pulse.sql; pgbench -n -T 3600 -R 10 -f pulse.sql </dev/null >/dev/null 2>&1 &',
@@ -244,7 +262,7 @@ async function main() {
     }
     case "split":
       await seed(s.pool);
-      await t.sql(s.sibling, "sibling", "CREATE TABLE pulse(n bigserial,pid integer)");
+      await siblingTenant.sql(s.sibling, "sibling", "CREATE TABLE pulse(n bigserial,pid integer)");
       await withPulse(() => move("split", s.pool, s.single, true));
       await t.sql(await t.routed("moving"), "moving", "INSERT INTO parent(label) VALUES ('post-switch')");
       break;
@@ -330,9 +348,9 @@ async function main() {
       const metrics = () => f.kube("top", "pods", "-A", "--containers");
       const baseline = await metrics();
       const started = new Date().toISOString();
-      await t.withClient("sibling", async (c) => {
+      await siblingTenant.withClient("sibling", async (c) => {
         await c.exec(
-          ...t.connection(s.sibling, "sibling"),
+          ...siblingTenant.connection(s.sibling, "sibling"),
           "sh",
           "-ec",
           'umask 077; echo "SELECT sum(g) FROM generate_series(1,200000) g;" > load.sql; PGAPPNAME=measure-load pgbench -n -c 1 -T 75 -f load.sql </dev/null >/dev/null 2>&1 &',

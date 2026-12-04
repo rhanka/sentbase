@@ -131,11 +131,16 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
     const cleanup: string[] = [];
     const installer = vi.fn(async (...args: string[]) => {
       if (args[0] === "create") {
-        const policy = JSON.parse(await readFile(args[2]!, "utf8"));
-        submitted.push(policy);
-        return JSON.stringify({ ...policy, metadata: { ...policy.metadata, uid: "uid", resourceVersion: "42" } });
+        const object = JSON.parse(await readFile(args[2]!, "utf8"));
+        submitted.push(object);
+        return JSON.stringify({ ...object, metadata: { ...object.metadata, uid: object.kind === "Job" ? "client-uid" : "uid", resourceVersion: "42" } });
       }
       if (args[0] === "get") {
+        if (args.at(-1) === "json") return JSON.stringify({ items: [{
+          metadata: { name: submitted[1]!.metadata.name + "-pod", uid: "pod-uid",
+            ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", name: submitted[1]!.metadata.name, uid: "client-uid", controller: true }] },
+          status: { phase: "Running" },
+        }] });
         expect(args).toContain("sentbase.io/task=" + submitted[1]!.metadata.name);
         cleanup.push("list-pods");
         return survives ? "pod/still-running" : "";
@@ -153,16 +158,14 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
       return "";
     });
     const kube = vi.fn(async (...args: string[]) => {
-      if (args[0] === "create") {
-        const job = JSON.parse(await readFile(args[2]!, "utf8"));
-        submitted.push(job);
-        return JSON.stringify({ ...job, metadata: { ...job.metadata, uid: "client-uid" } });
-      }
-      if (args[0] === "get") return submitted[1]!.metadata.name + "-pod";
       if (args.includes("psql")) return "1";
       return "";
     });
-    const tenant = new TenantMove(moveFixtures.moveClients(installer, kube, 17, scratch));
+    const grant = async <T>(pod: moveFixtures.MovePod, action: (port: moveFixtures.Kube) => Promise<T>) => {
+      expect(pod).toMatchObject({ name: submitted[1]!.metadata.name + "-pod", uid: "pod-uid", jobUid: "client-uid" });
+      return action(kube);
+    };
+    const tenant = new TenantMove(moveFixtures.moveClients(installer, grant, 17, [sites.pool], scratch));
     const query = tenant.sql(sites.pool, "moving", "SELECT 1");
     if (survives) await expect(query).rejects.toThrow(/pods.*remain/i);
     else expect(await query).toBe("1");
@@ -175,7 +178,7 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
       }], ports: [{ protocol: "TCP", port: 5432 }] }]) },
     });
     expect(kube.mock.calls.find(args => args.includes("psql"))).toContain("PGHOST=shared-rw.pg-shared-lab.svc");
-    expect(kube.mock.calls.filter(([verb]) => ["apply", "delete", "patch", "replace"].includes(verb!))).toEqual([]);
+    expect(kube.mock.calls.every(([verb, pod]) => verb === "exec" && pod === submitted[1]!.metadata.name + "-pod")).toBe(true);
     expect(cleanup).toEqual(survives ? ["delete-job", "list-pods"] : ["delete-job", "list-pods", "delete-policy"]);
     installer.mockResolvedValueOnce(JSON.stringify({ ...submitted[0], spec: { egress: [] } }));
     kube.mockClear();
@@ -186,23 +189,66 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
     await rm(scratch, { recursive: true, force: true });
   }
 });
+it("limits the move tenant to the observed pod and its named exec subresource", () => {
+  const pod = { name: "approved-pod", uid: "pod-uid", jobName: "approved-job", jobUid: "job-uid" };
+  const [account, role, binding] = moveFixtures.renderMovePodGrant(pod);
+  expect(account).toMatchObject({ automountServiceAccountToken: false });
+  expect(role.rules).toEqual([
+    { apiGroups: [""], resources: ["pods"], resourceNames: [pod.name], verbs: ["get"] },
+    { apiGroups: [""], resources: ["pods/exec"], resourceNames: [pod.name], verbs: ["create", "get"] },
+  ]);
+  expect(binding).toMatchObject({
+    metadata: { namespace: "lab-moves", ownerReferences: [{ kind: "Job", name: pod.jobName, uid: pod.jobUid }] },
+    subjects: [{ name: account.metadata.name, namespace: "lab-moves" }],
+  });
+  expect(moveFixtures.movePodTokenRequest(pod)).toEqual([
+    "create", "token", pod.jobName, "--duration=30m", "--bound-object-kind=Pod",
+    "--bound-object-name=" + pod.name, "--bound-object-uid=" + pod.uid,
+  ]);
+});
+it("refuses to broker a sibling credential or endpoint for a move approved only for moving", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "move-scope-test-"));
+  const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
+  const installer = vi.fn(async () => { throw Error("unexpected API write"); });
+  try {
+    const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 17, [sites.pool], scratch);
+    await expect(client("sibling", async () => {}, [sites.pool])).rejects.toThrow(/outside.*approved move/i);
+    await expect(client("moving", async () => {}, [sites.mergeFrom])).rejects.toThrow(/outside.*approved move/i);
+    expect(installer).not.toHaveBeenCalled();
+  } finally {
+    preflight.mockRestore();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
 it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
   "uses only an owned Job UID for move cleanup (%s)", async outcome => {
     const scratch = await mkdtemp(join(tmpdir(), "move-cleanup-test-"));
     const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
-    let job: any;
-    const withRevision = (object: any, uid: string) => ({
+    type Manifest = { kind: string; metadata: { name: string; annotations?: Record<string, string> } };
+    let job: Manifest;
+    const withRevision = (object: Manifest, uid: string) => ({
       ...object, metadata: { ...object.metadata, uid, resourceVersion: "42" },
     });
     const deleted: string[] = [];
     const installer = vi.fn(async (...args: string[]) => {
-      if (args[0] === "create") return JSON.stringify(withRevision(JSON.parse(await readFile(args[2]!, "utf8")), "policy"));
+      if (args[0] === "create") {
+        const object: Manifest = JSON.parse(await readFile(args[2]!, "utf8"));
+        if (object.kind === "NetworkPolicy") return JSON.stringify(withRevision(object, "policy"));
+        job = object;
+        if (outcome !== "replacement") throw Error("Job create response unavailable");
+        return JSON.stringify(withRevision(job, "job-uid"));
+      }
       if (args[0] === "get" && args[1] === "job") {
         if (outcome === "lost and absent") return "";
         const observed = withRevision(job, "job-uid");
         if (outcome === "conflict") observed.metadata.annotations = {};
         return JSON.stringify(observed);
       }
+      if (args[0] === "get" && args.at(-1) === "json") return JSON.stringify({ items: [{
+        metadata: { name: job.metadata.name + "-pod", uid: "pod-uid",
+          ownerReferences: [{ kind: "Job", name: job.metadata.name, uid: "job-uid", controller: true }] },
+        status: { phase: "Running" },
+      }] });
       if (args[0] === "delete") {
         deleted.push(args[2]!);
         expect(args[1]).toBe("--raw");
@@ -215,17 +261,8 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
       }
       return "";
     });
-    const tenant = vi.fn(async (...args: string[]) => {
-      if (args[0] === "create") {
-        job = JSON.parse(await readFile(args[2]!, "utf8"));
-        if (outcome !== "replacement") throw Error("Job create response unavailable");
-        return JSON.stringify(withRevision(job, "job-uid"));
-      }
-      if (args[0] === "get") return job.metadata.name + "-pod";
-      return "";
-    });
     try {
-      const client = moveFixtures.moveClients(installer, tenant, 17, scratch);
+      const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 17, [sites.pool], scratch);
       await expect(client("moving", async () => {}, [sites.pool])).rejects.toThrow(
         outcome === "replacement" ? "UID precondition refused" : "Job create response unavailable",
       );
