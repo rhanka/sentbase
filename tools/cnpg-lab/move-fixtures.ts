@@ -72,6 +72,18 @@ export function renderMoveClient(name: string, role: string, image: string, sqlP
     },
   };
 }
+
+// The server adds defaults to stored objects. Match every submitted field and
+// require the same number and order of entries in credential-bearing arrays.
+function matchesManifest(expected: unknown, observed: unknown): boolean {
+  if (Array.isArray(expected)) return Array.isArray(observed) && expected.length === observed.length &&
+    expected.every((entry, index) => matchesManifest(entry, observed[index]));
+  if (expected && typeof expected === "object")
+    return !!observed && typeof observed === "object" && Object.entries(expected).every(([key, value]) =>
+      matchesManifest(value, (observed as Record<string, unknown>)[key]));
+  return expected === observed;
+}
+
 export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artifactDirectory = dir): WithClient {
   return async (role, action, endpoints) => {
     const p = await pins();
@@ -97,17 +109,44 @@ export function moveClients(installer: Kube, tenant: Kube, major: 16 | 17, artif
       if (receipt.kind !== "NetworkPolicy" || receipt.metadata?.name !== bundle.policy.metadata.name ||
           receipt.metadata.namespace !== namespace || !uid || !resourceVersion || receipt.metadata.deletionTimestamp ||
           !isDeepStrictEqual(receipt.spec, bundle.policy.spec)) throw Error("Invalid move egress policy receipt");
+      const job = {
+        ...bundle.job, metadata: { ...bundle.job.metadata, annotations: {
+          "sentbase.io/move-operation": randomUUID(), "sentbase.io/move-egress-uid": uid,
+        } },
+      };
+      const ownedUid = (raw: string): string => {
+        const live = JSON.parse(raw);
+        if (!matchesManifest(job, live) || typeof live.metadata.uid !== "string" || !live.metadata.uid)
+          throw Error("Invalid move Job receipt; retaining egress policy");
+        return live.metadata.uid;
+      };
+      let jobUid: string | undefined;
       try {
-        await atomic(path, JSON.stringify(bundle.job));
-        await tenant("create", "-f", path);
+        await atomic(path, JSON.stringify(job));
+        try {
+          jobUid = ownedUid(await tenant("create", "-f", path, "-o", "json"));
+        } catch (error) {
+          // A rejected or lost response proves nothing about ownership.
+          const live = await installer("get", "job", name, "--ignore-not-found", "-o", "json");
+          if (live) {
+            try { jobUid = ownedUid(live); } catch { /* Keep the policy when ownership is uncertain. */ }
+          }
+          throw error;
+        }
         return await runMoveClient(tenant, name, action);
       } finally {
-        await installer("delete", "job", name, "--cascade=foreground", "--wait=true", "--ignore-not-found");
-        if (await installer("get", "pods", "-l", "sentbase.io/task=" + name, "-o", "name"))
-          throw Error("Move client pods remain; retaining egress policy");
-        await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion } }));
-        await installer("delete", "--raw", "/apis/networking.k8s.io/v1/namespaces/" + namespace +
-          "/networkpolicies/" + bundle.policy.metadata.name, "-f", path);
+        if (jobUid) {
+          await atomic(path, JSON.stringify({
+            apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Foreground", preconditions: { uid: jobUid },
+          }));
+          await installer("delete", "--raw", "/apis/batch/v1/namespaces/" + namespace + "/jobs/" + name, "-f", path);
+          await installer("wait", "--for=delete", "job/" + name, "--timeout=120s");
+          if (await installer("get", "pods", "-l", "sentbase.io/task=" + name, "-o", "name"))
+            throw Error("Move client pods remain; retaining egress policy");
+          await atomic(path, JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion } }));
+          await installer("delete", "--raw", "/apis/networking.k8s.io/v1/namespaces/" + namespace +
+            "/networkpolicies/" + bundle.policy.metadata.name, "-f", path);
+        }
       }
     } finally {
       await rm(path, { force: true });

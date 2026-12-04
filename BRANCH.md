@@ -74,4 +74,5 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 
 ## Astra third re-review
 - [x] Finding 2 · Foreground-delete approved Jobs and check for pod producers before releasing isolation.
+- [x] Finding 4 · Reconcile move Job ownership and delete only with the captured UID.
 - [x] Finding 5 · Journal each confirmed installer policy write and verify the live revision before reuse.
