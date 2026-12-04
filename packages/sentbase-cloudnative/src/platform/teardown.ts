@@ -1,5 +1,5 @@
 import { digest } from "../contracts/outcome.js";
-import { ConditionalWriteConflict } from "../contracts/ports.js";
+import { ConditionalWriteConflict, podControllerKinds } from "../contracts/ports.js";
 import type {
   ConditionalObjectDelete, KubeReadPort, KubeWritePort, Operation, ProjectedResourceRef, ScopedCallerContext, WriteResult,
 } from "../contracts/ports.js";
@@ -51,21 +51,40 @@ export function approvedTeardown(plan: LifecyclePlan, context: TeardownContext) 
   return { cluster, targets, policies };
 }
 
-export async function teardownQuiescent(kubeRead: KubeReadPort, { cluster, targets, policies }: NonNullable<ReturnType<typeof approvedTeardown>>) {
+type Teardown = NonNullable<ReturnType<typeof approvedTeardown>>;
+const policySelectors = ({ policies }: Teardown) => [...new Map(policies.map(({ podLabels }) => [digest(podLabels), podLabels])).values()];
+const selects = (labels: Readonly<Record<string, string>>, selector: Readonly<Record<string, string>>) =>
+  Object.entries(selector).every(([key, value]) => labels[key] === value);
+
+async function controllersQuiescent(kubeRead: KubeReadPort, teardown: Teardown, selectors = policySelectors(teardown)) {
+  for (const kind of podControllerKinds) {
+    for (const controller of await kubeRead.list({ kind, namespace: teardown.cluster.namespace, labels: {} })) {
+      const labels = controller.podTemplateLabels;
+      if (!labels || selectors.some(selector => selects(
+        kind === "Cluster" ? { ...labels, "cnpg.io/cluster": controller.ref.name } : labels, selector,
+      ))) return false;
+    }
+  }
+  return true;
+}
+
+export async function teardownQuiescent(kubeRead: KubeReadPort, teardown: Teardown) {
+  const { cluster, targets } = teardown;
   for (const { ref } of targets)
     if (ref.kind !== "NetworkPolicy" && ref.kind !== "Database" && await kubeRead.observe(ref)) return false;
-  const selectors = new Map(policies.map(({ podLabels }) => [digest(podLabels), podLabels]));
+  const selectors = policySelectors(teardown);
+  if (!await controllersQuiescent(kubeRead, teardown, selectors)) return false;
   // Discover omitted or replacement Jobs from their pod templates even between pod attempts.
   for (const job of await kubeRead.list({ kind: "Job", namespace: cluster.namespace, labels: {} })) {
     if (job.conditions.some(c => c.status === "True" && (c.type === "Complete" || c.type === "Failed"))) continue;
-    if (!job.jobPodLabels) return false;
+    const template = job.podTemplateLabels ?? job.jobPodLabels;
+    if (!template) return false;
     const labels: Record<string, string> = {
-      ...job.jobPodLabels, "job-name": job.ref.name, "batch.kubernetes.io/job-name": job.ref.name,
+      ...template, "job-name": job.ref.name, "batch.kubernetes.io/job-name": job.ref.name,
     };
-    if (job.labels?.["cnpg.io/cluster"] === cluster.name || [...selectors.values()].some(selector =>
-      Object.entries(selector).every(([key, value]) => labels[key] === value))) return false;
+    if (job.labels?.["cnpg.io/cluster"] === cluster.name || selectors.some(selector => selects(labels, selector))) return false;
   }
-  for (const labels of selectors.values())
+  for (const labels of selectors)
     if ((await kubeRead.list({ kind: "Pod", namespace: cluster.namespace, labels })).length) return false;
   return true;
 }
@@ -92,7 +111,8 @@ export async function cleanupNetworkPolicies(input: LifecyclePlan, context: Tear
     else if (["Cluster", "Backup", "ScheduledBackup"].includes(target.ref.kind) && await kubeRead.observe(target.ref)) return;
   }
   if (jobs.length) {
-    if (!writer.jobs) return;
+    // Matching controllers must be retired by their authorized owners before draining child Jobs.
+    if (!writer.jobs || !await controllersQuiescent(kubeRead, teardown)) return;
     const grant = renderTeardownJobGrant("sentbase-teardown-" + randomUUID(), teardown.cluster.namespace,
       writer.jobs.actor, jobs.map(({ ref }) => ref.name));
     try {

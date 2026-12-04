@@ -30,7 +30,12 @@ export interface UidAndVersion {
   uid: string;
   resourceVersion: string;
 }
-export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Job" | "Pod" | "NetworkPolicy" };
+export const podControllerKinds = [
+  "CronJob", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet", "ReplicationController", "Cluster",
+] as const;
+export type ProjectedResourceRef = NamedRef & {
+  kind: typeof podControllerKinds[number] | "Database" | "Backup" | "ScheduledBackup" | "Job" | "Pod" | "NetworkPolicy";
+};
 export interface ScopedLabelQuery {
   namespace: string;
   kind: ProjectedResourceRef["kind"];
@@ -45,6 +50,9 @@ export interface SafeObservation extends UidAndVersion {
   labels?: Readonly<Record<string, string>>;
   // Project the Job's pod-template labels, including an empty map when observed.
   jobPodLabels?: Readonly<Record<string, string>>;
+  // Include an empty map for an observed unlabeled template. For CronJobs use
+  // spec.jobTemplate.spec.template, and for CNPG Clusters project inherited pod labels.
+  podTemplateLabels?: Readonly<Record<string, string>>;
   // For NetworkPolicy observations, project the complete live spec for verification.
   networkPolicySpec?: object;
   // Project deletionTimestamp for NetworkPolicy verification and teardown, with null for a live object.
