@@ -1,34 +1,62 @@
 import { buildPgHbaRules, retainedSlotLogins } from "@sentropic/sentbase-cloudnative/tenant";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 // Disposable lab conductor. Set up each legacy pair, then the shared/dedicated PG17 pair.
 import { join } from "node:path";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { atomic, dir, exclusive, fail } from "./common.js";
-import { fixtures, grantMovePod, moveClients, type ClientSession } from "./move-fixtures.js";
-import { sites as s, TenantMove, ops, reader, recordRef, runTenantMove, verifySeal, type Endpoint } from "./move.js";
+import { atomic, dir, exclusive, fail, run } from "./common.js";
+import { fixtures, grantMovePod, moveClients, type ClientSession, type WithClient } from "./move-fixtures.js";
+import { sites as s, TenantMove, ops, reader, recordRef, moveScenarios, tenantOperations, verifySeal,
+  type ApprovedMoveSession, type Endpoint, type TenantOperation } from "./move.js";
+
+async function runTenantPhase(withClient: WithClient, operation: TenantOperation, scenario: keyof typeof moveScenarios) {
+  const [from, to] = moveScenarios[scenario];
+  const requests: Record<TenantOperation, [Endpoint, string][]> = {
+    precheck: [[from, reader(from)]],
+    drain: [reader(from), from.owner, ops(from), from.owner + "_drain"].map(role => [from, role]),
+    transfer: [[from, reader(from)], [to, to.owner], [to, reader(to)]],
+    postcheck: [[from, reader(from)], [to, reader(to)]],
+  };
+  const scratch = await mkdtemp(join(dir, "move-sessions-"));
+  try {
+    async function collect(index: number, sessions: ApprovedMoveSession[]): Promise<string> {
+      const request = requests[operation][index];
+      if (request) {
+        const [endpoint, role] = request;
+        return withClient(role, ({ access }) => {
+          if (!access) throw Error("Missing scoped pod access");
+          return collect(index + 1, [...sessions, { ...access, endpoint, role }]);
+        }, [endpoint]);
+      }
+      const manifest = join(scratch, "sessions.json");
+      await atomic(manifest, JSON.stringify(sessions));
+      return run(process.execPath, [...process.execArgv, fileURLToPath(new URL("./move.ts", import.meta.url)),
+        operation, scenario, "--sessions", manifest], { KUBECONFIG: sessions[0]!.kubeconfig });
+    }
+    const output = await collect(0, []);
+    if (output) console.log(output);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 async function main() {
   const [action, ...rest] = process.argv.slice(2);
-  const tenantOperation = action && ["precheck", "drain", "transfer", "postcheck"].includes(action);
-  const [scenario, ...flags] = rest;
-  const args = tenantOperation ? flags : rest;
-  const plans = {
-    alpine: [s.alpine, s.pg16], gis: [s.gis, s.postgis], split: [s.pool, s.single],
-    merge: [s.mergeFrom, s.mergeTo], rollback: [s.single, s.reverse],
-  } as const;
-  const selected = tenantOperation ? scenario : action === "gis-retry" ? "gis" : action === "broken-seal" ? "merge" : action;
-  const approved = selected && Object.hasOwn(plans, selected) ? plans[selected as keyof typeof plans] : undefined;
-  if (tenantOperation && !approved) throw Error("Expected alpine, gis, split, merge or rollback");
+  const [operation, scenario, ...flags] = rest;
+  if (tenantOperations.some(verb => verb === action)) throw Error("Use move.ts with an approved --sessions file");
+  const args = action === "tenant-phase" ? flags : rest;
+  const selected = action === "tenant-phase" ? scenario : action === "gis-retry" ? "gis" : action === "broken-seal" ? "merge" : action;
+  const scenarioName = selected && Object.hasOwn(moveScenarios, selected) ? selected as keyof typeof moveScenarios : undefined;
+  if (action === "tenant-phase" && (!scenarioName || !tenantOperations.some(verb => verb === operation)))
+    throw Error("Expected tenant-phase <operation> <scenario> with explicit lab target");
   const f = fixtures(args);
   await f.kube("delete", "rolebinding", "cnpg-lab-move-tenant", "--ignore-not-found");
-  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes((tenantOperation ? scenario : action) ?? "") ? 16 : 17;
+  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(selected ?? "") ? 16 : 17;
   const grant = grantMovePod(args, f.kube);
-  const t = new TenantMove(moveClients(f.kube, grant, major, approved ?? []));
+  const t = new TenantMove(moveClients(f.kube, grant, major, scenarioName ? moveScenarios[scenarioName] : []));
   const siblingTenant = new TenantMove(moveClients(f.kube, grant, major, [s.sibling]));
-  if (tenantOperation && approved) {
-    const [from, to] = approved;
-    await runTenantMove(t, action, from, to);
+  if (action === "tenant-phase") {
+    await runTenantPhase(t.withClient, operation as TenantOperation, scenarioName!);
     return;
   }
   const record = (key: string, value: unknown) =>
@@ -142,7 +170,7 @@ async function main() {
     await t.empty(to);
     await t.sql(to, to.owner, "ALTER DATABASE " + to.db + " SET search_path=public");
     if ((await t.sql(to, to.owner, "SHOW search_path")) !== "public") throw Error("Owner setting missing");
-    await t.precheck(e);
+    await runTenantPhase(t.withClient, "precheck", scenarioName!);
     const drained = held
       ? await t.drain(e)
       : await t.withClient(e.owner, async (c) => {
@@ -202,6 +230,7 @@ async function main() {
       await record(id, result);
       console.log("Verified switch", id, result.target);
     });
+    if (action !== "gis-retry") await runTenantPhase(t.withClient, "postcheck", scenarioName!);
   }
   switch (action) {
     case "init":

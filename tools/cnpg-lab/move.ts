@@ -16,15 +16,46 @@ import {
   type SnapshotReader,
   type ExtensionAcl,
 } from "@sentropic/sentbase-cloudnative/tenant";
-import { atomic, dir } from "./common.js";
-import { sites, sqlHost, reader, type Endpoint } from "./move-endpoints.js";
-import type { ClientSession, WithClient } from "./move-fixtures.js";
-import { join } from "node:path";
-import { readFile } from "node:fs/promises";
+import { guardKubeTarget, guardKubectlCommand } from "@sentropic/sentbase-cloudnative/platform";
+import { atomic, config, context, dir, fail, hash, run, server } from "./common.js";
+import { namespace, sites, sqlHost, reader, type Endpoint, type Kube } from "./move-endpoints.js";
+import type { WithClient } from "./move-fixtures.js";
+import { join, resolve } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { parse } from "yaml";
 
 export { verifySeal, type Seal };
 export { sites, reader, ops, type Endpoint } from "./move-endpoints.js";
+export const moveScenarios = {
+  alpine: [sites.alpine, sites.pg16], gis: [sites.gis, sites.postgis], split: [sites.pool, sites.single],
+  merge: [sites.mergeFrom, sites.mergeTo], rollback: [sites.single, sites.reverse],
+} as const;
+export const tenantOperations = ["precheck", "drain", "transfer", "postcheck"] as const;
+export type TenantOperation = typeof tenantOperations[number];
+export interface MoveAccess { kubeconfig: string; pod: string }
+export interface ApprovedMoveSession extends MoveAccess { role: string; endpoint: Endpoint }
+export interface ClientSession {
+  exec: Kube;
+  upload(localFile: string, remoteFile: string): Promise<string>;
+  download(remoteFile: string, localFile: string): Promise<string>;
+  access?: MoveAccess;
+}
+export function scopedMoveKube(kubeconfig: string): Kube {
+  return (...args) => {
+    guardKubectlCommand(args);
+    return run("kubectl", ["--kubeconfig", kubeconfig, "--context", context, "-n", namespace, ...args], { KUBECONFIG: kubeconfig });
+  };
+}
+export function movePodSession(kube: Kube, pod: string): ClientSession {
+  const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
+  return {
+    exec,
+    upload: (local, remote) => kube("cp", "-c", "client", "--no-preserve", local, pod + ":" + remote),
+    download: (remote, local) => kube("cp", "-c", "client", pod + ":" + remote, local),
+  };
+}
 export function filterToc(
   toc: string,
   extensions: readonly string[] = ["postgis", "plpgsql"],
@@ -380,7 +411,28 @@ export async function runTenantMove(tenant: TenantMove, operation: string, from:
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  console.error("Run move-lab.ts with precheck, drain, transfer or postcheck and the approved lab scenario.");
-  process.exitCode = 1;
+export async function runScopedTenantMove(args: string[]) {
+  const [operation, scenario, flag, manifest] = args;
+  if (args.length !== 4 || !operation || !tenantOperations.some(verb => verb === operation) ||
+      !scenario || !Object.hasOwn(moveScenarios, scenario) || flag !== "--sessions" || !manifest)
+    throw Error("Expected precheck, drain, transfer or postcheck, a move scenario and --sessions <path>");
+  const sessions: ApprovedMoveSession[] = JSON.parse(await readFile(manifest, "utf8"));
+  const [from, to] = moveScenarios[scenario as keyof typeof moveScenarios];
+  const tenant = new TenantMove(async (role, action, endpoints) => {
+    const session = sessions.find(entry => entry.role === role && endpoints.length === 1 &&
+      isDeepStrictEqual(entry.endpoint, endpoints[0]));
+    if (!session || !/^move-client-[a-z0-9-]+$/.test(session.pod) || resolve(session.kubeconfig) === config)
+      throw Error("Expected an approved pod session for the requested move login and endpoint");
+    const kubeconfig = await realpath(session.kubeconfig);
+    if (kubeconfig !== session.kubeconfig) throw Error("Expected an explicit scoped kubeconfig path");
+    const raw = await readFile(kubeconfig, "utf8");
+    guardKubeTarget({ kubeconfig, context, expectedServerFingerprint: hash(server) }, raw);
+    const user = parse(raw).users[0].user;
+    if (Object.keys(user).length !== 1 || typeof user.token !== "string" || !user.token)
+      throw Error("Expected a token-only move kubeconfig");
+    return action(movePodSession(scopedMoveKube(kubeconfig), session.pod));
+  });
+  await runTenantMove(tenant, operation, from, to);
 }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  runScopedTenantMove(process.argv.slice(2)).catch(fail);

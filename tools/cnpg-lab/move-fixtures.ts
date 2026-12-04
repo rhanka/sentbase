@@ -1,5 +1,5 @@
 // Platform and legacy DBA fixtures, separate from tenant-side move.ts.
-import { guardKubectlCommand, renderJobEgress, type SqlEgressPeer } from "@sentropic/sentbase-cloudnative/platform";
+import { renderJobEgress, type SqlEgressPeer } from "@sentropic/sentbase-cloudnative/platform";
 import {
   buildPgHbaRules,
   finalHostReject,
@@ -16,6 +16,7 @@ import { catalog, catalogName } from "./admission.js";
 import { atomic, config, context, dir, disk, pins, preflight, run } from "./common.js";
 import { explicitTarget, readGuard } from "./guard.js";
 import { liveIdentity } from "./identity.js";
+import { scopedMoveKube, movePodSession, type ClientSession } from "./move.js";
 import { imageRef } from "./render.js";
 import { labKube, namespace, ops, reader, sharedNamespace, sites, type Endpoint, type Kube } from "./move-endpoints.js";
 export type { Kube } from "./move-endpoints.js";
@@ -65,7 +66,7 @@ export interface MovePod {
   jobName: string;
   jobUid: string;
 }
-type MovePodAccess = <T>(pod: MovePod, action: (tenant: Kube) => Promise<T>) => Promise<T>;
+type MovePodAccess = <T>(pod: MovePod, action: (tenant: Kube, kubeconfig?: string) => Promise<T>) => Promise<T>;
 const jobOwner = (name: string, uid: string) => [{ apiVersion: "batch/v1", kind: "Job", name, uid }];
 
 export function renderMovePodGrant(pod: MovePod) {
@@ -106,21 +107,17 @@ export function grantMovePod(flags: string[], installer: Kube): MovePodAccess {
       const token = await authorizeMovePod(pod, installer, join(scratch, "grant.json"));
       const path = join(scratch, "kubeconfig");
       await atomic(path, buildActorKubeconfig(await readFile(config, "utf8"), path, token));
+      const tenant = scopedMoveKube(path);
       return await action(async (...args) => {
-        guardKubectlCommand(args);
         await liveIdentity();
-        return run("kubectl", ["--kubeconfig", path, "--context", context, "-n", namespace, ...args]);
-      });
+        return tenant(...args);
+      }, path);
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
   };
 }
-export interface ClientSession {
-  exec: Kube;
-  upload(localFile: string, remoteFile: string): Promise<string>;
-  download(remoteFile: string, localFile: string): Promise<string>;
-}
+export type { ClientSession } from "./move.js";
 export type WithClient = <T>(role: string, action: (session: ClientSession) => Promise<T>, endpoints: readonly Endpoint[]) => Promise<T>;
 export function renderMoveClient(name: string, role: string, image: string, sqlPeers: readonly SqlEgressPeer[]) {
   const labels = { "sentbase.io/task": name };
@@ -232,7 +229,8 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
         if (pods.length !== 1 || !pods[0].metadata.name.startsWith(name + "-") || !pods[0].metadata.uid)
           throw Error("Missing owned move client pod");
         const { name: pod, uid: podUid } = pods[0].metadata;
-        const result = await grant({ name: pod, uid: podUid, jobName: name, jobUid }, tenant => runMoveClient(tenant, pod, action));
+        const result = await grant({ name: pod, uid: podUid, jobName: name, jobUid },
+          (tenant, kubeconfig) => runMoveClient(tenant, pod, action, kubeconfig));
         await installer("wait", "--for=condition=complete", "job/" + name, "--timeout=60s");
         return result;
       } finally {
@@ -264,19 +262,17 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
   };
 }
 
-async function runMoveClient<T>(kube: Kube, pod: string, action: (session: ClientSession) => Promise<T>): Promise<T> {
-  const exec: Kube = (...args) => kube("exec", pod, "-c", "client", "--", ...args);
+async function runMoveClient<T>(kube: Kube, pod: string, action: (session: ClientSession) => Promise<T>,
+  kubeconfig?: string): Promise<T> {
+  const session = { ...movePodSession(kube, pod), ...(kubeconfig && { access: { kubeconfig, pod } }) };
+  const { exec } = session;
   await exec(
     "sh",
     "-ec",
     'test "$(stat -c %u:%a "$PGPASSFILE")" = "$(id -u):600" && test "$(stat -c %a .)" = 700',
   );
   try {
-    return await action({
-      exec,
-      upload: (local, remote) => kube("cp", "-c", "client", "--no-preserve", local, pod + ":" + remote),
-      download: (remote, local) => kube("cp", "-c", "client", pod + ":" + remote, local),
-    });
+    return await action(session);
   } finally {
     await exec("touch", tenantWork + "/done");
   }

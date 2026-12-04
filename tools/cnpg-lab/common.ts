@@ -150,7 +150,7 @@ function redactArgs(binary: string, args: readonly string[]): string {
   }
   return redactLabOutput(kept.join(" "));
 }
-export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {},
+export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string; KUBECONFIG?: string } = {},
   classifyError?: (stderr: string) => Error | undefined, timeoutMs?: number) {
   try {
     const r = await promisify(execFile)(binary, args, {
