@@ -44,9 +44,9 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] GREEN: conductor spawns the tenant CLI via a sandbox principal with a private home and artifact directory; scoped runner in `tools/cnpg-lab/common.ts`; no installer identity in the tenant environment.
   - [x] Lot gate: scoped `make vitest` for `tests/cnpg-lab/**`.
 - [ ] **Lot 2 — SB-CNPG-12 (P2) Per-move lock for the standalone CLI**
-  - [ ] RED: second direct transfer invocation is refused before its first mutation while the first holds the lock.
-  - [ ] GREEN: per-move lock acquired in the scoped entry point of `tools/cnpg-lab/move.ts` before route check and pod file access; separate identity from the conductor lock.
-  - [ ] Lot gate: scoped `make vitest`.
+  - [x] RED: second direct transfer invocation is refused before its first mutation while the first holds the lock.
+  - [x] GREEN: per-move lock acquired in the scoped entry point of `tools/cnpg-lab/move.ts` before route check and pod file access; separate identity from the conductor lock.
+  - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 3 — SB-CNPG-08 (P1) Bounded, reconciled teardown Job grants**
   - [ ] RED: plan-derived grant identity with recorded expiry; revoke on retry with the Job already gone; no receipt without confirmed revocation.
   - [ ] GREEN: digest-derived grant name, expiry annotation, pre-reconcile revoke of a surviving grant before any new teardown, bounded worker credential recorded for the host.
