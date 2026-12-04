@@ -81,6 +81,10 @@ export function renderActorRbac(config: ActorRbacConfig) {
           { apiGroups: [cnpgGroup], resources: ["backups", "scheduledbackups"], verbs: [...targetVerbs, "list"] },
           { apiGroups: [""], resources: ["pods"], verbs: ["list"] },
           { apiGroups: ["batch"], resources: ["jobs"], verbs: ["get", "list"] },
+          { apiGroups: ["batch"], resources: ["cronjobs"], verbs: ["list"] },
+          { apiGroups: ["apps"], resources: ["deployments", "statefulsets", "replicasets", "daemonsets"], verbs: ["list"] },
+          { apiGroups: [""], resources: ["replicationcontrollers"], verbs: ["list"] },
+          { apiGroups: [cnpgGroup], resources: ["clusters"], verbs: ["list"] },
           ...(secretNames.length ? [{ apiGroups: [""], resources: ["secrets"], resourceNames: secretNames, verbs: ["get"] }] : []),
           {
             apiGroups: [""],

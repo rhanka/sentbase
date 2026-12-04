@@ -503,6 +503,31 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
   expect(remove).toHaveBeenCalledTimes(3);
 });
 
+it.each(["CronJob", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet", "ReplicationController", "Cluster"] as const)(
+  "keeps isolation while a matching %s can produce a pod with no children", async kind => {
+    const { context, kubeRead, objects, observations, remove } = memoryKube();
+    const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+    const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+    for (const { ref, podLabels } of policyInstallation.policies) {
+      objects.set(key(ref), version);
+      observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+        networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+    }
+    const producer = { ref: { kind, namespace, name: "later" }, ...version, conditions: [],
+      podTemplateLabels: { "job-name": "geo-drill" } };
+    observations.set(key(producer.ref), producer);
+    const plan = planScratchTeardown({
+      cluster, approvedObjects: [cluster, ...approvedObjects], policyInstallation, drillEvidenceHash: "a".repeat(64),
+    });
+    const execution = { ...context, planDigest: plan.planDigest };
+    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeUndefined();
+    expect(remove).not.toHaveBeenCalled();
+    observations.set(key(producer.ref), { ...producer, podTemplateLabels: { app: "sibling" } });
+    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeDefined();
+    expect(remove).toHaveBeenCalledTimes(3);
+  },
+);
+
 it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podless %s can retry", async name => {
   const { context, kubeRead, objects, observations, remove, service } = memoryKube();
   const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
@@ -553,6 +578,13 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
     }),
   };
   const installer = { delete: remove, jobs };
+  const schedule = { ref: { kind: "CronJob" as const, namespace, name: "scheduled-drill" }, ...version,
+    conditions: [], podTemplateLabels: { "job-name": "geo-drill" } };
+  observations.set(key(schedule.ref), schedule);
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeUndefined();
+  expect(jobs.grant).not.toHaveBeenCalled();
+  expect(remove).not.toHaveBeenCalled();
+  observations.delete(key(schedule.ref));
   remove.mockResolvedValueOnce({ ...version, disposition: "pending" });
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeUndefined();
   expect(remove).toHaveBeenCalledExactlyOnceWith({ ...job, propagationPolicy: "Foreground" });
