@@ -225,9 +225,28 @@ it("scopes admission exercise permissions to the actor and namespace used by eac
     i.metadata.name.endsWith("-gatekeeper"));
   expect(poolGatekeeper?.rules?.flatMap(rule => rule.resources)).toEqual(["clusters", "backups"]);
 });
-it("installs a dry-run-only guard before granting any exercise binding", async () => {
+it("waits for the active dry-run guard before granting sensitive exercise bindings", async () => {
   const applied: (readonly any[])[] = [];
-  await admissionLab.installAdmissionExerciseRbac(async items => { applied.push(items); });
+  const apply = async (items: readonly object[]) => { applied.push(items); };
+  let delayed = true;
+  const probe = vi.fn(async (_actor: admissionLab.ActorKey) => {
+    expect(applied).toHaveLength(1);
+    const spec = applied[0]![0].spec;
+    if (delayed) {
+      delayed = false;
+      return { status: 0, stderr: "" };
+    }
+    return { status: 1, stderr: "ValidatingAdmissionPolicy 'cnpg-lab-exercise-dry-run' with binding 'cnpg-lab-exercise-dry-run' denied request: " +
+      spec.validations[0].message };
+  });
+  await admissionLab.provisionAdmissionExerciseGuard(apply);
+  await admissionLab.installAdmissionExerciseRbac(apply, probe, async () => {});
+  expect(probe.mock.calls.map(call => call[0])).toEqual(["gatekeeper", "operator", "tenant", "gatekeeper"]);
+  const prerequisites = admissionLab.admissionExercisePrerequisites();
+  expect(prerequisites.filter(item => item.kind === "Role")).toEqual([expect.objectContaining({
+    metadata: { namespace: "lab-admission-canary", name: "cnpg-lab-exercise-canary" },
+    rules: [{ apiGroups: [""], resources: ["configmaps"], resourceNames: ["cnpg-lab-exercise-canary"], verbs: ["get", "patch"] }],
+  })]);
   const [guardItems, grants] = applied;
   const guard = guardItems!.find(item => item.kind === "ValidatingAdmissionPolicy");
   const binding = guardItems!.find(item => item.kind === "ValidatingAdmissionPolicyBinding");
@@ -263,8 +282,19 @@ it("installs a dry-run-only guard before granting any exercise binding", async (
   });
   expect(grants!.flatMap(item => item.subjects ?? []).some(subject => subject.name === "cnpg-manager")).toBe(false);
   const refused = vi.fn(async () => { throw Error("guard rejected"); });
-  await expect(admissionLab.installAdmissionExerciseRbac(refused)).rejects.toThrow("guard rejected");
+  await expect(admissionLab.provisionAdmissionExerciseGuard(refused)).rejects.toThrow("guard rejected");
   expect(refused).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { status: 0, stderr: "" },
+  { status: 1, stderr: "Forbidden by RBAC" },
+  { status: 1, stderr: "ValidatingAdmissionPolicy 'cnpg-lab-exercise-dry-run' with binding 'cnpg-lab-exercise-dry-run' denied request: Admission exercise mutations require dry-run" },
+])("grants no sensitive exercise binding when the current guard is unverified (%j)", async result => {
+  const apply = vi.fn(async () => {});
+  await expect(admissionLab.installAdmissionExerciseRbac(apply, async () => result, async () => {}))
+    .rejects.toThrow(/guard.*unverified/i);
+  expect(apply).not.toHaveBeenCalled();
 });
 it.each([false, true])("revokes all exercise bindings before admission on startup and cleanup (case failed: %s)", async failed => {
   const calls: string[][] = [];
@@ -285,8 +315,7 @@ it.each([false, true])("revokes all exercise bindings before admission on startu
     expect(revoked.map(args => args[args.indexOf("-n") + 1]).sort())
       .toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "lab-recovery"]);
     expect(kinds[firstPolicy + 1]).toBe("validatingadmissionpolicy");
-    expect(phase[firstPolicy]).toContain("cnpg-lab-exercise-dry-run");
-    expect(phase[firstPolicy + 1]).toContain("cnpg-lab-exercise-dry-run");
+    expect(phase.flat()).not.toContain("cnpg-lab-exercise-dry-run");
     expect(kinds.slice(firstPolicy + 2)).toEqual(["role", "role", "role", "role", "clusterrole"]);
   }
 });

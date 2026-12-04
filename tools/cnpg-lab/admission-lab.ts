@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -449,14 +450,14 @@ const exerciseRole = "cnpg-lab-admission-exercise";
 const exerciseNamespaces = [admissionJobsNamespace, "lab-dedicated", "lab-pool", "lab-recovery"];
 export function labRbacManifests() {
   const namespaces = ["lab-control", ...exerciseNamespaces, "lab-moves", "cnpg-system"];
-  const items: object[] = namespaces.map((name) => ({
+  const items: { kind: string; metadata: { name: string; namespace?: string }; [key: string]: unknown }[] = namespaces.map((name) => ({
     apiVersion: "v1",
     kind: "Namespace",
     metadata: { name, labels: { "kubernetes.io/metadata.name": name } },
   }));
   for (const identity of Object.values(exerciseActors)) {
     const [, , namespace, name] = identity.split(":");
-    items.push({ apiVersion: "v1", kind: "ServiceAccount", metadata: { name, namespace } });
+    items.push({ apiVersion: "v1", kind: "ServiceAccount", metadata: { name: name!, namespace } });
   }
   const applyRule = (group: string, resource: string, existingName?: string) => ({
     apiGroups: [group], resources: [resource],
@@ -488,40 +489,79 @@ export function labRbacManifests() {
 }
 
 const dryRunGuard = "cnpg-lab-exercise-dry-run";
-const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images", dryRunGuard] as const;
+const canary = "cnpg-lab-exercise-canary";
+const canaryNamespace = "lab-admission-canary";
+const admissionPolicyNames = ["cnpg-lab-writer", "cnpg-lab-shape", "cnpg-lab-job-images"] as const;
+const guardSpec = {
+  failurePolicy: "Fail",
+  matchConstraints: {
+    resourceRules: ([
+      ["postgresql.cnpg.io", ["clusters", "backups"]],
+      ["", ["configmaps"]],
+      ["barmancloud.cnpg.io", ["objectstores"]],
+      ["batch", ["jobs"]],
+    ] as const).map(([group, resources]) => ({
+      apiGroups: [group], apiVersions: ["*"], resources, scope: "Namespaced",
+      operations: ["CREATE", "UPDATE", "DELETE"],
+    })),
+  },
+  matchConditions: [
+    { name: "exercise-identity", expression: "request.userInfo.username in " + JSON.stringify(Object.values(exerciseActors)) },
+    { name: "exercise-namespace", expression: "request.namespace in " + JSON.stringify([...exerciseNamespaces, canaryNamespace]) },
+  ],
+};
+const dryRunValidation = "request.dryRun == true";
+const guardRevision = hash(JSON.stringify([guardSpec, dryRunValidation]));
+const guardMessage = "Admission exercise mutations require dry-run (" + guardRevision + ")";
 
-export async function installAdmissionExerciseRbac(apply: (items: readonly object[]) => Promise<void>) {
+export async function provisionAdmissionExerciseGuard(apply: (items: readonly object[]) => Promise<void>) {
   const apiVersion = "admissionregistration.k8s.io/v1";
   const metadata = { name: dryRunGuard };
   await apply([
     {
       apiVersion, kind: "ValidatingAdmissionPolicy", metadata,
-      spec: {
-        failurePolicy: "Fail",
-        matchConstraints: {
-          resourceRules: ([
-            ["postgresql.cnpg.io", ["clusters", "backups"]],
-            ["", ["configmaps"]],
-            ["barmancloud.cnpg.io", ["objectstores"]],
-            ["batch", ["jobs"]],
-          ] as const).map(([group, resources]) => ({
-            apiGroups: [group], apiVersions: ["*"], resources, scope: "Namespaced",
-            operations: ["CREATE", "UPDATE", "DELETE"],
-          })),
-        },
-        matchConditions: [
-          { name: "exercise-identity", expression: "request.userInfo.username in " + JSON.stringify(Object.values(exerciseActors)) },
-          { name: "exercise-namespace", expression: "request.namespace in " + JSON.stringify(exerciseNamespaces) },
-        ],
-        validations: [{ expression: "request.dryRun == true", message: "Admission exercise mutations require dry-run" }],
-      },
+      spec: { ...guardSpec, validations: [{ expression: dryRunValidation, message: guardMessage }] },
     },
     {
       apiVersion, kind: "ValidatingAdmissionPolicyBinding", metadata,
       spec: { policyName: dryRunGuard, validationActions: ["Deny"] },
     },
   ]);
-  await apply(labRbacManifests());
+}
+
+export function admissionExercisePrerequisites() {
+  const apiGroup = "rbac.authorization.k8s.io";
+  const apiVersion = apiGroup + "/v1";
+  const metadata = { name: canary, namespace: canaryNamespace };
+  return [
+    ...labRbacManifests().filter(item => item.kind === "Namespace" || item.kind === "ServiceAccount"),
+    { apiVersion: "v1", kind: "Namespace", metadata: { name: canaryNamespace } },
+    { apiVersion: "v1", kind: "ConfigMap", metadata },
+    { apiVersion, kind: "Role", metadata,
+      rules: [{ apiGroups: [""], resources: ["configmaps"], verbs: ["get", "patch"], resourceNames: [canary] }] },
+    { apiVersion, kind: "RoleBinding", metadata, roleRef: { apiGroup, kind: "Role", name: canary },
+      subjects: Object.values(exerciseActors).map(identity => {
+        const [, , namespace, name] = identity.split(":");
+        return { kind: "ServiceAccount", namespace, name };
+      }) },
+  ];
+}
+
+export async function installAdmissionExerciseRbac(apply: (items: readonly object[]) => Promise<void>,
+  probe: (actor: ActorKey) => Promise<{ status: number; stderr: string }>, pause: (ms: number) => Promise<void> = sleep) {
+  const denial = `ValidatingAdmissionPolicy '${dryRunGuard}' with binding '${dryRunGuard}' denied request: ${guardMessage}`;
+  const pending = new Set(Object.keys(exerciseActors) as ActorKey[]);
+  for (let attempt = 0; attempt < 12 && pending.size; attempt++) {
+    if (attempt > 0) await pause(1000);
+    await Promise.all([...pending].map(async actor => {
+      const { status, stderr } = await probe(actor);
+      if (status !== 0 && stderr.trim().endsWith(denial)) pending.delete(actor);
+    }));
+  }
+  if (pending.size) throw Error("Admission exercise dry-run guard unverified");
+  const receipt = { policy: dryRunGuard, revision: guardRevision, actors: Object.values(exerciseActors) };
+  await apply(labRbacManifests().filter(item => item.kind === "Role" || item.kind === "RoleBinding"));
+  return receipt;
 }
 
 export async function withAdmissionExercise(kube: (...args: string[]) => Promise<string>, exercise: () => Promise<void>) {
@@ -565,7 +605,8 @@ async function main() {
     } catch {
       await installReleases(target, false);
     }
-    await installAdmissionExerciseRbac(applyList);
+    await provisionAdmissionExerciseGuard(applyList);
+    await applyList(admissionExercisePrerequisites());
     await applyList([
       catalog(versions, "standard"),
       catalog(versions, "postgis"),
@@ -584,6 +625,27 @@ async function main() {
       await atomic(actorConfigs[actor], yaml);
     }
 
+    async function runActor(actor: ActorKey, cmd: string[]) {
+      guardKubectlCommand(cmd);
+      await readGuard(target);
+      await liveIdentity();
+      const actorConfig = actorConfigs[actor];
+      guardKubeTarget(
+        { kubeconfig: actorConfig, context, expectedServerFingerprint: hash(server) },
+        await readFile(actorConfig, "utf8"),
+      );
+      return new Promise<{ status: number; stderr: string }>(resolve => {
+        execFile("kubectl", ["--kubeconfig", actorConfig, "--context", context, ...cmd],
+          { env: childEnv, timeout: 60_000, maxBuffer: 2_000_000 },
+          (error, _stdout, stderr) => resolve({ status: error ? 1 : 0, stderr: stderr ?? "" }));
+      });
+    }
+    const guardReceipt = await installAdmissionExerciseRbac(applyList, actor => runActor(actor, [
+      "-n", canaryNamespace, "patch", "configmap", canary, "--type=merge", "--request-timeout=5s",
+      "-p", JSON.stringify({ metadata: { annotations: { "sentbase.io/exercise-canary": randomUUID() } } }),
+    ]));
+    await atomic(join(dir, "admission-exercise-guard.json"), JSON.stringify(guardReceipt, null, 2));
+
     await runAdmissionMatrix(versions, {
       async applyStage(stage, bundle) {
         if (stage === "warn") await applyList(bundle.items.filter(item => item.kind === "ConfigMap"));
@@ -594,37 +656,7 @@ async function main() {
       async executeCase(testCase) {
         const manifestPath = join(scratch, `case-${testCase.id}.json`);
         await atomic(manifestPath, JSON.stringify(testCase.object));
-        const cmd = [
-          "-n",
-          testCase.namespace,
-          "apply",
-          "--dry-run=server",
-          "-f",
-          manifestPath,
-        ];
-        guardKubectlCommand(cmd);
-        await readGuard(target);
-        await liveIdentity();
-        const actorConfig = actorConfigs[testCase.actor];
-        guardKubeTarget(
-          { kubeconfig: actorConfig, context, expectedServerFingerprint: hash(server) },
-          await readFile(actorConfig, "utf8"),
-        );
-        return new Promise<{ status: number; stderr: string }>((resolve) => {
-          execFile(
-            "kubectl",
-            ["--kubeconfig", actorConfig, "--context", context, ...cmd],
-            { env: childEnv, timeout: 60_000, maxBuffer: 2_000_000 },
-            (error, _stdout, stderr) => {
-              const code = error && typeof (error as { code?: unknown }).code === "number"
-                ? ((error as { code: number }).code)
-                : error
-                  ? 1
-                  : 0;
-              resolve({ status: code, stderr: stderr ?? "" });
-            },
-          );
-        });
+        return runActor(testCase.actor, ["-n", testCase.namespace, "apply", "--dry-run=server", "-f", manifestPath]);
       },
       async writeReceipt(filename, receipt) {
         await atomic(join(dir, filename), JSON.stringify(receipt, null, 2));
