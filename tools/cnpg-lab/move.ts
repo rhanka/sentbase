@@ -16,12 +16,12 @@ import {
   type SnapshotReader,
   type ExtensionAcl,
 } from "@sentropic/sentbase-cloudnative/tenant";
-import { atomic, dir, exclusive, fail } from "./common.js";
-import { labKube, sites, sqlHost, reader, type Endpoint } from "./move-endpoints.js";
-import { moveClients, withMoveTenant, type ClientSession, type WithClient } from "./move-fixtures.js";
-import { pathToFileURL } from "node:url";
+import { atomic, dir } from "./common.js";
+import { sites, sqlHost, reader, type Endpoint } from "./move-endpoints.js";
+import type { ClientSession, WithClient } from "./move-fixtures.js";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 export { verifySeal, type Seal };
 export { sites, reader, ops, type Endpoint } from "./move-endpoints.js";
@@ -349,24 +349,7 @@ export class TenantMove {
   }
 }
 
-// The lab installer owns the client isolation, CNPG fence and initial route.
-async function main() {
-  const [operation, scenario, ...flags] = process.argv.slice(2);
-  const plans = {
-    alpine: [16, sites.alpine, sites.pg16],
-    gis: [16, sites.gis, sites.postgis],
-    split: [17, sites.pool, sites.single],
-    merge: [17, sites.mergeFrom, sites.mergeTo],
-    rollback: [17, sites.single, sites.reverse],
-  } as const;
-  if (!scenario || !Object.hasOwn(plans, scenario))
-    throw Error("Expected alpine, gis, split, merge or rollback");
-  const [major, from, to] = plans[scenario as keyof typeof plans];
-  const installer = labKube(flags);
-  await withMoveTenant(flags, installer, kube => runTenantMove(new TenantMove(moveClients(installer, kube, major)), operation, from, to));
-}
-
-async function runTenantMove(tenant: TenantMove, operation: string | undefined, from: Endpoint, to: Endpoint) {
+export async function runTenantMove(tenant: TenantMove, operation: string, from: Endpoint, to: Endpoint) {
   switch (operation) {
     case "precheck":
       await tenant.precheck(from);
@@ -396,4 +379,8 @@ async function runTenantMove(tenant: TenantMove, operation: string | undefined, 
       throw Error("Expected precheck, drain, transfer or postcheck");
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) exclusive(main).catch(fail);
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  console.error("Run move-lab.ts with precheck, drain, transfer or postcheck and the approved lab scenario.");
+  process.exitCode = 1;
+}

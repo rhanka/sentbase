@@ -73,6 +73,7 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] PITR · Allow the assigned S3 Service backend for the recovery Cluster and its CNPG full-recovery Job pods before bootstrap.
 
 ## Astra third re-review
+- [x] Finding 1 · Create move Jobs as conductor and grant a Pod-bound identity only named client access.
 - [x] Finding 2 · Foreground-delete approved Jobs and check for pod producers before releasing isolation.
 - [x] Finding 4 · Reconcile move Job ownership and delete only with the captured UID.
 - [x] Finding 5 · Journal each confirmed installer policy write and verify the live revision before reuse.
