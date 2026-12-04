@@ -78,3 +78,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] Finding 3 · Keep the dry-run guard installed and verify its current admission denial before granting exercise writes.
 - [x] Finding 4 · Reconcile move Job ownership and delete only with the captured UID.
 - [x] Finding 5 · Journal each confirmed installer policy write and verify the live revision before reuse.
+- [x] Finding 6 · Include the shared move pool in the lab admission bundle and exercise writer and backup-shape admission there.

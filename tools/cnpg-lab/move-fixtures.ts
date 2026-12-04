@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { buildActorKubeconfig } from "./admission-lab.js";
+import { catalog, catalogName } from "./admission.js";
 import { atomic, config, context, dir, disk, pins, preflight, run } from "./common.js";
 import { explicitTarget, readGuard } from "./guard.js";
 import { liveIdentity } from "./identity.js";
@@ -25,6 +26,39 @@ const rolesFor = (owner: string) => [owner, owner + "_ops", owner + "_ro", owner
 const accounts = [...["atlas", "carto", "moving", "merging"].flatMap(rolesFor), "sibling", "legacy_admin"];
 const secret = (role: string) => role.replaceAll("_", "-");
 const meta = (name: string, targetNamespace = namespace) => ({ name, namespace: targetNamespace });
+
+function roles(e: Endpoint) {
+  const names = e.owner === "sibling" ? [e.owner] : rolesFor(e.owner);
+  return names.map((name) => ({
+    name,
+    login: true,
+    connectionLimit: -1,
+    passwordSecret: { name: secret(name) },
+    ...(name === ops(e) && { inherit: false, inRoles: [e.owner] }),
+    ...(name === e.owner + "_drain" && { inRoles: ["pg_signal_backend"] }),
+  }));
+}
+
+export function renderMoveCluster(name: string, major: number, endpoints: Endpoint[], image: string, cachedOnly: boolean) {
+  const shared = name === "shared";
+  const pairs = endpoints.flatMap(e => roles(e).map(role => ({ database: e.db, role: role.name })));
+  return {
+    apiVersion: cnpg,
+    kind: "Cluster",
+    metadata: shared ? { ...meta(name, sharedNamespace), labels: { "sentbase.io/request": "req-move-shared" } } : meta(name),
+    spec: {
+      instances: 1,
+      ...(shared ? { imageCatalogRef: { apiGroup: "postgresql.cnpg.io", kind: "ClusterImageCatalog", name: catalogName, major } }
+        : { imageName: image }),
+      ...(cachedOnly && { imagePullPolicy: "Never" }),
+      enableSuperuserAccess: false,
+      storage: { size: "1Gi", storageClass: "lab-local" },
+      resources: { requests: { cpu: "100m", memory: "256Mi" } },
+      managed: { roles: endpoints.flatMap(roles) },
+      postgresql: { pg_hba: buildPgHbaRules(pairs).rules },
+    },
+  };
+}
 export interface MovePod {
   name: string;
   uid: string;
@@ -342,17 +376,6 @@ export function fixtures(args: string[]) {
     await admin("postgres", "CREATE DATABASE " + e.db + " OWNER " + e.owner + " TEMPLATE template0");
     if (e.spatial) await admin(e.db, "CREATE EXTENSION postgis");
   }
-  function roles(e: Endpoint) {
-    const names = e.owner === "sibling" ? [e.owner] : rolesFor(e.owner);
-    return names.map((name) => ({
-      name,
-      login: true,
-      connectionLimit: -1,
-      passwordSecret: { name: secret(name) },
-      ...(name === ops(e) && { inherit: false, inRoles: [e.owner] }),
-      ...(name === e.owner + "_drain" && { inRoles: ["pg_signal_backend"] }),
-    }));
-  }
   async function verifyNode() {
     const id = (await readFile(join(dir, "cluster-id"), "utf8")).trim();
     if (
@@ -430,14 +453,14 @@ export function fixtures(args: string[]) {
         },
       },
     });
+    const p = await pins();
     const image = imageRef(
-      await pins(),
+      p,
       "ghcr.io/cloudnative-pg/" + (spatial ? "postgis" : "postgresql"),
       spatial ? "16-3.4" : major + "-standard-bookworm",
     );
     const cachedOnly = major === 17 && name !== "shared";
     if (cachedOnly) {
-      const p = await pins();
       const manager = p.images.find((i) => i.repository === "ghcr.io/cloudnative-pg/cloudnative-pg")!;
       const operand = p.images.find((i) => image.endsWith("@" + i.digest))!;
       const images: { images: { repoDigests: string[] }[] } = JSON.parse(
@@ -448,27 +471,8 @@ export function fixtures(args: string[]) {
           throw Error("Offline target image missing");
       console.log("Cached-only target, pull policy Never", name, await disk());
     }
-    const pairs = endpoints.flatMap((e) => roles(e).map((r) => ({ database: e.db, role: r.name })));
-    await apply(
-      {
-        apiVersion: cnpg,
-        kind: "Cluster",
-        metadata: meta(name, targetNamespace),
-        spec: {
-          instances: 1,
-          imageName: image,
-          ...(cachedOnly && { imagePullPolicy: "Never" }),
-          enableSuperuserAccess: false,
-          storage: { size: "1Gi", storageClass: "lab-local" },
-          resources: { requests: { cpu: "100m", memory: "256Mi" } },
-          managed: { roles: endpoints.flatMap(roles) },
-          postgresql: {
-            pg_hba: buildPgHbaRules(pairs).rules,
-          },
-        },
-      },
-      true,
-    );
+    if (targetNamespace === sharedNamespace) await apply(catalog(p));
+    await apply(renderMoveCluster(name, major, endpoints, image, cachedOnly), true);
     await forNamespace(targetNamespace)("wait", "--for=condition=Ready", "cluster/" + name, "--timeout=540s");
   }
   async function database(e: Endpoint) {

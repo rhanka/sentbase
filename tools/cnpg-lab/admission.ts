@@ -5,6 +5,7 @@ import {
 } from "@sentropic/sentbase-cloudnative/platform";
 import { pathToFileURL } from "node:url";
 import { fail, pins, type Pins } from "./common.js";
+import { sharedNamespace } from "./move-endpoints.js";
 
 export const pluginName = "barman-cloud.cloudnative-pg.io";
 export const actors = {
@@ -14,6 +15,7 @@ export const actors = {
 };
 export const catalogName = "lab-standard";
 export const admissionJobsNamespace = "lab-admission-jobs";
+export const logicalPoolNamespaces = ["lab-pool", sharedNamespace] as const;
 
 function definition(flavor: "standard" | "postgis"): CatalogDefinition {
   return {
@@ -50,12 +52,12 @@ export function admission(p: Pins, stage: "warn" | "deny", operatorProbe?: strin
         assignedBackupPrefix: "s3://cnpg-lab/tenant-a",
         credentialSecret: "archive-auth",
       },
-      {
-        namespace: "lab-pool",
+      ...logicalPoolNamespaces.map(namespace => ({
+        namespace,
         maxInstances: 1,
         maxStorage: "1Gi",
         requirePhysicalBackup: false,
-      },
+      })),
       {
         namespace: "lab-recovery",
         maxInstances: 1,

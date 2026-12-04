@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parse, stringify } from "yaml";
 import { guardKubectlCommand, guardKubeTarget } from "@sentropic/sentbase-cloudnative/platform";
-import { actors, admission, admissionJobsNamespace, catalog, catalogName, pluginName } from "./admission.js";
+import { actors, admission, admissionJobsNamespace, catalog, catalogName, logicalPoolNamespaces, pluginName } from "./admission.js";
 import { backupFixtures } from "./backup-fixtures.js";
 import {
   atomic,
@@ -36,9 +36,7 @@ export interface AdmissionCase {
   id:
     | "valid-gatekeeper-write"
     | "tenant-direct-write"
-    | "pool-shape-gatekeeper"
-    | "pool-tenant-direct-write"
-    | "pool-physical-backup"
+    | `${"pool" | "shared-pool"}-${"shape-gatekeeper" | "tenant-direct-write" | "physical-backup"}`
     | "gatekeeper-bad-shape"
     | "tenant-policy-configmap-edit"
     | "tenant-objectstore-edit"
@@ -111,11 +109,6 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     spec: { ...validCluster.spec, enableSuperuserAccess: true, instances: 2 },
   };
   const { plugins: _physical, ...logicalSpec } = validCluster.spec;
-  const poolCluster = {
-    ...validCluster,
-    metadata: { ...validCluster.metadata, name: "pool-tenant-probe", namespace: "lab-pool" },
-    spec: logicalSpec,
-  };
   const policyConfigMap = {
     apiVersion: "v1",
     kind: "ConfigMap",
@@ -243,44 +236,39 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
       expectedPolicy: "cnpg-lab-writer",
       expectedMessage: "CNPG writer identity required",
     },
-    {
-      id: "pool-shape-gatekeeper",
-      description: "Logical-only Cluster accepted for the gatekeeper",
-      actor: "gatekeeper",
-      verb: "apply",
-      namespace: "lab-pool",
-      object: poolCluster,
-      expectAllow: true,
-      expectedPolicy: null,
-      expectedMessage: null,
-    },
-    {
-      id: "pool-tenant-direct-write",
-      description: "Tenant direct write to the logical-only pool denied",
-      actor: "tenant",
-      verb: "apply",
-      namespace: "lab-pool",
-      object: poolCluster,
-      expectAllow: false,
-      expectedPolicy: "cnpg-lab-writer",
-      expectedMessage: "CNPG writer identity required",
-    },
-    {
-      id: "pool-physical-backup",
-      description: "Physical backup in the logical-only pool denied",
-      actor: "gatekeeper",
-      verb: "apply",
-      namespace: "lab-pool",
-      object: {
-        apiVersion,
-        kind: "Backup",
-        metadata: { name: "pool-backup-probe", namespace: "lab-pool" },
-        spec: { cluster: { name: "pool-tenant-probe" }, method: "plugin", pluginConfiguration: { name: pluginName } },
-      },
-      expectAllow: false,
-      expectedPolicy: "cnpg-lab-shape",
-      expectedMessage: "Physical backups require the assigned cluster archive backend",
-    },
+    ...logicalPoolNamespaces.flatMap((namespace, index): AdmissionCase[] => {
+      const prefix = index === 0 ? "pool" : "shared-pool";
+      const poolCluster = {
+        ...validCluster,
+        metadata: { ...validCluster.metadata, name: "pool-tenant-probe", namespace },
+        spec: { ...logicalSpec, imageCatalogRef: { ...logicalSpec.imageCatalogRef, major: index === 0 ? 16 : 17 } },
+      };
+      return [
+        {
+          id: `${prefix}-shape-gatekeeper`,
+          description: "Logical-only Cluster accepted for the gatekeeper",
+          actor: "gatekeeper", verb: "apply", namespace, object: poolCluster,
+          expectAllow: true, expectedPolicy: null, expectedMessage: null,
+        },
+        {
+          id: `${prefix}-tenant-direct-write`,
+          description: "Tenant direct write to the logical-only pool denied",
+          actor: "tenant", verb: "apply", namespace, object: poolCluster,
+          expectAllow: false, expectedPolicy: "cnpg-lab-writer", expectedMessage: "CNPG writer identity required",
+        },
+        {
+          id: `${prefix}-physical-backup`,
+          description: "Physical backup in the logical-only pool denied",
+          actor: "gatekeeper", verb: "apply", namespace,
+          object: {
+            apiVersion, kind: "Backup", metadata: { name: "pool-backup-probe", namespace },
+            spec: { cluster: { name: "pool-tenant-probe" }, method: "plugin", pluginConfiguration: { name: pluginName } },
+          },
+          expectAllow: false, expectedPolicy: "cnpg-lab-shape",
+          expectedMessage: "Physical backups require the assigned cluster archive backend",
+        },
+      ];
+    }),
     {
       id: "gatekeeper-bad-shape",
       description: "Bad shape from the gatekeeper denied",
@@ -447,7 +435,7 @@ export async function runAdmissionMatrix(versions: Pins, deps: AdmissionLabRunne
 }
 
 const exerciseRole = "cnpg-lab-admission-exercise";
-const exerciseNamespaces = [admissionJobsNamespace, "lab-dedicated", "lab-pool", "lab-recovery"];
+const exerciseNamespaces = [admissionJobsNamespace, "lab-dedicated", ...logicalPoolNamespaces, "lab-recovery"];
 export function labRbacManifests() {
   const namespaces = ["lab-control", ...exerciseNamespaces, "lab-moves", "cnpg-system"];
   const items: { kind: string; metadata: { name: string; namespace?: string }; [key: string]: unknown }[] = namespaces.map((name) => ({
@@ -471,8 +459,10 @@ export function labRbacManifests() {
       applyRule("", "configmaps", "cnpg-lab-policy"), applyRule("barmancloud.cnpg.io", "objectstores", "tenant-a")]],
     [admissionJobsNamespace, "tenant", [job]],
     [admissionJobsNamespace, "operator", [job]],
-    ["lab-pool", "tenant", [cluster]],
-    ["lab-pool", "gatekeeper", [cluster, applyRule("postgresql.cnpg.io", "backups")]],
+    ...logicalPoolNamespaces.flatMap(namespace => [
+      [namespace, "tenant", [cluster]],
+      [namespace, "gatekeeper", [cluster, applyRule("postgresql.cnpg.io", "backups")]],
+    ] as const),
     ["lab-recovery", "gatekeeper", [cluster]],
   ] as const) {
     const name = exerciseRole + "-" + actor;

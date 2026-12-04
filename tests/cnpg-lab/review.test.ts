@@ -220,6 +220,14 @@ it("refuses to broker a sibling credential or endpoint for a move approved only 
     await rm(scratch, { recursive: true, force: true });
   }
 });
+it("renders the shared move Cluster with the admitted catalog and a request label", () => {
+  const cluster = moveFixtures.renderMoveCluster("shared", 17, [sites.pool, sites.sibling], "ignored", false);
+  expect(cluster.metadata).toMatchObject({
+    name: "shared", namespace: "pg-shared-lab", labels: { "sentbase.io/request": "req-move-shared" },
+  });
+  expect(cluster.spec).toMatchObject({ imageCatalogRef: { kind: "ClusterImageCatalog", name: "lab-standard", major: 17 } });
+  expect(cluster.spec).not.toHaveProperty("imageName");
+});
 it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
   "uses only an owned Job UID for move cleanup (%s)", async outcome => {
     const scratch = await mkdtemp(join(tmpdir(), "move-cleanup-test-"));
