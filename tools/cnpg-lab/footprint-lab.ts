@@ -22,7 +22,7 @@ import { explicitTarget, readGuard, runLabKubectl } from "./guard.js";
 import { liveIdentity, prepareNodeLocalDir } from "./identity.js";
 import { installReleases } from "./install.js";
 import { withDefaultConfigStamp } from "./k3d.js";
-import { BackupWaitFailure, renderVersityGw, signS3Request, withBackupDiagnostics, type S3Credential } from "./pitr-lab.js";
+import { BackupWaitFailure, renderVersityGw, signS3Request, waitDedicatedClusterReady, withBackupDiagnostics, type S3Credential } from "./pitr-lab.js";
 
 export const defaultIntervalMs = 15_000;
 export const defaultSampleCount = 40; // 40 * 15s = 600s (10 min)
@@ -503,10 +503,11 @@ async function main() {
     await installReleases(target, false);
   }
   const scratch = await mkdtemp(join(dir, "footprint-lab-"));
-  const kube = async (...args: string[]) => {
+  const guardedKube = async (args: string[], timeoutMs?: number) => {
     await preflight();
-    return runLabKubectl(target, args);
+    return runLabKubectl(target, args, undefined, timeoutMs);
   };
+  const kube = (...args: string[]) => guardedKube(args);
   const applyList = async (items: readonly object[]) => {
     const p = join(scratch, "apply.json");
     await atomic(p, JSON.stringify({ apiVersion: "v1", kind: "List", items }));
@@ -573,7 +574,7 @@ async function main() {
       }
       await sleep(2000);
     }
-    await kube("wait", "-n", "lab-dedicated", "--for=condition=Ready", "cluster/dedicated", "--timeout=240s");
+    await waitDedicatedClusterReady(guardedKube, "footprint");
     await kube(
       "wait",
       "-n",

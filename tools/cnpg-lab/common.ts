@@ -151,11 +151,11 @@ function redactArgs(binary: string, args: readonly string[]): string {
   return redactLabOutput(kept.join(" "));
 }
 export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string } = {},
-  classifyError?: (stderr: string) => Error | undefined) {
+  classifyError?: (stderr: string) => Error | undefined, timeoutMs?: number) {
   try {
     const r = await promisify(execFile)(binary, args, {
       env: { ...childEnv, ...overrides },
-      timeout: binary === "docker" && args[0] === "pull" ? 1_200_000 : 600_000,
+      timeout: timeoutMs ?? (binary === "docker" && args[0] === "pull" ? 1_200_000 : 600_000),
       maxBuffer: 8_000_000,
     });
     return r.stdout.trim();
