@@ -1,0 +1,69 @@
+# Fix: CNPG teardown follow-up (REREVIEW5 findings)
+
+## Objective
+Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CNPG-07..12) before the first teardown rehearsal on `poc-ca`: tenant subprocess isolation, bounded teardown Job grants, the teardown admission fence, pending-create identity, drill selector overlap, and per-move mutual exclusion.
+
+## Scope / Guardrails
+- Scope limited to the CloudNativePG platform library, the cnpg lab tooling, and their tests.
+- Make-only workflow; branch work in worktree `tmp/fix-cnpg-followup`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `packages/sentbase-cloudnative/**`
+  - `tools/cnpg-lab/**`
+  - `tests/cnpg-lab/**`
+  - `BRANCH.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `tools/check-attribution.sh`
+  - `LICENSE`
+  - `Dockerfile*`
+  - `docker-compose*`
+  - `rust-toolchain.toml`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `plan/**`
+- **Exception process**:
+  - Declare exception ID `BR-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+
+## Plan / Todo (lot-based)
+- [ ] **Lot 0 — Baseline & constraints**
+  - [ ] Confirm worktree `tmp/fix-cnpg-followup` and scope boundaries.
+  - [ ] Baseline: `make check-ts`, `make vitest`, `make test` green at `4c9bc21`.
+- [ ] **Lot 1 — SB-CNPG-07 (P1) Tenant subprocess isolation**
+  - [ ] RED: extend `tests/cnpg-lab/review.test.ts` so all four tenant commands run under an isolated OS boundary (private home, scoped credentials only, no lab dir, no Docker socket).
+  - [ ] GREEN: conductor spawns the tenant CLI via a sandbox principal with a private home and artifact directory; scoped runner in `tools/cnpg-lab/common.ts`; no installer identity in the tenant environment.
+  - [ ] Lot gate: scoped `make vitest` for `tests/cnpg-lab/**`.
+- [ ] **Lot 2 — SB-CNPG-12 (P2) Per-move lock for the standalone CLI**
+  - [ ] RED: second direct transfer invocation is refused before its first mutation while the first holds the lock.
+  - [ ] GREEN: per-move lock acquired in the scoped entry point of `tools/cnpg-lab/move.ts` before route check and pod file access; separate identity from the conductor lock.
+  - [ ] Lot gate: scoped `make vitest`.
+- [ ] **Lot 3 — SB-CNPG-08 (P1) Bounded, reconciled teardown Job grants**
+  - [ ] RED: plan-derived grant identity with recorded expiry; revoke on retry with the Job already gone; no receipt without confirmed revocation.
+  - [ ] GREEN: digest-derived grant name, expiry annotation, pre-reconcile revoke of a surviving grant before any new teardown, bounded worker credential recorded for the host.
+  - [ ] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
+- [ ] **Lot 4 — SB-CNPG-09 (P1) Teardown admission fence**
+  - [ ] RED: a workload admitted between the final pod list and policy deletion keeps the policies; fence installed before the final check and removed after policy deletion.
+  - [ ] GREEN: VAP/binding fence denying pod-producing creates in the teardown scope; fail closed without a fence port; receipt requires confirmed fence removal.
+  - [ ] Lot gate: scoped `make vitest`.
+- [ ] **Lot 5 — SB-CNPG-10 (P2) Pending create identity**
+  - [ ] RED: a lost create response plus a same-name replacement with matching markers and spec is refused and stays pending; explicit reapproval adopts a verified UID.
+  - [ ] GREEN: journal records the persisted create response before final confirmation; ambiguous creates never adopt a replacement UID.
+  - [ ] Lot gate: scoped `make vitest`.
+- [ ] **Lot 6 — SB-CNPG-11 (P2) Recovery drill selector isolation**
+  - [ ] RED: two recoveries in one scratch namespace select only their own drill pods.
+  - [ ] GREEN: mandatory recovery identity label in the drill selector, pod template, policy selectors, and cleanup receipt.
+  - [ ] Lot gate: scoped `make vitest`.
+- [ ] **Lot 7 — Final validation**
+  - [ ] `make check-ts`, `make vitest`, `make test`, `make lint`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [ ] Follow-up report to the review dossier; PR body = this `BRANCH.md`.
+  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
