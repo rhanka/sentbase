@@ -24,8 +24,9 @@ export function approvedTeardown(plan: LifecyclePlan, context: TeardownContext) 
   const targets: Deletion[] = [];
   const policies: (Deletion & { podLabels: InstalledPolicy["podLabels"] })[] = [];
   for (const step of plan.steps) {
-    if (step.verb !== "delete" || step.change.propagationPolicy !== "Orphan" ||
-        !["Cluster", "Database", "Backup", "ScheduledBackup", "NetworkPolicy"].includes(step.change.ref.kind) ||
+    if (step.verb !== "delete" ||
+        step.change.propagationPolicy !== (step.change.ref.kind === "Job" ? "Foreground" : "Orphan") ||
+        !["Cluster", "Database", "Backup", "ScheduledBackup", "Job", "NetworkPolicy"].includes(step.change.ref.kind) ||
         !context.allowedNamespaces.includes(step.change.ref.namespace)) return;
     targets.push(step.change as Deletion);
     if (step.change.ref.kind === "NetworkPolicy" && step.podLabels)
@@ -41,9 +42,20 @@ export function approvedTeardown(plan: LifecyclePlan, context: TeardownContext) 
   return { cluster, targets, policies };
 }
 
-export async function teardownQuiescent(kubeRead: KubeReadPort, { cluster, policies }: NonNullable<ReturnType<typeof approvedTeardown>>) {
-  if (await kubeRead.observe(cluster)) return false;
+export async function teardownQuiescent(kubeRead: KubeReadPort, { cluster, targets, policies }: NonNullable<ReturnType<typeof approvedTeardown>>) {
+  for (const { ref } of targets)
+    if (ref.kind !== "NetworkPolicy" && ref.kind !== "Database" && await kubeRead.observe(ref)) return false;
   const selectors = new Map(policies.map(({ podLabels }) => [digest(podLabels), podLabels]));
+  // Discover omitted or replacement Jobs from their pod templates even between pod attempts.
+  for (const job of await kubeRead.list({ kind: "Job", namespace: cluster.namespace, labels: {} })) {
+    if (job.conditions.some(c => c.status === "True" && (c.type === "Complete" || c.type === "Failed"))) continue;
+    if (!job.jobPodLabels) return false;
+    const labels: Record<string, string> = {
+      ...job.jobPodLabels, "job-name": job.ref.name, "batch.kubernetes.io/job-name": job.ref.name,
+    };
+    if (job.labels?.["cnpg.io/cluster"] === cluster.name || [...selectors.values()].some(selector =>
+      Object.entries(selector).every(([key, value]) => labels[key] === value))) return false;
+  }
   for (const labels of selectors.values())
     if ((await kubeRead.list({ kind: "Pod", namespace: cluster.namespace, labels })).length) return false;
   return true;
@@ -71,9 +83,8 @@ export async function cleanupNetworkPolicies(input: LifecyclePlan, context: Tear
     if (live && digest(policyPodLabels(live.networkPolicySpec) ?? null) !== digest(policy.podLabels))
       throw new ConditionalWriteConflict();
   }
-  for (const { podLabels: labels, ...policy } of teardown.policies) {
-    if (await kubeRead.observe(teardown.cluster) ||
-        (await kubeRead.list({ kind: "Pod", namespace: policy.ref.namespace, labels })).length) return;
+  for (const policy of teardown.policies) {
+    if (!await teardownQuiescent(kubeRead, teardown)) return;
     const result = await teardownDelete(policy, kubeRead, writer);
     if (result.disposition === "pending" || await kubeRead.observe(policy.ref)) return;
   }

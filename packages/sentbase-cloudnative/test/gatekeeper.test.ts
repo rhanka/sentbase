@@ -503,6 +503,40 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
   expect(remove).toHaveBeenCalledTimes(3);
 });
 
+it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podless %s can retry", async name => {
+  const { context, kubeRead, objects, observations, remove, service } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  const ref = { kind: "Job" as const, namespace, name };
+  const job = { ref, expected: version };
+  const live: SafeObservation = { ref, ...version, conditions: [],
+    jobPodLabels: name.endsWith("drill") ? {} : { "cnpg.io/cluster": "geo" } };
+  objects.set(key(ref), version);
+  observations.set(key(ref), live);
+  const build = (targets: Parameters<typeof planScratchTeardown>[0]["approvedObjects"]) => planScratchTeardown({
+    cluster, approvedObjects: [cluster, ...targets], policyInstallation, drillEvidenceHash: "a".repeat(64),
+  });
+  const omitted = build(approvedObjects);
+  expect(await cleanupNetworkPolicies(omitted, { ...context, planDigest: omitted.planDigest }, kubeRead, { delete: remove }))
+    .toBeUndefined();
+  expect(remove).not.toHaveBeenCalled();
+  const plan = build([...approvedObjects, job]);
+  const execution = { ...context, planDigest: plan.planDigest };
+  remove.mockResolvedValueOnce({ ...version, disposition: "pending" });
+  expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
+  expect(remove).toHaveBeenCalledExactlyOnceWith({ ...job, propagationPolicy: "Foreground" });
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeUndefined();
+  expect(remove).toHaveBeenCalledTimes(1);
+  expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeDefined();
+  expect(remove.mock.calls.slice(2).map(([target]) => target.ref.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
+});
+
 it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
   const { service, context, objects, observations, kubeRead, remove } = memoryKube();
   const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
