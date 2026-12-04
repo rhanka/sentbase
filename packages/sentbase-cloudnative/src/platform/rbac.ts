@@ -80,6 +80,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
           { apiGroups: [cnpgGroup], resources: ["clusters", "databases"], verbs: [...targetVerbs] },
           { apiGroups: [cnpgGroup], resources: ["backups", "scheduledbackups"], verbs: [...targetVerbs, "list"] },
           { apiGroups: [""], resources: ["pods"], verbs: ["list"] },
+          { apiGroups: ["batch"], resources: ["jobs"], verbs: ["get", "list", "delete"] },
           ...(secretNames.length ? [{ apiGroups: [""], resources: ["secrets"], resourceNames: secretNames, verbs: ["get"] }] : []),
           {
             apiGroups: [""],

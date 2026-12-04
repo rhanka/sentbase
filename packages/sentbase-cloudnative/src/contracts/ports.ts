@@ -30,7 +30,7 @@ export interface UidAndVersion {
   uid: string;
   resourceVersion: string;
 }
-export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Pod" | "NetworkPolicy" };
+export type ProjectedResourceRef = NamedRef & { kind: "Cluster" | "Database" | "Backup" | "ScheduledBackup" | "Job" | "Pod" | "NetworkPolicy" };
 export interface ScopedLabelQuery {
   namespace: string;
   kind: ProjectedResourceRef["kind"];
@@ -43,6 +43,8 @@ export interface SafeObservation extends UidAndVersion {
   // An explicit null records a missing map. An omitted field was not observed.
   annotations?: Readonly<Record<string, string>> | null;
   labels?: Readonly<Record<string, string>>;
+  // Project the Job's pod-template labels, including an empty map when observed.
+  jobPodLabels?: Readonly<Record<string, string>>;
   // For NetworkPolicy observations, project the complete live spec for verification.
   networkPolicySpec?: object;
   // Project deletionTimestamp for NetworkPolicy verification and teardown, with null for a live object.
@@ -77,7 +79,7 @@ export interface ConditionalObjectChange {
 export interface ConditionalObjectDelete {
   ref: NamedRef;
   expected: UidAndVersion;
-  propagationPolicy: "Orphan";
+  propagationPolicy: "Orphan" | "Foreground";
 }
 export type PatchTest = { op: "test"; path: string; value: unknown };
 export type PatchOperation = PatchTest | { op: "add" | "replace"; path: string; value: unknown } | { op: "remove"; path: string };

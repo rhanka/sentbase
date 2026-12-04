@@ -66,8 +66,8 @@ function teardown(action: string, { cluster, approvedObjects, policyInstallation
   const seen = new Set<string>();
   let includesCluster = false;
   const steps: LifecycleChange[] = [];
-  // The installer deletes the policies after the Cluster and its selected pods are gone.
-  const order = ["ScheduledBackup", "Backup", "Database", "Cluster", "NetworkPolicy"];
+  // Stop the Cluster before retiring approved Jobs so it cannot replace them.
+  const order = ["ScheduledBackup", "Backup", "Database", "Cluster", "Job", "NetworkPolicy"];
   for (const { ref, expected } of [...approvedObjects].sort((a, b) =>
     order.indexOf(a.ref.kind) - order.indexOf(b.ref.kind) || a.ref.name.localeCompare(b.ref.name))) {
     const key = ref.kind + "/" + ref.name;
@@ -81,7 +81,10 @@ function teardown(action: string, { cluster, approvedObjects, policyInstallation
     } else if (!order.includes(ref.kind)) {
       throw new Error("Object outside gatekeeper teardown");
     }
-    const change = { ref: namedRef(ref), expected: { ...expected }, propagationPolicy: "Orphan" as const };
+    const change: ConditionalObjectDelete = {
+      ref: namedRef(ref), expected: { ...expected },
+      propagationPolicy: ref.kind === "Job" ? "Foreground" : "Orphan",
+    };
     if (ref.kind === "NetworkPolicy") {
       const entry = policies.find(policy => policy.ref.name === ref.name);
       if (entry?.uid !== expected.uid || entry.resourceVersion !== expected.resourceVersion)
