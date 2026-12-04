@@ -140,18 +140,24 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
         cleanup.push("list-pods");
         return survives ? "pod/still-running" : "";
       }
-      if (args[1] === "--raw") {
+      if (args[0] === "wait") return "";
+      if (args[2]?.includes("/networkpolicies/")) {
         cleanup.push("delete-policy");
         expect(JSON.parse(await readFile(args.at(-1)!, "utf8")).preconditions)
           .toEqual({ uid: "uid", resourceVersion: "42" });
       } else {
-        expect(args).toContain("--cascade=foreground");
+        expect(args[1]).toBe("--raw");
+        expect(JSON.parse(await readFile(args.at(-1)!, "utf8")).preconditions).toEqual({ uid: "client-uid" });
         cleanup.push("delete-job");
       }
       return "";
     });
     const kube = vi.fn(async (...args: string[]) => {
-      if (args[0] === "create") submitted.push(JSON.parse(await readFile(args[2]!, "utf8")));
+      if (args[0] === "create") {
+        const job = JSON.parse(await readFile(args[2]!, "utf8"));
+        submitted.push(job);
+        return JSON.stringify({ ...job, metadata: { ...job.metadata, uid: "client-uid" } });
+      }
       if (args[0] === "get") return submitted[1]!.metadata.name + "-pod";
       if (args.includes("psql")) return "1";
       return "";
@@ -180,6 +186,58 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
     await rm(scratch, { recursive: true, force: true });
   }
 });
+it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
+  "uses only an owned Job UID for move cleanup (%s)", async outcome => {
+    const scratch = await mkdtemp(join(tmpdir(), "move-cleanup-test-"));
+    const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
+    let job: any;
+    const withRevision = (object: any, uid: string) => ({
+      ...object, metadata: { ...object.metadata, uid, resourceVersion: "42" },
+    });
+    const deleted: string[] = [];
+    const installer = vi.fn(async (...args: string[]) => {
+      if (args[0] === "create") return JSON.stringify(withRevision(JSON.parse(await readFile(args[2]!, "utf8")), "policy"));
+      if (args[0] === "get" && args[1] === "job") {
+        if (outcome === "lost and absent") return "";
+        const observed = withRevision(job, "job-uid");
+        if (outcome === "conflict") observed.metadata.annotations = {};
+        return JSON.stringify(observed);
+      }
+      if (args[0] === "delete") {
+        deleted.push(args[2]!);
+        expect(args[1]).toBe("--raw");
+        if (args[2]?.includes("/jobs/")) {
+          expect(JSON.parse(await readFile(args.at(-1)!, "utf8"))).toMatchObject({
+            propagationPolicy: "Foreground", preconditions: { uid: "job-uid" },
+          });
+          if (outcome === "replacement") throw Error("UID precondition refused");
+        }
+      }
+      return "";
+    });
+    const tenant = vi.fn(async (...args: string[]) => {
+      if (args[0] === "create") {
+        job = JSON.parse(await readFile(args[2]!, "utf8"));
+        if (outcome !== "replacement") throw Error("Job create response unavailable");
+        return JSON.stringify(withRevision(job, "job-uid"));
+      }
+      if (args[0] === "get") return job.metadata.name + "-pod";
+      return "";
+    });
+    try {
+      const client = moveFixtures.moveClients(installer, tenant, 17, scratch);
+      await expect(client("moving", async () => {}, [sites.pool])).rejects.toThrow(
+        outcome === "replacement" ? "UID precondition refused" : "Job create response unavailable",
+      );
+      expect(deleted.map(path => path.split("/").at(-2))).toEqual(
+        outcome === "replacement" ? ["jobs"] : outcome === "lost and owned" ? ["jobs", "networkpolicies"] : [],
+      );
+    } finally {
+      preflight.mockRestore();
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
 it.each([
   "--server",
   "--server=https://elsewhere",
