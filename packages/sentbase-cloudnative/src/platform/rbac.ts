@@ -80,7 +80,7 @@ export function renderActorRbac(config: ActorRbacConfig) {
           { apiGroups: [cnpgGroup], resources: ["clusters", "databases"], verbs: [...targetVerbs] },
           { apiGroups: [cnpgGroup], resources: ["backups", "scheduledbackups"], verbs: [...targetVerbs, "list"] },
           { apiGroups: [""], resources: ["pods"], verbs: ["list"] },
-          { apiGroups: ["batch"], resources: ["jobs"], verbs: ["get", "list", "delete"] },
+          { apiGroups: ["batch"], resources: ["jobs"], verbs: ["get", "list"] },
           ...(secretNames.length ? [{ apiGroups: [""], resources: ["secrets"], resourceNames: secretNames, verbs: ["get"] }] : []),
           {
             apiGroups: [""],
@@ -134,4 +134,20 @@ export function renderActorRbac(config: ActorRbacConfig) {
     }
   }
   return { apiVersion: "v1", kind: "List", items };
+}
+
+export function renderTeardownJobGrant(name: string, namespace: string, actor: string, jobs: readonly string[]) {
+  if (![name, namespace, ...jobs].every(value => dnsLabel.test(value)) || !jobs.length)
+    throw new Error("Expected named Jobs in one teardown namespace");
+  const apiGroup = "rbac.authorization.k8s.io";
+  const apiVersion = apiGroup + "/v1";
+  const metadata = { name, namespace };
+  return { apiVersion: "v1", kind: "List", items: [
+    { apiVersion, kind: "Role", metadata, rules: [
+      { apiGroups: ["batch"], resources: ["jobs"], verbs: ["delete"], resourceNames: [...new Set(jobs)].sort() },
+    ] },
+    { apiVersion, kind: "RoleBinding", metadata, roleRef: { apiGroup, kind: "Role", name },
+      subjects: [{ kind: "ServiceAccount", ...parseServiceAccount(actor) }],
+    },
+  ] } as const;
 }

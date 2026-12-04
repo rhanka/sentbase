@@ -5,6 +5,7 @@ import type {
 } from "../contracts/ports.js";
 import { matchesPolicyInventory, policyPodLabels, type InstalledPolicy } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
+import { renderTeardownJobGrant } from "./rbac.js";
 
 export interface PolicyCleanup {
   planDigest: string;
@@ -17,6 +18,14 @@ export function isTeardown(action: string) {
 
 type Deletion = ConditionalObjectDelete & { ref: ProjectedResourceRef };
 type TeardownContext = ScopedCallerContext & Operation;
+type JobGrant = ReturnType<typeof renderTeardownJobGrant>;
+export interface TeardownJobPort extends Pick<KubeWritePort, "delete"> {
+  // Run Job deletes as this cleanup identity. The host manages RBAC with its trusted installer.
+  actor: string;
+  grant(grant: JobGrant): Promise<void>;
+  // Delete the binding first and tolerate absent objects, including after partial grant creation.
+  revoke(grant: JobGrant): Promise<void>;
+}
 
 export function approvedTeardown(plan: LifecyclePlan, context: TeardownContext) {
   if (!isTeardown(plan.action) || plan.planDigest !== context.planDigest ||
@@ -73,10 +82,27 @@ export async function teardownDelete(target: Deletion, kubeRead: KubeReadPort, w
 // Run with the trusted installer. A receipt acknowledges confirmed absence of
 // every approved policy. A replacement or revision conflict requires replanning.
 export async function cleanupNetworkPolicies(input: LifecyclePlan, context: TeardownContext, kubeRead: KubeReadPort,
-  writer: Pick<KubeWritePort, "delete">): Promise<PolicyCleanup | undefined> {
+  writer: Pick<KubeWritePort, "delete"> & { jobs?: TeardownJobPort }): Promise<PolicyCleanup | undefined> {
   const plan = structuredClone(input);
   const teardown = approvedTeardown(plan, structuredClone(context));
   if (!teardown) throw new Error("Expected an approved teardown plan");
+  const jobs = [];
+  for (const target of teardown.targets) {
+    if (target.ref.kind === "Job" && await kubeRead.observe(target.ref)) jobs.push(target);
+    else if (["Cluster", "Backup", "ScheduledBackup"].includes(target.ref.kind) && await kubeRead.observe(target.ref)) return;
+  }
+  if (jobs.length) {
+    if (!writer.jobs) return;
+    const grant = renderTeardownJobGrant("sentbase-teardown-" + randomUUID(), teardown.cluster.namespace,
+      writer.jobs.actor, jobs.map(({ ref }) => ref.name));
+    try {
+      await writer.jobs.grant(grant);
+      for (const job of jobs)
+        if ((await teardownDelete(job, kubeRead, writer.jobs)).disposition === "pending") return;
+    } finally {
+      await writer.jobs.revoke(grant);
+    }
+  }
   if (!await teardownQuiescent(kubeRead, teardown)) return;
   for (const policy of teardown.policies) {
     const live = await kubeRead.observe(policy.ref);
@@ -90,3 +116,4 @@ export async function cleanupNetworkPolicies(input: LifecyclePlan, context: Tear
   }
   return { planDigest: plan.planDigest, inventoryDigest: digest(teardown.policies) };
 }
+import { randomUUID } from "node:crypto";

@@ -84,3 +84,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 ## Astra fourth re-review
 - [x] Finding 1 · Bind move tokens to pods running as the per-move ServiceAccount.
 - [x] Finding 2 · Run the public tenant entry point with conductor-approved pod sessions.
+- [x] Finding 3 · Grant named Job deletion only during approved teardown.
