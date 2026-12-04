@@ -340,6 +340,36 @@ it("preserves exercise admission if a binding revocation fails", async () => {
   await expect(admissionLab.withAdmissionExercise(kube, async () => {})).rejects.toThrow("revocation failed");
   expect(kube.mock.calls.flat()).not.toContain("validatingadmissionpolicy");
 });
+it.each(["pitr", "footprint"] as const)("reports fixed readiness codes for a timed-out %s bootstrap", async runner => {
+  const canary = "sensitive-diagnostic-marker";
+  const run = vi.fn(async (cmd: string[], _processTimeoutMs?: number) => {
+    if (cmd[0] === "wait") throw Error(canary);
+    if (cmd.includes("cluster/dedicated")) return JSON.stringify({
+      status: { phase: "Setting up primary", phaseReason: "Creating primary instance " + canary },
+    });
+    return JSON.stringify({ items: [
+      { metadata: { name: canary }, status: { phase: "Pending", initContainerStatuses: [
+        { name: canary, state: { waiting: { reason: "ImagePullBackOff", message: canary } } },
+      ] } },
+      { status: { phase: canary, containerStatuses: [
+        { state: { terminated: { reason: canary, message: canary } } },
+      ] } },
+    ] });
+  });
+  const result = await pitrLab.waitDedicatedClusterReady(run, runner).catch((error: Error) => error.message);
+  expect(result).toContain(runner + " dedicated-readiness-failed");
+  expect(result).toContain('"phase":"primary-setup","phaseReason":"creating-primary"');
+  expect(result).toContain('"phase":"Pending","init":[{"state":"waiting","reason":"ImagePullBackOff"}]');
+  expect(result).toContain('"state":"terminated","reason":"unknown"');
+  expect(result).not.toContain(canary);
+  expect(run.mock.calls[0]).toEqual([
+    ["wait", "-n", "lab-dedicated", "--for=condition=Ready", "cluster/dedicated", "--timeout=900s"], 960_000,
+  ]);
+  expect(run.mock.calls.slice(1).map(([cmd]) => cmd.slice(0, 4))).toEqual([
+    ["-n", "lab-dedicated", "get", "cluster/dedicated"],
+    ["-n", "lab-dedicated", "get", "pods"],
+  ]);
+});
 it("signs SigV4 requests, renders digest-pinned VersityGW and PITR scratch recovery, and records rotation receipts", async () => {
   const versions = await pins();
   const signed = signS3Request({

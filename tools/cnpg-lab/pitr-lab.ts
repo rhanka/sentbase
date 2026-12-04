@@ -394,10 +394,70 @@ function policySelectsPod(selector: PodSelector | undefined, labels: Record<stri
 const knownReasons = new Set([
   "OOMKilled", "CrashLoopBackOff", "Error", "Completed", "ContainerCannotRun",
   "CreateContainerConfigError", "CreateContainerError", "ContainerStatusUnknown",
-  "ErrImagePull", "ImagePullBackOff", "RunContainerError",
+  "ErrImagePull", "ImagePullBackOff", "RunContainerError", "PodInitializing", "ContainerCreating",
 ]);
 const safeReason = (value: unknown) => typeof value === "string" && knownReasons.has(value) ? value : undefined;
 const safeCount = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+const readyBudgetSeconds = 900;
+const clusterPhases = new Map([
+  ["Setting up primary", "primary-setup"],
+  ["Creating a new replica", "replica-setup"],
+  ["Waiting for the instances to become active", "waiting-for-instances"],
+  ["Cluster in healthy state", "healthy"],
+  ["Unrecoverable", "unrecoverable"],
+]);
+const clusterReasons = [
+  ["creating-primary", /^(?:Creating|Setting up) (?:the )?primary\b|^Please wait while the primary instance is being created\b/i],
+  ["waiting-for-instances", /^Waiting for (?:the )?instances\b/i],
+  ["recovery-in-progress", /^(?:Recovery in progress|Recovering from|Restoring from)\b/i],
+  ["job-failed", /^(?:Bootstrap|Recovery|Initdb) [Jj]ob .*failed\b/i],
+] as const;
+const podPhases = new Set(["Pending", "Running", "Succeeded", "Failed", "Unknown"]);
+
+async function dedicatedReadinessDiagnostics(run: (args: string[]) => Promise<string>) {
+  async function read(name: string) {
+    return JSON.parse(await run(["-n", "lab-dedicated", "get", name, "-o", "json", "--request-timeout=10s"]));
+  }
+  const [cluster, pods] = await Promise.allSettled([read("cluster/dedicated"), read("pods")]);
+  const status = cluster.status === "fulfilled" ? cluster.value?.status : undefined;
+  const phaseReason = status?.phaseReason;
+  const containers = (entries: unknown) => Array.isArray(entries) ? entries.slice(0, 12).map(({ state, ready, restartCount }) => {
+    const code = state?.waiting ? "waiting" : state?.running ? "running" : state?.terminated ? "terminated" : "unknown";
+    return {
+      state: code, reason: code === "waiting" || code === "terminated" ? safeReason(state[code]?.reason) ?? "unknown" : undefined,
+      ready: typeof ready === "boolean" ? ready : undefined, restarts: safeCount(restartCount),
+    };
+  }) : undefined;
+  const items = pods.status === "fulfilled" ? pods.value?.items : undefined;
+  return {
+    cluster: cluster.status === "rejected" ? "cluster-unavailable" : {
+      phase: clusterPhases.get(status?.phase) ?? "unknown",
+      phaseReason: typeof phaseReason === "string" ? clusterReasons.find(([, pattern]) => pattern.test(phaseReason))?.[0] ?? "unknown" : "unknown",
+    },
+    pods: Array.isArray(items) ? items.slice(0, 20).map(pod => {
+      const status = pod?.status;
+      return {
+        phase: podPhases.has(status?.phase) ? status.phase : "unknown",
+        init: containers(status?.initContainerStatuses),
+        containers: containers(status?.containerStatuses),
+      };
+    }) : "pods-unavailable",
+  };
+}
+
+export async function waitDedicatedClusterReady(run: (args: string[], timeoutMs?: number) => Promise<string>,
+  runner: "pitr" | "footprint") {
+  try {
+    // Allow cold image pulls on any of the three lab nodes plus time for the wait process to return.
+    await run(["wait", "-n", "lab-dedicated", "--for=condition=Ready", "cluster/dedicated", `--timeout=${readyBudgetSeconds}s`],
+      (readyBudgetSeconds + 60) * 1000);
+  } catch {
+    const diag = await dedicatedReadinessDiagnostics(run);
+    throw Error(runner + " dedicated-readiness-failed diag=" + JSON.stringify(diag));
+  }
+}
+
 const logFailures = [
   ["archive-retry", /retrying archive/i],
   ["s3-access-denied", /\b(?:AccessDenied|Forbidden)\b/i],
@@ -682,10 +742,11 @@ async function main() {
   await installReleases(target, false);
 
   const scratch = await mkdtemp(join(dir, "pitr-lab-"));
-  const kube = async (...args: string[]) => {
+  const guardedKube = async (args: string[], timeoutMs?: number) => {
     await preflight();
-    return runLabKubectl(target, args);
+    return runLabKubectl(target, args, undefined, timeoutMs);
   };
+  const kube = (...args: string[]) => guardedKube(args);
   const applyList = async (items: readonly object[]) => {
     const p = join(scratch, "apply.json");
     await atomic(p, JSON.stringify({ apiVersion: "v1", kind: "List", items }));
@@ -832,7 +893,7 @@ async function main() {
           ...manifests.netpols,
           manifests.sourceCluster,
         ]);
-        await kube("wait", "-n", "lab-dedicated", "--for=condition=Ready", "cluster/dedicated", "--timeout=240s");
+        await waitDedicatedClusterReady(guardedKube, "pitr");
         await applyList([manifests.scheduledBackup]);
         const scheduledStatus = await waitScheduledBackup(manifests.scheduledBackup.metadata.name);
         await applyList([manifests.onDemandBackup!]);
