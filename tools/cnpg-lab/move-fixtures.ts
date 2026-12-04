@@ -66,15 +66,15 @@ export interface MovePod {
   jobUid: string;
 }
 type MovePodAccess = <T>(pod: MovePod, action: (tenant: Kube) => Promise<T>) => Promise<T>;
+const jobOwner = (name: string, uid: string) => [{ apiVersion: "batch/v1", kind: "Job", name, uid }];
 
 export function renderMovePodGrant(pod: MovePod) {
   const apiGroup = "rbac.authorization.k8s.io";
   const apiVersion = apiGroup + "/v1";
   const metadata = {
-    ...meta(pod.jobName), ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", name: pod.jobName, uid: pod.jobUid }],
+    ...meta(pod.jobName), ownerReferences: jobOwner(pod.jobName, pod.jobUid),
   };
   return [
-    { apiVersion: "v1", kind: "ServiceAccount", metadata, automountServiceAccountToken: false },
     { apiVersion, kind: "Role", metadata, rules: [
       { apiGroups: [""], resources: ["pods"], resourceNames: [pod.name], verbs: ["get"] },
       { apiGroups: [""], resources: ["pods/exec"], resourceNames: [pod.name], verbs: ["create", "get"] },
@@ -91,17 +91,20 @@ export function movePodTokenRequest(pod: MovePod) {
     "--bound-object-name=" + pod.name, "--bound-object-uid=" + pod.uid];
 }
 
+export async function authorizeMovePod(pod: MovePod, installer: Kube, manifest: string) {
+  await atomic(manifest, JSON.stringify({ apiVersion: "v1", kind: "List", items: renderMovePodGrant(pod) }));
+  await installer("create", "-f", manifest);
+  return installer(...movePodTokenRequest(pod));
+}
+
 export function grantMovePod(flags: string[], installer: Kube): MovePodAccess {
   const target = explicitTarget(flags);
   return async (pod, action) => {
     await readGuard(target);
     const scratch = await mkdtemp(join(dir, "move-tenant-"));
     try {
-      const manifest = join(scratch, "grant.json");
-      await atomic(manifest, JSON.stringify({ apiVersion: "v1", kind: "List", items: renderMovePodGrant(pod) }));
-      await installer("create", "-f", manifest);
+      const token = await authorizeMovePod(pod, installer, join(scratch, "grant.json"));
       const path = join(scratch, "kubeconfig");
-      const token = await installer(...movePodTokenRequest(pod));
       await atomic(path, buildActorKubeconfig(await readFile(config, "utf8"), path, token));
       return await action(async (...args) => {
         guardKubectlCommand(args);
@@ -131,13 +134,14 @@ export function renderMoveClient(name: string, role: string, image: string, sqlP
   });
   return {
     policy: renderJobEgress({ namespace, name, podSelector: labels, sqlPeers }),
+    account: { apiVersion: "v1", kind: "ServiceAccount", metadata: meta(name), automountServiceAccountToken: false },
     job: {
       ...job,
       spec: {
         ...job.spec,
         activeDeadlineSeconds: 1800,
         ttlSecondsAfterFinished: 60,
-        template: { ...job.spec.template, spec: { ...job.spec.template.spec, nodeName: node } },
+        template: { ...job.spec.template, spec: { ...job.spec.template.spec, nodeName: node, serviceAccountName: name } },
       },
     },
   };
@@ -175,6 +179,7 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
     const sqlPeers = [...approved.values()];
     const bundle = renderMoveClient(name, role, image, sqlPeers);
     await preflight();
+    let unattachedAccountUid: string | undefined;
     try {
       await atomic(path, JSON.stringify(bundle.policy));
       const receipt = JSON.parse(await installer("create", "-f", path, "-o", "json"));
@@ -182,6 +187,11 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
       if (receipt.kind !== "NetworkPolicy" || receipt.metadata?.name !== bundle.policy.metadata.name ||
           receipt.metadata.namespace !== namespace || !uid || !resourceVersion || receipt.metadata.deletionTimestamp ||
           !isDeepStrictEqual(receipt.spec, bundle.policy.spec)) throw Error("Invalid move egress policy receipt");
+      await atomic(path, JSON.stringify(bundle.account));
+      const account = JSON.parse(await installer("create", "-f", path, "-o", "json"));
+      if (!matchesManifest(bundle.account, account) || !account.metadata.uid || account.metadata.deletionTimestamp)
+        throw Error("Invalid move ServiceAccount receipt");
+      unattachedAccountUid = account.metadata.uid;
       const job = {
         ...bundle.job, metadata: { ...bundle.job.metadata, annotations: {
           "sentbase.io/move-operation": randomUUID(), "sentbase.io/move-egress-uid": uid,
@@ -206,12 +216,18 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
           }
           throw error;
         }
+        await installer("patch", "serviceaccount", name, "--type=json", "-p", JSON.stringify([
+          { op: "test", path: "/metadata/uid", value: unattachedAccountUid },
+          { op: "add", path: "/metadata/ownerReferences", value: jobOwner(name, jobUid) },
+        ]));
+        unattachedAccountUid = undefined;
         await installer("wait", "--for=jsonpath={.status.ready}=1", "job/" + name, "--timeout=240s");
         const { items } = JSON.parse(await installer("get", "pods", "-l", "sentbase.io/task=" + name, "-o", "json"));
-        const pods = items.filter(({ metadata, status }: {
+        const pods = items.filter(({ metadata, spec, status }: {
           metadata: { deletionTimestamp?: string; ownerReferences?: { kind: string; uid: string; name: string; controller: boolean }[] };
+          spec?: { serviceAccountName?: string };
           status: { phase?: string };
-        }) => status.phase === "Running" && !metadata.deletionTimestamp &&
+        }) => status.phase === "Running" && !metadata.deletionTimestamp && spec?.serviceAccountName === name &&
           metadata.ownerReferences?.some(owner => owner.kind === "Job" && owner.controller && owner.uid === jobUid && owner.name === name));
         if (pods.length !== 1 || !pods[0].metadata.name.startsWith(name + "-") || !pods[0].metadata.uid)
           throw Error("Missing owned move client pod");
@@ -234,7 +250,16 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
         }
       }
     } finally {
-      await rm(path, { force: true });
+      try {
+        if (unattachedAccountUid) {
+          await atomic(path, JSON.stringify({
+            apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: unattachedAccountUid },
+          }));
+          await installer("delete", "--raw", "/api/v1/namespaces/" + namespace + "/serviceaccounts/" + name, "-f", path);
+        }
+      } finally {
+        await rm(path, { force: true });
+      }
     }
   };
 }
