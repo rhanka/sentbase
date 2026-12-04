@@ -1,3 +1,4 @@
+import { isDigest } from "../contracts/outcome.js";
 import { dnsLabel } from "../contracts/request.js";
 import { namespaceParameters, type NamespacePolicy } from "./backup.js";
 
@@ -140,12 +141,27 @@ export function renderActorRbac(config: ActorRbacConfig) {
   return { apiVersion: "v1", kind: "List", items };
 }
 
-export function renderTeardownJobGrant(name: string, namespace: string, actor: string, jobs: readonly string[]) {
+// Deterministic name for a plan's transient teardown grant, so a surviving grant from an
+// interrupted run is found and revoked by the next cleanup of the same plan.
+export function teardownGrantName(planDigest: string) {
+  if (!isDigest(planDigest)) throw new Error("Expected the approved teardown plan digest");
+  return "sentbase-teardown-" + planDigest.slice(0, 45);
+}
+export function renderTeardownJobGrant(name: string, namespace: string, actor: string, jobs: readonly string[],
+  record: { planDigest: string; expiresAt: string }) {
   if (![name, namespace, ...jobs].every(value => dnsLabel.test(value)) || !jobs.length)
     throw new Error("Expected named Jobs in one teardown namespace");
+  if (!isDigest(record.planDigest) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(record.expiresAt) ||
+    !Number.isFinite(Date.parse(record.expiresAt)))
+    throw new Error("Expected a plan digest and RFC3339 grant expiry");
+  // The recorded expiry lets the host bound the worker credential independently of the
+  // installer process: a leftover grant is also identifiable and revocable by these marks.
+  const metadata = { name, namespace, annotations: {
+    "sentbase.io/teardown-plan": record.planDigest,
+    "sentbase.io/teardown-expires": record.expiresAt,
+  } };
   const apiGroup = "rbac.authorization.k8s.io";
   const apiVersion = apiGroup + "/v1";
-  const metadata = { name, namespace };
   return { apiVersion: "v1", kind: "List", items: [
     { apiVersion, kind: "Role", metadata, rules: [
       { apiGroups: ["batch"], resources: ["jobs"], verbs: ["delete"], resourceNames: [...new Set(jobs)].sort() },

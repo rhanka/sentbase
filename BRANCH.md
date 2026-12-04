@@ -48,9 +48,9 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] GREEN: per-move lock acquired in the scoped entry point of `tools/cnpg-lab/move.ts` before route check and pod file access; separate identity from the conductor lock.
   - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 3 — SB-CNPG-08 (P1) Bounded, reconciled teardown Job grants**
-  - [ ] RED: plan-derived grant identity with recorded expiry; revoke on retry with the Job already gone; no receipt without confirmed revocation.
-  - [ ] GREEN: digest-derived grant name, expiry annotation, pre-reconcile revoke of a surviving grant before any new teardown, bounded worker credential recorded for the host.
-  - [ ] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
+  - [x] RED: plan-derived grant identity with recorded expiry; revoke on retry with the Job already gone; no receipt without confirmed revocation.
+  - [x] GREEN: digest-derived grant name, expiry annotation, pre-reconcile revoke of a surviving grant before any new teardown, bounded worker credential recorded for the host.
+  - [x] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
 - [ ] **Lot 4 — SB-CNPG-09 (P1) Teardown admission fence**
   - [ ] RED: a workload admitted between the final pod list and policy deletion keeps the policies; fence installed before the final check and removed after policy deletion.
   - [ ] GREEN: VAP/binding fence denying pod-producing creates in the teardown scope; fail closed without a fence port; receipt requires confirmed fence removal.
