@@ -105,6 +105,7 @@ it("uses a distinct, non-root job and a single projected passfile for each move 
       { namespace: "lab-moves", podSelector: { app: "legacy-alpine" } },
     ]);
     const spec = job.spec.template.spec;
+    expect(spec).toMatchObject({ serviceAccountName: job.metadata.name, automountServiceAccountToken: false });
     expect(spec.volumes.flatMap((v) => (v.secret ? [v.secret.secretName] : []))).toEqual([
       role.replaceAll("_", "-"),
     ]);
@@ -128,18 +129,50 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
   const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
   try {
     const submitted: { kind: string; metadata: { name: string } }[] = [];
+    let account: string | undefined;
+    let podAccount: string | undefined;
+    let attached = false;
     const cleanup: string[] = [];
     const installer = vi.fn(async (...args: string[]) => {
       if (args[0] === "create") {
+        if (args[1] === "token") {
+          expect(attached).toBe(true);
+          expect(args[2]).toBe(podAccount);
+          expect(args).toContain("--bound-object-uid=pod-uid");
+          return "scoped-token";
+        }
         const object = JSON.parse(await readFile(args[2]!, "utf8"));
+        if (object.kind === "ServiceAccount") {
+          account = object.metadata.name;
+          return JSON.stringify({ ...object, metadata: { ...object.metadata, uid: "account-uid" } });
+        }
+        if (object.kind === "List") {
+          expect(object.items.map((item: {kind: string}) => item.kind)).toEqual(["Role", "RoleBinding"]);
+          return "";
+        }
+        if (object.kind === "Job") {
+          podAccount = object.spec.template.spec.serviceAccountName;
+          expect(podAccount).toBe(account);
+          expect(podAccount).toBe(object.metadata.name);
+        }
         submitted.push(object);
         return JSON.stringify({ ...object, metadata: { ...object.metadata, uid: object.kind === "Job" ? "client-uid" : "uid", resourceVersion: "42" } });
+      }
+      if (args[0] === "patch") {
+        expect(JSON.parse(args.at(-1)!)).toEqual([
+          { op: "test", path: "/metadata/uid", value: "account-uid" },
+          { op: "add", path: "/metadata/ownerReferences", value: [
+            { apiVersion: "batch/v1", kind: "Job", name: submitted[1]!.metadata.name, uid: "client-uid" },
+          ] },
+        ]);
+        attached = true;
+        return "";
       }
       if (args[0] === "get") {
         if (args.at(-1) === "json") return JSON.stringify({ items: [{
           metadata: { name: submitted[1]!.metadata.name + "-pod", uid: "pod-uid",
             ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", name: submitted[1]!.metadata.name, uid: "client-uid", controller: true }] },
-          status: { phase: "Running" },
+          spec: { serviceAccountName: podAccount }, status: { phase: "Running" },
         }] });
         expect(args).toContain("sentbase.io/task=" + submitted[1]!.metadata.name);
         cleanup.push("list-pods");
@@ -163,6 +196,7 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
     });
     const grant = async <T>(pod: moveFixtures.MovePod, action: (port: moveFixtures.Kube) => Promise<T>) => {
       expect(pod).toMatchObject({ name: submitted[1]!.metadata.name + "-pod", uid: "pod-uid", jobUid: "client-uid" });
+      expect(await moveFixtures.authorizeMovePod(pod, installer, join(scratch, "grant.json"))).toBe("scoped-token");
       return action(kube);
     };
     const tenant = new TenantMove(moveFixtures.moveClients(installer, grant, 17, [sites.pool], scratch));
@@ -191,15 +225,14 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
 });
 it("limits the move tenant to the observed pod and its named exec subresource", () => {
   const pod = { name: "approved-pod", uid: "pod-uid", jobName: "approved-job", jobUid: "job-uid" };
-  const [account, role, binding] = moveFixtures.renderMovePodGrant(pod);
-  expect(account).toMatchObject({ automountServiceAccountToken: false });
+  const [role, binding] = moveFixtures.renderMovePodGrant(pod);
   expect(role.rules).toEqual([
     { apiGroups: [""], resources: ["pods"], resourceNames: [pod.name], verbs: ["get"] },
     { apiGroups: [""], resources: ["pods/exec"], resourceNames: [pod.name], verbs: ["create", "get"] },
   ]);
   expect(binding).toMatchObject({
     metadata: { namespace: "lab-moves", ownerReferences: [{ kind: "Job", name: pod.jobName, uid: pod.jobUid }] },
-    subjects: [{ name: account.metadata.name, namespace: "lab-moves" }],
+    subjects: [{ name: pod.jobName, namespace: "lab-moves" }],
   });
   expect(moveFixtures.movePodTokenRequest(pod)).toEqual([
     "create", "token", pod.jobName, "--duration=30m", "--bound-object-kind=Pod",
@@ -242,6 +275,7 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
       if (args[0] === "create") {
         const object: Manifest = JSON.parse(await readFile(args[2]!, "utf8"));
         if (object.kind === "NetworkPolicy") return JSON.stringify(withRevision(object, "policy"));
+        if (object.kind === "ServiceAccount") return JSON.stringify(withRevision(object, "account-uid"));
         job = object;
         if (outcome !== "replacement") throw Error("Job create response unavailable");
         return JSON.stringify(withRevision(job, "job-uid"));
@@ -255,7 +289,7 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
       if (args[0] === "get" && args.at(-1) === "json") return JSON.stringify({ items: [{
         metadata: { name: job.metadata.name + "-pod", uid: "pod-uid",
           ownerReferences: [{ kind: "Job", name: job.metadata.name, uid: "job-uid", controller: true }] },
-        status: { phase: "Running" },
+        spec: { serviceAccountName: job.metadata.name }, status: { phase: "Running" },
       }] });
       if (args[0] === "delete") {
         deleted.push(args[2]!);
@@ -266,6 +300,8 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
           });
           if (outcome === "replacement") throw Error("UID precondition refused");
         }
+        if (args[2]?.includes("/serviceaccounts/"))
+          expect(JSON.parse(await readFile(args.at(-1)!, "utf8")).preconditions).toEqual({ uid: "account-uid" });
       }
       return "";
     });
@@ -275,7 +311,8 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
         outcome === "replacement" ? "UID precondition refused" : "Job create response unavailable",
       );
       expect(deleted.map(path => path.split("/").at(-2))).toEqual(
-        outcome === "replacement" ? ["jobs"] : outcome === "lost and owned" ? ["jobs", "networkpolicies"] : [],
+        outcome === "replacement" ? ["jobs"] :
+          outcome === "lost and owned" ? ["jobs", "networkpolicies", "serviceaccounts"] : ["serviceaccounts"],
       );
     } finally {
       preflight.mockRestore();
