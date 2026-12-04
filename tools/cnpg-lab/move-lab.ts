@@ -40,8 +40,8 @@ async function runTenantPhase(withClient: WithClient, operation: TenantOperation
   }
 }
 
-async function main() {
-  const [action, ...rest] = process.argv.slice(2);
+export async function runMoveLab(argv: string[]) {
+  const [action, ...rest] = argv;
   const [operation, scenario, ...flags] = rest;
   if (tenantOperations.some(verb => verb === action)) throw Error("Use move.ts with an approved --sessions file");
   const args = action === "tenant-phase" ? flags : rest;
@@ -386,10 +386,11 @@ async function main() {
         );
         // Metrics-server integrates CPU over a window. Allow two full scrape periods.
         await sleep(35000);
-        const active = await t.sql(
+        const active = await siblingTenant.sql(
           s.sibling,
           "sibling",
           "SELECT count(*) FROM pg_stat_activity WHERE application_name='measure-load' AND datname=current_database()",
+          c,
         );
         if (active !== "1") throw Error("Benchmark session missing during usage sample");
         const requests = await f.kube(
@@ -418,4 +419,5 @@ async function main() {
       );
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) exclusive(main).catch(fail);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  exclusive(() => runMoveLab(process.argv.slice(2))).catch(fail);

@@ -87,3 +87,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] Finding 3 · Grant named Job deletion only during approved teardown.
 - [x] Finding 4 · Keep isolation until matching schedules, controllers, Jobs and Pods are gone.
 - [x] Finding 5 · Persist pending NetworkPolicy writes and reconcile marked live revisions on retry.
+- [x] Finding 6 · Sample sibling activity through the session that started the measurement load.
