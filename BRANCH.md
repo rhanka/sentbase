@@ -37,12 +37,12 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
 
 ## Plan / Todo (lot-based)
 - [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/fix-cnpg-followup` and scope boundaries.
+  - [x] Confirm worktree `tmp/fix-cnpg-followup` and scope boundaries.
   - [ ] Baseline: `make check-ts`, `make vitest`, `make test` green at `4c9bc21`.
 - [ ] **Lot 1 — SB-CNPG-07 (P1) Tenant subprocess isolation**
-  - [ ] RED: extend `tests/cnpg-lab/review.test.ts` so all four tenant commands run under an isolated OS boundary (private home, scoped credentials only, no lab dir, no Docker socket).
-  - [ ] GREEN: conductor spawns the tenant CLI via a sandbox principal with a private home and artifact directory; scoped runner in `tools/cnpg-lab/common.ts`; no installer identity in the tenant environment.
-  - [ ] Lot gate: scoped `make vitest` for `tests/cnpg-lab/**`.
+  - [x] RED: extend `tests/cnpg-lab/review.test.ts` so all four tenant commands run under an isolated OS boundary (private home, scoped credentials only, no lab dir, no Docker socket).
+  - [x] GREEN: conductor spawns the tenant CLI via a sandbox principal with a private home and artifact directory; scoped runner in `tools/cnpg-lab/common.ts`; no installer identity in the tenant environment.
+  - [x] Lot gate: scoped `make vitest` for `tests/cnpg-lab/**`.
 - [ ] **Lot 2 — SB-CNPG-12 (P2) Per-move lock for the standalone CLI**
   - [ ] RED: second direct transfer invocation is refused before its first mutation while the first holds the lock.
   - [ ] GREEN: per-move lock acquired in the scoped entry point of `tools/cnpg-lab/move.ts` before route check and pod file access; separate identity from the conductor lock.

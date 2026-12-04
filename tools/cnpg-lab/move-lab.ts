@@ -1,15 +1,36 @@
 import { buildPgHbaRules, retainedSlotLogins } from "@sentropic/sentbase-cloudnative/tenant";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // Disposable lab conductor. Set up each legacy pair, then the shared/dedicated PG17 pair.
-import { join } from "node:path";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { atomic, dir, exclusive, fail, run } from "./common.js";
+import { atomic, dir, exclusive, fail, root, run } from "./common.js";
 import { fixtures, grantMovePod, moveClients, type ClientSession, type WithClient } from "./move-fixtures.js";
 import { sites as s, TenantMove, ops, reader, recordRef, moveScenarios, tenantOperations, verifySeal,
   type ApprovedMoveSession, type Endpoint, type TenantOperation } from "./move.js";
 
-async function runTenantPhase(withClient: WithClient, operation: TenantOperation, scenario: keyof typeof moveScenarios) {
+// The tenant subprocess must not share the installer's OS identity, HOME, lab directory or
+// Docker access. It runs under a sandbox principal (uid 65534) with a private HOME holding
+// only copies of its scoped session kubeconfigs and the current route, a cleared environment
+// and a mount namespace where the installer's home, the lab directory, /run (daemon socket)
+// and the installer's scratch tree do not exist.
+function resolveTool(tool: string): string {
+  for (const entry of (process.env.PATH ?? "").split(":")) {
+    if (!entry) continue;
+    const candidate = resolve(entry, tool);
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch { /* Keep scanning the PATH entries. */ }
+  }
+  throw Error("Required tenant sandbox tool not found on PATH: " + tool);
+}
+async function copyPrivate(from: string, to: string) {
+  await copyFile(from, to);
+  await chmod(to, 0o600);
+}
+export async function runTenantPhase(withClient: WithClient, operation: TenantOperation, scenario: keyof typeof moveScenarios) {
   const [from, to] = moveScenarios[scenario];
   const requests: Record<TenantOperation, [Endpoint, string][]> = {
     precheck: [[from, reader(from)]],
@@ -17,8 +38,14 @@ async function runTenantPhase(withClient: WithClient, operation: TenantOperation
     transfer: [[from, reader(from)], [to, to.owner], [to, reader(to)]],
     postcheck: [[from, reader(from)], [to, reader(to)]],
   };
-  const scratch = await mkdtemp(join(dir, "move-sessions-"));
+  const bwrap = resolveTool("bwrap");
+  const kubectl = resolveTool("kubectl");
+  await mkdir(join(root, "tmp"), { recursive: true });
+  const home = await mkdtemp(join(root, "tmp", "cnpg-tenant-"));
   try {
+    // The current routes cross the boundary so the tenant can read and update them.
+    for (const route of (await readdir(dir).catch(() => [] as string[])).filter(f => f.endsWith("-route.json")))
+      await copyPrivate(join(dir, route), join(home, route));
     async function collect(index: number, sessions: ApprovedMoveSession[]): Promise<string> {
       const request = requests[operation][index];
       if (request) {
@@ -28,15 +55,45 @@ async function runTenantPhase(withClient: WithClient, operation: TenantOperation
           return collect(index + 1, [...sessions, { ...access, endpoint, role }]);
         }, [endpoint]);
       }
-      const manifest = join(scratch, "sessions.json");
-      await atomic(manifest, JSON.stringify(sessions));
-      return run(process.execPath, [...process.execArgv, fileURLToPath(new URL("./move.ts", import.meta.url)),
-        operation, scenario, "--sessions", manifest], { KUBECONFIG: sessions[0]!.kubeconfig });
+      // Only private copies of the scoped credentials cross into the sandbox.
+      const scoped: ApprovedMoveSession[] = [];
+      for (const session of sessions) {
+        const kubeconfig = join(home, "session-" + scoped.length + ".json");
+        await copyPrivate(session.kubeconfig, kubeconfig);
+        scoped.push({ ...session, kubeconfig });
+      }
+      const manifest = join(home, "sessions.json");
+      await atomic(manifest, JSON.stringify(scoped));
+      const varRun = await lstat("/var/run").catch(() => undefined);
+      return run(bwrap, [
+        "--unshare-user", "--uid", "65534", "--gid", "65534", "--unshare-pid",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev", "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/run",
+        ...(varRun?.isSymbolicLink() ? [] : ["--tmpfs", "/var/run"]),
+        "--tmpfs", homedir(),
+        "--ro-bind", root, root,
+        "--tmpfs", join(root, "tmp"),
+        "--bind", home, home,
+        "--ro-bind", kubectl, kubectl,
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin:" + dirname(kubectl),
+        "--setenv", "HOME", home,
+        "--setenv", "TMPDIR", home,
+        "--setenv", "KUBECONFIG", scoped[0]!.kubeconfig,
+        "--", process.execPath, ...process.execArgv,
+        fileURLToPath(new URL("./move.ts", import.meta.url)), operation, scenario, "--sessions", manifest,
+      ]);
     }
     const output = await collect(0, []);
     if (output) console.log(output);
+    // Publish updated routes from the sandbox back into the lab directory.
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    for (const route of (await readdir(home)).filter(f => f.endsWith("-route.json")))
+      await atomic(join(dir, route), await readFile(join(home, route), "utf8"));
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
   }
 }
 

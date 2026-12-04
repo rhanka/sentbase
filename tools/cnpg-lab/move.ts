@@ -17,10 +17,10 @@ import {
   type ExtensionAcl,
 } from "@sentropic/sentbase-cloudnative/tenant";
 import { guardKubeTarget, guardKubectlCommand } from "@sentropic/sentbase-cloudnative/platform";
-import { atomic, config, context, dir, fail, hash, run, server } from "./common.js";
+import { atomic, config, context, dir, fail, hash, runScoped, server } from "./common.js";
 import { namespace, sites, sqlHost, reader, type Endpoint, type Kube } from "./move-endpoints.js";
 import type { WithClient } from "./move-fixtures.js";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -45,7 +45,7 @@ export interface ClientSession {
 export function scopedMoveKube(kubeconfig: string): Kube {
   return (...args) => {
     guardKubectlCommand(args);
-    return run("kubectl", ["--kubeconfig", kubeconfig, "--context", context, "-n", namespace, ...args], { KUBECONFIG: kubeconfig });
+    return runScoped("kubectl", ["--kubeconfig", kubeconfig, "--context", context, "-n", namespace, ...args], { KUBECONFIG: kubeconfig });
   };
 }
 export function movePodSession(kube: Kube, pod: string): ClientSession {
@@ -418,6 +418,8 @@ export async function runScopedTenantMove(args: string[]) {
     throw Error("Expected precheck, drain, transfer or postcheck, a move scenario and --sessions <path>");
   const sessions: ApprovedMoveSession[] = JSON.parse(await readFile(manifest, "utf8"));
   const [from, to] = moveScenarios[scenario as keyof typeof moveScenarios];
+  // Artifacts (route, restore journal, dump work) stay beside the approved manifest in the
+  // tenant's private directory, never in the installer's lab directory.
   const tenant = new TenantMove(async (role, action, endpoints) => {
     const session = sessions.find(entry => entry.role === role && endpoints.length === 1 &&
       isDeepStrictEqual(entry.endpoint, endpoints[0]));
@@ -431,7 +433,7 @@ export async function runScopedTenantMove(args: string[]) {
     if (Object.keys(user).length !== 1 || typeof user.token !== "string" || !user.token)
       throw Error("Expected a token-only move kubeconfig");
     return action(movePodSession(scopedMoveKube(kubeconfig), session.pod));
-  });
+  }, dirname(manifest));
   await runTenantMove(tenant, operation, from, to);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
