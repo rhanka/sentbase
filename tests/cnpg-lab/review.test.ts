@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
@@ -13,7 +13,50 @@ import { withDefaultConfigStamp } from "../../tools/cnpg-lab/k3d.js";
 import { prepareRelease } from "../../tools/cnpg-lab/install.js";
 import * as moveFixtures from "../../tools/cnpg-lab/move-fixtures.js";
 import * as lab from "../../tools/cnpg-lab/common.js";
-import { sites, TenantMove } from "../../tools/cnpg-lab/move.js";
+import { runScopedTenantMove, sites, TenantMove } from "../../tools/cnpg-lab/move.js";
+
+it.each(["precheck", "drain", "transfer", "postcheck"])(
+  "runs the tenant %s entry point with only scoped session files", async operation => {
+    const scratch = await mkdtemp(join(tmpdir(), "scoped-move-"));
+    const kubeconfig = join(scratch, "scoped");
+    const sessions = join(scratch, "sessions.json");
+    const pod = "move-client-123-pod";
+    const run = vi.spyOn(lab, "run").mockResolvedValue("0|0");
+    const installer = vi.spyOn(moveFixtures, "fixtures").mockImplementation(() => { throw Error("Installer unavailable"); });
+    const from = sites.alpine, to = sites.pg16;
+    const read = vi.spyOn(TenantMove.prototype, "routed").mockResolvedValue(from);
+    const drain = vi.spyOn(TenantMove.prototype, "drain").mockResolvedValue(0);
+    const empty = vi.spyOn(TenantMove.prototype, "empty").mockResolvedValue(undefined);
+    const transfer = vi.spyOn(TenantMove.prototype, "withDump").mockResolvedValue(undefined);
+    const postcheck = vi.spyOn(TenantMove.prototype, "snapshot").mockResolvedValue("content-digest");
+    try {
+      await writeFile(kubeconfig, JSON.stringify({
+        apiVersion: "v1", kind: "Config", "current-context": context,
+        clusters: [{ name: context, cluster: { server: lab.server, "certificate-authority-data": "Y2E=" } }],
+        contexts: [{ name: context, context: { cluster: context, user: context } }],
+        users: [{ name: context, user: { token: "scoped-token" } }],
+      }));
+      await writeFile(sessions, JSON.stringify([
+        { endpoint: from, role: "atlas_ro", kubeconfig, pod },
+        { endpoint: to, role: "atlas", kubeconfig, pod },
+      ]));
+      await runScopedTenantMove([operation, "alpine", "--sessions", sessions]);
+      if (operation === "precheck" || operation === "drain" || operation === "transfer") {
+        expect(run).toHaveBeenCalledWith("kubectl", expect.arrayContaining([
+          "--kubeconfig", kubeconfig, "-n", "lab-moves", "exec", pod, "psql",
+        ]), { KUBECONFIG: kubeconfig });
+      }
+      if (operation === "drain") expect(drain).toHaveBeenCalledWith(from);
+      if (operation === "transfer") expect(transfer).toHaveBeenCalledWith(from, to, expect.any(Function));
+      if (operation === "postcheck") expect(postcheck).toHaveBeenCalledWith(from);
+      expect(installer).not.toHaveBeenCalled();
+      expect(run.mock.calls.every(([, args]) => !args.includes(lab.config))).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each(["warn", "deny"] as const)(
   "renders the lab %s writer, source, parameter and job policies",
