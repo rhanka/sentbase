@@ -86,3 +86,4 @@ Resolve all ten findings in section A of the Astra review and preserve the Kuber
 - [x] Finding 2 · Run the public tenant entry point with conductor-approved pod sessions.
 - [x] Finding 3 · Grant named Job deletion only during approved teardown.
 - [x] Finding 4 · Keep isolation until matching schedules, controllers, Jobs and Pods are gone.
+- [x] Finding 5 · Persist pending NetworkPolicy writes and reconcile marked live revisions on retry.

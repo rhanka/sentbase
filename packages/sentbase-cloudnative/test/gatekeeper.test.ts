@@ -2,7 +2,8 @@ import { expect, it, vi } from "vitest";
 import {
   cleanupNetworkPolicies, ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
-  planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type TargetExecutionContext, type TeardownJobPort,
+  planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type PendingPolicyWrite,
+  type PolicyInstallationJournal, type TargetExecutionContext, type TeardownJobPort,
 } from "@sentropic/sentbase-cloudnative/platform";
 import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
@@ -16,7 +17,8 @@ const namespace = "geo-preprod";
 const key = (r: NamedRef) => [r.namespace, r.kind, r.name].join("/");
 const version = { uid: "observed-uid", resourceVersion: "14" };
 const installerPort = (apply: (change: ConditionalObjectChange) => Promise<WriteResult>) => ({
-  apply, observe: async () => undefined, journal: { read: async () => undefined, save: async () => {} },
+  apply, observe: async () => undefined, journal: { read: async () => undefined,
+    begin: async (_digest: string, _ref: NamedRef, pending: PendingPolicyWrite) => pending, save: async () => {} },
 });
 function memoryKube() {
   const objects = new Map<string, UidAndVersion>();
@@ -109,7 +111,9 @@ it.each(["lost create race", "revision conflict", "post-write drift", "terminati
       const reject = vi.fn(async () => { throw new ConditionalWriteConflict(); });
       await expect(installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, installerPort(reject)))
         .rejects.toBeInstanceOf(ConditionalWriteConflict);
-      expect(reject).toHaveBeenCalledExactlyOnceWith(plan.changes[0]);
+      expect(reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        expected: plan.changes[0]!.expected, object: expect.objectContaining({ spec: plan.changes[0]!.object.spec }),
+      }));
     }
   },
 );
@@ -133,15 +137,21 @@ it.each(["owned", "foreign", "replaced", "revised", "different spec"])(
     expect(fresh.planDigest).toBe(plan.planDigest);
     observations.clear();
     const receipts = new Map<string, UidAndVersion>();
+    const pending = new Map<string, PendingPolicyWrite>();
     const journal = {
-      read: async (digest: string, ref: NamedRef) => receipts.get(digest + "/" + key(ref)),
+      read: async (digest: string, ref: NamedRef) => receipts.get(digest + "/" + key(ref)) ?? pending.get(digest + "/" + key(ref)),
+      begin: async (digest: string, ref: NamedRef, entry: PendingPolicyWrite) => {
+        pending.set(digest + "/" + key(ref), entry);
+        return entry;
+      },
       save: async (digest: string, ref: NamedRef, revision: UidAndVersion) => {
         receipts.set(digest + "/" + key(ref), revision);
+        pending.delete(digest + "/" + key(ref));
       },
     };
     let interrupt = true;
     const apply = vi.fn(async ({ object }: ConditionalObjectChange): Promise<WriteResult> => {
-      const ref = { ...object.metadata, kind: "NetworkPolicy" as const };
+      const ref = { namespace: object.metadata.namespace, name: object.metadata.name, kind: "NetworkPolicy" as const };
       if (observations.has(key(ref))) throw new ConditionalWriteConflict();
       if (interrupt && object.metadata.name.endsWith("-egress")) throw Error("second write failed");
       observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null, networkPolicySpec: object.spec });
@@ -162,8 +172,73 @@ it.each(["owned", "foreign", "replaced", "revised", "different spec"])(
       expect(apply.mock.calls.map(([change]) => change.object.metadata.name)).not.toContain(plan.clusterEgress.metadata.name);
     } else {
       const policyInstallation = await run(fresh);
-      expect(apply).toHaveBeenCalledExactlyOnceWith(fresh.changes[1]);
+      expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        expected: fresh.changes[1]!.expected, object: expect.objectContaining({ spec: fresh.changes[1]!.object.spec }),
+      }));
       expect((await service.applyTarget(fresh, { ...context, policyInstallation })).outcome).toBe("applied");
+    }
+  },
+);
+it.each(["lost response", "failed save", "foreign marker", "foreign UID", "spec drift", "owner drift"] as const)(
+  "reconciles a pending NetworkPolicy write after %s", async failure => {
+    const { plan, context, observations, kubeRead } = memoryKube();
+    const expected = failure === "lost response" ? "absent" : version;
+    plan.changes[0]!.expected = expected;
+    plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
+    const execution = { ...context, planDigest: plan.planDigest };
+    const entries = new Map<string, UidAndVersion | PendingPolicyWrite>();
+    let interrupted = true;
+    const journal: PolicyInstallationJournal = {
+      read: async (_digest: string, ref: NamedRef) => entries.get(key(ref)),
+      begin: async (_digest, ref, pending) => {
+        const old = entries.get(key(ref));
+        if (old) return old;
+        entries.set(key(ref), pending);
+        return pending;
+      },
+      save: async (_digest, ref, revision, pendingId) => {
+        expect(entries.get(key(ref))).toMatchObject({ id: pendingId });
+        if (interrupted) throw Error("journal save failed");
+        entries.set(key(ref), revision);
+      },
+    };
+    const ref = { kind: "NetworkPolicy" as const, ...plan.networkPolicy.metadata };
+    observations.delete(key({ kind: "NetworkPolicy", ...plan.clusterEgress.metadata }));
+    if (expected === "absent") observations.delete(key(ref));
+    else observations.get(key(ref))!.resourceVersion = version.resourceVersion;
+    const apply = vi.fn(async (change: ConditionalObjectChange): Promise<WriteResult> => {
+      const { object } = change;
+      const ref = { kind: object.kind, namespace: object.metadata.namespace, name: object.metadata.name };
+      expect(entries.get(key(ref))).toMatchObject({
+        state: "pending", id: object.metadata.annotations?.["sentbase.io/policy-operation"], expected: change.expected,
+      });
+      if (ref.name !== plan.networkPolicy.metadata.name) return { ...version, disposition: "applied" };
+      const current = observations.get(key(ref));
+      if (change.expected === "absent" ? current : current?.resourceVersion !== change.expected.resourceVersion)
+        throw new ConditionalWriteConflict();
+      const revision = { uid: version.uid, resourceVersion: "21" };
+      observations.set(key(ref), { ref, ...revision, annotations: object.metadata.annotations,
+        deletionTimestamp: null, conditions: [], networkPolicySpec: object.spec });
+      if (failure === "lost response") throw Error("response lost after write");
+      return { ...revision, disposition: "applied" };
+    });
+    const run = () => installNetworkPolicies(plan, execution, { apply, observe: kubeRead.observe, journal });
+    await expect(run()).rejects.toThrow(failure === "lost response" ? "response lost after write" : "journal save failed");
+    interrupted = false;
+    const live = observations.get(key(ref))!;
+    if (failure === "foreign marker") live.annotations = { ...live.annotations, "sentbase.io/policy-operation": "foreign" };
+    if (failure === "foreign UID") live.uid = "foreign";
+    if (failure === "spec drift") live.networkPolicySpec = {};
+    if (failure === "owner drift") live.annotations = { ...live.annotations, "sentbase.io/policy-plan-digest": "foreign" };
+    const result = run();
+    if (failure === "lost response" || failure === "failed save") {
+      expect((await result).policies[0]).toMatchObject({ ref, uid: version.uid, resourceVersion: "21" });
+      expect(entries.get(key(ref))).toEqual({ uid: version.uid, resourceVersion: "21" });
+      expect(apply).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(result).rejects.toBeInstanceOf(ConditionalWriteConflict);
+      expect(entries.get(key(ref))).toMatchObject({ state: "pending", expected });
+      expect(apply).toHaveBeenCalledTimes(1);
     }
   },
 );
