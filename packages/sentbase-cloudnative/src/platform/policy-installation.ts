@@ -1,5 +1,6 @@
-import { namedRef } from "../contracts/outcome.js";
-import type { KubeWritePort, Operation, ScopedCallerContext } from "../contracts/ports.js";
+import { digest, namedRef } from "../contracts/outcome.js";
+import { ConditionalWriteConflict } from "../contracts/ports.js";
+import type { KubeReadPort, KubeWritePort, Operation, ScopedCallerContext, UidAndVersion } from "../contracts/ports.js";
 import { hasClusterIsolation, policyPodLabels, targetPlanDigest, type InstalledPolicy } from "./isolation.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
 import type { plan as planTarget } from "./plan.js";
@@ -9,10 +10,16 @@ export interface PolicyInstallation {
   policies: readonly InstalledPolicy[];
 }
 
-// Run on the trusted installer side. A conflicted or uncertain write cannot
-// produce a receipt. Re-observe and replan if the original preconditions are lost.
+export interface PolicyInstallationJournal {
+  read(planDigest: string, ref: InstalledPolicy["ref"]): Promise<UidAndVersion | undefined>;
+  // Return only after persisting the confirmed revision in trusted durable storage.
+  save(planDigest: string, ref: InstalledPolicy["ref"], revision: UidAndVersion): Promise<void>;
+}
+
+// Run on the trusted installer side. A write without a confirmed, durable
+// receipt still needs reconciliation if its original precondition is lost.
 export async function installNetworkPolicies(input: ReturnType<typeof planTarget> | LifecyclePlan, execution: ScopedCallerContext & Operation,
-  writer: Pick<KubeWritePort, "apply">): Promise<PolicyInstallation> {
+  installer: Pick<KubeWritePort, "apply"> & Pick<KubeReadPort, "observe"> & { journal: PolicyInstallationJournal }): Promise<PolicyInstallation> {
   const plan = structuredClone(input);
   const { planDigest, allowedNamespaces } = structuredClone(execution);
   const lifecycle = "steps" in plan;
@@ -30,11 +37,21 @@ export async function installNetworkPolicies(input: ReturnType<typeof planTarget
   for (const change of changes) {
     if (change.object.kind !== "NetworkPolicy") continue;
     const ref = { ...namedRef({ ...change.object.metadata, kind: "NetworkPolicy" }), kind: "NetworkPolicy" as const };
-    const { uid, resourceVersion, disposition } = await writer.apply(structuredClone(change));
-    if (!uid || !resourceVersion || (disposition !== "applied" && disposition !== "unchanged") ||
-        (change.expected === "absent" ? disposition !== "applied" : change.expected.uid !== uid))
-      throw new Error("Installer did not confirm the conditional NetworkPolicy write");
-    policies.push({ ref, uid, resourceVersion, podLabels: policyPodLabels(change.object.spec)! });
+    let revision = await installer.journal.read(planDigest, ref);
+    if (revision) {
+      const live = await installer.observe(ref);
+      if (!live || live.uid !== revision.uid || live.resourceVersion !== revision.resourceVersion ||
+          live.deletionTimestamp !== null || digest(live.ref) !== digest(ref) ||
+          digest(live.networkPolicySpec ?? null) !== digest(change.object.spec)) throw new ConditionalWriteConflict();
+    } else {
+      const { uid, resourceVersion, disposition } = await installer.apply(structuredClone(change));
+      if (!uid || !resourceVersion || (disposition !== "applied" && disposition !== "unchanged") ||
+          (change.expected === "absent" ? disposition !== "applied" : change.expected.uid !== uid))
+        throw new Error("Installer did not confirm the conditional NetworkPolicy write");
+      revision = { uid, resourceVersion };
+      await installer.journal.save(planDigest, ref, revision);
+    }
+    policies.push({ ref, ...revision, podLabels: policyPodLabels(change.object.spec)! });
   }
   return { planDigest, policies };
 }

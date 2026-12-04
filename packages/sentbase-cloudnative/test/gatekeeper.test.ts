@@ -15,6 +15,9 @@ import { policy, quota, request } from "./fixtures.js";
 const namespace = "geo-preprod";
 const key = (r: NamedRef) => [r.namespace, r.kind, r.name].join("/");
 const version = { uid: "observed-uid", resourceVersion: "14" };
+const installerPort = (apply: (change: ConditionalObjectChange) => Promise<WriteResult>) => ({
+  apply, observe: async () => undefined, journal: { read: async () => undefined, save: async () => {} },
+});
 function memoryKube() {
   const objects = new Map<string, UidAndVersion>();
   const observations = new Map<string, SafeObservation>();
@@ -104,7 +107,7 @@ it.each(["lost create race", "revision conflict", "post-write drift", "terminati
     expect(apply).not.toHaveBeenCalled();
     if (!handoff) {
       const reject = vi.fn(async () => { throw new ConditionalWriteConflict(); });
-      await expect(installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, { apply: reject }))
+      await expect(installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, installerPort(reject)))
         .rejects.toBeInstanceOf(ConditionalWriteConflict);
       expect(reject).toHaveBeenCalledExactlyOnceWith(plan.changes[0]);
     }
@@ -118,11 +121,52 @@ it("accepts the installer's post-write revision for a conditional policy update"
   const write = vi.fn(async ({ object }: ConditionalObjectChange) => ({
     ...observations.get(key({ kind: object.kind, ...object.metadata }))!, disposition: "applied" as const,
   }));
-  const receipt = await installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, { apply: write });
+  const receipt = await installNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, installerPort(write));
   expect(receipt).toEqual(policyInstallation);
   expect(write.mock.calls.map(([change]) => change.expected)).toEqual([version, "absent"]);
   expect((await service.applyTarget(plan, { ...context, planDigest: plan.planDigest, policyInstallation: receipt })).outcome).toBe("applied");
 });
+it.each(["owned", "foreign", "replaced", "revised", "different spec"])(
+  "resumes an interrupted fresh-target policy installation only with the exact journaled write (%s)", async ownership => {
+    const { service, plan, context, observations, kubeRead } = memoryKube();
+    const fresh = service.plan(request(), policy(), quota());
+    expect(fresh.planDigest).toBe(plan.planDigest);
+    observations.clear();
+    const receipts = new Map<string, UidAndVersion>();
+    const journal = {
+      read: async (digest: string, ref: NamedRef) => receipts.get(digest + "/" + key(ref)),
+      save: async (digest: string, ref: NamedRef, revision: UidAndVersion) => {
+        receipts.set(digest + "/" + key(ref), revision);
+      },
+    };
+    let interrupt = true;
+    const apply = vi.fn(async ({ object }: ConditionalObjectChange): Promise<WriteResult> => {
+      const ref = { ...object.metadata, kind: "NetworkPolicy" as const };
+      if (observations.has(key(ref))) throw new ConditionalWriteConflict();
+      if (interrupt && object.metadata.name.endsWith("-egress")) throw Error("second write failed");
+      observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null, networkPolicySpec: object.spec });
+      return { ...version, disposition: "applied" };
+    });
+    const run = (input: typeof plan) => installNetworkPolicies(input, context, { apply, observe: kubeRead.observe, journal });
+    await expect(run(plan)).rejects.toThrow("second write failed");
+    expect(receipts.size).toBe(1);
+    interrupt = false;
+    const ingress = observations.values().next().value!;
+    if (ownership === "foreign") receipts.clear();
+    if (ownership === "replaced") ingress.uid = "replacement";
+    if (ownership === "revised") ingress.resourceVersion = "99";
+    if (ownership === "different spec") ingress.networkPolicySpec = {};
+    apply.mockClear();
+    if (ownership !== "owned") {
+      await expect(run(fresh)).rejects.toBeInstanceOf(ConditionalWriteConflict);
+      expect(apply.mock.calls.map(([change]) => change.object.metadata.name)).not.toContain(plan.clusterEgress.metadata.name);
+    } else {
+      const policyInstallation = await run(fresh);
+      expect(apply).toHaveBeenCalledExactlyOnceWith(fresh.changes[1]);
+      expect((await service.applyTarget(fresh, { ...context, policyInstallation })).outcome).toBe("applied");
+    }
+  },
+);
 it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second policy"])(
   "refuses %s before any installer policy write", async scenario => {
     const { plan, context } = memoryKube();
@@ -134,7 +178,7 @@ it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second pol
       targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
     plan.planDigest = approved;
     const write = vi.fn(async () => ({ ...version, disposition: "applied" as const }));
-    const result = installNetworkPolicies(plan, { ...context, planDigest: approved }, { apply: write });
+    const result = installNetworkPolicies(plan, { ...context, planDigest: approved }, installerPort(write));
     await expect(result).rejects.toThrow(/approved|isolation/i);
     expect(write).not.toHaveBeenCalled();
   },
@@ -171,7 +215,7 @@ it.each(["target", "lifecycle"])("requires replanning a pre-fix %s with explicit
   const write = vi.fn(async () => ({ ...version, disposition: "applied" as const }));
   const result = "steps" in historical ? await service.applyLifecycle(historical, execution)
     : await service.applyTarget(historical, execution);
-  await expect(installNetworkPolicies(historical, execution, { apply: write })).rejects.toThrow(/replan/i);
+  await expect(installNetworkPolicies(historical, execution, installerPort(write))).rejects.toThrow(/replan/i);
   expect(result.outcome).toBe("refused");
   expect(write).not.toHaveBeenCalled();
   expect(apply).not.toHaveBeenCalled();
