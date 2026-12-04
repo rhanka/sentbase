@@ -57,6 +57,9 @@ it("runs both admission stages including denied tenant writes and physical backu
     "pool-shape-gatekeeper",
     "pool-tenant-direct-write",
     "pool-physical-backup",
+    "shared-pool-shape-gatekeeper",
+    "shared-pool-tenant-direct-write",
+    "shared-pool-physical-backup",
     "gatekeeper-bad-shape",
     "tenant-policy-configmap-edit",
     "tenant-objectstore-edit",
@@ -77,6 +80,14 @@ it("runs both admission stages including denied tenant writes and physical backu
   expect(cases.find(c => c.id === "pool-physical-backup")).toMatchObject({
     actor: "gatekeeper", namespace: "lab-pool", expectAllow: false,
     object: { kind: "Backup" }, expectedPolicy: "cnpg-lab-shape",
+  });
+  const sharedPool = cases.find(c => c.id === "shared-pool-tenant-direct-write")!;
+  expect(sharedPool).toMatchObject({ namespace: "pg-shared-lab", actor: "tenant", expectedPolicy: "cnpg-lab-writer" });
+  expect(cases.find(c => c.id === "shared-pool-shape-gatekeeper")).toMatchObject({
+    namespace: "pg-shared-lab", actor: "gatekeeper", expectAllow: true, object: sharedPool.object,
+  });
+  expect(cases.find(c => c.id === "shared-pool-physical-backup")).toMatchObject({
+    namespace: "pg-shared-lab", actor: "gatekeeper", expectedPolicy: "cnpg-lab-shape",
   });
   const recoveryCase = cases.find((c) => c.id === "recovery-servername-source");
   expect(recoveryCase).toMatchObject({
@@ -147,9 +158,9 @@ it("runs both admission stages including denied tenant writes and physical backu
     },
   });
   expect(appliedStages).toEqual(["warn", "deny"]);
-  expect(summary.totalCases).toBe(26);
-  expect(summary.passedCases).toBe(26);
-  expect(written.size).toBe(27);
+  expect(summary.totalCases).toBe(32);
+  expect(summary.passedCases).toBe(32);
+  expect(written.size).toBe(33);
   for (const c of cases) {
     const warnReceipt = written.get(`admission-warn-${c.id}.json`);
     const denyReceipt = written.get(`admission-deny-${c.id}.json`);
@@ -186,7 +197,7 @@ it("scopes the lab writer/shape bindings to the lab database namespaces with the
               {
                 key: "kubernetes.io/metadata.name",
                 operator: "In",
-                values: ["lab-dedicated", "lab-pool", "lab-recovery"],
+                values: ["lab-dedicated", "lab-pool", "lab-recovery", "pg-shared-lab"],
               },
             ],
           },
@@ -198,10 +209,12 @@ it("scopes the lab writer/shape bindings to the lab database namespaces with the
   const storage = shape?.spec.validations.find((v: { message: string }) => v.message.includes("Retain"))?.expression ?? "";
   expect(storage).toContain("lab-local");
   expect(storage).not.toContain("block-standard");
-  expect(items).toContainEqual(expect.objectContaining({
-    kind: "ConfigMap", metadata: { name: "cnpg-lab-policy", namespace: "lab-pool" },
-    data: expect.objectContaining({ requirePhysicalBackup: "false" }),
-  }));
+  for (const namespace of ["lab-pool", "pg-shared-lab"]) {
+    expect(items).toContainEqual(expect.objectContaining({
+      kind: "ConfigMap", metadata: { name: "cnpg-lab-policy", namespace },
+      data: expect.objectContaining({ requirePhysicalBackup: "false" }),
+    }));
+  }
 });
 it("scopes admission exercise permissions to the actor and namespace used by each case", async () => {
   const items = admissionLab.labRbacManifests() as {
@@ -210,7 +223,7 @@ it("scopes admission exercise permissions to the actor and namespace used by eac
   }[];
   expect(items.some(i => i.kind.startsWith("ClusterRole"))).toBe(false);
   const tenantBindings = items.filter(i => i.subjects?.some(s => s.name === "tenant"));
-  expect(tenantBindings.map(i => i.metadata.namespace).sort()).toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool"]);
+  expect(tenantBindings.map(i => i.metadata.namespace).sort()).toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "pg-shared-lab"]);
   const jobRoles = items.filter(i => i.rules?.some(r => r.resources.includes("jobs")));
   expect(jobRoles.map(i => i.metadata.namespace)).toEqual(["lab-admission-jobs", "lab-admission-jobs"]);
   const versions = await pins();
@@ -254,7 +267,7 @@ it("waits for the active dry-run guard before granting sensitive exercise bindin
   expect(guard.spec.failurePolicy).toBe("Fail");
   expect(binding.spec).toMatchObject({ policyName: guard.metadata.name, validationActions: ["Deny"] });
   expect(guardItems!.some(item => item.kind === "RoleBinding")).toBe(false);
-  expect(grants!.filter(item => item.kind === "RoleBinding")).toHaveLength(7);
+  expect(grants!.filter(item => item.kind === "RoleBinding")).toHaveLength(9);
 
   const usernames = { ...actors, operator: "system:serviceaccount:lab-control:admission-operator" };
   const resources = { Cluster: "clusters", Backup: "backups", ConfigMap: "configmaps", ObjectStore: "objectstores", Job: "jobs" };
@@ -313,10 +326,10 @@ it.each([false, true])("revokes all exercise bindings before admission on startu
     expect(kinds.slice(0, firstPolicy)).toContain("clusterrolebinding");
     const revoked = phase.slice(0, firstPolicy).filter(args => args.includes("rolebinding"));
     expect(revoked.map(args => args[args.indexOf("-n") + 1]).sort())
-      .toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "lab-recovery"]);
+      .toEqual(["lab-admission-jobs", "lab-dedicated", "lab-pool", "lab-recovery", "pg-shared-lab"]);
     expect(kinds[firstPolicy + 1]).toBe("validatingadmissionpolicy");
     expect(phase.flat()).not.toContain("cnpg-lab-exercise-dry-run");
-    expect(kinds.slice(firstPolicy + 2)).toEqual(["role", "role", "role", "role", "clusterrole"]);
+    expect(kinds.slice(firstPolicy + 2)).toEqual(["role", "role", "role", "role", "role", "clusterrole"]);
   }
 });
 it("preserves exercise admission if a binding revocation fails", async () => {
