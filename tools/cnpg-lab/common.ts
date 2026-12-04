@@ -108,26 +108,30 @@ export async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-export async function exclusive(action: () => Promise<void>) {
-  await prepare();
+export async function exclusiveLock(name: string, action: () => Promise<void>, message = "Another CNPG lab operation is running") {
+  if (!/^sentbase-cnpg-[a-z0-9-]{1,64}$/.test(name)) throw Error("Invalid lab lock name");
   // Linux releases an abstract Unix socket even if the owning process is killed.
-  // Every checkout uses the same lock because they target the same local Docker daemon.
   const lock = createServer((socket) => socket.destroy());
   await new Promise<void>((resolve, reject) => {
     lock.once("error", (e) =>
       reject(
         (e as NodeJS.ErrnoException).code === "EADDRINUSE"
-          ? new Error("Another CNPG lab operation is running")
+          ? new Error(message)
           : e,
       ),
     );
-    lock.listen("\0sentbase-cnpg-lab", resolve);
+    lock.listen("\0" + name, resolve);
   });
   try {
     await action();
   } finally {
     await new Promise<void>((resolve) => lock.close(() => resolve()));
   }
+}
+export async function exclusive(action: () => Promise<void>) {
+  await prepare();
+  // Every checkout uses the same lock because they target the same local Docker daemon.
+  await exclusiveLock(name, action);
 }
 export const childEnv = {
   PATH: process.env.PATH,
@@ -150,44 +154,67 @@ function redactArgs(binary: string, args: readonly string[]): string {
   }
   return redactLabOutput(kept.join(" "));
 }
-export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string; KUBECONFIG?: string } = {},
-  classifyError?: (stderr: string) => Error | undefined, timeoutMs?: number) {
+function classifyChildFailure(
+  binary: string,
+  args: readonly string[],
+  e: unknown,
+  classifyError?: (stderr: string) => Error | undefined,
+): Error {
+  // Child errors can include credentials (especially kubeconfig get).
+  const err = e as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+  const classified = typeof err.code === "number" && !err.killed ? classifyError?.(err.stderr ?? "") : undefined;
+  if (classified) return classified;
+  if (
+    binary === "docker" &&
+    args[0] === "image" &&
+    args[1] === "inspect" &&
+    /No such image|No such object/i.test(err.stderr ?? "")
+  ) {
+    return new MissingImage("Image is absent from the local daemon");
+  }
+  const flag = err.stderr?.match(/unknown flag: (--(?:kubeconfig|context))\b/);
+  if (flag)
+    return new Error("k3d rejected required target flag " + flag[1] + ". Cluster operation refused.");
+  // Opt-in diagnosis (CNPG_LAB_DEBUG=1): show the subcommand and the first stderr line, with token-like
+  // values, long base64 runs and credential assignments redacted. Never enabled by default.
+  const detail =
+    process.env.CNPG_LAB_DEBUG === "1"
+      ? " [" +
+        redactArgs(binary, args) +
+        "] " +
+        redactLabOutput((err.stderr ?? "").split("\n").find((l) => l.trim()) ?? "")
+      : "";
+  return new Error(
+    binary.split("/").pop() + " " + args[0] + " failed (" + (e as NodeJS.ErrnoException).code + ")" + detail,
+  );
+}
+async function execChild(
+  binary: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+  classifyError?: (stderr: string) => Error | undefined,
+  timeoutMs?: number,
+) {
   try {
     const r = await promisify(execFile)(binary, args, {
-      env: { ...childEnv, ...overrides },
+      env,
       timeout: timeoutMs ?? (binary === "docker" && args[0] === "pull" ? 1_200_000 : 600_000),
       maxBuffer: 8_000_000,
     });
     return r.stdout.trim();
   } catch (e) {
-    // Child errors can include credentials (especially kubeconfig get).
-    const err = e as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
-    const classified = typeof err.code === "number" && !err.killed ? classifyError?.(err.stderr ?? "") : undefined;
-    if (classified) throw classified;
-    if (
-      binary === "docker" &&
-      args[0] === "image" &&
-      args[1] === "inspect" &&
-      /No such image|No such object/i.test(err.stderr ?? "")
-    ) {
-      throw new MissingImage("Image is absent from the local daemon");
-    }
-    const flag = err.stderr?.match(/unknown flag: (--(?:kubeconfig|context))\b/);
-    if (flag)
-      throw new Error("k3d rejected required target flag " + flag[1] + ". Cluster operation refused.");
-    // Opt-in diagnosis (CNPG_LAB_DEBUG=1): show the subcommand and the first stderr line, with token-like
-    // values, long base64 runs and credential assignments redacted. Never enabled by default.
-    const detail =
-      process.env.CNPG_LAB_DEBUG === "1"
-        ? " [" +
-          redactArgs(binary, args) +
-          "] " +
-          redactLabOutput((err.stderr ?? "").split("\n").find((l) => l.trim()) ?? "")
-        : "";
-    throw new Error(
-      binary.split("/").pop() + " " + args[0] + " failed (" + (e as NodeJS.ErrnoException).code + ")" + detail,
-    );
+    throw classifyChildFailure(binary, args, e, classifyError);
   }
+}
+export async function run(binary: string, args: string[], overrides: { K3D_IMAGE_TOOLS?: string; KUBECONFIG?: string } = {},
+  classifyError?: (stderr: string) => Error | undefined, timeoutMs?: number) {
+  return execChild(binary, args, { ...childEnv, ...overrides }, classifyError, timeoutMs);
+}
+// Boundary for tenant subprocesses: no lab HOME, no admin kubeconfig and no Docker socket
+// leak into the environment. Only explicitly passed credentials survive.
+export async function runScoped(binary: string, args: string[], overrides: { KUBECONFIG?: string } = {},
+  classifyError?: (stderr: string) => Error | undefined, timeoutMs?: number) {
+  return execChild(binary, args, { PATH: process.env.PATH, HOME: process.env.HOME ?? "", ...overrides }, classifyError, timeoutMs);
 }
 export async function download(url: string) {
   const r = await fetch(url, { signal: AbortSignal.timeout(120_000) });
