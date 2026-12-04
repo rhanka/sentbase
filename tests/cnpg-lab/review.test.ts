@@ -1,6 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
 import { guardKubectlCommand, pinWorkloadImages } from "@sentropic/sentbase-cloudnative/platform";
@@ -13,7 +14,8 @@ import { withDefaultConfigStamp } from "../../tools/cnpg-lab/k3d.js";
 import { prepareRelease } from "../../tools/cnpg-lab/install.js";
 import * as moveFixtures from "../../tools/cnpg-lab/move-fixtures.js";
 import * as lab from "../../tools/cnpg-lab/common.js";
-import { runScopedTenantMove, sites, TenantMove } from "../../tools/cnpg-lab/move.js";
+import * as moveLab from "../../tools/cnpg-lab/move-lab.js";
+import { runScopedTenantMove, sites, TenantMove, type TenantOperation } from "../../tools/cnpg-lab/move.js";
 
 it.each(["precheck", "drain", "transfer", "postcheck"])(
   "runs the tenant %s entry point with only scoped session files", async operation => {
@@ -21,7 +23,7 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
     const kubeconfig = join(scratch, "scoped");
     const sessions = join(scratch, "sessions.json");
     const pod = "move-client-123-pod";
-    const run = vi.spyOn(lab, "run").mockResolvedValue("0|0");
+    const run = vi.spyOn(lab, "runScoped").mockResolvedValue("0|0");
     const installer = vi.spyOn(moveFixtures, "fixtures").mockImplementation(() => { throw Error("Installer unavailable"); });
     const from = sites.alpine, to = sites.pg16;
     const read = vi.spyOn(TenantMove.prototype, "routed").mockResolvedValue(from);
@@ -57,6 +59,133 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
     }
   },
 );
+
+interface SandboxCapture {
+  binary?: string;
+  args?: string[];
+  sessions?: { kubeconfig: string; pod: string; role: string; endpoint: unknown }[];
+  credentials?: string[];
+  modes?: number[];
+  copiedInRoute?: string;
+}
+
+it.each(["precheck", "drain", "transfer", "postcheck"])(
+  "runs the tenant %s phase in an isolated sandbox with only the scoped session and route",
+  async operation => {
+    const scratch = await mkdtemp(join(tmpdir(), "sandbox-move-"));
+    const tools = join(scratch, "bin");
+    await mkdir(tools);
+    for (const tool of ["bwrap", "kubectl"])
+      await writeFile(join(tools, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const kubeconfig = join(scratch, "scoped.json");
+    const scopedCredential = JSON.stringify({
+      apiVersion: "v1", kind: "Config", "current-context": context,
+      clusters: [{ name: context, cluster: { server: lab.server } }],
+      contexts: [{ name: context, context: { cluster: context, user: context } }],
+      users: [{ name: context, user: { token: "scoped-token" } }],
+    });
+    await writeFile(kubeconfig, scopedCredential);
+    await mkdir(lab.dir, { recursive: true });
+    await writeFile(join(lab.dir, "atlas-route.json"), JSON.stringify(sites.alpine));
+    const expectedSessions = { precheck: 1, drain: 4, transfer: 3, postcheck: 2 }[operation]!;
+    const path = process.env.PATH;
+    process.env.PATH = tools + ":" + path;
+    const capture: SandboxCapture = {};
+    const run = vi.spyOn(lab, "run").mockImplementation(async (binary, args) => {
+      capture.binary = binary as string;
+      capture.args = [...args] as string[];
+      const manifest = JSON.parse(await readFile(capture.args[capture.args.indexOf("--sessions") + 1]!, "utf8"));
+      capture.sessions = manifest;
+      capture.credentials = await Promise.all(
+        manifest.map((session: { kubeconfig: string }) => readFile(session.kubeconfig, "utf8")),
+      );
+      capture.modes = await Promise.all(
+        manifest.map((session: { kubeconfig: string }) => stat(session.kubeconfig).then(s => s.mode & 0o777)),
+      );
+      const home = capture.args[capture.args.indexOf("HOME") + 1]!;
+      capture.copiedInRoute = await readFile(join(home, "atlas-route.json"), "utf8");
+      await writeFile(join(home, "pg16-route.json"), JSON.stringify({ moved: true }));
+      return "0|0";
+    });
+    const withClient: moveFixtures.WithClient = (_role, action) =>
+      action({
+        access: { kubeconfig, pod: "move-client-123-pod" },
+        exec: async () => "",
+        upload: async () => "",
+        download: async () => "",
+      });
+    try {
+      await moveLab.runTenantPhase(withClient, operation as TenantOperation, "alpine");
+      const args = capture.args!;
+      expect(capture.binary).toBe(join(tools, "bwrap"));
+      expect(args).toEqual(expect.arrayContaining([
+        "--unshare-user", "--uid", "65534", "--gid", "65534", "--unshare-pid", "--clearenv",
+      ]));
+      const home = args[args.indexOf("HOME") + 1]!;
+      expect(home.startsWith(join(lab.root, "tmp", "cnpg-tenant-"))).toBe(true);
+      expect(home.startsWith(lab.dir)).toBe(false);
+      // The installer's home, the lab scratch and the Docker socket stay invisible to the tenant.
+      expect(args[args.indexOf(homedir()) - 1]).toBe("--tmpfs");
+      expect(args.indexOf(homedir())).toBeLessThan(args.indexOf(lab.root));
+      expect(args[args.indexOf(lab.root) - 1]).toBe("--ro-bind");
+      expect(args[args.indexOf(join(lab.root, "tmp")) - 1]).toBe("--tmpfs");
+      expect(args.indexOf(join(lab.root, "tmp"))).toBeLessThan(args.indexOf(home));
+      expect(args[args.indexOf(home) - 1]).toBe("--bind");
+      expect(args).toContain("--tmpfs");
+      expect(args).toContain("/run");
+      expect(args.filter(argument => argument.includes("docker.sock"))).toEqual([]);
+      expect(args.includes(lab.dir)).toBe(false);
+      expect(args.includes(lab.config)).toBe(false);
+      expect(args.includes(kubeconfig)).toBe(false);
+      // The sandbox environment carries the tenant home and only its scoped credential.
+      expect(args[args.indexOf("HOME") + 1]).toBe(home);
+      expect(args[args.indexOf("TMPDIR") + 1]).toBe(home);
+      expect(args[args.indexOf("KUBECONFIG") + 1]).toBe(join(home, "session-0.json"));
+      expect(args[args.indexOf("PATH") + 1]).toContain(tools);
+      expect(args).toEqual(expect.arrayContaining(["--ro-bind", join(tools, "kubectl"), join(tools, "kubectl")]));
+      const manifest = args[args.indexOf("--sessions") + 1]!;
+      expect(manifest).toBe(join(home, "sessions.json"));
+      const separator = args.indexOf("--");
+      expect(args.slice(separator + 1)).toEqual([
+        process.execPath, ...process.execArgv,
+        fileURLToPath(new URL("../../tools/cnpg-lab/move.ts", import.meta.url)),
+        operation, "alpine", "--sessions", manifest,
+      ]);
+      // Only the scoped credential and the current route cross the boundary.
+      expect(capture.sessions).toHaveLength(expectedSessions);
+      for (const [index, session] of capture.sessions!.entries()) {
+        expect(session.kubeconfig).toBe(join(home, "session-" + index + ".json"));
+        expect(session.pod).toBe("move-client-123-pod");
+        expect(capture.credentials![index]).toBe(scopedCredential);
+        expect(capture.modes![index]).toBe(0o600);
+      }
+      expect(capture.copiedInRoute).toBe(JSON.stringify(sites.alpine));
+      const movedRoute = await readFile(join(lab.dir, "pg16-route.json"), "utf8");
+      expect(movedRoute).toBe(JSON.stringify({ moved: true }));
+      await expect(readFile(join(home, "sessions.json"))).rejects.toThrow();
+    } finally {
+      process.env.PATH = path;
+      vi.restoreAllMocks();
+      await rm(scratch, { recursive: true, force: true });
+      await rm(join(lab.dir, "atlas-route.json"), { force: true });
+      await rm(join(lab.dir, "pg16-route.json"), { force: true });
+    }
+  },
+);
+
+it("fails closed when the tenant sandbox tool is unavailable", async () => {
+  const path = process.env.PATH;
+  process.env.PATH = "/nonexistent";
+  const withClient: moveFixtures.WithClient = () => {
+    throw Error("The sandbox must be resolved before collecting sessions");
+  };
+  try {
+    await expect(moveLab.runTenantPhase(withClient, "precheck", "alpine")).rejects.toThrow(/bwrap/);
+  } finally {
+    process.env.PATH = path;
+    vi.restoreAllMocks();
+  }
+});
 
 it.each(["warn", "deny"] as const)(
   "renders the lab %s writer, source, parameter and job policies",
