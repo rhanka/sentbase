@@ -32,8 +32,8 @@ async function copyPrivate(from: string, to: string) {
   await chmod(to, 0o600);
 }
 // Node installed under the installer's home (nvm, fnm, mise, volta) must stay reachable after
-// the home is masked; its prefix is re-bound read-only before the mask-free paths.
-function nodePrefix(maskedHome: string) {
+// the home is masked; its prefix is re-bound read-only after the mask and before the bind.
+export function nodePrefix(maskedHome: string) {
   return process.execPath.startsWith(maskedHome.endsWith("/") ? maskedHome : maskedHome + "/")
     ? dirname(dirname(process.execPath))
     : undefined;
@@ -79,6 +79,15 @@ export async function runTenantPhase(withClient: WithClient, operation: TenantOp
       const manifest = join(home, "sessions.json");
       await atomic(manifest, JSON.stringify(scoped));
       const varRun = await lstat("/var/run").catch(() => undefined);
+      // The checkout is readable for its sources, but its scratch tree and repository metadata
+      // are masked. A tmpfs mountpoint must already exist under the read-only bind, so a
+      // directory is masked only when this checkout has it; `.git` is a file in a worktree.
+      const hidden: string[] = [];
+      for (const name of [".h2a", ".git"]) {
+        const found = await lstat(join(root, name)).catch(() => undefined);
+        if (found?.isDirectory()) hidden.push("--tmpfs", join(root, name));
+        else if (found) hidden.push("--ro-bind-try", "/dev/null", join(root, name));
+      }
       // The installer's Node binary stays runnable when it lives under the masked home.
       const node = nodePrefix(homedir());
       return run(bwrap, [
@@ -94,6 +103,7 @@ export async function runTenantPhase(withClient: WithClient, operation: TenantOp
         "--tmpfs", homedir(),
         ...(node ? ["--ro-bind", node, node] : []),
         "--ro-bind", root, root,
+        ...hidden,
         "--tmpfs", join(root, "tmp"),
         "--bind", home, home,
         "--ro-bind", kubectl, kubectl,
