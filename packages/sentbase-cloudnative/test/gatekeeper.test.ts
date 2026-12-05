@@ -638,8 +638,8 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
   expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, fence })).toBeUndefined();
   expect(remove).not.toHaveBeenCalled();
   observations.delete(key(pod.ref));
-  // A plan without approved Jobs reconciles no grant and never grants Job DELETE, even
-  // when the adapter supplies the teardown worker port on every cleanup.
+  // A plan without approved Jobs reconciles a surviving grant of this cluster but never
+  // grants Job DELETE, even when the adapter supplies the worker port on every cleanup.
   const jobs = {
     actor: "system:serviceaccount:platform-control:teardown-worker",
     grant: vi.fn<TeardownJobPort["grant"]>(async () => {}),
@@ -649,7 +649,10 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
   expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, jobs, fence })).toBeDefined();
   expect(remove).toHaveBeenCalledTimes(3);
   expect(jobs.grant).not.toHaveBeenCalled();
-  expect(jobs.revoke).not.toHaveBeenCalled();
+  expect(jobs.revoke).toHaveBeenCalledTimes(1);
+  expect(jobs.revoke.mock.calls[0]![0].items[0]!.metadata.labels).toMatchObject({
+    "sentbase.io/teardown-namespace": namespace, "sentbase.io/teardown-cluster": "geo",
+  });
 });
 
 it.each(["CronJob", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet", "ReplicationController", "Cluster"] as const)(
@@ -706,6 +709,7 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
   expect(remove).not.toHaveBeenCalled();
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeUndefined();
   const active = new Map<string, readonly { resourceNames: string[] }[]>();
+  const expectedGrantName = "sentbase-teardown-" + digest({ namespace, name: "geo" }).slice(0, 45);
   const jobs = {
     actor: "system:serviceaccount:platform-control:teardown-worker",
     grant: vi.fn<TeardownJobPort["grant"]>(async ({ items }) => {
@@ -733,6 +737,8 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
   observations.set(key(schedule.ref), schedule);
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeUndefined();
   expect(jobs.grant).not.toHaveBeenCalled();
+  // A surviving grant of this cluster is reconciled before any teardown work, Job or not.
+  expect(jobs.revoke).toHaveBeenCalledTimes(1);
   expect(remove).not.toHaveBeenCalled();
   observations.delete(key(schedule.ref));
   remove.mockResolvedValueOnce({ ...version, disposition: "pending" });
@@ -746,10 +752,10 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
   expect((await service.applyLifecycle(plan, execution)).outcome).toBe("partial");
   expect(await cleanupNetworkPolicies(plan, execution, kubeRead, installer)).toBeDefined();
   expect(active.size).toBe(0);
-  // Every run first reconciles the plan-deterministic grant before granting anew.
+  // Every run first reconciles the cluster-keyed grant before granting anew.
   expect(jobs.revoke).toHaveBeenCalledTimes(jobs.grant.mock.calls.length + 4);
   expect(jobs.grant.mock.calls.every(([grant]) =>
-    grant.items.every(item => item.metadata.name === "sentbase-teardown-" + plan.planDigest.slice(0, 45)))).toBe(true);
+    grant.items.every(item => item.metadata.name === expectedGrantName))).toBe(true);
   expect(jobs.revoke.mock.calls.every(([grant]) =>
     grant.items[0].metadata.annotations?.["sentbase.io/teardown-plan"] === plan.planDigest)).toBe(true);
   expect(remove.mock.calls.slice(3).map(([target]) => target.ref.kind)).toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
@@ -816,6 +822,73 @@ it("expires and reconciles the teardown Job grant across an interrupted run", as
   expect(remove.mock.calls.map(([target]) => target.ref.kind)).toEqual(["Job", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
 });
 
+it("revokes the prior grant and fence when a replanned teardown approves no Job", async () => {
+  const { context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  // The interrupted run saw the drill Job live; the replanned run no longer does.
+  const jobRef = { kind: "Job" as const, namespace, name: "geo-drill" };
+  objects.set(key(jobRef), version);
+  observations.set(key(jobRef), { ref: jobRef, ...version, conditions: [], jobPodLabels: {} });
+  const withJob = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects,
+    { ref: jobRef, expected: version }], policyInstallation, drillEvidenceHash: "a".repeat(64) });
+  // A concurrent revision change replans the teardown after the Job was already deleted.
+  const replanned = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects],
+    policyInstallation, drillEvidenceHash: "b".repeat(64) });
+  expect(replanned.planDigest).not.toBe(withJob.planDigest);
+  const grants = new Map<string, { plan: string }>();
+  const jobs = {
+    actor: "system:serviceaccount:platform-control:teardown-worker",
+    grant: vi.fn<TeardownJobPort["grant"]>(async ({ items }) => {
+      grants.set(items[0]!.metadata.name, { plan: items[0]!.metadata.annotations!["sentbase.io/teardown-plan"]! });
+    }),
+    revoke: vi.fn<TeardownJobPort["revoke"]>(async ({ items }) => {
+      grants.delete(items[0]!.metadata.name);
+    }),
+    delete: vi.fn(remove),
+  };
+  // Run 1 granted for the first plan, deleted the Job, then lost the process before revoking:
+  // the grant survives under the cluster identity the replanned teardown resolves to.
+  const priorName = "sentbase-teardown-" + digest({ namespace, name: "geo" }).slice(0, 45);
+  grants.set(priorName, { plan: withJob.planDigest });
+  // Run 1 deleted the Job before it was lost, so the replanned plan approves none.
+  objects.delete(key(jobRef));
+  observations.delete(key(jobRef));
+  // The replanned run approves no Job, so its grant names no Job DELETE; it must still revoke
+  // the grant the interrupted plan left under the same cluster identity before a receipt.
+  const fence = fencePort();
+  const receipt = await cleanupNetworkPolicies(replanned, { ...context, planDigest: replanned.planDigest },
+    kubeRead, { delete: remove, jobs, fence });
+  expect(receipt).toBeDefined();
+  // A job-less plan never grants, but its reconciliation revoke removes the survivor.
+  expect(jobs.grant).not.toHaveBeenCalled();
+  expect(jobs.revoke).toHaveBeenCalledTimes(1);
+  expect(grants.size).toBe(0);
+  const revoked = jobs.revoke.mock.calls[0]![0];
+  expect(revoked.items[0]!.metadata.name).toBe(priorName);
+  // The revoke is scoped to the cluster and carries the current plan that performs it.
+  expect(revoked.items[0]!.metadata.annotations).toMatchObject({
+    "sentbase.io/teardown-plan": replanned.planDigest,
+  });
+  expect(revoked.items[0]!.metadata.labels).toMatchObject({
+    "sentbase.io/teardown-namespace": namespace, "sentbase.io/teardown-cluster": "geo",
+  });
+  expect(revoked.items[0]!.rules[0]!.resourceNames).not.toContain(jobRef.name);
+  // The replanned fence is keyed to the retiring cluster, so it removes the fence of either plan.
+  const fenceName = "sentbase-teardown-fence-" + digest({ namespace, name: "geo" }).slice(0, 39);
+  expect(fence.fence.mock.calls[0]![0].items[0]!.metadata).toMatchObject({ name: fenceName,
+    annotations: { "sentbase.io/teardown-plan": replanned.planDigest } });
+  expect(fence.unfence.mock.calls[0]![0].items[0]!.metadata.name).toBe(fenceName);
+  // Only policy deletion runs through the installer port; the drain used the worker grant.
+  expect(remove.mock.calls.map(([target]) => target.ref.kind))
+    .toEqual(["NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
+});
+
 it("fences workload admission between the final pod check and policy deletion", async () => {
   const { context, kubeRead, objects, observations, remove } = memoryKube();
   const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
@@ -841,7 +914,7 @@ it("fences workload admission between the final pod check and policy deletion", 
   const fence = {
     fence: vi.fn<TeardownFencePort["fence"]>(async rendered => {
       const [vap, binding] = rendered.items;
-      const name = "sentbase-teardown-fence-" + plan.planDigest.slice(0, 39);
+      const name = "sentbase-teardown-fence-" + digest({ namespace, name: "geo" }).slice(0, 39);
       expect(vap).toMatchObject({
         kind: "ValidatingAdmissionPolicy",
         metadata: { name },
@@ -873,7 +946,10 @@ it("fences workload admission between the final pod check and policy deletion", 
       fenced = true;
     }),
     unfence: vi.fn<TeardownFencePort["unfence"]>(async rendered => {
-      expect(rendered.items.every(({ metadata }) => metadata.name === "sentbase-teardown-fence-" + plan.planDigest.slice(0, 39))).toBe(true);
+      expect(rendered.items.every(({ metadata }) => metadata.name ===
+        "sentbase-teardown-fence-" + digest({ namespace, name: "geo" }).slice(0, 39))).toBe(true);
+      expect(rendered.items.every(({ metadata }) => metadata.annotations?.["sentbase.io/teardown-plan"] === plan.planDigest))
+        .toBe(true);
       fenced = false;
     }),
   };
