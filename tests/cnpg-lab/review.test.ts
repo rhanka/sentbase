@@ -1,4 +1,5 @@
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -155,12 +156,16 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
       expect(args[args.indexOf(lab.root) - 1]).toBe("--ro-bind");
       expect(args[args.indexOf(join(lab.root, "tmp")) - 1]).toBe("--tmpfs");
       expect(args.indexOf(join(lab.root, "tmp"))).toBeLessThan(args.indexOf(home));
-      // The checkout's scratch tree is readable, so it is mounted empty: the tenant TMPDIR and
-      // the conductor notes beside the sources stay on the host. Its mountpoint exists under
-      // the read-only bind on every host that runs the lab.
-      expect(args[args.indexOf(join(lab.root, ".h2a")) - 1]).toBe("--tmpfs");
-      expect(args.indexOf(join(lab.root, ".h2a"))).toBeGreaterThan(args.indexOf(lab.root));
-      expect(args.indexOf(join(lab.root, ".h2a"))).toBeLessThan(args.indexOf(home));
+      // The checkout's scratch tree is readable, so when it exists it is mounted empty: the tenant
+      // TMPDIR and the conductor notes beside the sources stay on the host. A checkout without it
+      // (CI) has nothing to mask, and the read-only bind exposes no such path.
+      if (existsSync(join(lab.root, ".h2a"))) {
+        expect(args[args.indexOf(join(lab.root, ".h2a")) - 1]).toBe("--tmpfs");
+        expect(args.indexOf(join(lab.root, ".h2a"))).toBeGreaterThan(args.indexOf(lab.root));
+        expect(args.indexOf(join(lab.root, ".h2a"))).toBeLessThan(args.indexOf(home));
+      } else {
+        expect(args).not.toContain(join(lab.root, ".h2a"));
+      }
       // Repository metadata never reaches the tenant, as a directory or as a worktree file:
       // under the read-only checkout it is only ever a masked mountpoint, never a plain path.
       const git = args
