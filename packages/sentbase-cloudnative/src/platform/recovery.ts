@@ -36,14 +36,18 @@ export function planRecovery({
   if (!egress) throw new Error("PITR requires approved scratch egress inputs");
   const archive = namespaceParameters(sourcePolicy);
   const readSecret = scratch.credentialSecret;
-  const selector = drillPodSelector ?? { "sentbase.io/role": "recovery-drill" };
+  // The recovery identity is a mandatory drill label: two recoveries in one scratch namespace
+  // select only their own drill pods, in both policy selectors and the cleanup receipt.
+  const drillIdentity = "sentbase.io/recovery";
+  const provided = drillPodSelector ?? { "sentbase.io/role": "recovery-drill" };
+  const selector = { ...provided, [drillIdentity]: name };
   if (!dnsLabel.test(name) || !dnsLabel.test(source.name) || quantityNanos(source.size.storage) > quantityNanos(scratch.maxStorage) || source.namespace !== sourcePolicy.namespace || !source.assignedStore ||
       source.assignedStore !== archive.assignedStore || archive.requirePhysicalBackup !== "true" ||
       scratch.namespace === source.namespace || !scratch.recovery || scratch.requirePhysicalBackup !== false ||
       scratch.recovery.prefix !== archive.assignedBackupPrefix || !sourcePolicy.credentialSecret ||
       !readSecret || readSecret === sourcePolicy.credentialSecret ||
-      !selector || typeof selector !== "object" || !Object.keys(selector).length ||
-      Object.entries(selector).some(([k, v]) => !k.trim() || typeof v !== "string" || !v.trim()) ||
+      !provided || typeof provided !== "object" || !Object.keys(provided).length ||
+      Object.entries(provided).some(([k, v]) => !k.trim() || typeof v !== "string" || !v.trim()) ||
       !/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(targetTime) ||
       !Number.isFinite(Date.parse(targetTime)) ||
       new Date(targetTime.slice(0, 10) + "T00:00:00Z").toISOString().slice(0, 10) !== targetTime.slice(0, 10))
