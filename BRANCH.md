@@ -42,19 +42,23 @@ preserved.
   - [x] Read `rules/MASTER.md`, `harness.profile.json`, `docs/roadmap/phase-b-sequencing-2026.md`,
     `docs/roadmap/perf-vision-2026.md`, `handover.md`.
   - [x] Confirm scope boundaries; no `BRxx-EXn` exception needed so far.
-- [ ] **Lot 1 — Tests first (RED)**
-  - [ ] Concurrent-session tests: two or more sessions with interleaved
+- [x] **Lot 1 — Tests first (RED)**
+  - [x] Concurrent-session tests: two or more sessions with interleaved
     BEGIN/INSERT/ROLLBACK/COMMIT keep independent state.
-  - [ ] Session drop mid-transaction leaves durable storage clean.
-  - [ ] Error inside a transaction keeps the session usable and rolls back on ROLLBACK.
-  - [ ] Lot gate: the new tests fail for the intended reason.
-- [ ] **Lot 2 — Session-owned transaction buffer (GREEN)**
-  - [ ] `TransactionBuffer` moves from `Database` to a session type owned by the pgwire
+  - [x] Session drop mid-transaction leaves durable storage clean.
+  - [x] Error inside a transaction keeps the session usable and rolls back on ROLLBACK.
+  - [x] Wire-level tests on real pgwire connections (concurrent BEGIN, dropped
+    connection mid-transaction) via `pgwire::serve_on` on an ephemeral port.
+  - [x] Lot gate: the tests failed on the pre-B.4 code (second BEGIN rejected with
+    "a transaction is already open"); `opendb-node` is a binary crate, so the tests
+    live in `#[cfg(test)]` modules rather than `tests/`.
+- [x] **Lot 2 — Session-owned transaction buffer (GREEN)**
+  - [x] `TransactionBuffer` moves from `Database` to a session type owned by the pgwire
     connection task; each session holds its own `Database` projection over the shared
     `RootRange` + commit worker.
-  - [ ] pgwire/admin narrow their outer `Mutex<Database>` so sessions no longer serialize
+  - [x] pgwire/admin narrow their outer `Mutex<Database>` so sessions no longer serialize
     on shared transaction state. Isolation semantics unchanged (no MVCC).
-  - [ ] Lot gate: `make test` green.
+  - [x] Lot gate: `make test` green.
 - [ ] **Lot 3 — Final validation**
   - [ ] `make build`, `make test`, `make lint`, `make check`.
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.

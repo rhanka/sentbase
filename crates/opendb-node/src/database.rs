@@ -753,6 +753,7 @@ impl Session {
     /// Opens a session on a root range it bootstraps itself. Callers that
     /// already hold a `SharedDatabase` (every listener in `main`) use `open`
     /// instead so the durable state is opened once per node.
+    #[cfg(test)]
     pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
         Self::open(SharedDatabase::open_with_root_range(root_range).await?).await
     }
@@ -1407,6 +1408,7 @@ mod tests {
 ///
 /// A pgwire connection is modelled by one `Session`: it owns the open
 /// transaction buffer for the lifetime of the connection.
+#[cfg(test)]
 mod session_txn {
     use super::{OpenDbError, SharedDatabase};
     use crate::database::Session;
