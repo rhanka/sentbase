@@ -15,12 +15,18 @@ export interface PendingPolicyWrite {
   state: "pending";
   id: string;
   expected: ConditionalObjectChange["expected"];
+  // The API's persisted create response for a create whose confirmation is still pending:
+  // installer-controlled identity evidence that a same-name replacement cannot forge.
+  created?: UidAndVersion;
 }
 type JournalEntry = UidAndVersion | PendingPolicyWrite;
 export interface PolicyInstallationJournal {
   read(planDigest: string, ref: InstalledPolicy["ref"]): Promise<JournalEntry | undefined>;
   // Atomically persist the pending entry if absent, or return the existing entry.
   begin(planDigest: string, ref: InstalledPolicy["ref"], pending: PendingPolicyWrite): Promise<JournalEntry>;
+  // Durably persist the API's create response on the pending entry before final confirmation,
+  // so a retry reconciles a fresh create against installer-controlled evidence.
+  record(planDigest: string, ref: InstalledPolicy["ref"], revision: UidAndVersion, pendingId: string): Promise<void>;
   // Confirm only the matching pending id. Repeating the same confirmation is idempotent.
   save(planDigest: string, ref: InstalledPolicy["ref"], revision: UidAndVersion, pendingId: string): Promise<void>;
 }
@@ -64,7 +70,19 @@ export async function installNetworkPolicies(input: ReturnType<typeof planTarget
     } else {
       if (!entry.id || digest(entry.expected) !== digest(expected)) throw new ConditionalWriteConflict();
       const owned = live?.annotations?.[operationAnnotation] === entry.id;
-      if (owned) {
+      if (expected === "absent" && !entry.created && live)
+        // The create response was lost, so identity cannot be established: object content alone
+        // never proves it, because a replacement can carry the same markers and spec. Keep the
+        // operation pending for explicit reapproval instead of adopting the live UID.
+        throw new ConditionalWriteConflict();
+      if (entry.created) {
+        // Reconcile the ambiguous create against the recorded create response, not object content.
+        if (!owned || !matchesPolicy || live.uid !== entry.created.uid || live.resourceVersion !== entry.created.resourceVersion ||
+            live.annotations?.[planAnnotation] !== planDigest ||
+            Object.entries(change.object.metadata.labels ?? {}).some(([label, value]) => live.labels?.[label] !== value))
+          throw new ConditionalWriteConflict();
+        revision = { uid: live.uid, resourceVersion: live.resourceVersion };
+      } else if (owned) {
         if (!matchesPolicy || live.annotations?.[planAnnotation] !== planDigest ||
             Object.entries(change.object.metadata.labels ?? {}).some(([key, value]) => live.labels?.[key] !== value) ||
             (expected !== "absent" && (live.uid !== expected.uid || live.resourceVersion === expected.resourceVersion)))
@@ -82,6 +100,9 @@ export async function installNetworkPolicies(input: ReturnType<typeof planTarget
             (expected !== "absent" && (uid !== expected.uid || resourceVersion === expected.resourceVersion)))
           throw new Error("Installer did not confirm the conditional NetworkPolicy write");
         revision = { uid, resourceVersion };
+        if (expected === "absent")
+          // Record the persisted create response before final confirmation.
+          await installer.journal.record(planDigest, ref, revision, entry.id);
       }
       await installer.journal.save(planDigest, ref, revision, entry.id);
     }
