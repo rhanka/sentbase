@@ -39,6 +39,12 @@ try {
   text = readFileSync('BRANCH.md', 'utf8');
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;
+  // A push to the default branch after a merge diffs main against itself: no changed path and no BRANCH.md.
+  // There is nothing to scope, so the check passes. Any changed path without a declared scope still fails.
+  if (files.length === 0) {
+    console.log(`scope-check: no changed path in ${range}; nothing to check`);
+    process.exit(0);
+  }
   text = lastDeclaredScope();
 }
 const parsed = parseBranchMd(text);
