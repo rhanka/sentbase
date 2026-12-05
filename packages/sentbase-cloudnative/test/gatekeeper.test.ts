@@ -850,13 +850,22 @@ it("fences workload admission between the final pod check and policy deletion", 
           matchConstraints: {
             namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
             resourceRules: [
-              { apiGroups: [""], resources: ["pods", "replicationcontrollers"], operations: ["CREATE"] },
+              { apiGroups: [""], resources: ["replicationcontrollers"], operations: ["CREATE"] },
+              { apiGroups: [""], resources: ["pods", "pods/status"], operations: ["CREATE", "UPDATE"] },
               { apiGroups: ["batch"], resources: ["jobs", "cronjobs"], operations: ["CREATE"] },
               { apiGroups: ["apps"], resources: ["deployments", "statefulsets", "replicasets", "daemonsets"], operations: ["CREATE"] },
               { apiGroups: ["postgresql.cnpg.io"], resources: ["clusters"], operations: ["CREATE"] },
             ],
           },
-          validations: [{ expression: "false" }],
+          validations: [
+            { expression: "false", message: "Workload admission is frozen during teardown" },
+            {
+              // REST PATCH arrives as UPDATE; only a label change on an existing pod is refused.
+              expression:
+                "request.operation != 'CREATE' && has(object.metadata.labels) == has(oldObject.metadata.labels) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)",
+              message: "Pod labels are frozen during teardown",
+            },
+          ],
         },
       });
       expect(binding).toMatchObject({ kind: "ValidatingAdmissionPolicyBinding",
@@ -882,6 +891,41 @@ it("fences workload admission between the final pod check and policy deletion", 
   const lastPolicy = remove.mock.calls.filter(([target]) => target.ref.kind === "NetworkPolicy").length - 1;
   const lastDelete = deleting.mock.invocationCallOrder[lastPolicy]!;
   expect(order(fence.unfence)).toBeGreaterThan(lastDelete);
+});
+
+it("keeps the admission fence installed until every policy deletion is confirmed", async () => {
+  const { context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  const plan = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects],
+    policyInstallation, drillEvidenceHash: "a".repeat(64) });
+  const execution = { ...context, planDigest: plan.planDigest };
+  // The second policy reports a pending deletion after the first one is already gone.
+  let pending = true;
+  const deleteWith = (target: ConditionalObjectDelete) => remove(target);
+  const deleting = vi.fn(async (target: ConditionalObjectDelete): Promise<WriteResult> => {
+    const policies = remove.mock.calls.filter(([removed]) => removed.ref.kind === "NetworkPolicy").length;
+    if (pending && target.ref.kind === "NetworkPolicy" && policies === 1) {
+      return { uid: target.expected.uid, resourceVersion: target.expected.resourceVersion, disposition: "pending" };
+    }
+    return deleteWith(target);
+  });
+  const fence = fencePort();
+  expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: deleting, fence })).toBeUndefined();
+  // One policy is gone, so the namespace must stay fenced: isolation protection cannot be
+  // removed while part of the policy inventory is already deleted.
+  expect(remove.mock.calls.filter(([removed]) => removed.ref.kind === "NetworkPolicy")).toHaveLength(1);
+  expect(fence.fence).toHaveBeenCalledTimes(1);
+  expect(fence.unfence).not.toHaveBeenCalled();
+  pending = false;
+  const receipt = await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: deleting, fence });
+  expect(receipt).toBeDefined();
+  expect(fence.unfence).toHaveBeenCalledTimes(1);
 });
 
 it("keeps every policy when no admission fence port is supplied", async () => {

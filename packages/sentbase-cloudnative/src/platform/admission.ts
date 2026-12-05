@@ -387,6 +387,9 @@ export function renderTeardownFence(namespace: string, planDigest: string) {
   const creates = (apiGroup: string, resources: string[]) => ({
     apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const],
   });
+  const updates = (apiGroup: string, resources: string[]) => ({
+    apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const, "UPDATE" as const],
+  });
   return { apiVersion: "v1", kind: "List" as const, items: [
     {
       apiVersion,
@@ -397,13 +400,24 @@ export function renderTeardownFence(namespace: string, planDigest: string) {
         matchConstraints: {
           namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
           resourceRules: [
-            creates("", ["pods", "replicationcontrollers"]),
+            creates("", ["replicationcontrollers"]),
+            // Pod UPDATE covers relabeling an existing pod into the retiring selector; REST
+            // PATCH is admitted as UPDATE. The request and object are never null for it.
+            updates("", ["pods", "pods/status"]),
             creates("batch", ["jobs", "cronjobs"]),
             creates("apps", ["deployments", "statefulsets", "replicasets", "daemonsets"]),
             creates(group, ["clusters"]),
           ],
         },
-        validations: [{ expression: "false", message: "Workload admission is frozen during teardown" }],
+        validations: [
+          { expression: "false", message: "Workload admission is frozen during teardown" },
+          {
+            // Status, finalizer and sibling-cluster updates keep the labels and stay admitted.
+            expression:
+              "request.operation != 'CREATE' && has(object.metadata.labels) == has(oldObject.metadata.labels) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)",
+            message: "Pod labels are frozen during teardown",
+          },
+        ],
       },
     },
     {
