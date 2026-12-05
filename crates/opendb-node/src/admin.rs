@@ -1,6 +1,6 @@
 use crate::database::{
-    Database, ProposedRangeMerge, ProposedRangeSplit, RangeMergeProposalResult,
-    RangeSplitProposalResult,
+    ProposedRangeMerge, ProposedRangeSplit, RangeMergeProposalResult, RangeSplitProposalResult,
+    Session,
 };
 use anyhow::Context;
 use opendb_common::{OpenDbError, RangeId};
@@ -9,12 +9,13 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
 };
 
 #[derive(Clone, Debug)]
 pub struct AdminState {
-    pub database: Arc<Mutex<Database>>,
+    /// Range maintenance (split/merge) runs on a session of its own, so it
+    /// never touches a client's open transaction.
+    pub session: Arc<tokio::sync::Mutex<Session>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,8 +218,8 @@ async fn handle_split_body(state: &AdminState, body: &[u8]) -> AdminResponse {
         Ok(value) => value,
         Err(error) => return AdminResponse::bad_request(format!("invalid request body: {error}")),
     };
-    let mut database = state.database.lock().await;
-    match database.propose_range_split(request.into()).await {
+    let mut session = state.session.lock().await;
+    match session.propose_range_split(request.into()).await {
         Ok(result) => AdminResponse::ok(
             serde_json::to_string(&SplitResponse::from(result)).expect("serialize split response"),
         ),
@@ -231,8 +232,8 @@ async fn handle_merge_body(state: &AdminState, body: &[u8]) -> AdminResponse {
         Ok(value) => value,
         Err(error) => return AdminResponse::bad_request(format!("invalid request body: {error}")),
     };
-    let mut database = state.database.lock().await;
-    match database.propose_range_merge(request.into()).await {
+    let mut session = state.session.lock().await;
+    match session.propose_range_merge(request.into()).await {
         Ok(result) => AdminResponse::ok(
             serde_json::to_string(&MergeResponse::from(result)).expect("serialize merge response"),
         ),
@@ -365,23 +366,23 @@ mod tests {
     use opendb_consensus::root_range::RootRange;
     use opendb_sql::parser::parse;
 
-    async fn open_database_with_table() -> (tempfile::TempDir, Arc<Mutex<Database>>) {
+    async fn open_database_with_table() -> (tempfile::TempDir, Arc<tokio::sync::Mutex<Session>>) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut database = Database::open_with_root_range(root_range)
+        let mut session = Session::open_with_root_range(root_range)
             .await
-            .expect("open database");
-        database
+            .expect("open session");
+        session
             .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
             .await
             .expect("create");
-        (temp_dir, Arc::new(Mutex::new(database)))
+        (temp_dir, Arc::new(tokio::sync::Mutex::new(session)))
     }
 
     #[tokio::test]
     async fn split_endpoint_returns_202_with_allocated_ids() {
-        let (_temp, database) = open_database_with_table().await;
-        let state = AdminState { database };
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
         let body = br#"{"sourceRangeId":1,"splitKey":"accounts/5"}"#;
 
         let response = handle_split_body(&state, body).await;
@@ -395,8 +396,8 @@ mod tests {
 
     #[tokio::test]
     async fn split_endpoint_returns_400_for_invalid_boundary() {
-        let (_temp, database) = open_database_with_table().await;
-        let state = AdminState { database };
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
         let body = br#"{"sourceRangeId":404,"splitKey":"accounts/5"}"#;
 
         let response = handle_split_body(&state, body).await;
@@ -408,8 +409,8 @@ mod tests {
 
     #[tokio::test]
     async fn split_endpoint_rejects_unknown_field() {
-        let (_temp, database) = open_database_with_table().await;
-        let state = AdminState { database };
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
         let body = br#"{"sourceRangeId":1,"splitKey":"accounts/5","unexpected":true}"#;
 
         let response = handle_split_body(&state, body).await;
@@ -419,8 +420,8 @@ mod tests {
 
     #[tokio::test]
     async fn merge_endpoint_round_trip() {
-        let (_temp, database) = open_database_with_table().await;
-        let state = AdminState { database };
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
         let split_body = br#"{"sourceRangeId":1,"splitKey":"accounts/5"}"#;
         let split = handle_split_body(&state, split_body).await;
         assert_eq!(split.status_code, 202);
@@ -436,8 +437,8 @@ mod tests {
 
     #[tokio::test]
     async fn merge_endpoint_rejects_inactive_source() {
-        let (_temp, database) = open_database_with_table().await;
-        let state = AdminState { database };
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
         let body = br#"{"sourceRangeIds":[99,100]}"#;
 
         let response = handle_merge_body(&state, body).await;
