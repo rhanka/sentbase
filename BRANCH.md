@@ -56,9 +56,9 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] GREEN: VAP/binding fence denying pod-producing creates in the teardown scope; fail closed without a fence port; receipt requires confirmed fence removal.
   - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 5 — SB-CNPG-10 (P2) Pending create identity**
-  - [ ] RED: a lost create response plus a same-name replacement with matching markers and spec is refused and stays pending; explicit reapproval adopts a verified UID.
-  - [ ] GREEN: journal records the persisted create response before final confirmation; ambiguous creates never adopt a replacement UID.
-  - [ ] Lot gate: scoped `make vitest`.
+  - [x] RED: a lost create response plus a same-name replacement with matching markers and spec is refused and stays pending; explicit reapproval adopts a verified UID.
+  - [x] GREEN: journal records the persisted create response before final confirmation; ambiguous creates never adopt a replacement UID.
+  - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 6 — SB-CNPG-11 (P2) Recovery drill selector isolation**
   - [ ] RED: two recoveries in one scratch namespace select only their own drill pods.
   - [ ] GREEN: mandatory recovery identity label in the drill selector, pod template, policy selectors, and cleanup receipt.
