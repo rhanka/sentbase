@@ -41,8 +41,11 @@ pub struct RangeMergeProposalResult {
     pub tx_id: u64,
 }
 
-#[derive(Debug)]
-pub struct Database {
+/// Durable state shared by every session attached to the same node: the root
+/// range (WAL + consensus), the Phase E.2 commit worker and the optional raft
+/// peer server. Cheap to clone — every clone drives the same storage.
+#[derive(Clone, Debug)]
+pub struct SharedDatabase {
     root_range: Arc<RootRange>,
     /// Phase E.2 (2026-05-24) — funnel all autocommit / batch writes
     /// through a single tokio task that drains the queue, validates,
@@ -50,32 +53,18 @@ pub struct Database {
     /// `root_range.apply_committed*` directly only for the raft path
     /// (which has its own consensus serialization).
     commit_worker: CommitWorker,
+    peer_server: Option<Arc<RootRangePeerServer>>,
+}
+
+#[derive(Debug)]
+pub struct Database {
+    shared: SharedDatabase,
     engine: SqlEngine,
     range_catalog: RangeCatalog,
     last_replayed_wal_len: u64,
     #[cfg(test)]
     refresh_engine_from_wal_replay_count: usize,
-    peer_server: Option<Arc<RootRangePeerServer>>,
     recovery_status: DatabaseRecoveryStatus,
-    /// Sprint 17: open-transaction state. `None` = autocommit (each write
-    /// hits storage immediately, legacy behavior). `Some(...)` = in a
-    /// transaction; writes apply to the engine in-memory but are deferred
-    /// from the storage WAL until COMMIT (or discarded on ROLLBACK).
-    transaction: Option<TransactionBuffer>,
-}
-
-/// Sprint 17: per-Database in-memory transaction buffer. Currently shared
-/// across all sessions because `Database` is wrapped in `Arc<Mutex<...>>` at
-/// the pgwire boundary; concurrent BEGIN from a second session is rejected.
-#[derive(Debug)]
-struct TransactionBuffer {
-    /// Engine state captured at BEGIN — used to undo in-memory mutations on
-    /// ROLLBACK.
-    engine_snapshot: SqlEngine,
-    /// CommitRecords produced by writes during the transaction. They are
-    /// applied to the engine immediately (so subsequent SELECTs see them)
-    /// but only flushed to `root_range` on COMMIT.
-    pending_records: Vec<CommitRecord>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,59 +110,67 @@ impl RangeCatalogStatusSnapshot {
     }
 }
 
-impl Database {
+impl SharedDatabase {
+    /// Opens the durable state once per node. Session-scoped `Database`
+    /// instances then reuse it through `Database::attach`.
     pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
-        match root_range.ensure_bootstrapped().await {
-            Ok(()) => {}
-            Err(OpenDbError::NotLeader { .. }) => {}
-            Err(error) => return Err(error),
-        }
-        let (records, last_replayed_wal_len) = root_range.replay_with_wal_len().await?;
-        let recovery_status = DatabaseRecoveryStatus::from_replayed_records(&records);
-        let range_catalog = RangeCatalog::rebuild(&records)?;
-        let engine = SqlEngine::from_commits(records)?;
-        let commit_worker = CommitWorker::spawn(Arc::clone(&root_range));
-
-        Ok(Self {
-            root_range,
-            commit_worker,
-            engine,
-            range_catalog,
-            last_replayed_wal_len,
-            #[cfg(test)]
-            refresh_engine_from_wal_replay_count: 0,
-            peer_server: None,
-            recovery_status,
-            transaction: None,
-        })
+        Self::open(root_range, None).await
     }
 
     pub async fn open_with_root_range_peer_server(
         root_range: Arc<RootRange>,
         peer_server: Arc<RootRangePeerServer>,
     ) -> OpenDbResult<Self> {
+        Self::open(root_range, Some(peer_server)).await
+    }
+
+    async fn open(
+        root_range: Arc<RootRange>,
+        peer_server: Option<Arc<RootRangePeerServer>>,
+    ) -> OpenDbResult<Self> {
         match root_range.ensure_bootstrapped().await {
             Ok(()) => {}
             Err(OpenDbError::NotLeader { .. }) => {}
             Err(error) => return Err(error),
         }
-        let (records, last_replayed_wal_len) = root_range.replay_with_wal_len().await?;
-        let recovery_status = DatabaseRecoveryStatus::from_replayed_records(&records);
-        let range_catalog = RangeCatalog::rebuild(&records)?;
-        let engine = SqlEngine::from_commits(records)?;
         let commit_worker = CommitWorker::spawn(Arc::clone(&root_range));
-
         Ok(Self {
             root_range,
             commit_worker,
+            peer_server,
+        })
+    }
+
+    pub fn root_range(&self) -> &Arc<RootRange> {
+        &self.root_range
+    }
+}
+
+impl Database {
+    /// Convenience constructor for tests that drive one projection directly
+    /// instead of going through `Session`.
+    #[cfg(test)]
+    pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
+        Self::attach(SharedDatabase::open_with_root_range(root_range).await?).await
+    }
+
+    /// Builds a session-local `Database` projection (engine + range catalog)
+    /// over shared storage. The projection is rebuilt from the commit stream at
+    /// attach time; later appends are picked up by `refresh_engine_from_wal`.
+    pub async fn attach(shared: SharedDatabase) -> OpenDbResult<Self> {
+        let (records, last_replayed_wal_len) = shared.root_range.replay_with_wal_len().await?;
+        let recovery_status = DatabaseRecoveryStatus::from_replayed_records(&records);
+        let range_catalog = RangeCatalog::rebuild(&records)?;
+        let engine = SqlEngine::from_commits(records)?;
+
+        Ok(Self {
+            shared,
             engine,
             range_catalog,
             last_replayed_wal_len,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
-            peer_server: Some(peer_server),
             recovery_status,
-            transaction: None,
         })
     }
 
@@ -181,30 +178,53 @@ impl Database {
         Box::pin(self.execute_with_refresh(statement, true)).await
     }
 
+    /// Execute a statement inside an open transaction. The caller owns the
+    /// transaction buffer, so the engine refresh is skipped: replaying the WAL
+    /// would discard the in-memory mutations this transaction has not flushed
+    /// yet. Returns the commit records produced (empty for reads), which the
+    /// caller keeps until COMMIT.
+    pub async fn execute_in_transaction(
+        &mut self,
+        statement: Statement,
+    ) -> OpenDbResult<(QueryResult, Vec<CommitRecord>)> {
+        let mut records = Vec::new();
+        let result =
+            Box::pin(self.execute_with_refresh_and_sink(statement, false, true, &mut records))
+                .await?;
+        Ok((result, records))
+    }
+
     async fn execute_with_refresh(
         &mut self,
         statement: Statement,
         refresh_before_execute: bool,
     ) -> OpenDbResult<QueryResult> {
-        // Sprint 17: explicit transaction control statements drive
-        // `self.transaction` directly; they never flow through
-        // `engine.prepare()` which would otherwise return a Command tag and
-        // ignore the buffer.
-        match &statement {
-            Statement::Begin => return self.begin_transaction(),
-            Statement::Commit => return self.commit_transaction().await,
-            Statement::Rollback => return self.rollback_transaction(),
-            _ => {}
-        }
+        let mut records = Vec::new();
+        Box::pin(self.execute_with_refresh_and_sink(
+            statement,
+            refresh_before_execute,
+            false,
+            &mut records,
+        ))
+        .await
+    }
+
+    async fn execute_with_refresh_and_sink(
+        &mut self,
+        statement: Statement,
+        refresh_before_execute: bool,
+        buffered: bool,
+        produced_records: &mut Vec<CommitRecord>,
+    ) -> OpenDbResult<QueryResult> {
         // Records may arrive on this replica via OpenRaft replication
         // (`apply_to_state_machine` → `root_range.apply_committed`) without
         // ever going through `Database::execute`. Refresh the SQL engine from
         // the canonical commit stream before every query so that the engine
         // never lags behind the WAL — required for a follower that just won an
         // election to be able to read records the previous leader committed.
-        // Skip the refresh while a transaction is open; otherwise we would
-        // overwrite the in-memory engine and discard pending writes.
-        if refresh_before_execute && self.transaction.is_none() {
+        // B.4: sessions with an open transaction call
+        // `execute_in_transaction`, which never refreshes.
+        if refresh_before_execute {
             self.refresh_engine_from_wal().await?;
         }
 
@@ -221,7 +241,7 @@ impl Database {
             // none) and removes the per-row fsync/lock/validate cost that
             // the 2026-05-21 timing breakdown showed dominating the seed.
             let try_batch_fast_path = !swallow_duplicate
-                && self.transaction.is_none()
+                && !buffered
                 && inner.len() >= 2
                 && inner.iter().all(|s| matches!(s, Statement::Insert { .. }));
             if try_batch_fast_path {
@@ -252,13 +272,20 @@ impl Database {
                 // can coalesce with whatever other autocommit clients
                 // pushed in parallel — the worker drains its queue and
                 // fsyncs once per round across all senders.
-                self.last_replayed_wal_len = self.commit_worker.commit(records).await?;
+                self.last_replayed_wal_len = self.shared.commit_worker.commit(records).await?;
                 return Ok(QueryResult::Command {
                     tag: "DO".to_owned(),
                 });
             }
             for inner_statement in inner {
-                match Box::pin(self.execute_with_refresh(inner_statement, false)).await {
+                match Box::pin(self.execute_with_refresh_and_sink(
+                    inner_statement,
+                    false,
+                    buffered,
+                    produced_records,
+                ))
+                .await
+                {
                     Ok(_) => {}
                     Err(error) => {
                         if swallow_duplicate
@@ -292,22 +319,8 @@ impl Database {
             } => {
                 self.ensure_leader_for_client_query().await?;
                 record.range_id = self.resolve_route(&route)?;
-                // Sprint 17: defer the storage submit while a transaction is
-                // open. The record is already validated by the engine's
-                // `prepare` (which cloned + applied the projection); we
-                // commit it in-memory now so subsequent reads in the tx
-                // observe it, and stash the record for COMMIT to flush.
-                if let Some(buffer) = self.transaction.as_mut() {
-                    self.engine.apply_committed(record.clone())?;
-                    buffer.pending_records.push(record);
-                } else {
-                    // Phase E.2 (2026-05-24): autocommit single-row
-                    // writes go through the commit worker so they can
-                    // batch with concurrent clients into one fsync.
-                    self.last_replayed_wal_len =
-                        self.commit_worker.commit(vec![record.clone()]).await?;
-                    self.engine.apply_committed(record)?;
-                }
+                let record = self.apply_write(record, buffered).await?;
+                produced_records.push(record);
                 if let Some(rows) = returning_result {
                     Ok(rows)
                 } else {
@@ -317,67 +330,26 @@ impl Database {
         }
     }
 
-    /// Sprint 17: open a transaction. Errors if one is already open (we don't
-    /// support nested transactions yet — Drizzle uses savepoints for nesting).
-    fn begin_transaction(&mut self) -> OpenDbResult<QueryResult> {
-        if self.transaction.is_some() {
-            return Err(OpenDbError::Sql(
-                "BEGIN: a transaction is already open".to_owned(),
-            ));
+    /// Applies a prepared write record.
+    ///
+    /// Autocommit (`buffered == false`) sends it through the Phase E.2 commit
+    /// worker so it can coalesce with concurrent clients into one fsync. A
+    /// transaction (`buffered == true`) only applies it in memory and hands it
+    /// back: the caller keeps it until COMMIT, and COMMIT assigns its tx id.
+    async fn apply_write(
+        &mut self,
+        record: CommitRecord,
+        buffered: bool,
+    ) -> OpenDbResult<CommitRecord> {
+        if !buffered {
+            self.last_replayed_wal_len = self
+                .shared
+                .commit_worker
+                .commit(vec![record.clone()])
+                .await?;
         }
-        self.transaction = Some(TransactionBuffer {
-            engine_snapshot: self.engine.clone(),
-            pending_records: Vec::new(),
-        });
-        Ok(QueryResult::Command {
-            tag: "BEGIN".to_owned(),
-        })
-    }
-
-    /// Sprint 17: flush the buffered records to storage atomically. If any
-    /// submit fails, the engine is rolled back to the BEGIN snapshot and the
-    /// buffer is dropped — the transaction is treated as aborted.
-    async fn commit_transaction(&mut self) -> OpenDbResult<QueryResult> {
-        let Some(buffer) = self.transaction.take() else {
-            // COMMIT outside a transaction is a no-op in Postgres (with a
-            // warning); we mirror that as a successful command.
-            return Ok(QueryResult::Command {
-                tag: "COMMIT".to_owned(),
-            });
-        };
-        // Phase E.2 (2026-05-24): submit the whole txn buffer as ONE
-        // commit_worker request — it's already atomic from the client's
-        // POV and the worker batches it with whatever other autocommit
-        // clients pushed in parallel.
-        match self
-            .commit_worker
-            .commit(buffer.pending_records.clone())
-            .await
-        {
-            Ok(new_len) => {
-                self.last_replayed_wal_len = new_len;
-            }
-            Err(error) => {
-                // Restore the snapshot so the engine doesn't keep the
-                // half-committed state in memory.
-                self.engine = buffer.engine_snapshot;
-                return Err(error);
-            }
-        }
-        Ok(QueryResult::Command {
-            tag: "COMMIT".to_owned(),
-        })
-    }
-
-    /// Sprint 17: discard the buffered records and restore the engine to its
-    /// pre-BEGIN state. Pure in-memory operation (no storage round-trip).
-    fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
-        if let Some(buffer) = self.transaction.take() {
-            self.engine = buffer.engine_snapshot;
-        }
-        Ok(QueryResult::Command {
-            tag: "ROLLBACK".to_owned(),
-        })
+        self.engine.apply_committed(record.clone())?;
+        Ok(record)
     }
 
     pub async fn propose_range_split(
@@ -457,7 +429,8 @@ impl Database {
             .engine
             .build_next_record(vec![Mutation::SplitRange { split }]);
         let tx_id = record.tx_id.0;
-        self.root_range
+        self.shared
+            .root_range
             .submit(RootRangeCommand {
                 record: record.clone(),
             })
@@ -559,7 +532,8 @@ impl Database {
             .engine
             .build_next_record(vec![Mutation::MergeRanges { merge }]);
         let tx_id = record.tx_id.0;
-        self.root_range
+        self.shared
+            .root_range
             .submit(RootRangeCommand {
                 record: record.clone(),
             })
@@ -588,7 +562,7 @@ impl Database {
     /// Used before every `execute` so that records committed via OpenRaft
     /// replication (which bypass `Database::execute`) are observed on reads.
     async fn refresh_engine_from_wal(&mut self) -> OpenDbResult<()> {
-        let wal_len = self.root_range.wal_byte_len().await?;
+        let wal_len = self.shared.root_range.wal_byte_len().await?;
         if wal_len == self.last_replayed_wal_len {
             return Ok(());
         }
@@ -600,11 +574,104 @@ impl Database {
         {
             self.refresh_engine_from_wal_replay_count += 1;
         }
-        let (records, wal_len) = self.root_range.replay_with_wal_len().await?;
+        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
         self.range_catalog = RangeCatalog::rebuild(&records)?;
         self.engine = SqlEngine::from_commits(records)?;
         self.last_replayed_wal_len = wal_len;
         Ok(())
+    }
+
+    /// Engine state captured at BEGIN so a ROLLBACK (or a failed COMMIT) can
+    /// undo the transaction's in-memory mutations.
+    fn engine_snapshot(&self) -> SqlEngine {
+        self.engine.clone()
+    }
+
+    fn restore_engine(&mut self, snapshot: SqlEngine) {
+        self.engine = snapshot;
+    }
+
+    /// Brings the session projection up to date with the durable commit stream
+    /// without dropping the mutations an open transaction already made in
+    /// memory. Called at the first statement of a transaction, so it observes
+    /// what sibling sessions committed in the meantime — the isolation the
+    /// shared buffer gave before, without sharing anything.
+    ///
+    /// `snapshot` is the projection at BEGIN; the records it holds past the
+    /// replayed stream are this transaction's own mutations, and they are
+    /// re-applied in order on top of the fresh state.
+    async fn merge_transaction_snapshot(&mut self, snapshot: SqlEngine) -> OpenDbResult<()> {
+        let (mut records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        let replayed = records.len();
+        if snapshot.commits().len() > replayed {
+            records.extend(snapshot.commits()[replayed..].iter().cloned());
+        }
+        self.range_catalog = RangeCatalog::rebuild(&records)?;
+        self.engine = SqlEngine::from_commits(records)?;
+        self.last_replayed_wal_len = wal_len;
+        Ok(())
+    }
+
+    /// Rebuilds the projection from the durable commit stream after COMMIT.
+    /// The transaction's own records were renumbered from the stream, so the
+    /// session projection has to catch up with what it actually wrote.
+    async fn adopt_durable_commit_stream(&mut self) -> OpenDbResult<()> {
+        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        self.range_catalog = RangeCatalog::rebuild(&records)?;
+        self.engine = SqlEngine::from_commits(records)?;
+        self.last_replayed_wal_len = wal_len;
+        Ok(())
+    }
+
+    /// Flushes records accumulated by an open transaction as ONE commit-worker
+    /// request: already atomic from the client's point of view, and the worker
+    /// batches it with whatever concurrent clients pushed in parallel.
+    ///
+    /// Tx ids are assigned here, at COMMIT, from the durable commit stream
+    /// rather than at prepare time, so two sessions committing concurrently can
+    /// never reuse an id the other one just took. When a sibling session wins
+    /// the race the worker rejects the batch; the ids are then re-derived from
+    /// the widened stream and the batch retried once.
+    async fn commit_transaction_records(&mut self, records: Vec<CommitRecord>) -> OpenDbResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for attempt in 0..2 {
+            let base = self.next_transaction_id().await?;
+            let batch: Vec<CommitRecord> = records
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(offset, record)| renumber(record, base + 1 + offset as u64))
+                .collect();
+            match self.shared.commit_worker.commit(batch).await {
+                Ok(wal_len) => {
+                    self.last_replayed_wal_len = wal_len;
+                    self.recovery_status = self.compute_recovery_status().await?;
+                    return Ok(());
+                }
+                Err(error) if attempt == 0 => {
+                    tracing::debug!(
+                        ?error,
+                        "retrying transaction commit from the durable stream"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(OpenDbError::Storage(
+            "transaction commit did not converge on a tx id".to_owned(),
+        ))
+    }
+
+    /// Last tx id in the durable commit stream — the single allocator every
+    /// session on this node shares.
+    async fn next_transaction_id(&self) -> OpenDbResult<u64> {
+        let (records, _) = self.shared.root_range.replay_with_wal_len().await?;
+        Ok(records
+            .last()
+            .map(|record| record.tx_id.0)
+            .unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -618,35 +685,216 @@ impl Database {
     }
 
     async fn ensure_leader_for_client_query(&self) -> OpenDbResult<()> {
-        match &self.peer_server {
+        match &self.shared.peer_server {
             Some(peer_server) => peer_server.ensure_leader().await,
-            None => self.root_range.ensure_client_query_leader().await,
+            None => self.shared.root_range.ensure_client_query_leader().await,
         }
-    }
-
-    pub fn recovery_status(&self) -> &DatabaseRecoveryStatus {
-        &self.recovery_status
     }
 
     /// Re-reads the canonical commit stream and returns a fresh recovery status
     /// snapshot. Use this instead of `recovery_status()` when you need the live
     /// state: the cached value only reflects what the WAL looked like at open.
     pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
-        let records = self.root_range.replay().await?;
-        Ok(DatabaseRecoveryStatus::from_replayed_records(&records))
+        DatabaseRecoveryStatus::compute(self.shared.root_range()).await
+    }
+}
+
+/// Overrides a prepared record's tx id and timestamp with the pair assigned at
+/// COMMIT time. Everything else (range, actor, mutations) is kept as prepared.
+fn renumber(record: CommitRecord, tx_id: u64) -> CommitRecord {
+    CommitRecord {
+        tx_id: opendb_common::TransactionId(tx_id),
+        ts: opendb_common::LogicalTimestamp(tx_id),
+        ..record
+    }
+}
+
+/// B.4 (ODB-TXN-03) — one client session: its own `Database` projection over
+/// the shared durable state, plus the open-transaction state that used to live
+/// in the per-`Database` `transaction` field.
+///
+/// Every pgwire connection owns exactly one `Session`, so concurrent sessions
+/// no longer share BEGIN/COMMIT state. Isolation is unchanged (no MVCC):
+/// uncommitted writes stay in this session's engine projection and reach the
+/// WAL only on COMMIT.
+#[derive(Debug)]
+pub struct Session {
+    /// Bound when the session opens, not on the first statement that happens
+    /// to need storage: a session whose first command was CREATE TABLE must
+    /// still be able to COMMIT or ROLLBACK after an error path.
+    database: Option<Database>,
+    shared: SharedDatabase,
+    transaction: Option<TransactionBuffer>,
+}
+
+/// An in-memory transaction buffer owned by a single `Session`.
+#[derive(Debug)]
+struct TransactionBuffer {
+    /// Engine projection captured at BEGIN, consumed by the first statement of
+    /// the transaction to resync with the durable commit stream.
+    engine_snapshot: Option<SqlEngine>,
+    /// Projection to restore on ROLLBACK or on a failed COMMIT.
+    opener_engine: SqlEngine,
+    /// CommitRecords produced by writes during the transaction. They are
+    /// applied to the engine immediately (so subsequent SELECTs see them)
+    /// but only flushed to `root_range` on COMMIT.
+    pending_records: Vec<CommitRecord>,
+}
+
+impl Session {
+    pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
+        Ok(Self {
+            database: Some(Database::attach(shared.clone()).await?),
+            shared,
+            transaction: None,
+        })
     }
 
-    /// Re-runs `ensure_bootstrapped` against the underlying root range.
-    /// Used by the bootstrap retry loop in `main`: the first attempt at
-    /// open time can race with OpenRaft leader election and silently return
-    /// `NotLeader`. The retry loop keeps trying until the WAL has the root
-    /// descriptor.
+    /// Opens a session on a root range it bootstraps itself. Callers that
+    /// already hold a `SharedDatabase` (every listener in `main`) use `open`
+    /// instead so the durable state is opened once per node.
+    #[cfg(test)]
+    pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
+        Self::open(SharedDatabase::open_with_root_range(root_range).await?).await
+    }
+
+    /// The session projection, opened on demand when there was nothing to
+    /// attach to at open time (a fresh data dir has no WAL to replay).
+    async fn database(&mut self) -> OpenDbResult<&mut Database> {
+        if self.database.is_none() {
+            self.database = Some(Database::attach(self.shared.clone()).await?);
+        }
+        self.database
+            .as_mut()
+            .ok_or_else(|| OpenDbError::Storage("session has no database projection".to_owned()))
+    }
+
+    pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        match &statement {
+            Statement::Begin => return self.begin_transaction().await,
+            Statement::Commit => return self.commit_transaction().await,
+            Statement::Rollback => return self.rollback_transaction().await,
+            _ => {}
+        }
+        if self.transaction.is_none() {
+            return self.database().await?.execute(statement).await;
+        }
+        // One refresh per transaction, at its first statement: replay the
+        // commit stream so mutations a sibling session committed between BEGIN
+        // and now are visible, with this transaction's own mutations still on
+        // top of them.
+        if let Some(buffer) = self.transaction.as_mut()
+            && let Some(snapshot) = buffer.engine_snapshot.take()
+        {
+            self.database()
+                .await?
+                .merge_transaction_snapshot(snapshot)
+                .await?;
+        }
+        let (result, mut records) = self
+            .database()
+            .await?
+            .execute_in_transaction(statement)
+            .await?;
+        if let Some(buffer) = self.transaction.as_mut() {
+            buffer.pending_records.append(&mut records);
+        }
+        Ok(result)
+    }
+
+    pub async fn propose_range_split(
+        &mut self,
+        request: ProposedRangeSplit,
+    ) -> OpenDbResult<RangeSplitProposalResult> {
+        self.database().await?.propose_range_split(request).await
+    }
+
+    pub async fn propose_range_merge(
+        &mut self,
+        request: ProposedRangeMerge,
+    ) -> OpenDbResult<RangeMergeProposalResult> {
+        self.database().await?.propose_range_merge(request).await
+    }
+
+    pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
+        DatabaseRecoveryStatus::compute(self.shared.root_range()).await
+    }
+
     pub async fn ensure_root_range_bootstrapped(&self) -> OpenDbResult<()> {
-        self.root_range.ensure_bootstrapped().await
+        self.shared.root_range().ensure_bootstrapped().await
+    }
+
+    /// Opens a transaction on this session. Errors if it already has one open
+    /// (no nested transactions yet — Drizzle uses savepoints for nesting).
+    async fn begin_transaction(&mut self) -> OpenDbResult<QueryResult> {
+        if self.transaction.is_some() {
+            return Err(OpenDbError::Sql(
+                "BEGIN: a transaction is already open".to_owned(),
+            ));
+        }
+        let engine_snapshot = self.database().await?.engine_snapshot();
+        self.transaction = Some(TransactionBuffer {
+            opener_engine: engine_snapshot.clone(),
+            engine_snapshot: Some(engine_snapshot),
+            pending_records: Vec::new(),
+        });
+        Ok(QueryResult::Command {
+            tag: "BEGIN".to_owned(),
+        })
+    }
+
+    /// Flushes the buffered records to storage atomically. If the submit
+    /// fails, the engine returns to the BEGIN snapshot and the buffer is
+    /// dropped — the transaction is treated as aborted.
+    async fn commit_transaction(&mut self) -> OpenDbResult<QueryResult> {
+        let Some(buffer) = self.transaction.take() else {
+            // COMMIT outside a transaction is a no-op in Postgres (with a
+            // warning); we mirror that as a successful command.
+            return Ok(QueryResult::Command {
+                tag: "COMMIT".to_owned(),
+            });
+        };
+        let TransactionBuffer {
+            opener_engine,
+            pending_records,
+            ..
+        } = buffer;
+        let database = self.database().await?;
+        match database.commit_transaction_records(pending_records).await {
+            Ok(()) => {
+                database.adopt_durable_commit_stream().await?;
+                Ok(QueryResult::Command {
+                    tag: "COMMIT".to_owned(),
+                })
+            }
+            Err(error) => {
+                database.restore_engine(opener_engine);
+                Err(error)
+            }
+        }
+    }
+
+    /// Discards the buffered records and restores the engine to its pre-BEGIN
+    /// state. Pure in-memory operation (no storage round-trip).
+    async fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
+        if let Some(buffer) = self.transaction.take()
+            && let Some(database) = self.database.as_mut()
+        {
+            database.restore_engine(buffer.opener_engine);
+        }
+        Ok(QueryResult::Command {
+            tag: "ROLLBACK".to_owned(),
+        })
     }
 }
 
 impl DatabaseRecoveryStatus {
+    /// Reports the live durable state without holding a session projection.
+    async fn compute(root_range: &RootRange) -> OpenDbResult<Self> {
+        let (records, _) = root_range.replay_with_wal_len().await?;
+        Ok(Self::from_replayed_records(&records))
+    }
+
     fn from_replayed_records(records: &[CommitRecord]) -> Self {
         Self {
             root_descriptor_known: records.first().is_some_and(CommitRecord::is_root_bootstrap),
@@ -732,8 +980,11 @@ mod tests {
             .expect("open database");
 
         assert_eq!(
-            database.recovery_status(),
-            &super::DatabaseRecoveryStatus {
+            database
+                .compute_recovery_status()
+                .await
+                .expect("compute recovery status"),
+            super::DatabaseRecoveryStatus {
                 root_descriptor_known: true,
                 wal_replay_completed: true,
                 last_replayed_tx_id: Some(0),
@@ -754,19 +1005,16 @@ mod tests {
         let mut database = Database::open_with_root_range(RootRange::new(temp_dir.path()))
             .await
             .expect("open database");
-        let open_time_status = database.recovery_status().clone();
+        let open_time_status = database
+            .compute_recovery_status()
+            .await
+            .expect("open-time recovery status");
         assert_eq!(open_time_status.last_replayed_tx_id, Some(0));
 
         database
             .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY)").expect("parse"))
             .await
             .expect("create table");
-
-        let cached = database.recovery_status();
-        assert_eq!(
-            cached, &open_time_status,
-            "cached recovery_status() must keep the open-time snapshot"
-        );
 
         let live = database
             .compute_recovery_status()
@@ -794,12 +1042,16 @@ mod tests {
         let reopened = Database::open_with_root_range(RootRange::new(temp_dir.path()))
             .await
             .expect("reopen database");
+        let status = reopened
+            .compute_recovery_status()
+            .await
+            .expect("compute recovery status");
 
-        assert_eq!(reopened.recovery_status().last_replayed_tx_id, Some(1));
-        assert_eq!(reopened.recovery_status().last_replayed_ts, Some(1));
-        assert!(reopened.recovery_status().root_descriptor_known);
-        assert!(reopened.recovery_status().wal_replay_completed);
-        assert!(reopened.recovery_status().archive_metadata_replayed);
+        assert_eq!(status.last_replayed_tx_id, Some(1));
+        assert_eq!(status.last_replayed_ts, Some(1));
+        assert!(status.root_descriptor_known);
+        assert!(status.wal_replay_completed);
+        assert!(status.archive_metadata_replayed);
     }
 
     #[tokio::test]
@@ -813,8 +1065,11 @@ mod tests {
             .await
             .expect("open database");
         assert_eq!(
-            database.recovery_status(),
-            &super::DatabaseRecoveryStatus {
+            database
+                .compute_recovery_status()
+                .await
+                .expect("compute recovery status"),
+            super::DatabaseRecoveryStatus {
                 root_descriptor_known: false,
                 wal_replay_completed: true,
                 last_replayed_tx_id: None,
@@ -1142,5 +1397,353 @@ mod tests {
                 leader_addr: Some(addr),
             }) if addr == "opendb-0.opendb-peer:7000"
         ));
+    }
+}
+
+/// B.4 (ODB-TXN-03) — per-session transaction buffer.
+///
+/// Top risk recorded in `docs/roadmap/phase-b-sequencing-2026.md`: the pgwire
+/// connection-task refactor leaks transaction state or breaks BEGIN/COMMIT
+/// semantics under concurrent sessions. These tests pin that behaviour.
+///
+/// A pgwire connection is modelled by one `Session`: it owns the open
+/// transaction buffer for the lifetime of the connection.
+#[cfg(test)]
+mod session_txn {
+    use super::{OpenDbError, SharedDatabase};
+    use crate::database::Session;
+    use opendb_consensus::root_range::RootRange;
+    use opendb_sql::{
+        ast::{QueryResult, Statement},
+        parser::parse,
+    };
+    use opendb_storage::commit_stream::Value;
+    use std::sync::Arc;
+
+    fn statement(sql: &str) -> Statement {
+        parse(sql).expect("parse")
+    }
+
+    async fn open_session(root_range: &Arc<RootRange>) -> Session {
+        Session::open(
+            SharedDatabase::open_with_root_range(Arc::clone(root_range))
+                .await
+                .expect("open shared database"),
+        )
+        .await
+        .expect("open session")
+    }
+
+    fn command(tag: &str) -> QueryResult {
+        QueryResult::Command {
+            tag: tag.to_owned(),
+        }
+    }
+
+    fn rows_of(result: QueryResult) -> Vec<Vec<Value>> {
+        match result {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_sessions_keep_independent_transaction_state() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let mut first = open_session(&root_range).await;
+        let mut second = open_session(&root_range).await;
+
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        assert_eq!(
+            first
+                .execute(statement("BEGIN"))
+                .await
+                .expect("first begin"),
+            command("BEGIN")
+        );
+        // The second session must be able to open its own transaction while the
+        // first one is still open. Today this fails with "a transaction is
+        // already open" because the buffer is shared at the Database level.
+        assert_eq!(
+            second
+                .execute(statement("BEGIN"))
+                .await
+                .expect("second begin while first transaction is open"),
+            command("BEGIN")
+        );
+
+        first
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("first insert");
+        second
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("second insert");
+
+        // Uncommitted rows stay invisible to the other session.
+        assert_eq!(
+            rows_of(
+                second
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("second read of first's uncommitted row")
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+
+        assert_eq!(
+            second
+                .execute(statement("ROLLBACK"))
+                .await
+                .expect("rollback"),
+            command("ROLLBACK")
+        );
+        assert_eq!(
+            first.execute(statement("COMMIT")).await.expect("commit"),
+            command("COMMIT")
+        );
+
+        let mut observer = open_session(&root_range).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("read committed row")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts WHERE id = 2"))
+                    .await
+                    .expect("read rolled back row")
+            ),
+            Vec::<Vec<Value>>::new(),
+            "ROLLBACK in the second session must not persist its row"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_transactions_commit_and_rollback_independently() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let mut first = open_session(&root_range).await;
+        let mut second = open_session(&root_range).await;
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        first
+            .execute(statement("BEGIN"))
+            .await
+            .expect("first begin");
+        second
+            .execute(statement("BEGIN"))
+            .await
+            .expect("second begin");
+        first
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("first insert");
+        second
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("second insert");
+
+        first
+            .execute(statement("COMMIT"))
+            .await
+            .expect("first commit");
+        second
+            .execute(statement("ROLLBACK"))
+            .await
+            .expect("second rollback");
+
+        // Each session is back to autocommit once its transaction ended.
+        second
+            .execute(statement("INSERT INTO accounts VALUES (3, 'Linus')"))
+            .await
+            .expect("autocommit insert after rollback");
+
+        let mut observer = open_session(&root_range).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read all rows")
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                vec![Value::Int64(3), Value::Text("Linus".to_owned())],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_mid_transaction_discards_its_buffer() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let mut setup = open_session(&root_range).await;
+        setup
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        let mut abandoned = open_session(&root_range).await;
+        abandoned.execute(statement("BEGIN")).await.expect("begin");
+        abandoned
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+        drop(abandoned);
+
+        // A fresh session sees no row and can open a transaction of its own.
+        let mut observer = open_session(&root_range).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read after abandoned transaction")
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+        observer.execute(statement("BEGIN")).await.expect("begin");
+        observer
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("insert");
+        observer.execute(statement("COMMIT")).await.expect("commit");
+
+        let mut reopened = open_session(&root_range).await;
+        assert_eq!(
+            rows_of(
+                reopened
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read committed rows")
+            ),
+            vec![vec![Value::Int64(2), Value::Text("Grace".to_owned())]]
+        );
+    }
+
+    #[tokio::test]
+    async fn error_inside_a_transaction_keeps_the_session_usable() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let mut session = open_session(&root_range).await;
+        session
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+        session.execute(statement("BEGIN")).await.expect("begin");
+        session
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+
+        let duplicated = session
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada again')"))
+            .await;
+        assert!(
+            matches!(duplicated, Err(OpenDbError::InvalidInput(_))),
+            "conflicting primary key must be rejected, got {duplicated:?}"
+        );
+
+        // The rejected statement did not cost the open transaction.
+        session
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("insert after rejected statement");
+        assert_eq!(
+            session.execute(statement("COMMIT")).await.expect("commit"),
+            command("COMMIT")
+        );
+
+        let mut observer = open_session(&root_range).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read committed rows")
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                vec![Value::Int64(2), Value::Text("Grace".to_owned())],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn uncommitted_rows_are_invisible_to_other_sessions() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let mut writer = open_session(&root_range).await;
+        let mut reader = open_session(&root_range).await;
+        writer
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        writer.execute(statement("BEGIN")).await.expect("begin");
+        writer
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+
+        // The writer sees its own uncommitted row (current isolation semantics).
+        assert_eq!(
+            rows_of(
+                writer
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("writer read")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+        // The reader does not, and neither does it inherit the writer's buffer.
+        assert_eq!(
+            rows_of(
+                reader
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("reader read")
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_eq!(
+            reader
+                .execute(statement("COMMIT"))
+                .await
+                .expect("noop commit"),
+            command("COMMIT"),
+            "COMMIT outside a transaction stays a successful no-op"
+        );
+
+        writer
+            .execute(statement("ROLLBACK"))
+            .await
+            .expect("rollback");
     }
 }
