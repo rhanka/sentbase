@@ -55,3 +55,11 @@ Close the two vulnerabilities reported by `make cargo-audit` (Track SB-CNPG-13):
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Report to `tmp/packets/rustsec-report.md`; PR body = this `BRANCH.md`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## RUSTSEC-2026-0600 closure (kube 1 -> 5.2)
+- Workspace: `kube` 1 -> 5 (kube-client 5.2.0), `k8s-openapi` 0.25 -> 0.29, `schemars` 0.8 -> 1 (1.2.1), `chrono` gains the `serde`
+  feature (previously enabled transitively by k8s-openapi 0.25). `crates/opendb-operator/src/main.rs`: one-line adaptation.
+- Gates: `make build`, `make test` (330 passed), `make lint`, `make cargo-audit` (0 vulnerabilities, 8 allowed warnings).
+- New crate licences: MIT and/or Apache-2.0, Unlicense OR MIT (jiff, walkdir, same-file), `(Apache-2.0 OR MIT) AND BSD-3-Clause`
+  (encoding_rs), Zlib (foldhash 0.2.0; 0.1.5 already on main) and CDLA-Permissive-2.0 (webpki-root-certs).
+- Owner decision 2026-12-05: D-A amended to admit Zlib and CDLA-Permissive-2.0.
