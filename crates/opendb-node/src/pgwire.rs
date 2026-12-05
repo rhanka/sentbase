@@ -1,4 +1,4 @@
-use crate::database::Database;
+use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
 use opendb_sql::{ast::QueryResult, parser::parse};
@@ -7,7 +7,6 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -30,17 +29,29 @@ const SSL_REQUEST_CODE: i32 = 80877103;
 const PROTOCOL_VERSION_3: i32 = 196608;
 const MAX_FRAME_LEN: usize = 1024 * 1024;
 
-pub async fn serve(addr: SocketAddr, database: Arc<Mutex<Database>>) -> anyhow::Result<()> {
+/// Serves the pgwire protocol. Each accepted connection owns one `Session`, so
+/// BEGIN/COMMIT/ROLLBACK state is per connection and concurrent sessions never
+/// share a transaction buffer (B.4). Only session creation is serialized, on
+/// the node-wide database bootstrap handle.
+pub async fn serve(addr: SocketAddr, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind pgwire listener on {addr}"))?;
     tracing::info!(%addr, "pgwire listener ready");
+    serve_on(listener, shared).await
+}
+
+/// Accepts connections on an already-bound listener. Lets tests drive the wire
+/// protocol on an ephemeral port instead of racing a fixed one.
+pub async fn serve_on(listener: TcpListener, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
+    let addr = listener.local_addr().context("read pgwire listener addr")?;
+    tracing::info!(%addr, "pgwire listener ready");
 
     loop {
         let (stream, peer) = listener.accept().await.context("accept pgwire client")?;
-        let database = Arc::clone(&database);
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, database).await {
+            if let Err(error) = handle_connection(stream, shared).await {
                 tracing::debug!(%peer, %error, "pgwire connection closed");
             }
         });
@@ -49,7 +60,7 @@ pub async fn serve(addr: SocketAddr, database: Arc<Mutex<Database>>) -> anyhow::
 
 async fn handle_connection(
     mut stream: TcpStream,
-    database: Arc<Mutex<Database>>,
+    shared: Arc<SharedDatabase>,
 ) -> anyhow::Result<()> {
     stream
         .set_nodelay(true)
@@ -69,6 +80,9 @@ async fn handle_connection(
 
     write_startup_ok(&mut stream).await?;
 
+    // One session per connection: the transaction buffer lives and dies with
+    // this connection loop.
+    let mut database = Session::open((*shared).clone()).await?;
     let mut session = ExtendedSession::default();
     loop {
         let Some((tag, payload)) = read_tagged_frame(&mut stream).await? else {
@@ -78,12 +92,12 @@ async fn handle_connection(
         match tag {
             b'Q' => {
                 let sql = cstring_payload(&payload)?;
-                execute_simple_query(&mut stream, &database, sql).await?;
+                execute_simple_query(&mut stream, &mut database, sql).await?;
             }
             b'P' => handle_parse(&mut stream, &mut session, &payload).await?,
             b'B' => handle_bind(&mut stream, &mut session, &payload).await?,
             b'D' => handle_describe(&mut stream, &session, &payload).await?,
-            b'E' => handle_execute(&mut stream, &database, &session, &payload).await?,
+            b'E' => handle_execute(&mut stream, &mut database, &session, &payload).await?,
             b'C' => handle_close(&mut stream, &mut session, &payload).await?,
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
@@ -187,7 +201,7 @@ async fn handle_describe(
 
 async fn handle_execute(
     stream: &mut TcpStream,
-    database: &Arc<Mutex<Database>>,
+    database: &mut Session,
     session: &ExtendedSession,
     payload: &[u8],
 ) -> anyhow::Result<()> {
@@ -223,14 +237,11 @@ async fn handle_close(
 
 async fn execute_extended_query(
     stream: &mut TcpStream,
-    database: &Arc<Mutex<Database>>,
+    database: &mut Session,
     sql: &str,
 ) -> anyhow::Result<()> {
     let result = match parse(sql) {
-        Ok(statement) => {
-            let mut database = database.lock().await;
-            database.execute(statement).await
-        }
+        Ok(statement) => database.execute(statement).await,
         Err(error) => Err(error),
     };
 
@@ -373,14 +384,11 @@ fn read_i32_at(payload: &[u8], cursor: &mut usize) -> anyhow::Result<i32> {
 
 async fn execute_simple_query(
     stream: &mut TcpStream,
-    database: &Arc<Mutex<Database>>,
+    database: &mut Session,
     sql: &str,
 ) -> anyhow::Result<()> {
     let result = match parse(sql) {
-        Ok(statement) => {
-            let mut database = database.lock().await;
-            database.execute(statement).await
-        }
+        Ok(statement) => database.execute(statement).await,
         Err(error) => Err(error),
     };
 
@@ -692,6 +700,80 @@ async fn write_query_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::SharedDatabase;
+    use opendb_consensus::root_range::RootRange;
+
+    /// Opens one client connection and completes the startup handshake, the
+    /// way the node does before it runs the session loop.
+    async fn connect(addr: SocketAddr) -> (TcpStream, ExtendedSession) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect pgwire");
+        stream.set_nodelay(true).expect("disable Nagle");
+        // StartupMessage: length then protocol version, then the terminator.
+        let mut startup = PROTOCOL_VERSION_3.to_be_bytes().to_vec();
+        startup.extend_from_slice(&0_i32.to_be_bytes());
+        let mut frame = ((startup.len() + 4) as i32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&startup);
+        stream.write_all(&frame).await.expect("write startup");
+        read_startup_ready(&mut stream)
+            .await
+            .expect("read startup");
+        (stream, ExtendedSession::default())
+    }
+
+    /// Consumes AuthenticationOk, the ParameterStatus pairs and ReadyForQuery.
+    async fn read_startup_ready(stream: &mut TcpStream) -> anyhow::Result<()> {
+        loop {
+            let Some((tag, _payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed during startup");
+            };
+            if tag == b'Z' {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Sends one simple query and consumes its response up to ReadyForQuery.
+    /// Returns the number of DataRow messages, plus the SQLSTATE when the
+    /// server rejected the statement.
+    async fn query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(usize, Option<String>)> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let mut frame = vec![b'Q'];
+        frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
+
+        let mut error = None;
+        let mut rows = 0usize;
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading {sql}");
+            };
+            match tag {
+                b'E' => error = Some(error_message_code(&payload)),
+                b'D' => rows += 1,
+                b'Z' => return Ok((rows, error)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Extracts the SQLSTATE from an ErrorResponse. The payload is a sequence
+    /// of `code\0value\0` pairs terminated by an empty field.
+    fn error_message_code(payload: &[u8]) -> String {
+        let mut cursor = 0usize;
+        while let Ok(field) = read_cstring_from(payload, &mut cursor) {
+            if field.is_empty() {
+                break;
+            }
+            if field == "C"
+                && let Ok(value) = read_cstring_from(payload, &mut cursor)
+            {
+                return value.to_owned();
+            }
+        }
+        String::from("unknown")
+    }
 
     #[test]
     fn rejects_malformed_frame_lengths() {
@@ -733,6 +815,175 @@ mod tests {
         assert_eq!(
             sqlstate(&OpenDbError::Sql("bad query".to_string())),
             "42601"
+        );
+    }
+
+    /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
+    /// transaction state across sessions. Two real connections open their
+    /// transactions concurrently and only the committed row survives.
+    #[tokio::test]
+    async fn concurrent_connections_keep_independent_transactions() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut first, _first_state) = connect(addr).await;
+        let (mut second, _second_state) = connect(addr).await;
+
+        assert_eq!(
+            query(&mut first, "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
+                .await
+                .expect("create table"),
+            (0, None)
+        );
+
+        assert_eq!(
+            query(&mut first, "BEGIN").await.expect("first begin"),
+            (0, None),
+            "the first connection must be able to open a transaction"
+        );
+        assert_eq!(
+            query(&mut second, "BEGIN").await.expect("second begin"),
+            (0, None),
+            "a second connection must not see the first one's open transaction \
+             (pre-B.4 this failed with 42601 'a transaction is already open')"
+        );
+
+        assert_eq!(
+            query(&mut first, "INSERT INTO accounts VALUES (1, 'Ada')")
+                .await
+                .expect("first insert"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut second, "INSERT INTO accounts VALUES (2, 'Grace')")
+                .await
+                .expect("second insert"),
+            (0, None)
+        );
+
+        // The second connection rolls back while the first one is still open:
+        // its own buffered row goes away and the first one's transaction is
+        // left untouched.
+        assert_eq!(
+            query(&mut second, "ROLLBACK").await.expect("rollback"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut first, "COMMIT").await.expect("first commit"),
+            (0, None),
+            "ROLLBACK on another connection must not abort this transaction"
+        );
+
+        let (mut observer, _observer_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM accounts WHERE id = 2")
+                .await
+                .expect("read rolled back row"),
+            (0, None),
+            "the rolled-back row must not be visible"
+        );
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM accounts WHERE id = 1")
+                .await
+                .expect("read committed row"),
+            (1, None),
+            "the committed row must be visible"
+        );
+        assert_eq!(
+            query(&mut observer, "BEGIN").await.expect("observer begin"),
+            (0, None),
+            "a fresh connection opens its own transaction"
+        );
+    }
+
+    /// A connection that disappears mid-transaction must not leave its buffer
+    /// behind: the next connection starts with no open transaction at all.
+    #[tokio::test]
+    async fn dropped_connection_mid_transaction_does_not_leak_state() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut setup, _setup_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut setup, "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
+                .await
+                .expect("create table"),
+            (0, None)
+        );
+
+        let (mut abandoned, _abandoned_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut abandoned, "BEGIN").await.expect("begin"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut abandoned, "INSERT INTO accounts VALUES (1, 'Ada')")
+                .await
+                .expect("insert"),
+            (0, None)
+        );
+        drop(abandoned);
+
+        let (mut observer, _observer_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut observer, "BEGIN").await.expect("observer begin"),
+            (0, None),
+            "the abandoned connection's buffer must not survive it"
+        );
+        assert_eq!(
+            query(&mut observer, "INSERT INTO accounts VALUES (2, 'Grace')")
+                .await
+                .expect("observer insert"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut observer, "COMMIT").await.expect("observer commit"),
+            (0, None)
+        );
+
+        let (mut reader, _reader_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut reader, "SELECT * FROM accounts WHERE id = 1")
+                .await
+                .expect("read abandoned row"),
+            (0, None),
+            "the abandoned transaction's row must never reach storage"
+        );
+        assert_eq!(
+            query(&mut reader, "SELECT * FROM accounts WHERE id = 2")
+                .await
+                .expect("read committed row"),
+            (1, None)
         );
     }
 }
