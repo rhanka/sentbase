@@ -406,7 +406,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        pod.metadata.deletion_timestamp = Some(Time(k8s_openapi::chrono::Utc::now()));
+        pod.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
 
         assert_eq!(observed_open_db_pod_from_kube(&pod), None);
     }
