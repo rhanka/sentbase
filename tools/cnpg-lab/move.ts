@@ -17,10 +17,10 @@ import {
   type ExtensionAcl,
 } from "@sentropic/sentbase-cloudnative/tenant";
 import { guardKubeTarget, guardKubectlCommand } from "@sentropic/sentbase-cloudnative/platform";
-import { atomic, config, context, dir, fail, hash, run, server } from "./common.js";
+import { atomic, config, context, dir, exclusiveLock, fail, hash, runScoped, server } from "./common.js";
 import { namespace, sites, sqlHost, reader, type Endpoint, type Kube } from "./move-endpoints.js";
 import type { WithClient } from "./move-fixtures.js";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -45,7 +45,7 @@ export interface ClientSession {
 export function scopedMoveKube(kubeconfig: string): Kube {
   return (...args) => {
     guardKubectlCommand(args);
-    return run("kubectl", ["--kubeconfig", kubeconfig, "--context", context, "-n", namespace, ...args], { KUBECONFIG: kubeconfig });
+    return runScoped("kubectl", ["--kubeconfig", kubeconfig, "--context", context, "-n", namespace, ...args], { KUBECONFIG: kubeconfig });
   };
 }
 export function movePodSession(kube: Kube, pod: string): ClientSession {
@@ -416,23 +416,30 @@ export async function runScopedTenantMove(args: string[]) {
   if (args.length !== 4 || !operation || !tenantOperations.some(verb => verb === operation) ||
       !scenario || !Object.hasOwn(moveScenarios, scenario) || flag !== "--sessions" || !manifest)
     throw Error("Expected precheck, drain, transfer or postcheck, a move scenario and --sessions <path>");
-  const sessions: ApprovedMoveSession[] = JSON.parse(await readFile(manifest, "utf8"));
   const [from, to] = moveScenarios[scenario as keyof typeof moveScenarios];
-  const tenant = new TenantMove(async (role, action, endpoints) => {
-    const session = sessions.find(entry => entry.role === role && endpoints.length === 1 &&
-      isDeepStrictEqual(entry.endpoint, endpoints[0]));
-    if (!session || !/^move-client-[a-z0-9-]+$/.test(session.pod) || resolve(session.kubeconfig) === config)
-      throw Error("Expected an approved pod session for the requested move login and endpoint");
-    const kubeconfig = await realpath(session.kubeconfig);
-    if (kubeconfig !== session.kubeconfig) throw Error("Expected an explicit scoped kubeconfig path");
-    const raw = await readFile(kubeconfig, "utf8");
-    guardKubeTarget({ kubeconfig, context, expectedServerFingerprint: hash(server) }, raw);
-    const user = parse(raw).users[0].user;
-    if (Object.keys(user).length !== 1 || typeof user.token !== "string" || !user.token)
-      throw Error("Expected a token-only move kubeconfig");
-    return action(movePodSession(scopedMoveKube(kubeconfig), session.pod));
-  });
-  await runTenantMove(tenant, operation, from, to);
+  // The standalone CLI holds a per-route lock with its own identity, distinct from the
+  // conductor's lab lock, so a second direct invocation is refused before it reads the
+  // approved sessions, the route or any pod file.
+  await exclusiveLock("sentbase-cnpg-move-" + from.owner, async () => {
+    const sessions: ApprovedMoveSession[] = JSON.parse(await readFile(manifest, "utf8"));
+    // Artifacts (route, restore journal, dump work) stay beside the approved manifest in the
+    // tenant's private directory, never in the installer's lab directory.
+    const tenant = new TenantMove(async (role, action, endpoints) => {
+      const session = sessions.find(entry => entry.role === role && endpoints.length === 1 &&
+        isDeepStrictEqual(entry.endpoint, endpoints[0]));
+      if (!session || !/^move-client-[a-z0-9-]+$/.test(session.pod) || resolve(session.kubeconfig) === config)
+        throw Error("Expected an approved pod session for the requested move login and endpoint");
+      const kubeconfig = await realpath(session.kubeconfig);
+      if (kubeconfig !== session.kubeconfig) throw Error("Expected an explicit scoped kubeconfig path");
+      const raw = await readFile(kubeconfig, "utf8");
+      guardKubeTarget({ kubeconfig, context, expectedServerFingerprint: hash(server) }, raw);
+      const user = parse(raw).users[0].user;
+      if (Object.keys(user).length !== 1 || typeof user.token !== "string" || !user.token)
+        throw Error("Expected a token-only move kubeconfig");
+      return action(movePodSession(scopedMoveKube(kubeconfig), session.pod));
+    }, dirname(manifest));
+    await runTenantMove(tenant, operation, from, to);
+  }, "Another CNPG lab move is running");
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   runScopedTenantMove(process.argv.slice(2)).catch(fail);

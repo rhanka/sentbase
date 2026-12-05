@@ -4,8 +4,9 @@ import type {
   ConditionalObjectDelete, KubeReadPort, KubeWritePort, Operation, ProjectedResourceRef, ScopedCallerContext, WriteResult,
 } from "../contracts/ports.js";
 import { matchesPolicyInventory, policyPodLabels, type InstalledPolicy } from "./isolation.js";
+import { renderTeardownFence } from "./admission.js";
 import { lifecyclePlanDigest, type LifecyclePlan } from "./lifecycle.js";
-import { renderTeardownJobGrant } from "./rbac.js";
+import { renderTeardownJobGrant, teardownGrantName } from "./rbac.js";
 
 export interface PolicyCleanup {
   planDigest: string;
@@ -19,12 +20,24 @@ export function isTeardown(action: string) {
 type Deletion = ConditionalObjectDelete & { ref: ProjectedResourceRef };
 type TeardownContext = ScopedCallerContext & Operation;
 type JobGrant = ReturnType<typeof renderTeardownJobGrant>;
+type TeardownFence = ReturnType<typeof renderTeardownFence>;
 export interface TeardownJobPort extends Pick<KubeWritePort, "delete"> {
-  // Run Job deletes as this cleanup identity. The host manages RBAC with its trusted installer.
+  // Run Job deletes as this cleanup identity. The host manages RBAC with its trusted installer
+  // and must bound this identity's credential lifetime to the grant's recorded expiry, e.g. a
+  // TokenRequest duration, independently of the installer process.
   actor: string;
   grant(grant: JobGrant): Promise<void>;
   // Delete the binding first and tolerate absent objects, including after partial grant creation.
   revoke(grant: JobGrant): Promise<void>;
+}
+export interface TeardownFencePort {
+  // Install the admission fence before producers are drained, before the final quiescence check,
+  // and keep it until policy deletion is confirmed. Resolving without active enforcement is a
+  // contract violation: implementations must confirm the rendered policy denies a dry-run
+  // probe before they resolve. A cleanup without a fence port fails closed and keeps the policies.
+  fence(fence: TeardownFence): Promise<void>;
+  // Remove the fence after confirmed policy deletion; tolerate absent objects.
+  unfence(fence: TeardownFence): Promise<void>;
 }
 
 export function approvedTeardown(plan: LifecyclePlan, context: TeardownContext) {
@@ -98,42 +111,84 @@ export async function teardownDelete(target: Deletion, kubeRead: KubeReadPort, w
   return writer.delete(target);
 }
 
+// Upper bound for the transient Job DELETE grant. The host must refuse a worker credential
+// that would outlive the recorded expiry.
+export const teardownGrantLifetimeMs = 15 * 60_000;
+
 // Run with the trusted installer. A receipt acknowledges confirmed absence of
 // every approved policy. A replacement or revision conflict requires replanning.
 export async function cleanupNetworkPolicies(input: LifecyclePlan, context: TeardownContext, kubeRead: KubeReadPort,
-  writer: Pick<KubeWritePort, "delete"> & { jobs?: TeardownJobPort }): Promise<PolicyCleanup | undefined> {
+  writer: Pick<KubeWritePort, "delete"> & { jobs?: TeardownJobPort; fence?: TeardownFencePort }): Promise<PolicyCleanup | undefined> {
   const plan = structuredClone(input);
   const teardown = approvedTeardown(plan, structuredClone(context));
   if (!teardown) throw new Error("Expected an approved teardown plan");
-  const jobs = [];
+  const approvedJobs = teardown.targets.filter(({ ref }) => ref.kind === "Job").map(({ ref }) => ref.name);
+  const retirement = { namespace: teardown.cluster.namespace, name: teardown.cluster.name };
+  // A plan with approved Jobs requires the grant port: its transient grant must be
+  // reconciled and revoked even when no Job is live anymore. A replanned teardown of the
+  // same cluster approves no Job but must still revoke the grant its predecessor left.
+  if (approvedJobs.length && !writer.jobs) return;
+  const grantName = teardownGrantName(retirement);
+  const record = {
+    planDigest: plan.planDigest,
+    expiresAt: new Date(Date.now() + teardownGrantLifetimeMs).toISOString(),
+  };
+  // Revoke a grant any interrupted run left behind before granting anew, including when the
+  // Job is already gone and including a grant granted under an earlier plan of this cluster;
+  // a receipt requires confirmed revocation. The grant rules name only Jobs this plan
+  // approves, so a reconciliation revoke for a job-less plan authorizes nothing.
+  if (writer.jobs)
+    await writer.jobs.revoke(renderTeardownJobGrant(grantName, retirement, writer.jobs.actor,
+      approvedJobs.length ? approvedJobs : [teardown.cluster.name + "-reconcile"], record));
+  // Named distinctly so the Job port stays addressable in the drain block below.
+  const drainTargets = [];
   for (const target of teardown.targets) {
-    if (target.ref.kind === "Job" && await kubeRead.observe(target.ref)) jobs.push(target);
+    if (target.ref.kind === "Job" && await kubeRead.observe(target.ref)) drainTargets.push(target);
     else if (["Cluster", "Backup", "ScheduledBackup"].includes(target.ref.kind) && await kubeRead.observe(target.ref)) return;
   }
-  if (jobs.length) {
-    // Matching controllers must be retired by their authorized owners before draining child Jobs.
-    if (!writer.jobs || !await controllersQuiescent(kubeRead, teardown)) return;
-    const grant = renderTeardownJobGrant("sentbase-teardown-" + randomUUID(), teardown.cluster.namespace,
-      writer.jobs.actor, jobs.map(({ ref }) => ref.name));
-    try {
-      await writer.jobs.grant(grant);
-      for (const job of jobs)
-        if ((await teardownDelete(job, kubeRead, writer.jobs)).disposition === "pending") return;
-    } finally {
-      await writer.jobs.revoke(grant);
+  // Freeze workload admission before producers are drained so no new workload can appear
+  // between the final pod list and the policy deletions, and keep it installed across the
+  // whole sequence. Without a fence port the cleanup fails closed.
+  if (!writer.fence) return;
+  const fence = renderTeardownFence(retirement, plan.planDigest);
+  await writer.fence.fence(fence);
+  // Once the first policy is deleted the namespace is partially unprotected: the fence is
+  // retained until every policy is confirmed absent, including across a retry that finishes
+  // the removal.
+  let policyDeleteStarted = false;
+  try {
+    if (drainTargets.length) {
+      // Matching controllers must be retired by their authorized owners before draining child Jobs.
+      if (!await controllersQuiescent(kubeRead, teardown)) return;
+      const grant = renderTeardownJobGrant(grantName, retirement,
+        writer.jobs!.actor, drainTargets.map(({ ref }) => ref.name), record);
+      try {
+        await writer.jobs!.grant(grant);
+        for (const job of drainTargets)
+          if ((await teardownDelete(job, kubeRead, writer.jobs!)).disposition === "pending") return;
+      } finally {
+        await writer.jobs!.revoke(grant);
+      }
     }
-  }
-  if (!await teardownQuiescent(kubeRead, teardown)) return;
-  for (const policy of teardown.policies) {
-    const live = await kubeRead.observe(policy.ref);
-    if (live && digest(policyPodLabels(live.networkPolicySpec) ?? null) !== digest(policy.podLabels))
-      throw new ConditionalWriteConflict();
-  }
-  for (const policy of teardown.policies) {
     if (!await teardownQuiescent(kubeRead, teardown)) return;
-    const result = await teardownDelete(policy, kubeRead, writer);
-    if (result.disposition === "pending" || await kubeRead.observe(policy.ref)) return;
+    // Every policy must still carry the approved selector before the fence is relied on.
+    for (const policy of teardown.policies) {
+      const live = await kubeRead.observe(policy.ref);
+      if (live && digest(policyPodLabels(live.networkPolicySpec) ?? null) !== digest(policy.podLabels))
+        throw new ConditionalWriteConflict();
+    }
+    for (const policy of teardown.policies) {
+      if (!await teardownQuiescent(kubeRead, teardown)) return;
+      policyDeleteStarted = true;
+      const result = await teardownDelete(policy, kubeRead, writer);
+      if (result.disposition === "pending" || await kubeRead.observe(policy.ref)) return;
+    }
+    // A receipt requires confirmed fence removal after the last policy deletion.
+    await writer.fence.unfence(fence);
+    return { planDigest: plan.planDigest, inventoryDigest: digest(teardown.policies) };
+  } finally {
+    // A cleanup that never deleted a policy leaves every isolation control in place, so its
+    // fence is released. A partial deletion keeps the fence for the retry that completes it.
+    if (!policyDeleteStarted) await writer.fence.unfence(fence);
   }
-  return { planDigest: plan.planDigest, inventoryDigest: digest(teardown.policies) };
 }
-import { randomUUID } from "node:crypto";

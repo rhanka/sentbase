@@ -1,3 +1,4 @@
+import { digest, isDigest } from "../contracts/outcome.js";
 import { dnsLabel } from "../contracts/request.js";
 import { approvedJobDigests, renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
@@ -371,4 +372,69 @@ export function renderAdmission(config: AdmissionConfig) {
     }
   }
   return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, ...jobs, ...parameters] };
+}
+
+// Teardown admission fence: deny every pod-producing create in the retiring namespace and every
+// pod relabel into the retiring selector for the lifetime of one approved teardown. The fence is
+// keyed to the retiring cluster, so a replanning after an interrupted run removes the fence its
+// predecessor left behind, and no two concurrent teardowns of one cluster share a fence.
+export function teardownFenceName(retiring: { namespace: string; name: string }) {
+  if (!dnsLabel.test(retiring.namespace) || !dnsLabel.test(retiring.name))
+    throw new Error("Expected the retiring cluster identity");
+  return "sentbase-teardown-fence-" + digest(retiring).slice(0, 39);
+}
+export function renderTeardownFence(retiring: { namespace: string; name: string }, planDigest: string) {
+  const { namespace } = retiring;
+  if (!dnsLabel.test(namespace)) throw new Error("Expected a DNS-label teardown namespace");
+  if (!isDigest(planDigest)) throw new Error("Expected the approved teardown plan digest");
+  const name = teardownFenceName(retiring);
+  const creates = (apiGroup: string, resources: string[]) => ({
+    apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const],
+  });
+  const updates = (apiGroup: string, resources: string[]) => ({
+    apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const, "UPDATE" as const],
+  });
+  // The labels and the recorded plan let the host find a fence left by any earlier plan.
+  const metadata = {
+    name,
+    labels: { "sentbase.io/teardown-namespace": namespace, "sentbase.io/teardown-cluster": retiring.name },
+    annotations: { "sentbase.io/teardown-plan": planDigest },
+  };
+  return { apiVersion: "v1", kind: "List" as const, items: [
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicy" as const,
+      metadata,
+      spec: {
+        failurePolicy: "Fail",
+        matchConstraints: {
+          namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
+          resourceRules: [
+            creates("", ["replicationcontrollers"]),
+            // Pod UPDATE covers relabeling an existing pod into the retiring selector; REST
+            // PATCH is admitted as UPDATE. The request and object are never null for it.
+            updates("", ["pods", "pods/status"]),
+            creates("batch", ["jobs", "cronjobs"]),
+            creates("apps", ["deployments", "statefulsets", "replicasets", "daemonsets"]),
+            creates(group, ["clusters"]),
+          ],
+        },
+        validations: [
+          { expression: "false", message: "Workload admission is frozen during teardown" },
+          {
+            // Status, finalizer and sibling-cluster updates keep the labels and stay admitted.
+            expression:
+              "request.operation != 'CREATE' && has(object.metadata.labels) == has(oldObject.metadata.labels) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)",
+            message: "Pod labels are frozen during teardown",
+          },
+        ],
+      },
+    },
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicyBinding" as const,
+      metadata,
+      spec: { policyName: name, validationActions: ["Deny", "Audit"] },
+    },
+  ] } as const;
 }
