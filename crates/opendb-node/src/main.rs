@@ -7,11 +7,10 @@ mod pgwire;
 use anyhow::Context;
 use clap::Parser;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 use crate::admin::AdminState;
 use crate::config::NodeConfig;
-use crate::database::{Database, DatabaseRecoveryStatus};
+use crate::database::{DatabaseRecoveryStatus, Session, SharedDatabase};
 use crate::health::HealthState;
 use opendb_common::OpenDbError;
 use opendb_consensus::root_range::{RootRange, RootRangePeerServer};
@@ -29,8 +28,17 @@ async fn main() -> anyhow::Result<()> {
     let (root_range, peer_server) = open_root_range(&config).await?;
     let peer_server = peer_server.map(Arc::new);
     let opened_database = open_database(root_range, peer_server.clone(), &config).await?;
-    health_state.set_recovery_status(opened_database.recovery_status().clone().into());
-    let database = Arc::new(Mutex::new(opened_database));
+    // B.4: durable state is node-wide; every pgwire connection and the admin
+    // listener open their own session over it, so no client transaction state
+    // is shared.
+    health_state.set_recovery_status(
+        Session::open(opened_database.clone())
+            .await?
+            .compute_recovery_status()
+            .await?
+            .into(),
+    );
+    let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
         pgwire_addr = %config.pgwire_addr,
@@ -42,11 +50,13 @@ async fn main() -> anyhow::Result<()> {
         "starting opendb node"
     );
     let admin_state = AdminState {
-        database: Arc::clone(&database),
+        session: Arc::new(tokio::sync::Mutex::new(
+            Session::open((*shared).clone()).await?,
+        )),
     };
 
     let recovery_refresh = maintain_recovery_status(
-        Arc::clone(&database),
+        Arc::clone(&shared),
         health_state.clone(),
         std::time::Duration::from_secs(1),
     );
@@ -58,11 +68,11 @@ async fn main() -> anyhow::Result<()> {
             health_state.clone(),
         );
         let bootstrap_retry =
-            maintain_root_range_bootstrap(Arc::clone(&database), std::time::Duration::from_secs(1));
+            maintain_root_range_bootstrap(Arc::clone(&shared), std::time::Duration::from_secs(1));
         tokio::try_join!(
             health::serve(config.health_addr, health_state),
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, database),
+            pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
             readiness,
             recovery_refresh,
             bootstrap_retry,
@@ -77,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::try_join!(
             health::serve(config.health_addr, health_state),
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, database),
+            pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
             recovery_refresh,
         )?;
     }
@@ -95,36 +105,33 @@ async fn main() -> anyhow::Result<()> {
 /// the leader eventually succeeds and the bootstrap is replicated to followers
 /// via Raft.
 async fn maintain_root_range_bootstrap(
-    database: Arc<Mutex<Database>>,
+    shared: Arc<SharedDatabase>,
     retry_interval: std::time::Duration,
 ) -> anyhow::Result<()> {
     let mut interval = tokio::time::interval(retry_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
+    let session = Session::open((*shared).clone())
+        .await
+        .context("open bootstrap retry session")?;
     loop {
         interval.tick().await;
-        let snapshot = {
-            let db = database.lock().await;
-            db.compute_recovery_status().await
-        };
+        let snapshot = session.compute_recovery_status().await;
         match snapshot {
             Ok(status) if status.root_descriptor_known => return Ok(()),
-            Ok(_) => {
-                let db = database.lock().await;
-                match db.ensure_root_range_bootstrapped().await {
-                    Ok(()) => {
-                        tracing::info!("root range bootstrap committed via consensus");
-                    }
-                    Err(OpenDbError::NotLeader { .. }) => {
-                        // expected on followers; the leader will succeed and
-                        // we'll see root_descriptor_known become true on the
-                        // next tick once Raft replicates the bootstrap entry.
-                    }
-                    Err(error) => {
-                        tracing::warn!(?error, "ensure_root_range_bootstrapped failed");
-                    }
+            Ok(_) => match session.ensure_root_range_bootstrapped().await {
+                Ok(()) => {
+                    tracing::info!("root range bootstrap committed via consensus");
                 }
-            }
+                Err(OpenDbError::NotLeader { .. }) => {
+                    // expected on followers; the leader will succeed and
+                    // we'll see root_descriptor_known become true on the
+                    // next tick once Raft replicates the bootstrap entry.
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "ensure_root_range_bootstrapped failed");
+                }
+            },
             Err(error) => {
                 tracing::warn!(
                     ?error,
@@ -136,7 +143,7 @@ async fn maintain_root_range_bootstrap(
 }
 
 async fn maintain_recovery_status(
-    database: Arc<Mutex<Database>>,
+    shared: Arc<SharedDatabase>,
     health_state: HealthState,
     refresh_interval: std::time::Duration,
 ) -> anyhow::Result<()> {
@@ -144,12 +151,12 @@ async fn maintain_recovery_status(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate tick; the open-time status is already published in main.
     interval.tick().await;
+    let session = Session::open((*shared).clone())
+        .await
+        .context("open recovery status session")?;
     loop {
         interval.tick().await;
-        let snapshot = {
-            let db = database.lock().await;
-            db.compute_recovery_status().await
-        };
+        let snapshot = session.compute_recovery_status().await;
         match snapshot {
             Ok(status) => health_state.set_recovery_status(status.into()),
             Err(error) => {
@@ -203,12 +210,14 @@ async fn open_database(
     root_range: Arc<RootRange>,
     peer_server: Option<Arc<RootRangePeerServer>>,
     config: &NodeConfig,
-) -> anyhow::Result<Database> {
+) -> anyhow::Result<SharedDatabase> {
     match peer_server {
-        Some(peer_server) => Database::open_with_root_range_peer_server(root_range, peer_server)
-            .await
-            .with_context(|| format!("open database at {}", config.data_dir.display())),
-        None => Database::open_with_root_range(root_range)
+        Some(peer_server) => {
+            SharedDatabase::open_with_root_range_peer_server(root_range, peer_server)
+                .await
+                .with_context(|| format!("open database at {}", config.data_dir.display()))
+        }
+        None => SharedDatabase::open_with_root_range(root_range)
             .await
             .with_context(|| format!("open database at {}", config.data_dir.display())),
     }
