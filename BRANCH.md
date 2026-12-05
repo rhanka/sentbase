@@ -46,10 +46,10 @@ Close the two vulnerabilities reported by `make cargo-audit` (Track SB-CNPG-13):
   - [ ] Fix crates/opendb-operator (CustomResource derive, JsonSchema) for the new majors.
   - [ ] Record the licence of every new or bumped crate (MIT, Apache-2.0, BSD, ISC, CC0 or PostgreSQL License only).
   - [ ] Lot gate: `make build` + `make test` + `make lint`.
-- [ ] **Lot 2 — RUSTSEC-2026-0235 (rkyv)**
-  - [ ] Bump rust_decimal (or its rkyv feature) to a version depending on a fixed rkyv (>=0.8.17), or disable the rkyv feature if unused.
-  - [ ] Record the licence of every new or bumped crate.
-  - [ ] Lot gate: `make build` + `make test`.
+- [x] **Lot 2 — RUSTSEC-2026-0235 (rkyv)**
+  - [x] Bump rust_decimal 1.41.0 → 1.43.0 (lockfile only): rkyv 0.7.46 and its subtree leave `Cargo.lock`, so no locked crate matches RUSTSEC-2026-0235 anymore.
+  - [x] Licences of new/bumped crates: rust_decimal 1.43.0 (MIT); new transitive rand 0.9.5, rand_chacha 0.9.0, rand_core 0.9.5 (MIT OR Apache-2.0).
+  - [ ] Lot gate: `make build` (green after the bump) + `make test` on the final tree (run with the Lot 1 gates; the lockfile carries both lots).
 - [ ] **Lot 3 — Final validation**
   - [ ] `make cargo-audit` reports 0 vulnerabilities (list remaining unmaintained/unsound warnings).
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
