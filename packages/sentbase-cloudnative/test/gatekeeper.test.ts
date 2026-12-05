@@ -1021,7 +1021,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
   expect(recovery.cluster.spec).not.toHaveProperty("plugins");
   expect(recovery.networkPolicy.spec.ingress).toHaveLength(2);
   expect(recovery.networkPolicy.spec.ingress[1]).toEqual({
-    from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } } }],
+    from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill", "sentbase.io/recovery": "geo-pitr-01" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
   const egressRecovery = planRecovery({
@@ -1042,7 +1042,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     kind: "NetworkPolicy",
     metadata: { name: "geo-pitr-03-drill-egress", namespace: "geo-scratch" },
     spec: {
-      podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill" } },
+      podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill", "sentbase.io/recovery": "geo-pitr-03" } },
       policyTypes: ["Egress"],
     },
   });
@@ -1059,7 +1059,7 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
     egress,
   });
   expect(customDrill.networkPolicy.spec.ingress[1]).toEqual({
-    from: [{ podSelector: { matchLabels: { "job-name": "extract-single-db" } } }],
+    from: [{ podSelector: { matchLabels: { "job-name": "extract-single-db", "sentbase.io/recovery": "geo-pitr-02" } } }],
     ports: [{ protocol: "TCP", port: 5432 }],
   });
   for (const invalid of [
@@ -1085,6 +1085,45 @@ it("plans PITR recovery to an isolated scratch namespace with a separate read-on
       }),
     ).toThrow(/PITR/);
   }
+});
+
+it("isolates concurrent recovery drill selectors within one scratch namespace", () => {
+  const { plan } = memoryKube();
+  const sourcePolicy = policy().namespacePolicy;
+  const scratch = {
+    namespace: "geo-scratch",
+    maxStorage: "16Gi",
+    maxInstances: 1,
+    requirePhysicalBackup: false,
+    credentialSecret: "restore-auth",
+    recovery: { store: "geo-store", prefix: sourcePolicy.assignedBackupPrefix! },
+  };
+  const base = {
+    source: plan.target,
+    sourcePolicy,
+    scratch,
+    targetTime: "2026-11-28T20:52:57.377790Z",
+    parameterName: "sentbase-cnpg-policy",
+    egress: policy().egress,
+  };
+  const first = planRecovery({ ...base, name: "geo-pitr-01" });
+  const second = planRecovery({ ...base, name: "geo-pitr-02" });
+  // A policy selects a pod only when every matchLabel is present on the pod.
+  const selects = (matchLabels: Record<string, string>, podLabels: Record<string, string>) =>
+    Object.entries(matchLabels).every(([label, value]) => podLabels[label] === value);
+  const firstDrill = { "sentbase.io/role": "recovery-drill", "sentbase.io/recovery": "geo-pitr-01" };
+  const secondDrill = { "sentbase.io/role": "recovery-drill", "sentbase.io/recovery": "geo-pitr-02" };
+  expect(selects(first.drillEgress.spec.podSelector.matchLabels, firstDrill)).toBe(true);
+  expect(selects(first.drillEgress.spec.podSelector.matchLabels, secondDrill)).toBe(false);
+  expect(selects(second.drillEgress.spec.podSelector.matchLabels, secondDrill)).toBe(true);
+  expect(selects(second.drillEgress.spec.podSelector.matchLabels, firstDrill)).toBe(false);
+  // Both policy selectors and the cleanup receipt's recorded pod labels carry the identity.
+  expect(first.networkPolicy.spec.ingress[1]).toEqual({
+    from: [{ podSelector: { matchLabels: { "sentbase.io/role": "recovery-drill", "sentbase.io/recovery": "geo-pitr-01" } } }],
+    ports: [{ protocol: "TCP", port: 5432 }],
+  });
+  expect(policyPodLabels(first.drillEgress.spec)).toMatchObject(firstDrill);
+  expect(policyPodLabels(second.drillEgress.spec)).toMatchObject(secondDrill);
 });
 
 it("fences and unfences app and ops writer roles (including CRD-defaulted -1) and patches Cluster hibernation annotations", () => {

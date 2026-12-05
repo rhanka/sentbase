@@ -60,9 +60,9 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] GREEN: journal records the persisted create response before final confirmation; ambiguous creates never adopt a replacement UID.
   - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 6 — SB-CNPG-11 (P2) Recovery drill selector isolation**
-  - [ ] RED: two recoveries in one scratch namespace select only their own drill pods.
-  - [ ] GREEN: mandatory recovery identity label in the drill selector, pod template, policy selectors, and cleanup receipt.
-  - [ ] Lot gate: scoped `make vitest`.
+  - [x] RED: two recoveries in one scratch namespace select only their own drill pods.
+  - [x] GREEN: mandatory recovery identity label in the drill selector, pod template, policy selectors, and cleanup receipt.
+  - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 7 — Final validation**
   - [ ] `make check-ts`, `make vitest`, `make test`, `make lint`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Follow-up report to the review dossier; PR body = this `BRANCH.md`.
