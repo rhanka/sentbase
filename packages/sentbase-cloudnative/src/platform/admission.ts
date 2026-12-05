@@ -1,4 +1,4 @@
-import { isDigest } from "../contracts/outcome.js";
+import { digest, isDigest } from "../contracts/outcome.js";
 import { dnsLabel } from "../contracts/request.js";
 import { approvedJobDigests, renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
@@ -374,27 +374,37 @@ export function renderAdmission(config: AdmissionConfig) {
   return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, ...jobs, ...parameters] };
 }
 
-// Teardown admission fence: deny every pod-producing create in the retiring namespace for the
-// lifetime of one approved teardown. The plan-derived name lets an interrupted run remove its
-// own fence, and no two concurrent teardowns share a fence.
-export function teardownFenceName(planDigest: string) {
-  if (!isDigest(planDigest)) throw new Error("Expected the approved teardown plan digest");
-  return "sentbase-teardown-fence-" + planDigest.slice(0, 39);
+// Teardown admission fence: deny every pod-producing create in the retiring namespace and every
+// pod relabel into the retiring selector for the lifetime of one approved teardown. The fence is
+// keyed to the retiring cluster, so a replanning after an interrupted run removes the fence its
+// predecessor left behind, and no two concurrent teardowns of one cluster share a fence.
+export function teardownFenceName(retiring: { namespace: string; name: string }) {
+  if (!dnsLabel.test(retiring.namespace) || !dnsLabel.test(retiring.name))
+    throw new Error("Expected the retiring cluster identity");
+  return "sentbase-teardown-fence-" + digest(retiring).slice(0, 39);
 }
-export function renderTeardownFence(namespace: string, planDigest: string) {
+export function renderTeardownFence(retiring: { namespace: string; name: string }, planDigest: string) {
+  const { namespace } = retiring;
   if (!dnsLabel.test(namespace)) throw new Error("Expected a DNS-label teardown namespace");
-  const name = teardownFenceName(planDigest);
+  if (!isDigest(planDigest)) throw new Error("Expected the approved teardown plan digest");
+  const name = teardownFenceName(retiring);
   const creates = (apiGroup: string, resources: string[]) => ({
     apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const],
   });
   const updates = (apiGroup: string, resources: string[]) => ({
     apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const, "UPDATE" as const],
   });
+  // The labels and the recorded plan let the host find a fence left by any earlier plan.
+  const metadata = {
+    name,
+    labels: { "sentbase.io/teardown-namespace": namespace, "sentbase.io/teardown-cluster": retiring.name },
+    annotations: { "sentbase.io/teardown-plan": planDigest },
+  };
   return { apiVersion: "v1", kind: "List" as const, items: [
     {
       apiVersion,
       kind: "ValidatingAdmissionPolicy" as const,
-      metadata: { name },
+      metadata,
       spec: {
         failurePolicy: "Fail",
         matchConstraints: {
@@ -423,7 +433,7 @@ export function renderTeardownFence(namespace: string, planDigest: string) {
     {
       apiVersion,
       kind: "ValidatingAdmissionPolicyBinding" as const,
-      metadata: { name },
+      metadata,
       spec: { policyName: name, validationActions: ["Deny", "Audit"] },
     },
   ] } as const;
