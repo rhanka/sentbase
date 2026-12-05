@@ -18,7 +18,8 @@ const key = (r: NamedRef) => [r.namespace, r.kind, r.name].join("/");
 const version = { uid: "observed-uid", resourceVersion: "14" };
 const installerPort = (apply: (change: ConditionalObjectChange) => Promise<WriteResult>) => ({
   apply, observe: async () => undefined, journal: { read: async () => undefined,
-    begin: async (_digest: string, _ref: NamedRef, pending: PendingPolicyWrite) => pending, save: async () => {} },
+    begin: async (_digest: string, _ref: NamedRef, pending: PendingPolicyWrite) => pending,
+    record: async () => {}, save: async () => {} },
 });
 function memoryKube() {
   const objects = new Map<string, UidAndVersion>();
@@ -150,6 +151,7 @@ it.each(["owned", "foreign", "replaced", "revised", "different spec"])(
         pending.set(digest + "/" + key(ref), entry);
         return entry;
       },
+      record: async () => {},
       save: async (digest: string, ref: NamedRef, revision: UidAndVersion) => {
         receipts.set(digest + "/" + key(ref), revision);
         pending.delete(digest + "/" + key(ref));
@@ -185,10 +187,10 @@ it.each(["owned", "foreign", "replaced", "revised", "different spec"])(
     }
   },
 );
-it.each(["lost response", "failed save", "foreign marker", "foreign UID", "spec drift", "owner drift"] as const)(
+it.each(["lost response", "failed save", "failed save after create", "foreign marker", "foreign UID", "spec drift", "owner drift"] as const)(
   "reconciles a pending NetworkPolicy write after %s", async failure => {
     const { plan, context, observations, kubeRead } = memoryKube();
-    const expected = failure === "lost response" ? "absent" : version;
+    const expected = failure === "lost response" || failure === "failed save after create" ? "absent" : version;
     plan.changes[0]!.expected = expected;
     plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
     const execution = { ...context, planDigest: plan.planDigest };
@@ -201,6 +203,13 @@ it.each(["lost response", "failed save", "foreign marker", "foreign UID", "spec 
         if (old) return old;
         entries.set(key(ref), pending);
         return pending;
+      },
+      // The API's persisted create response is durable evidence on the pending entry.
+      record: async (_digest, ref, revision, pendingId) => {
+        const entry = entries.get(key(ref));
+        if (!entry || !("state" in entry) || entry.state !== "pending" || entry.id !== pendingId)
+          throw Error("record without its pending entry");
+        entries.set(key(ref), { ...entry, created: revision });
       },
       save: async (_digest, ref, revision, pendingId) => {
         expect(entries.get(key(ref))).toMatchObject({ id: pendingId });
@@ -237,17 +246,65 @@ it.each(["lost response", "failed save", "foreign marker", "foreign UID", "spec 
     if (failure === "spec drift") live.networkPolicySpec = {};
     if (failure === "owner drift") live.annotations = { ...live.annotations, "sentbase.io/policy-plan-digest": "foreign" };
     const result = run();
-    if (failure === "lost response" || failure === "failed save") {
+    if (failure === "failed save" || failure === "failed save after create") {
       expect((await result).policies[0]).toMatchObject({ ref, uid: version.uid, resourceVersion: "21" });
       expect(entries.get(key(ref))).toEqual({ uid: version.uid, resourceVersion: "21" });
       expect(apply).toHaveBeenCalledTimes(2);
     } else {
+      // A lost create response leaves identity unestablished: the operation is refused and
+      // stays pending for explicit reapproval instead of adopting the live object.
       await expect(result).rejects.toBeInstanceOf(ConditionalWriteConflict);
       expect(entries.get(key(ref))).toMatchObject({ state: "pending", expected });
       expect(apply).toHaveBeenCalledTimes(1);
     }
   },
 );
+
+it("refuses a same-name replacement after a lost create response until explicit reapproval", async () => {
+  const { plan, context, observations, kubeRead } = memoryKube();
+  plan.changes[0]!.expected = "absent";
+  plan.planDigest = targetPlanDigest(plan.requestDigest, plan.policyDigest, plan.changes, plan.secretIntents);
+  const execution = { ...context, planDigest: plan.planDigest };
+  const entries = new Map<string, UidAndVersion | PendingPolicyWrite>();
+  const journal: PolicyInstallationJournal = {
+    read: async (_digest: string, ref: NamedRef) => entries.get(key(ref)),
+    begin: async (_digest, ref, pending) => {
+      const old = entries.get(key(ref));
+      if (old) return old;
+      entries.set(key(ref), pending);
+      return pending;
+    },
+    record: async () => {},
+    save: async (_digest, ref, revision) => { entries.set(key(ref), revision); },
+  };
+  const ref = { kind: "NetworkPolicy" as const, ...plan.networkPolicy.metadata };
+  observations.delete(key({ kind: "NetworkPolicy", ...plan.clusterEgress.metadata }));
+  observations.delete(key(ref));
+  const apply = vi.fn(async (change: ConditionalObjectChange): Promise<WriteResult> => {
+    const { object } = change;
+    const target = { kind: object.kind, namespace: object.metadata.namespace, name: object.metadata.name };
+    if (target.name !== plan.networkPolicy.metadata.name) return { ...version, disposition: "applied" };
+    // The API persists the create but the response is lost in transit.
+    observations.set(key(target), { ref, uid: "created-uid", resourceVersion: "21", conditions: [],
+      annotations: object.metadata.annotations, labels: object.metadata.labels, deletionTimestamp: null,
+      networkPolicySpec: object.spec });
+    throw Error("response lost after write");
+  });
+  const run = () => installNetworkPolicies(plan, execution, { apply, observe: kubeRead.observe, journal });
+  await expect(run()).rejects.toThrow("response lost after write");
+  // The created policy is replaced by a foreign same-name copy with the same markers and spec.
+  const created = observations.get(key(ref))!;
+  const replacement = { uid: "replacement-uid", resourceVersion: "40" };
+  observations.set(key(ref), { ...created, ...replacement });
+  await expect(run()).rejects.toBeInstanceOf(ConditionalWriteConflict);
+  expect(entries.get(key(ref))).toMatchObject({ state: "pending", expected: "absent" });
+  expect(entries.get(key(ref))).not.toMatchObject({ uid: "replacement-uid" });
+  expect(apply).toHaveBeenCalledTimes(1);
+  // Explicit reapproval of the verified replacement revision confirms it as the installation.
+  entries.set(key(ref), replacement);
+  const receipt = await run();
+  expect(receipt.policies[0]).toMatchObject({ ref, ...replacement });
+});
 it.each(["mismatched bytes", "out-of-scope second policy", "unrelated second policy"])(
   "refuses %s before any installer policy write", async scenario => {
     const { plan, context } = memoryKube();
