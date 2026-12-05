@@ -52,9 +52,9 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] GREEN: digest-derived grant name, expiry annotation, pre-reconcile revoke of a surviving grant before any new teardown, bounded worker credential recorded for the host.
   - [x] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
 - [ ] **Lot 4 — SB-CNPG-09 (P1) Teardown admission fence**
-  - [ ] RED: a workload admitted between the final pod list and policy deletion keeps the policies; fence installed before the final check and removed after policy deletion.
-  - [ ] GREEN: VAP/binding fence denying pod-producing creates in the teardown scope; fail closed without a fence port; receipt requires confirmed fence removal.
-  - [ ] Lot gate: scoped `make vitest`.
+  - [x] RED: a workload admitted between the final pod list and policy deletion keeps the policies; fence installed before the final check and removed after policy deletion.
+  - [x] GREEN: VAP/binding fence denying pod-producing creates in the teardown scope; fail closed without a fence port; receipt requires confirmed fence removal.
+  - [x] Lot gate: scoped `make vitest`.
 - [ ] **Lot 5 — SB-CNPG-10 (P2) Pending create identity**
   - [ ] RED: a lost create response plus a same-name replacement with matching markers and spec is refused and stays pending; explicit reapproval adopts a verified UID.
   - [ ] GREEN: journal records the persisted create response before final confirmation; ambiguous creates never adopt a replacement UID.

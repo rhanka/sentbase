@@ -3,7 +3,7 @@ import {
   cleanupNetworkPolicies, ConditionalWriteConflict, createGatekeeperService, installNetworkPolicies, lifecycle, planBackupTrigger, planHibernation, planMerge,
   planPooledAppRestoreTarget, planRecovery, planRetirement, planRoleFence, planScheduleSuspend,
   planScratchTeardown, planSplit, renderBackupFixtures, type GatekeeperPorts, type PendingPolicyWrite,
-  type PolicyInstallationJournal, type TargetExecutionContext, type TeardownJobPort,
+  type PolicyInstallationJournal, type TargetExecutionContext, type TeardownFencePort, type TeardownJobPort,
 } from "@sentropic/sentbase-cloudnative/platform";
 import {
   readClusterStatus, readDatabaseStatus, type ConditionalObjectChange, type ConditionalObjectDelete, type ConditionalObjectPatch,
@@ -67,6 +67,12 @@ function memoryKube() {
     planDigest: plan.planDigest, expectedSecrets, policyInstallation,
   };
   return { service, plan, objects, observations, kubeRead, secretMetadata, apply, patch, remove, context };
+}
+function fencePort() {
+  return {
+    fence: vi.fn<TeardownFencePort["fence"]>(async () => {}),
+    unfence: vi.fn<TeardownFencePort["unfence"]>(async () => {}),
+  };
 }
 function installPolicies(plan: { planDigest: string; changes: readonly ConditionalObjectChange[] }, observations: Map<string, SafeObservation>) {
   const policies = plan.changes.filter(({ object }) => object.kind === "NetworkPolicy").map(({ object, expected }) => {
@@ -571,7 +577,8 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
     labels: { "job-name": "geo-drill" } };
   observations.set(key(pod.ref), pod);
   const contextForCleanup = { ...context, planDigest: plan.planDigest };
-  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove })).toBeUndefined();
+  const fence = fencePort();
+  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, fence })).toBeUndefined();
   expect(remove).not.toHaveBeenCalled();
   observations.delete(key(pod.ref));
   // A plan without approved Jobs reconciles no grant and never grants Job DELETE, even
@@ -582,7 +589,7 @@ it("retains every scratch policy while a drill-only pod is running", async () =>
     revoke: vi.fn<TeardownJobPort["revoke"]>(async () => {}),
     delete: vi.fn(remove),
   };
-  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, jobs })).toBeDefined();
+  expect(await cleanupNetworkPolicies(plan, contextForCleanup, kubeRead, { delete: remove, jobs, fence })).toBeDefined();
   expect(remove).toHaveBeenCalledTimes(3);
   expect(jobs.grant).not.toHaveBeenCalled();
   expect(jobs.revoke).not.toHaveBeenCalled();
@@ -605,10 +612,11 @@ it.each(["CronJob", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet", "Rep
       cluster, approvedObjects: [cluster, ...approvedObjects], policyInstallation, drillEvidenceHash: "a".repeat(64),
     });
     const execution = { ...context, planDigest: plan.planDigest };
-    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeUndefined();
+    const fence = fencePort();
+    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, fence })).toBeUndefined();
     expect(remove).not.toHaveBeenCalled();
     observations.set(key(producer.ref), { ...producer, podTemplateLabels: { app: "sibling" } });
-    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove })).toBeDefined();
+    expect(await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, fence })).toBeDefined();
     expect(remove).toHaveBeenCalledTimes(3);
   },
 );
@@ -632,7 +640,7 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
     cluster, approvedObjects: [cluster, ...targets], policyInstallation, drillEvidenceHash: "a".repeat(64),
   });
   const omitted = build(approvedObjects);
-  expect(await cleanupNetworkPolicies(omitted, { ...context, planDigest: omitted.planDigest }, kubeRead, { delete: remove }))
+  expect(await cleanupNetworkPolicies(omitted, { ...context, planDigest: omitted.planDigest }, kubeRead, { delete: remove, fence: fencePort() }))
     .toBeUndefined();
   expect(remove).not.toHaveBeenCalled();
   const plan = build([...approvedObjects, job]);
@@ -662,7 +670,7 @@ it.each(["geo-drill", "geo-full-recovery"])("retains all policies while a podles
       return remove(target);
     }),
   };
-  const installer = { delete: remove, jobs };
+  const installer = { delete: remove, jobs, fence: fencePort() };
   const schedule = { ref: { kind: "CronJob" as const, namespace, name: "scheduled-drill" }, ...version,
     conditions: [], podTemplateLabels: { "job-name": "geo-drill" } };
   observations.set(key(schedule.ref), schedule);
@@ -733,14 +741,14 @@ it("expires and reconciles the teardown Job grant across an interrupted run", as
     }),
   };
   // First run: the Job delete is granted, then the process is lost before revocation.
-  await expect(cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs }))
+  await expect(cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs, fence: fencePort() }))
     .rejects.toThrow(/binding delete refused/);
   expect(active.size).toBe(1);
   const grantName = jobs.grant.mock.calls[0]![0].items[0]!.metadata.name;
   expect(grantName).toMatch(/^sentbase-teardown-[a-f0-9]{45}$/);
   // Retry with the Job already gone: the surviving grant is revoked before any new teardown.
   lostRevocation = false;
-  const receipt = await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs });
+  const receipt = await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: remove, jobs, fence: fencePort() });
   expect(receipt).toBeDefined();
   expect(jobs.grant).toHaveBeenCalledTimes(1);
   expect(jobs.revoke).toHaveBeenCalledWith(expect.objectContaining({
@@ -749,6 +757,90 @@ it("expires and reconciles the teardown Job grant across an interrupted run", as
   }));
   expect(active.size).toBe(0);
   expect(remove.mock.calls.map(([target]) => target.ref.kind)).toEqual(["Job", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"]);
+});
+
+it("fences workload admission between the final pod check and policy deletion", async () => {
+  const { context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  const plan = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects],
+    policyInstallation, drillEvidenceHash: "a".repeat(64) });
+  const execution = { ...context, planDigest: plan.planDigest };
+  const admission = { ref: { kind: "Job" as const, namespace, name: "raced" }, ...version,
+    conditions: [], jobPodLabels: { "cnpg.io/cluster": "geo" } };
+  let fenced = false;
+  const deleting = vi.fn(async (target: ConditionalObjectDelete): Promise<WriteResult> => {
+    // A pod-producing workload is admitted right after the final pod check, at the first
+    // policy deletion: the fence must refuse it, so no matching workload can appear.
+    if (target.ref.kind === "NetworkPolicy" && !fenced && !observations.has(key(admission.ref)))
+      observations.set(key(admission.ref), admission);
+    return remove(target);
+  });
+  const fence = {
+    fence: vi.fn<TeardownFencePort["fence"]>(async rendered => {
+      const [vap, binding] = rendered.items;
+      const name = "sentbase-teardown-fence-" + plan.planDigest.slice(0, 39);
+      expect(vap).toMatchObject({
+        kind: "ValidatingAdmissionPolicy",
+        metadata: { name },
+        spec: {
+          failurePolicy: "Fail",
+          matchConstraints: {
+            namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
+            resourceRules: [
+              { apiGroups: [""], resources: ["pods", "replicationcontrollers"], operations: ["CREATE"] },
+              { apiGroups: ["batch"], resources: ["jobs", "cronjobs"], operations: ["CREATE"] },
+              { apiGroups: ["apps"], resources: ["deployments", "statefulsets", "replicasets", "daemonsets"], operations: ["CREATE"] },
+              { apiGroups: ["postgresql.cnpg.io"], resources: ["clusters"], operations: ["CREATE"] },
+            ],
+          },
+          validations: [{ expression: "false" }],
+        },
+      });
+      expect(binding).toMatchObject({ kind: "ValidatingAdmissionPolicyBinding",
+        metadata: { name }, spec: { policyName: name, validationActions: ["Deny", "Audit"] } });
+      fenced = true;
+    }),
+    unfence: vi.fn<TeardownFencePort["unfence"]>(async rendered => {
+      expect(rendered.items.every(({ metadata }) => metadata.name === "sentbase-teardown-fence-" + plan.planDigest.slice(0, 39))).toBe(true);
+      fenced = false;
+    }),
+  };
+  const receipt = await cleanupNetworkPolicies(plan, execution, kubeRead, { delete: deleting, fence });
+  expect(receipt).toBeDefined();
+  expect(observations.has(key(admission.ref))).toBe(false);
+  expect(remove).toHaveBeenCalledTimes(3);
+  expect(fence.fence).toHaveBeenCalledTimes(1);
+  expect(fence.unfence).toHaveBeenCalledTimes(1);
+  // The fence is installed before the final pod check and removed after the last policy deletion.
+  const order = (mock: { mock: { invocationCallOrder: number[] } }) => mock.mock.invocationCallOrder[0]!;
+  const list = vi.mocked(kubeRead.list);
+  const listOrder = list.mock.invocationCallOrder[list.mock.calls.findIndex(([q]) => q.kind === "Pod")]!;
+  expect(order(fence.fence)).toBeLessThan(listOrder);
+  const lastPolicy = remove.mock.calls.filter(([target]) => target.ref.kind === "NetworkPolicy").length - 1;
+  const lastDelete = deleting.mock.invocationCallOrder[lastPolicy]!;
+  expect(order(fence.unfence)).toBeGreaterThan(lastDelete);
+});
+
+it("keeps every policy when no admission fence port is supplied", async () => {
+  const { context, kubeRead, objects, observations, remove } = memoryKube();
+  const cluster = { ref: { kind: "Cluster" as const, namespace, name: "geo" }, expected: version };
+  const { policyInstallation, approvedObjects } = teardownInventory("geo", true);
+  for (const { ref, podLabels } of policyInstallation.policies) {
+    objects.set(key(ref), version);
+    observations.set(key(ref), { ref, ...version, conditions: [], deletionTimestamp: null,
+      networkPolicySpec: { podSelector: { matchLabels: podLabels } } });
+  }
+  const plan = planScratchTeardown({ cluster, approvedObjects: [cluster, ...approvedObjects],
+    policyInstallation, drillEvidenceHash: "a".repeat(64) });
+  expect(await cleanupNetworkPolicies(plan, { ...context, planDigest: plan.planDigest }, kubeRead, { delete: remove }))
+    .toBeUndefined();
+  expect(remove).not.toHaveBeenCalled();
 });
 
 it.each(["scratch", "retire"])("orphan-deletes only approved revisions in dependency order with %s evidence and retains PVCs", async purpose => {
@@ -786,11 +878,11 @@ it.each(["scratch", "retire"])("orphan-deletes only approved revisions in depend
   expect(objects.has(key(pvc.ref))).toBe(true);
   const installerDelete = vi.fn(remove.getMockImplementation()!);
   observations.set(key(cluster.ref), { ref: cluster.ref, ...version, conditions: [], deletionTimestamp: "2026-12-03T12:00:00Z" });
-  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).toBeUndefined();
+  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete, fence: fencePort() })).toBeUndefined();
   expect(installerDelete).not.toHaveBeenCalled();
   observations.delete(key(cluster.ref));
 
-  const policyCleanup = await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete });
+  const policyCleanup = await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete, fence: fencePort() });
   expect(installerDelete).toHaveBeenCalledTimes(policies.length);
   expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
   expect((await service.applyLifecycle(action, { ...op, policyCleanup: { ...policyCleanup!, inventoryDigest: "missing" } })).outcome).toBe("partial");
@@ -817,10 +909,10 @@ it("keeps teardown isolation for surviving pods and refuses a same-name policy r
   objects.set(key(policyRef), replacement);
   observations.set(key(policyRef), { ref: policyRef, ...replacement, conditions: [],
     networkPolicySpec: { podSelector: { matchLabels: { "cnpg.io/cluster": "geo" } } } });
-  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).toBeUndefined();
+  expect(await cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete, fence: fencePort() })).toBeUndefined();
   expect(installerDelete).not.toHaveBeenCalled();
   observations.delete(key(pod.ref));
-  await expect(cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete })).rejects.toBeInstanceOf(ConditionalWriteConflict);
+  await expect(cleanupNetworkPolicies(action, op, kubeRead, { delete: installerDelete, fence: fencePort() })).rejects.toBeInstanceOf(ConditionalWriteConflict);
   expect(objects.get(key(policyRef))).toEqual(replacement);
   expect((await service.applyLifecycle(action, op)).outcome).toBe("partial");
 });
