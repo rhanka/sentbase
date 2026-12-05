@@ -1,6 +1,6 @@
-import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
@@ -155,6 +155,20 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
       expect(args[args.indexOf(lab.root) - 1]).toBe("--ro-bind");
       expect(args[args.indexOf(join(lab.root, "tmp")) - 1]).toBe("--tmpfs");
       expect(args.indexOf(join(lab.root, "tmp"))).toBeLessThan(args.indexOf(home));
+      // The checkout's scratch tree is readable, so it is mounted empty: the tenant TMPDIR and
+      // the conductor notes beside the sources stay on the host. Its mountpoint exists under
+      // the read-only bind on every host that runs the lab.
+      expect(args[args.indexOf(join(lab.root, ".h2a")) - 1]).toBe("--tmpfs");
+      expect(args.indexOf(join(lab.root, ".h2a"))).toBeGreaterThan(args.indexOf(lab.root));
+      expect(args.indexOf(join(lab.root, ".h2a"))).toBeLessThan(args.indexOf(home));
+      // Repository metadata never reaches the tenant, as a directory or as a worktree file:
+      // under the read-only checkout it is only ever a masked mountpoint, never a plain path.
+      const git = args
+        .map((argument, index) => (resolve(argument) === resolve(join(lab.root, ".git")) ? index : -1))
+        .filter(index => index >= 0);
+      expect(git.length).toBeGreaterThan(0);
+      for (const index of git)
+        expect(["--tmpfs", "--ro-bind-try"]).toContain(args[index - 1] === "/dev/null" ? args[index - 2] : args[index - 1]);
       expect(args[args.indexOf(home) - 1]).toBe("--bind");
       expect(args).toContain("--tmpfs");
       expect(args).toContain("/run");
@@ -271,6 +285,26 @@ it.each(["symlink", "hard link", "unexpected route"] as const)(
     }
   },
 );
+
+it("re-binds the Node prefix when the interpreter lives under the masked home", async () => {
+  // The prefix is derived from the running interpreter, so the mask path is driven by moving
+  // a copy of the interpreter under a stand-in home instead of depending on this host's node.
+  const scratch = await mkdtemp(join(tmpdir(), "node-prefix-"));
+  const home = join(scratch, "home");
+  const bin = join(home, "tools", "node", "bin");
+  await mkdir(bin, { recursive: true });
+  await copyFile(process.execPath, join(bin, "node"));
+  const execPath = vi.spyOn(process, "execPath", "get").mockReturnValue(join(bin, "node"));
+  try {
+    expect(moveLab.nodePrefix(scratch)).toBe(join(home, "tools", "node"));
+    // A trailing separator and an unrelated home both resolve to the same answer.
+    expect(moveLab.nodePrefix(scratch + "/")).toBe(join(home, "tools", "node"));
+    expect(moveLab.nodePrefix(join(scratch, "elsewhere"))).toBeUndefined();
+  } finally {
+    execPath.mockRestore();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
 
 it("fails closed when the tenant sandbox tool is unavailable", async () => {
   const path = process.env.PATH;

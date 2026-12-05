@@ -76,7 +76,10 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
     - [x] RED: a replanned teardown that approves no Job still revokes the surviving grant of the interrupted plan and removes the fence the earlier plan installed.
     - [x] GREEN: grant and fence identities keyed to the retiring cluster with `sentbase.io/teardown-namespace|cluster|plan` marks, and a reconciliation revoke that runs whenever the worker port is supplied.
     - [x] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
-  - [ ] **Lot 7.4 — P2 sandbox checkout exposure**
+  - [x] **Lot 7.4 — P2 sandbox checkout exposure**
+    - [x] RED: the sandbox mount set masks the checkout's `.h2a` scratch tree empty, never leaves `.git` as a plain path whether it is a directory or a worktree file, and derives the Node prefix from a stand-in home.
+    - [x] GREEN: masked mountpoints appended after `--ro-bind root root` for the dot-directories this checkout has (`--tmpfs` for a directory, `/dev/null` for a worktree `.git` file), and the Node prefix re-bound read-only after the home mask.
+    - [x] Lot gate: scoped `make vitest` for `tests/cnpg-lab/review.test.ts`.
 - [ ] **Lot 8 — Final validation**
   - [x] `make check-ts`, `make vitest`, `make test`, `make lint`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Follow-up report to the review dossier; PR body = this `BRANCH.md`.
