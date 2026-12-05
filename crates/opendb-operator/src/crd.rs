@@ -520,9 +520,73 @@ fn recovered_condition(
 #[cfg(test)]
 mod tests {
     use super::{
-        ObservedOpenDbPod, OpenDbClusterStatusSnapshot, PHASE_DEGRADED, PHASE_PENDING, PHASE_READY,
-        compute_open_db_cluster_status, snapshot_from_observed_pods,
+        ObservedOpenDbPod, OpenDbCluster, OpenDbClusterStatusSnapshot, PHASE_DEGRADED,
+        PHASE_PENDING, PHASE_READY, compute_open_db_cluster_status, snapshot_from_observed_pods,
     };
+    use kube::CustomResourceExt;
+    use serde_json::Value;
+
+    #[test]
+    fn crd_schema_is_structural_v1_without_draft2020_keywords() {
+        let crd = serde_json::to_value(OpenDbCluster::crd()).expect("serialize CRD");
+        let versions = crd["spec"]["versions"].as_array().expect("versions");
+        assert_eq!(versions.len(), 1, "one served version");
+
+        for version in versions {
+            let schema = &version["schema"]["openAPIV3Schema"];
+            assert_eq!(schema["type"], "object", "root schema is an object");
+            assert_eq!(schema["properties"]["spec"]["type"], "object");
+            walk_schema(schema, "openAPIV3Schema");
+        }
+    }
+
+    fn walk_schema(value: &Value, path: &str) {
+        match value {
+            Value::Object(object) => {
+                for keyword in [
+                    "$schema",
+                    "$defs",
+                    "definitions",
+                    "$ref",
+                    "const",
+                    "prefixItems",
+                ] {
+                    assert!(
+                        !object.contains_key(keyword),
+                        "forbidden Draft 2020-12 keyword {keyword} at {path}"
+                    );
+                }
+                if let Some(schema_type) = object.get("type") {
+                    assert!(
+                        schema_type.is_string(),
+                        "non-string OpenAPI v3 type at {path}: {schema_type}"
+                    );
+                }
+                for (key, child) in object {
+                    match key.as_str() {
+                        // Map of schemas keyed by property name: `type` is a field name, not a keyword.
+                        "properties" => {
+                            if let Value::Object(properties) = child {
+                                for (name, property) in properties {
+                                    walk_schema(property, &format!("{path}.properties.{name}"));
+                                }
+                            }
+                        }
+                        "items" | "additionalProperties" => {
+                            walk_schema(child, &format!("{path}.{key}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    walk_schema(child, &format!("{path}[{index}]"));
+                }
+            }
+            _ => {}
+        }
+    }
 
     #[test]
     fn status_is_pending_when_no_pods_are_ready() {
