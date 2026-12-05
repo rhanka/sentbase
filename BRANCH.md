@@ -68,7 +68,10 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
     - [x] RED: a tenant-planted symlink or hard link to the installer's lab config and an unexpected `*-route.json` are refused instead of re-ingested; only the active move's route crosses the boundary.
     - [x] GREEN: single request-scoped route filename, `O_NOFOLLOW` copy-back with a regular single-link size-bounded file and an approved source/target payload check.
     - [x] Lot gate: scoped `make vitest` for `tests/cnpg-lab/review.test.ts`.
-  - [ ] **Lot 7.2 — P1 teardown fence retention and pod relabel**
+  - [x] **Lot 7.2 — P1 teardown fence retention and pod relabel**
+    - [x] RED: a pod relabel admitted during the fence window is refused, a pod status update keeps its labels admitted, and a partial policy deletion keeps the fence installed until a retry completes the removal.
+    - [x] GREEN: pod `CREATE`/`UPDATE` rule with a label-equality expression in the fence, fence installed before the Job drain, and release only when no policy was deleted or every policy is confirmed absent.
+    - [x] Lot gate: scoped `make vitest` for `packages/sentbase-cloudnative/test/gatekeeper.test.ts`.
   - [ ] **Lot 7.3 — P2 replanning grant and fence reconciliation**
   - [ ] **Lot 7.4 — P2 sandbox checkout exposure**
 - [ ] **Lot 8 — Final validation**
