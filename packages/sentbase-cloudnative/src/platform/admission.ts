@@ -1,3 +1,4 @@
+import { isDigest } from "../contracts/outcome.js";
 import { dnsLabel } from "../contracts/request.js";
 import { approvedJobDigests, renderCatalog, type CatalogDefinition, type ImagePin } from "./catalog.js";
 import { namespaceParameters, pluginName, type NamespacePolicy } from "./backup.js";
@@ -371,4 +372,45 @@ export function renderAdmission(config: AdmissionConfig) {
     }
   }
   return { apiVersion: "v1", kind: "List", items: [...writer, ...shape, ...jobs, ...parameters] };
+}
+
+// Teardown admission fence: deny every pod-producing create in the retiring namespace for the
+// lifetime of one approved teardown. The plan-derived name lets an interrupted run remove its
+// own fence, and no two concurrent teardowns share a fence.
+export function teardownFenceName(planDigest: string) {
+  if (!isDigest(planDigest)) throw new Error("Expected the approved teardown plan digest");
+  return "sentbase-teardown-fence-" + planDigest.slice(0, 39);
+}
+export function renderTeardownFence(namespace: string, planDigest: string) {
+  if (!dnsLabel.test(namespace)) throw new Error("Expected a DNS-label teardown namespace");
+  const name = teardownFenceName(planDigest);
+  const creates = (apiGroup: string, resources: string[]) => ({
+    apiGroups: [apiGroup], apiVersions: ["*"], resources, operations: ["CREATE" as const],
+  });
+  return { apiVersion: "v1", kind: "List" as const, items: [
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicy" as const,
+      metadata: { name },
+      spec: {
+        failurePolicy: "Fail",
+        matchConstraints: {
+          namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
+          resourceRules: [
+            creates("", ["pods", "replicationcontrollers"]),
+            creates("batch", ["jobs", "cronjobs"]),
+            creates("apps", ["deployments", "statefulsets", "replicasets", "daemonsets"]),
+            creates(group, ["clusters"]),
+          ],
+        },
+        validations: [{ expression: "false", message: "Workload admission is frozen during teardown" }],
+      },
+    },
+    {
+      apiVersion,
+      kind: "ValidatingAdmissionPolicyBinding" as const,
+      metadata: { name },
+      spec: { policyName: name, validationActions: ["Deny", "Audit"] },
+    },
+  ] } as const;
 }
