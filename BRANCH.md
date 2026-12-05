@@ -63,7 +63,15 @@ Close the six findings of the fifth Astra re-review (`REREVIEW5.md`, Track SB-CN
   - [x] RED: two recoveries in one scratch namespace select only their own drill pods.
   - [x] GREEN: mandatory recovery identity label in the drill selector, pod template, policy selectors, and cleanup receipt.
   - [x] Lot gate: scoped `make vitest`.
-- [ ] **Lot 7 — Final validation**
+- [ ] **Lot 7 — Carbon cross-review follow-up**
+  - [x] **Lot 7.1 — P1 route copy-back hardening**
+    - [x] RED: a tenant-planted symlink or hard link to the installer's lab config and an unexpected `*-route.json` are refused instead of re-ingested; only the active move's route crosses the boundary.
+    - [x] GREEN: single request-scoped route filename, `O_NOFOLLOW` copy-back with a regular single-link size-bounded file and an approved source/target payload check.
+    - [x] Lot gate: scoped `make vitest` for `tests/cnpg-lab/review.test.ts`.
+  - [ ] **Lot 7.2 — P1 teardown fence retention and pod relabel**
+  - [ ] **Lot 7.3 — P2 replanning grant and fence reconciliation**
+  - [ ] **Lot 7.4 — P2 sandbox checkout exposure**
+- [ ] **Lot 8 — Final validation**
   - [x] `make check-ts`, `make vitest`, `make test`, `make lint`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Follow-up report to the review dossier; PR body = this `BRANCH.md`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.

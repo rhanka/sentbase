@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
@@ -67,7 +67,28 @@ interface SandboxCapture {
   credentials?: string[];
   modes?: number[];
   copiedInRoute?: string;
+  copiedInEntries?: string[];
 }
+
+// The move CLI rewrites the active route in its own home; the sandbox double records that
+// accepted copy-back so the host conductor can publish it.
+function writeMovedRoute(home: string) {
+  return writeFile(join(home, "atlas-route.json"), JSON.stringify(sites.alpine));
+}
+
+async function swapRoute(home: string, plant: (target: string) => Promise<unknown>) {
+  const target = join(home, "atlas-route.json");
+  const aside = join(home, "atlas-route.aside.json");
+  await rename(target, aside);
+  await plant(target);
+  await rm(aside, { force: true });
+}
+
+const argvValue = (args: string[], variable: string) => {
+  const index = args.findIndex((argument, offset) => argument === variable && args[offset - 1] === "--setenv");
+  if (index < 0) throw Error("Missing sandbox variable: " + variable);
+  return args[index + 1]!;
+};
 
 it.each(["precheck", "drain", "transfer", "postcheck"])(
   "runs the tenant %s phase in an isolated sandbox with only the scoped session and route",
@@ -102,9 +123,11 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
       capture.modes = await Promise.all(
         manifest.map((session: { kubeconfig: string }) => stat(session.kubeconfig).then(s => s.mode & 0o777)),
       );
-      const home = capture.args[capture.args.indexOf("HOME") + 1]!;
+      const home = argvValue(capture.args!, "HOME");
+      expect(home.startsWith(join(lab.root, "tmp", "cnpg-tenant-"))).toBe(true);
+      capture.copiedInEntries = (await readdir(home)).sort();
       capture.copiedInRoute = await readFile(join(home, "atlas-route.json"), "utf8");
-      await writeFile(join(home, "pg16-route.json"), JSON.stringify({ moved: true }));
+      await writeMovedRoute(home);
       return "0|0";
     });
     const withClient: moveFixtures.WithClient = (_role, action) =>
@@ -117,11 +140,13 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
     try {
       await moveLab.runTenantPhase(withClient, operation as TenantOperation, "alpine");
       const args = capture.args!;
-      expect(capture.binary).toBe(join(tools, "bwrap"));
+      // The sandbox binary is spawned by name, so no host PATH directory is an argument.
+      expect(capture.binary).toBe("bwrap");
+      expect(args[0]).toBe("bwrap");
       expect(args).toEqual(expect.arrayContaining([
         "--unshare-user", "--uid", "65534", "--gid", "65534", "--unshare-pid", "--clearenv",
       ]));
-      const home = args[args.indexOf("HOME") + 1]!;
+      const home = argvValue(args, "HOME");
       expect(home.startsWith(join(lab.root, "tmp", "cnpg-tenant-"))).toBe(true);
       expect(home.startsWith(lab.dir)).toBe(false);
       // The installer's home, the lab scratch and the Docker socket stay invisible to the tenant.
@@ -138,11 +163,13 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
       expect(args.includes(lab.config)).toBe(false);
       expect(args.includes(kubeconfig)).toBe(false);
       // The sandbox environment carries the tenant home and only its scoped credential.
-      expect(args[args.indexOf("HOME") + 1]).toBe(home);
-      expect(args[args.indexOf("TMPDIR") + 1]).toBe(home);
-      expect(args[args.indexOf("KUBECONFIG") + 1]).toBe(join(home, "session-0.json"));
-      expect(args[args.indexOf("PATH") + 1]).toContain(tools);
-      expect(args).toEqual(expect.arrayContaining(["--ro-bind", join(tools, "kubectl"), join(tools, "kubectl")]));
+      expect(argvValue(args, "HOME")).toBe(home);
+      expect(argvValue(args, "TMPDIR")).toBe(home);
+      expect(argvValue(args, "KUBECONFIG")).toBe(join(home, "session-0.json"));
+      // kubectl crosses as a bare name; the host never joins a PATH directory for it.
+      expect(argvValue(args, "PATH")).toBe("/usr/bin:/bin:.");
+      expect(args).toEqual(expect.arrayContaining(["--ro-bind", "kubectl", "kubectl"]));
+      expect(args.some(argument => argument.startsWith(tools))).toBe(false);
       const manifest = args[args.indexOf("--sessions") + 1]!;
       expect(manifest).toBe(join(home, "sessions.json"));
       const separator = args.indexOf("--");
@@ -160,15 +187,87 @@ it.each(["precheck", "drain", "transfer", "postcheck"])(
         expect(capture.modes![index]).toBe(0o600);
       }
       expect(capture.copiedInRoute).toBe(JSON.stringify(sites.alpine));
-      const movedRoute = await readFile(join(lab.dir, "pg16-route.json"), "utf8");
-      expect(movedRoute).toBe(JSON.stringify({ moved: true }));
+      // Only the active move's route crosses the boundary, in both directions.
+      expect(capture.copiedInEntries!.filter(entry => entry.endsWith("-route.json"))).toEqual(["atlas-route.json"]);
+      const movedRoute = await readFile(join(lab.dir, "atlas-route.json"), "utf8");
+      expect(movedRoute).toBe(JSON.stringify(sites.alpine));
+      expect((await readdir(lab.dir)).filter(entry => entry.endsWith("-route.json"))).toEqual(["atlas-route.json"]);
       await expect(readFile(join(home, "sessions.json"))).rejects.toThrow();
     } finally {
       process.env.PATH = path;
       vi.restoreAllMocks();
       await rm(scratch, { recursive: true, force: true });
       await rm(join(lab.dir, "atlas-route.json"), { force: true });
-      await rm(join(lab.dir, "pg16-route.json"), { force: true });
+    }
+  },
+);
+
+it.each(["symlink", "hard link", "unexpected route"] as const)(
+  "refuses a %s the tenant plants in the sandbox home instead of re-ingesting it",
+  async defect => {
+    const scratch = await mkdtemp(join(tmpdir(), "sandbox-leak-"));
+    const tools = join(scratch, "bin");
+    await mkdir(tools);
+    for (const tool of ["bwrap", "kubectl"])
+      await writeFile(join(tools, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const kubeconfig = join(scratch, "scoped.json");
+    await writeFile(kubeconfig, JSON.stringify({
+      apiVersion: "v1", kind: "Config", "current-context": context,
+      clusters: [{ name: context, cluster: { server: lab.server } }],
+      contexts: [{ name: context, context: { cluster: context, user: context } }],
+      users: [{ name: context, user: { token: "scoped-token" } }],
+    }));
+    const installerSecret = JSON.stringify({ users: [{ name: "installer", user: { token: "installer-token" } }] });
+    await mkdir(lab.dir, { recursive: true });
+    await writeFile(join(lab.dir, "atlas-route.json"), JSON.stringify(sites.alpine));
+    // A sibling tenant's route in the lab directory must never be copied in or republished.
+    await writeFile(join(lab.dir, "other-route.json"), JSON.stringify(sites.pg16));
+    const path = process.env.PATH;
+    process.env.PATH = tools + ":" + path;
+    let staged: string[] = [];
+    const run = vi.spyOn(lab, "run").mockImplementation(async (_binary, args) => {
+      const argv = args as string[];
+      const home = argvValue(argv, "HOME");
+      staged = (await readdir(home)).sort();
+      if (defect === "symlink") {
+        // A host readFile of this name would dereference the installer's lab config.
+        await writeFile(join(lab.dir, "installer-config"), installerSecret);
+        await swapRoute(home, planted => symlink(join(lab.dir, "installer-config"), planted));
+      }
+      if (defect === "hard link") {
+        await writeFile(join(lab.dir, "installer-config"), installerSecret);
+        await swapRoute(home, planted => link(join(lab.dir, "installer-config"), planted));
+      }
+      if (defect === "unexpected route") {
+        await writeFile(join(home, "admin-route.json"), installerSecret);
+      }
+      return "0|0";
+    });
+    const withClient: moveFixtures.WithClient = (_role, action) =>
+      action({
+        access: { kubeconfig, pod: "move-client-123-pod" },
+        exec: async () => "",
+        upload: async () => "",
+        download: async () => "",
+      });
+    try {
+      if (defect === "unexpected route") await moveLab.runTenantPhase(withClient, "precheck", "alpine");
+      else await expect(moveLab.runTenantPhase(withClient, "precheck", "alpine"))
+        .rejects.toThrow(/^Refused a sandbox route/);
+      // Only the active move's route and the scoped session cross the boundary inward.
+      expect(staged).toEqual(["atlas-route.json", "session-0.json", "sessions.json"]);
+      // Nothing the sandbox home produced is read or republished into the lab directory.
+      expect(await readFile(join(lab.dir, "atlas-route.json"), "utf8")).toBe(JSON.stringify(sites.alpine));
+      expect(await readFile(join(lab.dir, "other-route.json"), "utf8")).toBe(JSON.stringify(sites.pg16));
+      expect((await readdir(lab.dir)).filter(entry => entry.endsWith("-route.json")).sort())
+        .toEqual(["atlas-route.json", "other-route.json"]);
+    } finally {
+      process.env.PATH = path;
+      vi.restoreAllMocks();
+      await rm(scratch, { recursive: true, force: true });
+      await rm(join(lab.dir, "atlas-route.json"), { force: true });
+      await rm(join(lab.dir, "other-route.json"), { force: true });
+      await rm(join(lab.dir, "installer-config"), { force: true });
     }
   },
 );

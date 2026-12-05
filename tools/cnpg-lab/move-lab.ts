@@ -2,8 +2,9 @@ import { buildPgHbaRules, retainedSlotLogins } from "@sentropic/sentbase-cloudna
 import { fileURLToPath, pathToFileURL } from "node:url";
 // Disposable lab conductor. Set up each legacy pair, then the shared/dedicated PG17 pair.
 import { dirname, join, resolve } from "node:path";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { statSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { constants, statSync } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { atomic, dir, exclusive, fail, root, run } from "./common.js";
@@ -16,12 +17,12 @@ import { sites as s, TenantMove, ops, reader, recordRef, moveScenarios, tenantOp
 // only copies of its scoped session kubeconfigs and the current route, a cleared environment
 // and a mount namespace where the installer's home, the lab directory, /run (daemon socket)
 // and the installer's scratch tree do not exist.
-function resolveTool(tool: string): string {
+// Fail closed before any session is collected: the tenant boundary needs bubblewrap and kubectl.
+function requireTool(tool: string) {
   for (const entry of (process.env.PATH ?? "").split(":")) {
     if (!entry) continue;
-    const candidate = resolve(entry, tool);
     try {
-      if (statSync(candidate).isFile()) return candidate;
+      if (statSync(resolve(entry, tool)).isFile()) return;
     } catch { /* Keep scanning the PATH entries. */ }
   }
   throw Error("Required tenant sandbox tool not found on PATH: " + tool);
@@ -30,22 +31,35 @@ async function copyPrivate(from: string, to: string) {
   await copyFile(from, to);
   await chmod(to, 0o600);
 }
+// Node installed under the installer's home (nvm, fnm, mise, volta) must stay reachable after
+// the home is masked; its prefix is re-bound read-only before the mask-free paths.
+function nodePrefix(maskedHome: string) {
+  return process.execPath.startsWith(maskedHome.endsWith("/") ? maskedHome : maskedHome + "/")
+    ? dirname(dirname(process.execPath))
+    : undefined;
+}
 export async function runTenantPhase(withClient: WithClient, operation: TenantOperation, scenario: keyof typeof moveScenarios) {
   const [from, to] = moveScenarios[scenario];
+  // Only the active move's route crosses the boundary in either direction: a request-scoped
+  // name keeps sibling tenants' routes out of reach and leaves nothing else to re-ingest.
+  const routeFile = from.owner + "-route.json";
   const requests: Record<TenantOperation, [Endpoint, string][]> = {
     precheck: [[from, reader(from)]],
     drain: [reader(from), from.owner, ops(from), from.owner + "_drain"].map(role => [from, role]),
     transfer: [[from, reader(from)], [to, to.owner], [to, reader(to)]],
     postcheck: [[from, reader(from)], [to, reader(to)]],
   };
-  const bwrap = resolveTool("bwrap");
-  const kubectl = resolveTool("kubectl");
+  requireTool("bwrap");
+  requireTool("kubectl");
+  // The sandbox arguments start with their own argv[0]; the host never joins a PATH entry
+  // for it, so the tenant cannot reach a host directory through an argument.
+  const bwrap = "bwrap";
+  const kubectl = "kubectl";
   await mkdir(join(root, "tmp"), { recursive: true });
   const home = await mkdtemp(join(root, "tmp", "cnpg-tenant-"));
   try {
-    // The current routes cross the boundary so the tenant can read and update them.
-    for (const route of (await readdir(dir).catch(() => [] as string[])).filter(f => f.endsWith("-route.json")))
-      await copyPrivate(join(dir, route), join(home, route));
+    // The current route crosses the boundary so the tenant can read and update it.
+    await copyPrivate(join(dir, routeFile), join(home, routeFile));
     async function collect(index: number, sessions: ApprovedMoveSession[]): Promise<string> {
       const request = requests[operation][index];
       if (request) {
@@ -65,14 +79,20 @@ export async function runTenantPhase(withClient: WithClient, operation: TenantOp
       const manifest = join(home, "sessions.json");
       await atomic(manifest, JSON.stringify(scoped));
       const varRun = await lstat("/var/run").catch(() => undefined);
+      // The installer's Node binary stays runnable when it lives under the masked home.
+      const node = nodePrefix(homedir());
       return run(bwrap, [
+        // The tenant's mount namespace sees the private home at a path with no host twin.
+        "bwrap",
         "--unshare-user", "--uid", "65534", "--gid", "65534", "--unshare-pid",
+        "--new-session", "--die-with-parent",
         "--ro-bind", "/", "/",
         "--dev", "/dev", "--proc", "/proc",
         "--tmpfs", "/tmp",
         "--tmpfs", "/run",
         ...(varRun?.isSymbolicLink() ? [] : ["--tmpfs", "/var/run"]),
         "--tmpfs", homedir(),
+        ...(node ? ["--ro-bind", node, node] : []),
         "--ro-bind", root, root,
         "--tmpfs", join(root, "tmp"),
         "--bind", home, home,
@@ -88,10 +108,32 @@ export async function runTenantPhase(withClient: WithClient, operation: TenantOp
     }
     const output = await collect(0, []);
     if (output) console.log(output);
-    // Publish updated routes from the sandbox back into the lab directory.
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    for (const route of (await readdir(home)).filter(f => f.endsWith("-route.json")))
-      await atomic(join(dir, route), await readFile(join(home, route), "utf8"));
+    // Publish the updated route from the sandbox back into the lab directory. The file is
+    // opened without following symlinks and must still be a single-link regular file holding
+    // the approved source or target route, so a tenant-planted link or FIFO cannot launder the
+    // installer's lab config into the lab directory and back into the next sandbox.
+    const copyBack = join(home, routeFile);
+    const handle = await open(copyBack, constants.O_RDONLY | constants.O_NOFOLLOW).catch((e: NodeJS.ErrnoException) => {
+      // A symlink is refused by name, never followed; an absent route simply leaves the
+      // previously published route in place.
+      if (e.code === "ENOENT") return undefined;
+      if (e.code === "ELOOP") throw Error("Refused a sandbox route that is a symbolic link: " + routeFile);
+      throw e;
+    });
+    if (handle) {
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.nlink !== 1 || info.size > 4096)
+          throw Error("Refused a sandbox route that is not a bounded regular file: " + routeFile);
+        const parsed: unknown = JSON.parse(await handle.readFile("utf8"));
+        if (!isDeepStrictEqual(parsed, from) && !isDeepStrictEqual(parsed, to))
+          throw Error("Refused a sandbox route that does not match the approved move: " + routeFile);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await atomic(join(dir, routeFile), JSON.stringify(parsed));
+      } finally {
+        await handle.close();
+      }
+    }
   } finally {
     await rm(home, { recursive: true, force: true });
   }
