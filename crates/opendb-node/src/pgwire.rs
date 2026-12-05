@@ -714,9 +714,7 @@ mod tests {
         let mut frame = ((startup.len() + 4) as i32).to_be_bytes().to_vec();
         frame.extend_from_slice(&startup);
         stream.write_all(&frame).await.expect("write startup");
-        read_startup_ready(&mut stream)
-            .await
-            .expect("read startup");
+        read_startup_ready(&mut stream).await.expect("read startup");
         (stream, ExtendedSession::default())
     }
 
@@ -845,9 +843,12 @@ mod tests {
         let (mut second, _second_state) = connect(addr).await;
 
         assert_eq!(
-            query(&mut first, "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
-                .await
-                .expect("create table"),
+            query(
+                &mut first,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
             (0, None)
         );
 
@@ -935,9 +936,12 @@ mod tests {
 
         let (mut setup, _setup_state) = connect(addr).await;
         assert_eq!(
-            query(&mut setup, "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)")
-                .await
-                .expect("create table"),
+            query(
+                &mut setup,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
             (0, None)
         );
 
@@ -967,7 +971,9 @@ mod tests {
             (0, None)
         );
         assert_eq!(
-            query(&mut observer, "COMMIT").await.expect("observer commit"),
+            query(&mut observer, "COMMIT")
+                .await
+                .expect("observer commit"),
             (0, None)
         );
 
