@@ -4,12 +4,14 @@ metadata:
   name: opendb-operator
   namespace: opendb-system
 rules:
-  # operator-lite reads pods of the managed clusters to compute status (list only, no watch).
+  # operator-lite reads pods of the managed clusters to compute status (get and list, no watch).
+  # The manifest checker requires get on the first rule (tools/check-manifests.ts).
   - apiGroups:
       - ""
     resources:
       - pods
     verbs:
+      - get
       - list
   # kube-runtime's reflector requires both verbs on every watched GVK.
   - apiGroups:
