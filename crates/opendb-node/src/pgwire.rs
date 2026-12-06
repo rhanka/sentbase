@@ -994,4 +994,82 @@ mod tests {
             (1, None)
         );
     }
+
+    /// P1-3 — `c = 8` real connections released together on a barrier, half
+    /// autocommit and half BEGIN/INSERT/COMMIT. Every row must land exactly
+    /// once and no connection may fail on a tx id collision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_connections_commit_without_tx_id_collisions() {
+        const CONNECTIONS: i64 = 8;
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut setup, _setup_state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut setup,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(CONNECTIONS as usize));
+        let mut handles = Vec::new();
+        for id in 0..CONNECTIONS {
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let (mut stream, _state) = connect(addr).await;
+                barrier.wait().await;
+                if id % 2 == 0 {
+                    let result = query(
+                        &mut stream,
+                        &format!("INSERT INTO accounts VALUES ({id}, 'auto{id}')"),
+                    )
+                    .await;
+                    assert_eq!(result.expect("autocommit insert"), (0, None));
+                } else {
+                    for sql in [
+                        "BEGIN".to_owned(),
+                        format!("INSERT INTO accounts VALUES ({id}, 'txn{id}')"),
+                        "COMMIT".to_owned(),
+                    ] {
+                        assert_eq!(
+                            query(&mut stream, &sql).await.expect(&sql),
+                            (0, None),
+                            "statement {sql} must succeed on connection {id}"
+                        );
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join concurrent connection");
+        }
+
+        let (mut observer, _observer_state) = connect(addr).await;
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM accounts")
+                .await
+                .expect("read all committed rows"),
+            (CONNECTIONS as usize, None),
+            "every concurrent connection must commit exactly one row"
+        );
+    }
 }
