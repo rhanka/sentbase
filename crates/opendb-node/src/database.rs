@@ -68,6 +68,12 @@ pub struct SharedDatabase {
     /// actually appended to.
     write_sequencer: Arc<tokio::sync::Mutex<()>>,
     peer_server: Option<Arc<RootRangePeerServer>>,
+    /// Test-only switch that makes the next durable append land a record the
+    /// SQL projection cannot rebuild. Lets the tests drive the post-durability
+    /// failure path (a record that reached the WAL but cannot be replayed into
+    /// a session's engine) without a fault-injection layer in storage.
+    #[cfg(test)]
+    fail_next_projection: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -161,6 +167,8 @@ impl SharedDatabase {
             commit_worker,
             write_sequencer: Arc::new(tokio::sync::Mutex::new(())),
             peer_server,
+            #[cfg(test)]
+            fail_next_projection: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -239,6 +247,32 @@ impl SharedDatabase {
 
     pub async fn ensure_root_range_bootstrapped(&self) -> OpenDbResult<()> {
         self.root_range().ensure_bootstrapped().await
+    }
+
+    /// Test-only: makes the next durable append land a record the SQL
+    /// projection cannot rebuild, which is how a real post-durability failure
+    /// (corrupt record, projection bug) reaches a session.
+    #[cfg(test)]
+    pub(super) fn fail_next_projection(&self) {
+        self.fail_next_projection
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_projection_fault(&self, record: &CommitRecord) -> OpenDbResult<CommitRecord> {
+        if self
+            .fail_next_projection
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(CommitRecord::new(
+                record.tx_id,
+                record.ts,
+                vec![Mutation::DropTable {
+                    table: "table-that-never-existed".to_owned(),
+                }],
+            ));
+        }
+        Ok(record.clone())
     }
 }
 
@@ -691,7 +725,18 @@ impl Database {
         {
             self.refresh_engine_from_wal_replay_count += 1;
         }
-        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        let (mut records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        #[cfg(test)]
+        {
+            // Fault injection: the record stays durable, but the projection sees
+            // a version of it its rebuild rejects. This is the shape of a real
+            // post-durability failure (a corrupt or unprojectable record) and is
+            // what the COMMIT/resync paths must survive without reporting the
+            // already-durable transaction as failed.
+            if let Some(last) = records.last_mut() {
+                *last = self.shared.take_projection_fault(last)?;
+            }
+        }
         self.range_catalog = RangeCatalog::rebuild(&records)?;
         self.engine = SqlEngine::from_commits(records)?;
         self.last_replayed_wal_len = wal_len;
@@ -759,6 +804,12 @@ impl Database {
             return Ok(());
         }
         self.shared.append(records, true).await.map(|_| ())
+    }
+
+    /// Test-only: number of post-durability rebuilds this projection attempted.
+    #[cfg(test)]
+    fn take_replay_count_for_test(&mut self) -> usize {
+        std::mem::take(&mut self.refresh_engine_from_wal_replay_count)
     }
 
     #[cfg(test)]
@@ -857,6 +908,14 @@ impl Session {
             buffer.pending_records.append(&mut records);
         }
         Ok(result)
+    }
+
+    /// Test-only: how many times this session rebuilt its projection from the
+    /// durable stream since the last call. Zero after a COMMIT means the
+    /// post-durability refresh never ran.
+    #[cfg(test)]
+    fn take_replay_count_for_test(&mut self) -> usize {
+        self.database.take_replay_count_for_test()
     }
 
     pub async fn propose_range_split(
@@ -1915,10 +1974,12 @@ mod session_txn {
 
         // Interleave autocommit writes so both land in the same commit-worker
         // round: whichever session wrote second must still see the first row.
-        tokio::join!(
+        let (first_insert, second_insert) = tokio::join!(
             first.execute(statement("INSERT INTO accounts VALUES (1, 'Ada')")),
             second.execute(statement("INSERT INTO accounts VALUES (2, 'Grace')")),
         );
+        first_insert.expect("first concurrent autocommit insert");
+        second_insert.expect("second concurrent autocommit insert");
 
         for (session, label) in [(&mut second, "second"), (&mut first, "first")] {
             assert_eq!(
@@ -2206,6 +2267,164 @@ mod session_txn {
             .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
             .await
             .expect("insert after rejected nested transaction");
+    }
+
+    /// P0-2 — ROLLBACK must put the session back on the durable stream, not on
+    /// the copy it captured when the transaction's first statement ran. Rows a
+    /// sibling commits *after* that point must be visible right after the
+    /// rollback, with no further write needed to trigger a replay.
+    #[tokio::test]
+    async fn rollback_keeps_rows_committed_after_the_first_transactional_statement() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut opener = open_session(&shared).await;
+        let mut sibling = open_session(&shared).await;
+        opener
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        opener.execute(statement("BEGIN")).await.expect("begin");
+        opener
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+        // The sibling commits after the transaction captured its rollback point.
+        sibling
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("sibling insert");
+
+        assert_eq!(
+            opener
+                .execute(statement("ROLLBACK"))
+                .await
+                .expect("rollback"),
+            command("ROLLBACK")
+        );
+
+        assert_eq!(
+            rows_of(
+                opener
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read right after rollback")
+            ),
+            vec![vec![Value::Int64(2), Value::Text("Grace".to_owned())]],
+            "ROLLBACK must leave the session on the durable stream, sibling commits included"
+        );
+    }
+
+    /// P0-2 — `BEGIN; SELECT ...; ROLLBACK;` is a read-only transaction, but it
+    /// still captures a rollback point. The session must not fall behind it.
+    #[tokio::test]
+    async fn read_only_transaction_rollback_keeps_the_session_up_to_date() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut reader = open_session(&shared).await;
+        let mut sibling = open_session(&shared).await;
+        reader
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        reader.execute(statement("BEGIN")).await.expect("begin");
+        assert_eq!(
+            rows_of(
+                reader
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read inside transaction")
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+        sibling
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("sibling insert");
+        reader
+            .execute(statement("ROLLBACK"))
+            .await
+            .expect("rollback");
+
+        assert_eq!(
+            rows_of(
+                reader
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read after a read-only rollback")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
+            "a read-only transaction must not hide a sibling commit made while it was open"
+        );
+    }
+
+    /// P1-1 — once a COMMIT has reached the WAL it is durable, so the client
+    /// must be told it succeeded even if the session cannot rebuild its view
+    /// from the stream afterwards. The failing rebuild must only cost the
+    /// session its projection: the watermark is invalidated, the next statement
+    /// replays, and no ROLLBACK of the committed transaction ever happens.
+    #[tokio::test]
+    async fn commit_reports_success_when_the_post_durability_rebuild_fails() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut writer = open_session(&shared).await;
+        writer
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+        writer.execute(statement("BEGIN")).await.expect("begin");
+        writer
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+
+        // The record becomes durable, then the session's rebuild of it fails.
+        writer.take_replay_count_for_test();
+        shared.fail_next_projection();
+        assert_eq!(
+            writer.execute(statement("COMMIT")).await.expect("commit"),
+            command("COMMIT"),
+            "a COMMIT that reached the WAL must never be reported as failed"
+        );
+        assert!(
+            writer.take_replay_count_for_test() >= 1,
+            "COMMIT must attempt a post-durability rebuild (the armed fault must have fired)"
+        );
+
+        // The row is durable: a session that never saw the fault reads it.
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read committed row from a fresh session")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+        // The writer recovers on its next statement instead of staying broken.
+        assert_eq!(
+            writer
+                .execute(statement("SELECT * FROM accounts"))
+                .await
+                .expect("the writer must recover from a failed post-commit rebuild")
+                .clone(),
+            QueryResult::Rows {
+                columns: vec!["id".to_owned(), "name".to_owned()],
+                column_types: vec![],
+                rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
+            }
+        );
     }
 
     /// P1-3 — ROLLBACK after a statement error inside a transaction, as
