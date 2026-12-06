@@ -1,0 +1,183 @@
+import type { Profile } from "./config.js";
+import { PROFILES } from "./config.js";
+
+/**
+ * Acceptance receipt of design §11: one JSON file per run, schema versioned in the package. The receipt
+ * is what makes RTO and RPO comparable between runs, so the thresholds live here rather than in prose.
+ */
+
+export const RECEIPT_SCHEMA = "sentbase-recovery/receipt/1";
+
+export type TargetReached = "instant" | "end-of-wal" | "latest";
+
+export type PhaseName = "resolve" | "baseDownload" | "extract" | "walFetch" | "replay" | "promote" | "checks";
+
+export type Timings = Record<PhaseName, number>;
+
+export const PHASES: readonly PhaseName[] = [
+  "resolve",
+  "baseDownload",
+  "extract",
+  "walFetch",
+  "replay",
+  "promote",
+  "checks",
+];
+
+export function emptyTimings(): Timings {
+  return { resolve: 0, baseDownload: 0, extract: 0, walFetch: 0, replay: 0, promote: 0, checks: 0 };
+}
+
+export interface Receipt {
+  schema: string;
+  tenant: string;
+  cluster: string;
+  profile: Profile;
+  toolGitSha: string;
+  imageDigests: Record<string, string>;
+  postgresVersion: string;
+  databaseBytes: number;
+  base: { backupId: string; ageMinutes: number; bytes: number };
+  wal: { segments: number; bytes: number };
+  targetTime: string | "latest";
+  targetReached: TargetReached;
+  kid: string | "none";
+  bucket: string;
+  failureDomain: string;
+  timings: Timings;
+  rates: Record<PhaseName, number>;
+  totals: { phaseMs: number; bytes: number; plaintextBytes: number; ciphertextBytes: number };
+  thresholds: { rpoMinutes: number; rtoMinutes: number };
+  verdict: "pass" | "fail";
+  synthetic: boolean;
+  findings: string[];
+}
+
+/** Every field the schema promises; `receipt check` reports a missing one rather than guessing. */
+export const RECEIPT_FIELDS = [
+  "schema",
+  "tenant",
+  "cluster",
+  "profile",
+  "toolGitSha",
+  "imageDigests",
+  "postgresVersion",
+  "databaseBytes",
+  "base",
+  "wal",
+  "targetTime",
+  "targetReached",
+  "kid",
+  "bucket",
+  "failureDomain",
+  "timings",
+  "rates",
+  "totals",
+  "thresholds",
+  "verdict",
+  "synthetic",
+  "findings",
+] as const;
+
+/** RTO thresholds of design §11: 2 h standard, 4 h geo. */
+export function rtoMinutes(profile: Profile): number {
+  return profile === "geo" ? 240 : 120;
+}
+
+export function rateMiB(bytes: number, ms: number): number {
+  if (bytes <= 0 || ms <= 0) return 0;
+  return bytes / 1024 ** 2 / (ms / 1000);
+}
+
+export interface ReceiptInput {
+  tenant: string;
+  cluster: string;
+  profile: Profile;
+  toolGitSha: string;
+  imageDigests: Record<string, string>;
+  postgresVersion: string;
+  databaseBytes: number;
+  base: { backupId: string; ageMinutes: number; bytes: number };
+  wal: { segments: number; bytes: number };
+  targetTime: string | "latest";
+  targetReached: TargetReached;
+  kid: string | "none";
+  bucket: string;
+  failureDomain: string;
+  timings: Timings;
+  verdict: "pass" | "fail";
+  synthetic?: boolean;
+  plaintextBytes?: number;
+  ciphertextBytes?: number;
+  findings?: string[];
+}
+
+export function buildReceipt(input: ReceiptInput): Receipt {
+  const rates = emptyTimings() as Record<PhaseName, number>;
+  // Only the phases that move bytes have a meaningful rate; the others report zero rather than Infinity.
+  rates.baseDownload = rateMiB(input.base.bytes, input.timings.baseDownload);
+  rates.walFetch = rateMiB(input.wal.bytes, input.timings.walFetch);
+  const phaseMs = PHASES.reduce((sum, phase) => sum + input.timings[phase], 0);
+  return {
+    schema: RECEIPT_SCHEMA,
+    tenant: input.tenant,
+    cluster: input.cluster,
+    profile: input.profile,
+    toolGitSha: input.toolGitSha,
+    imageDigests: input.imageDigests,
+    postgresVersion: input.postgresVersion,
+    databaseBytes: input.databaseBytes,
+    base: input.base,
+    wal: input.wal,
+    targetTime: input.targetTime,
+    targetReached: input.targetReached,
+    kid: input.kid,
+    bucket: input.bucket,
+    failureDomain: input.failureDomain,
+    timings: input.timings,
+    rates,
+    totals: {
+      phaseMs,
+      bytes: input.base.bytes + input.wal.bytes,
+      plaintextBytes: input.plaintextBytes ?? 0,
+      ciphertextBytes: input.ciphertextBytes ?? 0,
+    },
+    thresholds: { rpoMinutes: PROFILES[input.profile].rpoMinutes, rtoMinutes: rtoMinutes(input.profile) },
+    verdict: input.verdict,
+    synthetic: input.synthetic === true,
+    findings: input.findings ?? [],
+  };
+}
+
+export interface CheckOptions {
+  rtoMinutes: number;
+  requireInstant?: boolean;
+}
+
+export interface CheckResult {
+  pass: boolean;
+  findings: string[];
+}
+
+/** `receipt check`: a receipt passes only on a pass verdict, a met RTO and a reached target. */
+export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResult {
+  const findings: string[] = [];
+  if (receipt.schema !== RECEIPT_SCHEMA) {
+    findings.push(`schema ${receipt.schema} is not ${RECEIPT_SCHEMA}`);
+  }
+  for (const field of RECEIPT_FIELDS) {
+    if (!(field in receipt)) findings.push(`field ${field} is missing`);
+  }
+  if (receipt.verdict !== "pass") findings.push(`verdict is ${receipt.verdict}`);
+  const elapsed = receipt.timings.checks > 0 ? receipt.totals.phaseMs : Infinity;
+  if (!(elapsed <= options.rtoMinutes * 60_000)) {
+    findings.push(
+      `RTO ${Math.round(receipt.totals.phaseMs / 1000)} s exceeds ${options.rtoMinutes} min or no phase was timed`,
+    );
+  }
+  if (options.requireInstant === true && receipt.targetReached !== "instant") {
+    findings.push(`target reached is ${receipt.targetReached}, not the requested instant`);
+  }
+  if (receipt.timings.checks <= 0) findings.push("the check phase was not timed: the restore did not complete");
+  return { pass: findings.length === 0, findings };
+}
