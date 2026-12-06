@@ -149,8 +149,34 @@ vitest: npm-ci build ## Run all vitest suites (npm test), including SQL parity's
 test-image-receipt: toolchain ## Test image receipts against failed checks, stale SHAs and image substitution
 	$(TOOLCHAIN_RUN) node --test tools/image-receipt.test.mjs
 
+# ----- Recovery package (lot 1.0, BR10-EX1: additive targets only) ----------
+
+.PHONY: test-recovery
+test-recovery: npm-ci ## Run the sentbase-recovery vitest suites (no docker, no cluster)
+	$(TOOLCHAIN_RUN) $(NPM) run test:recovery
+
+.PHONY: lab-recovery-pin
+lab-recovery-pin: npm-ci ## Record the s5cmd release URL and SHA-256 used by the recovery lab
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/pin.ts
+
+.PHONY: lab-recovery-up
+lab-recovery-up: npm-ci ## Start the disposable recovery lab (local docker only)
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/lab.ts up
+
+.PHONY: lab-recovery-down
+lab-recovery-down: npm-ci ## Destroy the disposable recovery lab (containers, network, volumes)
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/lab.ts down
+
+.PHONY: lab-recovery-prove
+lab-recovery-prove: npm-ci ## Run the recovery scenario suite and write one receipt per scenario
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/prove.ts
+
+.PHONY: lab-recovery-drill
+lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_GB=n (default 1)
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/drill.ts --size-gb ${SIZE_GB:-1}
+
 .PHONY: check
-check: lint test check-ts check-no-python check-manifests vitest test-image-receipt test-attribution test-workflow check-license check-image-inputs check-ci scope-check ## Full check pipeline
+check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-ci scope-check ## Full check pipeline
 
 .PHONY: check-license
 check-license: toolchain ## Check every workspace package and the npm manifest declare MIT
