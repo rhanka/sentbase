@@ -1,0 +1,308 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  hkdfSync,
+  randomBytes,
+} from "node:crypto";
+import type { KeyObject } from "node:crypto";
+
+/**
+ * `sbenc1`: client-side container for every archived object (design §6).
+ *
+ * The archive runner holds only the tenant's public key, so it can write and cannot read what it wrote.
+ * The per-object data key is wrapped with a key derived from a fresh ephemeral X25519 exchange, and the
+ * bucket-relative object key is bound into both the header tag and every chunk's AAD.
+ */
+
+export const MAGIC = Buffer.from("SBENC001", "ascii");
+export const CHUNK_BYTES = 1_048_576;
+export const MAX_OBJECT_KEY = 1024;
+/** magic 8 + kid 16 + ephPub 32 + noncePrefix 7 + objectKeyLen 2 */
+export const HEADER_BYTES_WITHOUT_KEY = 65;
+const WRAP_INFO = Buffer.from("sbenc1-wrap-v1", "ascii");
+const ZERO_SALT = Buffer.alloc(32);
+const ZERO_NONCE = Buffer.alloc(12);
+const TAG_BYTES = 16;
+const MAX_CHUNKS = 0xffff_fffe;
+
+export interface KeyPair {
+  /** base64url(raw 32 bytes) */
+  publicKey: string;
+  /** base64url(raw 32 bytes) */
+  privateKey: string;
+}
+
+export interface RandomSource {
+  ephemeralPrivate(): Buffer;
+  dataKey(): Buffer;
+  noncePrefix(): Buffer;
+}
+
+export const systemRandom: RandomSource = {
+  ephemeralPrivate: () => randomBytes(32),
+  dataKey: () => randomBytes(32),
+  noncePrefix: () => randomBytes(7),
+};
+
+export class SbencError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SbencError";
+  }
+}
+
+export function generateKeyPair(): KeyPair {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  return {
+    publicKey: rawPublic(publicKey).toString("base64url"),
+    privateKey: rawPrivate(privateKey).toString("base64url"),
+  };
+}
+
+function rawPublic(key: KeyObject): Buffer {
+  const jwk = key.export({ format: "jwk" }) as { x?: string };
+  if (!jwk.x) throw new SbencError("not an X25519 public key");
+  return Buffer.from(jwk.x, "base64url");
+}
+
+function rawPrivate(key: KeyObject): Buffer {
+  const jwk = key.export({ format: "jwk" }) as { d?: string };
+  if (!jwk.d) throw new SbencError("not an X25519 private key");
+  return Buffer.from(jwk.d, "base64url");
+}
+
+function importPublic(raw: Buffer): KeyObject {
+  if (raw.length !== 32) throw new SbencError("X25519 public key must be 32 raw bytes");
+  return createPublicKey({ key: { kty: "OKP", crv: "X25519", x: raw.toString("base64url") }, format: "jwk" });
+}
+
+function importPrivate(raw: Buffer, publicRaw?: Buffer): KeyObject {
+  if (raw.length !== 32) throw new SbencError("X25519 private key must be 32 raw bytes");
+  // `node:crypto` requires the public part alongside `d` when importing a JWK. For a generated key it is
+  // the real one; for injected test randomness a zero placeholder is enough, because the import
+  // re-derives the public key from the scalar (verified in the sbenc test vectors).
+  const x = (publicRaw ?? Buffer.alloc(32)).toString("base64url");
+  return createPrivateKey({
+    key: { kty: "OKP", crv: "X25519", d: raw.toString("base64url"), x },
+    format: "jwk",
+  });
+}
+
+export function decodePublicKey(publicKey: string): Buffer {
+  const raw = Buffer.from(publicKey, "base64url");
+  if (raw.length !== 32) throw new SbencError("public key must decode to 32 raw bytes");
+  return raw;
+}
+
+export function decodePrivateKey(privateKey: string): Buffer {
+  const raw = Buffer.from(privateKey, "base64url");
+  if (raw.length !== 32) throw new SbencError("private key must decode to 32 raw bytes");
+  return raw;
+}
+
+/** `kid` = lowercase hex of the first 8 bytes of SHA-256(raw public key), 16 ASCII characters. */
+export function kidOf(publicKey: string): string {
+  return kidOfRaw(decodePublicKey(publicKey));
+}
+
+export function kidOfRaw(rawPublicKey: Buffer): string {
+  return createHash("sha256").update(rawPublicKey).digest("hex").slice(0, 16);
+}
+
+function deriveWrapKey(shared: Buffer, ephPublic: Buffer, tenantPublic: Buffer): Buffer {
+  // Reject a low-order public key, whose shared secret is all zeroes.
+  if (shared.every((byte) => byte === 0)) throw new SbencError("X25519 produced an all-zero shared secret");
+  const info = Buffer.concat([WRAP_INFO, ephPublic, tenantPublic]);
+  return Buffer.from(hkdfSync("sha256", shared, ZERO_SALT, info, 32));
+}
+
+function u32(value: number): Buffer {
+  const out = Buffer.alloc(4);
+  out.writeUInt32BE(value >>> 0, 0);
+  return out;
+}
+
+function chunkAad(index: number, finalFlag: number): Buffer {
+  return Buffer.concat([u32(index), Buffer.from([finalFlag])]);
+}
+
+function chunkNonce(prefix: Buffer, index: number, finalFlag: number): Buffer {
+  return Buffer.concat([prefix, u32(index), Buffer.from([finalFlag])]);
+}
+
+export interface EncryptInput {
+  plaintext: Buffer;
+  /** Bucket-relative object key, `<tenant>/<cluster>/v1/…`, no leading slash. */
+  objectKey: string;
+  publicKey: string;
+  /** Tests inject fixed randomness; production uses `systemRandom`. */
+  random?: RandomSource;
+}
+
+export function encrypt(input: EncryptInput): Buffer {
+  const { plaintext, objectKey, publicKey } = input;
+  const tenantPublic = decodePublicKey(publicKey);
+  const keyBytes = Buffer.from(objectKey, "utf8");
+  if (keyBytes.length === 0 || keyBytes.length > MAX_OBJECT_KEY) {
+    throw new SbencError(`objectKey must be 1..${MAX_OBJECT_KEY} bytes`);
+  }
+  if (keyBytes.includes(0)) throw new SbencError("objectKey must be UTF-8 without NUL");
+  const random = input.random ?? systemRandom;
+
+  const dataKey = random.dataKey();
+  const noncePrefix = random.noncePrefix();
+  if (dataKey.length !== 32) throw new SbencError("data key must be 32 bytes");
+  if (noncePrefix.length !== 7) throw new SbencError("nonce prefix must be 7 bytes");
+
+  const ephPrivateRaw = random.ephemeralPrivate();
+  const ephPrivate = importPrivate(ephPrivateRaw);
+  const ephPublic = rawPublic(createPublicKey(ephPrivate));
+  const shared = diffieHellman({ privateKey: ephPrivate, publicKey: importPublic(tenantPublic) });
+  const wrapKey = deriveWrapKey(shared, ephPublic, tenantPublic);
+
+  const fixed = Buffer.concat([
+    MAGIC,
+    Buffer.from(kidOf(publicKey), "ascii"),
+    ephPublic,
+    noncePrefix,
+    u16(keyBytes.length),
+    keyBytes,
+  ]);
+  const wrapCipher = createCipheriv("aes-256-gcm", wrapKey, ZERO_NONCE);
+  wrapCipher.setAAD(fixed);
+  const wrapped = Buffer.concat([wrapCipher.update(dataKey), wrapCipher.final(), wrapCipher.getAuthTag()]);
+
+  const chunks: Buffer[] = [fixed, wrapped];
+  const chunkCount = Math.max(1, Math.ceil(plaintext.length / CHUNK_BYTES));
+  if (chunkCount > MAX_CHUNKS) throw new SbencError("input too large for the chunk index space");
+  for (let index = 0; index < chunkCount; index++) {
+    const start = index * CHUNK_BYTES;
+    const slice = plaintext.subarray(start, Math.min(start + CHUNK_BYTES, plaintext.length));
+    const finalFlag = index === chunkCount - 1 ? 1 : 0;
+    const cipher = createCipheriv("aes-256-gcm", dataKey, chunkNonce(noncePrefix, index, finalFlag));
+    cipher.setAAD(chunkAad(index, finalFlag));
+    const body = Buffer.concat([cipher.update(slice), cipher.final(), cipher.getAuthTag()]);
+    chunks.push(u32(slice.length), body);
+  }
+  return Buffer.concat(chunks);
+}
+
+function u16(value: number): Buffer {
+  const out = Buffer.alloc(2);
+  out.writeUInt16BE(value, 0);
+  return out;
+}
+
+export interface DecryptInput {
+  sealed: Buffer;
+  /** The key that was requested from the store; it must equal the key bound in the header. */
+  objectKey: string;
+  privateKey?: string;
+  privateKeys?: string[];
+}
+
+/**
+ * Design §6 "Decryption MUST": select by kid, verify the header tag first, require the bound key to
+ * match, reject oversized chunks, require consecutive indexes, exactly one final chunk, no trailing byte.
+ * No plaintext of a chunk is released before its tag verifies.
+ */
+export function decrypt(input: DecryptInput): Buffer {
+  const { sealed, objectKey } = input;
+  const candidates = [...(input.privateKeys ?? []), ...(input.privateKey ? [input.privateKey] : [])];
+  if (candidates.length === 0) throw new SbencError("no private key supplied");
+
+  if (sealed.length < HEADER_BYTES_WITHOUT_KEY + 4 + TAG_BYTES) {
+    throw new SbencError("header truncated");
+  }
+  if (!sealed.subarray(0, 8).equals(MAGIC)) throw new SbencError("not an sbenc1 object");
+  const kid = sealed.subarray(8, 24).toString("ascii");
+  const ephPublic = sealed.subarray(24, 56);
+  const noncePrefix = sealed.subarray(56, 63);
+  const objectKeyLength = sealed.readUInt16BE(63);
+  if (objectKeyLength < 1 || objectKeyLength > MAX_OBJECT_KEY) {
+    throw new SbencError("header object key length out of range");
+  }
+  const headerEnd = HEADER_BYTES_WITHOUT_KEY + objectKeyLength;
+  if (sealed.length < headerEnd + 32 + TAG_BYTES) throw new SbencError("header truncated");
+  const boundKey = sealed.subarray(HEADER_BYTES_WITHOUT_KEY, headerEnd).toString("utf8");
+  if (boundKey !== objectKey) {
+    throw new SbencError(`object key mismatch: header binds ${boundKey}`);
+  }
+
+  // Candidates are private keys; the kid is computed on the public key each one derives, so a caller
+  // never has to carry the public half next to the private one.
+  let privateKey: KeyObject | null = null;
+  let tenantPublic: Buffer | null = null;
+  for (const candidate of candidates) {
+    const imported = importPrivate(decodePrivateKey(candidate));
+    const publicRaw = rawPublic(createPublicKey(imported));
+    if (kidOfRaw(publicRaw) !== kid) continue;
+    privateKey = imported;
+    tenantPublic = publicRaw;
+    break;
+  }
+  if (!privateKey || !tenantPublic) {
+    throw new SbencError(`no key for kid ${kid}: this host does not hold the key`);
+  }
+  const shared = diffieHellman({ privateKey, publicKey: importPublic(ephPublic) });
+  const wrapKey = deriveWrapKey(shared, ephPublic, tenantPublic);
+
+  const fixed = sealed.subarray(0, headerEnd);
+  const wrapped = sealed.subarray(headerEnd, headerEnd + 32 + TAG_BYTES);
+  const unwrap = createDecipheriv("aes-256-gcm", wrapKey, ZERO_NONCE);
+  unwrap.setAAD(fixed);
+  unwrap.setAuthTag(wrapped.subarray(32));
+  let dataKey: Buffer;
+  try {
+    dataKey = Buffer.concat([unwrap.update(wrapped.subarray(0, 32)), unwrap.final()]);
+  } catch {
+    throw new SbencError(`header authentication failed for kid ${kid}: this host does not hold the key`);
+  }
+
+  const parts: Buffer[] = [];
+  let offset = headerEnd + 32 + TAG_BYTES;
+  let index = 0;
+  let sawFinal = false;
+  while (offset < sealed.length) {
+    if (sawFinal) throw new SbencError("trailing byte after the final chunk");
+    if (sealed.length - offset < 4 + TAG_BYTES) throw new SbencError("chunk truncated");
+    const length = sealed.readUInt32BE(offset);
+    if (length > CHUNK_BYTES) throw new SbencError(`chunk ${index} declares ${length} bytes`);
+    if (index === MAX_CHUNKS) throw new SbencError("chunk index space exhausted");
+    const remaining = sealed.length - offset;
+    // A final chunk is followed by nothing; any byte after it is the stream being longer than it claims.
+    if (length < CHUNK_BYTES && remaining > 4 + length + TAG_BYTES && remaining < 4 + CHUNK_BYTES + TAG_BYTES) {
+      throw new SbencError(`chunk ${index} truncated before the end, or a trailing byte`);
+    }
+    // A chunk is final exactly when it is the last bytes in the stream; every other one is full.
+    const finalFlag = remaining === 4 + length + TAG_BYTES ? 1 : 0;
+    if (finalFlag === 0 && length !== CHUNK_BYTES) {
+      throw new SbencError(`chunk ${index} truncated before a full chunk`);
+    }
+    if (remaining < 4 + length + TAG_BYTES) {
+      throw new SbencError(`chunk ${index} truncated`);
+    }
+    const body = sealed.subarray(offset + 4, offset + 4 + length);
+    const tag = sealed.subarray(offset + 4 + length, offset + 4 + length + TAG_BYTES);
+    const decipher = createDecipheriv("aes-256-gcm", dataKey, chunkNonce(noncePrefix, index, finalFlag));
+    decipher.setAAD(chunkAad(index, finalFlag));
+    decipher.setAuthTag(tag);
+    let plain: Buffer;
+    try {
+      plain = Buffer.concat([decipher.update(body), decipher.final()]);
+    } catch {
+      throw new SbencError(`chunk ${index} failed authentication`);
+    }
+    parts.push(plain);
+    offset += 4 + length + TAG_BYTES;
+    if (finalFlag === 1) sawFinal = true;
+    index += 1;
+  }
+  if (!sawFinal) throw new SbencError("stream ended before the final chunk");
+  return Buffer.concat(parts);
+}

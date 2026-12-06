@@ -1,0 +1,36 @@
+{
+  "comment": "Fixed sbenc1 vectors (design §6): a change in the byte layout changes these digests. Test-only keys.",
+  "objectKey": "geo/geo-prod/v1/wal/00000001/000000010000000000000003.zst",
+  "publicKey": "3Xm3t-11eMbfV6InogkPT04Fnenuo5ZcMl950F6ifHA",
+  "privateKey": "cDGp10JCtZf0lpLJHh09zmqKjRUdN1PsxIeDpMxG_XU",
+  "vectors": [
+    {
+      "label": "empty input",
+      "plaintextBytes": 0,
+      "plaintextSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sealedBytes": 190,
+      "sealedSha256": "21c7787e9dfbb6921be93fc5d21093954a826da96feb3533710eda184f72ceb9"
+    },
+    {
+      "label": "one byte",
+      "plaintextBytes": 1,
+      "plaintextSha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "sealedBytes": 191,
+      "sealedSha256": "002661b810cd170b9ffd4c0732667f6788afcf9d131d41c403fdcc1856555b6a"
+    },
+    {
+      "label": "exactly one chunk",
+      "plaintextBytes": 1048576,
+      "plaintextSha256": "4e29ad18ab9f42d7c233500771a39d7c852b200baf328fd00fbbe3fecea1eb56",
+      "sealedBytes": 1048766,
+      "sealedSha256": "390d67bcfe4af4b8815f3d37838d5c6cb1a092b39e9cdec1465538ca57715f22"
+    },
+    {
+      "label": "one chunk plus one byte",
+      "plaintextBytes": 1048577,
+      "plaintextSha256": "2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e",
+      "sealedBytes": 1048787,
+      "sealedSha256": "864d53f064186f01b3e4a4ee6b73c9f4a969b2935b5ce0b868279e7e808b779e"
+    }
+  ]
+}
