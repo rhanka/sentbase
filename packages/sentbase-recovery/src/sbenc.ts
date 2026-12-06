@@ -81,16 +81,19 @@ function importPublic(raw: Buffer): KeyObject {
   return createPublicKey({ key: { kty: "OKP", crv: "X25519", x: raw.toString("base64url") }, format: "jwk" });
 }
 
-function importPrivate(raw: Buffer, publicRaw?: Buffer): KeyObject {
+function importPrivate(raw: Buffer): KeyObject {
   if (raw.length !== 32) throw new SbencError("X25519 private key must be 32 raw bytes");
-  // `node:crypto` requires the public part alongside `d` when importing a JWK. For a generated key it is
-  // the real one; for injected test randomness a zero placeholder is enough, because the import
-  // re-derives the public key from the scalar (verified in the sbenc test vectors).
-  const x = (publicRaw ?? Buffer.alloc(32)).toString("base64url");
-  return createPrivateKey({
-    key: { kty: "OKP", crv: "X25519", d: raw.toString("base64url"), x },
-    format: "jwk",
-  });
+  // A JWK private key carries `x` as well as `d`, and a placeholder `x` is rejected by the OpenSSL behind
+  // Node 26 ("Invalid JWK OKP key"). The PKCS#8 encoding holds only the scalar, so the public key is always
+  // derived from `d` and no caller has to supply it.
+  return createPrivateKey({ key: pkcs8Of(raw), format: "der", type: "pkcs8" });
+}
+
+/** PKCS#8 wrapper of a raw X25519 private key: a fixed prefix, the 32-byte scalar, and a fixed suffix. */
+const PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
+
+function pkcs8Of(raw: Buffer): Buffer {
+  return Buffer.concat([PKCS8_PREFIX, raw]);
 }
 
 export function decodePublicKey(publicKey: string): Buffer {
