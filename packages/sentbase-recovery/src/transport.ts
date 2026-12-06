@@ -1,0 +1,154 @@
+import type { SourceConfig } from "./config.js";
+
+export type { ExecFileImpl, ExecResult } from "./exec.js";
+import type { ExecFileImpl, ExecResult } from "./exec.js";
+
+export interface PrivilegeProbe {
+  uid: number;
+  available: string[];
+}
+
+/**
+ * Every argument the transport will accept: a fixed binary name, a path under a declared root, a spool
+ * file name, or a plain flag/value. Anything else is refused before the child process exists, so a file
+ * name read from a listing can never become a shell fragment (design §2).
+ */
+const SPOOL_NAME = /^(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)$/;
+const SAFE_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/;
+const SQL_FIRST_WORDS = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT|WITH)\b/i;
+
+function isSqlText(arg: string): boolean {
+  return /[\s'"()*=<>;]/.test(arg) && SQL_FIRST_WORDS.test(arg.trim());
+}
+
+export class ExecTransport {
+  private readonly execFile: ExecFileImpl;
+  private readonly source: SourceConfig;
+  private prefix: string[];
+
+  constructor(options: { execFile: ExecFileImpl; source: SourceConfig; privilegePrefix?: string[] }) {
+    this.execFile = options.execFile;
+    this.source = options.source;
+    this.prefix = options.privilegePrefix ?? [];
+  }
+
+  get pgdata(): string {
+    return this.source.pgdata;
+  }
+
+  get spool(): string {
+    return this.source.spool;
+  }
+
+  /** Set once `doctor` has read the container's uid (design §2). */
+  setPrivilegePrefix(probe: PrivilegeProbe): void {
+    this.prefix = privilegeDropPrefix(probe);
+  }
+
+  /** Run one argv inside the database container; never builds a shell string. */
+  async run(argv: readonly string[], options: { input?: string } = {}): Promise<ExecResult> {
+    if (argv.length === 0) throw new Error("empty argv");
+    for (const arg of argv) this.assertArgument(arg);
+    const inner = [...this.prefix, ...argv];
+    const source = this.source;
+    if (source.transport === "docker") {
+      return this.execFile("docker", ["exec", "-i", "-u", "postgres", source.container, ...inner], {
+        input: options.input,
+      });
+    }
+    return this.execFile(
+      "kubectl",
+      [
+        "exec",
+        "-i",
+        "-n",
+        source.namespace ?? "",
+        source.pod ?? "",
+        "-c",
+        source.container,
+        "--",
+        ...inner,
+      ],
+      { input: options.input },
+    );
+  }
+
+  /** Read a spool file as bytes through the exec, capped so a hostile listing cannot exhaust memory. */
+  async cat(name: string, cap: number): Promise<Buffer> {
+    if (!SPOOL_NAME.test(name)) throw new Error(`refusing to cat ${name}: not a spool file name`);
+    const result = await this.run(["cat", `${this.source.spool}/${name}`]);
+    if (result.code !== 0) throw new Error(`cat ${name} exited ${result.code}: ${result.stderr.trim()}`);
+    const bytes = Buffer.from(result.stdout, "binary");
+    if (bytes.length > cap) throw new Error(`cat ${name} produced ${bytes.length} bytes, above the ${cap} cap`);
+    return bytes;
+  }
+
+  private assertArgument(arg: string): void {
+    if (SAFE_ARG.test(arg)) return;
+    if (isSqlText(arg)) return;
+    if (arg.startsWith(this.source.spool + "/")) {
+      const name = arg.slice(this.source.spool.length + 1);
+      if (SPOOL_NAME.test(name) || /^\.?[0-9A-F]{24}\.tmp$/.test(name)) return;
+      throw new Error(`refusing argument outside the allowed shapes: ${arg}`);
+    }
+    if (arg.startsWith(this.source.pgdata + "/")) {
+      const rest = arg.slice(this.source.pgdata.length + 1);
+      if (/^[A-Za-z0-9_.-]+$/.test(rest)) return;
+    }
+    throw new Error(`refusing argument outside the allowed shapes: ${arg}`);
+  }
+}
+
+/**
+ * Design §2: every database-side command runs as `postgres`. The official image's entrypoint moved to
+ * `gosu` while older builds ship `su-exec`, so the uid decides and both are probed.
+ */
+export function privilegeDropPrefix(probe: PrivilegeProbe): string[] {
+  if (probe.uid === 70) return [];
+  if (probe.uid !== 0) throw new Error(`exec runs as uid ${probe.uid}; refusing to run database commands`);
+  for (const helper of ["su-exec", "gosu"]) {
+    if (probe.available.includes(helper)) return [helper, "postgres"];
+  }
+  throw new Error("no privilege drop available for uid 0");
+}
+
+/** Argv shapes the runner uses; kept here so both transports render the same command. */
+export const commandArgv = {
+  psql: (role: string, sql: string): string[] => [
+    "psql",
+    "-U",
+    role,
+    "-X",
+    "-A",
+    "-t",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-c",
+    sql,
+  ],
+  psqlSession: (role: string): string[] => ["psql", "-U", role, "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1"],
+  pgBasebackup: (role: string, backupId: string): string[] => [
+    "pg_basebackup",
+    "-U",
+    role,
+    "-D",
+    "-",
+    "-Ft",
+    "-X",
+    "none",
+    "-c",
+    "fast",
+    "--manifest-checksums=SHA256",
+    "-l",
+    backupId,
+  ],
+  pgVerifybackup: (pgdata: string, extra: string[] = []): string[] => [
+    "pg_verifybackup",
+    "-n",
+    pgdata,
+    ...extra,
+  ],
+  pgCtl: (pgdata: string, ...rest: string[]): string[] => ["pg_ctl", "-D", pgdata, ...rest],
+  tarExtract: (pgdata: string): string[] => ["tar", "-xf", "-", "-C", pgdata],
+  rm: (path: string): string[] => ["rm", "-f", path],
+};
