@@ -2165,6 +2165,64 @@ mod session_txn {
         );
     }
 
+    /// P0-1 — a batch prepared against a stale view and then renumbered must
+    /// still be validated against the tail it is appended to. The renumber only
+    /// rewrites `tx_id`/`ts`; the mutations are replayed against the canonical
+    /// projection inside the root range, so a batch whose rows conflict with a
+    /// sibling's commit is rejected *before* the WAL and the stream stays
+    /// replayable.
+    #[tokio::test]
+    async fn renumbered_batch_is_validated_against_the_canonical_tail() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut stale = open_session(&shared).await;
+        let mut sibling = open_session(&shared).await;
+        stale
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        // The stale session prepares against its own view of the tail...
+        sibling
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("sibling insert");
+        // ...while the sibling commits key 1 behind its back, so the batch this
+        // session is about to append carries a row the durable stream already
+        // holds under the same primary key.
+        let conflicted = stale
+            .execute(statement(
+                "DO $$ BEGIN INSERT INTO accounts VALUES (1, 'Grace'); INSERT INTO accounts VALUES (2, 'Linus'); END; $$",
+            ))
+            .await;
+        assert!(
+            conflicted.is_err(),
+            "a renumbered batch must be validated against the canonical tail, got {conflicted:?}"
+        );
+
+        // Nothing of the rejected batch reached the WAL, and the loser did not
+        // corrupt the stream: a fresh projection still opens and reads.
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read after the rejected batch")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
+            "a batch rejected on the append must leave the durable stream intact"
+        );
+        // And the losing session stays usable.
+        stale
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Linus')"))
+            .await
+            .expect("insert after the rejected batch");
+    }
+
     /// P0-1 — a COMMIT that conflicts with a row a sibling committed in the
     /// meantime must fail cleanly, leave the WAL replayable, and leave the
     /// losing session usable.
