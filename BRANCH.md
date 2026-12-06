@@ -59,6 +59,9 @@ stored off-domain and encrypted under a key the service never holds (design
     recipe changes. `make check` gains `test-recovery` once the suite exists.
   - Rollback: remove the added targets (and the `test-recovery` entry in `check`); nothing else
     depends on them.
+  - Landed scope: `test-recovery` plus the five lab targets, all `.PHONY`, all invoking the pinned
+    toolchain image through `$(TOOLCHAIN_RUN)`; the lab drives the host docker CLI as design §9
+    states (no `docker.sock` is mounted anywhere).
 - subagent/agent: `attention` — the `Makefile` diff is bounded to the targets above.
 - conductor/owner: `acknowledge` — sign-off on `BR10-EX1` and on the stage A / stage B split on PR.
 
@@ -69,8 +72,8 @@ stored off-domain and encrypted under a key the service never holds (design
   - [ ] Step 0: record each `unverified` assumption of design §13 in `docs/recovery/ASSUMPTIONS.md`
         (docker lab only, no cluster).
 - [ ] **Lot 1 — Mount points: config, transport, package skeleton**
-  - [ ] Package skeleton (`packages/sentbase-recovery`), config schema and validation.
-  - [ ] `ExecTransport` (docker + kubectl argv rendering, privilege drop), `test-recovery` target.
+  - [x] Package skeleton (`packages/sentbase-recovery`), config schema and validation.
+  - [x] `ExecTransport` (docker + kubectl argv rendering, privilege drop), `test-recovery` target.
   - [ ] Lot gate: `make lint` + `make test-recovery` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 - [ ] **Lot 2 — Analysis core and `verify`**
   - [ ] Segment arithmetic, spool name filter, contiguity, freshness, base age.
