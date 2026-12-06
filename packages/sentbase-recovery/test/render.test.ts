@@ -120,6 +120,15 @@ describe("RBAC", () => {
     expect(text).toContain('apiGroups:\n      - ""');
   });
 
+  it("renders only the settings for a docker source, which has no cluster to grant in", () => {
+    const text = renderAll({
+      ...config,
+      source: { ...config.source, transport: "docker", namespace: undefined, pod: undefined },
+    });
+    expect(text).toContain("archive_timeout = 300");
+    expect(text).not.toContain("kind: Role");
+  });
+
   it("refuses to render RBAC for a docker source", () => {
     expect(() =>
       renderRole({ ...config.source, transport: "docker", namespace: undefined, pod: undefined }),

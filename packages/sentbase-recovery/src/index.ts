@@ -1,0 +1,215 @@
+/**
+ * `@sentropic/sentbase-recovery`: WAL archiving, base backups, gap detection and point-in-time restore for a
+ * plain PostgreSQL primary (design LOT-1.0). No runtime dependency: Node builtins only.
+ */
+
+export {
+  parseConfig,
+  credentialsFor,
+  ConfigError,
+  PROFILES,
+  isInside,
+  type RecoveryConfig,
+  type SourceConfig,
+  type TargetConfig,
+  type CredentialRole,
+  type Profile,
+} from "./config.js";
+
+export {
+  defaultExecFile,
+  type ExecFileImpl,
+  type ExecResult,
+} from "./exec.js";
+
+export {
+  ExecTransport,
+  commandArgv,
+  privilegeDropPrefix,
+  type PrivilegeProbe,
+} from "./transport.js";
+
+export {
+  classifySpoolName,
+  segmentsPerLogFile,
+  parseSegment,
+  formatSegment,
+  stopSegmentOf,
+  parseLsn,
+  formatLsn,
+  isExactSegment,
+  contiguity,
+  lastRestorableInstant,
+  type ContiguityResult,
+  type ParsedSegment,
+  type SpoolKind,
+} from "./analysis.js";
+
+export {
+  freshnessLevel,
+  baseAgeLevel,
+  verifyTarget,
+  worstLevel,
+  objectPrefix,
+  fenceKey,
+  walKey,
+  type BaseBackupRecord,
+  type BasePrefix,
+  type Finding,
+  type Heartbeat,
+  type ListEntry,
+  type PartRecord,
+  type TargetListing,
+  type TargetReport,
+  type VerifyLevel,
+} from "./verify.js";
+
+export {
+  generateKeyPair,
+  kidOf,
+  encrypt,
+  decrypt,
+  systemRandom,
+  SbencError,
+  CHUNK_BYTES,
+  MAGIC,
+  type KeyPair,
+  type RandomSource,
+} from "./sbenc.js";
+
+export { keygen, type KeygenResult } from "./keygen.js";
+
+export {
+  S3Client,
+  toUrl,
+  parseLsJson,
+  type ListEntryS3,
+  type S5Exec,
+} from "./s3.js";
+
+export {
+  prefixFor,
+  fenceKeyFor,
+  fenceEntryName,
+  parseFence,
+  verifyFence,
+  assertFenceEmpty,
+  type FencePair,
+  type FenceResult,
+} from "./fence.js";
+
+export {
+  orderSpool,
+  checkSegmentSize,
+  decideUpload,
+  sealObject,
+  planArchive,
+  buildHeartbeat,
+  unarchivedBytes,
+  heartbeatKey,
+  probeKey,
+  type ArchiveStep,
+  type SpoolFile,
+  type SpoolListing,
+} from "./archive.js";
+
+export {
+  readLiveDatabase,
+  parseSegmentSize,
+  tablespaceCount,
+  hasReplicationAttribute,
+  dataChecksums,
+  type LiveDatabase,
+} from "./live.js";
+
+export {
+  TarReader,
+  readManifestWalRanges,
+  lsnValue,
+  TAR_BLOCK,
+  type TarEntry,
+  type WalRange,
+} from "./tar.js";
+
+export {
+  PART_BYTES,
+  newBackupId,
+  partName,
+  baseKey,
+  buildBackupRecord,
+  serializeRecord,
+  parseRecord,
+  selectBase,
+  requiredBytes,
+  sha256,
+  type BaseCandidate,
+  type SelectRefusal,
+  type SelectResult,
+} from "./backup.js";
+
+export {
+  parseTargetConfig,
+  managedBlock,
+  renderAutoConf,
+  permanentAutoConf,
+  restoreCommandLine,
+  lostFoundArg,
+  walWindowsToStage,
+  historyFileFor,
+  classifyReplayOutcome,
+  endOfWalPasses,
+  TargetConfigError,
+  MANAGED_BEGIN,
+  MANAGED_END,
+  type TargetConfig as RestoreTarget,
+  type ReplayOutcome,
+} from "./restore.js";
+
+export {
+  loadBase,
+  stageWal,
+  diskPreflight,
+  fetchPart,
+  RestoreError,
+  type ObjectSource,
+  type StagedSegment,
+} from "./restore-run.js";
+
+export {
+  RECEIPT_SCHEMA,
+  RECEIPT_FIELDS,
+  PHASES,
+  buildReceipt,
+  checkReceipt,
+  emptyTimings,
+  rateMiB,
+  rtoMinutes,
+  type Receipt,
+  type ReceiptInput,
+  type CheckResult,
+  type PhaseName,
+  type TargetReached,
+} from "./receipt.js";
+
+export {
+  archiveCommand,
+  postgresqlConf,
+  renderAll,
+  renderRole,
+  renderRoleBinding,
+  renderDeployment,
+  renderCronJob,
+  renderServiceAccount,
+  SA_NAME,
+  RUNNER_NAME,
+} from "./render.js";
+
+export { doctor, MIN_NODE, type DoctorFinding, type DoctorInput, type DoctorReport } from "./doctor.js";
+
+export { planPrune, pruneCandidates, type PrunePlan } from "./prune.js";
+
+export { planReplicate, type ReplicatePlan } from "./replicate.js";
+
+export { deepVerify, deepBlockedReason, type DeepReport } from "./deep.js";
+
+export { parseArgs, usage, main, UsageError, type Cli, type CliResult, type Invocation } from "./cli.js";
