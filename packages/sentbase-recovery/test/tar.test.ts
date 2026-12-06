@@ -1,0 +1,137 @@
+import { describe, expect, it } from "vitest";
+import { readManifestWalRanges, TAR_BLOCK, TarReader, type TarEntry } from "../src/tar.js";
+
+/** Minimal ustar writer, enough to build the shapes `pg_basebackup` produces. */
+function header(input: { name: string; size: number; type?: string; prefix?: string }): Buffer {
+  const block = Buffer.alloc(TAR_BLOCK, 0);
+  block.write(input.name, 0, 100, "utf8");
+  block.write("0000644", 100, 8, "ascii");
+  block.write("0000000", 108, 8, "ascii");
+  block.write("0000000", 116, 8, "ascii");
+  if (input.size < 0o77777777777) {
+    block.write(input.size.toString(8).padStart(11, "0") + " ", 124, 12, "ascii");
+  } else {
+    // base-256 encoding, as PostgreSQL uses for files above 8 GiB.
+    block[124] = 0x80;
+    let value = BigInt(input.size);
+    for (let i = 135; i >= 125; i--) {
+      block[i] = Number(value & 0xffn);
+      value >>= 8n;
+    }
+  }
+  block.write("00000000000", 136, 12, "ascii");
+  block.write("        ", 148, 8, "ascii");
+  block.write(input.type ?? "0", 156, 1, "ascii");
+  if (input.prefix) block.write(input.prefix, 345, 155, "utf8");
+  block.write("ustar\u000000", 257, 8, "ascii");
+  let sum = 0;
+  for (const byte of block) sum += byte;
+  block.write(sum.toString(8).padStart(6, "0") + "\u0000 ", 148, 8, "ascii");
+  return block;
+}
+
+function entry(input: { name: string; body: Buffer; type?: string; prefix?: string }): Buffer {
+  const padding = Buffer.alloc((TAR_BLOCK - (input.body.length % TAR_BLOCK)) % TAR_BLOCK, 0);
+  return Buffer.concat([header({ name: input.name, size: input.body.length, type: input.type, prefix: input.prefix }), input.body, padding]);
+}
+
+function collect(chunks: Buffer[]): TarEntry[] {
+  const reader = new TarReader();
+  const entries: TarEntry[] = [];
+  for (const chunk of chunks) {
+    for (const tarEntry of reader.push(chunk)) entries.push(tarEntry);
+  }
+  return entries;
+}
+
+describe("tar reader", () => {
+  it("reads a small file across chunk boundaries", () => {
+    const archive = Buffer.concat([
+      entry({ name: "PG_VERSION", body: Buffer.from("16\n") }),
+      entry({ name: "base/1/PG_VERSION", body: Buffer.from("16\n") }),
+    ]);
+    // Feed it in awkward pieces: the reader must not need whole blocks.
+    const chunks = [archive.subarray(0, 7), archive.subarray(7, 500), archive.subarray(500)];
+    const entries = collect(chunks);
+    expect(entries.map((e) => [e.name, e.bytes.length])).toEqual([
+      ["PG_VERSION", 3],
+      ["base/1/PG_VERSION", 3],
+    ]);
+    expect(entries[0]!.bytes.toString()).toBe("16\n");
+  });
+
+  it("decodes the base-256 size PostgreSQL uses for large files", () => {
+    const size = 9 * 1024 ** 3;
+    const block = header({ name: "base/1/big", size });
+    // No body yet: the entry is pending, with the size read from the base-256 field.
+    const reader = new TarReader({ maxEntryBytes: size });
+    const entries = reader.push(block);
+    expect(reader.pendingSize()).toBe(size);
+    expect(entries).toEqual([]);
+    // The same header under the default cap is refused rather than buffered.
+    expect(() => new TarReader().push(block)).toThrow(/exceeds the 268435456-byte cap/);
+  });
+
+  it("joins a ustar prefix and name", () => {
+    const archive = entry({ prefix: "base/16384", name: "PG_VERSION", body: Buffer.from("16") });
+    expect(collect([archive])[0]!.name).toBe("base/16384/PG_VERSION");
+  });
+
+  it("stops cleanly at the end-of-archive marker", () => {
+    const archive = Buffer.concat([
+      entry({ name: "a", body: Buffer.from("x") }),
+      Buffer.alloc(TAR_BLOCK * 2, 0),
+      Buffer.from("trailing garbage that must be ignored"),
+    ]);
+    const entries = collect([archive]);
+    expect(entries.map((e) => e.name)).toEqual(["a"]);
+  });
+
+  it("reports a truncated archive instead of inventing a short file", () => {
+    const body = Buffer.alloc(TAR_BLOCK * 2, 0x42);
+    const archive = Buffer.concat([header({ name: "f", size: body.length }), body.subarray(0, 100)]);
+    const reader = new TarReader();
+    expect(() => reader.push(archive)).not.toThrow();
+    expect(() => reader.end()).toThrow(/truncated/);
+  });
+
+  it("keeps memory bounded by handing each entry out as soon as it is complete", () => {
+    const reader = new TarReader({ maxEntryBytes: 1024 });
+    const big = Buffer.alloc(2048, 0x41);
+    expect(() => {
+      for (const chunk of [header({ name: "big", size: big.length }), big.subarray(0, 1024), big.subarray(1024)]) {
+        reader.push(chunk);
+      }
+    }).toThrow(/exceeds/);
+  });
+});
+
+describe("manifest WAL ranges", () => {
+  const manifest = JSON.stringify({
+    "PostgreSQL-Backup-Manifest-Version": 1,
+    Files: [],
+    "WAL-Ranges": [{ Timeline: 3, "Start-LSN": "0/3000028", "End-LSN": "0/3000100" }],
+    "Manifest-Checksum": "abc",
+  });
+
+  it("reads the timeline and both LSNs", () => {
+    expect(readManifestWalRanges(manifest)).toEqual({
+      timeline: 3,
+      startLsn: "0/3000028",
+      stopLsn: "0/3000100",
+    });
+  });
+
+  it("takes the first range and refuses a manifest without one", () => {
+    expect(() => readManifestWalRanges(JSON.stringify({ Files: [] }))).toThrow(/WAL-Ranges/);
+    expect(() => readManifestWalRanges("not json")).toThrow(/manifest/);
+  });
+
+  it("refuses a range with a non-increasing LSN pair", () => {
+    expect(() =>
+      readManifestWalRanges(
+        JSON.stringify({ "WAL-Ranges": [{ Timeline: 1, "Start-LSN": "0/4000000", "End-LSN": "0/3000000" }] }),
+      ),
+    ).toThrow(/end LSN/);
+  });
+});
