@@ -15,7 +15,9 @@ import {
   renderVerdicts,
   subjectReasons,
   todayUtcDay,
+  utcDay,
   type Evidence,
+  type Decision,
   type Policy,
   type Row,
   type Subject,
@@ -285,7 +287,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
       sourceSha: process.env.GITHUB_SHA ?? null,
       policySha256: sha256(stableJson(policy)),
       verdictsSha256: sha256(expectedVerdictsText(policy, rows)),
-      ourImage: ourImage(rows),
+      ourImage: ourImage(rows, decisions as Decision[], nowDay),
       gate: "pass",
     };
   }
@@ -296,9 +298,18 @@ function expectedVerdictsText(policy: Policy, rows: Row[]): string {
   return renderVerdicts(policy, rows);
 }
 
-function ourImage(rows: Row[]): { verdict: string; earliestExpiry: string | null } {
+function ourImage(rows: Row[], decisions: Decision[], nowDay: number): { verdict: string; earliestExpiry: string | null } {
   const row = rows.find((item) => item.ref === "Dockerfile.alpine");
-  return { verdict: row?.verdict ?? "blocked", earliestExpiry: null };
+  if (!row) return { verdict: "blocked", earliestExpiry: null };
+  if (row.decision === null) return { verdict: row.verdict, earliestExpiry: null };
+  // The expiry carried into the receipt is the earliest one that still covers this subject.
+  const decision = decisions.find((item) => item.id === row.decision);
+  if (!decision) return { verdict: row.verdict, earliestExpiry: null };
+  const expiresDay = utcDay(decision.expires);
+  return {
+    verdict: row.verdict,
+    earliestExpiry: new Date(expiresDay * 86_400_000).toISOString().slice(0, 10),
+  };
 }
 
 function main(): number {
