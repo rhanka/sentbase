@@ -2492,6 +2492,50 @@ mod session_txn {
             .expect("insert after rejected nested transaction");
     }
 
+    /// P1-2 — a bare `Database::execute` (no `Session` in front of it) must not
+    /// let transaction control reach the engine as a no-op tag, and a nested
+    /// `DO` must reject it at any depth. Both used to bypass the session buffer
+    /// that owns BEGIN/COMMIT/ROLLBACK.
+    #[tokio::test]
+    async fn transaction_control_never_reaches_the_engine_directly() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut database = super::Database::attach(shared.clone())
+            .await
+            .expect("attach database");
+        database
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        for sql in ["BEGIN", "COMMIT", "ROLLBACK", "DO $$ BEGIN COMMIT; END; $$"] {
+            let rejected = database.execute(statement(sql)).await;
+            assert!(
+                matches!(rejected, Err(OpenDbError::Sql(_))),
+                "{sql} must be rejected outside a session, got {rejected:?}"
+            );
+        }
+
+        // The projection is untouched and still writable.
+        database
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert after rejected transaction control");
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read committed row")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+    }
+
     /// P0-2 — ROLLBACK must put the session back on the durable stream, not on
     /// the copy it captured when the transaction's first statement ran. Rows a
     /// sibling commits *after* that point must be visible right after the
