@@ -1,0 +1,114 @@
+import { describe, expect, it } from "vitest";
+import {
+  dataChecksums,
+  hasReplicationAttribute,
+  parseSegmentSize,
+  probeExecUser,
+  readLiveDatabase,
+  tablespaceCount,
+} from "../src/live.js";
+import type { ExecFileImpl } from "../src/exec.js";
+import { ExecTransport } from "../src/transport.js";
+
+const source = {
+  transport: "docker" as const,
+  container: "pg-primary",
+  pgdata: "/var/lib/postgresql/data/pgdata",
+  spool: "/var/lib/postgresql/data/sentbase-spool",
+  role: "sentbase_archive",
+  replicationRole: "sentbase_backup",
+  failureDomain: "poc-ca",
+};
+
+/** Answers each SQL statement the way the live database would. */
+function answering(answers: Record<string, string>, codes: Record<string, number> = {}) {
+  const calls: string[][] = [];
+  const execFile: ExecFileImpl = async (_file, args) => {
+    calls.push([...args]);
+    const sql = args[args.length - 1] ?? "";
+    for (const [marker, value] of Object.entries(answers)) {
+      if (sql.includes(marker)) return { stdout: value, stderr: "", code: codes[marker] ?? 0 };
+    }
+    return { stdout: "", stderr: "unexpected", code: 1 };
+  };
+  return { calls, transport: new ExecTransport({ execFile, source }) };
+}
+
+describe("segment size parsing", () => {
+  it("reads the sizes PostgreSQL prints", () => {
+    expect(parseSegmentSize("16MB")).toBe(16 * 1024 * 1024);
+    expect(parseSegmentSize("1GB")).toBe(1024 * 1024 * 1024);
+    expect(parseSegmentSize("64MB")).toBe(64 * 1024 * 1024);
+    expect(parseSegmentSize("16777216")).toBe(16777216);
+  });
+
+  it("refuses an unknown unit", () => {
+    expect(() => parseSegmentSize("16 elephants")).toThrow(/unrecognised/);
+  });
+});
+
+describe("live database facts", () => {
+  const answers = {
+    pg_control_system: "7716262232635494419",
+    pg_control_checkpoint: "1",
+    "SHOW wal_segment_size": "16MB",
+    pg_current_wal_insert_lsn: "0/5000028",
+    pg_is_in_recovery: "f",
+  };
+
+  it("reads the five facts the fence and the archiver need", async () => {
+    const { transport } = answering(answers);
+    await expect(readLiveDatabase(transport, "sentbase_archive")).resolves.toEqual({
+      systemIdentifier: "7716262232635494419",
+      timeline: 1,
+      walSegmentSize: 16 * 1024 * 1024,
+      currentInsertLsn: "0/5000028",
+      inRecovery: false,
+    });
+  });
+
+  it("reports a database in recovery", async () => {
+    const { transport } = answering({ ...answers, pg_is_in_recovery: "t" });
+    expect((await readLiveDatabase(transport, "sentbase_archive")).inRecovery).toBe(true);
+  });
+
+  it("raises the failing statement instead of carrying an empty value", async () => {
+    const { transport } = answering(answers, { pg_control_checkpoint: 1 });
+    await expect(readLiveDatabase(transport, "sentbase_archive")).rejects.toThrow(/pg_control_checkpoint/);
+  });
+
+  it("passes the role on every statement, never as root", async () => {
+    const { calls, transport } = answering(answers);
+    await readLiveDatabase(transport, "sentbase_archive");
+    for (const call of calls) {
+      expect(call).toContain("-U");
+      expect(call[call.indexOf("-U") + 1]).toBe("sentbase_archive");
+    }
+  });
+});
+
+describe("doctor probes", () => {
+  it("reads the exec uid and the privilege helpers", async () => {
+    const calls: string[][] = [];
+    const execFile: ExecFileImpl = async (_file, args) => {
+      calls.push([...args]);
+      if (args.includes("id")) return { stdout: "0\n", stderr: "", code: 0 };
+      if (args.includes("su-exec")) return { stdout: "/usr/local/bin/su-exec\n", stderr: "", code: 0 };
+      return { stdout: "", stderr: "not found", code: 1 };
+    };
+    const transport = new ExecTransport({ execFile, source });
+    await expect(probeExecUser(transport)).resolves.toEqual({ uid: 0, available: ["su-exec"] });
+    expect(calls.length).toBe(3);
+  });
+
+  it("counts tablespaces, reads the replication attribute and the checksum setting", async () => {
+    const { transport } = answering({
+      pg_tablespace: "1",
+      rolreplication: "t",
+      data_checksums: "on",
+    });
+    await expect(tablespaceCount(transport, "sentbase_archive")).resolves.toBe(1);
+    await expect(hasReplicationAttribute(transport, "sentbase_archive")).resolves.toBe(true);
+    await expect(dataChecksums(transport, "sentbase_archive")).resolves.toBe(true);
+  });
+});
