@@ -69,8 +69,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
 - [x] **Lot 2 — SBOM**
   - [x] `tools/admission/sbom.ts`, `make sbom`, `make sbom-licence-overlay`, reviewed
         `admission/npm-licences.json`, generated `admission/sbom/*.cdx.json`; test 5.
-- [ ] **Lot 3 — Image inventory and scanner**
-  - [ ] Visitor argument in `tools/cnpg-lab/tar.ts` (`tests/cnpg-lab` untouched and green);
+- [x] **Lot 3 — Image inventory and scanner**
+  - [x] Visitor argument in `tools/cnpg-lab/tar.ts` (`tests/cnpg-lab` untouched and green);
         `tools/admission/image-inventory.ts`, `scan.ts`, `scan.sh`, `make admission-scan`; test 4.
 - [ ] **Lot 4 — Verdicts**
   - [ ] `admission/components.json`, `tools/admission/verdicts.ts` with decision validation;

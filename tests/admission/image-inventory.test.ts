@@ -1,0 +1,336 @@
+import { Readable } from "node:stream";
+import { describe, expect, it } from "vitest";
+import { buildImageInventory, inventoryEvidence } from "../../tools/admission/image-inventory.js";
+import { scanTar } from "../../tools/cnpg-lab/tar.js";
+
+// Tar fixtures are built in memory, as in tests/cnpg-lab/step1.test.ts: no committed fixture file
+// carries a Python extension or marker name.
+interface Entry {
+  name: string;
+  mode?: number;
+  contents?: string;
+  type?: string;
+  linkname?: string;
+}
+
+function header(name: string, mode: number, size: number, type: string, linkname: string): Buffer {
+  const h = Buffer.alloc(512);
+  h.write(name, 0, 100);
+  h.write(mode.toString(8).padStart(7, "0"), 100);
+  h.write(size.toString(8).padStart(11, "0"), 124);
+  h.fill(32, 148, 156);
+  h.write(type, 156);
+  h.write(linkname, 157, 100);
+  h.write("ustar\0", 257);
+  const sum = h.reduce((a, b) => a + b, 0);
+  h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  return h;
+}
+
+function tar(entries: Entry[]): Buffer {
+  const parts = entries.map((e) => {
+    const contents = e.contents ?? "";
+    return Buffer.concat([
+      header(e.name, e.mode ?? 0o644, Buffer.byteLength(contents), e.type ?? "0", e.linkname ?? ""),
+      Buffer.from(contents),
+      Buffer.alloc((512 - (Buffer.byteLength(contents) % 512)) % 512),
+    ]);
+  });
+  return Buffer.concat([...parts, Buffer.alloc(1024)]);
+}
+
+const PG = "/usr/lib/postgresql/16/bin";
+const scan = (entries: Entry[]) => buildImageInventory(Readable.from([tar(entries)]), options);
+
+const REQUIRED = [`${PG}/pg_basebackup`, `${PG}/pg_receivewal`];
+const options = {
+  requiredBinaries: REQUIRED,
+  serverBinary: `${PG}/postgres`,
+  inventoryBinaries: ["pg_dump", "pg_restore"],
+  commonLicenceFamilies: { GPL: "GPL", "GPL-1": "GPL", "GPL-2": "GPL", "GPL-3": "GPL", LGPL: "LGPL" },
+};
+
+const osRelease = 'ID=debian\nVERSION_ID="12"\n';
+
+const dpkgStatus = [
+  "Package: postgresql-16",
+  "Status: install ok installed",
+  "Version: 16.6-1.pgdg120+1",
+  "Architecture: amd64",
+  "",
+  "Package: postgresql-client-16",
+  "Status: install ok installed",
+  "Version: 16.6-1.pgdg120+1",
+  "Architecture: amd64",
+  "",
+].join("\n");
+
+const listFile = (paths: string[]) => paths.map((path) => `${path}\n`).join("");
+
+
+// The admitted operand shape: both binaries executable, owned by the right packages, same version.
+function operand(overrides: Entry[] = []): Entry[] {
+  return [
+    { name: "etc/os-release", contents: osRelease },
+    { name: "var/lib/dpkg/status", contents: dpkgStatus },
+    {
+      name: "var/lib/dpkg/info/postgresql-16.list",
+      contents: listFile([`${PG}/postgres`, `${PG}/pg_ctl`, "/usr/share/doc/postgresql-16/copyright"]),
+    },
+    {
+      name: "var/lib/dpkg/info/postgresql-client-16.list",
+      contents: listFile([`${PG}/pg_basebackup`, `${PG}/pg_receivewal`, `${PG}/pg_dump`, `${PG}/pg_restore`]),
+    },
+    { name: `${PG.slice(1)}/postgres`, mode: 0o755, contents: "ELF-server" },
+    { name: `${PG.slice(1)}/pg_basebackup`, mode: 0o755, contents: "ELF-basebackup" },
+    { name: `${PG.slice(1)}/pg_receivewal`, mode: 0o755, contents: "ELF-receivewal" },
+    { name: `${PG.slice(1)}/pg_dump`, mode: 0o755, contents: "ELF-dump" },
+    { name: `${PG.slice(1)}/pg_restore`, mode: 0o755, contents: "ELF-restore" },
+    ...overrides,
+  ];
+}
+
+describe("image inventory: required binaries", () => {
+  it("resolves both required binaries to executable regular files", async () => {
+    const inventory = await scan(operand());
+    for (const path of REQUIRED) {
+      expect(inventory.binaries[path]).toMatchObject({ type: "file", mode: "0755", size: 14 });
+      expect(inventory.binaries[path]!.sha256).toMatch(/^[a-f0-9]{64}$/);
+    }
+    expect(inventory.inventoryBinaries).toEqual({ pg_dump: [`${PG}/pg_dump`], pg_restore: [`${PG}/pg_restore`] });
+  });
+
+  it("reports an absent binary and a zero-byte binary", async () => {
+    const missing = await scan(operand().filter((e) => !e.name.endsWith("pg_receivewal")));
+    expect(missing.binaries[`${PG}/pg_receivewal`]).toBeUndefined();
+    const empty = await scan(
+      operand([
+        { name: `${PG.slice(1)}/pg_receivewal`, mode: 0o755, contents: "" },
+        { name: `${PG.slice(1)}/pg_receivewal`, mode: 0o755, contents: "" },
+      ]),
+    );
+    expect(empty.binaries[`${PG}/pg_receivewal`]).toMatchObject({ size: 0 });
+  });
+
+  it("reports a binary without an execute bit", async () => {
+    const inventory = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, mode: 0o644, contents: "ELF" },
+    ]);
+    expect(inventory.binaries[`${PG}/pg_receivewal`]).toMatchObject({ type: "file", mode: "0644" });
+  });
+
+  it("resolves through a hardlink and through a symlink to the final regular file", async () => {
+    const viaHardlink = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, type: "1", linkname: `${PG}/pg_basebackup` },
+    ]);
+    // Same inode, same mode and size as the target; the hash is the target's.
+    expect(viaHardlink.binaries[`${PG}/pg_receivewal`]).toMatchObject({ type: "file", mode: "0755", size: 14 });
+
+    const viaSymlink = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, type: "2", linkname: "/usr/bin/wal-tool" },
+      { name: "usr/bin/wal-tool", mode: 0o755, contents: "ELF-real" },
+    ]);
+    expect(viaSymlink.binaries[`${PG}/pg_receivewal`]).toMatchObject({ type: "file", mode: "0755", size: 8 });
+  });
+
+  it("follows a relative symlink chain and rejects a dangling link or one escaping the root", async () => {
+    // Two relative hops: `pg_receivewal` -> `receivewal-real`, then four levels up to /usr/bin.
+    const relative = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, type: "2", linkname: "receivewal-real" },
+      { name: `${PG.slice(1)}/receivewal-real`, type: "2", linkname: "../../../../bin/receivewal" },
+      { name: "usr/bin/receivewal", mode: 0o755, contents: "ELF-chain" },
+    ]);
+    expect(relative.binaries[`${PG}/pg_receivewal`]).toMatchObject({ type: "file", size: 9 });
+
+    const dangling = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, type: "2", linkname: "/usr/bin/nowhere" },
+    ]);
+    expect(dangling.binaries[`${PG}/pg_receivewal`]).toBeUndefined();
+
+    const escaping = await scan([
+      ...operand().filter((e) => !e.name.endsWith("pg_receivewal")),
+      { name: `${PG.slice(1)}/pg_receivewal`, type: "2", linkname: "/../../outside" },
+    ]);
+    expect(escaping.binaries[`${PG}/pg_receivewal`]).toBeUndefined();
+  });
+
+  it("never counts a symlink as executable by itself", async () => {
+    const inventory = await scan([
+      { name: "usr/bin/shell", type: "2", linkname: "/bin/busybox" },
+      { name: "bin/busybox", mode: 0o755, contents: "ELF" },
+    ]);
+    expect(inventory.index["/usr/bin/shell"]).toMatchObject({ type: "symlink" });
+  });
+});
+
+describe("image inventory: postgres ownership", () => {
+  it("records the server and client packages with their versions", async () => {
+    const inventory = await scan(operand());
+    expect(inventory.postgres).toMatchObject({
+      major: 16,
+      serverPackage: { name: "postgresql-16", version: "16.6-1.pgdg120+1", ownsServer: true },
+      clientPackage: { owns: [`${PG}/pg_basebackup`, `${PG}/pg_receivewal`] },
+    });
+  });
+
+  it("reports a client package of another major and a version mismatch", async () => {
+    const otherMajor = await scan(
+      operand([
+        {
+          name: "var/lib/dpkg/info/postgresql-client-16.list",
+          contents: listFile(["/usr/lib/postgresql/17/bin/pg_basebackup", "/usr/lib/postgresql/17/bin/pg_receivewal"]),
+        },
+      ]),
+    );
+    expect(otherMajor.postgres.clientPackage?.owns).toEqual([]);
+
+    const mismatch = await scan(
+      operand([
+        {
+          name: "var/lib/dpkg/status",
+          // The server package moved to a newer version than the client package.
+          contents: dpkgStatus.replace(/-16\nStatus: install ok installed\nVersion: 16.6/, "-16\nStatus: install ok installed\nVersion: 16.4"),
+        },
+      ]),
+    );
+    expect(mismatch.postgres.serverPackage?.version).not.toBe(mismatch.postgres.clientPackage?.version);
+  });
+});
+
+describe("image inventory: python evidence", () => {
+  it("records each category separately", async () => {
+    const inventory = await scan([
+      { name: "usr/bin/python3.11", mode: 0o755, contents: "ELF" },
+      { name: "usr/local/bin/pypy3", mode: 0o755, contents: "ELF" },
+      { name: "usr/lib/libpython3.11.so.1.0", mode: 0o644, contents: "ELF" },
+      { name: "usr/lib/python3/dist-packages/__pycache__/mod.cpython-311.pyc", contents: "bytecode" },
+      { name: "opt/app/pyvenv.cfg", contents: "home = /usr/bin\n" },
+      { name: "usr/local/bin/entry", mode: 0o755, contents: "#!/usr/bin/env python3\nprint(1)\n" },
+    ]);
+    expect(inventory.python.interpreters).toEqual(["/usr/bin/python3.11", "/usr/local/bin/pypy3"]);
+    expect(inventory.python.libraries).toEqual(["/usr/lib/libpython3.11.so.1.0"]);
+    expect(inventory.python.markers).toEqual([
+      "/opt/app/pyvenv.cfg",
+      "/usr/lib/python3/dist-packages/__pycache__/mod.cpython-311.pyc",
+    ]);
+    expect(inventory.python.shebangs).toEqual(["/usr/local/bin/entry"]);
+  });
+
+  it("records a dpkg package, a status.d entry and an apk py3 package", async () => {
+    const dpkgPython = await scan([
+      { name: "var/lib/dpkg/status", contents: "Package: python3-minimal\nStatus: install ok installed\nVersion: 3.11.2-1\n" },
+    ]);
+    expect(dpkgPython.python.packages).toEqual(["dpkg:python3-minimal"]);
+
+    const statusD = await scan([
+      { name: "var/lib/dpkg/status.d/libpython3.11", contents: "Package: libpython3.11\nStatus: install ok installed\nVersion: 3.11.2-1\n" },
+    ]);
+    expect(statusD.python.packages).toEqual(["dpkg:libpython3.11"]);
+
+    const apk = await scan([
+      { name: "lib/apk/db/installed", contents: "P:py3-certifi\nV:2024.2.2-r0\nA:x86_64\nL:MIT\n" },
+    ]);
+    expect(apk.python.packages).toEqual(["apk:py3-certifi"]);
+  });
+
+  it("finds nothing in a clean image", async () => {
+    const inventory = await scan(operand());
+    expect(inventory.python).toEqual({ interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] });
+  });
+});
+
+describe("image inventory: licences", () => {
+  it("reads an apk L: field as an SPDX expression", async () => {
+    const inventory = await scan([
+      { name: "lib/apk/db/installed", contents: "P:busybox\nV:1.36.1-r0\nA:x86_64\nL:GPL-2.0-only\n" },
+      { name: "usr/share/doc/busybox/copyright", contents: "not a dep5 file\n" },
+    ]);
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ origin: "apk", name: "busybox", licenceSource: "apk-L", licences: ["GPL-2.0-only"] }),
+    );
+  });
+
+  it("reads DEP-5 stanzas, including a short name that needs the alias table", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nLicense: Expat\n text\n\nLicense: PostgreSQL\n text\n",
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ origin: "dpkg", name: "postgresql-16", licenceSource: "dep5", licences: ["Expat", "PostgreSQL"] }),
+    );
+  });
+
+  it("follows a doc directory that is a symlink to another package", async () => {
+    const inventory = await scan(
+      operand([
+        { name: "usr/share/doc/postgresql-client-16", type: "2", linkname: "postgresql-16" },
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nLicense: Expat\n",
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(expect.objectContaining({ name: "postgresql-client-16", licences: ["Expat"] }));
+  });
+
+  it("reads a prose copyright as common-licences families", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: "This package is distributed under the GNU General Public License, see\n/usr/share/common-licenses/GPL-2 for details.\n",
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "postgresql-16", licenceSource: "prose", licences: ["GPL-2"], families: ["GPL"] }),
+    );
+  });
+
+  it("marks a package with no copyright file", async () => {
+    const inventory = await scan(operand());
+    expect(inventory.packages.every((pkg) => pkg.licenceSource !== "none" || pkg.licences.length === 0)).toBe(true);
+  });
+
+  it("uploads the os-release facts", async () => {
+    const inventory = await scan(operand());
+    expect(inventory.osRelease).toEqual({ id: "debian", versionId: "12" });
+  });
+});
+
+describe("image inventory: evidence shape", () => {
+  it("builds the committed evidence object with intrinsic facts only", async () => {
+    const inventory = await scan(operand());
+    const evidence = inventoryEvidence(inventory, {
+      pinnedDigest: "sha256:abc",
+      platformManifestDigest: "sha256:def",
+      diffIds: ["sha256:1"],
+      labels: {},
+      env: {},
+    });
+    expect(evidence).toMatchObject({
+      pinnedDigest: "sha256:abc",
+      platform: "linux/amd64",
+      config: { diffIds: ["sha256:1"] },
+      upstreamSbom: { present: false, sha256: null, packageCount: 0, applicationPackageCount: 0 },
+      scanner: { version: 1 },
+    });
+    expect(JSON.stringify(evidence)).not.toMatch(/timestamp|scannedAt|now/);
+  });
+
+  it("keeps scanTar's result shape when no visitor is given", async () => {
+    const result = await scanTar(Readable.from([tar([{ name: "usr/bin/python3", mode: 0o755, contents: "ELF" }])]));
+    expect(Object.keys(result).sort()).toEqual(
+      ["barman", "barmanCloud", "databases", "fileBytes", "libpython", "packages", "pgBasebackup", "python", "shell", "walG"].sort(),
+    );
+  });
+});

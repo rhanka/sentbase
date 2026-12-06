@@ -1,0 +1,434 @@
+// Admission inventory over a flattened Docker export (DESIGN-LOT-0.2.r2 §3.3, §5.2).
+// Built on the visitor argument of `tools/cnpg-lab/tar.ts`: nothing from the image is executed.
+
+import { createHash } from "node:crypto";
+import type { Readable } from "node:stream";
+import { posix } from "node:path";
+import { scanTar, type TarEntry } from "../cnpg-lab/tar.js";
+
+export interface IndexEntry {
+  type: "file" | "hardlink" | "symlink" | "directory" | "other";
+  mode: string;
+  size: number;
+  linkname: string;
+}
+
+export interface BinaryFact {
+  resolved: string;
+  type: "file";
+  mode: string;
+  size: number;
+  sha256: string;
+}
+
+export interface PackageFact {
+  origin: "dpkg" | "apk" | "spdx";
+  name: string;
+  version: string;
+  licences: string[];
+  licenceSource: "apk-L" | "dep5" | "prose" | "spdx" | "none";
+  families: string[];
+}
+
+export interface Inventory {
+  index: Record<string, IndexEntry>;
+  /** Declared paths, and the regular file each one resolves to (through links) or null. */
+  binaries: Record<string, BinaryFact | undefined>;
+  resolved: Record<string, string | null>;
+  inventoryBinaries: Record<string, string[]>;
+  bodies: Map<string, string>;
+  postgres: {
+    major: number | null;
+    serverPackage: { name: string; version: string; ownsServer: boolean } | null;
+    clientPackage: { name: string; version: string; owns: string[] } | null;
+  };
+  python: {
+    interpreters: string[];
+    libraries: string[];
+    packages: string[];
+    markers: string[];
+    shebangs: string[];
+  };
+  osRelease: { id: string | null; versionId: string | null };
+  packages: PackageFact[];
+}
+
+export interface InventoryOptions {
+  requiredBinaries: string[];
+  serverBinary: string;
+  inventoryBinaries: string[];
+  /** `policy.commonLicenceFamilies`: maps a `/usr/share/common-licenses/<name>` reference to a family. */
+  commonLicenceFamilies?: Record<string, string>;
+}
+
+const PYTHON_INTERPRETER = /^(?:python(?:[23](?:\.\d+)?[a-z]?)?|pypy[0-9.]*|micropython[0-9.]*)$/;
+const LIBPYTHON = /^libpython.*\.(?:so(?:\.[\d.]+)?|a)$/;
+const PYTHON_PACKAGE = /^(?:python[23]?(?:[.-]|$)|libpython|py3-|pypy)/;
+const PYTHON_MARKER = /(?:\.pyc|\.pyo)$|(?:^|\/)__pycache__\/|(?:^|\/)pyvenv\.cfg$|(?:^|\/)site-packages\/|(?:^|\/)dist-packages\//;
+const SHEBANG = /^#!.*\b(?:python|pypy)/;
+const MAX_LINK_DEPTH = 16;
+
+// A declared path carries the operand major as `$1`; it is expanded from the package database
+// (or the operand tag) before the path is resolved.
+function expandDeclared(declared: string, major: number | null): string {
+  return major === null ? declared : declared.replaceAll("$1", String(major));
+}
+
+function modeString(mode: number): string {
+  return (mode & 0o7777).toString(8).padStart(4, "0");
+}
+
+/**
+ * Resolves a path through symlinks and hardlinks to the final regular file.
+ * Relative targets are read from the link's directory; an absolute target from the image root.
+ * A dangling link, a target outside the root, a cycle or a depth above 16 resolves to null.
+ */
+function resolvePath(index: Record<string, IndexEntry>, path: string): string | null {
+  let current = path;
+  for (let depth = 0; depth < MAX_LINK_DEPTH; depth += 1) {
+    const entry = index[current];
+    if (!entry) return null;
+    if (entry.type === "file") return current;
+    if (entry.type === "hardlink") {
+      current = entry.linkname.startsWith("/")
+        ? posix.normalize(entry.linkname)
+        : posix.normalize(posix.join(posix.dirname(current), entry.linkname));
+      continue;
+    }
+    if (entry.type === "symlink") {
+      const joined = entry.linkname.startsWith("/")
+        ? posix.normalize(entry.linkname)
+        : posix.normalize(posix.join(posix.dirname(current), entry.linkname));
+      if (!joined.startsWith("/") || joined.includes("\0")) return null;
+      if (joined === "/.." || joined.startsWith("/../")) return null;
+      current = joined;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function parseOsRelease(text: string): { id: string | null; versionId: string | null } {
+  const read = (key: string) => {
+    const match = new RegExp(`^${key}=(.*)$`, "m").exec(text);
+    return match ? match[1]!.trim().replace(/^["']|["']$/g, "") : null;
+  };
+  return { id: read("ID"), versionId: read("VERSION_ID") };
+}
+
+function isDep5(text: string): boolean {
+  return /^Format:[ \t]*\S/m.test(text.split(/\r?\n\r?\n/)[0] ?? "");
+}
+
+function dep5Licences(text: string): string[] {
+  const names = new Set<string>();
+  for (const stanza of text.split(/\r?\n\r?\n/)) {
+    for (const match of stanza.matchAll(/^License:[ \t]*(.*)$/gm)) {
+      for (const name of match[1]!.trim().split(/\s+/)) if (name) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+// The licence references a prose copyright file names.
+function proseReferences(text: string): string[] {
+  const references = new Set<string>();
+  for (const match of text.matchAll(/\/usr\/share\/common-licenses\/([\w.+-]+)/g)) references.add(match[1]!);
+  return [...references].sort();
+}
+
+// A reference maps to a family only: the path never states a version clause.
+function proseFamilies(references: string[], table: Record<string, string>): string[] {
+  const families = new Set<string>();
+  for (const name of references) {
+    const family = commonLicenceFamily(name, table);
+    if (family) families.add(family);
+  }
+  return [...families].sort();
+}
+
+// Maps `/usr/share/common-licenses/<name>` to a family only: a path never states a version clause.
+function commonLicenceFamily(name: string, table: Record<string, string>): string | null {
+  const exact = table[name];
+  if (exact) return exact;
+  const prefix = Object.keys(table)
+    .filter((key) => name.startsWith(`${key}.`) || name.startsWith(`${key}-`))
+    .sort((a, b) => b.length - a.length)[0];
+  return prefix ? table[prefix]! : null;
+}
+
+interface DbPackage {
+  name: string;
+  version: string;
+  apkLicence: string | null;
+}
+
+function parseStatus(body: string, origin: "dpkg" | "apk"): DbPackage[] {
+  const packages: DbPackage[] = [];
+  for (const stanza of body.split(/\r?\n\r?\n/)) {
+    const fields = Object.fromEntries([...stanza.matchAll(/^([\w-]+):[ \t]*(.*)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
+    if (origin === "dpkg" && fields.Status && !fields.Status.endsWith("installed")) continue;
+    const name = origin === "dpkg" ? fields.Package : fields.P;
+    const version = origin === "dpkg" ? fields.Version : fields.V;
+    if (name && version) packages.push({ name, version, apkLicence: origin === "apk" ? fields.L ?? null : null });
+  }
+  return packages;
+}
+
+const DPKG_STATUS = "/var/lib/dpkg/status";
+const DPKG_STATUS_D = /^\/var\/lib\/dpkg\/status\.d\/([^/]+)$/;
+const APK_DATABASES = ["/lib/apk/db/installed", "/usr/lib/apk/db/installed"];
+const COPYRIGHT = /^\/usr\/share\/doc\/([^/]+)\/copyright$/;
+
+/**
+ * Reads a flattened image export once and returns the facts of §3.3.
+ * `major` comes from the operand tag when the caller resolved a tag; otherwise it is read from
+ * the package database.
+ */
+export async function buildImageInventory(
+  input: Readable,
+  options: Partial<InventoryOptions> = {},
+): Promise<Inventory> {
+  const index: Record<string, IndexEntry> = {};
+  const required = options.requiredBinaries ?? [];
+  const inventoryNames = options.inventoryBinaries ?? [];
+  const serverDeclared = options.serverBinary ?? null;
+  const wantedNames = new Set<string>(
+    [...required.map((path) => posix.basename(path)), ...inventoryNames, "postgres"],
+  );
+  const bodies = new Map<string, string>();
+  const hashes = new Map<string, string>();
+  const heads = new Map<string, string>();
+
+  // Head, buffer and hash results are attached to the entry the visitor last announced.
+  let pendingPath: string | null = null;
+  const visitor = {
+    visit(entry: TarEntry): { head?: boolean; buffer?: boolean; hash?: boolean } {
+      pendingPath = entry.path;
+      const type: IndexEntry["type"] =
+        ["0", "\0", "7"].includes(entry.type)
+          ? "file"
+          : entry.type === "1"
+            ? "hardlink"
+            : entry.type === "2"
+              ? "symlink"
+              : entry.type === "5"
+                ? "directory"
+                : "other";
+      index[entry.path] = { type, mode: modeString(entry.mode), size: entry.size, linkname: entry.linkname };
+      const isRegular = type === "file";
+      const wantsBuffer =
+        isRegular &&
+        (entry.path === DPKG_STATUS ||
+          entry.path === "/etc/os-release" ||
+          entry.path === "/usr/lib/os-release" ||
+          APK_DATABASES.includes(entry.path) ||
+          DPKG_STATUS_D.test(entry.path) ||
+          /^\/var\/lib\/dpkg\/info\/postgresql-.*\.list$/.test(entry.path) ||
+          COPYRIGHT.test(entry.path));
+      const needsHead = isRegular && (entry.mode & 0o111) !== 0 && entry.size > 0;
+      // Every regular file that could stand for a required or inventory binary is hashed.
+      const name = posix.basename(entry.path);
+      const needsHash = isRegular && (wantedNames.has(name) || entry.path === serverDeclared);
+      return { head: needsHead, buffer: wantsBuffer, hash: needsHash };
+    },
+    data(chunk: { kind: "head" | "buffer" | "hash"; bytes?: Buffer; text?: string; hex?: string }) {
+      if (!pendingPath) return;
+      if (chunk.kind === "buffer" && chunk.text !== undefined) bodies.set(pendingPath, chunk.text);
+      else if (chunk.kind === "head" && chunk.bytes) heads.set(pendingPath, chunk.bytes.toString("utf8"));
+      else if (chunk.kind === "hash" && chunk.hex) hashes.set(pendingPath, chunk.hex);
+    },
+  };
+
+  await scanTar(input, visitor);
+
+  // Postgres major and package ownership come from the package databases.
+  const dpkgPackages: DbPackage[] = [];
+  for (const [path, body] of bodies) {
+    if (path === DPKG_STATUS || DPKG_STATUS_D.test(path)) dpkgPackages.push(...parseStatus(body, "dpkg"));
+  }
+  const apkPackages: DbPackage[] = [];
+  for (const path of APK_DATABASES) {
+    const body = bodies.get(path);
+    if (body) apkPackages.push(...parseStatus(body, "apk"));
+  }
+  const serverPackage = dpkgPackages.find((pkg) => /^postgresql-\d+$/.test(pkg.name)) ?? null;
+  const clientPackage = dpkgPackages.find((pkg) => /^postgresql-client-\d+$/.test(pkg.name)) ?? null;
+  const major = serverPackage ? Number(/\d+$/.exec(serverPackage.name)![0]) : null;
+
+  const expand = (declared: string) => expandDeclared(declared, major);
+
+  const listOwns = (clientName: string): string[] => {
+    const body = bodies.get(`/var/lib/dpkg/info/${clientName}.list`) ?? "";
+    return body
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  };
+  const clientOwns = clientPackage ? listOwns(clientPackage.name) : [];
+  const serverOwns = serverPackage ? listOwns(serverPackage.name) : [];
+
+  const resolved: Record<string, string | null> = {};
+  const binaries: Record<string, BinaryFact | undefined> = {};
+  const serverPath = serverDeclared ? expand(serverDeclared) : null;
+  for (const path of [...required.map((raw) => expand(raw)), ...(serverPath ? [serverPath] : [])]) {
+    const target = resolvePath(index, path);
+    resolved[path] = target;
+    if (!target) continue;
+    const entry = index[target]!;
+    binaries[path] = {
+      resolved: target,
+      type: "file",
+      mode: entry.mode,
+      size: entry.size,
+      sha256: hashes.get(target) ?? "",
+    };
+  }
+
+  const inventoryBinaries: Record<string, string[]> = {};
+  for (const name of inventoryNames) {
+    inventoryBinaries[name] = Object.keys(index)
+      .filter((path) => index[path]!.type === "file" && posix.basename(path) === name)
+      .filter((path) => (parseInt(index[path]!.mode, 8) & 0o111) !== 0)
+      .sort();
+  }
+
+  // Python evidence: each category is kept separately so the report says why.
+  const python = { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] } as Inventory["python"];
+  for (const [path, entry] of Object.entries(index)) {
+    const name = posix.basename(path);
+    const executable = entry.type === "file" && (parseInt(entry.mode, 8) & 0o111) !== 0;
+    if (executable && PYTHON_INTERPRETER.test(name)) python.interpreters.push(path);
+    if (entry.type === "file" && LIBPYTHON.test(name)) python.libraries.push(path);
+    if (PYTHON_MARKER.test(path)) python.markers.push(path);
+  }
+  for (const pkg of dpkgPackages) if (PYTHON_PACKAGE.test(pkg.name)) python.packages.push(`dpkg:${pkg.name}`);
+  for (const pkg of apkPackages) if (PYTHON_PACKAGE.test(pkg.name)) python.packages.push(`apk:${pkg.name}`);
+  for (const [path, head] of heads) if (SHEBANG.test(head)) python.shebangs.push(path);
+  for (const key of Object.keys(python) as (keyof Inventory["python"])[]) python[key].sort();
+
+  const packages = packageFacts(dpkgPackages, apkPackages, bodies, index, options.commonLicenceFamilies ?? {});
+
+  return {
+    index,
+    binaries,
+    resolved,
+    inventoryBinaries,
+    bodies,
+    postgres: {
+      major,
+      serverPackage: serverPackage
+        ? {
+            name: serverPackage.name,
+            version: serverPackage.version,
+            ownsServer: serverPath !== null && serverOwns.includes(serverPath),
+          }
+        : null,
+      clientPackage: clientPackage
+        ? {
+            name: clientPackage.name,
+            version: clientPackage.version,
+            owns: required.map((raw) => expand(raw)).filter((path) => clientOwns.includes(path)),
+          }
+        : null,
+    },
+    python,
+    osRelease: parseOsRelease(bodies.get("/etc/os-release") ?? bodies.get("/usr/lib/os-release") ?? ""),
+    packages,
+  };
+}
+
+function packageFacts(
+  dpkgPackages: DbPackage[],
+  apkPackages: DbPackage[],
+  bodies: Map<string, string>,
+  index: Record<string, IndexEntry>,
+  commonLicenceFamilies: Record<string, string>,
+): PackageFact[] {
+  const facts: PackageFact[] = [];
+  for (const pkg of dpkgPackages) {
+    // The doc directory may be a symlink to another package's directory (Debian does this for
+    // identical copyright files): follow it, then read the copyright file it points at.
+    const docDir = `/usr/share/doc/${pkg.name}`;
+    const dirEntry = index[docDir];
+    const resolvedDir =
+      dirEntry?.type === "symlink"
+        ? posix.normalize(dirEntry.linkname.startsWith("/") ? dirEntry.linkname : posix.join("/usr/share/doc", dirEntry.linkname))
+        : docDir;
+    const copyrightPath = `${resolvedDir}/copyright`;
+    const target = resolvePath(index, copyrightPath) ?? (bodies.has(copyrightPath) ? copyrightPath : null);
+    const body = target ? bodies.get(target) : undefined;
+    if (!body) {
+      facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: [], licenceSource: "none", families: [] });
+    } else if (isDep5(body)) {
+      facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: dep5Licences(body), licenceSource: "dep5", families: [] });
+    } else {
+      const references = proseReferences(body);
+      facts.push({
+        origin: "dpkg",
+        name: pkg.name,
+        version: pkg.version,
+        licences: references,
+        licenceSource: "prose",
+        families: proseFamilies(references, commonLicenceFamilies),
+      });
+    }
+  }
+  for (const pkg of apkPackages) {
+    facts.push({
+      origin: "apk",
+      name: pkg.name,
+      version: pkg.version,
+      licences: pkg.apkLicence ? [pkg.apkLicence] : [],
+      licenceSource: pkg.apkLicence ? "apk-L" : "none",
+      families: [],
+    });
+  }
+  return facts.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+export interface EvidenceInput {
+  pinnedDigest: string;
+  platformManifestDigest: string;
+  diffIds: string[];
+  labels: Record<string, string>;
+  env: Record<string, string>;
+}
+
+/**
+ * The committed evidence object of §3.3: intrinsic facts only, no timestamp, no base computation
+ * (matched-layers base detection runs in verdicts.ts across all evidence files).
+ */
+export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
+  return {
+    pinnedDigest: input.pinnedDigest,
+    platform: "linux/amd64",
+    platformManifestDigest: input.platformManifestDigest,
+    config: { diffIds: input.diffIds, labels: input.labels, env: input.env },
+    osRelease: inventory.osRelease,
+    python: inventory.python,
+    barman: [] as string[],
+    barmanCloud: [] as string[],
+    walG: [] as string[],
+    shell: Object.keys(inventory.index)
+      .filter((path) => inventory.index[path]!.type === "file" && /^(sh|ash|bash|dash|zsh|ksh)$/.test(posix.basename(path)))
+      .sort(),
+    binaries: inventory.binaries,
+    inventoryBinaries: inventory.inventoryBinaries,
+    postgres: inventory.postgres,
+    packages: inventory.packages,
+    upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
+    fileBytes: Object.values(inventory.index).reduce((total, entry) => total + entry.size, 0),
+    scanner: { version: 1 },
+  };
+}
+
+// common-licence family table shipped in the policy; kept here as a default for the scanner only.
+export function familyOfLicence(name: string, table: Record<string, string>): string | null {
+  return commonLicenceFamily(name, table);
+}
+
+export function sha256Hex(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
