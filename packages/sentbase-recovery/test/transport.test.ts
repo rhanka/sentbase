@@ -20,6 +20,9 @@ function recorder(result: { stdout?: string; stderr?: string; code?: number } = 
 const base = {
   pgdata: "/var/lib/postgresql/data/pgdata",
   spool: "/var/lib/postgresql/data/sentbase-spool",
+  role: "sentbase_archive",
+  replicationRole: "sentbase_backup",
+  failureDomain: "poc-ca",
 };
 
 describe("ExecTransport argv rendering", () => {
