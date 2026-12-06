@@ -31,8 +31,10 @@ const MAX_FRAME_LEN: usize = 1024 * 1024;
 
 /// Serves the pgwire protocol. Each accepted connection owns one `Session`, so
 /// BEGIN/COMMIT/ROLLBACK state is per connection and concurrent sessions never
-/// share a transaction buffer (B.4). Only session creation is serialized, on
-/// the node-wide database bootstrap handle.
+/// share a transaction buffer (B.4). Session creation is not serialised: every
+/// connection attaches its own projection over the shared `SharedDatabase`
+/// concurrently, and cross-session ordering is handled by the write sequencer
+/// inside it, not by a listener lock.
 pub async fn serve(addr: SocketAddr, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
