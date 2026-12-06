@@ -1,0 +1,225 @@
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  checkRegister,
+  ruleReasons,
+  type CheckReport,
+} from "../../tools/admission/check.js";
+import { evaluateSubjects, renderVerdicts, type Policy, type Row, type Subject } from "../../tools/admission/verdicts.js";
+
+const POLICY: Policy = {
+  allow: ["MIT", "Apache-2.0", "ISC"],
+  firstPartyAllow: ["MIT"],
+  copyleftFamilies: ["GPL"],
+  networkCopyleftFamilies: ["AGPL"],
+  sourceAvailableFamilies: ["SSPL"],
+  dep5Aliases: { Expat: "MIT" },
+  commonLicenceFamilies: { GPL: "GPL" },
+  gatedScopes: ["release", "operator-only"],
+  operands: [],
+  allowedNodeMajors: [24, 26],
+  releaseSurface: ["Dockerfile.alpine", ".github/workflows/**"],
+  exceptionMaxDays: 90,
+  exceptionWarnDays: 14,
+};
+
+const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
+
+const subject = (overrides: Partial<Subject> = {}): Subject => ({
+  kind: "image",
+  ref: "ghcr.io/x/y:1",
+  digest: "sha256:" + "2".repeat(64),
+  scope: "release",
+  evidence: {
+    pinnedDigest: "sha256:" + "2".repeat(64),
+    packages: [],
+    python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+    binaries: {
+      "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },
+    },
+  },
+  ...overrides,
+});
+
+const conforming = subject({ scope: "release" });
+const blockedSubject = subject({
+  ref: "ghcr.io/x/y:2",
+  digest: "sha256:" + "3".repeat(64),
+  scope: "reference-blocked",
+  // A negative ledger row: `admission: not-admitted` is a structural reason.
+  evidence: {
+    pinnedDigest: "sha256:" + "3".repeat(64),
+    packages: [],
+    python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+    binaries: { "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) } },
+    ledger: "not-admitted",
+  },
+});
+
+// The register the fixtures describe: two pins with committed evidence, one verdicts file as computed.
+function fixture(options: {
+  overwriteVerdicts?: string;
+  dropEvidence?: boolean;
+  extraEvidence?: boolean;
+  extraImageRow?: boolean;
+} = {}) {
+  const subjects: Subject[] = [conforming, blockedSubject];
+  const rows: Row[] = evaluateSubjects(subjects, POLICY, [], nowDay);
+  const verdicts = options.overwriteVerdicts ?? renderVerdicts(POLICY, rows);
+  const evidence = new Map<string, unknown>();
+  if (!options.dropEvidence) evidence.set("2".repeat(64), conforming.evidence);
+  evidence.set("3".repeat(64), blockedSubject.evidence);
+  if (options.extraEvidence) evidence.set("4".repeat(64), conforming.evidence);
+  return {
+
+    policy: POLICY,
+
+    subjects: subjects.map((item, index): Subject => ({ ...item, reasons: rows[index]!.reasons })),
+    verdictsText: verdicts,
+    reportText: "",
+    evidence,
+    artifacts: new Map<string, unknown>(),
+    decisions: [],
+    nowDay,
+    inputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+    committedInputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+    files: new Map<string, string>(),
+    referenceBlocked: [blockedSubject.ref],
+    candidates: [],
+  };
+}
+
+describe("drift and gate", () => {
+  it("passes a consistent register", () => {
+    const report: CheckReport = checkRegister(fixture());
+    expect(report.exitCode).toBe(0);
+    expect(report.drift).toEqual([]);
+    expect(report.failures).toEqual([]);
+  });
+
+  it("exits 2 on a hand-edited verdicts file", () => {
+    const edited = renderVerdicts(POLICY, []).replace("conforming", "blocked");
+    const report = checkRegister(fixture({ overwriteVerdicts: edited }));
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("verdicts.json");
+  });
+
+  it("exits 2 when a pin has no evidence", () => {
+    const report = checkRegister(fixture({ dropEvidence: true }));
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("no-evidence");
+  });
+
+  it("exits 2 on orphan evidence", () => {
+    const report = checkRegister(fixture({ extraEvidence: true }));
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("orphan");
+  });
+
+  it("exits 2 on a stale SBOM input hash", () => {
+    const input = fixture();
+    input.committedInputSha256 = { npm: "c".repeat(64), cargo: "b".repeat(64) };
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("inputSha256");
+  });
+
+  it("exits 2 when a reference-blocked row is not blocked", () => {
+    const input = fixture();
+    // The ledger row is forced to `conforming` in the committed file, and the verdicts stay
+    // internally consistent so only rule 5 can catch it.
+    const document = JSON.parse(input.verdictsText) as { subjects: { ref: string; verdict: string; reasons: string[] }[] };
+    for (const row of document.subjects) {
+      if (row.ref !== blockedSubject.ref) continue;
+      row.verdict = "conforming";
+      row.reasons = [];
+    }
+    input.verdictsText = `${JSON.stringify(document, null, 2)}\n`;
+    input.subjects = input.subjects.map((item) =>
+      item.ref === blockedSubject.ref ? { ...item, reasons: [] } : item,
+    );
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("reference-blocked");
+  });
+
+  it("exits 1 when a gated subject is blocked", () => {
+    const input = fixture();
+    input.subjects = [subject({ evidence: { ...conforming.evidence, ledger: "not-admitted" } }), blockedSubject];
+    input.referenceBlocked = [];
+    input.verdictsText = renderVerdicts(POLICY, evaluateSubjects(input.subjects, POLICY, [], nowDay));
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(1);
+    expect(report.failures.join(" ")).toContain("ledger-not-admitted");
+  });
+
+  it("exits 2 when drift and a policy failure happen together", () => {
+    const input = fixture({ dropEvidence: true });
+    input.subjects = [subject({ evidence: { ...conforming.evidence, ledger: "not-admitted" } })];
+    input.referenceBlocked = [];
+    input.verdictsText = renderVerdicts(POLICY, evaluateSubjects(input.subjects, POLICY, [], nowDay));
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(2);
+    expect(report.failures.length).toBeGreaterThan(0);
+  });
+});
+
+describe("rule RS", () => {
+  const surface = (path: string, content: string) => new Map([[path, content]]);
+  const context = {
+    policy: POLICY,
+    blockedDigests: new Set(["3".repeat(64), "sha256:" + "3".repeat(64)]),
+    blockedReferences: ["ghcr.io/x/y:2"],
+    candidates: [{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }],
+  };
+
+  it("reports a candidate named in a surface file", () => {
+    const reasons = ruleReasons(surface("Dockerfile.alpine", "RUN curl -o /bin/s5cmd https://x"), context);
+    expect(reasons.join(" ")).toContain("referenced-non-admitted");
+    expect(reasons.join(" ")).toContain("s5cmd");
+  });
+
+  it("reports a reference-blocked digest and a lab-only reference in the surface", () => {
+    const digest = ruleReasons(surface("Dockerfile.alpine", `FROM x@sha256:${"3".repeat(64)}`), context);
+    expect(digest.join(" ")).toContain("referenced-non-admitted");
+    const tag = ruleReasons(surface(".github/workflows/ci.yml", "image: ghcr.io/x/y:2"), context);
+    expect(tag.join(" ")).toContain("referenced-non-admitted");
+  });
+
+  it("ignores the same strings outside the surface", () => {
+    const reasons = ruleReasons(new Map([["Makefile", "s5cmd ghcr.io/x/y:2"]]), context);
+    expect(reasons).toEqual([]);
+  });
+
+  it("accepts a release digest in the surface", () => {
+    const reasons = ruleReasons(surface("Dockerfile.alpine", `FROM x@sha256:${"2".repeat(64)}`), context);
+    expect(reasons).toEqual([]);
+  });
+});
+
+describe("surface matching", () => {
+  it("applies the policy glob to direct children and recursive matches", () => {
+    const policy = { ...POLICY, releaseSurface: ["Dockerfile.alpine", "packages/*/src/**"] };
+    const context = {
+      policy,
+      blockedDigests: new Set<string>(),
+      blockedReferences: [],
+      candidates: [{ id: "wal-g", referencePatterns: ["\\bwal-g\\b"] }],
+    };
+    expect(ruleReasons(new Map([["Dockerfile.alpine", "wal-g"]]), context).length).toBe(1);
+    expect(ruleReasons(new Map([["packages/a/src/x.ts", "wal-g"]]), context).length).toBe(1);
+    expect(ruleReasons(new Map([["packages/a/test/x.ts", "wal-g"]]), context).length).toBe(0);
+    expect(ruleReasons(new Map([["packages/a/src/", "wal-g"]]), context).length).toBe(0);
+  });
+});
+
+describe("policy loading helper", () => {
+  it("keeps the release surface of the committed policy", () => {
+    const committed = JSON.parse(
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require("node:fs").readFileSync(join(process.cwd(), "admission/policy.json"), "utf8"),
+    ) as Policy;
+    expect(committed.releaseSurface).toContain("Dockerfile.alpine");
+    expect(committed.gatedScopes).toEqual(["release", "operator-only"]);
+  });
+});
