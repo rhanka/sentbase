@@ -53,6 +53,20 @@ pub struct SharedDatabase {
     /// `root_range.apply_committed*` directly only for the raft path
     /// (which has its own consensus serialization).
     commit_worker: CommitWorker,
+    /// The node's single write serialisation point. Every durable append a
+    /// client can trigger — autocommit statements, `DO` batches, transaction
+    /// COMMIT and admin split/merge — takes this lock, re-derives the next
+    /// `tx_id` from the canonical commit stream while holding it, and hands
+    /// the already-numbered records to the commit worker *before* releasing it.
+    ///
+    /// Without it two sessions sitting on the same WAL tail stamp the same
+    /// `tx_id` and the loser aborts a valid transaction (the worker rejects
+    /// the batch on the "strictly increasing tx_id" replay invariant). With
+    /// it, ids are allocated and records are queued in one atomic step, so
+    /// concurrent writers coalesce into a single commit-worker round instead
+    /// of colliding, and each record is validated against the tail it is
+    /// actually appended to.
+    write_sequencer: Arc<tokio::sync::Mutex<()>>,
     peer_server: Option<Arc<RootRangePeerServer>>,
 }
 
@@ -64,7 +78,15 @@ pub struct Database {
     last_replayed_wal_len: u64,
     #[cfg(test)]
     refresh_engine_from_wal_replay_count: usize,
-    recovery_status: DatabaseRecoveryStatus,
+}
+
+/// The three fields that describe one consistent view of the durable commit
+/// stream. They are only ever captured and restored together.
+#[derive(Debug)]
+struct OpenerSnapshot {
+    engine: SqlEngine,
+    range_catalog: RangeCatalog,
+    wal_len: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,12 +159,74 @@ impl SharedDatabase {
         Ok(Self {
             root_range,
             commit_worker,
+            write_sequencer: Arc::new(tokio::sync::Mutex::new(())),
             peer_server,
         })
     }
 
     pub fn root_range(&self) -> &Arc<RootRange> {
         &self.root_range
+    }
+
+    /// Append `records` durably and return the WAL byte length once the round
+    /// that carried them is fsynced.
+    ///
+    /// This is the node's single serialisation point for writes. Callers hand
+    /// over records prepared against *some* view of the commit stream, whose
+    /// tx ids may already be stale, so `renumber` re-derives them from the live
+    /// tail. Allocation, append and durability all happen under one lock: the
+    /// tail this writer numbers from already contains every record the previous
+    /// writer committed, so two sessions can never stamp the same id and the
+    /// "strictly increasing tx_id" replay invariant cannot reject a valid batch.
+    ///
+    /// The lock also means one commit-worker round per writer. That is the
+    /// price of allocating ids from the durable stream; the E.2 coalescing
+    /// inside a round still applies to the raft path, which serialises through
+    /// consensus and does not go through here.
+    async fn append(&self, records: Vec<CommitRecord>, renumber: bool) -> OpenDbResult<u64> {
+        let _sequencer = self.write_sequencer.lock().await;
+        let batch = if renumber {
+            let base = self.durable_tail_tx_id().await?;
+            records
+                .into_iter()
+                .enumerate()
+                .map(|(offset, record)| renumber_record(record, base + 1 + offset as u64))
+                .collect()
+        } else {
+            records
+        };
+        self.commit_worker.commit(batch).await
+    }
+
+    /// Submit one consensus-routed metadata command with a tx id allocated
+    /// against the live WAL tail under the write sequencer. Same serialisation
+    /// point as every other append, so a concurrent `CREATE TABLE` or admin
+    /// split cannot take the id this command is about to stamp.
+    async fn submit_renumbered(&self, mutations: Vec<Mutation>) -> OpenDbResult<u64> {
+        let _sequencer = self.write_sequencer.lock().await;
+        let base = self.durable_tail_tx_id().await?;
+        let tx_id = base + 1;
+        let record = CommitRecord::new(
+            opendb_common::TransactionId(tx_id),
+            opendb_common::LogicalTimestamp(tx_id),
+            mutations,
+        );
+        self.root_range.submit(RootRangeCommand { record }).await?;
+        Ok(tx_id)
+    }
+
+    /// Tx id of the last record already in the WAL. Only meaningful under the
+    /// write sequencer lock: every appender allocates from it while holding
+    /// the lock, so no other writer can take the same id in between.
+    async fn durable_tail_tx_id(&self) -> OpenDbResult<u64> {
+        Ok(self
+            .root_range
+            .replay_with_wal_len()
+            .await?
+            .0
+            .last()
+            .map(|record| record.tx_id.0)
+            .unwrap_or_default())
     }
 }
 
@@ -159,7 +243,6 @@ impl Database {
     /// attach time; later appends are picked up by `refresh_engine_from_wal`.
     pub async fn attach(shared: SharedDatabase) -> OpenDbResult<Self> {
         let (records, last_replayed_wal_len) = shared.root_range.replay_with_wal_len().await?;
-        let recovery_status = DatabaseRecoveryStatus::from_replayed_records(&records);
         let range_catalog = RangeCatalog::rebuild(&records)?;
         let engine = SqlEngine::from_commits(records)?;
 
@@ -170,7 +253,6 @@ impl Database {
             last_replayed_wal_len,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
-            recovery_status,
         })
     }
 
@@ -228,6 +310,18 @@ impl Database {
             self.refresh_engine_from_wal().await?;
         }
 
+        // Transaction control is owned by `Session`, which holds the open
+        // buffer. Letting `BEGIN`/`COMMIT`/`ROLLBACK` reach the engine here
+        // would make them no-op command tags that silently bypass that buffer.
+        if matches!(
+            statement,
+            Statement::Begin | Statement::Commit | Statement::Rollback
+        ) {
+            return Err(OpenDbError::Sql(
+                "transaction control is not allowed inside DO or Database::execute".to_owned(),
+            ));
+        }
+
         if let Statement::DoBlock {
             inner,
             swallow_duplicate,
@@ -271,12 +365,25 @@ impl Database {
                 // through the commit worker so this DoBlock's records
                 // can coalesce with whatever other autocommit clients
                 // pushed in parallel — the worker drains its queue and
-                // fsyncs once per round across all senders.
-                self.last_replayed_wal_len = self.shared.commit_worker.commit(records).await?;
+                // fsyncs once per round across all senders. The sequencer
+                // renumbers the batch against the live tail, so concurrent
+                // batches cannot collide on a tx id.
+                self.shared.append(records, true).await?;
+                // The round may have carried sibling records too, and the
+                // renumber above may have shifted this batch's own ids: take
+                // the durable stream back rather than assume what landed.
+                self.rebuild_engine_from_wal().await?;
                 return Ok(QueryResult::Command {
                     tag: "DO".to_owned(),
                 });
             }
+            // A DO block is atomic. In autocommit the durable truth restores
+            // the projection on the next refresh, but inside a transaction
+            // (`buffered`) nothing is flushed yet: a statement failing halfway
+            // would leave the earlier statements applied to the engine and
+            // invisible to the caller's record sink. Roll both back together.
+            let checkpoint = self.reconcilable_checkpoint(buffered);
+            let sink_len = produced_records.len();
             for inner_statement in inner {
                 match Box::pin(self.execute_with_refresh_and_sink(
                     inner_statement,
@@ -288,12 +395,15 @@ impl Database {
                 {
                     Ok(_) => {}
                     Err(error) => {
-                        if swallow_duplicate
-                            && opendb_sql::executor::is_duplicate_object_error_for_do_block(&error)
+                        if !swallow_duplicate
+                            || !opendb_sql::executor::is_duplicate_object_error_for_do_block(
+                                &error,
+                            )
                         {
-                            continue;
+                            produced_records.truncate(sink_len);
+                            self.restore_checkpoint(checkpoint);
+                            return Err(error);
                         }
-                        return Err(error);
                     }
                 }
             }
@@ -341,15 +451,24 @@ impl Database {
         record: CommitRecord,
         buffered: bool,
     ) -> OpenDbResult<CommitRecord> {
-        if !buffered {
-            self.last_replayed_wal_len = self
-                .shared
-                .commit_worker
-                .commit(vec![record.clone()])
-                .await?;
+        if buffered {
+            self.engine.apply_committed(record.clone())?;
+            return Ok(record);
         }
-        self.engine.apply_committed(record.clone())?;
-        Ok(record)
+        // Renumbered against the live tail under the write sequencer, so this
+        // record cannot collide with a sibling's.
+        self.shared.append(vec![record], true).await?;
+        // The worker's round may have carried sibling records as well, and the
+        // id this session prepared with may have shifted: re-derive the view
+        // from the durable stream instead of assuming what landed.
+        self.rebuild_engine_from_wal().await?;
+        let committed = self
+            .engine
+            .commits()
+            .last()
+            .cloned()
+            .ok_or_else(|| OpenDbError::Storage("autocommit append landed no record".to_owned()))?;
+        Ok(committed)
     }
 
     pub async fn propose_range_split(
@@ -425,17 +544,10 @@ impl Database {
             },
         };
 
-        let record = self
-            .engine
-            .build_next_record(vec![Mutation::SplitRange { split }]);
-        let tx_id = record.tx_id.0;
-        self.shared
-            .root_range
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+        let tx_id = self
+            .shared
+            .submit_renumbered(vec![Mutation::SplitRange { split }])
             .await?;
-        self.engine.apply_committed(record)?;
         self.rebuild_engine_from_wal().await?;
 
         Ok(RangeSplitProposalResult {
@@ -528,17 +640,10 @@ impl Database {
             },
         };
 
-        let record = self
-            .engine
-            .build_next_record(vec![Mutation::MergeRanges { merge }]);
-        let tx_id = record.tx_id.0;
-        self.shared
-            .root_range
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+        let tx_id = self
+            .shared
+            .submit_renumbered(vec![Mutation::MergeRanges { merge }])
             .await?;
-        self.engine.apply_committed(record)?;
         self.rebuild_engine_from_wal().await?;
 
         Ok(RangeMergeProposalResult {
@@ -581,97 +686,67 @@ impl Database {
         Ok(())
     }
 
-    /// Engine state captured at BEGIN so a ROLLBACK (or a failed COMMIT) can
-    /// undo the transaction's in-memory mutations.
-    fn engine_snapshot(&self) -> SqlEngine {
-        self.engine.clone()
+    /// Forces the next `refresh_engine_from_wal` to replay the whole stream.
+    /// Used when a projection update failed partway: the watermark can no
+    /// longer be trusted to describe what `engine` holds.
+    fn invalidate_replay_watermark(&mut self) {
+        self.last_replayed_wal_len = 0;
     }
 
-    fn restore_engine(&mut self, snapshot: SqlEngine) {
-        self.engine = snapshot;
-    }
-
-    /// Brings the session projection up to date with the durable commit stream
-    /// without dropping the mutations an open transaction already made in
-    /// memory. Called at the first statement of a transaction, so it observes
-    /// what sibling sessions committed in the meantime — the isolation the
-    /// shared buffer gave before, without sharing anything.
-    ///
-    /// `snapshot` is the projection at BEGIN; the records it holds past the
-    /// replayed stream are this transaction's own mutations, and they are
-    /// re-applied in order on top of the fresh state.
-    async fn merge_transaction_snapshot(&mut self, snapshot: SqlEngine) -> OpenDbResult<()> {
-        let (mut records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
-        let replayed = records.len();
-        if snapshot.commits().len() > replayed {
-            records.extend(snapshot.commits()[replayed..].iter().cloned());
+    /// Engine state captured when the transaction's first statement opened, so
+    /// a ROLLBACK (or a COMMIT that never reached the WAL) can undo the
+    /// transaction's in-memory mutations.
+    fn transaction_opener(&self) -> OpenerSnapshot {
+        OpenerSnapshot {
+            engine: self.engine.clone(),
+            range_catalog: self.range_catalog.clone(),
+            wal_len: self.last_replayed_wal_len,
         }
-        self.range_catalog = RangeCatalog::rebuild(&records)?;
-        self.engine = SqlEngine::from_commits(records)?;
-        self.last_replayed_wal_len = wal_len;
-        Ok(())
     }
 
-    /// Rebuilds the projection from the durable commit stream after COMMIT.
-    /// The transaction's own records were renumbered from the stream, so the
-    /// session projection has to catch up with what it actually wrote.
-    async fn adopt_durable_commit_stream(&mut self) -> OpenDbResult<()> {
-        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
-        self.range_catalog = RangeCatalog::rebuild(&records)?;
-        self.engine = SqlEngine::from_commits(records)?;
-        self.last_replayed_wal_len = wal_len;
-        Ok(())
+    /// Restores the three replay fields together. They are one invariant: the
+    /// projection in `engine`/`range_catalog` always describes the WAL prefix
+    /// `last_replayed_wal_len` bytes long. Restoring only the projection left
+    /// `last_replayed_wal_len` ahead of it, so `refresh_engine_from_wal` skipped
+    /// every later replay and everything committed in between disappeared from
+    /// the session.
+    fn restore_opener(&mut self, opener: OpenerSnapshot) {
+        self.engine = opener.engine;
+        self.range_catalog = opener.range_catalog;
+        self.last_replayed_wal_len = opener.wal_len;
+    }
+
+    /// Checkpoint taken before a multi-statement block so a failure halfway
+    /// through can leave the projection exactly as it was. Autocommit blocks
+    /// need only the engine projection (the durable stream is untouched and the
+    /// next refresh would realign it anyway); buffered blocks need the whole
+    /// view, catalog included, because no refresh will happen until COMMIT.
+    fn reconcilable_checkpoint(&self, buffered: bool) -> Option<OpenerSnapshot> {
+        buffered.then(|| self.transaction_opener())
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: Option<OpenerSnapshot>) {
+        if let Some(checkpoint) = checkpoint {
+            self.restore_opener(checkpoint);
+        }
     }
 
     /// Flushes records accumulated by an open transaction as ONE commit-worker
     /// request: already atomic from the client's point of view, and the worker
     /// batches it with whatever concurrent clients pushed in parallel.
     ///
-    /// Tx ids are assigned here, at COMMIT, from the durable commit stream
-    /// rather than at prepare time, so two sessions committing concurrently can
-    /// never reuse an id the other one just took. When a sibling session wins
-    /// the race the worker rejects the batch; the ids are then re-derived from
-    /// the widened stream and the batch retried once.
+    /// Tx ids are not assigned here: `SharedDatabase::append` renumbers the
+    /// batch against the live tail while holding the write sequencer, so two
+    /// sessions committing concurrently cannot reuse an id the other one just
+    /// took and no retry loop is needed.
+    ///
+    /// The session projection is NOT touched: an error returned here always
+    /// means nothing landed, and a success means the transaction is durable.
     async fn commit_transaction_records(&mut self, records: Vec<CommitRecord>) -> OpenDbResult<()> {
         if records.is_empty() {
             return Ok(());
         }
-        for attempt in 0..2 {
-            let base = self.next_transaction_id().await?;
-            let batch: Vec<CommitRecord> = records
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(offset, record)| renumber(record, base + 1 + offset as u64))
-                .collect();
-            match self.shared.commit_worker.commit(batch).await {
-                Ok(wal_len) => {
-                    self.last_replayed_wal_len = wal_len;
-                    self.recovery_status = self.compute_recovery_status().await?;
-                    return Ok(());
-                }
-                Err(error) if attempt == 0 => {
-                    tracing::debug!(
-                        ?error,
-                        "retrying transaction commit from the durable stream"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(OpenDbError::Storage(
-            "transaction commit did not converge on a tx id".to_owned(),
-        ))
-    }
-
-    /// Last tx id in the durable commit stream — the single allocator every
-    /// session on this node shares.
-    async fn next_transaction_id(&self) -> OpenDbResult<u64> {
-        let (records, _) = self.shared.root_range.replay_with_wal_len().await?;
-        Ok(records
-            .last()
-            .map(|record| record.tx_id.0)
-            .unwrap_or_default())
+        self.shared.append(records, true).await.map(|_| ())
     }
 
     #[cfg(test)]
@@ -701,7 +776,7 @@ impl Database {
 
 /// Overrides a prepared record's tx id and timestamp with the pair assigned at
 /// COMMIT time. Everything else (range, actor, mutations) is kept as prepared.
-fn renumber(record: CommitRecord, tx_id: u64) -> CommitRecord {
+fn renumber_record(record: CommitRecord, tx_id: u64) -> CommitRecord {
     CommitRecord {
         tx_id: opendb_common::TransactionId(tx_id),
         ts: opendb_common::LogicalTimestamp(tx_id),
@@ -719,10 +794,7 @@ fn renumber(record: CommitRecord, tx_id: u64) -> CommitRecord {
 /// WAL only on COMMIT.
 #[derive(Debug)]
 pub struct Session {
-    /// Bound when the session opens, not on the first statement that happens
-    /// to need storage: a session whose first command was CREATE TABLE must
-    /// still be able to COMMIT or ROLLBACK after an error path.
-    database: Option<Database>,
+    database: Database,
     shared: SharedDatabase,
     transaction: Option<TransactionBuffer>,
 }
@@ -730,11 +802,10 @@ pub struct Session {
 /// An in-memory transaction buffer owned by a single `Session`.
 #[derive(Debug)]
 struct TransactionBuffer {
-    /// Engine projection captured at BEGIN, consumed by the first statement of
-    /// the transaction to resync with the durable commit stream.
-    engine_snapshot: Option<SqlEngine>,
-    /// Projection to restore on ROLLBACK or on a failed COMMIT.
-    opener_engine: SqlEngine,
+    /// Consistent view of the durable stream taken when the transaction's first
+    /// statement opened. Restored on ROLLBACK and on a COMMIT that never reached
+    /// the WAL; `None` until that first statement.
+    opener: Option<OpenerSnapshot>,
     /// CommitRecords produced by writes during the transaction. They are
     /// applied to the engine immediately (so subsequent SELECTs see them)
     /// but only flushed to `root_range` on COMMIT.
@@ -744,7 +815,7 @@ struct TransactionBuffer {
 impl Session {
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
-            database: Some(Database::attach(shared.clone()).await?),
+            database: Database::attach(shared.clone()).await?,
             shared,
             transaction: None,
         })
@@ -758,17 +829,6 @@ impl Session {
         Self::open(SharedDatabase::open_with_root_range(root_range).await?).await
     }
 
-    /// The session projection, opened on demand when there was nothing to
-    /// attach to at open time (a fresh data dir has no WAL to replay).
-    async fn database(&mut self) -> OpenDbResult<&mut Database> {
-        if self.database.is_none() {
-            self.database = Some(Database::attach(self.shared.clone()).await?);
-        }
-        self.database
-            .as_mut()
-            .ok_or_else(|| OpenDbError::Storage("session has no database projection".to_owned()))
-    }
-
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         match &statement {
             Statement::Begin => return self.begin_transaction().await,
@@ -777,25 +837,19 @@ impl Session {
             _ => {}
         }
         if self.transaction.is_none() {
-            return self.database().await?.execute(statement).await;
+            return self.database.execute(statement).await;
         }
-        // One refresh per transaction, at its first statement: replay the
-        // commit stream so mutations a sibling session committed between BEGIN
-        // and now are visible, with this transaction's own mutations still on
-        // top of them.
+        // One resync per transaction, at its first statement: replay the commit
+        // stream so mutations a sibling session committed between BEGIN and now
+        // are visible. The view captured here is also the rollback point, so a
+        // ROLLBACK puts the session back on a WAL offset it has really replayed.
         if let Some(buffer) = self.transaction.as_mut()
-            && let Some(snapshot) = buffer.engine_snapshot.take()
+            && buffer.opener.is_none()
         {
-            self.database()
-                .await?
-                .merge_transaction_snapshot(snapshot)
-                .await?;
+            self.database.refresh_engine_from_wal().await?;
+            buffer.opener = Some(self.database.transaction_opener());
         }
-        let (result, mut records) = self
-            .database()
-            .await?
-            .execute_in_transaction(statement)
-            .await?;
+        let (result, mut records) = self.database.execute_in_transaction(statement).await?;
         if let Some(buffer) = self.transaction.as_mut() {
             buffer.pending_records.append(&mut records);
         }
@@ -806,14 +860,14 @@ impl Session {
         &mut self,
         request: ProposedRangeSplit,
     ) -> OpenDbResult<RangeSplitProposalResult> {
-        self.database().await?.propose_range_split(request).await
+        self.database.propose_range_split(request).await
     }
 
     pub async fn propose_range_merge(
         &mut self,
         request: ProposedRangeMerge,
     ) -> OpenDbResult<RangeMergeProposalResult> {
-        self.database().await?.propose_range_merge(request).await
+        self.database.propose_range_merge(request).await
     }
 
     pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
@@ -832,10 +886,10 @@ impl Session {
                 "BEGIN: a transaction is already open".to_owned(),
             ));
         }
-        let engine_snapshot = self.database().await?.engine_snapshot();
+        // No projection capture here: the transaction's read view is only
+        // meaningful once its first statement has replayed the commit stream.
         self.transaction = Some(TransactionBuffer {
-            opener_engine: engine_snapshot.clone(),
-            engine_snapshot: Some(engine_snapshot),
+            opener: None,
             pending_records: Vec::new(),
         });
         Ok(QueryResult::Command {
@@ -843,9 +897,13 @@ impl Session {
         })
     }
 
-    /// Flushes the buffered records to storage atomically. If the submit
-    /// fails, the engine returns to the BEGIN snapshot and the buffer is
-    /// dropped — the transaction is treated as aborted.
+    /// Flushes the buffered records to storage atomically.
+    ///
+    /// Two outcomes only. An error means nothing reached the WAL: the session
+    /// returns to its opener view and the transaction is aborted. A success
+    /// means the transaction is durable, so the session re-syncs its view from
+    /// the WAL and COMMIT is reported as successful — a refresh failure after
+    /// durability must never be reported as a failed COMMIT.
     async fn commit_transaction(&mut self) -> OpenDbResult<QueryResult> {
         let Some(buffer) = self.transaction.take() else {
             // COMMIT outside a transaction is a no-op in Postgres (with a
@@ -855,32 +913,46 @@ impl Session {
             });
         };
         let TransactionBuffer {
-            opener_engine,
+            opener,
             pending_records,
-            ..
         } = buffer;
-        let database = self.database().await?;
-        match database.commit_transaction_records(pending_records).await {
-            Ok(()) => {
-                database.adopt_durable_commit_stream().await?;
-                Ok(QueryResult::Command {
-                    tag: "COMMIT".to_owned(),
-                })
+        if let Err(error) = self
+            .database
+            .commit_transaction_records(pending_records)
+            .await
+        {
+            if let Some(opener) = opener {
+                self.database.restore_opener(opener);
             }
-            Err(error) => {
-                database.restore_engine(opener_engine);
-                Err(error)
-            }
+            return Err(error);
         }
+        // Durable from here on: catch the view up with what actually landed,
+        // and force a full replay on the next statement if even that fails.
+        if let Err(error) = self.database.rebuild_engine_from_wal().await {
+            tracing::warn!(
+                ?error,
+                "refreshing the session view after COMMIT failed; forcing a replay"
+            );
+            self.database.invalidate_replay_watermark();
+        }
+        Ok(QueryResult::Command {
+            tag: "COMMIT".to_owned(),
+        })
     }
 
-    /// Discards the buffered records and restores the engine to its pre-BEGIN
-    /// state. Pure in-memory operation (no storage round-trip).
+    /// Discards the buffered records and restores the view captured by the
+    /// transaction's first statement. Pure in-memory operation (no storage
+    /// round-trip).
+    ///
+    /// The restore puts engine, catalog and replay watermark back together, so
+    /// anything a sibling session committed while this transaction was open stays
+    /// visible: the watermark points at the offset this session actually
+    /// replayed, and the next read replays the rest.
     async fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
         if let Some(buffer) = self.transaction.take()
-            && let Some(database) = self.database.as_mut()
+            && let Some(opener) = buffer.opener
         {
-            database.restore_engine(buffer.opener_engine);
+            self.database.restore_opener(opener);
         }
         Ok(QueryResult::Command {
             tag: "ROLLBACK".to_owned(),
