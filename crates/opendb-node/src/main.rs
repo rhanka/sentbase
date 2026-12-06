@@ -30,14 +30,10 @@ async fn main() -> anyhow::Result<()> {
     let opened_database = open_database(root_range, peer_server.clone(), &config).await?;
     // B.4: durable state is node-wide; every pgwire connection and the admin
     // listener open their own session over it, so no client transaction state
-    // is shared.
-    health_state.set_recovery_status(
-        Session::open(opened_database.clone())
-            .await?
-            .compute_recovery_status()
-            .await?
-            .into(),
-    );
+    // is shared. The health and bootstrap loops read the durable stream through
+    // the shared handle directly — opening a session there would replay the
+    // whole WAL into a projection nothing uses.
+    health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
     let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
@@ -111,15 +107,12 @@ async fn maintain_root_range_bootstrap(
     let mut interval = tokio::time::interval(retry_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
-    let session = Session::open((*shared).clone())
-        .await
-        .context("open bootstrap retry session")?;
     loop {
         interval.tick().await;
-        let snapshot = session.compute_recovery_status().await;
+        let snapshot = shared.compute_recovery_status().await;
         match snapshot {
             Ok(status) if status.root_descriptor_known => return Ok(()),
-            Ok(_) => match session.ensure_root_range_bootstrapped().await {
+            Ok(_) => match shared.ensure_root_range_bootstrapped().await {
                 Ok(()) => {
                     tracing::info!("root range bootstrap committed via consensus");
                 }
@@ -151,12 +144,9 @@ async fn maintain_recovery_status(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate tick; the open-time status is already published in main.
     interval.tick().await;
-    let session = Session::open((*shared).clone())
-        .await
-        .context("open recovery status session")?;
     loop {
         interval.tick().await;
-        let snapshot = session.compute_recovery_status().await;
+        let snapshot = shared.compute_recovery_status().await;
         match snapshot {
             Ok(status) => health_state.set_recovery_status(status.into()),
             Err(error) => {
