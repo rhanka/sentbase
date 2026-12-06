@@ -228,6 +228,18 @@ impl SharedDatabase {
             .map(|record| record.tx_id.0)
             .unwrap_or_default())
     }
+
+    /// Re-reads the canonical commit stream and returns a fresh recovery status
+    /// snapshot. Lives on the shared handle so the health and bootstrap loops
+    /// do not have to open a session (and replay the whole WAL into a
+    /// projection they immediately throw away) just to read it.
+    pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
+        DatabaseRecoveryStatus::compute(self.root_range()).await
+    }
+
+    pub async fn ensure_root_range_bootstrapped(&self) -> OpenDbResult<()> {
+        self.root_range().ensure_bootstrapped().await
+    }
 }
 
 impl Database {
@@ -765,13 +777,6 @@ impl Database {
             None => self.shared.root_range.ensure_client_query_leader().await,
         }
     }
-
-    /// Re-reads the canonical commit stream and returns a fresh recovery status
-    /// snapshot. Use this instead of `recovery_status()` when you need the live
-    /// state: the cached value only reflects what the WAL looked like at open.
-    pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
-        DatabaseRecoveryStatus::compute(self.shared.root_range()).await
-    }
 }
 
 /// Overrides a prepared record's tx id and timestamp with the pair assigned at
@@ -795,7 +800,6 @@ fn renumber_record(record: CommitRecord, tx_id: u64) -> CommitRecord {
 #[derive(Debug)]
 pub struct Session {
     database: Database,
-    shared: SharedDatabase,
     transaction: Option<TransactionBuffer>,
 }
 
@@ -815,8 +819,7 @@ struct TransactionBuffer {
 impl Session {
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
-            database: Database::attach(shared.clone()).await?,
-            shared,
+            database: Database::attach(shared).await?,
             transaction: None,
         })
     }
@@ -870,14 +873,6 @@ impl Session {
         self.database.propose_range_merge(request).await
     }
 
-    pub async fn compute_recovery_status(&self) -> OpenDbResult<DatabaseRecoveryStatus> {
-        DatabaseRecoveryStatus::compute(self.shared.root_range()).await
-    }
-
-    pub async fn ensure_root_range_bootstrapped(&self) -> OpenDbResult<()> {
-        self.shared.root_range().ensure_bootstrapped().await
-    }
-
     /// Opens a transaction on this session. Errors if it already has one open
     /// (no nested transactions yet — Drizzle uses savepoints for nesting).
     async fn begin_transaction(&mut self) -> OpenDbResult<QueryResult> {
@@ -916,6 +911,13 @@ impl Session {
             opener,
             pending_records,
         } = buffer;
+        // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
+        // to flush and no reason to replay the whole stream afterwards.
+        if pending_records.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "COMMIT".to_owned(),
+            });
+        }
         if let Err(error) = self
             .database
             .commit_transaction_records(pending_records)
@@ -981,7 +983,7 @@ impl DatabaseRecoveryStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::Database;
+    use super::{Database, SharedDatabase};
     use opendb_common::{LogicalTimestamp, OpenDbError, RangeId, TransactionId};
     use opendb_consensus::root_range::{RootRange, RootRangeAuthority, RootRangeCommand};
     use opendb_sql::{
@@ -1047,12 +1049,12 @@ mod tests {
     #[tokio::test]
     async fn open_reports_recovery_status_from_bootstrap_replay() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let database = Database::open_with_root_range(RootRange::new(temp_dir.path()))
+        let shared = SharedDatabase::open_with_root_range(RootRange::new(temp_dir.path()))
             .await
-            .expect("open database");
+            .expect("open shared database");
 
         assert_eq!(
-            database
+            shared
                 .compute_recovery_status()
                 .await
                 .expect("compute recovery status"),
@@ -1074,10 +1076,13 @@ mod tests {
     #[tokio::test]
     async fn compute_recovery_status_reflects_records_appended_after_open() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let mut database = Database::open_with_root_range(RootRange::new(temp_dir.path()))
+        let shared = SharedDatabase::open_with_root_range(RootRange::new(temp_dir.path()))
             .await
-            .expect("open database");
-        let open_time_status = database
+            .expect("open shared database");
+        let mut database = Database::attach(shared.clone())
+            .await
+            .expect("attach database");
+        let open_time_status = shared
             .compute_recovery_status()
             .await
             .expect("open-time recovery status");
@@ -1088,7 +1093,7 @@ mod tests {
             .await
             .expect("create table");
 
-        let live = database
+        let live = shared
             .compute_recovery_status()
             .await
             .expect("compute recovery status");
@@ -1111,9 +1116,9 @@ mod tests {
             .expect("create table");
         drop(database);
 
-        let reopened = Database::open_with_root_range(RootRange::new(temp_dir.path()))
+        let reopened = SharedDatabase::open_with_root_range(RootRange::new(temp_dir.path()))
             .await
-            .expect("reopen database");
+            .expect("reopen shared database");
         let status = reopened
             .compute_recovery_status()
             .await
@@ -1133,11 +1138,14 @@ mod tests {
             temp_dir.path(),
             RootRangeAuthority::follower(0, Some("opendb-0.opendb-peer:7000".to_string())),
         );
-        let mut database = Database::open_with_root_range(root_range)
+        let mut database = Database::open_with_root_range(root_range.clone())
             .await
             .expect("open database");
+        let shared = SharedDatabase::open_with_root_range(root_range)
+            .await
+            .expect("open shared database");
         assert_eq!(
-            database
+            shared
                 .compute_recovery_status()
                 .await
                 .expect("compute recovery status"),
