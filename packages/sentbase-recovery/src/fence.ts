@@ -1,0 +1,76 @@
+/**
+ * Prefix fence (design §3.6). A restored copy keeps the source's `Database system identifier`; only its
+ * timeline changes, so the pair `(systemIdentifier, timeline)` is what binds a prefix to one database.
+ */
+
+export function prefixFor(tenant: string, cluster: string): string {
+  return `${tenant}/${cluster}/v1/`;
+}
+
+export function fenceKeyFor(prefix: string): string {
+  return `${prefix}fence/`;
+}
+
+export function fenceEntryName(systemIdentifier: string, timeline: number): string {
+  return `${systemIdentifier}-${timeline.toString(16).toLowerCase().padStart(8, "0")}`;
+}
+
+export interface FencePair {
+  systemIdentifier: string;
+  timeline: number;
+}
+
+const FENCE_ENTRY = /^(\d{1,20})-([0-9a-f]{8})$/;
+
+export function parseFence(name: string): FencePair | null {
+  // A listing returns full keys; the entry is the last path segment.
+  const entry = name.includes("/") ? name.slice(name.lastIndexOf("/") + 1) : name;
+  const match = FENCE_ENTRY.exec(entry);
+  if (!match) return null;
+  return { systemIdentifier: match[1]!, timeline: Number.parseInt(match[2]!, 16) };
+}
+
+export interface FenceResult {
+  ok: boolean;
+  exitCode: 0 | 3;
+  reason: string;
+}
+
+/**
+ * `archive run` and `backup run` call this at start and on every loop: exactly one entry, equal to the
+ * live database's pair. Anything else stops with exit 3 and nothing is uploaded or removed.
+ */
+export function verifyFence(input: { keys: readonly string[]; live: FencePair }): FenceResult {
+  const entries = input.keys
+    .map((key) => parseFence(key))
+    .filter((entry): entry is FencePair => entry !== null);
+  if (entries.length === 0) {
+    return { ok: false, exitCode: 3, reason: "no fence object: run init against this database" };
+  }
+  if (entries.length > 1) {
+    return { ok: false, exitCode: 3, reason: `fence/ holds ${entries.length} entries: one timeline per prefix` };
+  }
+  const found = entries[0]!;
+  if (found.systemIdentifier !== input.live.systemIdentifier) {
+    return {
+      ok: false,
+      exitCode: 3,
+      reason: `fence system identifier ${found.systemIdentifier} does not match the live database ${input.live.systemIdentifier}`,
+    };
+  }
+  if (found.timeline !== input.live.timeline) {
+    return {
+      ok: false,
+      exitCode: 3,
+      reason: `fence timeline ${found.timeline} does not match the live timeline ${input.live.timeline}`,
+    };
+  }
+  return { ok: true, exitCode: 0, reason: "fence matches the live database" };
+}
+
+/** `init` refuses when `fence/` is not empty (design §3.6). */
+export function assertFenceEmpty(existing: readonly string[]): void {
+  if (existing.length > 0) {
+    throw new Error(`fence/ already holds ${existing.length} entry: one timeline per prefix`);
+  }
+}
