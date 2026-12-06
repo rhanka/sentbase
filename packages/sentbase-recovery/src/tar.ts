@@ -1,0 +1,194 @@
+/**
+ * Bounded-memory tar reader for `pg_basebackup -Ft -D -` output (design §4 step 2).
+ *
+ * Only what PostgreSQL emits is supported: ustar headers, regular files, the base-256 size encoding used
+ * for files above 8 GiB, and the two-zero-block end marker. Every entry is handed out as soon as it is
+ * complete, so a 400 GiB base never sits in memory; `backup_manifest` is captured by name, not by position.
+ */
+
+export const TAR_BLOCK = 512;
+
+export interface TarEntry {
+  name: string;
+  bytes: Buffer;
+}
+
+const TYPE_FILE = new Set(["0", "\u0000"]);
+
+function readString(block: Buffer, offset: number, length: number): string {
+  const slice = block.subarray(offset, offset + length);
+  const end = slice.indexOf(0);
+  return slice.subarray(0, end === -1 ? slice.length : end).toString("utf8");
+}
+
+/** Numeric field: octal text, or base-256 when the high bit of the first byte is set. */
+export function readNumeric(block: Buffer, offset: number, length: number): number {
+  const first = block[offset] ?? 0;
+  if (first & 0x80) {
+    let value = BigInt(first & 0x7f);
+    for (let i = 1; i < length; i++) value = (value << 8n) | BigInt(block[offset + i] ?? 0);
+    const asNumber = Number(value);
+    if (!Number.isSafeInteger(asNumber)) throw new Error("tar numeric field exceeds the safe integer range");
+    return asNumber;
+  }
+  const text = readString(block, offset, length).trim();
+  if (text === "") return 0;
+  if (!/^[0-7]+$/.test(text)) throw new Error(`invalid octal field ${JSON.stringify(text)}`);
+  return Number.parseInt(text, 8);
+}
+
+export function checkHeaderChecksum(block: Buffer): boolean {
+  const stored = readNumeric(block, 148, 8);
+  let sum = 0;
+  for (let i = 0; i < TAR_BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : block[i] ?? 0;
+  return sum === stored;
+}
+
+export interface TarReaderOptions {
+  /** Largest single entry kept in memory; the manifest is capped at 256 MiB by the design. */
+  maxEntryBytes?: number;
+}
+
+export class TarReader {
+  private buffer: Buffer = Buffer.alloc(0);
+  private state: "header" | "body" | "padding" | "done" = "header";
+  private remaining = 0;
+  private skip = 0;
+  private current: { name: string; size: number; chunks: Buffer[] } | null = null;
+  private readonly maxEntryBytes: number;
+
+  constructor(options: TarReaderOptions = {}) {
+    this.maxEntryBytes = options.maxEntryBytes ?? 256 * 1024 * 1024;
+  }
+
+  /** Byte size of the entry whose body has not fully arrived yet, or null. */
+  pendingSize(): number | null {
+    return this.current ? this.current.size : null;
+  }
+
+  push(chunk: Buffer): TarEntry[] {
+    if (chunk.length === 0) return [];
+    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    const out: TarEntry[] = [];
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      if (this.state === "done") break;
+      if (this.state === "header") {
+        if (this.buffer.length < TAR_BLOCK) break;
+        const block = this.buffer.subarray(0, TAR_BLOCK);
+        if (block.every((byte) => byte === 0)) {
+          // One zero block marks the end; a second one is padding and trailing bytes are ignored.
+          this.state = "done";
+          this.buffer = Buffer.alloc(0);
+          break;
+        }
+        if (!checkHeaderChecksum(block)) throw new Error("tar header checksum mismatch");
+        const size = readNumeric(block, 124, 12);
+        const type = String.fromCharCode(block[156] ?? 0);
+        const prefix = readString(block, 345, 155);
+        const name = readString(block, 0, 100);
+        this.buffer = this.buffer.subarray(TAR_BLOCK);
+        if (!TYPE_FILE.has(type)) {
+          // Directory, link, device: skip the body and continue.
+          this.state = size > 0 ? "body" : "header";
+          this.remaining = size;
+          this.current = { name: name, size, chunks: [] };
+          if (size === 0) this.current = null;
+          progressed = true;
+          continue;
+        }
+        if (size > this.maxEntryBytes) {
+          throw new Error(`entry ${name} of ${size} bytes exceeds the ${this.maxEntryBytes}-byte cap`);
+        }
+        this.current = { name: prefix ? `${prefix}/${name}` : name, size, chunks: [] };
+        this.state = size > 0 ? "body" : "emit";
+        this.remaining = size;
+        progressed = true;
+        continue;
+      }
+      if (this.state === "body") {
+        const take = Math.min(this.remaining, this.buffer.length);
+        if (take > 0) {
+          this.current?.chunks.push(this.buffer.subarray(0, take));
+          this.buffer = this.buffer.subarray(take);
+          this.remaining -= take;
+        }
+        if (this.remaining === 0) {
+          this.state = "emit";
+          progressed = true;
+        }
+        continue;
+      }
+      if (this.state === "emit") {
+        const entry = this.current!;
+        const bytes = Buffer.concat(entry.chunks);
+        this.current = null;
+        // Move past the padding that brings the entry to a block boundary.
+        const padding = (TAR_BLOCK - (entry.size % TAR_BLOCK)) % TAR_BLOCK;
+        this.state = padding > 0 ? "padding" : "header";
+        this.skip = padding;
+        out.push({ name: entry.name, bytes });
+        progressed = true;
+        continue;
+      }
+      if (this.state === "padding") {
+        const take = Math.min(this.skip, this.buffer.length);
+        this.buffer = this.buffer.subarray(take);
+        this.skip -= take;
+        if (this.skip === 0) {
+          this.state = "header";
+          progressed = true;
+        }
+        continue;
+      }
+    }
+    return out;
+  }
+
+  /** True once the end-of-archive marker has been read. */
+  finished(): boolean {
+    return this.state === "done";
+  }
+
+  end(): void {
+    if (this.state === "done") return;
+    if (this.current || this.remaining > 0) throw new Error("tar archive truncated: entry body incomplete");
+    if (this.buffer.length > 0 && this.state === "header") {
+      throw new Error("tar archive truncated: partial header");
+    }
+  }
+}
+
+export interface WalRange {
+  timeline: number;
+  startLsn: string;
+  stopLsn: string;
+}
+
+/** `WAL-Ranges[0]` of the backup manifest: the only place a base backup records its stop position. */
+export function readManifestWalRanges(manifestText: string): WalRange {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(manifestText) as Record<string, unknown>;
+  } catch {
+    throw new Error("backup_manifest is not JSON");
+  }
+  const ranges = parsed["WAL-Ranges"];
+  if (!Array.isArray(ranges) || ranges.length === 0) throw new Error("backup_manifest has no WAL-Ranges");
+  const first = ranges[0] as Record<string, unknown>;
+  const timeline = first.Timeline;
+  const startLsn = first["Start-LSN"];
+  const stopLsn = first["End-LSN"];
+  if (typeof timeline !== "number" || typeof startLsn !== "string" || typeof stopLsn !== "string") {
+    throw new Error("backup_manifest WAL-Ranges entry is incomplete");
+  }
+  if (lsnValue(stopLsn) < lsnValue(startLsn)) throw new Error("backup_manifest end LSN precedes its start LSN");
+  return { timeline, startLsn, stopLsn };
+}
+
+export function lsnValue(text: string): bigint {
+  const match = /^([0-9A-Fa-f]{1,8})\/([0-9A-Fa-f]{1,8})$/.exec(text.trim());
+  if (!match) throw new Error(`invalid LSN ${text}`);
+  return (BigInt(parseInt(match[1]!, 16)) << 32n) + BigInt(parseInt(match[2]!, 16));
+}
