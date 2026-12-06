@@ -1,0 +1,119 @@
+[
+  {
+    "id": "s5cmd",
+    "kind": "native-binary",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "MIT", "source": "dossier r3 §7 (EXT-38)", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bs5cmd\\b"],
+    "pinnedBy": "lot 1.0"
+  },
+  {
+    "id": "kubectl",
+    "kind": "native-binary",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "Apache-2.0", "source": "kubernetes/kubernetes LICENSE", "date": "2026-12-06" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bkubectl\\b"],
+    "pinnedBy": "lot 1.0"
+  },
+  {
+    "id": "duckdb",
+    "kind": "native-library",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "MIT", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bduckdb\\b"],
+    "pinnedBy": "lot 2.1"
+  },
+  {
+    "id": "duckdb-spatial",
+    "kind": "native-extension",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "MIT", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bduckdb[_-]?spatial\\b", "\\bspatial\\b"],
+    "pinnedBy": "lot 2.1"
+  },
+  {
+    "id": "ducklake",
+    "kind": "native-extension",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "MIT", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bducklake\\b"],
+    "pinnedBy": "lot 2.1"
+  },
+  {
+    "id": "keda",
+    "kind": "k8s-operator",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "Apache-2.0", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bkeda\\b"],
+    "pinnedBy": "lot 3.0"
+  },
+  {
+    "id": "ephemeral-rest-catalog",
+    "kind": "service",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "unverified", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\brest[_-]?catalog\\b"],
+    "pinnedBy": "lot 2.1"
+  },
+  {
+    "id": "supabase-etl",
+    "kind": "image",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "Apache-2.0", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["supabase/etl"],
+    "pinnedBy": "lot 3.0"
+  },
+  {
+    "id": "wal-g",
+    "kind": "native-binary",
+    "scope": "candidate",
+    "state": "candidate",
+    "licence": {
+      "expression": "unverified",
+      "observed": { "expression": "Apache-2.0", "source": "dossier r3 §7", "date": "2026-11-14" }
+    },
+    "closure": { "level": "unverified" },
+    "referencePatterns": ["\\bwal-g\\b"],
+    "pinnedBy": "lot 1.0"
+  }
+]

@@ -72,8 +72,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
 - [x] **Lot 3 — Image inventory and scanner**
   - [x] Visitor argument in `tools/cnpg-lab/tar.ts` (`tests/cnpg-lab` untouched and green);
         `tools/admission/image-inventory.ts`, `scan.ts`, `scan.sh`, `make admission-scan`; test 4.
-- [ ] **Lot 4 — Verdicts**
-  - [ ] `admission/components.json`, `tools/admission/verdicts.ts` with decision validation;
+- [x] **Lot 4 — Verdicts**
+  - [x] `admission/components.json`, `tools/admission/verdicts.ts` with decision validation;
         tests 2, 3, 7, 10.
 - [ ] **Lot 5 — Checks**
   - [ ] `tools/admission/check.ts`, `make check-admission`, `make check-admission-offline`,
