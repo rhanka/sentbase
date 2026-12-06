@@ -2100,6 +2100,71 @@ mod session_txn {
         );
     }
 
+    /// P0-2 — the failed-COMMIT branch of the same invariant as ROLLBACK.
+    /// A COMMIT rejected before durability restores the opener and reports an
+    /// error. The restore puts engine, catalog and watermark back together, so
+    /// the session stays on a WAL offset it really replayed and the next read
+    /// picks up everything committed since — including a row a sibling landed
+    /// after the opener was captured.
+    #[tokio::test]
+    async fn failed_commit_keeps_rows_committed_after_the_opener_visible() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        first
+            .execute(statement("BEGIN"))
+            .await
+            .expect("first begin");
+        second
+            .execute(statement("BEGIN"))
+            .await
+            .expect("second begin");
+        // The opener is captured by the first transactional statement.
+        first
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("first insert");
+        second
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Grace')"))
+            .await
+            .expect("second insert of the same key");
+        // The sibling commits after the opener was captured and before the
+        // conflicting COMMIT below fails.
+        assert_eq!(
+            second
+                .execute(statement("COMMIT"))
+                .await
+                .expect("second commit"),
+            command("COMMIT")
+        );
+
+        let conflicted = first.execute(statement("COMMIT")).await;
+        assert!(
+            conflicted.is_err(),
+            "committing a duplicate primary key must fail, got {conflicted:?}"
+        );
+
+        assert_eq!(
+            rows_of(
+                first
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read after the failed commit")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Grace".to_owned())]],
+            "a failed COMMIT must leave the session on the durable stream"
+        );
+    }
+
     /// P0-1 — a COMMIT that conflicts with a row a sibling committed in the
     /// meantime must fail cleanly, leave the WAL replayable, and leave the
     /// losing session usable.
