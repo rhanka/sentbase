@@ -1,0 +1,194 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, statfs, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+/**
+ * Disposable recovery lab (design §9). Plain docker driven from the host: there is no runner container and
+ * the docker socket is mounted nowhere. Everything here refuses to touch anything that is not local.
+ */
+
+export const root = fileURLToPath(new URL("../../", import.meta.url));
+export const dir = join(root, "tmp/recovery-lab");
+export const binDir = join(dir, "bin");
+export const receiptsPath = join(dir, "receipts");
+export const PINS_FILE = "tools/recovery-lab/versions.json";
+export const cnpgVersionsFile = "tools/cnpg-lab/versions.json";
+
+export const labPrefix = "sentbase-recovery-lab";
+export const network = `${labPrefix}-net`;
+export const primary = `${labPrefix}-primary`;
+export const restore = `${labPrefix}-restore`;
+export const s3Offsite = `${labPrefix}-s3-offsite`;
+export const s3Second = `${labPrefix}-s3-second`;
+
+export const primaryVolume = `${labPrefix}-primary-data`;
+export const restoreVolume = `${labPrefix}-restore-data`;
+
+/** The two data layouts of design §3.2, so both spool placements are exercised. */
+export const PGDATA_SIBLING = "/var/lib/postgresql/data/pgdata";
+export const SPOOL_SIBLING = "/var/lib/postgresql/data/sentbase-spool";
+
+export interface RecoveryPins {
+  platform: string;
+  imagesFrom: string;
+  s5cmd: { version: string; url: string; sha256: string; license: string; admission: string };
+  versitygw: { image: string; tag: string; license: string; admission: string };
+}
+
+const ALLOWED_LICENCES = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0", "PostgreSQL", "Zlib"];
+const ASSET_URL = /^https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9-]+\/releases\/download\/[^\s]+$/;
+
+export function validateRecoveryPins(pins: RecoveryPins): RecoveryPins {
+  if (pins.platform !== "linux/amd64") throw new Error("recovery lab pins must be linux/amd64");
+  if (pins.imagesFrom !== cnpgVersionsFile) {
+    throw new Error(`recovery lab reads image digests from ${cnpgVersionsFile}, not from its own file`);
+  }
+  if (!/^v\d+\.\d+\.\d+$/.test(pins.s5cmd.version)) throw new Error("s5cmd version must be a release tag");
+  if (!ASSET_URL.test(pins.s5cmd.url)) throw new Error("s5cmd url must be a GitHub release asset");
+  if (!/^[0-9a-f]{64}$/.test(pins.s5cmd.sha256)) throw new Error("s5cmd sha256 must be 64 lowercase hex digits");
+  for (const [name, asset] of [["s5cmd", pins.s5cmd], ["versitygw", pins.versitygw]] as const) {
+    if (!ALLOWED_LICENCES.includes(asset.license)) {
+      throw new Error(`${name} licence ${asset.license} is outside the D-A policy`);
+    }
+    if (asset.admission !== "lab-only") throw new Error(`${name} must be admitted as lab-only`);
+  }
+  return pins;
+}
+
+export async function pins(): Promise<RecoveryPins> {
+  return validateRecoveryPins(JSON.parse(await readFile(join(root, PINS_FILE), "utf8")) as RecoveryPins);
+}
+
+export const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+export async function images(): Promise<{ postgres: string; versitygw: string }> {
+  const versions = JSON.parse(await readFile(join(root, cnpgVersionsFile), "utf8")) as {
+    images: { repository: string; tag: string; digest: string }[];
+  };
+  const find = (repository: string, tag: string) => {
+    const pin = versions.images.find((image) => image.repository === repository && image.tag === tag);
+    if (!pin) throw new Error(`${repository}:${tag} is not pinned in ${cnpgVersionsFile}`);
+    return `${repository}@${pin.digest}`;
+  };
+  return {
+    postgres: find("docker.io/library/postgres", "16-alpine"),
+    versitygw: find("docker.io/versity/versitygw", "v1.11.0"),
+  };
+}
+
+/**
+ * The lab never runs against a cluster and never inherits an operator's kubeconfig (design §9). Both checks
+ * run before any docker command, so a mistake fails before a container exists.
+ */
+export function guardEnvironment(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.KUBECONFIG) throw new Error("Refusing to start the recovery lab: KUBECONFIG is set");
+  if (env.SENTBASE_RECOVERY_TRANSPORT && env.SENTBASE_RECOVERY_TRANSPORT !== "docker") {
+    throw new Error("Refusing to start the recovery lab: the transport is not docker");
+  }
+}
+
+/** The repo's existing disk guard: the lab needs room for two volumes and a copy of the bucket. */
+export function guardDisk(bytes: number, where = "workspace"): void {
+  if (!Number.isSafeInteger(bytes) || bytes < 50_000_000_000) {
+    throw new Error(`Refusing to start: ${where} requires 50 GB free, measured ${bytes} bytes`);
+  }
+}
+
+export async function freeBytes(path: string): Promise<number> {
+  const stats = await statfs(path);
+  return stats.bavail * stats.bsize;
+}
+
+export async function preflight(): Promise<void> {
+  guardEnvironment();
+  guardDisk(await freeBytes(root));
+}
+
+export const childEnv = { PATH: process.env.PATH, HOME: dir };
+
+export async function run(binary: string, args: string[], timeoutMs = 600_000, input?: string): Promise<string> {
+  const result = await promisify(execFile)(binary, args, {
+    env: childEnv,
+    timeout: timeoutMs,
+    maxBuffer: 64 * 1024 * 1024,
+    ...(input === undefined ? {} : { input }),
+  });
+  return result.stdout.trim();
+}
+
+export async function docker(args: string[], timeoutMs?: number, input?: string): Promise<string> {
+  return run("docker", args, timeoutMs, input);
+}
+
+export function receiptsDir(): string {
+  return "tmp/recovery-lab/receipts";
+}
+
+/** Scenario ids of design §10; S10 is the timed drill and runs through `lab-recovery-drill`. */
+const SCENARIOS = [
+  "S1",
+  "S2",
+  "S3",
+  "S4",
+  "S5",
+  "S6",
+  "S7",
+  "S8",
+  "S9",
+  "S11",
+  "S12",
+  "S13",
+  "S14",
+  "S15",
+] as const;
+
+export type ScenarioId = (typeof SCENARIOS)[number];
+
+export function scenarioIds(): string[] {
+  return [...SCENARIOS];
+}
+
+export interface ScenarioContext {
+  run(id: ScenarioId): Promise<{ pass: boolean; detail: Record<string, unknown> }>;
+  receipt(id: ScenarioId): Promise<void>;
+}
+
+export interface SuiteResult {
+  passed: ScenarioId[];
+  failed: { id: ScenarioId; reason: string }[];
+  exitCode: 0 | 1;
+}
+
+/**
+ * One receipt per scenario, in order, stopping at the first failure: a later scenario would build on a state
+ * the previous one failed to establish.
+ */
+export async function runScenarios(context: ScenarioContext, ids: readonly ScenarioId[] = SCENARIOS): Promise<SuiteResult> {
+  const passed: ScenarioId[] = [];
+  const failed: { id: ScenarioId; reason: string }[] = [];
+  for (const id of ids) {
+    try {
+      const outcome = await context.run(id);
+      if (!outcome.pass) {
+        failed.push({ id, reason: "condition not met" });
+        break;
+      }
+      await context.receipt(id);
+      passed.push(id);
+    } catch (error) {
+      failed.push({ id, reason: error instanceof Error ? error.message : String(error) });
+      break;
+    }
+  }
+  return { passed, failed, exitCode: failed.length ? 1 : 0 };
+}
+
+export async function writeReceipt(name: string, value: unknown): Promise<string> {
+  await mkdir(receiptsPath, { recursive: true, mode: 0o700 });
+  const path = join(receiptsPath, `${name}.json`);
+  await writeFile(path, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  return path;
+}
