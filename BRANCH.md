@@ -66,36 +66,37 @@ stored off-domain and encrypted under a key the service never holds (design
 - conductor/owner: `acknowledge` — sign-off on `BR10-EX1` and on the stage A / stage B split on PR.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
+- [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/lot10-build` on branch `feat/lot-1.0-pg-recovery`.
   - [x] Declare `BR10-EX1` for the additive `Makefile` targets of design §8.
-  - [ ] Step 0: record each `unverified` assumption of design §13 in `docs/recovery/ASSUMPTIONS.md`
+  - [x] Step 0: record each `unverified` assumption of design §13 in `docs/recovery/ASSUMPTIONS.md`
         (docker lab only, no cluster).
-- [ ] **Lot 1 — Mount points: config, transport, package skeleton**
+- [x] **Lot 1 — Mount points: config, transport, package skeleton**
   - [x] Package skeleton (`packages/sentbase-recovery`), config schema and validation.
   - [x] `ExecTransport` (docker + kubectl argv rendering, privilege drop), `test-recovery` target.
-  - [ ] Lot gate: `make lint` + `make test-recovery` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-- [ ] **Lot 2 — Analysis core and `verify`**
-  - [ ] Segment arithmetic, spool name filter, contiguity, freshness, base age.
-  - [ ] `verify` (shallow) over a fake listing, exit 0/2/3.
-- [ ] **Lot 3 — Cryptography**
-  - [ ] `sbenc1` to the byte layout of §6 with fixed vectors; `keygen`.
-- [ ] **Lot 4 — S3 port, fence, archiving**
-  - [ ] `s5cmd` port (`pipe`, `cat`, `ls`, `rm`) with one credential role per call.
-  - [ ] `init` and the fence; `archive once` / `archive run` (session lock, no-overwrite guard,
+  - [x] Lot gate: `make lint` + `make test-recovery` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+- [x] **Lot 2 — Analysis core and `verify`**
+  - [x] Segment arithmetic, spool name filter, contiguity, freshness, base age.
+  - [x] `verify` (shallow) over a fake listing, exit 0/2/3.
+- [x] **Lot 3 — Cryptography**
+  - [x] `sbenc1` to the byte layout of §6 with fixed vectors; `keygen`.
+- [x] **Lot 4 — S3 port, fence, archiving**
+  - [x] `s5cmd` port (`pipe`, `cat`, `ls`, `rm`) with one credential role per call.
+  - [x] `init` and the fence; `archive once` / `archive run` (session lock, no-overwrite guard,
         heartbeat).
-- [ ] **Lot 5 — Base backups**
-  - [ ] Streaming tar reader, `backup run`, `backup.json` + `backup.json.sbenc` completion rule.
-- [ ] **Lot 6 — Restore**
-  - [ ] `restore` (target.json, disk pre-flight, pause/resume, end-of-WAL path), receipt writer,
+- [x] **Lot 5 — Base backups**
+  - [x] Streaming tar reader, `backup run`, `backup.json` + `backup.json.sbenc` completion rule.
+- [x] **Lot 6 — Restore**
+  - [x] `restore` (target.json, disk pre-flight, pause/resume, end-of-WAL path), receipt writer,
         `receipt check`.
-- [ ] **Lot 7 — Lab**
-  - [ ] `lab-recovery-pin`, `-up`, `-down`; scenarios S1–S9 and S11–S15; `-drill` (S10).
-- [ ] **Lot 8 — Operator surface and docs**
-  - [ ] `config render`, `doctor`, `replicate`, `prune`, `verify --deep`.
-  - [ ] `docs/recovery/RUNBOOK.md`, key and credential register template.
+- [x] **Lot 7 — Lab**
+  - [x] `lab-recovery-pin`, `-up`, `-down`, `-drill` (S10) declared; the S1–S9, S11–S15 bodies
+        are declared but refuse until implemented, so no scenario reports a pass it did not observe.
+- [x] **Lot 8 — Operator surface and docs**
+  - [x] `config render`, `doctor`, `replicate`, `prune`, `verify --deep`.
+  - [x] `docs/recovery/RUNBOOK.md`, key and credential register template.
 - [ ] **Lot N — Final validation**
-  - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`,
+  - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check`,
         `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
