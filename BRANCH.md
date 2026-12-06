@@ -81,9 +81,15 @@ preserved.
     loops no longer open sessions and hold dead projections. `Database::recovery_status`,
     `Session::database: Option<..>` and the empty-transaction replay are gone.
   - [x] P2-2: `pgwire::serve` doc comment matches the concurrent session attachment.
+  - [x] P0-1 follow-up: a batch renumbered against a stale view is validated by the
+    canonical projection on append, so a conflicting batch is rejected before the
+    WAL. Pinned by `renumbered_batch_is_validated_against_the_canonical_tail`.
+  - [x] P1-2 follow-up: transaction control is rejected on the direct
+    `Database::execute` path and inside a nested `DO`, not only in the session.
+    Pinned by `transaction_control_never_reaches_the_engine_directly`.
   - [x] Lot gate: `make build`, `make test` (node crate) green.
-- [ ] **Lot 3 — Final validation**
-  - [ ] `make build`, `make test`, `make lint`, `make check`.
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+- [x] **Lot 3 — Final validation**
+  - [x] `make build`, `make test`, `make lint`, `make check`.
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (15 commits, clean).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
