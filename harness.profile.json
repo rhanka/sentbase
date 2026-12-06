@@ -9,7 +9,10 @@
     ".github/workflows/**",
     ".githooks/**",
     "tools/check-attribution.sh",
-    "LICENSE"
+    "LICENSE",
+    "admission/decisions/**",
+    "admission/policy.json",
+    "admission/policy-source.json"
   ],
   "exceptionIdPattern": "^BR\\d+[a-z]?-EX\\d+$",
   "conditionalRequiresException": true,
