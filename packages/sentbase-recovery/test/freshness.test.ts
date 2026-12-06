@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+import { formatSegment } from "../src/analysis.js";
+import {
+  baseAgeLevel,
+  freshnessLevel,
+  verifyTarget,
+  worstLevel,
+  type BaseBackupRecord,
+  type BasePrefix,
+  type Heartbeat,
+  type TargetListing,
+} from "../src/verify.js";
+
+const now = Date.parse("2026-12-06T12:00:00Z");
+const minutesAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+const DAY = 24 * 60 * 60_000;
+
+function heartbeat(overrides: Partial<Heartbeat> = {}): Heartbeat {
+  return {
+    checkedAt: minutesAgo(1),
+    timeline: 1,
+    currentInsertLsn: "0/5000000",
+    lastArchivedSeg: "000000010000000000000004",
+    lastArchivedAt: minutesAgo(2),
+    unarchivedBytes: 0,
+    spoolDepth: 0,
+    oldestSpoolFileAgeSeconds: 0,
+    spoolFreeBytes: 10_000_000_000,
+    degradedTargets: [],
+    ...overrides,
+  };
+}
+
+function base(overrides: Partial<BaseBackupRecord> = {}): BaseBackupRecord {
+  return {
+    backupId: "20261206T000000Z-abcd",
+    systemIdentifier: "7716262232635494419",
+    timeline: 1,
+    walSegmentSize: 16 * 1024 * 1024,
+    startLsn: "0/3000028",
+    stopLsn: "0/3000100",
+    startSeg: "3",
+    stopSeg: "3",
+    startTime: "2026-12-06T00:00:00Z",
+    stopTime: "2026-12-06T00:05:00Z",
+    uncompressedBytes: 24_204_800,
+    parts: [
+      { name: "part-00001.zst.sbenc", plaintextBytes: 24_204_800, ciphertextBytes: 24_210_000, sha256: "ab" },
+    ],
+    kid: "0123456789abcdef",
+    toolVersion: "0.1.0",
+    ...overrides,
+  };
+}
+
+/**
+ * The freshness matrix of design §5: an idle database must never raise an alert, a stopped archiver must
+ * always raise one, and a missing heartbeat is level 3 because nothing can be proven.
+ */
+describe("freshness matrix", () => {
+  const rpoMinutes = 15;
+
+  it("is clean when the archiver proves the database is idle", () => {
+    // The newest segment is hours old, but the heartbeat says nothing is pending.
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(2), lastArchivedAt: minutesAgo(180) }),
+      newestSegmentAt: new Date(now - 3 * 60 * 60_000).toISOString(),
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(0);
+  });
+
+  it("warns when the heartbeat itself is stale but under the RPO", () => {
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(12) }),
+      newestSegmentAt: minutesAgo(5),
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(2);
+  });
+
+  it("is level 3 when the lag passes the RPO", () => {
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(20) }),
+      newestSegmentAt: minutesAgo(20),
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(3);
+  });
+
+  it("counts the oldest spool file as lag when the runner is stopped", () => {
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(30), spoolDepth: 3, oldestSpoolFileAgeSeconds: 1800 }),
+      newestSegmentAt: minutesAgo(31),
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(3);
+  });
+
+  it("takes the newest segment age into the lag when WAL is unarchived", () => {
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(1), unarchivedBytes: 16 * 1024 * 1024 }),
+      newestSegmentAt: minutesAgo(25),
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(3);
+  });
+
+  it("is level 3 when the heartbeat is missing", () => {
+    expect(freshnessLevel({ heartbeat: null, newestSegmentAt: minutesAgo(1), now, rpoMinutes })).toBe(3);
+  });
+
+  it("ignores the newest segment age when the heartbeat proves idle", () => {
+    const level = freshnessLevel({
+      heartbeat: heartbeat({ checkedAt: minutesAgo(1) }),
+      newestSegmentAt: null,
+      now,
+      rpoMinutes,
+    });
+    expect(level).toBe(0);
+  });
+
+  it("applies the geo profile's longer RPO", () => {
+    const args = {
+      heartbeat: heartbeat({ checkedAt: minutesAgo(30) }),
+      newestSegmentAt: minutesAgo(30),
+      now,
+    };
+    expect(freshnessLevel({ ...args, rpoMinutes: 15 })).toBe(3);
+    expect(freshnessLevel({ ...args, rpoMinutes: 60 })).toBe(2);
+  });
+});
+
+describe("base backup age", () => {
+  const interval = DAY;
+
+  it("is clean for a base younger than the interval plus the grace", () => {
+    expect(baseAgeLevel({ ageMs: 6 * 60 * 60_000, intervalMs: interval, complete: true })).toBe(0);
+  });
+
+  it("warns once the age passes the interval plus two hours", () => {
+    expect(baseAgeLevel({ ageMs: interval + 3 * 60 * 60_000, intervalMs: interval, complete: true })).toBe(2);
+  });
+
+  it("is level 3 past twice the interval", () => {
+    expect(baseAgeLevel({ ageMs: 2 * interval + 60_000, intervalMs: interval, complete: true })).toBe(3);
+  });
+
+  it("is level 3 when the newest base is incomplete", () => {
+    expect(baseAgeLevel({ ageMs: 60_000, intervalMs: interval, complete: false })).toBe(3);
+  });
+
+  it("is level 3 when there is no base at all", () => {
+    expect(baseAgeLevel({ ageMs: null, intervalMs: interval, complete: false })).toBe(3);
+  });
+});
+
+describe("report aggregation", () => {
+  const size = 16 * 1024 * 1024;
+  const index = (n: number) => formatSegment(1, BigInt(n), size);
+  const object = (n: number, minutesOld: number) => ({
+    name: `${prefix}wal/00000001/${index(n)}.zst.sbenc`,
+    bytes: 100,
+    lastModified: minutesAgo(minutesOld),
+  });
+  const prefix = `${"geo"}/${"geo-prod"}/v1/`;
+
+  function record(overrides: Partial<BaseBackupRecord> = {}) {
+    return base(overrides);
+  }
+
+  function completeBase(id: string, stopTime: string): BasePrefix {
+    return {
+      backupId: id,
+      record: record({ backupId: id, stopTime, startSeg: "1", stopSeg: "3" }),
+      hasCompletionMarker: true,
+      oldestLastModified: stopTime,
+    };
+  }
+
+  function report(target: TargetListing, bases: BasePrefix[]) {
+    return verifyTarget({
+      target,
+      tenant: "geo",
+      cluster: "geo-prod",
+      systemIdentifier: "7716262232635494419",
+      profileBaseIntervalMs: 24 * 60 * 60_000,
+      rpoMinutes: 15,
+      now,
+      bases,
+    });
+  }
+
+  function listing(overrides: Partial<TargetListing> = {}): TargetListing {
+    return {
+      name: "offsite",
+      required: true,
+      objects: [
+        { name: `${prefix}fence/7716262232635494419-00000001`, bytes: 0, lastModified: minutesAgo(600) },
+        object(1, 30),
+        object(2, 25),
+        object(3, 20),
+      ],
+      heartbeat: heartbeat({ checkedAt: minutesAgo(1) }),
+      ...overrides,
+    };
+  }
+
+  it("reports a clean target with its last restorable instant", () => {
+    const result = report(listing(), [completeBase("b1", minutesAgo(120))]);
+    expect(result.level).toBe(0);
+    expect(result.lastRestorableInstant).toBe(index(3));
+    expect(worstLevel([result])).toBe(0);
+  });
+
+  it("names a missing segment and refuses the last instant", () => {
+    const objects = listing().objects.filter((entry) => !entry.name.includes(index(2)));
+    const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
+    expect(result.level).toBe(3);
+    expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("2");
+    expect(result.lastRestorableInstant).toBeNull();
+  });
+
+  it("refuses a target with no fence, or a fence for another system identifier", () => {
+    const objects = listing().objects.filter((entry) => !entry.name.includes("fence/"));
+    expect(report(listing({ objects }), [completeBase("b1", minutesAgo(120))]).findings[0]!.check).toBe("fence");
+    const foreign = listing().objects.map((entry) =>
+      entry.name.includes("fence/")
+        ? { ...entry, name: `${prefix}fence/9999999999999999999-00000001` }
+        : entry,
+    );
+    const result = report(listing({ objects: foreign }), [completeBase("b1", minutesAgo(120))]);
+    expect(result.findings.find((f) => f.check === "fence")?.level).toBe(3);
+  });
+
+  it("refuses an object under a foreign timeline directory", () => {
+    const objects = [
+      ...listing().objects,
+      { name: `${prefix}wal/00000002/${formatSegment(2, 3n, size)}.zst.sbenc`, bytes: 1, lastModified: minutesAgo(1) },
+    ];
+    const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
+    expect(result.findings.find((f) => f.check === "timeline")?.level).toBe(3);
+  });
+
+  it("caps an optional target at level 2 even when the chain is broken", () => {
+    const objects = listing().objects.filter((entry) => !entry.name.includes(index(2)));
+    const result = report(listing({ name: "second", required: false, objects }), [
+      completeBase("b1", minutesAgo(120)),
+    ]);
+    expect(result.level).toBe(2);
+    expect(worstLevel([result])).toBe(2);
+  });
+
+  it("reports an incomplete newest base as level 3 and an old incomplete base as a warning", () => {
+    const incomplete = report(listing(), [
+      // 600 min is 10 h: under the 24 h grace, so only the incomplete newest base is reported.
+      { backupId: "b1", record: null, hasCompletionMarker: false, oldestLastModified: minutesAgo(600) },
+      { backupId: "b0", record: null, hasCompletionMarker: false, oldestLastModified: minutesAgo(30 * 60) },
+    ]);
+    expect(incomplete.findings.find((f) => f.check === "base")?.level).toBe(3);
+    expect(incomplete.findings.find((f) => f.check === "incomplete-base")?.level).toBe(2);
+  });
+
+  it("takes the worst level across targets", () => {
+    const clean = report(listing(), [completeBase("b1", minutesAgo(120))]);
+    const warning = report(listing({ name: "second", required: false, heartbeat: heartbeat({ checkedAt: minutesAgo(12) }) }), [
+      completeBase("b1", minutesAgo(120)),
+    ]);
+    expect(worstLevel([clean, warning])).toBe(2);
+  });
+});
+
