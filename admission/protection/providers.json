@@ -1,0 +1,173 @@
+{
+  "checkedAt": "2026-12-06",
+  "providers": [
+    {
+      "id": "ovh",
+      "label": "OVHcloud Object Storage",
+      "endpointTemplate": "s3.{region}.io.cloud.ovh.net",
+      "regions": ["ca-east-bhs", "gra", "sbg", "de", "uk", "waw", "bom", "bhs"],
+      "capabilities": {
+        "sseProviderKey": {
+          "status": "verified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-sse-omk?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "SSE-OMK (OVHcloud-managed keys) is offered."
+        },
+        "sseKms": {
+          "status": "unverified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-sse-omk?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "The encryption guide names SSE-C and SSE-OMK only; no KMS capability was found."
+        },
+        "sseCustomerKey": {
+          "status": "verified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-sse-omk?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "SSE-C is offered, with the key supplied per request."
+        },
+        "versioning": {
+          "status": "verified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-object-lock?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "Versioning is a prerequisite of the Object Lock guide and is offered."
+        },
+        "objectLock": {
+          "status": "verified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-object-lock?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "WORM retention through the S3 Object Lock API; availability depends on the region."
+        },
+        "noncurrentVersionExpiry": {
+          "status": "unverified",
+          "source": "https://help.ovhcloud.com/csm/en-public-cloud-storage-lifecycle?id=kb_article_view",
+          "checkedAt": "2026-12-06",
+          "note": "A lifecycle guide exists; the non-current-version rule was not read cell by cell. The probe records it per bucket."
+        },
+        "denyVersionDeletionPolicy": {
+          "status": "unverified",
+          "source": "https://github.com/ovh/public-cloud-roadmap/issues/1113",
+          "checkedAt": "2026-12-06",
+          "note": "Open feature request: s3:DeleteObjectVersion cannot be denied separately from s3:DeleteObject. Recorded as the dossier r3 EXT-35 gap, not as an available control."
+        },
+        "residency": {
+          "status": "verified",
+          "source": "https://docs.ovhcloud.com/en/guides/storage-and-backup/object-storage/",
+          "checkedAt": "2026-12-06",
+          "note": "Region ca-east-bhs is in Beauharnois, Canada; the other regions are the EU ones listed above."
+        }
+      }
+    },
+    {
+      "id": "scaleway",
+      "label": "Scaleway Object Storage",
+      "endpointTemplate": "s3.{region}.scw.cloud",
+      "regions": ["fr-par", "nl-ams", "pl-waw"],
+      "capabilities": {
+        "sseProviderKey": {
+          "status": "verified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "SSE-ONE, with a Scaleway-managed key."
+        },
+        "sseKms": {
+          "status": "unverified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "A key-management service exists, but the Object Storage KMS integration was not read directly."
+        },
+        "sseCustomerKey": {
+          "status": "unverified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "Not stated in the concepts page that was read; the probe records the response."
+        },
+        "versioning": {
+          "status": "verified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "Versioning is documented together with Object Lock."
+        },
+        "objectLock": {
+          "status": "verified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "Governance and Compliance modes, default and per-object retention."
+        },
+        "noncurrentVersionExpiry": {
+          "status": "unverified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "Lifecycle rules are documented; the non-current-version action was not read."
+        },
+        "denyVersionDeletionPolicy": {
+          "status": "unverified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "Bucket policies are documented; a deny on s3:DeleteObjectVersion for the writer key was not verified."
+        },
+        "residency": {
+          "status": "verified",
+          "source": "https://www.scaleway.com/en/docs/storage/object/concepts/",
+          "checkedAt": "2026-12-06",
+          "note": "EU regions only: Paris, Amsterdam and Warsaw."
+        }
+      }
+    },
+    {
+      "id": "versitygw",
+      "label": "Versity Gateway (standalone S3, candidate)",
+      "endpointTemplate": null,
+      "regions": [],
+      "capabilities": {
+        "sseProviderKey": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "The operator supplies the endpoint; no capability was verified for this lot."
+        },
+        "sseKms": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "sseCustomerKey": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "versioning": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "objectLock": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "noncurrentVersionExpiry": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "denyVersionDeletionPolicy": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Not verified."
+        },
+        "residency": {
+          "status": "unverified",
+          "source": "https://github.com/versity/versitygw",
+          "checkedAt": "2026-12-06",
+          "note": "Self-hosted: the operator owns the residency."
+        }
+      }
+    }
+  ]
+}

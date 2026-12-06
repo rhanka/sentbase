@@ -86,8 +86,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
   - [ ] After the answers are recorded with `track`: commit `admission/decisions/EX-*.json`,
         rerun `make admission-verdicts`, wire `check-admission-offline` into job `lint`,
         `check-admission` into job `test` and into `make check` (`BR02-EX1`, `BR02-EX2`).
-- [ ] **Lot 7 — Archive protection**
-  - [ ] `admission/protection/providers.json` re-sourced per cell,
+- [x] **Lot 7 — Archive protection**
+  - [x] `admission/protection/providers.json` re-sourced per cell,
         `docs/security/ARCHIVE-PROTECTION.md`, `tools/admission/protection-probe.ts`,
         `make protection-probe`; test 8.
 - [ ] **Lot 8 — Image receipt and profile**
