@@ -1424,14 +1424,20 @@ mod session_txn {
         parse(sql).expect("parse")
     }
 
-    async fn open_session(root_range: &Arc<RootRange>) -> Session {
-        Session::open(
-            SharedDatabase::open_with_root_range(Arc::clone(root_range))
-                .await
-                .expect("open shared database"),
-        )
-        .await
-        .expect("open session")
+    /// Every session in a test attaches to the SAME `SharedDatabase`, exactly
+    /// like every listener in `main` does: one commit worker per node, one
+    /// canonical WAL tail. Opening a `SharedDatabase` per session (spawning a
+    /// separate commit worker) hid the cross-session races these tests pin.
+    async fn open_shared(root_range: &Arc<RootRange>) -> SharedDatabase {
+        SharedDatabase::open_with_root_range(Arc::clone(root_range))
+            .await
+            .expect("open shared database")
+    }
+
+    async fn open_session(shared: &SharedDatabase) -> Session {
+        Session::open(shared.clone())
+            .await
+            .expect("open session")
     }
 
     fn command(tag: &str) -> QueryResult {
@@ -1451,8 +1457,9 @@ mod session_txn {
     async fn concurrent_sessions_keep_independent_transaction_state() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut first = open_session(&root_range).await;
-        let mut second = open_session(&root_range).await;
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
 
         first
             .execute(statement(
@@ -1511,7 +1518,7 @@ mod session_txn {
             command("COMMIT")
         );
 
-        let mut observer = open_session(&root_range).await;
+        let mut observer = open_session(&shared).await;
         assert_eq!(
             rows_of(
                 observer
@@ -1537,8 +1544,9 @@ mod session_txn {
     async fn overlapping_transactions_commit_and_rollback_independently() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut first = open_session(&root_range).await;
-        let mut second = open_session(&root_range).await;
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
         first
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
@@ -1578,7 +1586,7 @@ mod session_txn {
             .await
             .expect("autocommit insert after rollback");
 
-        let mut observer = open_session(&root_range).await;
+        let mut observer = open_session(&shared).await;
         assert_eq!(
             rows_of(
                 observer
@@ -1597,7 +1605,8 @@ mod session_txn {
     async fn dropping_a_session_mid_transaction_discards_its_buffer() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut setup = open_session(&root_range).await;
+        let shared = open_shared(&root_range).await;
+        let mut setup = open_session(&shared).await;
         setup
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
@@ -1605,7 +1614,7 @@ mod session_txn {
             .await
             .expect("create table");
 
-        let mut abandoned = open_session(&root_range).await;
+        let mut abandoned = open_session(&shared).await;
         abandoned.execute(statement("BEGIN")).await.expect("begin");
         abandoned
             .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
@@ -1614,7 +1623,7 @@ mod session_txn {
         drop(abandoned);
 
         // A fresh session sees no row and can open a transaction of its own.
-        let mut observer = open_session(&root_range).await;
+        let mut observer = open_session(&shared).await;
         assert_eq!(
             rows_of(
                 observer
@@ -1631,7 +1640,7 @@ mod session_txn {
             .expect("insert");
         observer.execute(statement("COMMIT")).await.expect("commit");
 
-        let mut reopened = open_session(&root_range).await;
+        let mut reopened = open_session(&shared).await;
         assert_eq!(
             rows_of(
                 reopened
@@ -1647,7 +1656,8 @@ mod session_txn {
     async fn error_inside_a_transaction_keeps_the_session_usable() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut session = open_session(&root_range).await;
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
         session
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
@@ -1678,7 +1688,7 @@ mod session_txn {
             command("COMMIT")
         );
 
-        let mut observer = open_session(&root_range).await;
+        let mut observer = open_session(&shared).await;
         assert_eq!(
             rows_of(
                 observer
@@ -1697,8 +1707,9 @@ mod session_txn {
     async fn uncommitted_rows_are_invisible_to_other_sessions() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
-        let mut writer = open_session(&root_range).await;
-        let mut reader = open_session(&root_range).await;
+        let shared = open_shared(&root_range).await;
+        let mut writer = open_session(&shared).await;
+        let mut reader = open_session(&shared).await;
         writer
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
@@ -1745,5 +1756,422 @@ mod session_txn {
             .execute(statement("ROLLBACK"))
             .await
             .expect("rollback");
+    }
+
+    /// P0-2 — ROLLBACK must not leave the session behind its own replay
+    /// watermark. A table committed by a sibling session between BEGIN and the
+    /// first transactional statement must stay readable on this session right
+    /// after the transaction ends.
+    #[tokio::test]
+    async fn rollback_keeps_rows_committed_while_the_transaction_was_open() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut opener = open_session(&shared).await;
+        let mut sibling = open_session(&shared).await;
+
+        opener.execute(statement("BEGIN")).await.expect("begin");
+        sibling
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table while sibling transaction is open");
+        sibling
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert while sibling transaction is open");
+
+        // First statement of the transaction resyncs the projection with the
+        // WAL, so the table is visible inside the transaction.
+        assert_eq!(
+            rows_of(
+                opener
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("read inside transaction")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+
+        assert_eq!(
+            opener
+                .execute(statement("ROLLBACK"))
+                .await
+                .expect("rollback"),
+            command("ROLLBACK")
+        );
+
+        // After ROLLBACK the session must still see everything the WAL holds.
+        assert_eq!(
+            rows_of(
+                opener
+                    .execute(statement("SELECT * FROM accounts WHERE id = 1"))
+                    .await
+                    .expect("read right after rollback")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
+            "ROLLBACK must not hide rows committed while the transaction was open"
+        );
+    }
+
+    /// P0-3 — an autocommit write returns the WAL length at the end of the
+    /// commit worker's round, which includes records a sibling session
+    /// coalesced into the same round. The session must not treat that length
+    /// as replayed: the sibling's row has to stay visible.
+    #[tokio::test]
+    async fn autocommit_writes_do_not_hide_rows_committed_by_sibling_sessions() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        // Interleave autocommit writes so both land in the same commit-worker
+        // round: whichever session wrote second must still see the first row.
+        tokio::join!(
+            first.execute(statement("INSERT INTO accounts VALUES (1, 'Ada')")),
+            second.execute(statement("INSERT INTO accounts VALUES (2, 'Grace')")),
+        );
+
+        for (session, label) in [(&mut second, "second"), (&mut first, "first")] {
+            assert_eq!(
+                rows_of(
+                    session
+                        .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                        .await
+                        .expect("read after concurrent autocommit")
+                ),
+                vec![
+                    vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                    vec![Value::Int64(2), Value::Text("Grace".to_owned())],
+                ],
+                "{label} session must see both autocommit rows"
+            );
+        }
+    }
+
+    /// P0-1 — two overlapping transactions on distinct keys must both COMMIT.
+    /// Before a single serialisation point, both sessions derived the same
+    /// next tx id and the loser aborted a valid transaction.
+    #[tokio::test]
+    async fn overlapping_transactions_both_commit_on_distinct_keys() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        first.execute(statement("BEGIN")).await.expect("first begin");
+        second
+            .execute(statement("BEGIN"))
+            .await
+            .expect("second begin");
+        first
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("first insert");
+        second
+            .execute(statement("INSERT INTO accounts VALUES (2, 'Grace')"))
+            .await
+            .expect("second insert");
+
+        assert_eq!(
+            first.execute(statement("COMMIT")).await.expect("first commit"),
+            command("COMMIT")
+        );
+        assert_eq!(
+            second
+                .execute(statement("COMMIT"))
+                .await
+                .expect("second commit"),
+            command("COMMIT")
+        );
+
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read both committed transactions")
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                vec![Value::Int64(2), Value::Text("Grace".to_owned())],
+            ]
+        );
+    }
+
+    /// P0-1 — a COMMIT that conflicts with a row a sibling committed in the
+    /// meantime must fail cleanly, leave the WAL replayable, and leave the
+    /// losing session usable.
+    #[tokio::test]
+    async fn conflicting_commit_fails_cleanly_and_leaves_the_wal_replayable() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        first
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        first.execute(statement("BEGIN")).await.expect("first begin");
+        second
+            .execute(statement("BEGIN"))
+            .await
+            .expect("second begin");
+        first
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("first insert");
+        second
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Grace')"))
+            .await
+            .expect("second insert of the same key");
+        assert_eq!(
+            first.execute(statement("COMMIT")).await.expect("first commit"),
+            command("COMMIT")
+        );
+
+        let conflicted = second.execute(statement("COMMIT")).await;
+        assert!(
+            conflicted.is_err(),
+            "committing a duplicate primary key must fail, got {conflicted:?}"
+        );
+
+        // The losing session is back in autocommit and its row never landed.
+        assert_eq!(
+            rows_of(
+                second
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read after conflicting commit")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+
+        // The WAL replay invariant held: a fresh projection still opens.
+        let mut reopened = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                reopened
+                    .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                    .await
+                    .expect("read on a fresh session after the conflict")
+            ),
+            vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]]
+        );
+    }
+
+    /// P1-3 — `c = 8` sessions synchronized on a barrier, mixing autocommit
+    /// inserts and BEGIN/INSERT/COMMIT transactions. Every write must land
+    /// exactly once and the WAL must stay replayable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eight_concurrent_sessions_commit_without_tx_id_collisions() {
+        const SESSIONS: i64 = 8;
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        open_session(&shared)
+            .await
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(SESSIONS as usize));
+        let mut handles = Vec::new();
+        for id in 0..SESSIONS {
+            let shared = shared.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let mut session = open_session(&shared).await;
+                barrier.wait().await;
+                if id % 2 == 0 {
+                    session
+                        .execute(statement(&format!(
+                            "INSERT INTO accounts VALUES ({id}, 'auto{id}')"
+                        )))
+                        .await
+                } else {
+                    session.execute(statement("BEGIN")).await?;
+                    session
+                        .execute(statement(&format!(
+                            "INSERT INTO accounts VALUES ({id}, 'txn{id}')"
+                        )))
+                        .await?;
+                    session.execute(statement("COMMIT")).await
+                }
+            }));
+        }
+        for handle in handles {
+            handle
+                .await
+                .expect("join concurrent session")
+                .expect("concurrent write must commit");
+        }
+
+        let mut observer = open_session(&shared).await;
+        let rows = rows_of(
+            observer
+                .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                .await
+                .expect("read all concurrently committed rows"),
+        );
+        assert_eq!(
+            rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+            (0..SESSIONS)
+                .map(Value::Int64)
+                .collect::<Vec<_>>(),
+            "every concurrent session must commit exactly one row"
+        );
+    }
+
+    /// P1-2 — an error in the middle of a DO block inside a transaction must
+    /// not leave the statements already applied in the engine projection.
+    #[tokio::test]
+    async fn mid_block_do_error_does_not_leak_applied_rows_into_the_transaction() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
+        session
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+        session.execute(statement("BEGIN")).await.expect("begin");
+
+        let failing = session
+            .execute(statement(
+                "DO $$ BEGIN INSERT INTO accounts VALUES (1, 'Ada'); INSERT INTO accounts VALUES (1, 'Dup'); END; $$",
+            ))
+            .await;
+        assert!(
+            failing.is_err(),
+            "the DO block must fail on the duplicate key, got {failing:?}"
+        );
+
+        assert_eq!(
+            rows_of(
+                session
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read inside transaction after DO error")
+            ),
+            Vec::<Vec<Value>>::new(),
+            "rows applied before the failing statement must not survive in the transaction"
+        );
+
+        session
+            .execute(statement("ROLLBACK"))
+            .await
+            .expect("rollback");
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read after rollback"),
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+    }
+
+    /// P1-2 — transaction control nested inside a DO block is rejected instead
+    /// of silently bypassing the session's transaction buffer.
+    #[tokio::test]
+    async fn nested_transaction_control_is_rejected() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
+        session
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        let nested = session
+            .execute(statement("DO $$ BEGIN BEGIN; END; $$"))
+            .await;
+        assert!(
+            matches!(nested, Err(OpenDbError::Sql(_))),
+            "BEGIN inside a DO block must be rejected, got {nested:?}"
+        );
+
+        // The session is still usable and still in autocommit.
+        session
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert after rejected nested transaction");
+    }
+
+    /// P1-3 — ROLLBACK after a statement error inside a transaction, as
+    /// specified in the branch plan.
+    #[tokio::test]
+    async fn rollback_after_a_statement_error_discards_the_buffered_rows() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
+        session
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+        session.execute(statement("BEGIN")).await.expect("begin");
+        session
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada')"))
+            .await
+            .expect("insert");
+        let duplicated = session
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Ada again')"))
+            .await;
+        assert!(
+            duplicated.is_err(),
+            "conflicting primary key must be rejected, got {duplicated:?}"
+        );
+
+        assert_eq!(
+            session
+                .execute(statement("ROLLBACK"))
+                .await
+                .expect("rollback after error"),
+            command("ROLLBACK")
+        );
+
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read after rollback")
+            ),
+            Vec::<Vec<Value>>::new()
+        );
     }
 }
