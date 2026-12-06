@@ -90,8 +90,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
   - [x] `admission/protection/providers.json` re-sourced per cell,
         `docs/security/ARCHIVE-PROTECTION.md`, `tools/admission/protection-probe.ts`,
         `make protection-probe`; test 8.
-- [x] **Lot 8 — Image receipt and profile**
-  - [x] `tools/image-receipt.mjs` admission block, `tools/image-receipt.test.mjs`; test 11;
+- [ ] **Lot 8 — Image receipt and profile** (deferred to stage B with lot 6b: binding the receipt to the gate before the evidence and decisions are committed fails every image build; patch kept out of tree)
+  - [ ] `tools/image-receipt.mjs` admission block, `tools/image-receipt.test.mjs`; test 11;
         `harness.profile.json` forbidden paths for `admission/decisions/**`,
         `admission/policy.json`, `admission/policy-source.json`.
 - [ ] **Lot 9 — Final validation**
