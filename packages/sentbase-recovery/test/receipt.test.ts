@@ -18,7 +18,7 @@ function input(overrides: Partial<ReceiptInput> = {}): ReceiptInput {
     imageDigests: { postgres: "sha256:9d9e" },
     postgresVersion: "16.9",
     databaseBytes: 10 * 1024 ** 3,
-    base: { backupId: "20261205T100000Z-1a2b", ageMinutes: 240 },
+    base: { backupId: "20261205T100000Z-1a2b", ageMinutes: 240, bytes: 10 * 1024 ** 3 },
     wal: { segments: 120, bytes: 120 * 16 * 1024 ** 2 },
     targetTime: "2026-12-05T10:00:00Z",
     targetReached: "instant",

@@ -42,7 +42,7 @@ describe("verify --deep", () => {
     const name = "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc";
     const sealed = sealedObject(name, "segment");
     const corrupted = Buffer.from(sealed);
-    corrupted[corrupted.length - 20] ^= 0xff;
+    corrupted[corrupted.length - 20] = (corrupted[corrupted.length - 20] ?? 0) ^ 0xff;
     const otherKeys = generateKeyPair();
     const report = deepVerify({
       objects: [
