@@ -75,8 +75,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
 - [x] **Lot 4 — Verdicts**
   - [x] `admission/components.json`, `tools/admission/verdicts.ts` with decision validation;
         tests 2, 3, 7, 10.
-- [ ] **Lot 5 — Checks**
-  - [ ] `tools/admission/check.ts`, `make check-admission`, `make check-admission-offline`,
+- [x] **Lot 5 — Checks**
+  - [x] `tools/admission/check.ts`, `make check-admission`, `make check-admission-offline`,
         `make test-admission` as standalone targets; tests 6, 9.
 - [ ] **Lot 6a — Evidence and first verdicts**
   - [ ] `make admission-scan` over the 42 pins, evidence committed in batches of at most 15 files,
