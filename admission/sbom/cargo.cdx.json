@@ -1,0 +1,4855 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "ahash",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ahash@0.8.12",
+      "type": "library",
+      "version": "0.8.12"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "name": "aho-corasick",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/aho-corasick@1.1.4",
+      "type": "library",
+      "version": "1.1.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "allocator-api2",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/allocator-api2@0.2.21",
+      "type": "library",
+      "version": "0.2.21"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "annotate-snippets",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/annotate-snippets@0.12.18",
+      "type": "library",
+      "version": "0.12.18"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "anstream",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anstream@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "anstyle-parse",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anstyle-parse@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "anstyle-query",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anstyle-query@1.1.5",
+      "type": "library",
+      "version": "1.1.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "anstyle",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anstyle@1.0.14",
+      "type": "library",
+      "version": "1.0.14"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "anyerror",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anyerror@0.1.13",
+      "type": "library",
+      "version": "0.1.13"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "anyhow",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/anyhow@1.0.102",
+      "type": "library",
+      "version": "1.0.102"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "arraydeque",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/arraydeque@0.5.1",
+      "type": "library",
+      "version": "0.5.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "arrayvec",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/arrayvec@0.7.6",
+      "type": "library",
+      "version": "0.7.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "async-broadcast",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/async-broadcast@0.7.2",
+      "type": "library",
+      "version": "0.7.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "async-stream-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/async-stream-impl@0.3.6",
+      "type": "library",
+      "version": "0.3.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "async-stream",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/async-stream@0.3.6",
+      "type": "library",
+      "version": "0.3.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "async-trait",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/async-trait@0.1.92",
+      "type": "library",
+      "version": "0.1.92"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "atomic-waker",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/atomic-waker@1.1.2",
+      "type": "library",
+      "version": "1.1.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "autocfg",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/autocfg@1.5.0",
+      "type": "library",
+      "version": "1.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "backon",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/backon@1.6.0",
+      "type": "library",
+      "version": "1.6.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "base64",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/base64@0.22.1",
+      "type": "library",
+      "version": "0.22.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "base64",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/base64@0.23.1",
+      "type": "library",
+      "version": "0.23.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "bitflags",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/bitflags@2.11.1",
+      "type": "library",
+      "version": "2.11.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "block-buffer",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/block-buffer@0.10.4",
+      "type": "library",
+      "version": "0.10.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "borsh-derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/borsh-derive@1.6.1",
+      "type": "library",
+      "version": "1.6.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "borsh",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/borsh@1.6.1",
+      "type": "library",
+      "version": "1.6.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "byte-unit",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/byte-unit@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "bytes",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/bytes@1.11.1",
+      "type": "library",
+      "version": "1.11.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "cc",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/cc@1.2.61",
+      "type": "library",
+      "version": "1.2.61"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "cfg-if",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/cfg-if@1.0.4",
+      "type": "library",
+      "version": "1.0.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "cfg_aliases",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/cfg_aliases@0.2.1",
+      "type": "library",
+      "version": "0.2.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "chrono",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/chrono@0.4.45",
+      "type": "library",
+      "version": "0.4.45"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "clap",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/clap@4.6.7",
+      "type": "library",
+      "version": "4.6.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "clap_builder",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/clap_builder@4.6.7",
+      "type": "library",
+      "version": "4.6.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "clap_derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/clap_derive@4.6.7",
+      "type": "library",
+      "version": "4.6.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "clap_lex",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/clap_lex@1.1.0",
+      "type": "library",
+      "version": "1.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "colorchoice",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/colorchoice@1.0.5",
+      "type": "library",
+      "version": "1.0.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "concurrent-queue",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/concurrent-queue@2.5.0",
+      "type": "library",
+      "version": "2.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "core_detect",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/core_detect@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "cpufeatures",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/cpufeatures@0.2.17",
+      "type": "library",
+      "version": "0.2.17"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "crc32fast",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/crc32fast@1.5.0",
+      "type": "library",
+      "version": "1.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "crossbeam-utils",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/crossbeam-utils@0.8.21",
+      "type": "library",
+      "version": "0.8.21"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "crypto-common",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/crypto-common@0.1.7",
+      "type": "library",
+      "version": "0.1.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "darling",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/darling@0.24.1",
+      "type": "library",
+      "version": "0.24.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "darling_core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/darling_core@0.24.1",
+      "type": "library",
+      "version": "0.24.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "darling_macro",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/darling_macro@0.24.1",
+      "type": "library",
+      "version": "0.24.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "derive_more-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/derive_more-impl@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "derive_more-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/derive_more-impl@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "derive_more",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/derive_more@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "derive_more",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/derive_more@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "digest",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/digest@0.10.7",
+      "type": "library",
+      "version": "0.10.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "dyn-clone",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/dyn-clone@1.0.20",
+      "type": "library",
+      "version": "1.0.20"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "educe",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/educe@0.8.2",
+      "type": "library",
+      "version": "0.8.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "either",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/either@1.15.0",
+      "type": "library",
+      "version": "1.15.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "(Apache-2.0 OR MIT) AND BSD-3-Clause"
+        }
+      ],
+      "name": "encoding_rs",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/encoding_rs@0.8.44",
+      "type": "library",
+      "version": "0.8.44"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "encoding_rs_io",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/encoding_rs_io@0.1.8",
+      "type": "library",
+      "version": "0.1.8"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "enum-ordinalize-derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/enum-ordinalize-derive@4.4.2",
+      "type": "library",
+      "version": "4.4.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "enum-ordinalize",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/enum-ordinalize@4.4.2",
+      "type": "library",
+      "version": "4.4.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "equivalent",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/equivalent@1.0.2",
+      "type": "library",
+      "version": "1.0.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "errno",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/errno@0.3.14",
+      "type": "library",
+      "version": "0.3.14"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "event-listener-strategy",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/event-listener-strategy@0.5.4",
+      "type": "library",
+      "version": "0.5.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "event-listener",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/event-listener@5.4.1",
+      "type": "library",
+      "version": "5.4.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "fastrand",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/fastrand@2.4.1",
+      "type": "library",
+      "version": "2.4.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "find-msvc-tools",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/find-msvc-tools@0.1.9",
+      "type": "library",
+      "version": "0.1.9"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Zlib"
+        }
+      ],
+      "name": "foldhash",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/foldhash@0.2.0",
+      "type": "library",
+      "version": "0.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "form_urlencoded",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/form_urlencoded@1.2.2",
+      "type": "library",
+      "version": "1.2.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-channel",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-channel@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-core@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-executor",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-executor@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-io",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-io@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-macro",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-macro@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-sink",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-sink@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-task",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-task@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures-util",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures-util@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "futures",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/futures@0.3.32",
+      "type": "library",
+      "version": "0.3.32"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "generic-array",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/generic-array@0.14.7",
+      "type": "library",
+      "version": "0.14.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "getrandom",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/getrandom@0.2.17",
+      "type": "library",
+      "version": "0.2.17"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "getrandom",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/getrandom@0.3.4",
+      "type": "library",
+      "version": "0.3.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "getrandom",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "toolchain"
+        }
+      ],
+      "purl": "pkg:cargo/getrandom@0.4.2",
+      "type": "library",
+      "version": "0.4.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "granit-parser",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/granit-parser@2.2.0",
+      "type": "library",
+      "version": "2.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "hashbrown",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hashbrown@0.16.1",
+      "type": "library",
+      "version": "0.16.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "hashbrown",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hashbrown@0.17.0",
+      "type": "library",
+      "version": "0.17.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "heck",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/heck@0.5.0",
+      "type": "library",
+      "version": "0.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "hostname",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hostname@0.4.2",
+      "type": "library",
+      "version": "0.4.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "http-body-util",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/http-body-util@0.1.3",
+      "type": "library",
+      "version": "0.1.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "http-body",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/http-body@1.0.1",
+      "type": "library",
+      "version": "1.0.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "http",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/http@1.4.0",
+      "type": "library",
+      "version": "1.4.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "httparse",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/httparse@1.10.1",
+      "type": "library",
+      "version": "1.10.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "name": "hyper-rustls",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hyper-rustls@0.27.9",
+      "type": "library",
+      "version": "0.27.9"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "hyper-timeout",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hyper-timeout@0.5.2",
+      "type": "library",
+      "version": "0.5.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "hyper-util",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hyper-util@0.1.21",
+      "type": "library",
+      "version": "0.1.21"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "hyper",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/hyper@1.9.0",
+      "type": "library",
+      "version": "1.9.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "iana-time-zone",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/iana-time-zone@0.1.65",
+      "type": "library",
+      "version": "0.1.65"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "ident_case",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ident_case@1.0.1",
+      "type": "library",
+      "version": "1.0.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "indexmap",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/indexmap@2.14.0",
+      "type": "library",
+      "version": "2.14.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "is_terminal_polyfill",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/is_terminal_polyfill@1.70.2",
+      "type": "library",
+      "version": "1.70.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "itoa",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/itoa@1.0.18",
+      "type": "library",
+      "version": "1.0.18"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "name": "jiff-core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/jiff-core@0.1.8",
+      "type": "library",
+      "version": "0.1.8"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "name": "jiff",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/jiff@0.2.46",
+      "type": "library",
+      "version": "0.2.46"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "json-patch",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/json-patch@4.2.0",
+      "type": "library",
+      "version": "4.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "jsonpath-rust",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/jsonpath-rust@1.0.13",
+      "type": "library",
+      "version": "1.0.13"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "jsonptr",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/jsonptr@0.7.1",
+      "type": "library",
+      "version": "0.7.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "k8s-openapi",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/k8s-openapi@0.29.0",
+      "type": "library",
+      "version": "0.29.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "kube-client",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/kube-client@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "kube-core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/kube-core@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "kube-derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/kube-derive@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "kube-runtime",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/kube-runtime@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "kube",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/kube@5.2.0",
+      "type": "library",
+      "version": "5.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "lazy_static",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/lazy_static@1.5.0",
+      "type": "library",
+      "version": "1.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "libc",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/libc@0.2.191",
+      "type": "library",
+      "version": "0.2.191"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "linux-raw-sys",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "toolchain"
+        }
+      ],
+      "purl": "pkg:cargo/linux-raw-sys@0.12.1",
+      "type": "library",
+      "version": "0.12.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "lock_api",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/lock_api@0.5.0",
+      "type": "library",
+      "version": "0.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "log",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/log@0.4.29",
+      "type": "library",
+      "version": "0.4.29"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "maplit",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/maplit@1.0.2",
+      "type": "library",
+      "version": "1.0.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "matchers",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/matchers@0.2.0",
+      "type": "library",
+      "version": "0.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "name": "memchr",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/memchr@2.8.0",
+      "type": "library",
+      "version": "2.8.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "mime",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/mime@0.3.17",
+      "type": "library",
+      "version": "0.3.17"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "mio",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/mio@1.2.0",
+      "type": "library",
+      "version": "1.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "multiversion_no_op",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/multiversion_no_op@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "nohash-hasher",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/nohash-hasher@0.2.0",
+      "type": "library",
+      "version": "0.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "nu-ansi-term",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/nu-ansi-term@0.50.3",
+      "type": "library",
+      "version": "0.50.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "num-traits",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/num-traits@0.2.19",
+      "type": "library",
+      "version": "0.2.19"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "once_cell",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/once_cell@1.21.4",
+      "type": "library",
+      "version": "1.21.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "openraft-macros",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/openraft-macros@0.9.24",
+      "type": "library",
+      "version": "0.9.24"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "openraft",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/openraft@0.9.24",
+      "type": "library",
+      "version": "0.9.24"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "openssl-probe",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/openssl-probe@0.2.1",
+      "type": "library",
+      "version": "0.2.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "ordered-float",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ordered-float@2.10.1",
+      "type": "library",
+      "version": "2.10.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "parking",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/parking@2.2.1",
+      "type": "library",
+      "version": "2.2.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "parking_lot",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/parking_lot@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "parking_lot_core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/parking_lot_core@0.10.0",
+      "type": "library",
+      "version": "0.10.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "pem",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pem@4.0.0",
+      "type": "library",
+      "version": "4.0.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "percent-encoding",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/percent-encoding@2.3.2",
+      "type": "library",
+      "version": "2.3.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "pest",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pest@2.8.6",
+      "type": "library",
+      "version": "2.8.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "pest_derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pest_derive@2.8.6",
+      "type": "library",
+      "version": "2.8.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "pest_generator",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pest_generator@2.8.6",
+      "type": "library",
+      "version": "2.8.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "pest_meta",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pest_meta@2.8.6",
+      "type": "library",
+      "version": "2.8.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "pin-project-internal",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pin-project-internal@1.1.12",
+      "type": "library",
+      "version": "1.1.12"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "pin-project-lite",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pin-project-lite@0.2.17",
+      "type": "library",
+      "version": "0.2.17"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "pin-project",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/pin-project@1.1.12",
+      "type": "library",
+      "version": "1.1.12"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "ppv-lite86",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ppv-lite86@0.2.21",
+      "type": "library",
+      "version": "0.2.21"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "proc-macro-crate",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/proc-macro-crate@3.5.0",
+      "type": "library",
+      "version": "3.5.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "proc-macro2",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/proc-macro2@1.0.106",
+      "type": "library",
+      "version": "1.0.106"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "quote",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/quote@1.0.45",
+      "type": "library",
+      "version": "1.0.45"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand@0.8.6",
+      "type": "library",
+      "version": "0.8.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand@0.9.5",
+      "type": "library",
+      "version": "0.9.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand_chacha",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand_chacha@0.3.1",
+      "type": "library",
+      "version": "0.3.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand_chacha",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand_chacha@0.9.0",
+      "type": "library",
+      "version": "0.9.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand_core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand_core@0.6.4",
+      "type": "library",
+      "version": "0.6.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rand_core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rand_core@0.9.5",
+      "type": "library",
+      "version": "0.9.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "ref-cast-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ref-cast-impl@1.0.25",
+      "type": "library",
+      "version": "1.0.25"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "ref-cast",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ref-cast@1.0.25",
+      "type": "library",
+      "version": "1.0.25"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "regex-automata",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/regex-automata@0.4.14",
+      "type": "library",
+      "version": "0.4.14"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "regex-syntax",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/regex-syntax@0.8.10",
+      "type": "library",
+      "version": "0.8.10"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "regex",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/regex@1.12.3",
+      "type": "library",
+      "version": "1.12.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 AND ISC"
+        }
+      ],
+      "name": "ring",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ring@0.17.14",
+      "type": "library",
+      "version": "0.17.14"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "rust_decimal",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rust_decimal@1.43.0",
+      "type": "library",
+      "version": "1.43.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rustc_version",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustc_version@0.4.1",
+      "type": "library",
+      "version": "0.4.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "rustix",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "toolchain"
+        }
+      ],
+      "purl": "pkg:cargo/rustix@1.1.4",
+      "type": "library",
+      "version": "1.1.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "name": "rustls-native-certs",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustls-native-certs@0.8.3",
+      "type": "library",
+      "version": "0.8.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rustls-pki-types",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustls-pki-types@1.14.1",
+      "type": "library",
+      "version": "1.14.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rustls-platform-verifier",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustls-platform-verifier@0.7.1",
+      "type": "library",
+      "version": "0.7.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "ISC"
+        }
+      ],
+      "name": "rustls-webpki",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustls-webpki@0.103.17",
+      "type": "library",
+      "version": "0.103.17"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "name": "rustls",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustls@0.23.46",
+      "type": "library",
+      "version": "0.23.46"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "rustversion",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/rustversion@1.0.22",
+      "type": "library",
+      "version": "1.0.22"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR BSL-1.0"
+        }
+      ],
+      "name": "ryu",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ryu@1.0.23",
+      "type": "library",
+      "version": "1.0.23"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "schemars",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/schemars@1.2.1",
+      "type": "library",
+      "version": "1.2.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "schemars_derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/schemars_derive@1.2.1",
+      "type": "library",
+      "version": "1.2.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "scopeguard",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/scopeguard@1.2.0",
+      "type": "library",
+      "version": "1.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "secrecy",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/secrecy@0.10.3",
+      "type": "library",
+      "version": "0.10.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "semver",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/semver@1.0.28",
+      "type": "library",
+      "version": "1.0.28"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde-saphyr",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde-saphyr@2.2.0",
+      "type": "library",
+      "version": "2.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "serde-value",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde-value@0.7.0",
+      "type": "library",
+      "version": "0.7.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde@1.0.229",
+      "type": "library",
+      "version": "1.0.229"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde_core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde_core@1.0.229",
+      "type": "library",
+      "version": "1.0.229"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde_derive",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde_derive@1.0.229",
+      "type": "library",
+      "version": "1.0.229"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde_derive_internals",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde_derive_internals@0.29.1",
+      "type": "library",
+      "version": "0.29.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde_json",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde_json@1.0.154",
+      "type": "library",
+      "version": "1.0.154"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "serde_yaml",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/serde_yaml@0.9.34+deprecated",
+      "type": "library",
+      "version": "0.9.34+deprecated"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "sha2",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/sha2@0.10.9",
+      "type": "library",
+      "version": "0.10.9"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "sharded-slab",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/sharded-slab@0.1.7",
+      "type": "library",
+      "version": "0.1.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "shlex",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/shlex@1.3.0",
+      "type": "library",
+      "version": "1.3.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "signal-hook-registry",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/signal-hook-registry@1.4.8",
+      "type": "library",
+      "version": "1.4.8"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "simdutf8",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/simdutf8@0.1.5",
+      "type": "library",
+      "version": "0.1.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "slab",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/slab@0.4.12",
+      "type": "library",
+      "version": "0.4.12"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "smallvec",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/smallvec@1.16.6",
+      "type": "library",
+      "version": "1.16.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "socket2",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/socket2@0.6.3",
+      "type": "library",
+      "version": "0.6.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "strsim",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/strsim@0.11.1",
+      "type": "library",
+      "version": "0.11.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "BSD-3-Clause"
+        }
+      ],
+      "name": "subtle",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "type": "library",
+      "version": "2.6.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "syn",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/syn@2.0.117",
+      "type": "library",
+      "version": "2.0.117"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "syn",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/syn@3.0.10",
+      "type": "library",
+      "version": "3.0.10"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "sync_wrapper",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/sync_wrapper@1.0.2",
+      "type": "library",
+      "version": "1.0.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "tempfile",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "toolchain"
+        }
+      ],
+      "purl": "pkg:cargo/tempfile@3.27.0",
+      "type": "library",
+      "version": "3.27.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "thiserror-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/thiserror-impl@1.0.69",
+      "type": "library",
+      "version": "1.0.69"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "thiserror-impl",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/thiserror-impl@2.0.18",
+      "type": "library",
+      "version": "2.0.18"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "thiserror",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/thiserror@1.0.69",
+      "type": "library",
+      "version": "1.0.69"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "thiserror",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/thiserror@2.0.18",
+      "type": "library",
+      "version": "2.0.18"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "thread_local",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/thread_local@1.1.9",
+      "type": "library",
+      "version": "1.1.9"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tokio-macros",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tokio-macros@2.7.0",
+      "type": "library",
+      "version": "2.7.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "tokio-rustls",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tokio-rustls@0.26.4",
+      "type": "library",
+      "version": "0.26.4"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tokio-util",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tokio-util@0.7.18",
+      "type": "library",
+      "version": "0.7.18"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tokio",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tokio@1.52.2",
+      "type": "library",
+      "version": "1.52.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "toml_datetime",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0",
+      "type": "library",
+      "version": "1.1.1+spec-1.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "toml_edit",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/toml_edit@0.25.11+spec-1.1.0",
+      "type": "library",
+      "version": "0.25.11+spec-1.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "toml_parser",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/toml_parser@1.1.2+spec-1.1.0",
+      "type": "library",
+      "version": "1.1.2+spec-1.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tower-http",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tower-http@0.7.1",
+      "type": "library",
+      "version": "0.7.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tower-layer",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tower-layer@0.3.3",
+      "type": "library",
+      "version": "0.3.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tower-service",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tower-service@0.3.3",
+      "type": "library",
+      "version": "0.3.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tower",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tower@0.5.3",
+      "type": "library",
+      "version": "0.5.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing-attributes",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing-attributes@0.1.31",
+      "type": "library",
+      "version": "0.1.31"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing-core",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing-core@0.1.36",
+      "type": "library",
+      "version": "0.1.36"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing-futures",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing-futures@0.2.5",
+      "type": "library",
+      "version": "0.2.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing-log",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing-log@0.2.0",
+      "type": "library",
+      "version": "0.2.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing-subscriber",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing-subscriber@0.3.23",
+      "type": "library",
+      "version": "0.3.23"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "tracing",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/tracing@0.1.44",
+      "type": "library",
+      "version": "0.1.44"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "try-lock",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/try-lock@0.2.5",
+      "type": "library",
+      "version": "0.2.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "typenum",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/typenum@1.20.0",
+      "type": "library",
+      "version": "1.20.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "ucd-trie",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/ucd-trie@0.1.7",
+      "type": "library",
+      "version": "0.1.7"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "(MIT OR Apache-2.0) AND Unicode-3.0"
+        }
+      ],
+      "name": "unicode-ident",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-ident@1.0.24",
+      "type": "library",
+      "version": "1.0.24"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "unicode-width",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-width@0.2.3",
+      "type": "library",
+      "version": "0.2.3"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "unicode-xid",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-xid@0.2.6",
+      "type": "library",
+      "version": "0.2.6"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "unsafe-libyaml",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/unsafe-libyaml@0.2.11",
+      "type": "library",
+      "version": "0.2.11"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "ISC"
+        }
+      ],
+      "name": "untrusted",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/untrusted@0.9.0",
+      "type": "library",
+      "version": "0.9.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "utf8-width",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/utf8-width@0.1.8",
+      "type": "library",
+      "version": "0.1.8"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "utf8parse",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/utf8parse@0.2.2",
+      "type": "library",
+      "version": "0.2.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "name": "validit",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/validit@0.2.5",
+      "type": "library",
+      "version": "0.2.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "name": "version_check",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/version_check@0.9.5",
+      "type": "library",
+      "version": "0.9.5"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "want",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/want@0.3.1",
+      "type": "library",
+      "version": "0.3.1"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "winnow",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/winnow@1.0.2",
+      "type": "library",
+      "version": "1.0.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "BSD-2-Clause OR Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "zerocopy",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/zerocopy@0.8.48",
+      "type": "library",
+      "version": "0.8.48"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "name": "zeroize",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/zeroize@1.8.2",
+      "type": "library",
+      "version": "1.8.2"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "zmij",
+      "properties": [
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/zmij@1.0.21",
+      "type": "library",
+      "version": "1.0.21"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:cargo/ahash@0.8.12"
+    },
+    {
+      "ref": "pkg:cargo/aho-corasick@1.1.4"
+    },
+    {
+      "ref": "pkg:cargo/allocator-api2@0.2.21"
+    },
+    {
+      "ref": "pkg:cargo/annotate-snippets@0.12.18"
+    },
+    {
+      "ref": "pkg:cargo/anstream@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/anstyle-parse@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/anstyle-query@1.1.5"
+    },
+    {
+      "ref": "pkg:cargo/anstyle@1.0.14"
+    },
+    {
+      "ref": "pkg:cargo/anyerror@0.1.13"
+    },
+    {
+      "ref": "pkg:cargo/anyhow@1.0.102"
+    },
+    {
+      "ref": "pkg:cargo/arraydeque@0.5.1"
+    },
+    {
+      "ref": "pkg:cargo/arrayvec@0.7.6"
+    },
+    {
+      "ref": "pkg:cargo/async-broadcast@0.7.2"
+    },
+    {
+      "ref": "pkg:cargo/async-stream-impl@0.3.6"
+    },
+    {
+      "ref": "pkg:cargo/async-stream@0.3.6"
+    },
+    {
+      "ref": "pkg:cargo/async-trait@0.1.92"
+    },
+    {
+      "ref": "pkg:cargo/atomic-waker@1.1.2"
+    },
+    {
+      "ref": "pkg:cargo/autocfg@1.5.0"
+    },
+    {
+      "ref": "pkg:cargo/backon@1.6.0"
+    },
+    {
+      "ref": "pkg:cargo/base64@0.22.1"
+    },
+    {
+      "ref": "pkg:cargo/base64@0.23.1"
+    },
+    {
+      "ref": "pkg:cargo/bitflags@2.11.1"
+    },
+    {
+      "ref": "pkg:cargo/block-buffer@0.10.4"
+    },
+    {
+      "ref": "pkg:cargo/borsh-derive@1.6.1"
+    },
+    {
+      "ref": "pkg:cargo/borsh@1.6.1"
+    },
+    {
+      "ref": "pkg:cargo/byte-unit@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/bytes@1.11.1"
+    },
+    {
+      "ref": "pkg:cargo/cc@1.2.61"
+    },
+    {
+      "ref": "pkg:cargo/cfg-if@1.0.4"
+    },
+    {
+      "ref": "pkg:cargo/cfg_aliases@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/chrono@0.4.45"
+    },
+    {
+      "ref": "pkg:cargo/clap@4.6.7"
+    },
+    {
+      "ref": "pkg:cargo/clap_builder@4.6.7"
+    },
+    {
+      "ref": "pkg:cargo/clap_derive@4.6.7"
+    },
+    {
+      "ref": "pkg:cargo/clap_lex@1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/colorchoice@1.0.5"
+    },
+    {
+      "ref": "pkg:cargo/concurrent-queue@2.5.0"
+    },
+    {
+      "ref": "pkg:cargo/core_detect@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/cpufeatures@0.2.17"
+    },
+    {
+      "ref": "pkg:cargo/crc32fast@1.5.0"
+    },
+    {
+      "ref": "pkg:cargo/crossbeam-utils@0.8.21"
+    },
+    {
+      "ref": "pkg:cargo/crypto-common@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/darling@0.24.1"
+    },
+    {
+      "ref": "pkg:cargo/darling_core@0.24.1"
+    },
+    {
+      "ref": "pkg:cargo/darling_macro@0.24.1"
+    },
+    {
+      "ref": "pkg:cargo/derive_more-impl@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/derive_more-impl@2.1.1"
+    },
+    {
+      "ref": "pkg:cargo/derive_more@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/derive_more@2.1.1"
+    },
+    {
+      "ref": "pkg:cargo/digest@0.10.7"
+    },
+    {
+      "ref": "pkg:cargo/dyn-clone@1.0.20"
+    },
+    {
+      "ref": "pkg:cargo/educe@0.8.2"
+    },
+    {
+      "ref": "pkg:cargo/either@1.15.0"
+    },
+    {
+      "ref": "pkg:cargo/encoding_rs@0.8.44"
+    },
+    {
+      "ref": "pkg:cargo/encoding_rs_io@0.1.8"
+    },
+    {
+      "ref": "pkg:cargo/enum-ordinalize-derive@4.4.2"
+    },
+    {
+      "ref": "pkg:cargo/enum-ordinalize@4.4.2"
+    },
+    {
+      "ref": "pkg:cargo/equivalent@1.0.2"
+    },
+    {
+      "ref": "pkg:cargo/errno@0.3.14"
+    },
+    {
+      "ref": "pkg:cargo/event-listener-strategy@0.5.4"
+    },
+    {
+      "ref": "pkg:cargo/event-listener@5.4.1"
+    },
+    {
+      "ref": "pkg:cargo/fastrand@2.4.1"
+    },
+    {
+      "ref": "pkg:cargo/find-msvc-tools@0.1.9"
+    },
+    {
+      "ref": "pkg:cargo/foldhash@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/form_urlencoded@1.2.2"
+    },
+    {
+      "ref": "pkg:cargo/futures-channel@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-core@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-executor@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-io@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-macro@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-sink@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-task@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures-util@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/futures@0.3.32"
+    },
+    {
+      "ref": "pkg:cargo/generic-array@0.14.7"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.2.17"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.3.4"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.4.2"
+    },
+    {
+      "ref": "pkg:cargo/granit-parser@2.2.0"
+    },
+    {
+      "ref": "pkg:cargo/hashbrown@0.16.1"
+    },
+    {
+      "ref": "pkg:cargo/hashbrown@0.17.0"
+    },
+    {
+      "ref": "pkg:cargo/heck@0.5.0"
+    },
+    {
+      "ref": "pkg:cargo/hostname@0.4.2"
+    },
+    {
+      "ref": "pkg:cargo/http-body-util@0.1.3"
+    },
+    {
+      "ref": "pkg:cargo/http-body@1.0.1"
+    },
+    {
+      "ref": "pkg:cargo/http@1.4.0"
+    },
+    {
+      "ref": "pkg:cargo/httparse@1.10.1"
+    },
+    {
+      "ref": "pkg:cargo/hyper-rustls@0.27.9"
+    },
+    {
+      "ref": "pkg:cargo/hyper-timeout@0.5.2"
+    },
+    {
+      "ref": "pkg:cargo/hyper-util@0.1.21"
+    },
+    {
+      "ref": "pkg:cargo/hyper@1.9.0"
+    },
+    {
+      "ref": "pkg:cargo/iana-time-zone@0.1.65"
+    },
+    {
+      "ref": "pkg:cargo/ident_case@1.0.1"
+    },
+    {
+      "ref": "pkg:cargo/indexmap@2.14.0"
+    },
+    {
+      "ref": "pkg:cargo/is_terminal_polyfill@1.70.2"
+    },
+    {
+      "ref": "pkg:cargo/itoa@1.0.18"
+    },
+    {
+      "ref": "pkg:cargo/jiff-core@0.1.8"
+    },
+    {
+      "ref": "pkg:cargo/jiff@0.2.46"
+    },
+    {
+      "ref": "pkg:cargo/json-patch@4.2.0"
+    },
+    {
+      "ref": "pkg:cargo/jsonpath-rust@1.0.13"
+    },
+    {
+      "ref": "pkg:cargo/jsonptr@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/k8s-openapi@0.29.0"
+    },
+    {
+      "ref": "pkg:cargo/kube-client@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/kube-core@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/kube-derive@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/kube-runtime@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/kube@5.2.0"
+    },
+    {
+      "ref": "pkg:cargo/lazy_static@1.5.0"
+    },
+    {
+      "ref": "pkg:cargo/libc@0.2.191"
+    },
+    {
+      "ref": "pkg:cargo/linux-raw-sys@0.12.1"
+    },
+    {
+      "ref": "pkg:cargo/lock_api@0.5.0"
+    },
+    {
+      "ref": "pkg:cargo/log@0.4.29"
+    },
+    {
+      "ref": "pkg:cargo/maplit@1.0.2"
+    },
+    {
+      "ref": "pkg:cargo/matchers@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/memchr@2.8.0"
+    },
+    {
+      "ref": "pkg:cargo/mime@0.3.17"
+    },
+    {
+      "ref": "pkg:cargo/mio@1.2.0"
+    },
+    {
+      "ref": "pkg:cargo/multiversion_no_op@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/nohash-hasher@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/nu-ansi-term@0.50.3"
+    },
+    {
+      "ref": "pkg:cargo/num-traits@0.2.19"
+    },
+    {
+      "ref": "pkg:cargo/once_cell@1.21.4"
+    },
+    {
+      "ref": "pkg:cargo/openraft-macros@0.9.24"
+    },
+    {
+      "ref": "pkg:cargo/openraft@0.9.24"
+    },
+    {
+      "ref": "pkg:cargo/openssl-probe@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/ordered-float@2.10.1"
+    },
+    {
+      "ref": "pkg:cargo/parking@2.2.1"
+    },
+    {
+      "ref": "pkg:cargo/parking_lot@0.13.0"
+    },
+    {
+      "ref": "pkg:cargo/parking_lot_core@0.10.0"
+    },
+    {
+      "ref": "pkg:cargo/pem@4.0.0"
+    },
+    {
+      "ref": "pkg:cargo/percent-encoding@2.3.2"
+    },
+    {
+      "ref": "pkg:cargo/pest@2.8.6"
+    },
+    {
+      "ref": "pkg:cargo/pest_derive@2.8.6"
+    },
+    {
+      "ref": "pkg:cargo/pest_generator@2.8.6"
+    },
+    {
+      "ref": "pkg:cargo/pest_meta@2.8.6"
+    },
+    {
+      "ref": "pkg:cargo/pin-project-internal@1.1.12"
+    },
+    {
+      "ref": "pkg:cargo/pin-project-lite@0.2.17"
+    },
+    {
+      "ref": "pkg:cargo/pin-project@1.1.12"
+    },
+    {
+      "ref": "pkg:cargo/ppv-lite86@0.2.21"
+    },
+    {
+      "ref": "pkg:cargo/proc-macro-crate@3.5.0"
+    },
+    {
+      "ref": "pkg:cargo/proc-macro2@1.0.106"
+    },
+    {
+      "ref": "pkg:cargo/quote@1.0.45"
+    },
+    {
+      "ref": "pkg:cargo/rand@0.8.6"
+    },
+    {
+      "ref": "pkg:cargo/rand@0.9.5"
+    },
+    {
+      "ref": "pkg:cargo/rand_chacha@0.3.1"
+    },
+    {
+      "ref": "pkg:cargo/rand_chacha@0.9.0"
+    },
+    {
+      "ref": "pkg:cargo/rand_core@0.6.4"
+    },
+    {
+      "ref": "pkg:cargo/rand_core@0.9.5"
+    },
+    {
+      "ref": "pkg:cargo/ref-cast-impl@1.0.25"
+    },
+    {
+      "ref": "pkg:cargo/ref-cast@1.0.25"
+    },
+    {
+      "ref": "pkg:cargo/regex-automata@0.4.14"
+    },
+    {
+      "ref": "pkg:cargo/regex-syntax@0.8.10"
+    },
+    {
+      "ref": "pkg:cargo/regex@1.12.3"
+    },
+    {
+      "ref": "pkg:cargo/ring@0.17.14"
+    },
+    {
+      "ref": "pkg:cargo/rust_decimal@1.43.0"
+    },
+    {
+      "ref": "pkg:cargo/rustc_version@0.4.1"
+    },
+    {
+      "ref": "pkg:cargo/rustix@1.1.4"
+    },
+    {
+      "ref": "pkg:cargo/rustls-native-certs@0.8.3"
+    },
+    {
+      "ref": "pkg:cargo/rustls-pki-types@1.14.1"
+    },
+    {
+      "ref": "pkg:cargo/rustls-platform-verifier@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/rustls-webpki@0.103.17"
+    },
+    {
+      "ref": "pkg:cargo/rustls@0.23.46"
+    },
+    {
+      "ref": "pkg:cargo/rustversion@1.0.22"
+    },
+    {
+      "ref": "pkg:cargo/ryu@1.0.23"
+    },
+    {
+      "ref": "pkg:cargo/schemars@1.2.1"
+    },
+    {
+      "ref": "pkg:cargo/schemars_derive@1.2.1"
+    },
+    {
+      "ref": "pkg:cargo/scopeguard@1.2.0"
+    },
+    {
+      "ref": "pkg:cargo/secrecy@0.10.3"
+    },
+    {
+      "ref": "pkg:cargo/semver@1.0.28"
+    },
+    {
+      "ref": "pkg:cargo/serde-saphyr@2.2.0"
+    },
+    {
+      "ref": "pkg:cargo/serde-value@0.7.0"
+    },
+    {
+      "ref": "pkg:cargo/serde@1.0.229"
+    },
+    {
+      "ref": "pkg:cargo/serde_core@1.0.229"
+    },
+    {
+      "ref": "pkg:cargo/serde_derive@1.0.229"
+    },
+    {
+      "ref": "pkg:cargo/serde_derive_internals@0.29.1"
+    },
+    {
+      "ref": "pkg:cargo/serde_json@1.0.154"
+    },
+    {
+      "ref": "pkg:cargo/serde_yaml@0.9.34+deprecated"
+    },
+    {
+      "ref": "pkg:cargo/sha2@0.10.9"
+    },
+    {
+      "ref": "pkg:cargo/sharded-slab@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/shlex@1.3.0"
+    },
+    {
+      "ref": "pkg:cargo/signal-hook-registry@1.4.8"
+    },
+    {
+      "ref": "pkg:cargo/simdutf8@0.1.5"
+    },
+    {
+      "ref": "pkg:cargo/slab@0.4.12"
+    },
+    {
+      "ref": "pkg:cargo/smallvec@1.16.6"
+    },
+    {
+      "ref": "pkg:cargo/socket2@0.6.3"
+    },
+    {
+      "ref": "pkg:cargo/strsim@0.11.1"
+    },
+    {
+      "ref": "pkg:cargo/subtle@2.6.1"
+    },
+    {
+      "ref": "pkg:cargo/syn@2.0.117"
+    },
+    {
+      "ref": "pkg:cargo/syn@3.0.10"
+    },
+    {
+      "ref": "pkg:cargo/sync_wrapper@1.0.2"
+    },
+    {
+      "ref": "pkg:cargo/tempfile@3.27.0"
+    },
+    {
+      "ref": "pkg:cargo/thiserror-impl@1.0.69"
+    },
+    {
+      "ref": "pkg:cargo/thiserror-impl@2.0.18"
+    },
+    {
+      "ref": "pkg:cargo/thiserror@1.0.69"
+    },
+    {
+      "ref": "pkg:cargo/thiserror@2.0.18"
+    },
+    {
+      "ref": "pkg:cargo/thread_local@1.1.9"
+    },
+    {
+      "ref": "pkg:cargo/tokio-macros@2.7.0"
+    },
+    {
+      "ref": "pkg:cargo/tokio-rustls@0.26.4"
+    },
+    {
+      "ref": "pkg:cargo/tokio-util@0.7.18"
+    },
+    {
+      "ref": "pkg:cargo/tokio@1.52.2"
+    },
+    {
+      "ref": "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/toml_edit@0.25.11+spec-1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/toml_parser@1.1.2+spec-1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/tower-http@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/tower-layer@0.3.3"
+    },
+    {
+      "ref": "pkg:cargo/tower-service@0.3.3"
+    },
+    {
+      "ref": "pkg:cargo/tower@0.5.3"
+    },
+    {
+      "ref": "pkg:cargo/tracing-attributes@0.1.31"
+    },
+    {
+      "ref": "pkg:cargo/tracing-core@0.1.36"
+    },
+    {
+      "ref": "pkg:cargo/tracing-futures@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/tracing-log@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/tracing-subscriber@0.3.23"
+    },
+    {
+      "ref": "pkg:cargo/tracing@0.1.44"
+    },
+    {
+      "ref": "pkg:cargo/try-lock@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/typenum@1.20.0"
+    },
+    {
+      "ref": "pkg:cargo/ucd-trie@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/unicode-ident@1.0.24"
+    },
+    {
+      "ref": "pkg:cargo/unicode-width@0.2.3"
+    },
+    {
+      "ref": "pkg:cargo/unicode-xid@0.2.6"
+    },
+    {
+      "ref": "pkg:cargo/unsafe-libyaml@0.2.11"
+    },
+    {
+      "ref": "pkg:cargo/untrusted@0.9.0"
+    },
+    {
+      "ref": "pkg:cargo/utf8-width@0.1.8"
+    },
+    {
+      "ref": "pkg:cargo/utf8parse@0.2.2"
+    },
+    {
+      "ref": "pkg:cargo/validit@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/version_check@0.9.5"
+    },
+    {
+      "ref": "pkg:cargo/want@0.3.1"
+    },
+    {
+      "ref": "pkg:cargo/winnow@1.0.2"
+    },
+    {
+      "ref": "pkg:cargo/zerocopy@0.8.48"
+    },
+    {
+      "ref": "pkg:cargo/zeroize@1.8.2"
+    },
+    {
+      "ref": "pkg:cargo/zmij@1.0.21"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "name": "sentbase-cargo-closure",
+      "type": "application"
+    },
+    "properties": [
+      {
+        "name": "sentbase:generator",
+        "value": "cargo"
+      },
+      {
+        "name": "sentbase:inputSha256",
+        "value": "cc0092486e5785dcd0a768328596f4183d9a3f4eb62daad31d9157d626a50626"
+      }
+    ]
+  },
+  "specVersion": "1.6",
+  "version": 1
+}

@@ -145,6 +145,42 @@ check-manifests: npm-ci ## Validate Kubernetes manifests
 vitest: npm-ci build ## Run all vitest suites (npm test), including SQL parity's Cargo subprocess
 	$(TOOLCHAIN_RUN) $(NPM) test
 
+# ----- Admission register (DESIGN-LOT-0.2.r2 §5) -----------------------------
+
+.PHONY: sbom sbom-licence-overlay admission-scan admission-verdicts
+.PHONY: check-admission check-admission-offline test-admission protection-probe
+sbom: npm-ci ## Admission: regenerate the committed npm and cargo SBOMs (CycloneDX 1.6)
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/sbom.ts
+
+sbom-licence-overlay: npm-ci ## Admission: propose npm-licences.json entries from a verified node_modules
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/sbom.ts --overlay
+
+admission-scan: npm-ci ## Admission: refresh per-digest image and artifact evidence (IMAGES=regex RESCAN=1 KEEP=1)
+	$(TOOLCHAIN_RUN) sh tools/admission/scan.sh
+
+admission-verdicts: npm-ci ## Admission: recompute verdicts.json and REPORT.md
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/verdicts.ts
+
+check-admission-offline: npm-ci ## Admission: verify the register with no network, no cargo and no docker
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/check.ts --offline
+
+check-admission: npm-ci ## Admission: verify the register and its SBOM inputs (cargo metadata)
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/check.ts
+
+test-admission: npm-ci ## Admission: run the register unit tests only (tests/admission)
+	$(TOOLCHAIN_RUN) node_modules/.bin/vitest run tests/admission $(if $(MAXWORKERS),--maxWorkers=$(MAXWORKERS),)
+
+protection-probe: ## Admission: probe a bucket for server-side protection (PROVIDER= REGION= BUCKET= ROLE= OUT=)
+	@test -n "$$PROVIDER" -a -n "$$BUCKET" -a -n "$$ROLE" -a -n "$$OUT" || \
+	  { echo 'protection-probe requires PROVIDER, BUCKET, ROLE and OUT' >&2; exit 3; }
+	@case "$$OUT" in /*) ;; *) echo 'OUT must be an absolute path outside the checkout' >&2; exit 3 ;; esac
+	@repo="$$($(GIT) rev-parse --path-format=absolute --git-common-dir)"; \
+	  case "$$OUT" in "$$repo"/*) echo "OUT must be outside $$repo" >&2; exit 3 ;; esac
+	$(DOCKER_RUN) -e PROVIDER -e REGION -e ENDPOINT -e BUCKET -e ROLE -e OUT -e REQUIRE_SSE \
+	  -e ALLOW_RETAINED_WRITE -e SENTBASE_PROBE_ACCESS_KEY_ID -e SENTBASE_PROBE_SECRET_ACCESS_KEY \
+	  -e SENTBASE_PROBE_SESSION_TOKEN -v "$$(dirname "$$OUT"):$$(dirname "$$OUT")" \
+	  $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/protection-probe.ts
+
 .PHONY: test-image-receipt
 test-image-receipt: toolchain ## Test image receipts against failed checks, stale SHAs and image substitution
 	$(TOOLCHAIN_RUN) node --test tools/image-receipt.test.mjs
