@@ -66,8 +66,8 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
   - [x] Confirm scope boundaries and declare `BR02-EX1`, `BR02-EX2`.
 - [x] **Lot 1 — Licence policy and SPDX evaluator**
   - [x] `tools/admission/spdx.ts`, `admission/policy.json`, `admission/policy-source.json`; test 1.
-- [ ] **Lot 2 — SBOM**
-  - [ ] `tools/admission/sbom.ts`, `make sbom`, `make sbom-licence-overlay`, reviewed
+- [x] **Lot 2 — SBOM**
+  - [x] `tools/admission/sbom.ts`, `make sbom`, `make sbom-licence-overlay`, reviewed
         `admission/npm-licences.json`, generated `admission/sbom/*.cdx.json`; test 5.
 - [ ] **Lot 3 — Image inventory and scanner**
   - [ ] Visitor argument in `tools/cnpg-lab/tar.ts` (`tests/cnpg-lab` untouched and green);
