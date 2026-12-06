@@ -37,7 +37,7 @@ preserved.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
+- [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/engine-b4` on branch `feat/engine-b4-session-txn`.
   - [x] Read `rules/MASTER.md`, `harness.profile.json`, `docs/roadmap/phase-b-sequencing-2026.md`,
     `docs/roadmap/perf-vision-2026.md`, `handover.md`.
@@ -59,6 +59,29 @@ preserved.
   - [x] pgwire/admin narrow their outer `Mutex<Database>` so sessions no longer serialize
     on shared transaction state. Isolation semantics unchanged (no MVCC).
   - [x] Lot gate: `make test` green.
+- [x] **Lot 2b — Cross-review fixes (Carbon review on PR #39)**
+  - [x] P0-1: one serialisation point. `SharedDatabase::append` allocates the tx id
+    from the live WAL tail, renumbers the batch and appends, all under one lock;
+    autocommit, `DO` batches, transaction COMMIT and admin split/merge all use it.
+    The blind retry loop and the unvalidated renumber are gone.
+  - [x] P0-2: ROLLBACK and a failed COMMIT restore engine, range catalog and replay
+    watermark together, so rows committed while the transaction was open stay visible.
+  - [x] P0-3: a session no longer trusts the WAL length returned by a commit round;
+    it re-derives its view from the durable stream, sibling records included.
+  - [x] P1-1: a COMMIT that reached the WAL is never reported as a failure; a post-durability
+    refresh error forces a replay instead of rolling the transaction back.
+  - [x] P1-2: a mid-block `DO` error rolls back the statements it already applied, and
+    `BEGIN`/`COMMIT`/`ROLLBACK` nested in a `DO` block are rejected instead of
+    bypassing the session buffer.
+  - [x] P1-3: tests share one `SharedDatabase` (the earlier per-session helper spawned a
+    commit worker per session and hid the races). Added overlapping double COMMIT,
+    conflicting-PK COMMIT, c=8 barrier concurrency in-process and over TCP, post-ROLLBACK
+    reads, and ROLLBACK after a statement error.
+  - [x] P2-1: recovery status is read from `SharedDatabase`; the health and bootstrap
+    loops no longer open sessions and hold dead projections. `Database::recovery_status`,
+    `Session::database: Option<..>` and the empty-transaction replay are gone.
+  - [x] P2-2: `pgwire::serve` doc comment matches the concurrent session attachment.
+  - [x] Lot gate: `make build`, `make test` (node crate) green.
 - [ ] **Lot 3 — Final validation**
   - [ ] `make build`, `make test`, `make lint`, `make check`.
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.

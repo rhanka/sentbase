@@ -386,20 +386,37 @@ impl Database {
                 && inner.iter().all(|s| matches!(s, Statement::Insert { .. }));
             if try_batch_fast_path {
                 self.ensure_leader_for_client_query().await?;
+                // The whole batch is one unit: if any row cannot be applied the
+                // ones before it must not survive in the projection, and none of
+                // them may reach the WAL.
+                let checkpoint = self.transaction_opener();
                 let mut records: Vec<CommitRecord> = Vec::with_capacity(inner.len());
                 for inner_statement in inner {
-                    match self.engine.prepare(inner_statement)? {
+                    let prepared = match self.engine.prepare(inner_statement) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            self.restore_opener(checkpoint);
+                            return Err(error);
+                        }
+                    };
+                    match prepared {
                         PreparedQuery::Write {
                             mut record, route, ..
                         } => {
-                            record.range_id = self.resolve_route(&route)?;
+                            record.range_id = match self.resolve_route(&route) {
+                                Ok(range_id) => range_id,
+                                Err(error) => {
+                                    self.restore_opener(checkpoint);
+                                    return Err(error);
+                                }
+                            };
                             // Apply to engine first so the next prepare in
                             // the batch sees prior rows (intra-batch FK
-                            // semantics match the per-row path). If
-                            // submit_batch fails afterwards, the next
-                            // execute()'s refresh_engine_from_wal restores
-                            // engine state from the durable truth.
-                            self.engine.apply_committed(record.clone())?;
+                            // semantics match the per-row path).
+                            if let Err(error) = self.engine.apply_committed(record.clone()) {
+                                self.restore_opener(checkpoint);
+                                return Err(error);
+                            }
                             records.push(record);
                         }
                         PreparedQuery::Read { .. } => {
@@ -414,45 +431,83 @@ impl Database {
                 // fsyncs once per round across all senders. The sequencer
                 // renumbers the batch against the live tail, so concurrent
                 // batches cannot collide on a tx id.
-                self.shared.append(records, true).await?;
+                if let Err(error) = self.shared.append(records, true).await {
+                    self.restore_opener(checkpoint);
+                    return Err(error);
+                }
                 // The round may have carried sibling records too, and the
                 // renumber above may have shifted this batch's own ids: take
-                // the durable stream back rather than assume what landed.
-                self.rebuild_engine_from_wal().await?;
+                // the durable stream back rather than assume what landed. The
+                // batch is durable at this point, so a refresh failure must not
+                // be reported as a failed write — it only costs the projection,
+                // which the next statement replays.
+                if let Err(error) = self.rebuild_engine_from_wal().await {
+                    tracing::warn!(
+                        ?error,
+                        "refreshing the session view after a DO batch failed; forcing a replay"
+                    );
+                    self.invalidate_replay_watermark();
+                }
                 return Ok(QueryResult::Command {
                     tag: "DO".to_owned(),
                 });
             }
-            // A DO block is atomic. In autocommit the durable truth restores
-            // the projection on the next refresh, but inside a transaction
-            // (`buffered`) nothing is flushed yet: a statement failing halfway
-            // would leave the earlier statements applied to the engine and
-            // invisible to the caller's record sink. Roll both back together.
-            let checkpoint = self.reconcilable_checkpoint(buffered);
+            // A DO block is atomic in both modes. The block's records are
+            // collected first and either flushed as one batch (autocommit) or
+            // handed to the transaction buffer (`buffered`); a statement failing
+            // halfway through therefore leaves neither the WAL nor the engine
+            // with the rows its predecessors produced.
+            let checkpoint = self.transaction_opener();
             let sink_len = produced_records.len();
+            let mut block_records: Vec<CommitRecord> = Vec::new();
             for inner_statement in inner {
                 match Box::pin(self.execute_with_refresh_and_sink(
                     inner_statement,
                     false,
-                    buffered,
-                    produced_records,
+                    // Nothing is durable until the whole block succeeded, so the
+                    // inner statements always take the in-memory path.
+                    true,
+                    &mut block_records,
                 ))
                 .await
                 {
                     Ok(_) => {}
                     Err(error) => {
                         if !swallow_duplicate
-                            || !opendb_sql::executor::is_duplicate_object_error_for_do_block(
-                                &error,
-                            )
+                            || !opendb_sql::executor::is_duplicate_object_error_for_do_block(&error)
                         {
-                            produced_records.truncate(sink_len);
-                            self.restore_checkpoint(checkpoint);
+                            self.restore_opener(checkpoint);
                             return Err(error);
                         }
                     }
                 }
             }
+            if buffered {
+                produced_records.append(&mut block_records);
+                return Ok(QueryResult::Command {
+                    tag: "DO".to_owned(),
+                });
+            }
+            // Autocommit: one durable batch for the whole block, so a crash or
+            // a storage error cannot leave half of it committed.
+            if !block_records.is_empty() {
+                if let Err(error) = self.shared.append(block_records, true).await {
+                    self.restore_opener(checkpoint);
+                    return Err(error);
+                }
+                // The round may have carried sibling records and the renumber
+                // shifted this block's ids: take the durable stream back. The
+                // batch is durable, so a refresh failure only costs the
+                // projection and must not be reported as a failed block.
+                if let Err(error) = self.rebuild_engine_from_wal().await {
+                    tracing::warn!(
+                        ?error,
+                        "refreshing the session view after a DO block failed; forcing a replay"
+                    );
+                    self.invalidate_replay_watermark();
+                }
+            }
+            produced_records.truncate(sink_len);
             return Ok(QueryResult::Command {
                 tag: "DO".to_owned(),
             });
@@ -508,12 +563,10 @@ impl Database {
         // id this session prepared with may have shifted: re-derive the view
         // from the durable stream instead of assuming what landed.
         self.rebuild_engine_from_wal().await?;
-        let committed = self
-            .engine
-            .commits()
-            .last()
-            .cloned()
-            .ok_or_else(|| OpenDbError::Storage("autocommit append landed no record".to_owned()))?;
+        let committed =
+            self.engine.commits().last().cloned().ok_or_else(|| {
+                OpenDbError::Storage("autocommit append landed no record".to_owned())
+            })?;
         Ok(committed)
     }
 
@@ -725,18 +778,20 @@ impl Database {
         {
             self.refresh_engine_from_wal_replay_count += 1;
         }
-        let (mut records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
         #[cfg(test)]
-        {
+        let records = {
             // Fault injection: the record stays durable, but the projection sees
             // a version of it its rebuild rejects. This is the shape of a real
             // post-durability failure (a corrupt or unprojectable record) and is
             // what the COMMIT/resync paths must survive without reporting the
             // already-durable transaction as failed.
-            if let Some(last) = records.last_mut() {
+            let mut injected = records;
+            if let Some(last) = injected.last_mut() {
                 *last = self.shared.take_projection_fault(last)?;
             }
-        }
+            injected
+        };
         self.range_catalog = RangeCatalog::rebuild(&records)?;
         self.engine = SqlEngine::from_commits(records)?;
         self.last_replayed_wal_len = wal_len;
@@ -771,21 +826,6 @@ impl Database {
         self.engine = opener.engine;
         self.range_catalog = opener.range_catalog;
         self.last_replayed_wal_len = opener.wal_len;
-    }
-
-    /// Checkpoint taken before a multi-statement block so a failure halfway
-    /// through can leave the projection exactly as it was. Autocommit blocks
-    /// need only the engine projection (the durable stream is untouched and the
-    /// next refresh would realign it anyway); buffered blocks need the whole
-    /// view, catalog included, because no refresh will happen until COMMIT.
-    fn reconcilable_checkpoint(&self, buffered: bool) -> Option<OpenerSnapshot> {
-        buffered.then(|| self.transaction_opener())
-    }
-
-    fn restore_checkpoint(&mut self, checkpoint: Option<OpenerSnapshot>) {
-        if let Some(checkpoint) = checkpoint {
-            self.restore_opener(checkpoint);
-        }
     }
 
     /// Flushes records accumulated by an open transaction as ONE commit-worker
@@ -1574,9 +1614,7 @@ mod session_txn {
     }
 
     async fn open_session(shared: &SharedDatabase) -> Session {
-        Session::open(shared.clone())
-            .await
-            .expect("open session")
+        Session::open(shared.clone()).await.expect("open session")
     }
 
     fn command(tag: &str) -> QueryResult {
@@ -2015,7 +2053,10 @@ mod session_txn {
             .await
             .expect("create table");
 
-        first.execute(statement("BEGIN")).await.expect("first begin");
+        first
+            .execute(statement("BEGIN"))
+            .await
+            .expect("first begin");
         second
             .execute(statement("BEGIN"))
             .await
@@ -2030,7 +2071,10 @@ mod session_txn {
             .expect("second insert");
 
         assert_eq!(
-            first.execute(statement("COMMIT")).await.expect("first commit"),
+            first
+                .execute(statement("COMMIT"))
+                .await
+                .expect("first commit"),
             command("COMMIT")
         );
         assert_eq!(
@@ -2073,7 +2117,10 @@ mod session_txn {
             .await
             .expect("create table");
 
-        first.execute(statement("BEGIN")).await.expect("first begin");
+        first
+            .execute(statement("BEGIN"))
+            .await
+            .expect("first begin");
         second
             .execute(statement("BEGIN"))
             .await
@@ -2087,7 +2134,10 @@ mod session_txn {
             .await
             .expect("second insert of the same key");
         assert_eq!(
-            first.execute(statement("COMMIT")).await.expect("first commit"),
+            first
+                .execute(statement("COMMIT"))
+                .await
+                .expect("first commit"),
             command("COMMIT")
         );
 
@@ -2179,10 +2229,60 @@ mod session_txn {
         );
         assert_eq!(
             rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
-            (0..SESSIONS)
-                .map(Value::Int64)
-                .collect::<Vec<_>>(),
+            (0..SESSIONS).map(Value::Int64).collect::<Vec<_>>(),
             "every concurrent session must commit exactly one row"
+        );
+    }
+
+    /// P1-2 — the autocommit `DO` block is atomic too. A statement failing
+    /// halfway through must not leave the rows its predecessors applied in the
+    /// engine: nothing of the block reached the WAL, so a later read cannot be
+    /// relied on to restore the projection (the WAL length is unchanged and the
+    /// refresh is skipped).
+    #[tokio::test]
+    async fn mid_block_do_error_does_not_leak_rows_in_autocommit() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
+        session
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create table");
+
+        let failing = session
+            .execute(statement(
+                "DO $$ BEGIN INSERT INTO accounts VALUES (1, 'Ada'); INSERT INTO accounts VALUES (1, 'Dup'); END; $$",
+            ))
+            .await;
+        assert!(
+            failing.is_err(),
+            "the DO block must fail on the duplicate key, got {failing:?}"
+        );
+
+        // Nothing was committed, so neither this session nor a fresh one may
+        // see the row the block applied before it failed.
+        assert_eq!(
+            rows_of(
+                session
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("read after the failed DO block")
+            ),
+            Vec::<Vec<Value>>::new(),
+            "a failed autocommit DO block must not leave rows behind"
+        );
+        let mut observer = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                observer
+                    .execute(statement("SELECT * FROM accounts"))
+                    .await
+                    .expect("fresh session read after the failed DO block")
+            ),
+            Vec::<Vec<Value>>::new()
         );
     }
 
