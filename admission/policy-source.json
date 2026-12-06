@@ -1,0 +1,33 @@
+{
+  "source": {
+    "path": "tmp/dossiers/cnpg-lane/OWNER-DECISIONS-2026-11-29.yaml",
+    "sha256": "8438e309506c7e9a0ee62e1014b90570af36d15bcae328f30718953e1dd20add",
+    "note": "untracked owner decision file; only its sha256 is recorded here"
+  },
+  "lines": [
+    {
+      "id": "D-A_licenceReading",
+      "decidedAt": "2026-11-29",
+      "verbatim": "Fermeture permissive : dépendances MIT, Apache-2.0, BSD, CC0 ou licence PostgreSQL ; copyleft et source-available refusés ; images Python admises D4 restent opérateur-only"
+    },
+    {
+      "id": "D-A_licenceReading_amended",
+      "decidedAt": "2026-11-29",
+      "verbatim": "Fermeture permissive : dépendances MIT, Apache-2.0, BSD, ISC, CC0 ou licence PostgreSQL ; copyleft et source-available refusés ; images Python admises D4 restent opérateur-only"    },
+    {
+      "id": "D-A_licenceReading_amended_2",
+      "decidedAt": "2026-12-05",
+      "verbatim": "Fermeture permissive : dépendances MIT, Apache-2.0, BSD, ISC, CC0, licence PostgreSQL, Zlib ou CDLA-Permissive-2.0 ; copyleft et source-available refusés ; images Python admises D4 restent opérateur-only"
+    }
+  ],
+  "reading": {
+    "MIT": ["MIT", "MIT-0", "0BSD"],
+    "BSD": ["BSD-2-Clause", "BSD-3-Clause"],
+    "ISC": ["ISC"],
+    "CC0": ["CC0-1.0"],
+    "PostgreSQL License": ["PostgreSQL"],
+    "Zlib": ["Zlib"],
+    "CDLA-Permissive-2.0": ["CDLA-Permissive-2.0"],
+    "note": "MIT-0, 0BSD and the two BSD ids are the builder's reading of 'MIT' and 'BSD'. Anything outside this list (BSD-4-Clause, Unicode-3.0, BlueOak-1.0.0, Unlicense) is not allowed until D-A is amended."
+  }
+}
