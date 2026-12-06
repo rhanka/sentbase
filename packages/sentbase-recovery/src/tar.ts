@@ -51,7 +51,7 @@ export interface TarReaderOptions {
 
 export class TarReader {
   private buffer: Buffer = Buffer.alloc(0);
-  private state: "header" | "body" | "padding" | "done" = "header";
+  private state: "header" | "body" | "emit" | "padding" | "done" = "header";
   private remaining = 0;
   private skip = 0;
   private current: { name: string; size: number; chunks: Buffer[] } | null = null;

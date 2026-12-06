@@ -229,11 +229,19 @@ function yaml(value: unknown, indent = 0): string[] {
   });
 }
 
-/** The whole fragment as one text document: settings first, then the four objects. */
+/**
+ * The whole fragment as one text document: settings first, then the four objects. A docker source is the
+ * disposable lab, which has no cluster to grant anything in, so only the settings are rendered there.
+ */
 export function renderAll(config: RecoveryConfig): string {
-  const parts = [
-    `# sentbase-recovery configuration for ${config.tenant}/${config.cluster} (${config.profile} profile: RPO ${PROFILES[config.profile].rpoMinutes} min)`,
-    postgresqlConf(config.source.spool).trimEnd(),
+  const heading = `# sentbase-recovery configuration for ${config.tenant}/${config.cluster} (${config.profile} profile: RPO ${PROFILES[config.profile].rpoMinutes} min)`;
+  const settings = postgresqlConf(config.source.spool).trimEnd();
+  if (config.source.transport !== "kubectl") {
+    return [heading, settings, ""].join("\n");
+  }
+  return [
+    heading,
+    settings,
     "",
     yaml(renderServiceAccount(config)).join("\n"),
     "---",
@@ -245,6 +253,5 @@ export function renderAll(config: RecoveryConfig): string {
     "---",
     yaml(renderCronJob(config)).join("\n"),
     "",
-  ];
-  return parts.join("\n");
+  ].join("\n");
 }
