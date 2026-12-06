@@ -1,0 +1,104 @@
+{
+  "decision": "D-A_licenceReading_amended_2",
+  "decisionSource": {
+    "path": "admission/policy-source.json",
+    "decidedAt": "2026-12-05"
+  },
+  "allow": [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "CC0-1.0",
+    "PostgreSQL",
+    "Zlib",
+    "CDLA-Permissive-2.0"
+  ],
+  "firstPartyAllow": [
+    "MIT"
+  ],
+  "copyleftFamilies": [
+    "GPL",
+    "LGPL",
+    "MPL",
+    "EPL",
+    "CDDL",
+    "EUPL"
+  ],
+  "networkCopyleftFamilies": [
+    "AGPL",
+    "OSL"
+  ],
+  "sourceAvailableFamilies": [
+    "SSPL",
+    "BUSL",
+    "Elastic",
+    "Commons-Clause"
+  ],
+  "dep5Aliases": {
+    "Expat": "MIT",
+    "GPL-2+": "GPL-2.0-or-later",
+    "GPL-3+": "GPL-3.0-or-later",
+    "LGPL-2+": "LGPL-2.0-or-later",
+    "LGPL-2.1+": "LGPL-2.1-or-later",
+    "LGPL-3+": "LGPL-3.0-or-later",
+    "BSD-2-clause": "BSD-2-Clause",
+    "BSD-3-clause": "BSD-3-Clause"
+  },
+  "commonLicenceFamilies": {
+    "GPL": "GPL",
+    "GPL-1": "GPL",
+    "GPL-2": "GPL",
+    "GPL-3": "GPL",
+    "LGPL": "LGPL",
+    "LGPL-2": "LGPL",
+    "LGPL-2.1": "LGPL",
+    "LGPL-3": "LGPL",
+    "MPL-1.1": "MPL",
+    "MPL-2.0": "MPL",
+    "GFDL": "GFDL",
+    "GFDL-1.2": "GFDL",
+    "GFDL-1.3": "GFDL"
+  },
+  "gatedScopes": [
+    "release",
+    "operator-only"
+  ],
+  "operands": [
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "admittedTagPatterns": [
+        "^(\\d+)(?:\\.\\d+)*(?:-\\d+)?-standard-(?:bookworm|bullseye|trixie)$"
+      ],
+      "forbiddenTagPatterns": [
+        "^\\d+(?:\\.\\d+)*(?:-\\d+)?$",
+        "^\\d+(?:\\.\\d+)*(?:-\\d+)?-system-.*$",
+        "^\\d+(?:\\.\\d+)*(?:-\\d+)?-(?:bookworm|bullseye|trixie)$"
+      ],
+      "requiredBinaries": [
+        "/usr/lib/postgresql/$1/bin/pg_basebackup",
+        "/usr/lib/postgresql/$1/bin/pg_receivewal"
+      ],
+      "serverBinary": "/usr/lib/postgresql/$1/bin/postgres",
+      "inventoryBinaries": [
+        "pg_dump",
+        "pg_restore"
+      ]
+    }
+  ],
+  "allowedNodeMajors": [
+    24,
+    26
+  ],
+  "releaseSurface": [
+    "Dockerfile.alpine",
+    ".github/workflows/**",
+    "packages/*/src/**",
+    "packages/*/package.json"
+  ],
+  "exceptionMaxDays": 90,
+  "exceptionWarnDays": 14
+}

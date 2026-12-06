@@ -61,11 +61,11 @@ evidence, an inventored pin set, and the archive-protection comparison the tenan
   and step 6b waits for the recorded answers before any `EX-*.json` is written.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/lot02-build`, branch `feat/lot-0.2-sbom-verdicts`.
-  - [ ] Confirm scope boundaries and declare `BR02-EX1`, `BR02-EX2`.
-- [ ] **Lot 1 — Licence policy and SPDX evaluator**
-  - [ ] `tools/admission/spdx.ts`, `admission/policy.json`, `admission/policy-source.json`; test 1.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/lot02-build`, branch `feat/lot-0.2-sbom-verdicts`.
+  - [x] Confirm scope boundaries and declare `BR02-EX1`, `BR02-EX2`.
+- [x] **Lot 1 — Licence policy and SPDX evaluator**
+  - [x] `tools/admission/spdx.ts`, `admission/policy.json`, `admission/policy-source.json`; test 1.
 - [ ] **Lot 2 — SBOM**
   - [ ] `tools/admission/sbom.ts`, `make sbom`, `make sbom-licence-overlay`, reviewed
         `admission/npm-licences.json`, generated `admission/sbom/*.cdx.json`; test 5.
