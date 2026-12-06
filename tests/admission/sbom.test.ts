@@ -1,6 +1,3 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { cargoScopeAssignment, npmComponents, readCargoMetadata, renderSbom } from "../../tools/admission/sbom.js";
 
@@ -52,10 +49,12 @@ describe("npm sbom", () => {
     expect(byName.has("first-party")).toBe(false);
   });
 
-  it("does not open node_modules: the fixture directory does not exist", () => {
-    const root = join(tmpdir(), "admission-sbom-absent-node-modules");
-    expect(() => npmComponents(LOCK, OVERLAY, root)).not.toThrow();
-    expect(npmComponents(LOCK, OVERLAY, root).every((component) => component.expression !== undefined)).toBe(true);
+  it("reads the lockfile text only, never a node_modules tree", () => {
+    // The function takes the lockfile and the overlay as values: a package present here but
+    // absent from node_modules is still described exactly as the lockfile states it.
+    const components = npmComponents(LOCK, OVERLAY);
+    expect(components.every((component) => component.version !== "")).toBe(true);
+    expect(components.map((component) => component.name)).not.toContain("root");
   });
 
   it("renders byte-identical output on two runs and sorts by purl", () => {
@@ -141,10 +140,8 @@ describe("cargo sbom", () => {
     expect(bom.components[0]).toMatchObject({ purl: "pkg:cargo/normal@1.0.0", licenses: [{ expression: "MIT OR Apache-2.0" }] });
   });
 
-  it("keeps a fixture directory without node_modules untouched", () => {
-    const root = mkdtempSync(join(tmpdir(), "admission-sbom-"));
-    mkdirSync(join(root, "fixture"));
-    writeFileSync(join(root, "tmp.txt"), "x");
-    expect(npmComponents(LOCK, OVERLAY, join(root, "fixture"))).toHaveLength(6);
+  it("describes every lockfile entry it keeps, including a dev-only one", () => {
+    expect(npmComponents(LOCK, OVERLAY)).toHaveLength(6);
+    expect(npmComponents(LOCK, OVERLAY).filter((component) => component.scope === "toolchain")).toHaveLength(1);
   });
 });
