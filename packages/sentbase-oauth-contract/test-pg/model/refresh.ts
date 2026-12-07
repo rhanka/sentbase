@@ -93,6 +93,7 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
         ...(grant.workspaceId === undefined ? {} : { workspaceId: grant.workspaceId }),
       });
       if (!fact.accountActive || fact.membership !== "approved") return refuse("membership_inactive");
+
       const familyId = randomBytes(16).toString("base64url");
       const expiresAt = new Date(options.now().getTime() + options.refreshTtlSeconds * 1000);
       await client.query(
@@ -155,6 +156,22 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
         tenantId: family.tenant_id,
       });
       if (consent === null || consent.generation !== family.consent_generation) return refuse("invalid_grant");
+      // The fact is read inside the rotate transaction, so a removal that skipped the host's
+      // invalidate call still refuses (`c4.fact-only`). A workspace-bound family checks its own
+      // key; a tenant-wide family checks the tenant-wide membership.
+      const fact = await options.readMembership(tx, {
+        principalId: family.principal_id,
+        tenantId: family.tenant_id,
+        ...(family.workspace_id === null ? {} : { workspaceId: family.workspace_id }),
+      });
+      if (!fact.accountActive || fact.membership !== "approved") {
+        await client.query(`UPDATE "${FAMILIES}" SET status = 'revoked' WHERE family_id = $1`, [family.family_id]);
+        await client.query(`UPDATE "${REFRESH_TOKENS}" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`, [
+          family.family_id,
+          options.now(),
+        ]);
+        return refuse("invalid_grant");
+      }
       const claimed = (await client.query(
         `UPDATE "${REFRESH_TOKENS}" SET consumed_at = $2 WHERE token = $1 AND consumed_at IS NULL RETURNING token`,
         [q.token, options.now()],

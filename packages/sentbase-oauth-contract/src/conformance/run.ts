@@ -36,6 +36,8 @@ import { canary, pkceChallenge, pkceVerifier, runId, type PolicyV1, type Vectors
 import { renderError } from "./support/check-context.js";
 import { caseC1 } from "./cases/c01-code.js";
 import { caseC2 } from "./cases/c02-refresh.js";
+import { caseC3 } from "./cases/c03-consent.js";
+import { caseC4 } from "./cases/c04-membership.js";
 import { caseC7 } from "./cases/c07-state.js";
 import { caseC8 } from "./cases/c08-transactions.js";
 
@@ -59,15 +61,13 @@ export const SUITE_NAME = "@sentropic/sentbase-oauth-contract";
 
 /** Every case the suite owns, in the order of §5.1. */
 export function allCases(): CaseDefinition[] {
-  return [caseC1, caseC2, caseC7, caseC8];
+  return [caseC1, caseC2, caseC3, caseC4, caseC7, caseC8];
 }
 
 const ALL_STEPS: StepId[] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "R", "C10"];
 
 /** Check ids of the steps this build has not authored yet, so they are reported `not-covered`. */
 const PENDING: Partial<Record<StepId, string[]>> = {
-  C3: ["c3.revoke-affected", "c3.tenant-isolation", "c3.refuse-new", "c3.return"],
-  C4: ["c4.remove", "c4.fact-only", "c4.tenant-isolation", "c4.workspace", "c4.re-enrol", "c4.account", "c4.ttl-bound"],
   C5: ["c5.publish-before-use", "c5.activate", "c5.keep-old", "c5.at-rest", "c5.aad"],
   C6: [
     "c6.refuse-startup",
