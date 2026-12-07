@@ -137,12 +137,31 @@ check-ts: npm-ci ## TypeScript typecheck (npm run check:ts)
 check-no-python: npm-ci ## Verify no Python file leaked into the repo
 	$(TOOLCHAIN_RUN) $(NPM) run check:no-python
 
+# Reused from tools/cnpg-lab/versions.json (PostgreSQL License, CI-only test container, §8).
+L03_PG_IMAGE := docker.io/library/postgres:16-alpine@sha256:9d9e487c1bd6413c52ccb3c02f46c8e37fa1e1d1a32a84519eb4e68d0ad1da30
+
 .PHONY: test-oauth-contract
-test-oauth-contract: npm-ci ## Test the oauth contract suite against a database (L03_PG_URL)
-	@if [ -z "$$L03_PG_URL" ]; then echo 'test-oauth-contract: L03_PG_URL unset, skipped'; exit 0; fi; \
-	  $(DOCKER_RUN) -e L03_PG_URL -e L03_PG_ADMIN_URL $(TOOLCHAIN_IMAGE) \
-	  sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; \
-	    exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2'
+test-oauth-contract: npm-ci ## Test the oauth contract suite against a digest-pinned PostgreSQL 16 container
+	@set -euo pipefail; \
+	  if [ -n "$${L03_PG_URL:-}" ]; then \
+	    $(DOCKER_RUN) --network host -e L03_PG_URL -e L03_PG_ADMIN_URL -e L03_LOTC_ONLY $(TOOLCHAIN_IMAGE) \
+	      sh -ec 'exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2 $(L03_PG_FILTER)'; \
+	  else \
+	    run_id="l03pg-$$$$"; net="$$run_id-net"; ctr="$$run_id-db"; \
+	    trap 'docker rm -f "$$ctr" >/dev/null 2>&1 || true; docker network rm "$$net" >/dev/null 2>&1 || true' EXIT; \
+	    docker network create "$$net" >/dev/null; \
+	    docker run -d --name "$$ctr" --network "$$net" \
+	      -e POSTGRES_USER=l03 -e POSTGRES_PASSWORD=l03 -e POSTGRES_DB=l03 \
+	      $(L03_PG_IMAGE) -c max_connections=100 >/dev/null; \
+	    for i in $$(seq 1 60); do \
+	      if docker exec "$$ctr" pg_isready -U l03 -d l03 >/dev/null 2>&1; then break; fi; \
+	      sleep 0.5; \
+	    done; \
+	    docker exec "$$ctr" pg_isready -U l03 -d l03 >/dev/null; \
+	    pg_url="postgres://l03:l03@$$ctr:5432/l03"; \
+	    $(DOCKER_RUN) --network "$$net" -e L03_PG_URL="$$pg_url" -e L03_PG_ADMIN_URL="$$pg_url" -e L03_LOTC_ONLY $(TOOLCHAIN_IMAGE) \
+	      sh -ec 'exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2 $(L03_PG_FILTER)'; \
+	  fi
 
 .PHONY: check-manifests
 check-manifests: npm-ci ## Validate Kubernetes manifests

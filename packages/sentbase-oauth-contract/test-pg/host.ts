@@ -16,7 +16,6 @@ import type {
   GrantV1,
   HostFixtureV1,
   HostRoutes,
-  KekProviderOrVariant,
   KekVariant,
   OAuthStoresSubjectV1,
   RecoveredKeys,
@@ -46,6 +45,12 @@ export interface ModelFixtureOptions {
   epoch: string;
   policy: { refreshTtlSeconds: number; authCodeTtlSeconds: number; jwksPropagationSeconds: number };
   logs?: string[];
+  /**
+   * The kill matrix's seam (§8): a mutant decorates every subject this fixture boots, so a
+   * deliberately wrong library can be run through the real suite. Omitted by every other caller,
+   * which is what keeps the model itself unmutated.
+   */
+  mutate?: (subject: OAuthStoresSubjectV1) => OAuthStoresSubjectV1;
 }
 
 export interface ModelFixture extends HostFixtureV1 {
@@ -118,17 +123,14 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
 
   await createHostSchema(adminSql);
 
-  const providerOf = (value: KekProviderOrVariant | undefined): InstrumentedKekProviderV1 | null => {
-    if (value === undefined) return kek.provider;
-    if (typeof value === "string") return kek.variant(value as KekVariant);
-    return value;
-  };
-
   const boot = async (opts: {
     schema: string;
-    kek?: KekProviderOrVariant;
+    kek?: KekVariant;
   }): Promise<Result<OAuthStoresSubjectV1, "kek_unavailable" | "kek_refused" | "schema_ahead">> => {
-    const provider = providerOf(opts.kek);
+    const variant = opts.kek ?? "active";
+    if (variant === "missing") return { ok: false, error: { v: 1, code: "kek_unavailable" } };
+    if (variant === "empty" || variant === "known-fallback") return { ok: false, error: { v: 1, code: "kek_refused" } };
+    const provider = kek.variant(variant);
     if (provider === null) return { ok: false, error: { v: 1, code: "kek_unavailable" } };
     try {
       // A boot reads the version marker first: a database ahead of the library is refused, not
@@ -155,7 +157,8 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
       logs,
     });
     open.push(subject);
-    return { ok: true, value: subject };
+    const handed = options.mutate === undefined ? subject : options.mutate(subject);
+    return { ok: true, value: handed };
   };
 
   const withAdmin = async <T>(work: () => Promise<T>): Promise<T> => {

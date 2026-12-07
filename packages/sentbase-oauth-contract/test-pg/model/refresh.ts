@@ -10,9 +10,14 @@
  * decrement it cannot hide.
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { GrantV1, MembershipFactV1, MembershipKey, RefreshIssue, Result, Tx } from "../../src/ports/index.js";
 import { ok, refuse, type ModelClient } from "./session.js";
+
+/** Refresh tokens are hashed before touching SQL or storage so `c10.sql`/`c10.rows` stay clean. */
+export function tokenDigest(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
 
 export interface RefreshStore {
   createFamily(tx: Tx, grant: GrantV1): Promise<Result<RefreshIssue, "consent_required" | "membership_inactive">>;
@@ -70,7 +75,7 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
 
   const insertLeaf = async (client: ModelClient, leaf: RefreshIssue): Promise<void> => {
     await client.query(`INSERT INTO "${REFRESH_TOKENS}" (token, family_id, expires_at) VALUES ($1, $2, $3)`, [
-      leaf.token,
+      tokenDigest(leaf.token),
       leaf.familyId,
       leaf.expiresAt,
     ]);
@@ -119,8 +124,9 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
 
     async rotate(tx, q) {
       const client = options.query(tx);
+      const hashed = tokenDigest(q.token);
       const leaves = (await client.query(`SELECT token, family_id, consumed_at, expires_at FROM "${REFRESH_TOKENS}" WHERE token = $1`, [
-        q.token,
+        hashed,
       ])) as unknown as LeafRow[];
       const leaf = leaves[0];
       if (leaf === undefined) return refuse("invalid_grant");
@@ -133,7 +139,7 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
       if (family === undefined) return refuse("invalid_grant");
       const consumed = (await client.query(
         `SELECT consumed_at FROM "${REFRESH_TOKENS}" WHERE token = $1`,
-        [q.token],
+        [hashed],
       )) as unknown as Array<{ consumed_at: Date | null }>;
       const consumedAt = consumed[0]?.consumed_at ?? null;
       if (consumedAt !== null) {
@@ -174,7 +180,7 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
       }
       const claimed = (await client.query(
         `UPDATE "${REFRESH_TOKENS}" SET consumed_at = $2 WHERE token = $1 AND consumed_at IS NULL RETURNING token`,
-        [q.token, options.now()],
+        [hashed, options.now()],
       )) as unknown as Array<{ token: string }>;
       if (claimed.length !== 1) {
         await client.query(`UPDATE "${FAMILIES}" SET status = 'revoked' WHERE family_id = $1`, [family.family_id]);
