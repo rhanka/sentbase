@@ -50,7 +50,11 @@ describe("npm sbom", () => {
     // Wrong integrity: the overlay is ignored and the package fails closed.
     expect(byName.get("stale")).toMatchObject({ expression: null });
     expect(byName.has("absent")).toBe(false);
-    expect(byName.get("@scope/pkg")).toMatchObject({ expression: "Apache-2.0", integrity: "sha512-scope==" });
+    expect(byName.get("@scope/pkg")).toMatchObject({
+      purl: "pkg:npm/%40scope/pkg@6.0.0",
+      expression: "Apache-2.0",
+      integrity: "sha512-scope==",
+    });
     // The root entry and workspace packages are first-party: npmComponents ignores them.
     expect(byName.has("root")).toBe(false);
     expect(byName.has("first-party")).toBe(false);

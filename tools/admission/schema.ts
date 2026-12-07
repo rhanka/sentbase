@@ -285,13 +285,16 @@ export function validateDecision(
   } else if (options.trackEvents && !options.trackEvents.has(raw.trackEvent)) {
     problems.push("trackEvent");
   }
-  for (const field of ["decidedAt", "expires"] as const) {
+  for (const [field, kind] of [
+    ["decidedAt", "instant"],
+    ["expires", "date"],
+  ] as const) {
     if (typeof raw[field] !== "string") {
       problems.push(field);
       continue;
     }
     try {
-      utcDay(raw[field] as string);
+      utcDay(raw[field] as string, kind);
     } catch {
       problems.push(field);
     }

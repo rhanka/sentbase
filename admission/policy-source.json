@@ -29,5 +29,9 @@
     "Zlib": ["Zlib"],
     "CDLA-Permissive-2.0": ["CDLA-Permissive-2.0"],
     "note": "MIT-0, 0BSD and the two BSD ids are the builder's reading of 'MIT' and 'BSD'. Anything outside this list (BSD-4-Clause, Unicode-3.0, BlueOak-1.0.0, Unlicense) is not allowed until D-A is amended."
+  },
+  "dep5AliasesSource": {
+    "url": "https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/",
+    "note": "Debian copyright-format 1.0 specification defining short-name licence text identities (Expat -> MIT, GPL-2+ -> GPL-2.0-or-later, etc.)."
   }
 }
