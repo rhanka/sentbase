@@ -356,12 +356,13 @@ export function nearestCoveringDecision(
   policy: Policy,
   digest: string | null,
   digestSubject?: Subject,
+  options: { trackEvents?: ReadonlySet<string> | null } = {},
 ): string | null {
   const subject: Subject =
     digestSubject ?? { kind: "dockerfile", ref, digest, scope: "release", reasons };
   let earliest: string | null = null;
   for (const decision of decisions) {
-    if (!decisionCovers(decision, subject, nowDay, policy)) continue;
+    if (!decisionCovers(decision, subject, nowDay, policy, options)) continue;
     if (earliest === null || utcDay(decision.expires) < utcDay(earliest)) earliest = decision.expires;
   }
   return earliest;

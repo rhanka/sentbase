@@ -10,8 +10,10 @@ import { allArtifactPins, type ArtifactPin } from "./pins.js";
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
 import { artifactEvidenceMatchesPin, buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
+  loadDecisions,
   validateArtifactEvidence,
   validateComponents,
+  validateDecision,
   validateImageEvidence,
   validatePolicy,
   validateSbom,
@@ -60,6 +62,8 @@ export interface CheckInput {
   artifacts: Map<string, unknown>;
   artifactPins?: ArtifactPin[];
   decisions: unknown[];
+  /** Verbatim Track event ids loaded from `.track/events.jsonl` (§4 condition 6). */
+  trackEvents?: ReadonlySet<string> | null;
   nowDay: number;
   inputSha256: { npm: string; cargo: string };
   committedInputSha256: { npm: string; cargo: string };
@@ -149,38 +153,6 @@ function jsonEquals(left: unknown, right: unknown): boolean {
   return stableJson(left) === stableJson(right);
 }
 
-const DECISION_ID = /^EX-\d{8}-\d{2}$/;
-const COVERABLE_CLASSES = new Set([
-  "closure-unverified",
-  "copyleft",
-  "licence-unknown",
-  "licence-not-allowed",
-  "network-copyleft",
-  "python-present",
-  "source-available",
-]);
-
-/** Schema problems of one decision; empty when it is well formed. */
-function decisionProblems(decision: unknown): string[] {
-  if (!decision || typeof decision !== "object") return ["object"];
-  const value = decision as Record<string, unknown>;
-  const problems: string[] = [];
-  if (typeof value.id !== "string" || !DECISION_ID.test(value.id)) problems.push("id");
-  for (const field of ["decidedBy", "via", "verbatim", "trackEvent"] as const) {
-    if (typeof value[field] !== "string" || (value[field] as string).trim() === "") problems.push(field);
-  }
-  for (const field of ["decidedAt", "expires"] as const) {
-    try {
-      utcDay(String(value[field]));
-    } catch {
-      problems.push(field);
-    }
-  }
-  if (!Array.isArray(value.subjects)) problems.push("subjects");
-  if (!Array.isArray(value.covers) || value.covers.some((cls) => !COVERABLE_CLASSES.has(String(cls)))) problems.push("covers");
-  return problems;
-}
-
 /** Every rule of §5.3 over the in-memory register. Pure: the caller loads the files. */
 export function checkRegister(input: CheckInput): CheckReport {
   const drift: string[] = [...(input.schemaDrift ?? [])];
@@ -196,7 +168,7 @@ export function checkRegister(input: CheckInput): CheckReport {
       drift.push(`invalid-decision:${raw.__invalid.replace(/\.json$/, "")}`);
       continue;
     }
-    const problems = decisionProblems(raw);
+    const problems = validateDecision(raw, { trackEvents: input.trackEvents });
     if (raw && typeof raw === "object" && typeof raw.__filename === "string" && raw.__filename !== `${String(raw.id ?? "")}.json`) {
       drift.push(`invalid-decision-filename:${raw.__filename}:${String(raw.id ?? "unknown")}`);
       continue;
@@ -213,7 +185,9 @@ export function checkRegister(input: CheckInput): CheckReport {
   }
 
   // 4. verdicts.json and REPORT.md recomputed in memory and byte-compared.
-  const rows = evaluateSubjects(input.subjects, input.policy, validDecisions, input.nowDay);
+  const rows = evaluateSubjects(input.subjects, input.policy, validDecisions, input.nowDay, {
+    trackEvents: input.trackEvents,
+  });
   const expectedVerdicts = renderVerdicts(input.policy, rows);
   if (!input.verdictsText) {
     drift.push("verdicts.json is missing");
@@ -405,22 +379,9 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     }
   }
 
-  const decisions: unknown[] = [];
-  const decisionsDir = join(admission, "decisions");
-  if (existsSync(decisionsDir)) {
-    for (const file of listDir(decisionsDir)) {
-      if (!/^EX-\d{8}-\d{2}\.json$/.test(file)) {
-        decisions.push({ __invalid: file });
-        continue;
-      }
-      try {
-        const parsed = readJson<Record<string, unknown>>(join(decisionsDir, file));
-        decisions.push({ ...parsed, __filename: file });
-      } catch {
-        decisions.push({ __invalid: file });
-      }
-    }
-  }
+  const loadedDecisions = loadDecisions(root);
+  const decisions = loadedDecisions.entries;
+  const trackEvents = loadedDecisions.trackEvents;
 
   const withReasons = subjects;
 
@@ -444,6 +405,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     artifacts,
     artifactPins,
     decisions,
+    trackEvents,
     nowDay,
     inputSha256: { npm: npmInput, cargo: cargoInputSha256(root) },
     committedInputSha256: {
@@ -458,7 +420,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   };
 
   const report = checkRegister(input);
-  const rows = evaluateSubjects(withReasons, policy, decisions as never, nowDay);
+  const rows = evaluateSubjects(withReasons, policy, loadedDecisions.valid, nowDay, { trackEvents });
   let status: Record<string, unknown> | null = null;
   if (report.exitCode === EXIT_OK) {
     // The receipt refuses a lapsed exception, so the earliest expiry is computed here, not left null.
@@ -466,7 +428,9 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     for (const row of rows) {
       expiries.set(
         row.ref,
-        nearestCoveringDecision(decisions as never, row.ref, row.reasons, nowDay, policy, row.digest),
+        nearestCoveringDecision(loadedDecisions.valid, row.ref, row.reasons, nowDay, policy, row.digest, undefined, {
+          trackEvents,
+        }),
       );
     }
     status = {

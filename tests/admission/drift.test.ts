@@ -259,6 +259,49 @@ describe("decision validation", () => {
     expect(report.warnings.join(" ")).toContain("EX-20261201-01");
   });
 
+  it("rejects subjects: [null] and unknown trackEvent without crashing", () => {
+    const withNullSubject = checkRegister({
+      ...fixtures(),
+      decisions: [
+        {
+          id: "EX-20261201-01",
+          decidedBy: "owner",
+          decidedAt: "2026-12-01T10:00:00Z",
+          via: "review",
+          verbatim: "ok",
+          subjects: [null],
+          covers: ["closure-unverified"],
+          restrictScope: null,
+          expires: "2027-02-01",
+          trackEvent: "evt-1",
+        },
+      ],
+    } as never);
+    expect(withNullSubject.exitCode).not.toBe(0);
+    expect([...withNullSubject.drift, ...withNullSubject.failures].join(" ")).toContain("subjects");
+
+    const unknownTrack = checkRegister({
+      ...fixtures(),
+      trackEvents: new Set(["01M8N3822F67N7BJQ1FMNMVRZ6"]),
+      decisions: [
+        {
+          id: "EX-20261201-01",
+          decidedBy: "owner",
+          decidedAt: "2026-12-01T10:00:00Z",
+          via: "review",
+          verbatim: "ok",
+          subjects: [{ ref: subject.ref, digest: subject.digest!, reasonsSha256: "a".repeat(64) }],
+          covers: ["closure-unverified"],
+          restrictScope: null,
+          expires: "2027-02-01",
+          trackEvent: "not-in-track",
+        },
+      ],
+    } as never);
+    expect(unknownTrack.exitCode).not.toBe(0);
+    expect([...unknownTrack.drift, ...unknownTrack.failures].join(" ")).toContain("trackEvent");
+  });
+
   it("returns false from decisionCovers on invalid id, empty provenance or bad dates without throwing", () => {
     const blocked: Subject = {
       kind: "image",
