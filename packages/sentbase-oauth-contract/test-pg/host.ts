@@ -104,7 +104,11 @@ function treeSha(): string {
 
 export async function modelFixture(options: ModelFixtureOptions): Promise<ModelFixture> {
   const logs = options.logs ?? [];
-  const pool = new Pool({ connectionString: options.connectionString, max: 8 });
+  // The race checks hold one transaction per racer, and they prepare each round while those
+  // transactions are in flight: a pool sized to `racers` alone makes the round's own setup queue
+  // behind the race it is preparing. The headroom is what keeps a race check measuring contention
+  // on a row rather than a wait for a connection.
+  const pool = new Pool({ connectionString: options.connectionString, max: 24 });
   const adminPool = new Pool({ connectionString: options.connectionString, max: 4 });
   const instrumented = instrumentSql(pool);
   const adminSql: SqlPort = adminPool;
@@ -181,10 +185,14 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
         if (!kek.serves(ref)) return { ok: false as const, error: { v: 1 as const, code: "kek_unavailable" as const } };
         try {
           const aad = envelopeAad(String(row.kid), String(row.alg), row.public_jwk as Record<string, string>);
+          // The data key is unwrapped first because it authenticates the envelope: a row whose
+          // `aad` was swapped opens under neither member (`c5.aad`). What `recover` returns is the
+          // *unwrapped* private key — a caller with the key ref recovers the same bytes the signer
+          // used, which is the whole point of `c6.independent-recovery` and of the drill's `d3`.
           await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_dek as Buffer), aad);
           recovered.push({
             kid: String(row.kid),
-            privateKeyPkcs8: new Uint8Array(row.wrapped_key as Buffer),
+            privateKeyPkcs8: await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_key as Buffer), aad),
           });
         } catch {
           return { ok: false as const, error: { v: 1 as const, code: "envelope_invalid" as const } };
@@ -265,7 +273,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
   };
 }
 
-const MIGRATION_HEAD_VERSION = 4;
+const MIGRATION_HEAD_VERSION = 5;
 
 /** The access-token lifetime and accepted skew the model declares to the suite (C4, C5). */
 const ACCESS_TOKEN_TTL_SECONDS = 900;
