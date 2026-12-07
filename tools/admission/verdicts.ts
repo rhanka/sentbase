@@ -167,6 +167,8 @@ export interface Subject {
   evidence?: Evidence;
   base?: { kind: string; ref: string | null };
   firstParty?: boolean;
+  /** True for the `node` stage of `tools/Dockerfile.pins` (rule 8). */
+  nodeStage?: boolean;
 }
 
 export interface DecisionSubject {
@@ -506,6 +508,102 @@ export interface EvaluateOptions {
   forbiddenDigests?: ReadonlySet<string>;
   /** Evidence of every pin, keyed by digest, for matched-layers base detection. */
   evidenceByDigest?: Map<string, Evidence>;
+  /** Optional `engines.node` constraint from root `package.json` (§3.6 rule 8). */
+  enginesNode?: string | null;
+}
+
+/**
+ * Rule 8 (§3.6): Node major of the `node` pin in `tools/Dockerfile.pins` must be in
+ * `policy.allowedNodeMajors`, cross-checked against `config.env.NODE_VERSION` and `package.json`
+ * `engines.node` when present.
+ */
+export function nodeMajorReasons(
+  subject: Subject,
+  policy: Policy,
+  options: { enginesNode?: string | null } = {},
+): string[] {
+  if (subject.kind !== "image") return [];
+  const { repository, tag } = splitRef(subject.ref);
+  const isNodePin = subject.nodeStage === true || repository === "node" || repository === "docker.io/library/node";
+  if (!isNodePin) return [];
+  const tagMatch = /^(\d+)/.exec(tag ?? "");
+  if (!tagMatch) return ["node-major-not-allowed"];
+  const tagMajor = Number(tagMatch[1]);
+  if (!policy.allowedNodeMajors.includes(tagMajor)) return ["node-major-not-allowed"];
+
+  const envVersion = subject.evidence?.config?.env?.NODE_VERSION;
+  if (typeof envVersion === "string" && envVersion.trim().length > 0) {
+    const envMatch = /^v?(\d+)/.exec(envVersion.trim());
+    if (!envMatch) return ["node-major-not-allowed"];
+    const envMajor = Number(envMatch[1]);
+    if (envMajor !== tagMajor || !policy.allowedNodeMajors.includes(envMajor)) {
+      return ["node-major-not-allowed"];
+    }
+  }
+
+  if (typeof options.enginesNode === "string" && options.enginesNode.trim().length > 0) {
+    const matches = [...options.enginesNode.matchAll(/(>=|<=|>|<|\^|~|=)?\s*v?(\d+)(?:\.\d+)*/g)];
+    if (matches.length === 0) return ["node-major-not-allowed"];
+    for (const m of matches) {
+      const op = m[1] ?? "=";
+      const major = Number(m[2]);
+      if (op === "<") {
+        if (!(tagMajor < major)) return ["node-major-not-allowed"];
+      } else if (op === "<=") {
+        if (!(tagMajor <= major)) return ["node-major-not-allowed"];
+      } else if (!policy.allowedNodeMajors.includes(major)) {
+        return ["node-major-not-allowed"];
+      }
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Computes `base` for every image subject with evidence (§3.3, §3.4):
+ * `matched-layers` (longest leading `diffIds` match against another image digest) ->
+ * `declared` (`org.opencontainers.image.base.name` label) ->
+ * `os-release` (`ID[:VERSION_ID]`) -> `unknown`.
+ */
+export function detectImageBases(subjects: Subject[]): Subject[] {
+  const candidates = subjects
+    .filter((s) => s.kind === "image" && s.digest !== null && (s.evidence?.config?.diffIds?.length ?? 0) > 0)
+    .map((s) => ({
+      ref: s.ref,
+      digest: s.digest!,
+      diffIds: s.evidence!.config!.diffIds,
+    }))
+    .sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
+
+  return subjects.map((subject) => {
+    if (subject.kind !== "image" || !subject.evidence || subject.base !== undefined) return subject;
+    const myDiffIds = subject.evidence.config?.diffIds ?? [];
+    let best: { ref: string; length: number } | null = null;
+    if (myDiffIds.length > 0) {
+      for (const candidate of candidates) {
+        if (candidate.digest === subject.digest) continue;
+        if (candidate.diffIds.length > myDiffIds.length) continue;
+        const matches = candidate.diffIds.every((id, idx) => myDiffIds[idx] === id);
+        if (!matches) continue;
+        if (best === null || candidate.diffIds.length > best.length) {
+          best = { ref: candidate.ref, length: candidate.diffIds.length };
+        }
+      }
+    }
+    if (best !== null) return { ...subject, base: { kind: "matched-layers", ref: best.ref } };
+
+    const declared = subject.evidence.config?.labels?.["org.opencontainers.image.base.name"]?.trim();
+    if (declared) return { ...subject, base: { kind: "declared", ref: declared } };
+
+    const osId = subject.evidence.osRelease?.id?.trim();
+    if (osId) {
+      const ver = subject.evidence.osRelease?.versionId?.trim();
+      return { ...subject, base: { kind: "os-release", ref: ver ? `${osId}:${ver}` : osId } };
+    }
+
+    return { ...subject, base: { kind: "unknown", ref: null } };
+  });
 }
 
 /**
@@ -549,6 +647,7 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
   const reasons: string[] = [];
   reasons.push(...licenceReasons(evidence.packages ?? [], policy, subject.firstParty ?? false));
   reasons.push(...operandReasons(subject, policy, { forbiddenDigests: options.forbiddenDigests }));
+  reasons.push(...nodeMajorReasons(subject, policy, { enginesNode: options.enginesNode }));
 
   // Rule 3: Python in every scope. The scope only decides whether `blocked` gates.
   if (pythonPresent(evidence)) reasons.push("python-present");
@@ -758,9 +857,19 @@ export function renderReport(rows: Row[]): string {
     const inScope = rows.filter((row) => row.scope === scope);
     if (inScope.length === 0) continue;
     lines.push(`## ${scope}`, "");
-    lines.push("| Subject | Digest | Verdict | Reasons |", "|---|---|---|---|");
+    lines.push("| Subject | Digest | Base | Python | Verdict | Reasons |", "|---|---|---|---|---|---|");
     for (const row of inScope) {
-      lines.push(`| \`${row.ref}\` | ${row.digest === null ? "" : `\`${row.digest.slice(0, 19)}…\``} | ${row.verdict} | ${row.reasons.join("<br>")} |`);
+      const base = row.base ? (row.base.ref ? `${row.base.kind}:${row.base.ref}` : row.base.kind) : "";
+      const python = row.reasons.includes("python-present")
+        ? "yes"
+        : row.kind === "image"
+          ? row.reasons.includes("no-evidence")
+            ? "unknown"
+            : "no"
+          : "";
+      lines.push(
+        `| \`${row.ref}\` | ${row.digest === null ? "" : `\`${row.digest.slice(0, 19)}…\``} | ${base} | ${python} | ${row.verdict} | ${row.reasons.join("<br>")} |`,
+      );
     }
     lines.push("");
   }
