@@ -56,6 +56,8 @@ export interface Inventory {
 export interface InventoryOptions {
   requiredBinaries: string[];
   serverBinary: string;
+  /** Additional operand server binary templates when scanning across multiple operands. */
+  serverBinaries?: string[];
   inventoryBinaries: string[];
   /** `policy.commonLicenceFamilies`: maps a `/usr/share/common-licenses/<name>` reference to a family. */
   commonLicenceFamilies?: Record<string, string>;
@@ -218,9 +220,19 @@ export async function buildImageInventory(
   const index: Record<string, IndexEntry> = {};
   const required = options.requiredBinaries ?? [];
   const inventoryNames = options.inventoryBinaries ?? [];
-  const serverDeclared = options.serverBinary ?? null;
+  const serverDeclaredList = [
+    ...new Set([
+      ...(options.serverBinaries ?? []),
+      ...(options.serverBinary ? [options.serverBinary] : []),
+    ]),
+  ];
   const wantedNames = new Set<string>(
-    [...required.map((path) => posix.basename(path)), ...inventoryNames, "postgres"],
+    [
+      ...required.map((path) => posix.basename(path)),
+      ...serverDeclaredList.map((path) => posix.basename(path)),
+      ...inventoryNames,
+      "postgres",
+    ],
   );
   const bodies = new Map<string, string>();
   const hashes = new Map<string, string>();
@@ -259,7 +271,7 @@ export async function buildImageInventory(
       // must never slip past operand checks.
       const name = posix.basename(entry.path);
       const executable = (entry.mode & 0o111) !== 0 && entry.size > 0;
-      const needsHash = isRegular && (wantedNames.has(name) || entry.path === serverDeclared || executable);
+      const needsHash = isRegular && (wantedNames.has(name) || serverDeclaredList.includes(entry.path) || executable);
       return { head: needsHead, buffer: wantsBuffer, hash: needsHash };
     },
     data(chunk: { kind: "head" | "buffer" | "hash"; bytes?: Buffer; text?: string; hex?: string }) {
@@ -300,8 +312,8 @@ export async function buildImageInventory(
 
   const resolved: Record<string, string | null> = {};
   const binaries: Record<string, BinaryFact | undefined> = {};
-  const serverPath = serverDeclared ? expand(serverDeclared) : null;
-  for (const path of [...required.map((raw) => expand(raw)), ...(serverPath ? [serverPath] : [])]) {
+  const serverPaths = serverDeclaredList.map((raw) => expand(raw));
+  for (const path of [...new Set([...required.map((raw) => expand(raw)), ...serverPaths])]) {
     const target = resolvePath(index, path);
     resolved[path] = target;
     if (!target) continue;
@@ -360,7 +372,7 @@ export async function buildImageInventory(
         ? {
             name: serverPackage.name,
             version: serverPackage.version,
-            ownsServer: serverPath !== null && serverOwns.includes(serverPath),
+            ownsServer: serverPaths.some((path) => serverOwns.includes(path)),
           }
         : null,
       clientPackage: clientPackage

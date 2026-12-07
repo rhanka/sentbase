@@ -1,4 +1,6 @@
+import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { scanImage } from "../../tools/admission/scan.js";
 import { licenceReasons, operandReasons, subjectReasons, type Evidence, type Policy } from "../../tools/admission/verdicts.js";
 
 // A cross review found rule 2 inverted: `evidence.binaries` only tracks the PostgreSQL operands, so
@@ -109,5 +111,77 @@ describe("first-party licences", () => {
       POLICY,
     );
     expect(subject).toEqual(["first-party-not-mit:pkg:npm/sentbase-workspace"]);
+  });
+
+  it("accepts a first-party MIT closure entry without emitting first-party-not-mit", () => {
+    const mit = { origin: "spdx", name: "sentbase", version: "0.0.0", licences: ["MIT"], licenceSource: "spdx", families: [] };
+    expect(licenceReasons([mit], POLICY, true)).toEqual([]);
+    const subject = subjectReasons(
+      { kind: "npm", ref: "pkg:npm/sentbase-workspace", digest: null, scope: "release", firstParty: true, evidence: { packages: [mit] } },
+      POLICY,
+    );
+    expect(subject).toEqual([]);
+  });
+
+  it("emits structural first-party-not-mit when a first-party subject has no licence or NOASSERTION", () => {
+    const missing = subjectReasons(
+      { kind: "npm", ref: "pkg:npm/sentbase-workspace", digest: null, scope: "release", firstParty: true, evidence: { packages: [] } },
+      POLICY,
+    );
+    expect(missing).toEqual(["first-party-not-mit:pkg:npm/sentbase-workspace"]);
+    const unasserted = { origin: "spdx", name: "sentbase", version: "0.0.0", licences: ["NOASSERTION"], licenceSource: "spdx", families: [] };
+    expect(licenceReasons([unasserted], POLICY, true)).toEqual(["first-party-not-mit:spdx:sentbase(NOASSERTION)"]);
+  });
+});
+
+function tarBuffer(entries: { name: string; mode?: number; contents?: string }[]): Buffer {
+  const parts = entries.map((e) => {
+    const contents = e.contents ?? "";
+    const h = Buffer.alloc(512);
+    h.write(e.name, 0, 100);
+    h.write((e.mode ?? 0o644).toString(8).padStart(7, "0"), 100);
+    h.write(Buffer.byteLength(contents).toString(8).padStart(11, "0"), 124);
+    h.fill(32, 148, 156);
+    h.write("0", 156);
+    h.write("ustar\0", 257);
+    const sum = h.reduce((a, b) => a + b, 0);
+    h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    return Buffer.concat([h, Buffer.from(contents), Buffer.alloc((512 - (Buffer.byteLength(contents) % 512)) % 512)]);
+  });
+  return Buffer.concat([...parts, Buffer.alloc(1024)]);
+}
+
+describe("scanImage multiple operands", () => {
+  it("unions serverBinary across every operand in policy.operands", async () => {
+    const multiPolicy = {
+      operands: [
+        {
+          repository: "ghcr.io/x/postgresql",
+          requiredBinaries: ["/usr/lib/postgresql/$1/bin/pg_basebackup"],
+          serverBinary: "/usr/lib/postgresql/$1/bin/postgres",
+          inventoryBinaries: ["pg_dump"],
+        },
+        {
+          repository: "ghcr.io/y/alt-pg",
+          requiredBinaries: ["/opt/pg/$1/bin/pg_receivewal"],
+          serverBinary: "/opt/pg/$1/bin/alt-postgres",
+          inventoryBinaries: ["pg_restore"],
+        },
+      ],
+      commonLicenceFamilies: {},
+    };
+    const tar = tarBuffer([
+      { name: "var/lib/dpkg/status", contents: "Package: postgresql-16\nStatus: install ok installed\nVersion: 16.6\n" },
+      { name: "var/lib/dpkg/info/postgresql-16.list", contents: "/opt/pg/16/bin/alt-postgres\n" },
+      { name: "opt/pg/16/bin/alt-postgres", mode: 0o755, contents: "ELF-ALT-SERVER" },
+      { name: "opt/pg/16/bin/pg_receivewal", mode: 0o755, contents: "ELF-ALT-WAL" },
+    ]);
+    const evidence = await scanImage(JSON.stringify([{ RootFS: { Layers: [] }, Config: { Labels: {}, Env: [] } }]), Readable.from([tar]), {
+      policy: multiPolicy,
+      digest: "sha256:" + "1".repeat(64),
+    });
+    expect(evidence.binaries["/opt/pg/16/bin/alt-postgres"]).toMatchObject({ resolved: "/opt/pg/16/bin/alt-postgres" });
+    expect(evidence.binaries["/opt/pg/16/bin/pg_receivewal"]).toMatchObject({ resolved: "/opt/pg/16/bin/pg_receivewal" });
+    expect(evidence.postgres.serverPackage?.ownsServer).toBe(true);
   });
 });
