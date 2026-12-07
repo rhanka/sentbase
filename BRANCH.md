@@ -69,7 +69,7 @@ decisions (`EX-*.json`), and hand over the blocked component list and open quest
   - [x] Commit `admission/evidence/**` in atomic batches of at most 15 files.
 - [x] **Lot 3 — Verdicts, report, and blocked-component handoff**
   - [x] Run `make admission-verdicts` and commit `admission/verdicts.json` and `admission/REPORT.md`.
-  - [ ] Write blocked components and open questions Q1–Q3 to `LOT02B-blocked.md` (out of tree).
-- [ ] **Lot 4 — Verification gates & builder report**
-  - [ ] Run `make lint`, `make vitest` (<= 2 workers), `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, and record `make check-admission-offline`.
-  - [ ] Write `BUILD-LOT02B-report.md` (out of tree).
+  - [x] Write blocked components and open questions Q1–Q3 to `LOT02B-blocked.md` (out of tree).
+- [x] **Lot 4 — Verification gates & builder report**
+  - [x] Run `make lint`, `make vitest` (<= 2 workers), `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, and record `make check-admission-offline`.
+  - [x] Write `BUILD-LOT02B-report.md` (out of tree).
