@@ -10,7 +10,7 @@
 import type { PublicJwk } from "../../ports/index.js";
 import { assert, equal, type CaseDefinition, type CaseRun } from "../support/case-run.js";
 import { fail } from "../support/check-context.js";
-import { captureKeys } from "../support/keys.js";
+import { assertPublicJwksClean, captureKeys } from "../support/keys.js";
 import { rowValues } from "../support/rows.js";
 import { isSupportedAlg, probePayload, verifyJws } from "../support/verify.js";
 
@@ -169,6 +169,7 @@ export const caseC5: CaseDefinition = {
         for (const dataKey of dataKeys) {
           if (dataKey.byteLength >= 16) run.registry.add("data-key", dataKey);
         }
+        assertPublicJwksClean(run, await subject.jwks.listPublic());
 
         const values = await rowValues(run.fixture.adminSql, run.manifest);
         for (const entry of values) {

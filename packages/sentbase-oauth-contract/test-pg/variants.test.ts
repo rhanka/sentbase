@@ -3,6 +3,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { modelFixture, type ModelFixtureOptions } from "./host.js";
 import { runOAuthStoreConformanceV1, type StepId } from "../src/conformance/index.js";
@@ -55,5 +56,47 @@ describe("model variants for review findings", () => {
     });
     const c5 = receipt.cases.find((c) => c.id === "C5")!;
     expect(c5.checks.find((c) => c.id === "c5.activate")?.result).toBe("fail");
+  }, 180_000);
+
+  it("P1-2: fails c5.at-rest with secret-found when listPublic exposes private member d", async () => {
+    const receipt = await runVariant(["C5"], {
+      mutateFixture: (fixture) => {
+        const origBoot = fixture.boot;
+        const origRecover = fixture.recover;
+        fixture.boot = async (opts) => {
+          const res = await origBoot(opts);
+          if (!res.ok) return res;
+          const inner = res.value;
+          return {
+            ok: true,
+            value: {
+              ...inner,
+              jwks: {
+                ...inner.jwks,
+                async listPublic() {
+                  const list = await inner.jwks.listPublic();
+                  const rec = await origRecover({ schema: opts.schema });
+                  if (!rec.ok) return list;
+                  return list.map((entry) => {
+                    const match = rec.value.find((k) => k.kid === entry.kid);
+                    if (!match) return entry;
+                    const priv = createPrivateKey({
+                      key: Buffer.from(match.privateKeyPkcs8),
+                      format: "der",
+                      type: "pkcs8",
+                    }).export({ format: "jwk" }) as Record<string, string>;
+                    return { ...entry, jwk: { ...entry.jwk, d: priv.d! } };
+                  });
+                },
+              },
+            },
+          };
+        };
+      },
+    });
+    const c5 = receipt.cases.find((c) => c.id === "C5")!;
+    const atRest = c5.checks.find((c) => c.id === "c5.at-rest");
+    expect(atRest?.result).toBe("fail");
+    expect(atRest?.code).toBe("secret-found");
   }, 180_000);
 });
