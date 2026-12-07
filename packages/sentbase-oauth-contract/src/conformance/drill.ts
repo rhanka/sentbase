@@ -53,17 +53,18 @@ function digestOf(receipt: Omit<RecoveryDrillReceiptV1, "sha256"> | RecoveryDril
  * rule for the run's `kek` block.
  */
 async function countEnvelopeRefs(drill: RestoredCopyDrillV1): Promise<number> {
-  try {
-    const rows = (
-      await drill.sql.query(
-        `SELECT count(DISTINCT (kek_provider, kek_id, kek_version))::int AS count
-           FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`,
-      )
-    ).rows;
-    return Number(rows[0]?.count ?? 0);
-  } catch {
-    return 0;
+  const columns = drill.manifest.signingKeys.kekRefColumns;
+  if (!Array.isArray(columns) || columns.length === 0) {
+    throw new Error("manifest signingKeys.kekRefColumns must be non-empty");
   }
+  const tuple = columns.map((column) => `"${column}"`).join(", ");
+  const rows = (
+    await drill.sql.query(
+      `SELECT count(DISTINCT (${tuple}))::int AS count
+         FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`,
+    )
+  ).rows;
+  return Number(rows[0]?.count ?? 0);
 }
 
 /**
