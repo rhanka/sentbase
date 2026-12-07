@@ -29,7 +29,16 @@ const SEVERITY: LicenceReasonClass[] = [
 ];
 
 // ids are compared case-insensitively; the deployment rules are upper-case.
-const ID = /^[A-Za-z0-9][A-Za-z0-9.+-]*$/;
+// SPDX `idstring`: letters, digits, `.` and `-`. `+` is the operator that follows the id, and the
+// `DocumentRef-…:LicenseRef-…` form is the only place a colon may appear.
+const ID = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
+const REFERENCE = /^(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+$/;
+// `NONE` and `NOASSERTION` are field values of an SPDX document, never valid ids in an expression.
+const UNASSERTED = /^(NONE|NOASSERTION)$/;
+
+function isIdString(value: string): boolean {
+  return ID.test(value) || REFERENCE.test(value);
+}
 
 interface Token {
   type: "id" | "(" | ")" | "AND" | "OR" | "WITH" | "+" | "/";
@@ -50,13 +59,12 @@ function tokenize(input: string): Token[] {
       index += 1;
       continue;
     }
-    const match = /^[A-Za-z0-9][A-Za-z0-9.+-]*/.exec(input.slice(index));
+    const match = /^(?:DocumentRef-[A-Za-z0-9.-]+:)?[A-Za-z0-9][A-Za-z0-9.-]*/.exec(input.slice(index));
     if (!match) throw new Error(`invalid SPDX expression at ${index}`);
     const value = match[0];
     // Operators are upper-case only: `or` is a licence id, not an operator.
     if (value === "AND" || value === "OR" || value === "WITH") tokens.push({ type: value, value });
-    // An id may carry a trailing `+` as one token (legacy form) or a separate one.
-    else if (!ID.test(value)) throw new Error(`invalid SPDX id ${value}`);
+    else if (!isIdString(value)) throw new Error(`invalid SPDX id ${value}`);
     else tokens.push({ type: "id", value });
     index += value.length;
   }
@@ -96,31 +104,31 @@ class Parser {
     return left;
   }
 
-  // `+` and `WITH` bind tighter than AND/OR and attach to one leaf.
+  // `+` and `WITH` bind tighter than AND/OR and attach to one bare id: `(MIT)+` and `(MIT) WITH x`
+  // are syntax errors.
   private parseTerm(): LicenceNode {
-    let node: LicenceNode;
     const open = this.take("(");
     if (open) {
-      node = this.parseOr();
+      const node = this.parseOr();
       if (!this.take(")")) throw new Error("invalid SPDX expression: unclosed parenthesis");
-    } else {
-      const id = this.take("id");
-      if (!id) throw new Error("invalid SPDX expression: expected a licence id");
-      node = { kind: "leaf", id: id.value, plus: false, exception: null };
+      return node;
     }
-    if (node.kind === "leaf") {
-      if (this.take("+")) node = { ...node, plus: true };
-      if (this.take("WITH")) {
-        const exception = this.take("id");
-        if (!exception) throw new Error("invalid SPDX expression: expected an exception id");
-        node = { ...node, exception: exception.value };
-      }
+    const id = this.take("id");
+    if (!id) throw new Error("invalid SPDX expression: expected a licence id");
+    // `NONE` and `NOASSERTION` are not refused here: the expression parses, and the leaf is what
+    // makes it unusable (`valid: false`), which is a refusal, not a syntax error.
+    let node: LicenceNode = { kind: "leaf", id: id.value, plus: false, exception: null };
+    if (this.take("+")) node = { ...node, plus: true };
+    if (this.take("WITH")) {
+      const exception = this.take("id");
+      if (!exception) throw new Error("invalid SPDX expression: expected an exception id");
+      node = { ...node, exception: exception.value };
     }
     return node;
   }
 }
 
-// Cargo's legacy `A/B` form is read as `A OR B`, and only between two ids.
+// Cargo's legacy `A/B` form is read as `A OR B`, and only between two bare ids.
 function normalizeSlash(tokens: Token[]): Token[] {
   if (!tokens.some((token) => token.type === "/")) return tokens;
   const parts: Token[][] = [[]];
@@ -128,8 +136,13 @@ function normalizeSlash(tokens: Token[]): Token[] {
     if (token.type === "/") parts.push([]);
     else parts.at(-1)!.push(token);
   }
-  const single = (part: Token[]) =>
-    part.length === 1 && part[0]!.type === "id" && !/[+/]$/.test(part[0]!.value);
+  const single = (part: Token[]) => part.length === 1 && part[0]!.type === "id";
+  // `MIT/` and `/MIT` mean "MIT only": the direction is written, the empty side is not an id.
+  if (parts.length === 2 && parts.some((part) => part.length === 0)) {
+    const filled = parts.find((part) => part.length > 0) ?? [];
+    if (!single(filled)) throw new Error("invalid SPDX expression: unsupported slash");
+    return [filled[0]!];
+  }
   if (parts.length !== 2 || !parts.every(single)) throw new Error("invalid SPDX expression: unsupported slash");
   return [parts[0]![0]!, { type: "OR", value: "OR" }, parts[1]![0]!];
 }
@@ -140,17 +153,40 @@ export function parseExpression(input: string): LicenceNode {
   return new Parser(tokens).parse();
 }
 
+type Leaf = Extract<LicenceNode, { kind: "leaf" }>;
+
+function leaves(node: LicenceNode): Leaf[] {
+  if (node.kind === "leaf") return [node];
+  return [...leaves(node.left), ...leaves(node.right)];
+}
+
+function isUnasserted(leaf: Leaf): boolean {
+  return UNASSERTED.test(leaf.id.toUpperCase()) || /^LICENSEREF-/i.test(leaf.id) || /^DOCUMENTREF-/i.test(leaf.id);
+}
+
+/**
+ * True when the leaf is allowed on its own: a bare (`+`, `WITH`, `LicenseRef`) unasserted-free id
+ * of the allow-list. Any other id is false, so an unknown id can never be admitted.
+ */
+function leafAllowed(leaf: Leaf, allowed: Set<string>): boolean {
+  return !leaf.plus && !leaf.exception && !isUnasserted(leaf) && allowed.has(leaf.id.toUpperCase());
+}
+
+/**
+ * A leaf is allowed only as a bare allow-listed id: `+`, `WITH`, `NONE`, `NOASSERTION`,
+ * `LicenseRef-*` and any id outside the allow-list are false. The whole tree is evaluated: no
+ * short-circuit can hide a false leaf.
+ */
 function evaluateNode(node: LicenceNode, allowed: Set<string>): boolean {
-  if (node.kind === "and") return evaluateNode(node.left, allowed) && evaluateNode(node.right, allowed);
-  if (node.kind === "or") return evaluateNode(node.left, allowed) || evaluateNode(node.right, allowed);
-  // A leaf is allowed only as a bare id: `+` and `WITH` are never in the allow-list.
-  if (node.plus || node.exception) return false;
-  return allowed.has(node.id.toUpperCase());
+  if (node.kind === "leaf") return leafAllowed(node, allowed);
+  const left = evaluateNode(node.left, allowed);
+  const right = evaluateNode(node.right, allowed);
+  return node.kind === "and" ? left && right : left || right;
 }
 
 export function evaluateExpression(
   expression: string,
-  policy: { allow: string[] },
+  policy: Partial<LicencePolicy> & { allow: string[] },
 ): { valid: boolean; allowed: boolean } {
   let tree: LicenceNode;
   try {
@@ -159,20 +195,20 @@ export function evaluateExpression(
     return { valid: false, allowed: false };
   }
   const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
+  // An unasserted id anywhere makes the expression unusable: `MIT OR NOASSERTION` says nothing
+  // about the licence of the package, so the result is invalid rather than "MIT applies".
+  if (leaves(tree).some(isUnasserted)) return { valid: false, allowed: false };
+  // An id absent from the SPDX list invalidates the expression whatever the operator: it is a
+  // reading failure, not a licence. A known but refused id (GPL, SSPL, …) stays a valid refusal.
+  const unreadable = leaves(tree).some((leaf) => !isUnasserted(leaf) && !knownId(leaf.id, policy));
+  if (unreadable) return { valid: false, allowed: false };
   return { valid: true, allowed: evaluateNode(tree, allowed) };
 }
 
-type Leaf = Extract<LicenceNode, { kind: "leaf" }>;
-
-function leaves(node: LicenceNode): Leaf[] {
-  if (node.kind === "leaf") return [node];
-  return [...leaves(node.left), ...leaves(node.right)];
-}
-
 // Family membership is the prefix `<FAMILY>-` anchored at the start of the id.
-function familyOf(id: string, policy: LicencePolicy): LicenceReasonClass {
+function familyOf(id: string, policy: Partial<LicencePolicy>): LicenceReasonClass {
   const upper = id.toUpperCase();
-  const has = (families: string[]) =>
+  const has = (families: string[] = []) =>
     families.some((family) => upper === family.toUpperCase() || upper.startsWith(`${family.toUpperCase()}-`));
   if (has(policy.sourceAvailableFamilies)) return "source-available";
   if (has(policy.networkCopyleftFamilies)) return "network-copyleft";
@@ -182,22 +218,59 @@ function familyOf(id: string, policy: LicencePolicy): LicenceReasonClass {
 
 /**
  * Class of the most severe leaf that makes the expression false, or null when it is allowed.
+ * Only the leaves that fail are classified: an allowed leaf carries no refusal.
  * Order: source-available > network-copyleft > copyleft > licence-not-allowed > licence-unknown.
  */
-export function reasonClassFor(expression: string, policy: LicencePolicy): LicenceReasonClass | null {
+export function reasonClassFor(
+  expression: string,
+  policy: Partial<LicencePolicy> & { allow: string[] },
+): LicenceReasonClass | null {
   let tree: LicenceNode;
   try {
     tree = parseExpression(expression);
   } catch {
     return "licence-unknown";
   }
-  if (evaluateNode(tree, new Set(policy.allow.map((id) => id.toUpperCase())))) return null;
+  const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
+  const refused = leaves(tree).filter((leaf) => !leafAllowed(leaf, allowed));
+  if (refused.length === 0) return null;
   const classes = new Set<LicenceReasonClass>();
-  for (const leaf of leaves(tree)) {
-    const upper = leaf.id.toUpperCase();
-    const known = !/^(NONE|NOASSERTION)$/.test(upper) && !upper.startsWith("LICENSEREF-");
-    if (!known) classes.add("licence-unknown");
-    else classes.add(familyOf(leaf.id, policy));
+  for (const leaf of refused) {
+    classes.add(isUnasserted(leaf) || !knownId(leaf.id, policy) ? "licence-unknown" : familyOf(leaf.id, policy));
   }
   return SEVERITY.find((reason) => classes.has(reason)) ?? "licence-unknown";
 }
+
+// A leaf is known when it is an allow-listed SPDX id, a policy family, or any other id of the SPDX
+// licence list. `LicenseRef-*` and ids outside that list are by construction unasserted here.
+function knownId(id: string, policy: Partial<LicencePolicy>): boolean {
+  const upper = id.toUpperCase();
+  if (policy.allow.some((entry) => entry.toUpperCase() === upper)) return true;
+  const families = [
+    ...(policy.copyleftFamilies ?? []),
+    ...(policy.networkCopyleftFamilies ?? []),
+    ...(policy.sourceAvailableFamilies ?? []),
+  ];
+  if (families.some((family) => upper === family.toUpperCase() || upper.startsWith(`${family.toUpperCase()}-`))) {
+    return true;
+  }
+  return KNOWN_SPDX_IDS.has(upper);
+}
+
+// The SPDX 3.2 licence identifiers the register may encounter. A leaf outside this set and outside
+// the policy is an invented id, never a valid licence: it is `licence-unknown`, not "not allowed".
+const KNOWN_SPDX_IDS: ReadonlySet<string> = new Set(
+  [
+    "0BSD", "AFL-1.1", "AFL-1.2", "AFL-2.0", "AFL-2.1", "AFL-3.0", "AGPL-1.0-only", "AGPL-1.0-or-later",
+    "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-1.0", "Apache-1.1", "Apache-2.0", "APSL-2.0", "Artistic-1.0",
+    "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-2-Clause-Patent", "BSD-3-Clause", "BSD-3-Clause-Clear",
+    "BSD-4-Clause", "BSL-1.0", "BUSL-1.1", "bzip2-1.0.6", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0",
+    "CC0-1.0", "CDDL-1.0", "CDDL-1.1", "CDLA-Permissive-2.0", "ClArtistic", "CPL-1.0", "curl", "EPL-1.0", "EPL-2.0",
+    "EUPL-1.1", "EUPL-1.2", "GFDL-1.3-only", "GFDL-1.3-or-later", "GPL-1.0-only", "GPL-1.0-or-later",
+    "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "HPND", "ICU", "IJG", "ISC",
+    "JSON", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only",
+    "LGPL-3.0-or-later", "Libpng", "MIT", "MIT-0", "MPL-1.0", "MPL-1.1", "MPL-2.0", "MS-PL", "NCSA", "OFL-1.1",
+    "OpenSSL", "OSL-3.0", "PostgreSQL", "Python-2.0", "Ruby", "SSPL-1.0", "TCL", "Unicode-3.0", "Unlicense",
+    "UPL-1.0", "Vim", "W3C", "WTFPL", "X11", "Zlib", "ZPL-2.0", "Commons-Clause",
+  ].map((id) => id.toUpperCase()),
+);
