@@ -83,9 +83,9 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
   - [x] Update `Makefile` lab targets under `BR15-EX1`.
   - [x] Implement `tools/recovery-lab/lab.ts` (`up` / `down` with pinned `postgres:16-alpine` and two `versitygw` instances, IAM writer/reader/pruner accounts and bucket policies, primary init).
   - [x] Implement S1–S9, S11–S15 in `tools/recovery-lab/prove.ts` and S10 in `tools/recovery-lab/drill.ts` + unit tests in `tests/recovery-lab/`.
-- [ ] **Lot 6 — Live lab proof, timed drill, and docs**
-  - [ ] Run `make lab-recovery-pin`, `make lab-recovery-up`, `make lab-recovery-prove`, `make lab-recovery-drill SIZE_GB=1`, fix any failures, and run `make lab-recovery-down`.
-  - [ ] Record observed assumptions U1–U5 in `docs/recovery/ASSUMPTIONS.md` and update `docs/recovery/RUNBOOK.md` for stage B.
+- [x] **Lot 6 — Live lab proof, timed drill, and docs**
+  - [x] Run `make lab-recovery-pin`, `make lab-recovery-up`, `make lab-recovery-prove`, `make lab-recovery-drill SIZE_GB=1`, fix any failures, and run `make lab-recovery-down`. Evidence: `R1-summary.json` lists all 14 scenarios (S1–S9, S11–S15) passed with none failed; `R2-drill.json` verdict pass at `SIZE_GB=1` (phase 141821 ms vs 120 min RTO).
+  - [x] Record observed assumptions U1–U5 in `docs/recovery/ASSUMPTIONS.md` and update `docs/recovery/RUNBOOK.md` for stage B. Evidence: `ASSUMPTIONS.md` has a lab-verified U1–U5 section citing scenario ids and receipt fields (U6–U8 plus session-token/versioning remainders stay unverified); `RUNBOOK.md` documents the wired stage-B commands, lab targets, receipt paths, and the 1 GB drill timings.
 - [ ] **Lot N — Final validation**
   - [ ] `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Confirm `make lab-recovery-down` ran and free disk ≥ 50 GB.

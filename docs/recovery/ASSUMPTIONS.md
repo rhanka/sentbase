@@ -25,18 +25,44 @@ was contacted; no command in this file touches a real target.
 | A12 | Default `wal_segment_size` | `16MB`, so 256 segments per 4 GiB log file and 4 segments per log file per timeline directory | `SHOW wal_segment_size` |
 | A13 | `pg_basebackup -U <role>` needs a `REPLICATION` role, not the owner role | A dedicated `CREATE ROLE … LOGIN REPLICATION` works; the archive role is not reused | role creation before the backup |
 
+## Verified by the stage-B lab (lot 6)
+
+Disposable Docker lab: `postgres:16-alpine` and VersityGW at the digests in each receipt's
+`imageDigests` — lab-only images. All 14 functional scenarios pass (S1–S9, S11–S15; `R1-summary.json`,
+`passed` lists all 14, `failed` empty) and the timed drill S10 passes (`R2-drill.json`, `verdict: pass`).
+Receipt copies are read-only in `.h2a/evidence/` (`S1.json`…`S15.json`, `R1-summary.json`, `R2-drill.json`).
+
+| # | Assumption | Result | Evidence |
+|---|---|---|---|
+| U1 | Recovery behaviour: pause at target, `pg_wal_replay_resume()` promotes, "recovery ended before configured recovery target" is restartable, and the source of the last replayed commit for `latest` | Verified. Instant PITR pauses and resumes to promote; a WAL gap refuses with the last restorable instant unless `--allow-earlier` is passed; an archiver outage is recovered by widen-and-retry; `latest` replays to the end; an idle-period target lands on the end-of-WAL path with heartbeat proof | S1 (`targetReached: "instant"`, `replayTimestamp`), S2 (`refusedExit: 3`, `allowEarlierMarkers.m1: "1"`), S3 (`widenedRetry: true`), S4 (`targetReached: "latest"`, `replayTimestamp`), S11 (`targetReached: "end-of-wal"`, `endOfWalEvidence.heartbeat`) |
+| U2 | `s5cmd pipe`, `cat`, `ls --json`, `rm` against VersityGW, including session-token credentials | Verified except session tokens. Encrypted pipe upload plus keyless writer, decrypting `cat` on restore, deep-`cat` corruption detection, and list/replicate round-trip all pass; no scenario sets a session token (see remaining item below) | S5 (`writerEnvHasKey: false`, `restoreExitCode: 0`, `checkResults`), S7 (`walBitFlip.deep: 3`, `partBitFlip.deep: 3`), S15 (`replicatedObjects: 3`, `verifyExitAfterReplicate: 0`) |
+| U3 | VersityGW separate accounts with put/list, get/list and delete rights; versioning or object lock | Verified for account separation: writer-only `doctor` and `init` pass while VersityGW denies `GetObject`/`DeleteObject` to the writer; a conflicting pre-existing object is preserved. Versioning and object lock stay unverified (see below) | S13 (`writerOnlyDoctorExit: 0`, `sizeConflictExit: 1`, `preservedExistingObject: true`) |
+| U4 | A long-lived `psql` session through `exec -i` holds an advisory lock and reports its own end | Verified: a second `archive once` exits 1 while the first `archive run` holds the session lock | S13 (`secondRunnerExit: 1`) |
+| U5 | Whether `pg_last_xact_replay_timestamp()` keeps its value after promotion | Verified as the pause-time source: the tool reads it at the pause, before resume/promote, and stores it in the receipt; it does not rely on the post-promotion value (server-log fallback covers a missing value) | S1 and S4 (`replayTimestamp`), S11 (receipt carries `targetReached: "end-of-wal"` with the heartbeat as extent proof) |
+
+Lab facts learned while fixing the lab, recorded where they belong:
+
+- `s5cmd` has no `--region` flag; `ls --raw` was dropped (`ls` runs as `--json ls`, `--raw` only
+  on single-object `cat`/`rm`). (U2)
+- PostgreSQL rejects a trailing `Z` in `recovery_target_time` at postmaster startup, so UTC is written
+  as `+00:00`. (U1, `restore`)
+- With a WAL gap, recovery stops with "recovery ended before configured recovery target was reached"
+  after `pg_ctl start` already returned; `restore` routes that outcome to the end-of-WAL path (S2). (U1)
+- `pg_switch_wal()` is a no-op on an empty segment; the lab writes before switching and otherwise
+  relies on `archive_timeout`. (S10 drill, S4)
+
 ## Still unverified
 
-These were not exercised here; the design keeps them as explicit unknowns and the builder does not assume
-an answer.
+Provider behaviour stays unverified because the lab runs lab-only images (VersityGW, not OVH/Scaleway):
+versioning and object-lock semantics need the lot 0.2 probe on the real providers (receipt R4).
 
 | # | Item | Why it is open | Where it lands |
 |---|---|---|---|
-| U1 | Recovery behaviour: pause at target, `pg_wal_replay_resume()` promotes, "recovery ended before configured recovery target" is restartable, and the source of the last replayed commit for `latest` | Requires a full restore cycle, which is lot 6 / scenario S1 and S11; the lab must produce it | `restore` (§7), scenarios S1, S3, S11 |
-| U2 | `s5cmd pipe`, `cat`, `ls --json`, `rm` against VersityGW v1.11.0, including session-token credentials | Requires the lab's S3 endpoints, which are lot 7 | `replicate`, `archive`, `verify --deep`; scenarios S5, S15 |
-| U3 | VersityGW separate accounts with put/list, get/list and delete rights; versioning or object lock | Lab-only pin; the design already flags versioning and object lock as a lot 0.2 provider probe | S13, R4 |
-| U4 | A long-lived `psql` session through `exec -i` holds an advisory lock and reports its own end | Requires the session lock path of `archive run`, which is lot 4 | `archive run`, S13 |
-| U5 | Whether `pg_last_xact_replay_timestamp()` keeps its value after promotion | Observable only after a real `latest` restore | `restore` step 5, with the server-log fallback |
+| U2-remainder | Session-token credentials through `s5cmd` (`AWS_SESSION_TOKEN`) | No lab scenario sets a session token; the code forwards it but the lab never exercises it | `replicate`, `archive`, `verify --deep` on a real provider |
+| U3-remainder | Versioning or object lock protecting earlier versions from the writer key | Lab-only VersityGW pin; the design flags this as a lot 0.2 provider probe | R4 |
+| U6 | Whether an API server or load-balancer stream limit interrupts a large `kubectl exec` transfer | Owner question 1(a); needs a real cluster, which this branch never touches | R3 at stage B |
+| U7 | Runner image inventory: which tenant image already carries Node ≥ 22.15.0, `s5cmd` and `kubectl` | An input from lot 0.2's inventory | `doctor` requirement, runbook |
+| U8 | The volume layout of poc-ca tenants (`PGDATA` a subdirectory of the mount, or the mount itself) | Tenant inventory, lot 0.2 | Runbook, both spool layouts of §3.2 |
 | U6 | Whether an API server or load-balancer stream limit interrupts a large `kubectl exec` transfer | Owner question 1(a); needs a real cluster, which this branch never touches | R3 at stage B |
 | U7 | Runner image inventory: which tenant image already carries Node ≥ 22.15.0, `s5cmd` and `kubectl` | An input from lot 0.2's inventory | `doctor` requirement, runbook |
 | U8 | The volume layout of poc-ca tenants (`PGDATA` a subdirectory of the mount, or the mount itself) | Tenant inventory, lot 0.2 | Runbook, both spool layouts of §3.2 |

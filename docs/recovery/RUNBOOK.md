@@ -3,14 +3,15 @@
 Plain PostgreSQL backup and recovery, operated by the tenant. Design: `DESIGN-LOT-1.0.r2` §3–§11; unverified
 and measured assumptions: `docs/recovery/ASSUMPTIONS.md`.
 
-> **Stage A scope (current build — library + offline/control-plane CLI increment):**
-> - **Wired and available in stage A:** `config render`, `keygen`, `doctor`, `init`, `verify` (shallow and
->   `--deep`), `replicate`, `prune`, `receipt check`, and the `@sentropic/sentbase-recovery` TypeScript library.
-> - **Deferred to stage B (fail closed in stage A):** live streaming execution of `archive run`, `archive once`,
->   `backup run`, and `restore`; disposable lab startup (`lab-recovery-up`), scenario suite S1–S15
->   (`lab-recovery-prove`), timed drill S10 (`lab-recovery-drill`), and receipts R1/R2/R3/R4.
-> - Do not attempt live archiving, base backups, or restores with this stage-A binary: the unwired commands
->   refuse with exit 3 until stage B lands the streaming transport and lab proofs.
+> **Stage B scope (current build — live execution + lab proofs, lot 6):**
+> - **Wired and available:** `config render`, `keygen`, `doctor`, `init`, `verify` (shallow and `--deep`),
+>   `replicate`, `prune`, `receipt check`, and the `@sentropic/sentbase-recovery` TypeScript library.
+> - **Wired in stage B:** live streaming execution of `archive run`, `archive once`, `backup run`, and
+>   `restore` (with `--allow-earlier` and the end-of-WAL path, §6); disposable lab startup
+>   (`lab-recovery-up`), scenario suite S1–S15 (`lab-recovery-prove`, receipt R1), timed drill S10
+>   (`lab-recovery-drill`, receipt R2).
+> - Still deferred: restores against a real cluster and real provider data (receipt R3, run by you) and the
+>   provider versioning/object-lock probe (receipt R4, lot 0.2).
 
 Nothing here is run by sentbase, and the tool never touches a cluster on its own: every command below is run
 by the tenant on its own host, against its own primary and its own buckets.
@@ -73,8 +74,9 @@ every object they protect has expired; `restore` accepts several keys through re
 4. `sentbase-recovery doctor --config config.json`. Fix everything it reports before continuing; it also
    prints the spool free space as a number of segments.
 5. `sentbase-recovery init --config config.json`, once, to write the prefix fence.
-6. *(Stage B — unwired in stage A)* Take the first base backup immediately: `sentbase-recovery backup run --config config.json`.
-7. *(Stage B — unwired in stage A)* Start exactly one archiver, `sentbase-recovery archive run`, or install the rendered `CronJob`/`Deployment`.
+6. Take the first base backup immediately: `sentbase-recovery backup run --config config.json`.
+7. Start exactly one archiver, `sentbase-recovery archive run`, or install the rendered `CronJob`/`Deployment`.
+   `archive once` performs a single archiver pass (same checks, lock, and spool handling; exit 0 when clean).
 
 ## 5. Daily operation
 
@@ -82,10 +84,10 @@ every object they protect has expired; `restore` accepts several keys through re
 |---|---|---|---|
 | `verify` | A | every 15 min (scheduled) | clean / warning / not recoverable |
 | `verify --deep --key-env NAME ...` | A | weekly, operator host only | clean / — / any authentication failure |
-| `backup run` | B (refuses in A) | daily | success / — / refused |
+| `backup run` | B | daily | success / — / refused |
 | `prune` then `prune --apply` | A | weekly | plan / — / validation error |
 | `replicate --from offsite --to second` | A | when a target is behind | copied / — / conflict |
-| `restore` (drill) | B (refuses in A) | quarterly, and before every release of this tool | receipt / — / refused |
+| `restore` (drill) | B | quarterly, and before every release of this tool | receipt / — / refused |
 
 Read `verify` in this order: `fence`, `contiguity`, `base-age`, `freshness`. A level 3 on `contiguity` names
 the segment: the gap starts there, and every instant after it is gone.
@@ -93,7 +95,7 @@ the segment: the gap starts there, and every instant after it is gone.
 `verify` without a key proves names, sizes and continuity only. Only the restore drill proves the archive
 replays.
 
-## 6. Restore *(deferred to stage B — refuses live execution in stage A)*
+## 6. Restore
 
 Prepare a **new** running container or pod from the same pinned image with a dormant entrypoint
 (`sleep infinity`) and an empty data volume. Write `target.json`:
@@ -122,10 +124,13 @@ managed block is appended to `postgresql.auto.conf`, and replay starts.
 
 - An instant `T` pauses at the target; the tool records the replay timestamp and resumes, which promotes.
 - `latest` replays to the end of the archive and promotes.
+- A WAL gap before the target refuses with exit 3 and names the last restorable instant; pass
+  `--allow-earlier` to restore before the gap instead (lab scenario S2).
 - If PostgreSQL stops with "recovery ended before configured recovery target was reached", the tool either
-  widens the window once (the expected case after an archiver outage) or replays to the end of the WAL. The
-  latter passes with `targetReached: "end-of-wal"` only when the archive demonstrably extends to `T`;
-  otherwise it is an earlier restore and needs `--allow-earlier`.
+  widens the window once (the expected case after an archiver outage, lab scenario S3) or replays to the end
+  of the WAL. The latter passes with `targetReached: "end-of-wal"` only when the archive demonstrably
+  extends to `T` (heartbeat proof, lab scenario S11); otherwise it is an earlier restore and needs
+  `--allow-earlier`.
 
 Then the write probe and your `checks` run, the managed block is replaced by its permanent part
 (`archive_mode = off`), the staging directory is removed, and the server stops so the volume is ready for
@@ -157,18 +162,33 @@ Put permission alone can overwrite any key in a bucket without versioning. Archi
 requires receipt R4 from lot 0.2, showing your provider protects earlier versions from the writer key.
 Until R4 exists, only synthetic data may be archived.
 
-## 9. Drill *(deferred to stage B — unmeasured in stage A)*
+## 9. Disposable lab and drill
 
-`make lab-recovery-drill SIZE_GB=n` is deferred to stage B and exits 1 with an unmeasured receipt in stage A.
-Once stage B lands the streaming transport and lab harness, it will run a timed restore on a synthetic
-database in the disposable lab and write receipt R2 (per-phase timings, plaintext and ciphertext bytes,
-per-phase MiB/s, and the minimum link rate for the profile RTO). A drill on real data is receipt R3 and is
-run by you in stage B, with the key read from its custody location rather than from the machine that
-generated it.
+Local Docker lab only — never a real cluster. Run in this order:
+
+```
+make lab-recovery-pin              # record the s5cmd release URL and SHA-256
+make lab-recovery-up               # start pinned postgres:16-alpine + two VersityGW instances
+make lab-recovery-prove            # S1–S9, S11–S15, receipt R1
+make lab-recovery-drill SIZE_GB=n  # S10 timed restore on a synthetic database, receipt R2 (default n=1)
+make lab-recovery-down             # destroy containers, network, volumes; always run on exit/failure
+```
+
+Receipts land in `tmp/recovery-lab/receipts/`: one file per scenario (`S1.json`…`S15.json`) plus
+`R1-summary.json` (suite pass/fail) and `R2-drill.json` (the drill receipt: per-phase timings, plaintext
+and ciphertext bytes, per-phase MiB/s, and the profile RTO thresholds).
+
+Measured drill (`SIZE_GB=1`, `R2-drill.json`, `verdict: pass`): phase total `totals.phaseMs` 141821 ms,
+of which replay `timings.replay` 47412 ms and checks `timings.checks` 90265 ms — far under the
+`thresholds.rtoMinutes` 120 min RTO. 1048576 rows restored; minimum link 1.8 Mbps (`S10.json`).
+
+A drill on real data is receipt R3 and is run by you, with the key read from its custody location rather
+than from the machine that generated it.
 
 ## 10. What this runbook does not cover
 
 - Where the restore runner runs when the private key must reach it (design §12, question 1).
 - Provider-side protection and versioning semantics: lot 0.2, receipt R4.
 - VersityGW versioning or object lock: `unverified`, a lot 0.2 probe on real providers.
-- The value of the RPO in your own environment: it is measured by scenario S4, not asserted.
+- The value of the RPO in your own environment: it is measured by scenario S4, not asserted (lab S4
+  measured 7.27 s against the 15 min limit).
