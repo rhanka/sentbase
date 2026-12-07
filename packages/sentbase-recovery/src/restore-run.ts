@@ -1,7 +1,7 @@
 import { zstdDecompressSync } from "node:zlib";
 import { decrypt } from "./sbenc.js";
 import { parseRecord, baseKey, requiredBytes, sha256, PART_BYTES } from "./backup.js";
-import { formatSegment, parseSegment } from "./analysis.js";
+import { contiguity, formatSegment, parseSegment } from "./analysis.js";
 import { walWindowsToStage, historyFileFor, type SegmentObject } from "./restore.js";
 import type { BaseBackupRecord, PartRecord } from "./verify.js";
 
@@ -88,7 +88,8 @@ export async function stageWal(input: {
   const walPrefix = `${input.prefix}wal/${timelineHex}/`;
   const startSeg = BigInt(input.record.startSeg);
   const stopSeg = BigInt(input.record.stopSeg);
-  const listing = (await input.source.ls(walPrefix))
+  const rawListing = await input.source.ls(walPrefix);
+  const listing = rawListing
     .map((entry) => ({ rel: entry.key.slice(walPrefix.length), lastModified: entry.lastModified }))
     .filter((entry) => SEGMENT_REL.test(entry.rel))
     .map((entry) => ({ name: entry.rel.slice(0, 24), lastModified: entry.lastModified }));
@@ -113,43 +114,63 @@ export async function stageWal(input: {
       if (parsed.index <= stopSeg) chosen.add(entry.name);
     }
   }
-  const present = new Set<bigint>();
+
+  // Timeline > 1 requires its history file before staging any WAL segments (design §3.6, §7 step 3).
+  const historyName = historyFileFor(input.record.timeline);
+  const historyKey = historyName === null ? null : `${walPrefix}${historyName}.zst.sbenc`;
+  if (historyKey !== null && !rawListing.some((entry) => entry.key === historyKey)) {
+    throw new RestoreError([
+      `timeline ${input.record.timeline} requires ${historyKey}, which is absent from the archive`,
+    ]);
+  }
+
+  // Prove full contiguity from startSeg through the highest chosen segment (and never below stopSeg)
+  // before downloading any segment body.
+  let highestChosen = stopSeg;
   for (const name of chosen) {
     const parsed = parseSegment(name, input.record.walSegmentSize);
-    if (parsed && parsed.index >= startSeg && parsed.index <= stopSeg) present.add(parsed.index);
-  }
-  for (let index = startSeg; index <= stopSeg; index++) {
-    if (!present.has(index)) {
-      throw new RestoreError([`base backup ${input.record.backupId} has no WAL segment for index ${index}`]);
+    if (parsed && parsed.timeline === input.record.timeline && parsed.index > highestChosen) {
+      highestChosen = parsed.index;
     }
   }
+  const chain = contiguity({
+    names: [...chosen],
+    timeline: input.record.timeline,
+    walSegmentSize: input.record.walSegmentSize,
+    from: startSeg,
+    through: highestChosen,
+  });
+  if (!chain.complete || chain.lastSegment === null || chain.lastSegment < stopSeg) {
+    const firstMissing = chain.missing[0] ?? startSeg;
+    throw new RestoreError([
+      `base backup ${input.record.backupId} has no WAL segment for index ${firstMissing}`,
+    ]);
+  }
+
   const segments: StagedSegment[] = [];
   for (const name of listing.map((entry) => entry.name).filter(inBase).sort()) {
     if (!chosen.has(name)) continue;
     const key = `${walPrefix}${name}.zst.sbenc`;
-    segments.push({
-      name,
-      plaintext: open(
-        await input.source.get(key),
-        key,
-        input.privateKeys,
-        input.mode,
-        input.record.walSegmentSize,
-      ),
-    });
-  }
-  const historyName = historyFileFor(input.record.timeline);
-  let history: StagedSegment | null = null;
-  if (historyName !== null) {
-    // `planArchive` uploads the history file inside the timeline directory, so the key carries `${timelineHex}/`.
-    const key = `${walPrefix}${historyName}.zst.sbenc`;
-    const found = (await input.source.ls(walPrefix)).some((entry) => entry.key === key);
-    if (found) {
-      history = {
-        name: historyName,
-        plaintext: open(await input.source.get(key), key, input.privateKeys, input.mode, HISTORY_MAX_BYTES),
-      };
+    const plaintext = open(
+      await input.source.get(key),
+      key,
+      input.privateKeys,
+      input.mode,
+      input.record.walSegmentSize,
+    );
+    if (plaintext.length !== input.record.walSegmentSize) {
+      throw new RestoreError([
+        `${key} decompressed to ${plaintext.length} bytes, expected walSegmentSize ${input.record.walSegmentSize}`,
+      ]);
     }
+    segments.push({ name, plaintext });
+  }
+  let history: StagedSegment | null = null;
+  if (historyName !== null && historyKey !== null) {
+    history = {
+      name: historyName,
+      plaintext: open(await input.source.get(historyKey), historyKey, input.privateKeys, input.mode, HISTORY_MAX_BYTES),
+    };
   }
   return { segments, history, listing };
 }
