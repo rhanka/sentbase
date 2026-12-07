@@ -36,7 +36,7 @@ export interface ModelSubject extends OAuthStoresSubjectV1 {
 }
 
 export function modelSubject(options: ModelSubjectOptions): ModelSubject {
-  const session = modelSession({ sql: options.sql, logs: options.logs, schema: options.schema });
+  const session = modelSession({ sql: options.sql, schema: options.schema });
   const query = (tx: Tx): ModelClient => session.clientOf(tx);
   const now = options.now;
 

@@ -100,7 +100,8 @@ export const caseC7: CaseDefinition = {
         const late = run.secret("state-key");
         const savedLate = await save(run, subject, late, ttlSec, { ttl: ttlSec });
         assert(savedLate.kind === "value", "state.save", savedLate.kind);
-        run.advance(1);
+        // Saved now, so the second key expires a full TTL from now: advance to its own boundary.
+        run.advance(T(ttlSec));
         const expired = await consume(run, subject, late);
         assert(expired.kind === "value", "consume at T", expired.kind);
         equal(expired.value, null, "expired key returned a payload");
@@ -169,13 +170,21 @@ export const caseC7: CaseDefinition = {
     {
       id: "c7.tenantless",
       async run(run) {
+        // The check needs a principal the other cases have not already given a tenant-wide consent
+        // to, so the only consent that exists on this key is the tenant-less one.
         const subject = await run.boot();
-        const tenantless = consentKey(run, "c-web", "u-ada", null);
+        const key = {
+          clientId: clientOf(run, "c-cli"),
+          principalId: principalOf(run, "u-bob"),
+          tenantId: tenantOf(run, "t-beta"),
+        };
+        await run.fixture.membership.enrol({ principalId: key.principalId, tenantId: key.tenantId });
+        const tenantless = { ...key, tenantId: null };
         await subject.withTransaction(async (tx: Tx) => subject.consent.grant(tx, tenantless, ["tasks.read", "offline_access"]));
         const grant = {
-          clientId: clientOf(run, "c-web"),
-          principalId: principalOf(run, "u-ada"),
-          tenantId: tenantOf(run, "t-alpha"),
+          clientId: key.clientId,
+          principalId: key.principalId,
+          tenantId: key.tenantId,
           scope: "tasks.read offline_access",
         };
         const refused = await call(() => subject.withTransaction(async (tx: Tx) => subject.refresh.createFamily(tx, grant)));
