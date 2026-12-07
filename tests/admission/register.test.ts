@@ -339,10 +339,64 @@ describe("register subjects", () => {
     archived(root);
   });
 
-  it("ignores a workspace manifest that declares no licence", () => {
+  it("blocks a workspace manifest that declares no licence with first-party-not-mit", () => {
     const root = tree({ npmManifest: { name: "sentbase" } });
-    expect(buildRegisterSubjects(root, POLICY).some((subject) => subject.firstParty === true)).toBe(false);
+    const firstParty = buildRegisterSubjects(root, POLICY).find(
+      (subject) => subject.firstParty === true && subject.ref === "pkg:npm/sentbase-workspace",
+    );
+    expect(firstParty).toBeDefined();
+    expect(firstParty!.reasons).toEqual(["first-party-not-mit:pkg:npm/sentbase-workspace"]);
     archived(root);
+  });
+
+  it("enumerates packages/*/package.json and cargo sentbase:firstParty components unconditionally", () => {
+    const root = tree();
+    mkdirSync(join(root, "packages/sentbase-cloudnative"), { recursive: true });
+    writeFileSync(
+      join(root, "packages/sentbase-cloudnative/package.json"),
+      JSON.stringify({ name: "@sentropic/sentbase-cloudnative", version: "0.1.0" }),
+    );
+    writeFileSync(
+      join(root, "admission/sbom/cargo.cdx.json"),
+      stableJson({
+        bomFormat: "CycloneDX",
+        metadata: {
+          component: { name: "sentbase-cargo-closure", type: "application" },
+          properties: [{ name: "sentbase:generator", value: "cargo" }],
+        },
+        specVersion: "1.6",
+        version: 1,
+        components: [
+          {
+            licenses: [{ expression: "Apache-2.0" }],
+            name: "opendb-node",
+            properties: [
+              { name: "sentbase:firstParty", value: "true" },
+              { name: "sentbase:scope", value: "release" },
+            ],
+            purl: "pkg:cargo/opendb-node@0.1.0",
+            type: "library",
+            version: "0.1.0",
+          },
+        ],
+      }),
+    );
+    const subjects = buildRegisterSubjects(root, POLICY);
+    const pkgSub = subjects.find((s) => s.ref.includes("sentbase-cloudnative"));
+    expect(pkgSub).toMatchObject({ kind: "npm", scope: "release", firstParty: true });
+    expect(pkgSub!.reasons).toEqual([`first-party-not-mit:${pkgSub!.ref}`]);
+
+    const cargoFp = subjects.find((s) => s.ref === "pkg:cargo/opendb-node@0.1.0");
+    expect(cargoFp).toMatchObject({ kind: "crate", scope: "release", firstParty: true });
+    expect(cargoFp!.reasons).toEqual(["first-party-not-mit:pkg:cargo/opendb-node@0.1.0"]);
+    archived(root);
+  });
+
+  it("reports a blocked first-party row for @sentropic/sentbase-cloudnative on the committed repo", () => {
+    const subjects = buildRegisterSubjects(process.cwd(), POLICY);
+    const cloudnative = subjects.find((s) => s.ref.includes("sentbase-cloudnative"));
+    expect(cloudnative).toMatchObject({ kind: "npm", scope: "release", firstParty: true });
+    expect(cloudnative!.reasons).toEqual([`first-party-not-mit:${cloudnative!.ref}`]);
   });
 });
 

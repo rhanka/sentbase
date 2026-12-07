@@ -72,13 +72,17 @@ export function sbomSubjects(sbom: Sbom, kind: "npm" | "crate"): Subject[] {
   const subjects: Subject[] = [];
   for (const component of sbom.components ?? []) {
     const scope = component.properties?.find((property) => property.name === "sentbase:scope")?.value ?? "release";
+    const firstParty = component.properties?.some(
+      (property) => property.name === "sentbase:firstParty" && property.value === "true",
+    );
     const expression = component.licenses?.[0]?.expression ?? null;
     subjects.push({
       kind,
       ref: component.purl,
       digest: null,
       scope,
-      evidence: expression === null ? undefined : { packages: [], ledger: expression },
+      ...(firstParty ? { firstParty: true } : {}),
+      evidence: expression === null ? { packages: [] } : { packages: [], ledger: expression },
     });
   }
   return subjects;
@@ -211,18 +215,41 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
   const cargo = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/cargo.cdx.json"), {}), "crate");
   const artifacts = artifactSubjects(admission, artifactPins, ledgerReferences(ledgerOnlyPins));
 
-  // The first-party workspaces: a licence that is not in `firstPartyAllow` is a refusal (§3.5).
+  // The first-party npm manifests (root `package.json` and every `packages/*/package.json`):
+  // enumerated unconditionally; a missing, blank, non-string, or non-MIT licence fails with
+  // structural `first-party-not-mit` (§3.5).
   const firstParty: Subject[] = [];
   const manifest = readJsonIfPresent<{ license?: unknown }>(join(root, "package.json"), {});
-  if (typeof manifest.license === "string" && manifest.license.length > 0) {
-    firstParty.push({
-      kind: "npm",
-      ref: "pkg:npm/sentbase-workspace",
-      digest: null,
-      scope: "release",
-      firstParty: true,
-      evidence: firstPartyFacts(manifest.license),
-    });
+  const rootLicence = typeof manifest.license === "string" && manifest.license.trim().length > 0 ? manifest.license.trim() : null;
+  firstParty.push({
+    kind: "npm",
+    ref: "pkg:npm/sentbase-workspace",
+    digest: null,
+    scope: "release",
+    firstParty: true,
+    evidence: rootLicence ? firstPartyFacts(rootLicence) : { packages: [] },
+  });
+  const packagesDir = join(root, "packages");
+  if (existsSync(packagesDir)) {
+    for (const entry of readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (!entry.isDirectory()) continue;
+      const pkgJsonPath = join(packagesDir, entry.name, "package.json");
+      if (!existsSync(pkgJsonPath)) continue;
+      const pkgManifest = readJsonIfPresent<{ name?: unknown; version?: unknown; license?: unknown }>(pkgJsonPath, {});
+      const rawName = typeof pkgManifest.name === "string" && pkgManifest.name.trim() ? pkgManifest.name.trim() : entry.name;
+      const encodedName = rawName.startsWith("@") ? `%40${rawName.slice(1)}` : rawName;
+      const version = typeof pkgManifest.version === "string" && pkgManifest.version.trim() ? `@${pkgManifest.version.trim()}` : "";
+      const lic =
+        typeof pkgManifest.license === "string" && pkgManifest.license.trim().length > 0 ? pkgManifest.license.trim() : null;
+      firstParty.push({
+        kind: "npm",
+        ref: `pkg:npm/${encodedName}${version}`,
+        digest: null,
+        scope: "release",
+        firstParty: true,
+        evidence: lic ? firstPartyFacts(lic) : { packages: [] },
+      });
+    }
   }
 
   const components: Subject[] = readJsonIfPresent<{ id: string; scope?: string }[]>(join(admission, "components.json"), []).map(

@@ -2201,6 +2201,138 @@
       "hashes": [],
       "licenses": [
         {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-common",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-common@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-consensus",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-consensus@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-node",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-node@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-operator",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-operator@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-sql",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-sql@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "opendb-storage",
+      "properties": [
+        {
+          "name": "sentbase:firstParty",
+          "value": "true"
+        },
+        {
+          "name": "sentbase:scope",
+          "value": "release"
+        }
+      ],
+      "purl": "pkg:cargo/opendb-storage@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [],
+      "licenses": [
+        {
           "expression": "MIT OR Apache-2.0"
         }
       ],
@@ -4508,6 +4640,24 @@
     },
     {
       "ref": "pkg:cargo/once_cell@1.21.4"
+    },
+    {
+      "ref": "pkg:cargo/opendb-common@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/opendb-consensus@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/opendb-node@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/opendb-operator@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/opendb-sql@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/opendb-storage@0.1.0"
     },
     {
       "ref": "pkg:cargo/openraft-macros@0.9.24"
