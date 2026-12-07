@@ -68,8 +68,36 @@ describe("live database facts", () => {
   });
 
   it("reports a database in recovery", async () => {
-    const { transport } = answering({ ...answers, pg_is_in_recovery: "t" });
+    const { transport } = answering({
+      ...answers,
+      pg_is_in_recovery: "t",
+      pg_last_wal_replay_lsn: "0/5000028",
+    });
     expect((await readLiveDatabase(transport, "sentbase_archive")).inRecovery).toBe(true);
+  });
+
+  it("reads the replay LSN on a standby, where the insert LSN raises", async () => {
+    const seen: string[] = [];
+    const execFile: ExecFileImpl = async (_file, args) => {
+      const sql = args[args.length - 1] ?? "";
+      seen.push(sql);
+      if (sql.includes("pg_current_wal_insert_lsn")) {
+        return { stdout: "", stderr: "recovery in progress", code: 1 };
+      }
+      if (sql.includes("pg_last_wal_replay_lsn")) return { stdout: "0/4000100\n", stderr: "", code: 0 };
+      if (sql.includes("pg_is_in_recovery")) return { stdout: "t\n", stderr: "", code: 0 };
+      for (const [marker, value] of Object.entries(answers)) {
+        if (sql.includes(marker)) return { stdout: value, stderr: "", code: 0 };
+      }
+      return { stdout: "", stderr: "unexpected", code: 1 };
+    };
+    const transport = new ExecTransport({ execFile, source });
+    await expect(readLiveDatabase(transport, "sentbase_archive")).resolves.toMatchObject({
+      inRecovery: true,
+      currentInsertLsn: "0/4000100",
+    });
+    // The insert LSN is never read on a standby: it would raise before recovery was even reported.
+    expect(seen.filter((sql) => sql.includes("pg_current_wal_insert_lsn"))).toEqual([]);
   });
 
   it("raises the failing statement instead of carrying an empty value", async () => {
