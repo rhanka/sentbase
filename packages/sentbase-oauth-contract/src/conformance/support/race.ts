@@ -21,6 +21,8 @@ export interface RaceOptions<R, H> {
   openRacer?: (index: number) => Promise<H>;
   /** Per round, before the racers start: the row they will all contend for. */
   prepare?: (round: number) => Promise<void>;
+  /** Per round, after every racer of the round settled: passes round results forward before the next prepare. */
+  afterRound?: (round: number, results: R[]) => Promise<void> | void;
   /** One racer's call. Receives its handle and the round it belongs to. */
   racer: (handle: H, round: number) => Promise<R>;
 }
@@ -41,7 +43,9 @@ export async function runRace<R, H = number>(options: RaceOptions<R, H>): Promis
     if (options.prepare !== undefined) await options.prepare(round);
     // Started, not awaited, one by one: every racer of this round is in flight before any is joined.
     const pending = handles.map(async (handle) => options.racer(handle, round));
-    rounds.push(await Promise.all(pending));
+    const results = await Promise.all(pending);
+    rounds.push(results);
+    if (options.afterRound !== undefined) await options.afterRound(round, results);
   }
   return rounds;
 }

@@ -27,7 +27,7 @@ import {
 } from "./support/check-context.js";
 import type { CaseRun, StepId } from "./support/case-run.js";
 import { catalogDigest } from "./support/catalog.js";
-import { loadFixtures, policyIsWellFormed } from "./support/fixtures.js";
+import { loadFixtures, policyIsWellFormed, type LoadedFixturesV1 } from "./support/fixtures.js";
 import { instrumentSqlBranded } from "./support/instrument-sql.js";
 import { instrumentKekBranded } from "./support/instrument-kek.js";
 import { readLockfile, type LockfileReportV1 } from "./support/lockfile.js";
@@ -301,8 +301,8 @@ interface PreflightResult {
 }
 
 /** §5.1 step 1: everything that must hold before a single case runs. */
-function preflight(fixture: HostFixtureV1, fixtures: { matches: boolean }, locks: LockfileReportV1): PreflightResult {
-  const policy = loadFixtures().policy;
+function preflight(fixture: HostFixtureV1, fixtures: LoadedFixturesV1, locks: LockfileReportV1): PreflightResult {
+  const policy = fixtures.policy;
   if (fixture.v !== 1) return { ok: false, detail: "fixture-v" };
   if (!policyIsWellFormed(policy)) return { ok: false, detail: "policy" };
   const hostPolicyNums = [
@@ -324,7 +324,7 @@ function preflight(fixture: HostFixtureV1, fixtures: { matches: boolean }, locks
   if (locks.unsupportedLockfile) return { ok: false, reason: "unsupported-lockfile", detail: "lockfile" };
   if (!fixture.routes && !fixture.provenance.routesUnavailableReason) return { ok: false, detail: "routes-reason" };
   if (!/^[a-z][a-z0-9_]{0,39}$/.test(fixture.schemaPrefix)) return { ok: false, detail: "schema-prefix" };
-  if (fixture.clock.now().toISOString() !== loadFixtures().vectors.epoch) return { ok: false, detail: "clock-epoch" };
+  if (fixture.clock.now().toISOString() !== fixtures.vectors.epoch) return { ok: false, detail: "clock-epoch" };
   return { ok: true };
 }
 
@@ -470,8 +470,16 @@ export async function runOAuthStoreConformanceV1(
   fixture: HostFixtureV1,
   opts: ConformanceOptionsV1 = {},
 ): Promise<ReceiptV1> {
+  return runWithFixtures(fixture, loadFixtures(), opts);
+}
+
+/** Internal entry point allowing test-pg to exercise alternate frozen policy copies (not re-exported publicly). */
+export async function runWithFixtures(
+  fixture: HostFixtureV1,
+  fixtures: LoadedFixturesV1,
+  opts: ConformanceOptionsV1 = {},
+): Promise<ReceiptV1> {
   const startedAt = new Date();
-  const fixtures = loadFixtures();
   const registry = new SecretRegistry();
   const prepared = prepare(fixture, fixtures.vectors, fixtures.policy, registry);
   const run = prepared.run;

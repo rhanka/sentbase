@@ -39,6 +39,8 @@ export interface RefreshStoreOptions {
   query: (tx: Tx) => ModelClient;
   now: () => Date;
   refreshTtlSeconds: number;
+  /** Concurrent race loser handling (default: `revoke-family`). */
+  c2RaceLoserPolicy?: "revoke-family" | "refuse-only";
   /** The consent of a key, or null; the consent key is exactly the grant's tenant. */
   readConsent: (tx: Tx, key: { clientId: string; principalId: string; tenantId: string }) => Promise<ConsentSnapshot | null>;
   readMembership: (tx: Tx, key: MembershipKey) => Promise<MembershipFactV1>;
@@ -143,9 +145,11 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
       )) as unknown as Array<{ consumed_at: Date | null }>;
       const consumedAt = consumed[0]?.consumed_at ?? null;
       if (consumedAt !== null) {
-        // Reuse of a spent leaf: the whole family goes, whatever the loser policy says about the
-        // winner. A losing racer therefore revokes the family it lost in, which is the strict
-        // reading and the recommended one.
+        // Under `refuse-only`, a concurrent racer that observed the leaf live before losing the
+        // lock is only refused; presenting an already-spent leaf still revokes the family.
+        if (options.c2RaceLoserPolicy === "refuse-only" && leaf.consumed_at === null) {
+          return refuse("invalid_grant");
+        }
         await client.query(`UPDATE "${FAMILIES}" SET status = 'revoked' WHERE family_id = $1`, [family.family_id]);
         await client.query(`UPDATE "${REFRESH_TOKENS}" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`, [
           family.family_id,

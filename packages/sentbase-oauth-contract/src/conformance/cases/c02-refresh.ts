@@ -131,7 +131,7 @@ export const caseC2: CaseDefinition = {
         // round. Under `revoke-family` a round needs a family of its own, so `prepare` mints one.
         const racers = await Promise.all(Array.from({ length: run.policy.racers }, () => run.boot()));
         const leaves: string[] = [];
-        const rounds = await runRace({
+        const rounds = await runRace<Outcome<RefreshIssue>>({
           racers: racers.length,
           rounds: run.policy.raceRounds,
           async prepare(round) {
@@ -140,6 +140,13 @@ export const caseC2: CaseDefinition = {
               leaf = family.token;
             }
             leaves.push(leaf);
+          },
+          afterRound(_round, results) {
+            if (fresh) return;
+            const wins = results.filter((result) => result.kind === "value");
+            if (wins.length === 1) {
+              leaf = (wins[0] as { kind: "value"; value: RefreshIssue }).value.token;
+            }
           },
           racer: async (index, round) => {
             const subject = at(racers, index);
