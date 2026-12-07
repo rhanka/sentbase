@@ -387,10 +387,17 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
 
       const archiver = startBackgroundArchiver(config, env);
       let deletedSeg: string;
+      let targetPreM1: string;
       let targetAfter: string;
       try {
         const b = await runBackup({ config, transport: makeTransport(config), makeS3 });
         if (b.exitCode !== 0) throw new Error(`S2 backup failed: ${b.error}`);
+        // Drain the base's own WAL range first, so every segment upload precedes the pre-M1
+        // instant below and the P1-1 variant window is deterministic.
+        await waitSpoolEmpty();
+        // Instant after the backup drain, before M1's insert: M1's commit follows this target,
+        // while the deleted middle segment lies beyond the staging window.
+        targetPreM1 = (await execPgSql(primary, CLOCK_SQL)).trim();
         await execPgSql(primary, "DROP TABLE IF EXISTS s2_markers; CREATE TABLE s2_markers (tag text primary key)");
         await execPgSql(primary, "INSERT INTO s2_markers(tag) VALUES ('M1')");
         await switchAndWaitSpool();
@@ -457,6 +464,55 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       if (m1 !== "1" || m2 !== "0" || m3 !== "0") {
         throw new Error(`S2 --allow-earlier did not land before the gap: m1=${m1}, m2=${m2}, m3=${m3}`);
       }
+      // A gap-truncated restore never borrows `latest`: the receipt keeps the requested instant,
+      // says `earlier`, and names the first missing segment.
+      if (earlier.receipt!.targetTime !== targetAfter) {
+        throw new Error(`S2 --allow-earlier receipt must preserve the requested target time, got ${earlier.receipt!.targetTime}`);
+      }
+      if (earlier.receipt!.targetReached !== "earlier") {
+        throw new Error(`S2 --allow-earlier receipt targetReached should be "earlier", got ${earlier.receipt!.targetReached}`);
+      }
+      if (earlier.receipt!.allowEarlier !== true || earlier.receipt!.gapSegment !== deletedSeg) {
+        throw new Error(`S2 --allow-earlier receipt must carry allowEarlier with gapSegment ${deletedSeg}`);
+      }
+      const earlierRc = checkReceipt(earlier.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+      if (!earlierRc.pass) throw new Error(`S2 --allow-earlier receipt check failed: ${earlierRc.findings.join("; ")}`);
+
+      // P1-1 variant: the deleted segment is after T, so the restore pauses at T with
+      // targetReached `instant` and no --allow-earlier. M1's commit follows the pre-M1 instant
+      // while the middle segment lies beyond the zero-slack staging window, so contiguity holds.
+      await recreateRestore();
+      const beforeGap = await runRestore({
+        config,
+        targetConfig,
+        targetTime: targetPreM1,
+        allowEarlier: false,
+        privateKeys: [keys.privateKey],
+        targetTransport: makeTargetTransport(config, targetConfig),
+        makeS3,
+        walWindowSlackMs: 0,
+        toolGitSha: sha,
+        imageDigests,
+        synthetic: true,
+      });
+      if (beforeGap.exitCode !== 0 || !beforeGap.receipt) {
+        throw new Error(`S2 before-gap restore failed (${beforeGap.exitCode}): ${beforeGap.error} | ${beforeGap.logTail ?? ""}`);
+      }
+      if (beforeGap.receipt.targetReached !== "instant" || beforeGap.receipt.targetTime !== targetPreM1) {
+        throw new Error(`S2 before-gap restore should pause at T with instant, got ${JSON.stringify(beforeGap.receipt)}`);
+      }
+      if (beforeGap.receipt.allowEarlier !== undefined || beforeGap.receipt.gapSegment !== undefined) {
+        throw new Error(`S2 before-gap receipt must not carry gap-truncation fields`);
+      }
+      const vm1 = beforeGap.checkResults.find((c) => c.name === "m1")?.row;
+      const vm2 = beforeGap.checkResults.find((c) => c.name === "m2")?.row;
+      const vm3 = beforeGap.checkResults.find((c) => c.name === "m3")?.row;
+      if (vm1 !== "0" || vm2 !== "0" || vm3 !== "0") {
+        throw new Error(`S2 before-gap markers mismatch: m1=${vm1}, m2=${vm2}, m3=${vm3}`);
+      }
+      const beforeRc = checkReceipt(beforeGap.receipt, { rtoMinutes: rtoMinutes(config.profile) });
+      if (!beforeRc.pass) throw new Error(`S2 before-gap receipt check failed: ${beforeRc.findings.join("; ")}`);
+
       return {
         pass: true,
         detail: {
@@ -465,6 +521,10 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
           refusedExit: refused.exitCode,
           lastRestorableInstant: refused.lastRestorableInstant,
           allowEarlierMarkers: { m1, m2, m3 },
+          allowEarlierReceipt: { targetReached: earlier.receipt!.targetReached, gapSegment: earlier.receipt!.gapSegment },
+          beforeGapTarget: targetPreM1,
+          beforeGapMarkers: { m1: vm1, m2: vm2, m3: vm3 },
+          beforeGapTargetReached: beforeGap.receipt.targetReached,
         },
       };
     },

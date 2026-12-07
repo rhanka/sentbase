@@ -14,32 +14,62 @@ describe("drill plan", () => {
     expect(() => planDrill(65)).toThrow(/between/);
   });
 
-  it("reports the minimum link rate that would meet the RTO at this size", () => {
+  it("reports the minimum link rate from ciphertext bytes, not planned size", () => {
     const plan = planDrill(1);
     const receipt = drillReceipt({
       plan,
-      timings: { baseDownload: 60_000, extract: 30_000, replay: 10_000, promote: 1_000, checks: 1_000 },
-      plaintextBytes: plan.bytes,
-      ciphertextBytes: plan.bytes,
+      receipt: {
+        timings: { baseDownload: 60_000, extract: 30_000, replay: 10_000, promote: 1_000, checks: 1_000 },
+        rates: { baseDownload: 17.07, extract: 34.14, walFetch: 0, resolve: 0, replay: 0, promote: 0, checks: 0 },
+        totals: { plaintextBytes: plan.bytes, ciphertextBytes: plan.bytes },
+      },
       at: "2026-12-05T10:00:00Z",
     });
     expect(receipt.synthetic).toBe(true);
     expect(receipt.scenario).toBe("S10");
-    // 1 GiB inside a 2 h budget at 70 % usable throughput is a few Mb/s, not zero.
+    // 1 GiB of ciphertext inside a 2 h budget at 70 % usable throughput is a few Mb/s, not zero.
     expect(Number(receipt.minimumLinkMbps)).toBeGreaterThan(0);
-    expect(receipt.rates).toMatchObject({ baseDownloadMiBPerSecond: 17.07 });
+    expect(receipt.minimumLinkMbps).toBe(1.8);
   });
 
-  it("never reports an infinite rate for a phase that moved no byte", () => {
+  it("passes the receipt rates through instead of recomputing them from the plan size", () => {
+    const plan = planDrill(1);
+    const rates = {
+      resolve: 0,
+      baseDownload: 34.13,
+      extract: 35.58,
+      walFetch: 12.5,
+      replay: 0,
+      promote: 0,
+      checks: 0,
+    };
+    const receipt = drillReceipt({
+      plan,
+      receipt: {
+        timings: { baseDownload: 1000, extract: 1000, walFetch: 1000, replay: 1000, promote: 1000, checks: 1000 },
+        rates,
+        totals: { plaintextBytes: plan.bytes, ciphertextBytes: 39_602_281 },
+      },
+      at: "2026-12-05T10:00:00Z",
+    });
+    // No resolveMiBPerSecond/promoteMiBPerSecond fiction: phases that move no bytes report 0.
+    expect(receipt.rates).toEqual(rates);
+    expect(receipt.plaintextBytes).toBe(plan.bytes);
+    expect(receipt.ciphertextBytes).toBe(39_602_281);
+  });
+
+  it("reports a zero link rate when no ciphertext moved", () => {
     const plan = planDrill(1);
     const receipt = drillReceipt({
       plan,
-      timings: { baseDownload: 0, extract: 1 },
-      plaintextBytes: 0,
-      ciphertextBytes: 0,
+      receipt: {
+        timings: { baseDownload: 0, extract: 1 },
+        rates: { baseDownload: 0, extract: 0, walFetch: 0, resolve: 0, replay: 0, promote: 0, checks: 0 },
+        totals: { plaintextBytes: 0, ciphertextBytes: 0 },
+      },
       at: "2026-12-05T10:00:00Z",
     });
-    expect(receipt.rates).toEqual({ baseDownloadMiBPerSecond: 0, extractMiBPerSecond: 1024000 });
+    expect(receipt.minimumLinkMbps).toBe(0);
   });
 });
 

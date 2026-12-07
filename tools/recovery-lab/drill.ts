@@ -58,17 +58,14 @@ export function planDrill(sizeGb: number): DrillPlan {
 
 export function drillReceipt(input: {
   plan: DrillPlan;
-  timings: Record<string, number>;
-  plaintextBytes: number;
-  ciphertextBytes: number;
+  receipt: {
+    timings: Record<string, number>;
+    rates: Record<string, number>;
+    totals: { plaintextBytes: number; ciphertextBytes: number };
+  };
   at: string;
 }): Record<string, unknown> {
-  const { plan } = input;
-  const suffix: Record<string, number> = {};
-  for (const [phase, ms] of Object.entries(input.timings)) {
-    const bytes = phase === "walFetch" ? 0 : plan.bytes;
-    suffix[`${phase}MiBPerSecond`] = ms > 0 ? Number((bytes / 1024 ** 2 / (ms / 1000)).toFixed(2)) : 0;
-  }
+  const { plan, receipt } = input;
   const rtoSeconds = 2 * 60 * 60;
   return {
     scenario: "S10",
@@ -76,12 +73,17 @@ export function drillReceipt(input: {
     at: input.at,
     sizeGb: plan.sizeGb,
     rows: plan.rows,
-    timings: input.timings,
-    rates: suffix,
-    plaintextBytes: input.plaintextBytes,
-    ciphertextBytes: input.ciphertextBytes,
-    // The link rate that would move the base inside the RTO budget, at 70 % usable throughput.
-    minimumLinkMbps: Math.ceil(((plan.bytes * 8) / (rtoSeconds * 0.7) / 1_000_000) * 10) / 10,
+    timings: receipt.timings,
+    // Per-phase rates come from the restore receipt, which measures bytes where they move (base
+    // download and WAL fetch in ciphertext, extract in plaintext tar bytes, 0 elsewhere) instead
+    // of recomputing every phase from the planned database size.
+    rates: receipt.rates,
+    plaintextBytes: receipt.totals.plaintextBytes,
+    ciphertextBytes: receipt.totals.ciphertextBytes,
+    // The link that carries the restore moves ciphertext, not plaintext: size the operator-host
+    // link from total ciphertext bytes inside the RTO budget, at 70 % usable throughput.
+    minimumLinkMbps:
+      Math.ceil(((receipt.totals.ciphertextBytes * 8) / (rtoSeconds * 0.7) / 1_000_000) * 10) / 10,
   };
 }
 
@@ -208,9 +210,7 @@ async function runDrill(sizeGb: number): Promise<void> {
   const summary = {
     ...drillReceipt({
       plan,
-      timings: restoreRes.receipt.timings,
-      plaintextBytes: restoreRes.receipt.totals.plaintextBytes,
-      ciphertextBytes: restoreRes.receipt.totals.ciphertextBytes,
+      receipt: restoreRes.receipt,
       at: new Date().toISOString(),
     }),
     measured: true,
