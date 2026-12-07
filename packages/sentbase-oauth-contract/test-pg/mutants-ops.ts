@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import type { OAuthStoresSubjectV1, Tx } from "../src/ports/index.js";
 import type { Mutant } from "./mutants.js";
-import { HOST_SCHEMA } from "./model/host.js";
+import { HOST_SCHEMA, readMembership } from "./model/host.js";
 import { tokenDigest } from "./model/refresh.js";
 import { ok, refuse } from "./model/session.js";
 
@@ -58,51 +58,82 @@ export function opsMutants(): Mutant[] {
     },
     {
       id: "revoke-outside-rotate-lock-order",
-      defect: "rotate skips locking the family row, racing past an uncommitted revokeFamily",
+      defect: "rotate locks only the leaf row without locking the family row, and revokeFamily updates only the family row",
       target: "c8.revoke-then-refresh",
       coupled: ["c8.race-mix"],
       apply: (subject, ctx): OAuthStoresSubjectV1 => ({
         ...subject,
         refresh: {
           ...subject.refresh,
+          async revokeFamily(tx: Tx, familyId: string) {
+            const client = subject.session.clientOf(tx);
+            // Updates the family row without locking or consuming leaves: outside rotate's lock order.
+            await client.query(`UPDATE "l03_refresh_families" SET status = 'revoked' WHERE family_id = $1`, [familyId]);
+          },
           async rotate(tx: Tx, q) {
             const client = subject.session.clientOf(tx);
             const hashed = tokenDigest(q.token);
-            // Read without `FOR UPDATE` on `l03_refresh_families`: sees committed `active` even
-            // while T1 holds a row lock from `revokeFamily`, and commits a new live leaf.
+            // Serialise concurrent rotates on the leaf row so c2.race stays single-winner, while
+            // reading l03_refresh_families without FOR UPDATE so an uncommitted revokeFamily is
+            // invisible under MVCC.
             const leaves = (await client.query(
-              `SELECT t.token, t.family_id, t.consumed_at, f.client_id, f.scope, f.status, f.expires_at
-                 FROM "l03_refresh_tokens" t
-                 JOIN "l03_refresh_families" f ON f.family_id = t.family_id
-                WHERE t.token = $1`,
+              `SELECT token, family_id, consumed_at, expires_at FROM "l03_refresh_tokens" WHERE token = $1 FOR UPDATE`,
               [hashed],
+            )) as Array<{ token: string; family_id: string; consumed_at: Date | null; expires_at: Date }>;
+            const leaf = leaves[0];
+            if (!leaf) return refuse("invalid_grant");
+            const families = (await client.query(
+              `SELECT family_id, client_id, principal_id, tenant_id, workspace_id, scope, status, expires_at, consent_generation
+                 FROM "l03_refresh_families" WHERE family_id = $1`,
+              [leaf.family_id],
             )) as Array<Record<string, unknown>>;
-            const row = leaves[0];
-            if (!row || row.consumed_at !== null || row.status !== "active" || row.client_id !== q.clientId) {
-              return subject.refresh.rotate(tx, q);
+            const family = families[0];
+            if (!family) return refuse("invalid_grant");
+            if (leaf.consumed_at !== null) {
+              await client.query(`UPDATE "l03_refresh_families" SET status = 'revoked' WHERE family_id = $1`, [
+                String(family.family_id),
+              ]);
+              await client.query(
+                `UPDATE "l03_refresh_tokens" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`,
+                [String(family.family_id), ctx.now()],
+              );
+              return refuse("invalid_grant");
             }
-            if ((row.expires_at as Date).getTime() <= ctx.now().getTime()) return refuse("invalid_grant");
-            // Only bypass the family lock when another backend already holds a lock on this family row.
-            const locked = (await ctx.adminSql.query(
-              `SELECT 1 FROM pg_locks l
-                 JOIN pg_class c ON c.oid = l.relation
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = $1 AND c.relname = 'l03_refresh_families' AND l.mode = 'RowExclusiveLock'`,
-              [ctx.schema],
-            )).rows.length > 0;
-            if (!locked) return subject.refresh.rotate(tx, q);
-            // Insert the successor leaf without taking the family lock or waiting on the old leaf's
-            // row lock: T1 commits `revoked` while T2 commits a new live leaf (MVCC anomaly).
+            if (family.status !== "active") return refuse("invalid_grant");
+            if (family.client_id !== q.clientId) return refuse("invalid_grant");
+            if ((family.expires_at as Date).getTime() <= ctx.now().getTime()) return refuse("invalid_grant");
+            const consent = await subject.consent.read(tx, {
+              clientId: String(family.client_id),
+              principalId: String(family.principal_id),
+              tenantId: String(family.tenant_id),
+            });
+            if (!consent || consent.generation !== String(family.consent_generation)) return refuse("invalid_grant");
+            const fact = await readMembership((text, values) => client.query(text, values), {
+              principalId: String(family.principal_id),
+              tenantId: String(family.tenant_id),
+              ...(family.workspace_id === null ? {} : { workspaceId: String(family.workspace_id) }),
+            });
+            if (!fact.accountActive || fact.membership !== "approved") {
+              await client.query(`UPDATE "l03_refresh_families" SET status = 'revoked' WHERE family_id = $1`, [
+                String(family.family_id),
+              ]);
+              await client.query(
+                `UPDATE "l03_refresh_tokens" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`,
+                [String(family.family_id), ctx.now()],
+              );
+              return refuse("invalid_grant");
+            }
+            await client.query(`UPDATE "l03_refresh_tokens" SET consumed_at = $2 WHERE token = $1`, [hashed, ctx.now()]);
             const next = randomBytes(32).toString("base64url");
             await client.query(
               `INSERT INTO "l03_refresh_tokens" (token, family_id, expires_at) VALUES ($1, $2, $3)`,
-              [tokenDigest(next), String(row.family_id), row.expires_at as Date],
+              [tokenDigest(next), String(family.family_id), family.expires_at as Date],
             );
             return ok({
-              familyId: String(row.family_id),
+              familyId: String(family.family_id),
               token: next,
-              scope: String(row.scope),
-              expiresAt: row.expires_at as Date,
+              scope: String(family.scope),
+              expiresAt: family.expires_at as Date,
             });
           },
         },
