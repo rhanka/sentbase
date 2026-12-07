@@ -461,7 +461,7 @@ describe("image inventory: evidence shape", () => {
       platform: "linux/amd64",
       config: { diffIds: ["sha256:1"] },
       upstreamSbom: { present: false, sha256: null, packageCount: 0, applicationPackageCount: 0 },
-      scanner: { version: 1 },
+      scanner: { version: 2 },
     });
     expect(JSON.stringify(evidence)).not.toMatch(/timestamp|scannedAt|now/);
   });

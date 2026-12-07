@@ -30,12 +30,16 @@ export interface PackageFact {
   families: string[];
 }
 
+export const SCANNER_VERSION = 2;
+
 export interface Inventory {
   index: Record<string, IndexEntry>;
   /** Declared paths, and the regular file each one resolves to (through links) or null. */
   binaries: Record<string, BinaryFact | undefined>;
   resolved: Record<string, string | null>;
   inventoryBinaries: Record<string, string[]>;
+  /** Regular executable files not owned by any dpkg `.list` or apk database entry. */
+  unpackagedExecutables: string[];
   bodies: Map<string, string>;
   postgres: {
     major: number | null;
@@ -208,8 +212,24 @@ function parseStatus(body: string, origin: "dpkg" | "apk"): DbPackage[] {
   return packages;
 }
 
+function parseApkOwnedFiles(body: string): string[] {
+  const owned: string[] = [];
+  for (const stanza of body.split(/\r?\n\r?\n/)) {
+    let dir = "";
+    for (const line of stanza.split(/\r?\n/)) {
+      if (line.startsWith("F:")) dir = line.slice(2).replace(/^\/+|\/+$/g, "");
+      else if (line.startsWith("R:")) {
+        const name = line.slice(2).trim();
+        if (name) owned.push(dir ? `/${dir}/${name}` : `/${name}`);
+      }
+    }
+  }
+  return owned;
+}
+
 const DPKG_STATUS = "/var/lib/dpkg/status";
 const DPKG_STATUS_D = /^\/var\/lib\/dpkg\/status\.d\/([^/]+)$/;
+const DPKG_INFO_LIST = /^\/var\/lib\/dpkg\/info\/[^/]+\.list$/;
 const APK_DATABASES = ["/lib/apk/db/installed", "/usr/lib/apk/db/installed"];
 const COPYRIGHT = /^\/usr\/share\/doc\/([^/]+)\/copyright$/;
 // The licence texts a copyright may be, or point at.
@@ -269,7 +289,7 @@ export async function buildImageInventory(
           entry.path === "/usr/lib/os-release" ||
           APK_DATABASES.includes(entry.path) ||
           DPKG_STATUS_D.test(entry.path) ||
-          /^\/var\/lib\/dpkg\/info\/postgresql-.*\.list$/.test(entry.path) ||
+          DPKG_INFO_LIST.test(entry.path) ||
           COPYRIGHT.test(entry.path) ||
           LICENCE_FILES.test(entry.path));
       const needsHead = isRegular && (entry.mode & 0o111) !== 0 && entry.size > 0;
@@ -367,11 +387,38 @@ export async function buildImageInventory(
 
   const packages = packageFacts(dpkgPackages, apkPackages, bodies, index, options.commonLicenceFamilies ?? {});
 
+  // Every path owned by a dpkg `.list` file or apk database stanza (plus its resolved target, to
+  // handle `/bin -> /usr/bin` merges without hiding copied application binaries).
+  const ownedPaths = new Set<string>();
+  const addOwned = (raw: string) => {
+    const normalized = raw.startsWith("/") ? posix.normalize(raw) : `/${posix.normalize(raw)}`;
+    ownedPaths.add(normalized);
+    const resolvedOwned = resolvePath(index, normalized);
+    if (resolvedOwned) ownedPaths.add(resolvedOwned);
+  };
+  for (const [path, body] of bodies) {
+    if (DPKG_INFO_LIST.test(path)) {
+      for (const line of body.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) addOwned(trimmed);
+      }
+    } else if (APK_DATABASES.includes(path)) {
+      for (const owned of parseApkOwnedFiles(body)) addOwned(owned);
+    }
+  }
+  const unpackagedExecutables = Object.keys(index)
+    .filter((path) => {
+      const entry = index[path]!;
+      return entry.type === "file" && entry.size > 0 && (parseInt(entry.mode, 8) & 0o111) !== 0 && !ownedPaths.has(path);
+    })
+    .sort();
+
   return {
     index,
     binaries,
     resolved,
     inventoryBinaries,
+    unpackagedExecutables,
     bodies,
     postgres: {
       major,
@@ -494,11 +541,12 @@ export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
     shell: shells(inventory.index),
     binaries: inventory.binaries,
     inventoryBinaries: inventory.inventoryBinaries,
+    unpackagedExecutables: inventory.unpackagedExecutables,
     postgres: inventory.postgres,
     packages: inventory.packages,
     upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
     fileBytes: Object.values(inventory.index).reduce((total, entry) => total + entry.size, 0),
-    scanner: { version: 1 },
+    scanner: { version: SCANNER_VERSION },
   };
 }
 

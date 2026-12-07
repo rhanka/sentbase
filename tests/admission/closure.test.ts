@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { scanImage } from "../../tools/admission/scan.js";
+import { parseUpstreamSbom, scanImage } from "../../tools/admission/scan.js";
 import { licenceReasons, operandReasons, subjectReasons, type Evidence, type Policy } from "../../tools/admission/verdicts.js";
 
 // A cross review found rule 2 inverted: `evidence.binaries` only tracks the PostgreSQL operands, so
@@ -43,36 +44,115 @@ const image = (evidence: Evidence, ref = "ghcr.io/x/base:1"): Parameters<typeof 
 });
 
 describe("rule 2: closure", () => {
-  it("accepts an image whose package database enumerates every package", () => {
+  it("accepts an image whose package database owns every executable", () => {
     const reasons = subjectReasons(
       image({
         packages: [{ origin: "apk", name: "busybox", version: "1.36.1", licences: ["MIT"], licenceSource: "apk-L", families: [] }],
+        unpackagedExecutables: [],
       }),
       POLICY,
     );
     expect(reasons).not.toContain("closure-unverified");
   });
 
+  it("emits closure-unverified when an image has a complete dpkg database plus one unpackaged executable", async () => {
+    const tar = tarBuffer([
+      { name: "var/lib/dpkg/status", contents: "Package: base-files\nStatus: install ok installed\nVersion: 12\n" },
+      { name: "var/lib/dpkg/info/base-files.list", contents: "/bin/sh\n" },
+      { name: "usr/share/doc/base-files/copyright", contents: "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nFiles: *\nLicense: MIT\n" },
+      { name: "bin/sh", mode: 0o755, contents: "ELF-SH" },
+      { name: "manager", mode: 0o755, contents: "ELF-GO-BINARY" },
+    ]);
+    const ev = await scanImage(JSON.stringify([{ RootFS: { Layers: [] }, Config: { Labels: {}, Env: [] } }]), Readable.from([tar]), {
+      policy: POLICY,
+      digest: "sha256:" + "1".repeat(64),
+    });
+    expect(ev.unpackagedExecutables).toEqual(["/manager"]);
+    expect(ev.scanner.version).toBe(2);
+    const reasons = subjectReasons(image(ev), POLICY);
+    expect(reasons).toContain("closure-unverified");
+  });
+
   it("refuses an image with no package database, whatever binaries it lists", () => {
-    const withBinaries = subjectReasons(image({ binaries: { "/bin/x": binary } }), POLICY);
+    const withBinaries = subjectReasons(image({ binaries: { "/bin/x": binary }, unpackagedExecutables: [] }), POLICY);
     expect(withBinaries).toContain("closure-unverified");
     expect(subjectReasons(image({}), POLICY)).toContain("closure-unverified");
   });
 
-  it("accepts an image whose package database enumerates its closure, without an operand", () => {
+  it("refuses a bare upstreamSbom count when no spdx packages are present in evidence.packages", () => {
     const reasons = subjectReasons(
-      image({ packages: [{ origin: "apk", name: "busybox", version: "1.36.1", licences: ["MIT"], licenceSource: "apk-L", families: [] }] }),
+      image({ upstreamSbom: { present: true, sha256: "a".repeat(64), predicateType: "https://spdx.dev/Document", packageCount: 3, applicationPackageCount: 3 } }),
       POLICY,
     );
-    expect(reasons).not.toContain("closure-unverified");
+    expect(reasons).toContain("closure-unverified");
   });
 
-  it("accepts a verified upstream SBOM when the package database is empty", () => {
+  it("refuses an OS-only upstream SBOM (applicationPackageCount === 0) when unpackaged executables exist", () => {
+    const platformDigest = "sha256:" + "2".repeat(64);
+    const statement = JSON.stringify({
+      _type: "https://in-toto.io/Statement/v0.1",
+      subject: [{ name: "img", digest: { sha256: "2".repeat(64) } }],
+      predicateType: "https://spdx.dev/Document",
+      predicate: {
+        packages: [
+          {
+            name: "libc6",
+            versionInfo: "2.36",
+            licenseConcluded: "MIT",
+            externalRefs: [{ referenceType: "purl", referenceLocator: "pkg:deb/debian/libc6@2.36" }],
+          },
+        ],
+      },
+    });
+    const parsed = parseUpstreamSbom(statement, platformDigest);
+    expect(parsed.upstreamSbom.present).toBe(true);
+    expect(parsed.upstreamSbom.applicationPackageCount).toBe(0);
     const reasons = subjectReasons(
-      image({ upstreamSbom: { present: true, applicationPackageCount: 3 } as never }),
+      image({ packages: parsed.packages, upstreamSbom: parsed.upstreamSbom, unpackagedExecutables: ["/manager"] }),
+      POLICY,
+    );
+    expect(reasons).toContain("closure-unverified");
+  });
+
+  it("lifts closure for a verified upstream SPDX SBOM with application packages and evaluates their licences", () => {
+    const platformDigest = "sha256:" + "3".repeat(64);
+    const statement = JSON.stringify({
+      _type: "https://in-toto.io/Statement/v0.1",
+      subject: [{ name: "img", digest: { sha256: "3".repeat(64) } }],
+      predicateType: "https://spdx.dev/Document",
+      predicate: {
+        packages: [
+          {
+            name: "github.com/example/app",
+            versionInfo: "1.0.0",
+            licenseConcluded: "MIT",
+            externalRefs: [{ referenceType: "purl", referenceLocator: "pkg:golang/github.com/example/app@1.0.0" }],
+          },
+          {
+            name: "github.com/example/gpl-dep",
+            versionInfo: "2.0.0",
+            licenseConcluded: "NOASSERTION",
+            licenseDeclared: "GPL-3.0-only",
+            externalRefs: [{ referenceType: "purl", referenceLocator: "pkg:golang/github.com/example/gpl-dep@2.0.0" }],
+          },
+        ],
+      },
+    });
+    const parsed = parseUpstreamSbom(statement, platformDigest);
+    expect(parsed.upstreamSbom.present).toBe(true);
+    expect(parsed.upstreamSbom.sha256).toBe(createHash("sha256").update(statement).digest("hex"));
+    expect(parsed.upstreamSbom.applicationPackageCount).toBe(2);
+    const reasons = subjectReasons(
+      image({ packages: parsed.packages, upstreamSbom: parsed.upstreamSbom, unpackagedExecutables: ["/manager"] }),
       POLICY,
     );
     expect(reasons).not.toContain("closure-unverified");
+    expect(reasons).toContain("copyleft:spdx:github.com/example/gpl-dep(GPL-3.0-only)");
+
+    // Wrong subject digest must be rejected fail-closed.
+    const wrongSubject = parseUpstreamSbom(statement, "sha256:" + "9".repeat(64));
+    expect(wrongSubject.upstreamSbom.present).toBe(false);
+    expect(wrongSubject.packages).toEqual([]);
   });
 });
 

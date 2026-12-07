@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import type { Readable } from "node:stream";
 import { join } from "node:path";
 import { ADMISSION, hexOf, readJson, sha256, stableJson } from "./common.js";
-import { buildImageInventory, inventoryEvidence } from "./image-inventory.js";
+import { buildImageInventory, inventoryEvidence, SCANNER_VERSION, type PackageFact } from "./image-inventory.js";
 
 interface PolicyOperand {
   repository: string;
@@ -102,6 +102,156 @@ export function resolvePlatformManifestDigest(indexJson: string, pinnedDigest: s
   return pinnedDigest;
 }
 
+const APPLICATION_PURL = /^pkg:(?:golang|cargo|npm|maven|generic)\//i;
+
+export interface UpstreamSbomFact {
+  present: boolean;
+  sha256: string | null;
+  predicateType: string | null;
+  packageCount: number;
+  applicationPackageCount: number;
+}
+
+const EMPTY_UPSTREAM_SBOM: UpstreamSbomFact = {
+  present: false,
+  sha256: null,
+  predicateType: null,
+  packageCount: 0,
+  applicationPackageCount: 0,
+};
+
+function cleanSpdxLicence(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  if (upper === "NOASSERTION" || upper === "NONE") return null;
+  return trimmed;
+}
+
+/**
+ * Finds the attestation manifest digest attached to `platformManifestDigest` inside an OCI image
+ * index (`vnd.docker.reference.type = "attestation-manifest"`), or null when absent.
+ */
+export function findAttestationManifestDigest(indexJson: string, platformManifestDigest: string): string | null {
+  if (!indexJson.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(indexJson);
+  } catch {
+    return null;
+  }
+  const manifests = (parsed as { manifests?: unknown })?.manifests;
+  if (!Array.isArray(manifests)) return null;
+  for (const item of manifests) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as { digest?: unknown; annotations?: Record<string, unknown> };
+    if (
+      entry.annotations?.["vnd.docker.reference.type"] === "attestation-manifest" &&
+      entry.annotations?.["vnd.docker.reference.digest"] === platformManifestDigest &&
+      typeof entry.digest === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(entry.digest)
+    ) {
+      return entry.digest;
+    }
+  }
+  return null;
+}
+
+/**
+ * Verifies an in-toto SPDX SBOM attestation statement against `platformManifestDigest` and extracts
+ * its packages for evaluation (§5.2). Fails closed (returns `present: false`) on any mismatch.
+ */
+export function parseUpstreamSbom(
+  statementJson: string,
+  platformManifestDigest: string,
+  indexJson = "",
+): { upstreamSbom: UpstreamSbomFact; packages: PackageFact[] } {
+  if (!statementJson.trim()) return { upstreamSbom: { ...EMPTY_UPSTREAM_SBOM }, packages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(statementJson);
+  } catch {
+    return { upstreamSbom: { ...EMPTY_UPSTREAM_SBOM }, packages: [] };
+  }
+  if (!parsed || typeof parsed !== "object") return { upstreamSbom: { ...EMPTY_UPSTREAM_SBOM }, packages: [] };
+  const stmt = parsed as {
+    subject?: unknown;
+    predicateType?: unknown;
+    predicate?: { packages?: unknown };
+    [platform: string]: unknown;
+  };
+  let predicateType: string | null = null;
+  let rawPackages: unknown[] | null = null;
+
+  if (typeof stmt.predicateType === "string" && stmt.predicateType.startsWith("https://spdx.dev/Document")) {
+    const expectedHex = hexOf(platformManifestDigest);
+    const subjects = Array.isArray(stmt.subject) ? stmt.subject : [];
+    const matchesSubject = subjects.some((item) => {
+      if (!item || typeof item !== "object") return false;
+      const digest = (item as { digest?: Record<string, unknown> }).digest;
+      return typeof digest?.sha256 === "string" && digest.sha256.toLowerCase() === expectedHex;
+    });
+    if (!matchesSubject) return { upstreamSbom: { ...EMPTY_UPSTREAM_SBOM }, packages: [] };
+    predicateType = stmt.predicateType;
+    rawPackages = Array.isArray(stmt.predicate?.packages) ? stmt.predicate!.packages : [];
+  } else {
+    // Support `docker buildx imagetools inspect --format '{{json .SBOM}}'` output only when the
+    // raw OCI index explicitly binds an attestation-manifest to `platformManifestDigest`.
+    const platformEntry = stmt["linux/amd64"] as { SPDX?: { packages?: unknown } } | undefined;
+    if (
+      platformEntry?.SPDX &&
+      Array.isArray(platformEntry.SPDX.packages) &&
+      findAttestationManifestDigest(indexJson, platformManifestDigest) !== null
+    ) {
+      predicateType = "https://spdx.dev/Document";
+      rawPackages = platformEntry.SPDX.packages;
+    }
+  }
+  if (!predicateType || !rawPackages) return { upstreamSbom: { ...EMPTY_UPSTREAM_SBOM }, packages: [] };
+
+  const packages: PackageFact[] = [];
+  let applicationPackageCount = 0;
+  for (const item of rawPackages) {
+    if (!item || typeof item !== "object") continue;
+    const pkg = item as {
+      name?: unknown;
+      versionInfo?: unknown;
+      licenseConcluded?: unknown;
+      licenseDeclared?: unknown;
+      externalRefs?: unknown;
+    };
+    if (typeof pkg.name !== "string" || !pkg.name) continue;
+    const licence = cleanSpdxLicence(pkg.licenseConcluded) ?? cleanSpdxLicence(pkg.licenseDeclared);
+    packages.push({
+      origin: "spdx",
+      name: pkg.name,
+      version: typeof pkg.versionInfo === "string" ? pkg.versionInfo : "",
+      licences: licence ? [licence] : [],
+      licenceSource: licence ? "spdx" : "none",
+      families: [],
+    });
+    const refs = Array.isArray(pkg.externalRefs) ? pkg.externalRefs : [];
+    const isApp = refs.some((ref) => {
+      if (!ref || typeof ref !== "object") return false;
+      const r = ref as { referenceType?: unknown; referenceLocator?: unknown };
+      return r.referenceType === "purl" && typeof r.referenceLocator === "string" && APPLICATION_PURL.test(r.referenceLocator);
+    });
+    if (isApp) applicationPackageCount += 1;
+  }
+  packages.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return {
+    upstreamSbom: {
+      present: true,
+      sha256: sha256(statementJson),
+      predicateType,
+      packageCount: packages.length,
+      applicationPackageCount,
+    },
+    packages,
+  };
+}
+
 /** Verifies downloaded artifact bytes against the pinned sha256 and builds the artifact evidence. */
 export function scanArtifact(
   bytes: Buffer,
@@ -118,7 +268,7 @@ export function scanArtifact(
     byteLength: bytes.length,
     kind: options.kind,
     referencedImages: options.kind === "k8s-manifest" ? loadManifestImages(bytes.toString("utf8")) : [],
-    scanner: { version: 1 },
+    scanner: { version: SCANNER_VERSION },
   };
 }
 
@@ -126,7 +276,7 @@ export function scanArtifact(
 export async function scanImage(
   inspectJson: string,
   exportStream: Readable,
-  options: { policy: Policy; digest: string; platformManifestDigest?: string; indexJson?: string },
+  options: { policy: Policy; digest: string; platformManifestDigest?: string; indexJson?: string; attestationJson?: string },
 ) {
   const image = parseInspect(inspectJson);
   const labels = image.Config?.Labels ?? {};
@@ -149,13 +299,20 @@ export async function scanImage(
   });
   const platformManifestDigest =
     options.platformManifestDigest ?? resolvePlatformManifestDigest(options.indexJson ?? "", options.digest);
-  return inventoryEvidence(inventory, {
+  const base = inventoryEvidence(inventory, {
     pinnedDigest: options.digest,
     platformManifestDigest,
     diffIds: image.RootFS?.Layers ?? [],
     labels,
     env,
   });
+  const parsedSbom = parseUpstreamSbom(options.attestationJson ?? "", platformManifestDigest, options.indexJson ?? "");
+  if (!parsedSbom.upstreamSbom.present) return base;
+  return {
+    ...base,
+    packages: [...base.packages, ...parsedSbom.packages].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    upstreamSbom: parsedSbom.upstreamSbom,
+  };
 }
 
 /** Sorted, de-duplicated union, so an added operand never changes the order of an existing list. */
@@ -175,10 +332,14 @@ async function main(): Promise<number> {
     const indexFlag = extra.indexOf("--index");
     const indexFile = indexFlag >= 0 ? extra[indexFlag + 1] : undefined;
     const indexJson = indexFile && existsSync(indexFile) ? readFileSync(indexFile, "utf8") : "";
+    const attestFlag = extra.indexOf("--attestation");
+    const attestFile = attestFlag >= 0 ? extra[attestFlag + 1] : undefined;
+    const attestationJson = attestFile && existsSync(attestFile) ? readFileSync(attestFile, "utf8") : "";
     const evidence = await scanImage(readFileSync(inspectFile, "utf8"), process.stdin, {
       policy,
       digest,
       indexJson,
+      attestationJson,
     });
     writeEvidenceFile(digest, "images", evidence);
     process.stdout.write(`evidence/images/${hexOf(digest)}.json\n`);
