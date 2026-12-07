@@ -224,8 +224,8 @@ describe("rule RS", () => {
   const surface = (path: string, content: string) => new Map([[path, content]]);
   const context = {
     policy: POLICY,
-    blockedDigests: new Set(["3".repeat(64), "sha256:" + "3".repeat(64)]),
-    blockedReferences: ["ghcr.io/x/y:2"],
+    allowedDigests: new Set(["2".repeat(64)]),
+    nonAdmittedReferences: ["ghcr.io/x/y:2", `ghcr.io/x/y@sha256:${"3".repeat(64)}`],
     candidates: [{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }],
   };
 
@@ -235,11 +235,36 @@ describe("rule RS", () => {
     expect(reasons.join(" ")).toContain("s5cmd");
   });
 
-  it("reports a reference-blocked digest and a lab-only reference in the surface", () => {
+  it("reports a reference-blocked digest, an unknown digest, and a lab-only reference in the surface", () => {
     const digest = ruleReasons(surface("Dockerfile.alpine", `FROM x@sha256:${"3".repeat(64)}`), context);
     expect(digest.join(" ")).toContain("referenced-non-admitted");
+    const unknown = ruleReasons(surface("Dockerfile.alpine", `FROM unpinned@sha256:${"9".repeat(64)}`), context);
+    expect(unknown.join(" ")).toContain("referenced-non-admitted");
     const tag = ruleReasons(surface(".github/workflows/ci.yml", "image: ghcr.io/x/y:2"), context);
     expect(tag.join(" ")).toContain("referenced-non-admitted");
+  });
+
+  it("flags a conforming lab-only tag and an unknown digest through checkRegister", () => {
+    const labConforming = subject({
+      ref: "docker.io/library/postgres:16-alpine",
+      digest: "sha256:" + "5".repeat(64),
+      scope: "lab-only",
+      evidence: { ...conforming.evidence, pinnedDigest: "sha256:" + "5".repeat(64) },
+    });
+    const input = fixture();
+    input.subjects = [...input.subjects, labConforming];
+    input.evidence.set("5".repeat(64), labConforming.evidence);
+    const rows = evaluateSubjects(input.subjects, POLICY, [], nowDay);
+    expect(rows.find((r) => r.ref === labConforming.ref)?.verdict).toBe("conforming");
+    input.verdictsText = renderVerdicts(POLICY, rows);
+    input.reportText = renderReport(rows);
+    input.files = new Map([
+      [".github/workflows/ci.yml", `image: docker.io/library/postgres:16-alpine\nFROM unknown@sha256:${"f".repeat(64)}\n`],
+    ]);
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(1);
+    expect(report.failures.join(" ")).toContain("docker.io/library/postgres:16-alpine");
+    expect(report.failures.join(" ")).toContain(`sha256:${"f".repeat(64)}`);
   });
 
   it("ignores the same strings outside the surface", () => {
@@ -258,8 +283,8 @@ describe("surface matching", () => {
     const policy = { ...POLICY, releaseSurface: ["Dockerfile.alpine", "packages/*/src/**"] };
     const context = {
       policy,
-      blockedDigests: new Set<string>(),
-      blockedReferences: [],
+      allowedDigests: new Set<string>(),
+      nonAdmittedReferences: [],
       candidates: [{ id: "wal-g", referencePatterns: ["\\bwal-g\\b"] }],
     };
     expect(ruleReasons(new Map([["Dockerfile.alpine", "wal-g"]]), context).length).toBe(1);

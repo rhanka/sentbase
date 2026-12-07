@@ -16,6 +16,7 @@ import {
   ledgerPins,
   renderReport,
   renderVerdicts,
+  splitRef,
   todayUtcDay,
   type Decision,
   type Evidence,
@@ -36,8 +37,10 @@ export interface Candidate {
 
 export interface RuleContext {
   policy: Policy;
-  blockedDigests: ReadonlySet<string>;
-  blockedReferences: string[];
+  /** Bare lower-case 64-hex digests of subjects in `release`, `operator-only`, or `toolchain`. */
+  allowedDigests: ReadonlySet<string>;
+  /** `repository:tag` and `repository@digest` references in `reference-blocked`, `lab-only`, or `candidate`. */
+  nonAdmittedReferences: string[];
   candidates: Candidate[];
 }
 
@@ -103,23 +106,26 @@ export function surfaceMatcher(policy: Policy): (path: string) => boolean {
 const DIGEST = /sha256:([a-fA-F0-9]{64})/gi;
 
 /**
- * Rule RS: no file of the release surface names a blocked digest, a `reference-blocked` reference or a
- * candidate component's pattern.
+ * Rule RS (§5.3 rule 6, allowlist): no file of the release surface contains a `sha256:<64-hex>`
+ * outside `allowedDigests` (`release`, `operator-only`, `toolchain`), a `repository:tag` or
+ * `repository@digest` of a `reference-blocked`/`lab-only`/`candidate` subject (regardless of
+ * verdict), or a match of any candidate's `referencePatterns`.
  */
 export function ruleReasons(files: Map<string, string>, context: RuleContext): string[] {
   const inSurface = surfaceMatcher(context.policy);
+  const allowed = new Set([...context.allowedDigests].map((hex) => hex.replace(/^sha256:/i, "").toLowerCase()));
   const reasons: string[] = [];
   for (const [path, content] of files) {
     if (!inSurface(path)) continue;
     if (path.endsWith("/")) continue; // a directory is not a file of the surface
     for (const match of content.matchAll(DIGEST)) {
-      // Compared case-insensitively on the bare hex, so a surface cannot evade RS by its casing.
-      if (context.blockedDigests.has(match[1]!.toLowerCase())) {
+      // Allowlist comparison on bare lower-case hex: any unknown or non-admitted digest fails.
+      if (!allowed.has(match[1]!.toLowerCase())) {
         reasons.push(`referenced-non-admitted:${path}:${match[0].toLowerCase()}`);
       }
     }
-    for (const reference of context.blockedReferences) {
-      if (content.includes(reference)) reasons.push(`referenced-non-admitted:${path}:${reference}`);
+    for (const reference of context.nonAdmittedReferences) {
+      if (reference && content.includes(reference)) reasons.push(`referenced-non-admitted:${path}:${reference}`);
     }
     for (const candidate of context.candidates) {
       for (const pattern of candidate.referencePatterns) {
@@ -252,22 +258,28 @@ export function checkRegister(input: CheckInput): CheckReport {
     if (row.verdict === "blocked") failures.push(`blocked:${row.ref}:${row.reasons.join(",")}`);
   }
 
-  // 6. rule RS.
-  // A digest is blocked when its subject is blocked, whatever the scope: the release surface must
-  // never name a pin the register refuses.
-  const blockedDigests = new Set<string>();
-  const blockedReferences: string[] = [];
+  // 6. rule RS (allowlist over release surface).
+  const allowedRsScopes = new Set(["release", "operator-only", "toolchain"]);
+  const nonAdmittedRsScopes = new Set(["reference-blocked", "lab-only", "candidate"]);
+  const allowedDigests = new Set<string>();
+  const nonAdmittedReferences = new Set<string>();
   for (const row of rows) {
-    if (row.digest !== null && row.verdict === "blocked") blockedDigests.add(row.digest.replace(/^sha256:/, "").toLowerCase());
-    if (row.verdict === "blocked" && (row.scope === "reference-blocked" || row.scope === "lab-only" || row.scope === "candidate")) {
-      blockedReferences.push(row.ref);
+    if (row.digest !== null && allowedRsScopes.has(row.scope)) {
+      allowedDigests.add(row.digest.replace(/^sha256:/i, "").toLowerCase());
+    }
+    if (nonAdmittedRsScopes.has(row.scope)) {
+      nonAdmittedReferences.add(row.ref);
+      if (row.kind === "image" && row.digest !== null) {
+        const { repository } = splitRef(row.ref);
+        nonAdmittedReferences.add(`${repository}@${row.digest}`);
+      }
     }
   }
   failures.push(
     ...ruleReasons(input.files, {
       policy: input.policy,
-      blockedDigests,
-      blockedReferences,
+      allowedDigests,
+      nonAdmittedReferences: [...nonAdmittedReferences].sort(),
       candidates: input.candidates,
     }),
   );
