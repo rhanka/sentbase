@@ -16,7 +16,14 @@ const base: BaseBackupRecord = {
   startTime: "2026-12-05T10:00:00Z",
   stopTime: "2026-12-05T10:05:00Z",
   uncompressedBytes: 1024,
-  parts: [{ name: "part-00000.zst.sbenc", plaintextBytes: 1024, ciphertextBytes: 1100, sha256: "abc" }],
+  parts: [
+    {
+      name: "part-00000.zst.sbenc",
+      plaintextBytes: 1024,
+      ciphertextBytes: 1100,
+      sha256: "a".repeat(64),
+    },
+  ],
   kid: null,
   toolVersion: "0.1.0",
 };
@@ -102,25 +109,51 @@ describe("doctor", () => {
 });
 
 describe("prune", () => {
+  const fenceEntry: ListEntry = {
+    name: "acme/prod/v1/fence/7411-00000001",
+    bytes: 0,
+    lastModified: "2026-11-01T00:00:00Z",
+  };
+
+  function baseObjects(record: BaseBackupRecord, modified = "2026-12-05T10:05:00Z"): ListEntry[] {
+    return [
+      { name: `acme/prod/v1/base/${record.backupId}/backup.json`, bytes: 200, lastModified: modified },
+      { name: `acme/prod/v1/base/${record.backupId}/backup.json.sbenc`, bytes: 260, lastModified: modified },
+      ...record.parts.map((part) => ({
+        name: `acme/prod/v1/base/${record.backupId}/${part.name}`,
+        bytes: part.ciphertextBytes,
+        lastModified: modified,
+      })),
+    ];
+  }
+
   const objects: ListEntry[] = [
-    { name: "acme/prod/v1/base/a/backup.json", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
-    { name: "acme/prod/v1/base/b/backup.json", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
+    fenceEntry,
+    ...baseObjects(base),
+    { name: "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
     { name: "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
+    { name: "acme/prod/v1/wal/00000001/000000010000000000000005.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
+    { name: "acme/prod/v1/wal/00000001/000000010000000000000006.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
     { name: "acme/prod/v1/wal/00000001/000000010000000000000009.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
     { name: "acme/prod/v1/probes/2026-11-01-old", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
     { name: "acme/prod/v1/status/archiver.json", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
   ];
 
   it("never removes WAL at or after the oldest retained base's startSeg", () => {
+    const rec = { ...base, startSeg: "5", stopSeg: "6" };
     const plan = planPrune({
       prefix: "acme/prod/v1/",
       objects,
-      records: [{ ...base, startSeg: "5" }],
+      records: [rec],
       retention: 1,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
+    expect(plan.errors).toEqual([]);
     const wal = plan.removals.filter((name) => name.includes("/wal/"));
-    expect(wal).toEqual(["acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc"]);
+    expect(wal).toEqual([
+      "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc",
+      "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc",
+    ]);
     expect(plan.kept).toContain("acme/prod/v1/wal/00000001/000000010000000000000009.zst.sbenc");
     expect(plan.removals).not.toContain("acme/prod/v1/status/archiver.json");
   });
@@ -133,23 +166,112 @@ describe("prune", () => {
       retention: 7,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
+    expect(plan.errors).toEqual([]);
     expect(plan.apply).toBe(false);
   });
 
-  it("removes a stale incomplete base but keeps a fresh one", () => {
-    const fresh: ListEntry[] = [
-      { name: "acme/prod/v1/base/c/part-00000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T11:00:00Z" },
+  it("removes a stale incomplete base only when EVERY object under it is older than 24 h", () => {
+    const mixed: ListEntry[] = [
+      { name: "acme/prod/v1/base/c/part-00000.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+      { name: "acme/prod/v1/base/c/part-00001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T11:59:00Z" },
       { name: "acme/prod/v1/base/d/part-00000.zst.sbenc", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
+      { name: "acme/prod/v1/base/e/part-00000.zst.sbenc", bytes: 1, lastModified: "not-a-date" },
     ];
     const plan = planPrune({
       prefix: "acme/prod/v1/",
-      objects: fresh,
+      objects: mixed,
       records: [],
       retention: 7,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
-    expect(plan.removals.some((name) => name.includes("/base/d/"))).toBe(true);
+    expect(plan.errors).toEqual([]);
+    expect(plan.removals).toEqual(["acme/prod/v1/base/d/part-00000.zst.sbenc"]);
     expect(plan.removals.some((name) => name.includes("/base/c/"))).toBe(false);
+    expect(plan.removals.some((name) => name.includes("/base/e/"))).toBe(false);
+  });
+
+  it("refuses any removals when a newest marker-bearing base is missing a listed part next to an older valid base", () => {
+    const older: BaseBackupRecord = {
+      ...base,
+      backupId: "20261204T100000Z-aaaa",
+      startTime: "2026-12-04T10:00:00Z",
+      stopTime: "2026-12-04T10:05:00Z",
+      startSeg: "0",
+      stopSeg: "1",
+    };
+    const newerBroken: BaseBackupRecord = {
+      ...base,
+      backupId: "20261205T100000Z-bbbb",
+      startTime: "2026-12-05T10:00:00Z",
+      stopTime: "2026-12-05T10:05:00Z",
+      startSeg: "5",
+      stopSeg: "6",
+    };
+    const listing: ListEntry[] = [
+      fenceEntry,
+      ...baseObjects(older, "2026-12-04T10:05:00Z"),
+      // Newer base has backup.json + backup.json.sbenc, but is missing its part-00000.zst.sbenc!
+      { name: `acme/prod/v1/base/${newerBroken.backupId}/backup.json`, bytes: 200, lastModified: "2026-12-05T10:05:00Z" },
+      { name: `acme/prod/v1/base/${newerBroken.backupId}/backup.json.sbenc`, bytes: 260, lastModified: "2026-12-05T10:05:01Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc", bytes: 1, lastModified: "2026-12-04T10:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-04T10:05:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000005.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000006.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:05:00Z" },
+      { name: "acme/prod/v1/probes/2026-11-01-old", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+    ];
+    const plan = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: listing,
+      records: [older, newerBroken],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(plan.removals).toEqual([]);
+    expect(plan.errors.length).toBeGreaterThan(0);
+    expect(plan.errors.join("; ")).toMatch(/part-00000\.zst\.sbenc/);
+  });
+
+  it("refuses pruning when a retained candidate fails fence, segment coverage, backupId, or walSegmentSize checks", () => {
+    const validWal: ListEntry[] = [
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:05:00Z" },
+    ];
+    // Missing segment in [startSeg, stopSeg]
+    const missingWal = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: [fenceEntry, ...baseObjects(base), validWal[0]!],
+      records: [base],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(missingWal.removals).toEqual([]);
+    expect(missingWal.errors.length).toBeGreaterThan(0);
+
+    // Fence timeline mismatch
+    const wrongFence = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: [
+        { name: "acme/prod/v1/fence/7411-00000002", bytes: 0, lastModified: "2026-11-01T00:00:00Z" },
+        ...baseObjects(base),
+        ...validWal,
+      ],
+      records: [base],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(wrongFence.removals).toEqual([]);
+    expect(wrongFence.errors.length).toBeGreaterThan(0);
+
+    // Unsupported walSegmentSize
+    const badSegSize = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: [fenceEntry, ...baseObjects(base), ...validWal],
+      records: [{ ...base, walSegmentSize: 3 * 1024 ** 2 }],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(badSegSize.removals).toEqual([]);
+    expect(badSegSize.errors.length).toBeGreaterThan(0);
   });
 
   it("removes probes older than 24 h only", () => {
@@ -160,19 +282,31 @@ describe("prune", () => {
       retention: 7,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
+    expect(plan.errors).toEqual([]);
     expect(plan.removals).toContain("acme/prod/v1/probes/2026-11-01-old");
   });
 
   it("splits a listing into the objects a prune decision needs", () => {
-    const candidate = pruneCandidates("acme/prod/v1/", objects);
+    const candidate = pruneCandidates("acme/prod/v1/", [
+      { name: "acme/prod/v1/base/a/backup.json", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
+      { name: "acme/prod/v1/base/a/backup.json.sbenc", bytes: 1, lastModified: "2026-12-01T00:00:00Z" },
+      { name: "acme/prod/v1/base/b/backup.json.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/probes/2026-11-01-old", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+    ]);
     expect(candidate.bases.map((entry) => entry.backupId).sort()).toEqual(["a", "b"]);
+    expect(candidate.bases.find((entry) => entry.backupId === "a")?.complete).toBe(true);
+    // Marker alone without direct backup.json is not complete.
+    expect(candidate.bases.find((entry) => entry.backupId === "b")?.complete).toBe(false);
     expect(candidate.probes).toHaveLength(1);
   });
 
   it("reads the log-file rollover with the cluster's own segment size", () => {
     // 16 MiB segments put 256 per 4 GiB log file, so log 0 seg 0xff is index 255 (below startSeg 256)
     // and log 1 seg 0x00 / 0x01 are indices 256 / 257 (inside the recovery window).
+    const rec = { ...base, startSeg: "256", stopSeg: "257" };
     const rollover: ListEntry[] = [
+      fenceEntry,
+      ...baseObjects(rec),
       { name: "acme/prod/v1/wal/00000001/0000000100000000000000FF.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
       { name: "acme/prod/v1/wal/00000001/000000010000000100000000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
       { name: "acme/prod/v1/wal/00000001/000000010000000100000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
@@ -180,19 +314,22 @@ describe("prune", () => {
     const plan = planPrune({
       prefix: "acme/prod/v1/",
       objects: rollover,
-      records: [{ ...base, startSeg: "256" }],
+      records: [rec],
       retention: 1,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
+    expect(plan.errors).toEqual([]);
     expect(plan.removals).toEqual(["acme/prod/v1/wal/00000001/0000000100000000000000FF.zst.sbenc"]);
-    expect(plan.kept).toEqual([
-      "acme/prod/v1/wal/00000001/000000010000000100000000.zst.sbenc",
-      "acme/prod/v1/wal/00000001/000000010000000100000001.zst.sbenc",
-    ]);
+    expect(plan.kept).toContain("acme/prod/v1/wal/00000001/000000010000000100000000.zst.sbenc");
+    expect(plan.kept).toContain("acme/prod/v1/wal/00000001/000000010000000100000001.zst.sbenc");
   });
 
   it("keeps a .history file instead of throwing on its non-numeric name", () => {
     const history: ListEntry[] = [
+      fenceEntry,
+      ...baseObjects(base),
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:05:00Z" },
       { name: "acme/prod/v1/wal/00000002/00000002.history.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
     ];
     const plan = planPrune({
@@ -202,7 +339,8 @@ describe("prune", () => {
       retention: 1,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
-    expect(plan.kept).toEqual(["acme/prod/v1/wal/00000002/00000002.history.zst.sbenc"]);
+    expect(plan.errors).toEqual([]);
+    expect(plan.kept).toContain("acme/prod/v1/wal/00000002/00000002.history.zst.sbenc");
     expect(plan.reasons["acme/prod/v1/wal/00000002/00000002.history.zst.sbenc"]).toMatch(/no position/);
   });
 });

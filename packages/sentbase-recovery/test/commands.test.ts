@@ -433,6 +433,59 @@ describe("default wired commands", () => {
     }
   });
 
+  it("validates all targets before deleting anything in prune --apply and exits 3 on an invalid candidate", async () => {
+    const dir = workspace({ "config.json": twoTargetConfig });
+    const oldProbe = "acme/prod/v1/probes/2026-11-01-old";
+    const brokenRec: BaseBackupRecord = {
+      backupId: "20261206T100000Z-1a2b",
+      systemIdentifier: "7716262232635494419",
+      timeline: 1,
+      walSegmentSize: 16 * 1024 ** 2,
+      startLsn: "0/1000028",
+      stopLsn: "0/1000100",
+      startSeg: "1",
+      stopSeg: "1",
+      startTime: "2026-12-06T10:00:00Z",
+      stopTime: "2026-12-06T10:05:00Z",
+      uncompressedBytes: 3,
+      parts: [
+        {
+          name: "part-00000.zst.sbenc",
+          plaintextBytes: 3,
+          ciphertextBytes: 99,
+          sha256: "a".repeat(64),
+        },
+      ],
+      kid: null,
+      toolVersion: "0.1.0",
+    };
+    const buckets = {
+      "acme-offsite": new Map([[oldProbe, { body: Buffer.from("p"), lastModified: "2026-11-01T00:00:00Z" }]]),
+      "acme-second": new Map([
+        ["acme/prod/v1/fence/7716262232635494419-00000001", { body: Buffer.from("ok"), lastModified: "2026-12-06T09:00:00Z" }],
+        [
+          "acme/prod/v1/base/20261206T100000Z-1a2b/backup.json",
+          { body: serializeRecord(brokenRec), lastModified: "2026-12-06T10:05:00Z" },
+        ],
+        [
+          "acme/prod/v1/base/20261206T100000Z-1a2b/backup.json.sbenc",
+          { body: Buffer.from("marker"), lastModified: "2026-12-06T10:05:01Z" },
+        ],
+        // part-00000.zst.sbenc is intentionally missing on second target.
+        [
+          "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc",
+          { body: Buffer.from("wal"), lastModified: "2026-12-06T10:05:00Z" },
+        ],
+      ]),
+    };
+    const { execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({ execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
+    const result = await run({ command: ["prune"], options: { config: join(dir, "config.json"), apply: true } });
+    expect(result.exitCode).toBe(3);
+    // Nothing was deleted on the first target either, because all plans are validated before any deletion.
+    expect(buckets["acme-offsite"]!.has(oldProbe)).toBe(true);
+  });
+
   it("wires replicate using reader on --from and writer on --to, and refuses size conflicts", async () => {
     const dir = workspace({ "config.json": twoTargetConfig });
     const partKey = "acme/prod/v1/base/b1/part-00000.zst.sbenc";
