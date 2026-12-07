@@ -513,3 +513,109 @@ describe("image inventory: evidence shape", () => {
     );
   });
 });
+
+describe("image inventory: oversized buffered entries (fail-closed, no crash)", () => {
+  it("buffers a real-sized (~2.1 MiB) Debian copyright file without crashing or flagging oversized", async () => {
+    const bigCopyright =
+      "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nFiles: *\nLicense: MIT\n " +
+      "x".repeat(2_050_100) +
+      "\n";
+    const inventory = await scan([
+      {
+        name: "var/lib/dpkg/status",
+        contents: "Package: libboost-serialization1.74.0\nStatus: install ok installed\nVersion: 1.74.0\n",
+      },
+      { name: "usr/share/doc/libboost-serialization1.74.0/copyright", contents: bigCopyright },
+    ]);
+    expect(inventory.oversizedEntries).toEqual([]);
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({
+        origin: "dpkg",
+        name: "libboost-serialization1.74.0",
+        licenceSource: "dep5",
+        licences: ["MIT"],
+      }),
+    );
+  });
+
+  it("records an oversized buffered entry fail-closed instead of crashing or silently skipping", async () => {
+    // 1 MiB + 1 byte exceeds MAX_BUFFER for /etc/os-release; 8 MiB + 1 byte exceeds MAX_COPYRIGHT_BYTES.
+    const hugeOsRelease = "ID=debian\n" + "a".repeat(1024 * 1024);
+    const hugeCopyright = "Format: x\n\nFiles: *\nLicense: MIT\n " + "b".repeat(8 * 1024 * 1024);
+    const inventory = await scan([
+      { name: "etc/os-release", contents: hugeOsRelease },
+      {
+        name: "var/lib/dpkg/status",
+        contents:
+          "Package: huge-pkg\nStatus: install ok installed\nVersion: 1.0\n\n" +
+          "Package: small-pkg\nStatus: install ok installed\nVersion: 1.0\n",
+      },
+      { name: "usr/share/doc/huge-pkg/copyright", contents: hugeCopyright },
+      {
+        name: "usr/share/doc/small-pkg/copyright",
+        contents: "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nFiles: *\nLicense: MIT\n",
+      },
+      { name: "usr/bin/after-huge", mode: 0o755, contents: "ELF" },
+    ]);
+    // Scan finishes the whole archive: subsequent entries are still indexed and small-pkg parsed.
+    expect(inventory.index["/usr/bin/after-huge"]).toBeDefined();
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "small-pkg", licenceSource: "dep5", licences: ["MIT"] }),
+    );
+    // The oversized copyright package fails closed with licenceSource: "none".
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "huge-pkg", licenceSource: "none", licences: [] }),
+    );
+    // Both oversized entries are explicitly recorded in deterministic sorted order.
+    expect(inventory.oversizedEntries).toEqual([
+      { path: "/etc/os-release", size: Buffer.byteLength(hugeOsRelease), limit: 1024 * 1024 },
+      {
+        path: "/usr/share/doc/huge-pkg/copyright",
+        size: Buffer.byteLength(hugeCopyright),
+        limit: 8 * 1024 * 1024,
+      },
+    ]);
+    const evidence = inventoryEvidence(inventory, {
+      pinnedDigest: "sha256:" + "a".repeat(64),
+      platformManifestDigest: "sha256:" + "a".repeat(64),
+      diffIds: [],
+      labels: {},
+      env: {},
+    });
+    expect(evidence.oversizedEntries).toEqual(inventory.oversizedEntries);
+  });
+
+  it("ignores distroless status.d/*.md5sums files instead of buffering them as dpkg status", async () => {
+    const hugeMd5 = "0".repeat(1024 * 1024 + 50);
+    const inventory = await scan([
+      { name: "var/lib/dpkg/status.d/base", contents: "Package: base\nVersion: 1\n" },
+      { name: "var/lib/dpkg/status.d/base.md5sums", contents: hugeMd5 },
+    ]);
+    expect(inventory.oversizedEntries).toEqual([]);
+    expect(inventory.packages.map((p) => p.name)).toEqual(["base"]);
+  });
+
+  it("catches TarLimitError from scanTar, drains the stream, and records fail-closed oversizedEntries", async () => {
+    const archive = tar([
+      { name: "usr/bin/big", mode: 0o755, contents: "x".repeat(4096) },
+      { name: "usr/bin/after", mode: 0o755, contents: "ELF" },
+    ]);
+    // Split into multiple chunks to verify the stream is drained cleanly after TarLimitError.
+    const chunks = [archive.subarray(0, 1024), archive.subarray(1024, 2048), archive.subarray(2048)];
+    let chunksRead = 0;
+    const stream = Readable.from(
+      (async function* () {
+        for (const c of chunks) {
+          chunksRead += 1;
+          yield c;
+        }
+      })(),
+    );
+    const inventory = await buildImageInventory(stream, {
+      ...options,
+      tarLimits: { maxEntryBytes: 1024 },
+    });
+    expect(chunksRead).toBe(chunks.length);
+    expect(inventory.oversizedEntries).toEqual([{ path: "/usr/bin/big", size: 4096, limit: 1024 }]);
+  });
+});

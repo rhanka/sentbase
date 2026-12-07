@@ -404,4 +404,46 @@ describe("register schema validation and fail-closed missing inputs", () => {
     expect(report.exitCode).toBe(2);
     expect(report.drift.join(" ")).toContain("invalid-evidence");
   });
+
+  it("rejects malformed oversizedEntries in image evidence as schema drift (exit 2)", () => {
+    const hex = "d".repeat(64);
+    const badEvidence = {
+      pinnedDigest: `sha256:${hex}`,
+      platform: "linux/amd64",
+      config: { diffIds: [], labels: {}, env: {} },
+      python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+      unpackagedExecutables: [],
+      packages: [],
+      binaries: {},
+      upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
+      oversizedEntries: [{ path: "", size: -1, limit: 0 }],
+      scanner: { version: 2 },
+    };
+    const sub: Subject = {
+      kind: "image",
+      ref: "ghcr.io/x/y:1",
+      digest: `sha256:${hex}`,
+      scope: "release",
+      reasons: ["closure-unverified"],
+      evidence: badEvidence as never,
+    };
+    const evaluated = evaluateSubjects([sub], POLICY, [], nowDay);
+    const report = checkRegister({
+      policy: POLICY,
+      subjects: [sub],
+      verdictsText: renderVerdicts(POLICY, evaluated),
+      reportText: renderReport(evaluated),
+      evidence: new Map([[hex, badEvidence]]),
+      artifacts: new Map(),
+      decisions: [],
+      nowDay,
+      inputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      committedInputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      files: new Map(),
+      referenceBlocked: [],
+      candidates: [],
+    });
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("oversizedEntries");
+  });
 });
