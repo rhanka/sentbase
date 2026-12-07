@@ -113,11 +113,18 @@ describe("drift and gate", () => {
     expect(report.failures).toEqual([]);
   });
 
-  it("exits 2 on a hand-edited verdicts file", () => {
+  it("exits 2 on a hand-edited or reformatted verdicts file (byte-for-byte comparison)", () => {
     const edited = renderVerdicts(POLICY, []).replace("conforming", "blocked");
     const report = checkRegister(fixture({ overwriteVerdicts: edited }));
     expect(report.exitCode).toBe(2);
     expect(report.drift.join(" ")).toContain("verdicts.json");
+
+    // Semantically equivalent JSON without the trailing newline must still fail byte comparison.
+    const clean = fixture();
+    const reformatted = clean.verdictsText.trimEnd();
+    const reformatReport = checkRegister({ ...clean, verdictsText: reformatted });
+    expect(reformatReport.exitCode).toBe(2);
+    expect(reformatReport.drift.join(" ")).toContain("verdicts.json");
   });
 
   it("exits 2 on a missing or hand-edited REPORT.md", () => {
