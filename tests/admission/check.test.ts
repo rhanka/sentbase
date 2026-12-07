@@ -32,6 +32,8 @@ const POLICY: Policy = {
 
 const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
 
+const PACKAGE = { origin: "dpkg", name: "libc6", version: "2.41", licences: ["MIT"], licenceSource: "dep5", families: [] };
+
 const subject = (overrides: Partial<Subject> = {}): Subject => ({
   kind: "image",
   ref: "ghcr.io/x/y:1",
@@ -39,7 +41,7 @@ const subject = (overrides: Partial<Subject> = {}): Subject => ({
   scope: "release",
   evidence: {
     pinnedDigest: "sha256:" + "2".repeat(64),
-    packages: [],
+    packages: [PACKAGE],
     python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
     binaries: {
       "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },
@@ -56,7 +58,7 @@ const blockedSubject = subject({
   // A negative ledger row: `admission: not-admitted` is a structural reason.
   evidence: {
     pinnedDigest: "sha256:" + "3".repeat(64),
-    packages: [],
+    packages: [PACKAGE],
     python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
     binaries: { "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) } },
     ledger: "not-admitted",
