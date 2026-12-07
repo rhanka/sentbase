@@ -228,7 +228,11 @@ export type ReplayOutcome =
   | { action: "end-of-wal" }
   | { action: "refuse"; reason: string };
 
-/** Design §7 step 5: the three ways a replay ends, including the single widen-and-retry. */
+/**
+ * Design §7 step 5: the three ways a replay ends, including the single widen-and-retry. A backlog flushed
+ * after an outage gives an early segment a `LastModified` newer than `T + 30 min`, so `stagedThroughTarget`
+ * cannot be trusted on its own: any segment still waiting in S3 justifies the single retry.
+ */
 export function classifyReplayOutcome(input: {
   paused: boolean;
   fatal: string | null;
@@ -241,7 +245,7 @@ export function classifyReplayOutcome(input: {
     return { action: "refuse", reason: "replay neither paused at the target nor reported a reason" };
   }
   if (!SHORT_OF_TARGET.test(input.fatal)) return { action: "refuse", reason: input.fatal.trim() };
-  if (!input.stagedThroughTarget && input.hasNewerSegments && !input.alreadyWidened) {
+  if (input.hasNewerSegments && !input.alreadyWidened) {
     return { action: "widen-and-retry" };
   }
   return { action: "end-of-wal" };
@@ -249,18 +253,32 @@ export function classifyReplayOutcome(input: {
 
 /**
  * The end-of-WAL path is a pass only when the archive demonstrably extends to `T`: the newest segment was
- * written after `T`, or a heartbeat checked after `T` shows nothing left unarchived.
+ * written after `T`, or a heartbeat checked after `T` shows nothing left unarchived. A segment sitting in
+ * the spool (`spoolDepth > 0`) or a degraded target means the archive stops short of the database, so an
+ * `unarchivedBytes` of 0 alone is not evidence.
  */
 export function endOfWalPasses(input: {
   targetTime: string;
   newestSegmentAt: string | null;
-  heartbeat: { checkedAt: string; unarchivedBytes: number } | null;
+  heartbeat: {
+    checkedAt: string;
+    unarchivedBytes: number;
+    spoolDepth?: number;
+    degradedTargets?: readonly string[];
+    timeline?: number;
+  } | null;
+  /** The restored cluster's timeline: a heartbeat from another timeline says nothing about this chain. */
+  timeline?: number;
 }): boolean {
   const target = Date.parse(input.targetTime);
+  if (Number.isNaN(target)) throw new Error(`invalid recovery target time ${input.targetTime}`);
   if (input.newestSegmentAt && Date.parse(input.newestSegmentAt) >= target) return true;
-  return Boolean(
-    input.heartbeat &&
-      Date.parse(input.heartbeat.checkedAt) >= target &&
-      input.heartbeat.unarchivedBytes === 0,
-  );
+  const heartbeat = input.heartbeat;
+  if (!heartbeat) return false;
+  if (Number.isNaN(Date.parse(heartbeat.checkedAt))) return false;
+  if (Date.parse(heartbeat.checkedAt) < target) return false;
+  if (heartbeat.unarchivedBytes !== 0) return false;
+  if ((heartbeat.spoolDepth ?? 0) !== 0) return false;
+  if ((heartbeat.degradedTargets ?? []).length > 0) return false;
+  return input.timeline === undefined || heartbeat.timeline === undefined || heartbeat.timeline === input.timeline;
 }
