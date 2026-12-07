@@ -155,6 +155,7 @@ sbom: npm-ci ## Admission: regenerate the committed npm and cargo SBOMs (Cyclone
 sbom-licence-overlay: npm-ci ## Admission: propose npm-licences.json entries from a verified node_modules
 	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/sbom.ts --overlay
 
+export IMAGES RESCAN KEEP
 admission-scan: npm-ci ## Admission: refresh per-digest image and artifact evidence (IMAGES=regex RESCAN=1 KEEP=1)
 	ADMISSION_WORK="$(WORKTREE)" TOOLCHAIN_IMAGE="$(TOOLCHAIN_IMAGE)" sh tools/admission/scan.sh
 
@@ -170,6 +171,7 @@ check-admission: npm-ci ## Admission: verify the register and its SBOM inputs (c
 test-admission: npm-ci ## Admission: run the register unit tests only (tests/admission)
 	$(TOOLCHAIN_RUN) node_modules/.bin/vitest run tests/admission $(if $(MAXWORKERS),--maxWorkers=$(MAXWORKERS),)
 
+export PROVIDER REGION ENDPOINT BUCKET ROLE OUT REQUIRE_SSE ALLOW_RETAINED_WRITE
 protection-probe: npm-ci ## Admission: probe a bucket for server-side protection (PROVIDER= REGION= BUCKET= ROLE= OUT=)
 	@test -n "$$PROVIDER" -a -n "$$BUCKET" -a -n "$$ROLE" -a -n "$$OUT" || \
 	  { echo 'protection-probe requires PROVIDER, BUCKET, ROLE and OUT' >&2; exit 3; }
