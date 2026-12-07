@@ -7,6 +7,7 @@
  * the suite has something to run against before a library is published, and it is never packed.
  */
 
+import { execFileSync } from "node:child_process";
 import {
   createPrivateKey,
 } from "node:crypto";
@@ -27,6 +28,7 @@ import type {
 } from "../src/ports/index.js";
 import type { InstrumentedKekProviderV1 } from "../src/ports/index.js";
 import { instrumentSql } from "../src/conformance/support/instrument-sql.js";
+import { fileURLToPath } from "node:url";
 import { createHostSchema, dropHostSchema, modelMembership, modelWorld, readMembership } from "./model/host.js";
 import { modelKek, type ModelKek } from "./model/kek.js";
 import { manifest as schemaManifest, migrate } from "./model/schema.js";
@@ -64,6 +66,40 @@ function testClock(epoch: string): TestClockPort {
       offset += ms;
     },
   };
+}
+
+/**
+ * Whether the checkout the model runs from carries changes git can see. §6 makes a receipt from a
+ * dirty tree inadmissible, and this run is always in-repo, so the model reports the truth instead
+ * of a constant: it asks git in the package directory, and refuses to guess when git is missing.
+ */
+function treeIsDirty(): boolean {
+  if (process.env.L03_TREE_DIRTY === "1") return true;
+  if (process.env.L03_TREE_DIRTY === "0") return false;
+  try {
+    const out = execFileSync("git", ["status", "--porcelain"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim().length > 0;
+  } catch {
+    return true;
+  }
+}
+
+/** The checked-out commit, read the same way, so a receipt names the bytes it ran against. */
+function treeSha(): string {
+  if (process.env.L03_SHA) return process.env.L03_SHA;
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "0".repeat(40);
+  }
 }
 
 export async function modelFixture(options: ModelFixtureOptions): Promise<ModelFixture> {
@@ -166,7 +202,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
 
   return {
     v: 1,
-    host: { id: "l03-model", repo: "rhanka/sentbase", sha: process.env.L03_SHA ?? "0".repeat(40), dirty: false },
+    host: { id: "l03-model", repo: "rhanka/sentbase", sha: treeSha(), dirty: treeIsDirty() },
     packages: {
       lockfilePath: options.lockfilePath,
       lockfileFormat: "npm-package-lock",

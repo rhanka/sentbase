@@ -74,4 +74,15 @@ describe("conformance run · C1 C2 C7 C8 on the model", () => {
     expect({ failing: notPassing(mine), diagnostics }).toEqual({ failing: [], diagnostics: [] });
     for (const entry of mine) expect(entry.result).toBe("pass");
   }, 600_000);
+
+  it("makes an in-repo partial run inadmissible and says why", async () => {
+    const receipt = await runOAuthStoreConformanceV1(fixture, { only: LOTS });
+    // §10 acceptance 3: a receipt produced in this repository is refused, and the reasons name
+    // each cause. The suite is resolved through the workspace link, the tree carries the branch's
+    // own edits, the suite is a prerelease before G2, and the run covered four steps of eleven.
+    expect(receipt.admissible).toBe(false);
+    expect(receipt.inadmissibleReasons).toEqual(
+      expect.arrayContaining(["workspace-link", "suite-mismatch", "dirty-tree", "partial-run", "not-covered-check"]),
+    );
+  }, 600_000);
 });
