@@ -37,6 +37,20 @@ import { envelopeAad, openPrivateKey } from "./model/jwks.js";
 
 export const v = 1 as const;
 
+export interface MutateContext {
+  schema: string;
+  now: () => Date;
+  logs: string[];
+  adminSql: SqlPort;
+  policy: {
+    accessTokenTtlSeconds: number;
+    refreshTtlSeconds: number;
+    authCodeTtlSeconds: number;
+    jwksPropagationSeconds: number;
+    verificationSkewSeconds: number;
+  };
+}
+
 export interface ModelFixtureOptions {
   connectionString: string;
   /** Where the run's `package-lock.json` lives; the suite reads it for §6. */
@@ -53,9 +67,9 @@ export interface ModelFixtureOptions {
    * deliberately wrong library can be run through the real suite. Omitted by every other caller,
    * which is what keeps the model itself unmutated.
    */
-  mutate?: (subject: OAuthStoresSubjectV1) => OAuthStoresSubjectV1;
-  /** Optional fixture-level hook for mutants that alter boot, migrate, or routes (§8). */
-  mutateFixture?: (fixture: ModelFixture) => void;
+  mutate?: (subject: ModelSubject, ctx: MutateContext) => OAuthStoresSubjectV1;
+  /** Optional fixture-level hook for mutants that alter boot, migrate, recover, or routes (§8). */
+  mutateFixture?: (fixture: ModelFixture, helpers: { pool: Pool; logs: string[]; bootModel: (schema: string) => Promise<OAuthStoresSubjectV1> }) => void;
 }
 
 export interface ModelFixture extends HostFixtureV1 {
@@ -129,6 +143,39 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
 
   await createHostSchema(adminSql);
 
+  const makeSubject = (schema: string, provider: InstrumentedKekProviderV1): OAuthStoresSubjectV1 => {
+    const subject = modelSubject({
+      sql: instrumented,
+      schema,
+      kek: provider,
+      now: clock.now,
+      policy: {
+        refreshTtlSeconds: options.policy.refreshTtlSeconds,
+        jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
+        accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
+        verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
+      },
+      kekAvailable: async (ref) => kek.serves(ref),
+      logs,
+    });
+    open.push(subject);
+    return options.mutate === undefined
+      ? subject
+      : options.mutate(subject, {
+          schema,
+          now: clock.now,
+          logs,
+          adminSql,
+          policy: {
+            accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
+            refreshTtlSeconds: options.policy.refreshTtlSeconds,
+            authCodeTtlSeconds: options.policy.authCodeTtlSeconds,
+            jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
+            verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
+          },
+        });
+  };
+
   const boot = async (opts: {
     schema: string;
     kek?: KekVariant;
@@ -148,23 +195,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
     } catch {
       return { ok: false, error: { v: 1, code: "kek_unavailable" } };
     }
-    const subject = modelSubject({
-      sql: instrumented,
-      schema: opts.schema,
-      kek: provider,
-      now: clock.now,
-      policy: {
-        refreshTtlSeconds: options.policy.refreshTtlSeconds,
-        jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
-        accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
-        verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
-      },
-      kekAvailable: async (ref) => kek.serves(ref),
-      logs,
-    });
-    open.push(subject);
-    const handed = options.mutate === undefined ? subject : options.mutate(subject);
-    return { ok: true, value: handed };
+    return { ok: true, value: makeSubject(opts.schema, provider) };
   };
 
   const withAdmin = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -292,7 +323,11 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
       await adminPool.end().catch(() => undefined);
     },
   };
-  options.mutateFixture?.(fixture);
+  options.mutateFixture?.(fixture, {
+    pool,
+    logs,
+    bootModel: async (schema) => makeSubject(schema, kek.provider),
+  });
   return fixture;
 }
 

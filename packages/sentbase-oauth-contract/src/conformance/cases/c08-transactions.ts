@@ -52,6 +52,7 @@ async function ownFamily(run: CaseRun, subject: Awaited<ReturnType<CaseRun["boot
 export const caseC8: CaseDefinition = {
   id: "C8",
   setup: async (run) => {
+    await run.fixture.membership.setAccountActive(principalOf(run, "u-ada"), true);
     for (const tenant of run.vectors.world.tenants) {
       await run.fixture.membership.enrol({ principalId: principalOf(run, "u-ada"), tenantId: tenantOf(run, tenant) });
     }

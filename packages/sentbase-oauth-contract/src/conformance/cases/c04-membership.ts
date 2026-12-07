@@ -152,16 +152,19 @@ export const caseC4: CaseDefinition = {
           "c4.account family",
         );
         await run.fixture.membership.setAccountActive(principalOf(run, "u-ada"), false);
-        const refused = await rotateFamily(run, family.token);
-        assert(refused.kind === "refused", "rotate for an inactive account", refused.kind, "accepted");
-        const created = await issueFamily(run, grantOf(run, "c-web", "u-ada", "t-alpha", "tasks.read offline_access"));
-        assert(
-          created.kind === "refused" && created.code === "membership_inactive",
-          "createFamily for an inactive account",
-          created.kind,
-          "accepted",
-        );
-        await run.fixture.membership.setAccountActive(principalOf(run, "u-ada"), true);
+        try {
+          const refused = await rotateFamily(run, family.token);
+          assert(refused.kind === "refused", "rotate for an inactive account", refused.kind, "accepted");
+          const created = await issueFamily(run, grantOf(run, "c-web", "u-ada", "t-alpha", "tasks.read offline_access"));
+          assert(
+            created.kind === "refused" && created.code === "membership_inactive",
+            "createFamily for an inactive account",
+            created.kind,
+            "accepted",
+          );
+        } finally {
+          await run.fixture.membership.setAccountActive(principalOf(run, "u-ada"), true);
+        }
         const revived = await rotateFamily(run, family.token);
         assert(revived.kind === "refused", "the pre-deactivation family after reactivation", revived.kind, "accepted");
       },
