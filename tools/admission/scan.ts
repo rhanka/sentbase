@@ -73,9 +73,11 @@ export async function scanImage(
   // The inventory covers every operand, not just the first: one register, one scan, all the paths a
   // verdict may look for.
   const operands = options.policy.operands ?? [];
+  const serverBinaries = union(operands.map((operand) => operand.serverBinary).filter(Boolean));
   const inventory = await buildImageInventory(exportStream, {
     requiredBinaries: union(operands.flatMap((operand) => operand.requiredBinaries ?? [])),
-    serverBinary: operands[0]?.serverBinary ?? "/usr/lib/postgresql/$1/bin/postgres",
+    serverBinary: serverBinaries[0] ?? "/usr/lib/postgresql/$1/bin/postgres",
+    serverBinaries: serverBinaries.length > 0 ? serverBinaries : ["/usr/lib/postgresql/$1/bin/postgres"],
     inventoryBinaries: union(operands.flatMap((operand) => operand.inventoryBinaries ?? [])),
     commonLicenceFamilies: options.policy.commonLicenceFamilies ?? {},
   });

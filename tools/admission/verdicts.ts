@@ -427,7 +427,7 @@ export function licenceReasons(packages: PackageFact[], policy: Policy, firstPar
     const expression = expressions.length === 1 ? expressions[0]! : expressions.map((one) => `(${one})`).join(" AND ");
     const cls = reasonClassFor(expression, { ...policy, allow });
     if (cls === null) continue;
-    if (firstParty && cls !== "licence-unknown") {
+    if (firstParty) {
       reasons.push(`first-party-not-mit:${origin}:${pkg.name}(${expression})`);
       continue;
     }
@@ -478,15 +478,22 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
     const packages = subject.evidence?.packages ?? [];
     const reasons: string[] = [];
     const expression = subject.evidence?.ledger ?? packages[0]?.licences[0] ?? null;
-    if (expression === null) reasons.push(`licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`);
-    else {
+    if (expression === null) {
+      reasons.push(
+        subject.firstParty
+          ? `first-party-not-mit:${subject.ref}`
+          : `licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`,
+      );
+    } else {
       const allow = subject.firstParty ? policy.firstPartyAllow : policy.allow;
       const cls = reasonClassFor(expression, { ...policy, allow });
       // A first-party workspace is ours: any licence outside `firstPartyAllow` is the structural
       // `first-party-not-mit`, never a class a decision could cover (§3.6).
-      if (subject.firstParty) reasons.push(`first-party-not-mit:${subject.ref}`);
-      else if (cls === "licence-unknown") reasons.push(`licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`);
-      else if (cls !== null) reasons.push(`${cls}:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}(${expression})`);
+      if (cls !== null) {
+        if (subject.firstParty) reasons.push(`first-party-not-mit:${subject.ref}`);
+        else if (cls === "licence-unknown") reasons.push(`licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`);
+        else reasons.push(`${cls}:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}(${expression})`);
+      }
     }
     return sortedReasons(reasons);
   }
