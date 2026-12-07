@@ -625,7 +625,17 @@ export interface Pin {
   ledger: string | null;
 }
 
+export interface ArtifactPinSpec {
+  version?: string;
+  url: string;
+  sha256: string;
+}
+
 export interface Versions {
+  operator?: ArtifactPinSpec;
+  plugin?: ArtifactPinSpec;
+  certManager?: ArtifactPinSpec;
+  k3d?: ArtifactPinSpec;
   images?: {
     repository: string;
     tag: string;
@@ -699,7 +709,7 @@ export function imageSubjects(pins: Pin[], evidence: Map<string, Evidence>): Sub
     const facts = evidence.get(hexOfDigest(pin.digest));
     return {
       kind: "image",
-      ref: `${pin.repository}:${pin.tag}`,
+      ref: pin.tag ? `${pin.repository}:${pin.tag}` : pin.repository,
       digest: pin.digest,
       scope: pin.scope,
       evidence: facts ? { ...facts, ledger: pin.ledger } : undefined,

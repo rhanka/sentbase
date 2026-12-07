@@ -12,21 +12,7 @@ evidence="$work/admission/evidence/images"
 inspect_dir="$work/tmp/ci/admission-scan"
 mkdir -p "$evidence" "$inspect_dir"
 
-node -e '
-const fs = require("node:fs");
-const pins = JSON.parse(fs.readFileSync("tools/cnpg-lab/versions.json", "utf8"));
-const rows = pins.images.map((i) => ({ repository: i.repository, tag: i.tag, digest: i.digest }));
-rows.push({ repository: pins.legacy.k3s.repository, tag: pins.legacy.k3s.tag, digest: pins.legacy.k3s.digest });
-const filter = process.env.IMAGES ? new RegExp(process.env.IMAGES) : null;
-const seen = new Set();
-for (const row of rows) {
-  const ref = `${row.repository}:${row.tag}`;
-  if (filter && !filter.test(ref)) continue;
-  if (seen.has(row.digest)) continue;
-  seen.add(row.digest);
-  process.stdout.write(`${row.repository} ${row.digest}\n`);
-}
-' >"$inspect_dir/pins.txt"
+ADMISSION_WORK="$work" node_modules/.bin/tsx tools/admission/pins.ts --list-images >"$inspect_dir/pins.txt"
 
 scanned=0
 skipped=0
@@ -51,17 +37,10 @@ done <"$inspect_dir/pins.txt"
 printf 'images scanned: %s, already present: %s\n' "$scanned" "$skipped"
 
 # URL artifacts: the three YAML manifests and the k3d binary.
-node -e '
-const pins = JSON.parse(require("node:fs").readFileSync("tools/cnpg-lab/versions.json", "utf8"));
-for (const key of ["operator", "plugin", "certManager"]) process.stdout.write(`manifest ${key} ${pins[key].url}\n`);
-process.stdout.write(`binary k3d ${pins.k3d.url}\n`);
-' >"$inspect_dir/artifacts.txt"
+ADMISSION_WORK="$work" node_modules/.bin/tsx tools/admission/pins.ts --list-artifacts >"$inspect_dir/artifacts.txt"
 
-while read -r kind key url; do
+while read -r kind key expected_sha url; do
   file="$inspect_dir/$key.download"
   curl -fsSL --retry 3 --output "$file" "$url"
-  case "$kind" in
-    manifest) node_modules/.bin/tsx tools/admission/scan.ts --artifact "$url" k8s-manifest "$file" ;;
-    binary) node_modules/.bin/tsx tools/admission/scan.ts --artifact "$url" binary "$file" ;;
-  esac
+  node_modules/.bin/tsx tools/admission/scan.ts --artifact "$url" "$kind" "$file"
 done <"$inspect_dir/artifacts.txt"

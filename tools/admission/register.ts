@@ -5,7 +5,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ADMISSION,
   HEX64,
   ROOT,
   readJson,
@@ -13,11 +12,13 @@ import {
   sha256,
   stableJson,
 } from "./common.js";
+import { allArtifactPins, allDockerfilePins, allImagePins, type ArtifactPin } from "./pins.js";
 import {
   decisionCovers,
   dockerfileReasons,
   imageSubjects,
   ledgerPins,
+  sortedReasons,
   subjectReasons,
   utcDay,
   type Decision,
@@ -83,26 +84,79 @@ export function sbomSubjects(sbom: Sbom, kind: "npm" | "crate"): Subject[] {
   return subjects;
 }
 
-/** Every URL artifact of `evidence/artifacts`, with rule 7 applied against the ledger. */
-export function artifactSubjects(admission: string, ledgerReferences: ReadonlySet<string>): Subject[] {
+/** Validates that a committed artifact evidence object matches its pin (§2, §3.3). */
+export function artifactEvidenceMatchesPin(artifact: unknown, pin: ArtifactPin): boolean {
+  if (!artifact || typeof artifact !== "object") return false;
+  const value = artifact as Partial<ArtifactEvidence>;
+  return (
+    value.sha256 === pin.sha256 &&
+    value.kind === pin.kind &&
+    Array.isArray(value.urls) &&
+    value.urls.includes(pin.url) &&
+    Array.isArray(value.referencedImages)
+  );
+}
+
+/**
+ * Every URL artifact subject derived from the `versions.json` pins (§2): missing or mismatched
+ * evidence yields `no-evidence`, scope always comes from the pin, and rule 7 is applied against
+ * the ledger for manifests.
+ */
+export function artifactSubjects(
+  admission: string,
+  pins: ArtifactPin[],
+  ledgerRefs: ReadonlySet<string>,
+): Subject[] {
   const directory = join(admission, "evidence/artifacts");
-  if (!existsSync(directory)) return [];
   const subjects: Subject[] = [];
-  for (const file of readdirSync(directory).sort()) {
-    if (!file.endsWith(".json")) continue;
-    const hex = file.slice(0, -5);
-    if (!HEX64.test(hex)) throw new Error(`invalid artifact evidence name: ${file}`);
-    const artifact = readJson<ArtifactEvidence>(join(directory, file));
-    if (artifact.sha256 !== hex) throw new Error(`artifact evidence ${file} does not hash to its name`);
-    const reasons = artifact.referencedImages
-      .filter((reference) => !ledgerReferences.has(reference))
-      .map((reference) => `unlisted-image:${reference}`);
+  for (const pin of pins) {
+    const digest = `sha256:${pin.sha256}`;
+    const filePath = join(directory, `${pin.sha256}.json`);
+    if (!existsSync(filePath)) {
+      subjects.push({
+        kind: "artifact",
+        ref: digest,
+        digest,
+        scope: pin.scope,
+        reasons: ["no-evidence"],
+      });
+      continue;
+    }
+    let artifact: ArtifactEvidence;
+    try {
+      artifact = readJson<ArtifactEvidence>(filePath);
+    } catch {
+      subjects.push({
+        kind: "artifact",
+        ref: digest,
+        digest,
+        scope: pin.scope,
+        reasons: ["no-evidence"],
+      });
+      continue;
+    }
+    if (!artifactEvidenceMatchesPin(artifact, pin)) {
+      subjects.push({
+        kind: "artifact",
+        ref: digest,
+        digest,
+        scope: pin.scope,
+        reasons: ["no-evidence"],
+      });
+      continue;
+    }
+    const reasons =
+      pin.kind === "k8s-manifest"
+        ? artifact.referencedImages
+            .filter((reference) => !ledgerRefs.has(reference))
+            .map((reference) => `unlisted-image:${reference}`)
+        : [];
     subjects.push({
       kind: "artifact",
-      ref: `sha256:${hex}`,
-      digest: `sha256:${hex}`,
-      scope: artifact.scope ?? "release",
-      reasons,
+      ref: digest,
+      digest,
+      scope: pin.scope,
+      reasons: sortedReasons(reasons),
       evidence: { packages: [] },
     });
   }
@@ -120,24 +174,29 @@ export function ledgerReferences(pins: { repository: string; tag: string; digest
 }
 
 /**
- * Every subject of the register: image pins, npm and cargo closure, URL artifacts, our own
- * Dockerfile and the candidate components. Reasons are computed here against the policy so the
- * verdicts tool and the gate read exactly the same rows.
+ * Every subject of the register: image pins (`versions.json`, `tools/Dockerfile.pins`,
+ * `Dockerfile.alpine` base), npm and cargo closures, URL artifact pins, our own `Dockerfile.alpine`
+ * plus lab Dockerfiles, first-party manifests, and candidate components. Reasons are computed here
+ * against the policy so the verdicts tool and the gate read exactly the same rows.
  *
- * The Dockerfile subject carries the union of rule 6 on the file and its base image's reasons, per
- * §3.6: our own image is the thing that ships.
+ * The `Dockerfile.alpine` subject carries the exact union of rule 6 on the file, its base-digest
+ * image subject's reasons, and the cargo `release` closure reasons (§3.6).
  */
 export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
   const admission = join(root, "admission");
   const versions = readJson<Versions>(join(root, "tools/cnpg-lab/versions.json"));
-  const pins = ledgerPins(versions);
+  const ledgerOnlyPins = ledgerPins(versions);
+  const pins = allImagePins(root);
+  const artifactPins = allArtifactPins(root);
 
   const evidence = new Map<string, Evidence>();
   const evidenceDir = join(admission, "evidence/images");
   if (existsSync(evidenceDir)) {
     for (const file of readdirSync(evidenceDir).sort()) {
       if (!file.endsWith(".json")) continue;
-      evidence.set(file.slice(0, -5), readJson<Evidence>(join(evidenceDir, file)));
+      const hex = file.slice(0, -5);
+      if (!HEX64.test(hex)) continue;
+      evidence.set(hex, readJson<Evidence>(join(evidenceDir, file)));
     }
   }
 
@@ -147,26 +206,16 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     if (operand && operand.forbiddenTagPatterns.some((pattern) => new RegExp(pattern).test(pin.tag))) forbidden.add(pin.digest);
   }
 
-  const subjects: Subject[] = imageSubjects(pins, evidence);
-  subjects.push(...sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/npm.cdx.json"), {}), "npm"));
-  subjects.push(...sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/cargo.cdx.json"), {}), "crate"));
-  subjects.push(...artifactSubjects(admission, ledgerReferences(pins)));
-
-  const dockerfilePath = join(root, "Dockerfile.alpine");
-  const dockerfileText = existsSync(dockerfilePath) ? readFileSync(dockerfilePath, "utf8") : "";
-  const dockerfileRules = dockerfileReasons(dockerfileText, { buildOutputs: dockerfileBuildOutputs(policy) });
-  subjects.push({
-    kind: "dockerfile",
-    ref: "Dockerfile.alpine",
-    digest: `sha256:${sha256(dockerfileText)}`,
-    scope: "release",
-    reasons: dockerfileRules,
-  });
+  const images = imageSubjects(pins, evidence);
+  const npm = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/npm.cdx.json"), {}), "npm");
+  const cargo = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/cargo.cdx.json"), {}), "crate");
+  const artifacts = artifactSubjects(admission, artifactPins, ledgerReferences(ledgerOnlyPins));
 
   // The first-party workspaces: a licence that is not in `firstPartyAllow` is a refusal (§3.5).
+  const firstParty: Subject[] = [];
   const manifest = readJsonIfPresent<{ license?: unknown }>(join(root, "package.json"), {});
   if (typeof manifest.license === "string" && manifest.license.length > 0) {
-    subjects.push({
+    firstParty.push({
       kind: "npm",
       ref: "pkg:npm/sentbase-workspace",
       digest: null,
@@ -176,17 +225,62 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     });
   }
 
-  const components = readJsonIfPresent<{ id: string; scope?: string }[]>(join(admission, "components.json"), []);
-  for (const component of components) {
-    subjects.push({ kind: "component", ref: component.id, digest: null, scope: component.scope ?? "candidate" });
+  const components: Subject[] = readJsonIfPresent<{ id: string; scope?: string }[]>(join(admission, "components.json"), []).map(
+    (component) => ({ kind: "component", ref: component.id, digest: null, scope: component.scope ?? "candidate" }),
+  );
+
+  const evaluateOne = (subject: Subject): Subject =>
+    subject.kind === "component" || subject.reasons !== undefined
+      ? { ...subject, reasons: sortedReasons(subject.reasons ?? subjectReasons(subject, policy)) }
+      : { ...subject, reasons: subjectReasons(subject, policy, { forbiddenDigests: forbidden }) };
+
+  const evaluatedImages = images.map(evaluateOne);
+  const evaluatedNpm = npm.map(evaluateOne);
+  const evaluatedCargo = cargo.map(evaluateOne);
+  const evaluatedArtifacts = artifacts.map(evaluateOne);
+  const evaluatedFirstParty = firstParty.map(evaluateOne);
+  const evaluatedComponents = components.map(evaluateOne);
+
+  const alpineBasePin = pins.find((pin) => pin.source === "Dockerfile.alpine");
+  const alpineBaseReasons = alpineBasePin
+    ? (evaluatedImages.find(
+        (subject) =>
+          subject.digest === alpineBasePin.digest &&
+          subject.ref === (alpineBasePin.tag ? `${alpineBasePin.repository}:${alpineBasePin.tag}` : alpineBasePin.repository),
+      )?.reasons ?? ["no-evidence"])
+    : [];
+  const cargoReleaseReasons = evaluatedCargo
+    .filter((subject) => subject.scope === "release")
+    .flatMap((subject) => subject.reasons ?? []);
+
+  const dockerfiles: Subject[] = [];
+  for (const df of allDockerfilePins(root)) {
+    const filePath = join(root, df.ref);
+    const text = df.exists ? readFileSync(filePath, "utf8") : "";
+    const buildOutputs = df.ref === "Dockerfile.alpine" ? dockerfileBuildOutputs(policy) : [];
+    const ruleReasons = dockerfileReasons(text, { buildOutputs });
+    const reasons =
+      df.ref === "Dockerfile.alpine"
+        ? sortedReasons([...ruleReasons, ...alpineBaseReasons, ...cargoReleaseReasons])
+        : ruleReasons;
+    dockerfiles.push({
+      kind: "dockerfile",
+      ref: df.ref,
+      digest: `sha256:${sha256(text)}`,
+      scope: df.scope,
+      reasons,
+    });
   }
 
-  const withReasons = subjects.map((subject) =>
-    subject.kind === "component" || subject.reasons !== undefined
-      ? { ...subject, reasons: subject.reasons ?? subjectReasons(subject, policy) }
-      : { ...subject, reasons: subjectReasons(subject, policy, { forbiddenDigests: forbidden }) },
-  );
-  return withReasons;
+  return [
+    ...evaluatedImages,
+    ...evaluatedNpm,
+    ...evaluatedCargo,
+    ...evaluatedArtifacts,
+    ...dockerfiles,
+    ...evaluatedFirstParty,
+    ...evaluatedComponents,
+  ];
 }
 
 /**
