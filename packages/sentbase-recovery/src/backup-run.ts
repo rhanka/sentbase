@@ -15,7 +15,7 @@ import { acquireAdvisoryLock, BACKUP_LOCK_KEY } from "./lock.js";
 import type { S3Client } from "./s3.js";
 import { encrypt, kidOf } from "./sbenc.js";
 import { TarReader } from "./tar.js";
-import { commandArgv, type ExecTransport } from "./transport.js";
+import { commandArgv, type ExecTransport, type SpawnedProcess } from "./transport.js";
 import { objectPrefix, type BaseBackupRecord, type PartRecord } from "./verify.js";
 
 /**
@@ -65,6 +65,25 @@ async function readClockTimestamp(transport: ExecTransport, role: string): Promi
   const stamp = res.stdout.trim();
   if (!stamp) throw new Error("clock_timestamp() returned empty output");
   return stamp;
+}
+
+/**
+ * `docker exec` exit codes meaning the daemon or container itself failed, not the inner command.
+ * Design §3.4 assigns the lost source the lock-loss code: exit 1 with an error result, never an
+ * uncaught rejection.
+ */
+const LOST_SOURCE_CODES = new Set([125, 126, 127, 128]);
+
+function lostSourceCode(detail: string): number | null {
+  const match = /(?:\(|\bexited\s+)(12[5678])\b/.exec(detail);
+  if (!match) return null;
+  const code = Number(match[1]);
+  return LOST_SOURCE_CODES.has(code) ? code : null;
+}
+
+function lostSourceDetail(raw: string): string {
+  const code = lostSourceCode(raw);
+  return code === null ? raw : `source container lost mid-run (docker exec exited ${code}): ${raw}`;
 }
 
 export async function runBackup(options: BackupRunOptions): Promise<BackupRunResult> {
@@ -130,6 +149,13 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     writer: makeS3(target, "writer", prefix),
   }));
 
+  // P2-6: mirrored outside the main try so the catch-all below reports partial progress
+  // (chosen id, sealed bytes, degraded set) instead of rejecting unhandled.
+  let backupId: string | null = null;
+  let totalCiphertextBytes = 0;
+  const degraded = new Set<string>();
+  let proc: SpawnedProcess | null = null;
+
   try {
     const live = await readLiveDatabase(transport, config.source.role);
     if (live.inRecovery) {
@@ -144,7 +170,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       };
     }
 
-    const degraded = new Set<string>();
     for (const { target, writer } of targets) {
       try {
         const fenceKeys = (await writer.ls(fenceDir)).map((entry) => entry.key);
@@ -187,7 +212,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     // collision with an existing complete base would overwrite its parts in place under the writer
     // key (design §3.5 allows the heartbeat only). Refuse when the prefix already holds anything,
     // regenerating the id with fresh randomness a bounded number of times.
-    let backupId: string;
     if (options.backupId !== undefined) {
       backupId = options.backupId;
       let collision: string | null = null;
@@ -238,9 +262,12 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
         };
       }
     }
+    if (backupId === null) throw new Error("backup id was not settled before pg_basebackup");
+    // Narrowed copy: the upload closures below need a non-null id.
+    const settledId: string = backupId;
     const startTime = await readClockTimestamp(transport, config.source.role);
 
-    const proc = transport.spawn(commandArgv.pgBasebackup(config.source.replicationRole, backupId));
+    proc = transport.spawn(commandArgv.pgBasebackup(config.source.replicationRole, settledId));
     proc.stdin.end();
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
@@ -256,7 +283,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     let manifestBytes: Buffer | null = null;
     const parts: PartRecord[] = [];
     let totalPlaintextBytes = 0;
-    let totalCiphertextBytes = 0;
     let partIndex = 0;
     let pending: Buffer[] = [];
     let pendingLength = 0;
@@ -264,7 +290,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     const uploadRawSlice = async (rawSlice: Buffer): Promise<void> => {
       if (!lock.alive) throw new Error("advisory lock session ended during base backup");
       const name = partName(partIndex);
-      const objectKey = baseKey(prefix, backupId, name);
+      const objectKey = baseKey(prefix, settledId, name);
       const sealed = sealObject({
         plaintext: rawSlice,
         objectKey,
@@ -454,8 +480,8 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
 
     // Write cleartext backup.json, then authenticated backup.json.sbenc (completion marker last).
     const recBytes = serializeRecord(record);
-    const jsonKey = baseKey(prefix, backupId, "backup.json");
-    const sealedKey = baseKey(prefix, backupId, "backup.json.sbenc");
+    const jsonKey = baseKey(prefix, settledId, "backup.json");
+    const sealedKey = baseKey(prefix, settledId, "backup.json.sbenc");
     const sealedRec = sealObject({
       plaintext: recBytes,
       objectKey: sealedKey,
@@ -502,7 +528,31 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       ciphertextBytes: totalCiphertextBytes,
       degradedTargets: [...degraded].sort(),
     };
+  } catch (error) {
+    // P2-6: every failure inside the runner (live reads, spool-adjacent transport errors, S3
+    // errors, lock session end) ends here with exit 1 instead of rejecting unhandled. Explicit
+    // exits above (fence refusals with 3, lock loss with 1) return before this catch.
+    const raw = error instanceof Error ? error.message : String(error);
+    if (proc !== null) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      await proc.exit.catch(() => {});
+    }
+    return {
+      exitCode: 1,
+      backupId,
+      record: null,
+      durationMs: Math.max(0, now() - startedWall),
+      ciphertextBytes: totalCiphertextBytes,
+      degradedTargets: [...degraded].sort(),
+      error: lostSourceDetail(raw),
+    };
   } finally {
-    await lock.release();
+    await lock.release().catch(() => {
+      // Release must never turn a reported result into a rejection.
+    });
   }
 }

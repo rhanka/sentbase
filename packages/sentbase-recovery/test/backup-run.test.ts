@@ -395,4 +395,102 @@ describe("live backup run", () => {
     expect(h.bucket.get(partKey)?.body.equals(stale)).toBe(true);
     expect([...h.bucket.keys()].some((k) => k.endsWith("backup.json.sbenc"))).toBe(false);
   });
+
+  it("returns exit 1 instead of rejecting when the live database read fails because the source is gone (P2-6)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const tarBytes = makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]);
+    const h = makeHarness({ tarBytes });
+    const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "docker") {
+        const sep = args.indexOf("--");
+        const cmd = args.slice(sep + 2);
+        if (cmd[0] === "psql") {
+          return {
+            stdout: "",
+            stderr: "Error response from daemon: No such container: pg-primary",
+            code: 128,
+          };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({ execFile: failingExecFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      walWaitTimeoutMs: 50,
+      walWaitPollMs: 10,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.backupId).toBeNull();
+    expect(res.record).toBeNull();
+    expect(res.error).toMatch(/source container lost.*128/i);
+  });
+
+  it("returns exit 1 instead of rejecting when the backup id-prefix listing fails (P2-6)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const tarBytes = makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]);
+    const h = makeHarness({ tarBytes });
+    const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "s5cmd") {
+        const url = args[args.length - 1]!;
+        if (typeof url === "string" && /\/base\//.test(url)) {
+          return { stdout: "", stderr: "ERROR connection refused", code: 1 };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({ execFile: failingExecFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) =>
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+      walWaitTimeoutMs: 50,
+      walWaitPollMs: 10,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.record).toBeNull();
+    expect(res.error).toMatch(/\/base\//i);
+    expect([...h.bucket.keys()].some((k) => k.includes("/base/"))).toBe(false);
+  });
+
+  it("returns exit 1 instead of rejecting when a required WAL-range listing fails while waiting (P2-6)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const tarBytes = makeTar([
+      { name: "PG_VERSION", body: Buffer.from("16\n") },
+      { name: "backup_manifest", body: Buffer.from(manifestJson, "utf8") },
+    ]);
+    const h = makeHarness({
+      tarBytes,
+      walSegments: ["000000010000000000000002", "000000010000000000000003"],
+    });
+    const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "s5cmd") {
+        const url = args[args.length - 1]!;
+        if (typeof url === "string" && /\/wal\//.test(url)) {
+          return { stdout: "", stderr: "ERROR connection refused", code: 1 };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({ execFile: failingExecFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) =>
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+      partBytes: 2048,
+      walWaitTimeoutMs: 2000,
+      walWaitPollMs: 10,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.record).toBeNull();
+    expect(res.error).toMatch(/\/wal\//i);
+    expect([...h.bucket.keys()].some((k) => k.endsWith("backup.json.sbenc"))).toBe(false);
+  });
 });

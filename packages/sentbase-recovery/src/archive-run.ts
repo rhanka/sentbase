@@ -81,6 +81,25 @@ function parseDfAvailableBytes(stdout: string): number {
   return availKb * 1024;
 }
 
+/**
+ * `docker exec` exit codes meaning the daemon or container itself failed, not the inner command:
+ * the source container is gone mid-run (S4 removes the primary and its volume). Design §3.4 assigns
+ * the lost source the lock-loss code: exit 1 with a JSON error line, never an uncaught rejection.
+ */
+const LOST_SOURCE_CODES = new Set([125, 126, 127, 128]);
+
+function lostSourceCode(detail: string): number | null {
+  const match = /(?:\(|\bexited\s+)(12[5678])\b/.exec(detail);
+  if (!match) return null;
+  const code = Number(match[1]);
+  return LOST_SOURCE_CODES.has(code) ? code : null;
+}
+
+function lostSourceDetail(raw: string): string {
+  const code = lostSourceCode(raw);
+  return code === null ? raw : `source container lost mid-run (docker exec exited ${code}): ${raw}`;
+}
+
 async function listSpoolNames(transport: ExecTransport): Promise<string[]> {
   const res = await transport.run(["ls", "-1A", transport.spool]);
   if (res.code !== 0) {
@@ -462,7 +481,28 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
     }
 
     return { exitCode: 0, lines, archived, degradedTargets: lastDegraded, heartbeat: lastHeartbeat };
+  } catch (error) {
+    // P2-6: every failure inside the runner (transport errors, spool listing, lock session end,
+    // S3 errors) ends here with exit 1 and one JSON error line instead of rejecting unhandled.
+    // Explicit exits above (fence refusals with 3, lock loss with 1) return before this catch.
+    const raw = error instanceof Error ? error.message : String(error);
+    const detail = lostSourceDetail(raw);
+    try {
+      emit({ event: "error", detail });
+    } catch {
+      // An observer failure must not turn a reported result into a rejection.
+    }
+    return {
+      exitCode: 1,
+      lines,
+      archived,
+      degradedTargets: lastDegraded,
+      heartbeat: lastHeartbeat,
+      error: detail,
+    };
   } finally {
-    await lock.release();
+    await lock.release().catch(() => {
+      // Release must never turn a reported result into a rejection.
+    });
   }
 }

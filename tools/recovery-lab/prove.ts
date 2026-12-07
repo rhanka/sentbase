@@ -25,6 +25,7 @@ import {
   runRestore,
   S3Client,
   verifyTarget,
+  type ArchiveRunResult,
   type BaseBackupRecord,
   type CredentialRole,
   type RecoveryConfig,
@@ -205,19 +206,33 @@ async function waitSpoolEmpty(container = primary, timeoutMs = 45_000): Promise<
 
 function startBackgroundArchiver(config: RecoveryConfig, env: NodeJS.ProcessEnv) {
   const ac = new AbortController();
-  const promise = runArchive({
+  // P2-6: observe the runner immediately so a mid-run failure is recorded instead of escaping as
+  // an uncaught rejection that kills the suite; one scenario failure stays one prove JSON failure.
+  let observed: ArchiveRunResult | null = null;
+  const promise: Promise<ArchiveRunResult> = runArchive({
     config,
     once: false,
     transport: makeTransport(config),
     makeS3: makeS3Factory(env),
     signal: ac.signal,
-  });
+  }).then(
+    (result) => {
+      observed = result;
+      return result;
+    },
+    (error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      observed = { exitCode: 1, lines: [], archived: [], degradedTargets: [], heartbeat: null, error: detail };
+      return observed;
+    },
+  );
   return {
     stop: async () => {
       ac.abort();
       return promise;
     },
     promise,
+    result: () => observed,
   };
 }
 
