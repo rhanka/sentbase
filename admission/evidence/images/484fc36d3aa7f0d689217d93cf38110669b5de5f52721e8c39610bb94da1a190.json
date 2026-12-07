@@ -1,0 +1,2858 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {
+    "/usr/lib/postgresql/17/bin/pg_basebackup": {
+      "mode": "0755",
+      "resolved": "/usr/lib/postgresql/17/bin/pg_basebackup",
+      "sha256": "06544c7c8122e85de974a6bbc85fbaefb2dfc16652deec24bdb2536c8afe83d2",
+      "size": 200216,
+      "type": "file"
+    },
+    "/usr/lib/postgresql/17/bin/pg_receivewal": {
+      "mode": "0755",
+      "resolved": "/usr/lib/postgresql/17/bin/pg_receivewal",
+      "sha256": "8ec92993b2b3e2a748e3c68fed2bfe2d1d95d2ca29f23446d5fb76e87b3cd25a",
+      "size": 117760,
+      "type": "file"
+    },
+    "/usr/lib/postgresql/17/bin/postgres": {
+      "mode": "0755",
+      "resolved": "/usr/lib/postgresql/17/bin/postgres",
+      "sha256": "7dbdb3ba3212ed4839b1728a8b47d7263c3887cba29cf8197b3857f7e1ba6fa8",
+      "size": 10238472,
+      "type": "file"
+    }
+  },
+  "config": {
+    "diffIds": [
+      "sha256:dd57f90311a2567b55ff22eeacff1602fd04ad7566e315957731359eab173b90",
+      "sha256:d8011463546cd05b47b3175bcc6c9a58c535b20c94d8e1cf746156fcf12cc901",
+      "sha256:4a696fcd384735583398416f7c221b4f418a3090044439ccc92a864158406237",
+      "sha256:e6d91169febaa5e3f813796f0ad9e37fe8d533264dae9ca15bbe06dbb0f99b70"
+    ],
+    "env": {
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin"
+    },
+    "labels": {
+      "org.opencontainers.image.authors": "The CloudNativePG Contributors",
+      "org.opencontainers.image.base.digest": "sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2",
+      "org.opencontainers.image.base.name": "docker.io/library/debian:trixie-slim",
+      "org.opencontainers.image.created": "2026-11-23T08:09:46Z",
+      "org.opencontainers.image.description": "A standard PostgreSQL 17.12 container image",
+      "org.opencontainers.image.documentation": "https://github.com/cloudnative-pg/postgres-containers",
+      "org.opencontainers.image.licenses": "Apache-2.0",
+      "org.opencontainers.image.revision": "f717faecf9c35847402333b1007320f728c74cee",
+      "org.opencontainers.image.source": "https://github.com/cloudnative-pg/postgres-containers",
+      "org.opencontainers.image.title": "CloudNativePG PostgreSQL 17.12 standard",
+      "org.opencontainers.image.url": "https://github.com/cloudnative-pg/postgres-containers",
+      "org.opencontainers.image.vendor": "The CloudNativePG Contributors",
+      "org.opencontainers.image.version": "17.12"
+    }
+  },
+  "fileBytes": 661782920,
+  "inventoryBinaries": {
+    "pg_dump": [
+      "/usr/lib/postgresql/17/bin/pg_dump"
+    ],
+    "pg_restore": [
+      "/usr/lib/postgresql/17/bin/pg_restore"
+    ]
+  },
+  "osRelease": {
+    "id": "debian",
+    "versionId": "13"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+"
+      ],
+      "name": "adduser",
+      "origin": "dpkg",
+      "version": "3.152"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2+ and curl",
+        "BSD-3-clause",
+        "Expat",
+        "GPL-2",
+        "curl"
+      ],
+      "name": "apt",
+      "origin": "dpkg",
+      "version": "3.0.4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "verbatim"
+      ],
+      "name": "base-files",
+      "origin": "dpkg",
+      "version": "13.8+deb13u8"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2",
+        "public-domain"
+      ],
+      "name": "base-passwd",
+      "origin": "dpkg",
+      "version": "3.6.7"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-3+ with Bison exception",
+        "GPL-2+",
+        "GFDL-NIV-1.3",
+        "Latex2e",
+        "BSD-4-clause-UC and MIT-like",
+        "BSD-4-clause-UC",
+        "MIT-like",
+        "permissive"
+      ],
+      "name": "bash",
+      "origin": "dpkg",
+      "version": "5.2.37-2+b10"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "bsdutils",
+      "origin": "dpkg",
+      "version": "1:2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "MPL-2.0"
+      ],
+      "name": "ca-certificates",
+      "origin": "dpkg",
+      "version": "20250419+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-3+ and BSD-4-clause-UC",
+        "BSD-4-clause-UC",
+        "GPL-3+ and ISC",
+        "ISC",
+        "FSFULLR",
+        "GFDL-NIV-1.3"
+      ],
+      "name": "coreutils",
+      "origin": "dpkg",
+      "version": "9.7-3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-Clause",
+        "public-domain",
+        "GPL-2+",
+        "BSD-3-clause"
+      ],
+      "name": "dash",
+      "origin": "dpkg",
+      "version": "0.5.12-12"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-2-clause"
+      ],
+      "name": "debconf",
+      "origin": "dpkg",
+      "version": "1.5.91"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL"
+      ],
+      "name": "debian-archive-keyring",
+      "origin": "dpkg",
+      "version": "2025.1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "public-domain",
+        "SMAIL-GPL"
+      ],
+      "name": "debianutils",
+      "origin": "dpkg",
+      "version": "5.23.2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "FSFULLR",
+        "GPL-3+ and FSFULLR",
+        "LGPL-2.1+",
+        "GPL-3+ with autoconf exception",
+        "GPL-3+ with texinfo exception",
+        "LGPL-2.0+",
+        "GPL-2+",
+        "X11",
+        "FSFAP",
+        "GFDL-NIV-1.3",
+        "LGPL-3.0+",
+        "LGPL-3.0+ or GPL-2+",
+        "public-domain"
+      ],
+      "name": "diffutils",
+      "origin": "dpkg",
+      "version": "1:3.10-4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "dirmngr",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1+b5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "public-domain-s-s-d"
+      ],
+      "name": "dpkg",
+      "origin": "dpkg",
+      "version": "1.22.22"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GFDL-NIV-1.3+ or GFDL-NIV-1.3+",
+        "GPL-3+",
+        "FSFAP",
+        "GFDL-NIV-1.3+",
+        "GPL-2+ with Autoconf-data exception",
+        "GPL-3+ with Autoconf-data exception",
+        "FSFULLR",
+        "GPL-2+",
+        "X11",
+        "public-domain",
+        "LGPL-2.1+",
+        "GPL with automake exception",
+        "LGPL-2+",
+        "LGPL-3+",
+        "BSD-3-clause or GPL-3+",
+        "GPL-3+ with Bison-2.2 exception",
+        "LGPL-3",
+        "FSFULLR or GPL or LGPL",
+        "ISC or LGPL-2.1+",
+        "BSD-3-clause or LGPL-3+",
+        "BSD-3-clause or LGPL-2.1+",
+        "BSD-3-clause",
+        "GPL",
+        "ISC",
+        "LGPL"
+      ],
+      "name": "findutils",
+      "origin": "dpkg",
+      "version": "4.10.0-3"
+    },
+    {
+      "families": [
+        "GFDL",
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "Artistic",
+        "GFDL-1.2",
+        "GPL",
+        "GPL-3",
+        "GPL.",
+        "LGPL."
+      ],
+      "name": "gcc-14-base",
+      "origin": "dpkg",
+      "version": "14.2.0-19"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gnupg",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gnupg-l10n",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gpg",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1+b5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gpg-agent",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1+b5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gpgconf",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1+b5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "permissive",
+        "LGPL-2.1+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "GPL-3+ or BSD-3-clause",
+        "LGPL-3+",
+        "RFC-Reference",
+        "TinySCHEME",
+        "CC0-1.0",
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "gpgsm",
+      "origin": "dpkg",
+      "version": "2.4.7-21+deb13u1+b5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+"
+      ],
+      "name": "grep",
+      "origin": "dpkg",
+      "version": "3.11-4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GFDL-1.3+-no-invariant",
+        "FSF-manpages"
+      ],
+      "name": "gzip",
+      "origin": "dpkg",
+      "version": "1.13-1+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "hostname",
+      "origin": "dpkg",
+      "version": "3.25"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "GPL-2+"
+      ],
+      "name": "init-system-helpers",
+      "origin": "dpkg",
+      "version": "1.69~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "LGPL-2+"
+      ],
+      "name": "libacl1",
+      "origin": "dpkg",
+      "version": "2.3.2-2+b1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "BSD-3-clause or GPL-2+",
+        "LGPL-2.1+",
+        "GPL-2",
+        "BSD-3-clause"
+      ],
+      "name": "libapparmor1",
+      "origin": "dpkg",
+      "version": "4.1.0-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2+ and curl",
+        "BSD-3-clause",
+        "Expat",
+        "GPL-2",
+        "curl"
+      ],
+      "name": "libapt-pkg7.0",
+      "origin": "dpkg",
+      "version": "3.0.4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "FSFULLR",
+        "FSFULLRWD",
+        "GPL-2+ with Autoconf-data exception",
+        "GPL-3+ with Autoconf-data exception",
+        "X11",
+        "GPL-2+ with Libtool exception",
+        "GPL-3+",
+        "LGPL-3+",
+        "LGPL-2.1",
+        "GPL-2.with.nonstandard.Autoconf-data.exception",
+        "GPL-3+ with Autoconf-2.0~Archive exception"
+      ],
+      "name": "libassuan9",
+      "origin": "dpkg",
+      "version": "3.0.2-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "LGPL-2+"
+      ],
+      "name": "libattr1",
+      "origin": "dpkg",
+      "version": "1:2.5.2-3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2",
+        "LGPL-2.1"
+      ],
+      "name": "libaudit-common",
+      "origin": "dpkg",
+      "version": "1:4.0.2-2+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2",
+        "LGPL-2.1"
+      ],
+      "name": "libaudit1",
+      "origin": "dpkg",
+      "version": "1:4.0.2-2+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "libblkid1",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "BSD-3-clause-Regents",
+        "BSD-3-clause-Regents and BSD-2-clause-NetBSD",
+        "BSD-3-clause-author",
+        "BSD-3-clause-John-Birrell",
+        "BSD-5-clause-Peter-Wemm",
+        "BSD-2-clause-NetBSD",
+        "BSD-2-clause",
+        "BSD-2-clause-verbatim",
+        "BSD-2-clause-author",
+        "ISC",
+        "ISC-Original",
+        "Expat",
+        "public-domain",
+        "Beerware"
+      ],
+      "name": "libbsd0",
+      "origin": "dpkg",
+      "version": "0.12.2-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-variant",
+        "GPL-2"
+      ],
+      "name": "libbz2-1.0",
+      "origin": "dpkg",
+      "version": "1.0.8-6"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2+",
+        "LGPL-2.1+-with-link-exception",
+        "LGPL-3+",
+        "GPL-2+",
+        "GPL-2+-with-link-exception",
+        "LGPL-2.1+ and GPL-2",
+        "GPL-3+",
+        "FSFAP",
+        "Carnegie",
+        "Carnegie and LGPL-2.1+",
+        "Inner-Net and LGPL-2.1+",
+        "MIT-like-Lord",
+        "BSD-like-Spencer",
+        "PCRE",
+        "BSD-3-clause-Carnegie",
+        "Unicode-DFS-2016",
+        "BSL-1.0",
+        "SunPro",
+        "LGPL-2.1+ and SunPro",
+        "CORE-MATH",
+        "BSD-3-clause-Berkeley",
+        "BSD-3-clause-Berkeley and BSD-3-clause-WIDE",
+        "BSD-3-clause-Berkeley and LGPL-2.1+",
+        "BSD-2-clause or GPL-2",
+        "BSD-3-clause-Oracle",
+        "BSD-3-clause-Berkeley and DEC",
+        "BSD-3-clause-Berkeley and DEC and IBM and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and DEC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and ISC",
+        "BSD-3-clause-Berkeley and LGPL-2.1+ and Univ-Coimbra",
+        "IBM and ISC",
+        "ISC",
+        "ISC and LGPL-2.1+",
+        "public-domain",
+        "BSD-2-clause",
+        "BSD-3-clause-WIDE",
+        "Univ-Coimbra",
+        "DEC",
+        "GPL-2",
+        "IBM",
+        "Inner-Net"
+      ],
+      "name": "libc-bin",
+      "origin": "dpkg",
+      "version": "2.41-12+deb13u5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2+",
+        "LGPL-2.1+-with-link-exception",
+        "LGPL-3+",
+        "GPL-2+",
+        "GPL-2+-with-link-exception",
+        "LGPL-2.1+ and GPL-2",
+        "GPL-3+",
+        "FSFAP",
+        "Carnegie",
+        "Carnegie and LGPL-2.1+",
+        "Inner-Net and LGPL-2.1+",
+        "MIT-like-Lord",
+        "BSD-like-Spencer",
+        "PCRE",
+        "BSD-3-clause-Carnegie",
+        "Unicode-DFS-2016",
+        "BSL-1.0",
+        "SunPro",
+        "LGPL-2.1+ and SunPro",
+        "CORE-MATH",
+        "BSD-3-clause-Berkeley",
+        "BSD-3-clause-Berkeley and BSD-3-clause-WIDE",
+        "BSD-3-clause-Berkeley and LGPL-2.1+",
+        "BSD-2-clause or GPL-2",
+        "BSD-3-clause-Oracle",
+        "BSD-3-clause-Berkeley and DEC",
+        "BSD-3-clause-Berkeley and DEC and IBM and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and DEC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and ISC",
+        "BSD-3-clause-Berkeley and LGPL-2.1+ and Univ-Coimbra",
+        "IBM and ISC",
+        "ISC",
+        "ISC and LGPL-2.1+",
+        "public-domain",
+        "BSD-2-clause",
+        "BSD-3-clause-WIDE",
+        "Univ-Coimbra",
+        "DEC",
+        "GPL-2",
+        "IBM",
+        "Inner-Net"
+      ],
+      "name": "libc-l10n",
+      "origin": "dpkg",
+      "version": "2.41-12+deb13u5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2+",
+        "LGPL-2.1+-with-link-exception",
+        "LGPL-3+",
+        "GPL-2+",
+        "GPL-2+-with-link-exception",
+        "LGPL-2.1+ and GPL-2",
+        "GPL-3+",
+        "FSFAP",
+        "Carnegie",
+        "Carnegie and LGPL-2.1+",
+        "Inner-Net and LGPL-2.1+",
+        "MIT-like-Lord",
+        "BSD-like-Spencer",
+        "PCRE",
+        "BSD-3-clause-Carnegie",
+        "Unicode-DFS-2016",
+        "BSL-1.0",
+        "SunPro",
+        "LGPL-2.1+ and SunPro",
+        "CORE-MATH",
+        "BSD-3-clause-Berkeley",
+        "BSD-3-clause-Berkeley and BSD-3-clause-WIDE",
+        "BSD-3-clause-Berkeley and LGPL-2.1+",
+        "BSD-2-clause or GPL-2",
+        "BSD-3-clause-Oracle",
+        "BSD-3-clause-Berkeley and DEC",
+        "BSD-3-clause-Berkeley and DEC and IBM and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and DEC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and ISC",
+        "BSD-3-clause-Berkeley and LGPL-2.1+ and Univ-Coimbra",
+        "IBM and ISC",
+        "ISC",
+        "ISC and LGPL-2.1+",
+        "public-domain",
+        "BSD-2-clause",
+        "BSD-3-clause-WIDE",
+        "Univ-Coimbra",
+        "DEC",
+        "GPL-2",
+        "IBM",
+        "Inner-Net"
+      ],
+      "name": "libc6",
+      "origin": "dpkg",
+      "version": "2.41-12+deb13u5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "GPL-2+",
+        "GPL-3"
+      ],
+      "name": "libcap-ng0",
+      "origin": "dpkg",
+      "version": "0.8.5-4+b1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL-2",
+        "BSD-3-clause or GPL-2+",
+        "BSD-3-clause",
+        "GPL-2",
+        "GPL-2+"
+      ],
+      "name": "libcap2",
+      "origin": "dpkg",
+      "version": "1:2.75-10+deb13u1+b3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2",
+        "GPL-2+",
+        "0BSD",
+        "Expat",
+        "BSD-3-Clause-Variant",
+        "BSD-3-Clause",
+        "BSD-4-Clause-CMU",
+        "LGPL-2",
+        "Apache-2",
+        "ISC",
+        "GPL or MIT-US-export",
+        "Kazlib",
+        "Latex2e",
+        "GPL-2+ with Texinfo exception"
+      ],
+      "name": "libcom-err2",
+      "origin": "dpkg",
+      "version": "1.47.2-3+b12"
+    },
+    {
+      "families": [],
+      "licenceSource": "prose",
+      "licences": [],
+      "name": "libcrypt1",
+      "origin": "dpkg",
+      "version": "1:4.4.38-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Sleepycat and BSD-3-clause",
+        "Sleepycat",
+        "BSD-3-clause",
+        "Ms-PL",
+        "GPL or Artistic",
+        "X11",
+        "MIT-old",
+        "TCL-like",
+        "BSD-3-clause-fjord",
+        "GPL-3",
+        "zlib",
+        "Artistic or BSD-3-clause",
+        "GPL"
+      ],
+      "name": "libdb5.3t64",
+      "origin": "dpkg",
+      "version": "5.3.28+dfsg2-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-2-Clause",
+        "GPL-2+",
+        "BSD-2-clause"
+      ],
+      "name": "libdebconfclient0",
+      "origin": "dpkg",
+      "version": "0.280"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause"
+      ],
+      "name": "libedit2",
+      "origin": "dpkg",
+      "version": "3.1-20250104-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Expat",
+        "X11",
+        "GPL-2+",
+        "GPL-3+",
+        "MPL-1.1 or GPL-2+ or LGPL-2.1+",
+        "public-domain",
+        "GPL"
+      ],
+      "name": "libffi8",
+      "origin": "dpkg",
+      "version": "3.4.8-2"
+    },
+    {
+      "families": [
+        "GFDL",
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "Artistic",
+        "GFDL-1.2",
+        "GPL",
+        "GPL-3",
+        "GPL.",
+        "LGPL."
+      ],
+      "name": "libgcc-s1",
+      "origin": "dpkg",
+      "version": "14.2.0-19"
+    },
+    {
+      "families": [
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-2",
+        "LGPL"
+      ],
+      "name": "libgcrypt20",
+      "origin": "dpkg",
+      "version": "1.11.0-7+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-2+",
+        "GFDL-NIV-1.3+"
+      ],
+      "name": "libgdbm-compat4t64",
+      "origin": "dpkg",
+      "version": "1.24-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-2+",
+        "GFDL-NIV-1.3+"
+      ],
+      "name": "libgdbm6t64",
+      "origin": "dpkg",
+      "version": "1.24-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+ or LGPL-3+",
+        "GPL-3+",
+        "GPL-3+ with Bison exception",
+        "GPL-2+",
+        "LGPL-3+"
+      ],
+      "name": "libgmp10",
+      "origin": "dpkg",
+      "version": "2:6.3.0+dfsg-3"
+    },
+    {
+      "families": [
+        "GFDL",
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "Apache-2.0",
+        "GFDL-1.3.",
+        "GPL",
+        "GPL-3",
+        "LGPL",
+        "LGPL-3"
+      ],
+      "name": "libgnutls30t64",
+      "origin": "dpkg",
+      "version": "3.8.9-3+deb13u4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2.1+ or BSD-3-clause",
+        "g10-permissive",
+        "GPL-3+",
+        "BSD-3-clause"
+      ],
+      "name": "libgpg-error0",
+      "origin": "dpkg",
+      "version": "1.51-4"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "libgssapi-krb5-2",
+      "origin": "dpkg",
+      "version": "1.21.3-5+deb13u2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-3+ or GPL-2+",
+        "LGPL-2+",
+        "Expat",
+        "GPL-2+",
+        "GPL-3+ with Autoconf exception",
+        "public-domain",
+        "GPL-2",
+        "GAP",
+        "LGPL-3+"
+      ],
+      "name": "libhogweed6t64",
+      "origin": "dpkg",
+      "version": "3.10.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT",
+        "GPL-3"
+      ],
+      "name": "libicu76",
+      "origin": "dpkg",
+      "version": "76.1-4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "LGPL-3+ or GPL-2+",
+        "Expat",
+        "Unicode",
+        "GPL-2+",
+        "LGPL-3+"
+      ],
+      "name": "libidn2-0",
+      "origin": "dpkg",
+      "version": "2.3.8-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "libjson-perl",
+      "origin": "dpkg",
+      "version": "4.10000-1"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "libk5crypto3",
+      "origin": "dpkg",
+      "version": "1.21.3-5+deb13u2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "LGPL-2+"
+      ],
+      "name": "libkeyutils1",
+      "origin": "dpkg",
+      "version": "1.6.3-6"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "libkrb5-3",
+      "origin": "dpkg",
+      "version": "1.21.3-5+deb13u2"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "libkrb5support0",
+      "origin": "dpkg",
+      "version": "1.21.3-5+deb13u2"
+    },
+    {
+      "families": [
+        "GPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL-3"
+      ],
+      "name": "libksba8",
+      "origin": "dpkg",
+      "version": "1.6.7-2+b1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "liblastlog2-2",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "OpenLDAP-2.8",
+        "FSF-unlimited and GPL-2+ with Autoconf exception",
+        "GPL-3+ with Autoconf exception",
+        "FSF-unlimited",
+        "GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+",
+        "GPL-2+ with Autoconf exception",
+        "GPL-2+",
+        "OpenLDAP-2.8 and UMich and F5",
+        "OpenLDAP-2.8 and UMich",
+        "OpenLDAP-2.8 and JCG and UMich",
+        "OpenLDAP-2.8 and FSF-unlimited and GPL-2+ with Libtool exception",
+        "FSF-unlimited and GPL-2+ with Libtool exception",
+        "FSF-unlimited and OpenLDAP-2.8",
+        "MIT-XC",
+        "NeoSoft-permissive",
+        "BSD-3-clause",
+        "OpenLDAP-2.8 and BSD-3-clause",
+        "OpenLDAP-2.8 and Beerware",
+        "public-domain",
+        "OpenLDAP-2.8 and BSD-4-clause-California",
+        "OpenLDAP-2.8 and BSD-3-clause-variant",
+        "OpenLDAP-2.8 and Expat-ISC",
+        "OpenLDAP-2.8 and Expat-UNM",
+        "OpenLDAP-2.8 and Expat",
+        "BSD-3-clause-California",
+        "F5",
+        "GPL-2+ with Libtool exception",
+        "GPL-3+",
+        "GPL-3+ with Libtool exception",
+        "JCG",
+        "UMich",
+        "Beerware",
+        "BSD-3-clause-variant",
+        "Expat-ISC",
+        "Expat-UNM",
+        "Expat",
+        "BSD-4-clause-California"
+      ],
+      "name": "libldap-common",
+      "origin": "dpkg",
+      "version": "2.6.10+dfsg-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "OpenLDAP-2.8",
+        "FSF-unlimited and GPL-2+ with Autoconf exception",
+        "GPL-3+ with Autoconf exception",
+        "FSF-unlimited",
+        "GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+",
+        "GPL-2+ with Autoconf exception",
+        "GPL-2+",
+        "OpenLDAP-2.8 and UMich and F5",
+        "OpenLDAP-2.8 and UMich",
+        "OpenLDAP-2.8 and JCG and UMich",
+        "OpenLDAP-2.8 and FSF-unlimited and GPL-2+ with Libtool exception",
+        "FSF-unlimited and GPL-2+ with Libtool exception",
+        "FSF-unlimited and OpenLDAP-2.8",
+        "MIT-XC",
+        "NeoSoft-permissive",
+        "BSD-3-clause",
+        "OpenLDAP-2.8 and BSD-3-clause",
+        "OpenLDAP-2.8 and Beerware",
+        "public-domain",
+        "OpenLDAP-2.8 and BSD-4-clause-California",
+        "OpenLDAP-2.8 and BSD-3-clause-variant",
+        "OpenLDAP-2.8 and Expat-ISC",
+        "OpenLDAP-2.8 and Expat-UNM",
+        "OpenLDAP-2.8 and Expat",
+        "BSD-3-clause-California",
+        "F5",
+        "GPL-2+ with Libtool exception",
+        "GPL-3+",
+        "GPL-3+ with Libtool exception",
+        "JCG",
+        "UMich",
+        "Beerware",
+        "BSD-3-clause-variant",
+        "Expat-ISC",
+        "Expat-UNM",
+        "Expat",
+        "BSD-4-clause-California"
+      ],
+      "name": "libldap2",
+      "origin": "dpkg",
+      "version": "2.6.10+dfsg-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "APACHE-2-LLVM-EXCEPTIONS",
+        "MIT",
+        "BSD-3-clause",
+        "solar-public-domain",
+        "Python",
+        "BSD-3-Clause",
+        "NOASSERTION"
+      ],
+      "name": "libllvm19",
+      "origin": "dpkg",
+      "version": "1:19.1.7-3+b1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "BSD-2-clause",
+        "BSD-2-clause or GPL-2+"
+      ],
+      "name": "liblz4-1",
+      "origin": "dpkg",
+      "version": "1.10.0-4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "NOASSERTION",
+        "0BSD",
+        "GPL-2+",
+        "LGPL-2.1+",
+        "FSFULLR",
+        "GPL-3.0-or-later-WITH-Autoconf-exception-macro",
+        "none",
+        "PD",
+        "permissive-nowarranty",
+        "FSFUL",
+        "noderivs",
+        "PD-debian"
+      ],
+      "name": "liblzma5",
+      "origin": "dpkg",
+      "version": "5.8.1-1+deb13u2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "BSD-3-clause-Aaron-D-Gifford",
+        "BSD-2-clause",
+        "BSD-2-clause-NetBSD",
+        "ISC",
+        "Beerware",
+        "public-domain-md4",
+        "public-domain-md5",
+        "public-domain-sha1"
+      ],
+      "name": "libmd0",
+      "origin": "dpkg",
+      "version": "1.1.0-2+b1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "libmount1",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT/X11",
+        "X11",
+        "BSD-3-clause"
+      ],
+      "name": "libncursesw6",
+      "origin": "dpkg",
+      "version": "6.5+20250216-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-3+ or GPL-2+",
+        "LGPL-2+",
+        "Expat",
+        "GPL-2+",
+        "GPL-3+ with Autoconf exception",
+        "public-domain",
+        "GPL-2",
+        "GAP",
+        "LGPL-3+"
+      ],
+      "name": "libnettle8t64",
+      "origin": "dpkg",
+      "version": "3.10.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+"
+      ],
+      "name": "libnpth0t64",
+      "origin": "dpkg",
+      "version": "1.8-3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "FSFULLR",
+        "GPL-2+ with Autoconf-data exception",
+        "GPL-3+ with Autoconf-data exception",
+        "X11",
+        "ISC",
+        "customFSFULLRWD",
+        "LGPL-2.1+",
+        "Apache-2.0",
+        "customFSFUL",
+        "FSFAP"
+      ],
+      "name": "libp11-kit0",
+      "origin": "dpkg",
+      "version": "0.25.5-3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL",
+        "GPL-2",
+        "GPL-2+",
+        "GPL-3",
+        "GPL-3+ with Bison exception",
+        "BSD-tcp_wrappers",
+        "LGPL-2+",
+        "public-domain",
+        "Beerware"
+      ],
+      "name": "libpam-modules",
+      "origin": "dpkg",
+      "version": "1.7.0-5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL",
+        "GPL-2",
+        "GPL-2+",
+        "GPL-3",
+        "GPL-3+ with Bison exception",
+        "BSD-tcp_wrappers",
+        "LGPL-2+",
+        "public-domain",
+        "Beerware"
+      ],
+      "name": "libpam-modules-bin",
+      "origin": "dpkg",
+      "version": "1.7.0-5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL",
+        "GPL-2",
+        "GPL-2+",
+        "GPL-3",
+        "GPL-3+ with Bison exception",
+        "BSD-tcp_wrappers",
+        "LGPL-2+",
+        "public-domain",
+        "Beerware"
+      ],
+      "name": "libpam-runtime",
+      "origin": "dpkg",
+      "version": "1.7.0-5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL",
+        "GPL-2",
+        "GPL-2+",
+        "GPL-3",
+        "GPL-3+ with Bison exception",
+        "BSD-tcp_wrappers",
+        "LGPL-2+",
+        "public-domain",
+        "Beerware"
+      ],
+      "name": "libpam0g",
+      "origin": "dpkg",
+      "version": "1.7.0-5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause-Cambridge with BINARY LIBRARY-LIKE PACKAGES exception",
+        "BSD-3-clause",
+        "X11",
+        "BSD-2-clause",
+        "public-domain"
+      ],
+      "name": "libpcre2-8-0",
+      "origin": "dpkg",
+      "version": "10.46-1~deb13u3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-1+ or Artistic",
+        "Expat",
+        "REGCOMP, and GPL-1+ or Artistic",
+        "GPL-3+-WITH-BISON-EXCEPTION",
+        "Unicode",
+        "GPL-1+ or Artistic, and Unicode",
+        "BZIP",
+        "ZLIB",
+        "Artistic",
+        "GPL-2+ or Artistic",
+        "Expat or GPL-1+ or Artistic",
+        "FSFAP",
+        "BSD-3-clause-with-weird-numbering",
+        "CC0-1.0",
+        "Artistic or GPL-1+",
+        "TEXT-TABS",
+        "GPL-1+ or Artistic, and BSD-4-clause-POWERDOG",
+        "GPL-1+ or Artistic, and BSD-3-clause-GENERIC",
+        "BSD-3-clause",
+        "SDBM-PUBLIC-DOMAIN",
+        "DONT-CHANGE-THE-GPL",
+        "GPL-1+ or Artistic or Artistic-dist",
+        "Artistic-dist",
+        "Artistic or GPL-1+ or Artistic-dist",
+        "GPL-1+ or Artistic, and Expat",
+        "LGPL-2.1",
+        "GPL-1+",
+        "GPL-2+",
+        "Artistic-2",
+        "BSD-4-clause-POWERDOG",
+        "BSD-3-clause-GENERIC",
+        "REGCOMP"
+      ],
+      "name": "libperl5.40",
+      "origin": "dpkg",
+      "version": "5.40.1-6+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL",
+        "APACHE-2-LLVM-EXCEPTIONS",
+        "PostgreSQL and Custom-regex and Tcl",
+        "BSD-3-Clause",
+        "Custom-Unicode",
+        "Custom-Whitley",
+        "Custom-pg_dump",
+        "Apache-2.0 or BSL-1.0",
+        "double-metaphone",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "Apache-2.0",
+        "BSL-1.0",
+        "Custom-regex",
+        "Tcl"
+      ],
+      "name": "libpq5",
+      "origin": "dpkg",
+      "version": "19.0-2.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2.0+",
+        "GPL-2.0+"
+      ],
+      "name": "libproc2-0",
+      "origin": "dpkg",
+      "version": "2:4.0.4-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-2+",
+        "GFDL-NIV-1.3+",
+        "ISC-no-attribution",
+        "GPL-3"
+      ],
+      "name": "libreadline8t64",
+      "origin": "dpkg",
+      "version": "8.2-6"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-Clause-Attribution",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "GPL-3+",
+        "GPL-3",
+        "BSD-4-clause-UC",
+        "RSA-MD",
+        "BSD-3-Clause-Attribution and IBM-as-is",
+        "BSD-3-clause-JANET and BSD-3-Clause-Attribution",
+        "BSD-3-clause-PADL and MIT-OpenVision",
+        "MIT-OpenVision",
+        "OpenLDAP",
+        "FSFULLR and MIT-CMU",
+        "BSD-3-Clause-Attribution and MIT-Export",
+        "BSD-2-clause and MIT-CMU",
+        "BSD-2.2-clause",
+        "FSFULLR",
+        "MIT-Export",
+        "MIT-CMU",
+        "BSD-3-clause-JANET",
+        "BSD-3-clause-PADL",
+        "IBM-as-is"
+      ],
+      "name": "libsasl2-2",
+      "origin": "dpkg",
+      "version": "2.1.28+dfsg1-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-Clause-Attribution",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "GPL-3+",
+        "GPL-3",
+        "BSD-4-clause-UC",
+        "RSA-MD",
+        "BSD-3-Clause-Attribution and IBM-as-is",
+        "BSD-3-clause-JANET and BSD-3-Clause-Attribution",
+        "BSD-3-clause-PADL and MIT-OpenVision",
+        "MIT-OpenVision",
+        "OpenLDAP",
+        "FSFULLR and MIT-CMU",
+        "BSD-3-Clause-Attribution and MIT-Export",
+        "BSD-2-clause and MIT-CMU",
+        "BSD-2.2-clause",
+        "FSFULLR",
+        "MIT-Export",
+        "MIT-CMU",
+        "BSD-3-clause-JANET",
+        "BSD-3-clause-PADL",
+        "IBM-as-is"
+      ],
+      "name": "libsasl2-modules",
+      "origin": "dpkg",
+      "version": "2.1.28+dfsg1-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-Clause-Attribution",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "GPL-3+",
+        "GPL-3",
+        "BSD-4-clause-UC",
+        "RSA-MD",
+        "BSD-3-Clause-Attribution and IBM-as-is",
+        "BSD-3-clause-JANET and BSD-3-Clause-Attribution",
+        "BSD-3-clause-PADL and MIT-OpenVision",
+        "MIT-OpenVision",
+        "OpenLDAP",
+        "FSFULLR and MIT-CMU",
+        "BSD-3-Clause-Attribution and MIT-Export",
+        "BSD-2-clause and MIT-CMU",
+        "BSD-2.2-clause",
+        "FSFULLR",
+        "MIT-Export",
+        "MIT-CMU",
+        "BSD-3-clause-JANET",
+        "BSD-3-clause-PADL",
+        "IBM-as-is"
+      ],
+      "name": "libsasl2-modules-db",
+      "origin": "dpkg",
+      "version": "2.1.28+dfsg1-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1"
+      ],
+      "name": "libseccomp2",
+      "origin": "dpkg",
+      "version": "2.6.0-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "public-domain",
+        "GPL-2"
+      ],
+      "name": "libselinux1",
+      "origin": "dpkg",
+      "version": "3.8.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "GPL-2"
+      ],
+      "name": "libsemanage-common",
+      "origin": "dpkg",
+      "version": "3.8.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "GPL-2"
+      ],
+      "name": "libsemanage2",
+      "origin": "dpkg",
+      "version": "3.8.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "Zlib",
+        "GPL-2",
+        "GPL-2+"
+      ],
+      "name": "libsepol2",
+      "origin": "dpkg",
+      "version": "3.8.1-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "libsmartcols1",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "libsqlite3-0",
+      "origin": "dpkg",
+      "version": "3.46.1-7+deb13u2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Apache-2.0",
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "libssl3t64",
+      "origin": "dpkg",
+      "version": "3.5.9-1~deb13u1"
+    },
+    {
+      "families": [
+        "GFDL",
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "Artistic",
+        "GFDL-1.2",
+        "GPL",
+        "GPL-3",
+        "GPL.",
+        "LGPL."
+      ],
+      "name": "libstdc++6",
+      "origin": "dpkg",
+      "version": "14.2.0-19"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "libsystemd-shared",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "libsystemd0",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [
+        "GFDL",
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GFDL-1.3.",
+        "GPL-3.",
+        "LGPL",
+        "LGPL-2.1"
+      ],
+      "name": "libtasn1-6",
+      "origin": "dpkg",
+      "version": "4.20.0-2+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "libtext-charwidth-perl",
+      "origin": "dpkg",
+      "version": "0.04-11+b4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "libtext-wrapi18n-perl",
+      "origin": "dpkg",
+      "version": "0.06-10"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT/X11",
+        "X11",
+        "BSD-3-clause"
+      ],
+      "name": "libtinfo6",
+      "origin": "dpkg",
+      "version": "6.5+20250216-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "libudev1",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "LGPL-3+",
+        "LGPL-2+",
+        "GFDL-1.3+",
+        "GFDL-1.2+ or GPL-3+ or LGPL-3",
+        "LGPL-2.1+",
+        "LGPL-3",
+        "LGPL-2+ or LGPL-3+",
+        "BSD-3-clause or LGPL-3+",
+        "BSD-3-clause or LGPL-2.1+",
+        "ISC or LGPL-2.1+",
+        "Unicode-DFS-2016",
+        "public-domain",
+        "FreeSoftware",
+        "GPL-2+",
+        "GPL-2+ with distribution exception",
+        "GPL-2+ with distribution exception, Expat and GPL-2+",
+        "X11",
+        "bsd-3-clause",
+        "gfdl-1.2+",
+        "gfdl-1.3+",
+        "unicode-dfs-2016",
+        "isc"
+      ],
+      "name": "libunistring5",
+      "origin": "dpkg",
+      "version": "1.3-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "libuuid1",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT-1",
+        "ISC"
+      ],
+      "name": "libxml2",
+      "origin": "dpkg",
+      "version": "2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    },
+    {
+      "families": [],
+      "licenceSource": "prose",
+      "licences": [],
+      "name": "libxslt1.1",
+      "origin": "dpkg",
+      "version": "1.1.35-1.2+deb13u3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-2-clause",
+        "GPL-2+",
+        "BSD-2-clause or GPL-2+"
+      ],
+      "name": "libxxhash0",
+      "origin": "dpkg",
+      "version": "0.8.3-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Expat",
+        "GPL-2+"
+      ],
+      "name": "libz3-4",
+      "origin": "dpkg",
+      "version": "4.13.3-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause or GPL-2",
+        "zlib",
+        "Expat",
+        "GPL-2",
+        "BSD-3-clause"
+      ],
+      "name": "libzstd1",
+      "origin": "dpkg",
+      "version": "1.5.7+dfsg-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2+",
+        "LGPL-2.1+-with-link-exception",
+        "LGPL-3+",
+        "GPL-2+",
+        "GPL-2+-with-link-exception",
+        "LGPL-2.1+ and GPL-2",
+        "GPL-3+",
+        "FSFAP",
+        "Carnegie",
+        "Carnegie and LGPL-2.1+",
+        "Inner-Net and LGPL-2.1+",
+        "MIT-like-Lord",
+        "BSD-like-Spencer",
+        "PCRE",
+        "BSD-3-clause-Carnegie",
+        "Unicode-DFS-2016",
+        "BSL-1.0",
+        "SunPro",
+        "LGPL-2.1+ and SunPro",
+        "CORE-MATH",
+        "BSD-3-clause-Berkeley",
+        "BSD-3-clause-Berkeley and BSD-3-clause-WIDE",
+        "BSD-3-clause-Berkeley and LGPL-2.1+",
+        "BSD-2-clause or GPL-2",
+        "BSD-3-clause-Oracle",
+        "BSD-3-clause-Berkeley and DEC",
+        "BSD-3-clause-Berkeley and DEC and IBM and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and DEC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and ISC",
+        "BSD-3-clause-Berkeley and LGPL-2.1+ and Univ-Coimbra",
+        "IBM and ISC",
+        "ISC",
+        "ISC and LGPL-2.1+",
+        "public-domain",
+        "BSD-2-clause",
+        "BSD-3-clause-WIDE",
+        "Univ-Coimbra",
+        "DEC",
+        "GPL-2",
+        "IBM",
+        "Inner-Net"
+      ],
+      "name": "locales",
+      "origin": "dpkg",
+      "version": "2.41-12+deb13u5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2+",
+        "LGPL-2.1+-with-link-exception",
+        "LGPL-3+",
+        "GPL-2+",
+        "GPL-2+-with-link-exception",
+        "LGPL-2.1+ and GPL-2",
+        "GPL-3+",
+        "FSFAP",
+        "Carnegie",
+        "Carnegie and LGPL-2.1+",
+        "Inner-Net and LGPL-2.1+",
+        "MIT-like-Lord",
+        "BSD-like-Spencer",
+        "PCRE",
+        "BSD-3-clause-Carnegie",
+        "Unicode-DFS-2016",
+        "BSL-1.0",
+        "SunPro",
+        "LGPL-2.1+ and SunPro",
+        "CORE-MATH",
+        "BSD-3-clause-Berkeley",
+        "BSD-3-clause-Berkeley and BSD-3-clause-WIDE",
+        "BSD-3-clause-Berkeley and LGPL-2.1+",
+        "BSD-2-clause or GPL-2",
+        "BSD-3-clause-Oracle",
+        "BSD-3-clause-Berkeley and DEC",
+        "BSD-3-clause-Berkeley and DEC and IBM and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC",
+        "BSD-3-clause-Berkeley and DEC and ISC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and DEC and LGPL-2.1+",
+        "BSD-3-clause-Berkeley and ISC",
+        "BSD-3-clause-Berkeley and LGPL-2.1+ and Univ-Coimbra",
+        "IBM and ISC",
+        "ISC",
+        "ISC and LGPL-2.1+",
+        "public-domain",
+        "BSD-2-clause",
+        "BSD-3-clause-WIDE",
+        "Univ-Coimbra",
+        "DEC",
+        "GPL-2",
+        "IBM",
+        "Inner-Net"
+      ],
+      "name": "locales-all",
+      "origin": "dpkg",
+      "version": "2.41-12+deb13u5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "login",
+      "origin": "dpkg",
+      "version": "1:4.16.0-2+really2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "GPL-1",
+        "GPL-2+"
+      ],
+      "name": "login.defs",
+      "origin": "dpkg",
+      "version": "1:4.17.4-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2.0-only",
+        "X11",
+        "CC-BY-3.0"
+      ],
+      "name": "mawk",
+      "origin": "dpkg",
+      "version": "1.3.4.20250131-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "mount",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT/X11",
+        "X11",
+        "BSD-3-clause"
+      ],
+      "name": "ncurses-base",
+      "origin": "dpkg",
+      "version": "6.5+20250216-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "MIT/X11",
+        "X11",
+        "BSD-3-clause"
+      ],
+      "name": "ncurses-bin",
+      "origin": "dpkg",
+      "version": "6.5+20250216-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "netbase",
+      "origin": "dpkg",
+      "version": "6.5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Apache-2.0",
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "openssl",
+      "origin": "dpkg",
+      "version": "3.5.9-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Apache-2.0",
+        "Artistic or GPL-1+",
+        "Artistic",
+        "GPL-1+"
+      ],
+      "name": "openssl-provider-legacy",
+      "origin": "dpkg",
+      "version": "3.5.9-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause",
+        "GPL-1",
+        "GPL-2+"
+      ],
+      "name": "passwd",
+      "origin": "dpkg",
+      "version": "1:4.17.4-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-1+ or Artistic",
+        "Expat",
+        "REGCOMP, and GPL-1+ or Artistic",
+        "GPL-3+-WITH-BISON-EXCEPTION",
+        "Unicode",
+        "GPL-1+ or Artistic, and Unicode",
+        "BZIP",
+        "ZLIB",
+        "Artistic",
+        "GPL-2+ or Artistic",
+        "Expat or GPL-1+ or Artistic",
+        "FSFAP",
+        "BSD-3-clause-with-weird-numbering",
+        "CC0-1.0",
+        "Artistic or GPL-1+",
+        "TEXT-TABS",
+        "GPL-1+ or Artistic, and BSD-4-clause-POWERDOG",
+        "GPL-1+ or Artistic, and BSD-3-clause-GENERIC",
+        "BSD-3-clause",
+        "SDBM-PUBLIC-DOMAIN",
+        "DONT-CHANGE-THE-GPL",
+        "GPL-1+ or Artistic or Artistic-dist",
+        "Artistic-dist",
+        "Artistic or GPL-1+ or Artistic-dist",
+        "GPL-1+ or Artistic, and Expat",
+        "LGPL-2.1",
+        "GPL-1+",
+        "GPL-2+",
+        "Artistic-2",
+        "BSD-4-clause-POWERDOG",
+        "BSD-3-clause-GENERIC",
+        "REGCOMP"
+      ],
+      "name": "perl",
+      "origin": "dpkg",
+      "version": "5.40.1-6+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-1+ or Artistic",
+        "Expat",
+        "REGCOMP, and GPL-1+ or Artistic",
+        "GPL-3+-WITH-BISON-EXCEPTION",
+        "Unicode",
+        "GPL-1+ or Artistic, and Unicode",
+        "BZIP",
+        "ZLIB",
+        "Artistic",
+        "GPL-2+ or Artistic",
+        "Expat or GPL-1+ or Artistic",
+        "FSFAP",
+        "BSD-3-clause-with-weird-numbering",
+        "CC0-1.0",
+        "Artistic or GPL-1+",
+        "TEXT-TABS",
+        "GPL-1+ or Artistic, and BSD-4-clause-POWERDOG",
+        "GPL-1+ or Artistic, and BSD-3-clause-GENERIC",
+        "BSD-3-clause",
+        "SDBM-PUBLIC-DOMAIN",
+        "DONT-CHANGE-THE-GPL",
+        "GPL-1+ or Artistic or Artistic-dist",
+        "Artistic-dist",
+        "Artistic or GPL-1+ or Artistic-dist",
+        "GPL-1+ or Artistic, and Expat",
+        "LGPL-2.1",
+        "GPL-1+",
+        "GPL-2+",
+        "Artistic-2",
+        "BSD-4-clause-POWERDOG",
+        "BSD-3-clause-GENERIC",
+        "REGCOMP"
+      ],
+      "name": "perl-base",
+      "origin": "dpkg",
+      "version": "5.40.1-6+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-1+ or Artistic",
+        "Expat",
+        "REGCOMP, and GPL-1+ or Artistic",
+        "GPL-3+-WITH-BISON-EXCEPTION",
+        "Unicode",
+        "GPL-1+ or Artistic, and Unicode",
+        "BZIP",
+        "ZLIB",
+        "Artistic",
+        "GPL-2+ or Artistic",
+        "Expat or GPL-1+ or Artistic",
+        "FSFAP",
+        "BSD-3-clause-with-weird-numbering",
+        "CC0-1.0",
+        "Artistic or GPL-1+",
+        "TEXT-TABS",
+        "GPL-1+ or Artistic, and BSD-4-clause-POWERDOG",
+        "GPL-1+ or Artistic, and BSD-3-clause-GENERIC",
+        "BSD-3-clause",
+        "SDBM-PUBLIC-DOMAIN",
+        "DONT-CHANGE-THE-GPL",
+        "GPL-1+ or Artistic or Artistic-dist",
+        "Artistic-dist",
+        "Artistic or GPL-1+ or Artistic-dist",
+        "GPL-1+ or Artistic, and Expat",
+        "LGPL-2.1",
+        "GPL-1+",
+        "GPL-2+",
+        "Artistic-2",
+        "BSD-4-clause-POWERDOG",
+        "BSD-3-clause-GENERIC",
+        "REGCOMP"
+      ],
+      "name": "perl-modules-5.40",
+      "origin": "dpkg",
+      "version": "5.40.1-6+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "X11",
+        "LGPL-3+ or GPL-2+",
+        "LGPL-3+"
+      ],
+      "name": "pinentry-curses",
+      "origin": "dpkg",
+      "version": "1.3.1-2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL",
+        "PostgreSQL and Custom-regex and Tcl",
+        "Custom-pg_dump",
+        "BSD-3-Clause",
+        "Custom-Unicode",
+        "double-metaphone",
+        "nagaysau-ishii",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "Custom-regex",
+        "Tcl"
+      ],
+      "name": "postgresql-17",
+      "origin": "dpkg",
+      "version": "17.12-1.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-17-pg-failover-slots",
+      "origin": "dpkg",
+      "version": "1.2.1-2.pgdg13+2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-17-pgaudit",
+      "origin": "dpkg",
+      "version": "17.2-1.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-17-pgvector",
+      "origin": "dpkg",
+      "version": "0.8.7-1.pgdg13+2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL",
+        "PostgreSQL and Custom-regex and Tcl",
+        "Custom-pg_dump",
+        "BSD-3-Clause",
+        "Custom-Unicode",
+        "double-metaphone",
+        "nagaysau-ishii",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "Custom-regex",
+        "Tcl"
+      ],
+      "name": "postgresql-client-17",
+      "origin": "dpkg",
+      "version": "17.12-1.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+"
+      ],
+      "name": "postgresql-client-common",
+      "origin": "dpkg",
+      "version": "297.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+"
+      ],
+      "name": "postgresql-common",
+      "origin": "dpkg",
+      "version": "297.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "LGPL-2.0+",
+        "GPL-2.0+"
+      ],
+      "name": "procps",
+      "origin": "dpkg",
+      "version": "2:4.0.4-9"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-2+",
+        "GFDL-NIV-1.3+",
+        "ISC-no-attribution",
+        "GPL-3"
+      ],
+      "name": "readline-common",
+      "origin": "dpkg",
+      "version": "8.2-6"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "X11",
+        "GFDL-NIV-1.3+",
+        "GPL-3+ and ISC",
+        "ISC",
+        "BSD-4-clause-UC",
+        "BSL-1",
+        "pcre"
+      ],
+      "name": "sed",
+      "origin": "dpkg",
+      "version": "4.9-2+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "All-permissive",
+        "configure",
+        "installsh"
+      ],
+      "name": "sensible-utils",
+      "origin": "dpkg",
+      "version": "0.0.25"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.0-or-later"
+      ],
+      "name": "sqv",
+      "origin": "dpkg",
+      "version": "1.3.0-3+b2"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "BSD-3-clause"
+      ],
+      "name": "ssl-cert",
+      "origin": "dpkg",
+      "version": "1.1.3"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "systemd",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2.0+",
+        "LGPL-2.1+",
+        "GPL-3.0",
+        "GPL-2.0"
+      ],
+      "name": "sysvinit-utils",
+      "origin": "dpkg",
+      "version": "3.14-4"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-3+",
+        "GPL-3+ with Bison exception",
+        "LGPL-2.1+",
+        "LGPL-3+",
+        "GPL-2+"
+      ],
+      "name": "tar",
+      "origin": "dpkg",
+      "version": "1.35+dfsg-3.1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "public-domain"
+      ],
+      "name": "tzdata",
+      "origin": "dpkg",
+      "version": "2026f-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "ucf",
+      "origin": "dpkg",
+      "version": "3.0052"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "GPL-2",
+        "GPL-3+",
+        "LGPL-2.1+",
+        "public-domain",
+        "BSD-4-clause",
+        "Expat",
+        "ISC",
+        "BSD-3-clause",
+        "BSLA",
+        "LGPL-2+",
+        "LGPL",
+        "BSD-2-clause",
+        "LGPL-3+"
+      ],
+      "name": "util-linux",
+      "origin": "dpkg",
+      "version": "2.41.5-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "Zlib"
+      ],
+      "name": "zlib1g",
+      "origin": "dpkg",
+      "version": "1:1.3.dfsg+really1.3.1-1+deb13u1"
+    }
+  ],
+  "pinnedDigest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190",
+  "postgres": {
+    "clientPackage": {
+      "name": "postgresql-client-17",
+      "owns": [
+        "/usr/lib/postgresql/17/bin/pg_basebackup",
+        "/usr/lib/postgresql/17/bin/pg_receivewal"
+      ],
+      "version": "17.12-1.pgdg13+1"
+    },
+    "major": 17,
+    "serverPackage": {
+      "name": "postgresql-17",
+      "ownsServer": true,
+      "version": "17.12-1.pgdg13+1"
+    }
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [
+    "/usr/bin/bash",
+    "/usr/bin/dash",
+    "/usr/share/debianutils/shells.d/bash",
+    "/usr/share/debianutils/shells.d/dash",
+    "/usr/share/menu/bash",
+    "/usr/share/menu/dash"
+  ],
+  "unpackagedExecutables": [
+    "/usr/sbin/policy-rc.d",
+    "/var/lib/dpkg/info/adduser.postrm",
+    "/var/lib/dpkg/info/adduser.preinst",
+    "/var/lib/dpkg/info/apt.postinst",
+    "/var/lib/dpkg/info/apt.postrm",
+    "/var/lib/dpkg/info/apt.preinst",
+    "/var/lib/dpkg/info/apt.prerm",
+    "/var/lib/dpkg/info/base-files.postinst",
+    "/var/lib/dpkg/info/base-files.postrm",
+    "/var/lib/dpkg/info/base-files.preinst",
+    "/var/lib/dpkg/info/base-passwd.postinst",
+    "/var/lib/dpkg/info/base-passwd.postrm",
+    "/var/lib/dpkg/info/base-passwd.preinst",
+    "/var/lib/dpkg/info/bash.postinst",
+    "/var/lib/dpkg/info/bash.postrm",
+    "/var/lib/dpkg/info/bash.prerm",
+    "/var/lib/dpkg/info/ca-certificates.config",
+    "/var/lib/dpkg/info/ca-certificates.postinst",
+    "/var/lib/dpkg/info/ca-certificates.postrm",
+    "/var/lib/dpkg/info/dash.postinst",
+    "/var/lib/dpkg/info/dash.postrm",
+    "/var/lib/dpkg/info/dash.preinst",
+    "/var/lib/dpkg/info/dash.prerm",
+    "/var/lib/dpkg/info/debconf.config",
+    "/var/lib/dpkg/info/debconf.postinst",
+    "/var/lib/dpkg/info/debian-archive-keyring.postinst",
+    "/var/lib/dpkg/info/debian-archive-keyring.postrm",
+    "/var/lib/dpkg/info/debian-archive-keyring.preinst",
+    "/var/lib/dpkg/info/debian-archive-keyring.prerm",
+    "/var/lib/dpkg/info/debianutils.postinst",
+    "/var/lib/dpkg/info/debianutils.postrm",
+    "/var/lib/dpkg/info/debianutils.prerm",
+    "/var/lib/dpkg/info/dirmngr.postinst",
+    "/var/lib/dpkg/info/dirmngr.postrm",
+    "/var/lib/dpkg/info/dirmngr.preinst",
+    "/var/lib/dpkg/info/dirmngr.prerm",
+    "/var/lib/dpkg/info/dpkg.postinst",
+    "/var/lib/dpkg/info/dpkg.postrm",
+    "/var/lib/dpkg/info/gpg-agent.postinst",
+    "/var/lib/dpkg/info/gpg-agent.postrm",
+    "/var/lib/dpkg/info/gpg.postinst",
+    "/var/lib/dpkg/info/gpg.postrm",
+    "/var/lib/dpkg/info/gzip.postinst",
+    "/var/lib/dpkg/info/gzip.preinst",
+    "/var/lib/dpkg/info/init-system-helpers.postinst",
+    "/var/lib/dpkg/info/libc-bin.postinst",
+    "/var/lib/dpkg/info/libc6:amd64.postinst",
+    "/var/lib/dpkg/info/libc6:amd64.postrm",
+    "/var/lib/dpkg/info/libc6:amd64.preinst",
+    "/var/lib/dpkg/info/libgcrypt20:amd64.postinst",
+    "/var/lib/dpkg/info/libgssapi-krb5-2:amd64.postinst",
+    "/var/lib/dpkg/info/libgssapi-krb5-2:amd64.postrm",
+    "/var/lib/dpkg/info/libpam-modules-bin.postinst",
+    "/var/lib/dpkg/info/libpam-modules-bin.postrm",
+    "/var/lib/dpkg/info/libpam-modules-bin.prerm",
+    "/var/lib/dpkg/info/libpam-modules:amd64.postinst",
+    "/var/lib/dpkg/info/libpam-modules:amd64.postrm",
+    "/var/lib/dpkg/info/libpam-modules:amd64.preinst",
+    "/var/lib/dpkg/info/libpam-runtime.postinst",
+    "/var/lib/dpkg/info/libpam-runtime.postrm",
+    "/var/lib/dpkg/info/libpam-runtime.prerm",
+    "/var/lib/dpkg/info/libpam0g:amd64.postinst",
+    "/var/lib/dpkg/info/libpam0g:amd64.postrm",
+    "/var/lib/dpkg/info/libreadline8t64:amd64.postrm",
+    "/var/lib/dpkg/info/libreadline8t64:amd64.preinst",
+    "/var/lib/dpkg/info/libsasl2-modules:amd64.postinst",
+    "/var/lib/dpkg/info/libsasl2-modules:amd64.postrm",
+    "/var/lib/dpkg/info/libsasl2-modules:amd64.preinst",
+    "/var/lib/dpkg/info/libsasl2-modules:amd64.prerm",
+    "/var/lib/dpkg/info/libselinux1:amd64.postinst",
+    "/var/lib/dpkg/info/libstdc++6:amd64.prerm",
+    "/var/lib/dpkg/info/locales-all.postinst",
+    "/var/lib/dpkg/info/locales-all.prerm",
+    "/var/lib/dpkg/info/locales.config",
+    "/var/lib/dpkg/info/locales.postinst",
+    "/var/lib/dpkg/info/locales.postrm",
+    "/var/lib/dpkg/info/locales.prerm",
+    "/var/lib/dpkg/info/login.defs.postinst",
+    "/var/lib/dpkg/info/login.postinst",
+    "/var/lib/dpkg/info/login.postrm",
+    "/var/lib/dpkg/info/login.preinst",
+    "/var/lib/dpkg/info/login.prerm",
+    "/var/lib/dpkg/info/mawk.postinst",
+    "/var/lib/dpkg/info/mawk.prerm",
+    "/var/lib/dpkg/info/netbase.postinst",
+    "/var/lib/dpkg/info/netbase.postrm",
+    "/var/lib/dpkg/info/openssl.postinst",
+    "/var/lib/dpkg/info/passwd.postinst",
+    "/var/lib/dpkg/info/passwd.postrm",
+    "/var/lib/dpkg/info/passwd.preinst",
+    "/var/lib/dpkg/info/passwd.prerm",
+    "/var/lib/dpkg/info/perl.postinst",
+    "/var/lib/dpkg/info/pinentry-curses.postinst",
+    "/var/lib/dpkg/info/pinentry-curses.prerm",
+    "/var/lib/dpkg/info/postgresql-17.postinst",
+    "/var/lib/dpkg/info/postgresql-17.postrm",
+    "/var/lib/dpkg/info/postgresql-17.preinst",
+    "/var/lib/dpkg/info/postgresql-17.prerm",
+    "/var/lib/dpkg/info/postgresql-client-17.postinst",
+    "/var/lib/dpkg/info/postgresql-client-17.prerm",
+    "/var/lib/dpkg/info/postgresql-client-common.postinst",
+    "/var/lib/dpkg/info/postgresql-client-common.postrm",
+    "/var/lib/dpkg/info/postgresql-client-common.preinst",
+    "/var/lib/dpkg/info/postgresql-client-common.prerm",
+    "/var/lib/dpkg/info/postgresql-common.config",
+    "/var/lib/dpkg/info/postgresql-common.postinst",
+    "/var/lib/dpkg/info/postgresql-common.postrm",
+    "/var/lib/dpkg/info/postgresql-common.preinst",
+    "/var/lib/dpkg/info/postgresql-common.prerm",
+    "/var/lib/dpkg/info/procps.postinst",
+    "/var/lib/dpkg/info/procps.postrm",
+    "/var/lib/dpkg/info/procps.preinst",
+    "/var/lib/dpkg/info/procps.prerm",
+    "/var/lib/dpkg/info/readline-common.postinst",
+    "/var/lib/dpkg/info/readline-common.postrm",
+    "/var/lib/dpkg/info/ssl-cert.postinst",
+    "/var/lib/dpkg/info/ssl-cert.postrm",
+    "/var/lib/dpkg/info/systemd.postinst",
+    "/var/lib/dpkg/info/systemd.postrm",
+    "/var/lib/dpkg/info/systemd.preinst",
+    "/var/lib/dpkg/info/systemd.prerm",
+    "/var/lib/dpkg/info/tar.postinst",
+    "/var/lib/dpkg/info/tar.prerm",
+    "/var/lib/dpkg/info/tzdata.config",
+    "/var/lib/dpkg/info/tzdata.postinst",
+    "/var/lib/dpkg/info/tzdata.postrm",
+    "/var/lib/dpkg/info/ucf.postinst",
+    "/var/lib/dpkg/info/ucf.postrm",
+    "/var/lib/dpkg/info/ucf.preinst",
+    "/var/lib/dpkg/info/util-linux.postinst",
+    "/var/lib/dpkg/info/util-linux.postrm",
+    "/var/lib/dpkg/info/util-linux.prerm"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}
