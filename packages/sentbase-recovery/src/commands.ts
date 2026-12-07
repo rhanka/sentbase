@@ -23,7 +23,7 @@ import {
 import { assertFenceEmpty, fenceEntryName, fenceKeyFor, parseFence } from "./fence.js";
 import { keygen } from "./keygen.js";
 import { dataChecksums, probeExecUser, readLiveDatabase, tablespaceCount } from "./live.js";
-import { planPrune, pruneCandidates } from "./prune.js";
+import { planPrune, pruneCandidates, type PruneRecordEntry } from "./prune.js";
 import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
 import { renderAll } from "./render.js";
 import { planReplicate } from "./replicate.js";
@@ -336,37 +336,75 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   const defaultPrune = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
     const prefix = objectPrefix(config.tenant, config.cluster);
     const apply = invocation.options.apply === true;
-    const plans = [];
+    const planned: { target: TargetConfig; pruner: S3Client; plan: ReturnType<typeof planPrune> }[] = [];
 
+    // Build and validate plans for every target before applying deletions to any target.
     for (const target of config.targets) {
       const pruner = makeS3(target, "pruner", prefix);
       const objects = (await pruner.ls(prefix)).map(toListEntry);
-      const completeBases = pruneCandidates(prefix, objects).bases.filter((base) => base.complete);
-      const records: BaseBackupRecord[] = [];
-      if (completeBases.length > 0) {
+      const markerBases = pruneCandidates(prefix, objects).bases.filter((base) => base.hasMarker);
+      const recordEntries: PruneRecordEntry[] = [];
+      if (markerBases.length > 0) {
         const reader = makeS3(target, "reader", prefix);
-        for (const base of completeBases) {
+        for (const base of markerBases) {
+          if (!base.hasJson) {
+            recordEntries.push({
+              backupId: base.backupId,
+              record: null,
+              error: "backup.json is missing next to backup.json.sbenc",
+            });
+            continue;
+          }
           const jsonKey = `${prefix}base/${base.backupId}/backup.json`;
-          records.push(parseRecord(await reader.get(jsonKey)));
+          try {
+            recordEntries.push({
+              backupId: base.backupId,
+              record: parseRecord(await reader.get(jsonKey)),
+            });
+          } catch (error) {
+            recordEntries.push({
+              backupId: base.backupId,
+              record: null,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
       }
       const plan = planPrune({
         prefix,
         objects,
-        records,
+        records: [],
+        recordEntries,
         retention: config.retention.baseBackups,
         now: now(),
       });
-      if (apply) {
+      planned.push({ target, pruner, plan });
+    }
+
+    const hasErrors = planned.some((item) => item.plan.errors.length > 0);
+    if (hasErrors) {
+      return json(
+        {
+          apply: false,
+          targets: planned.map(({ target, plan }) => ({ target: target.name, ...plan })),
+        },
+        3,
+      );
+    }
+
+    if (apply) {
+      for (const { pruner, plan } of planned) {
         for (const key of plan.removals) {
           await pruner.remove(key);
         }
         plan.apply = true;
       }
-      plans.push({ target: target.name, ...plan });
     }
 
-    return json({ apply, targets: plans });
+    return json({
+      apply,
+      targets: planned.map(({ target, plan }) => ({ target: target.name, ...plan })),
+    });
   };
 
   const defaultReplicate = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
