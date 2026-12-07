@@ -106,9 +106,10 @@ export const caseC5: CaseDefinition = {
         ] as const) {
           const signed = await instance.jwks.sign(data);
           assert(signed.ok, "sign after activation on " + where, signed.ok ? "" : signed.error.code, "refused");
-          equal(signed.value.kid, second.kid, "the kid that signed on " + where);
+          equal(signed.value.kid, entry.kid, "the kid that signed on " + where);
+          equal(signed.value.alg, entry.alg, "the alg that signed on " + where);
           assert(
-            verifyJws(signed.value.alg, entry.jwk, data, signed.value.signature),
+            verifyJws(entry.alg, entry.jwk, data, signed.value.signature),
             "the signature verifies against the published JWK (" + entry.alg + ")",
             where,
           );

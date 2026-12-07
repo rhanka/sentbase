@@ -60,4 +60,39 @@ describe("keyforms", () => {
       expect(verifyJws(alg, jwk, probePayload("other"), sig), alg + " tampered").toBe(false);
     }
   });
+
+  it("refuses algorithm-to-key and algorithm-to-curve mismatches in signJws and verifyJws", () => {
+    const p256 = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const p384 = generateKeyPairSync("ec", { namedCurve: "P-384" });
+    const ed448 = generateKeyPairSync("ed448");
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const data = probePayload("alg-binding");
+
+    const p256Pkcs8 = new Uint8Array(p256.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
+    const p256Jwk = p256.publicKey.export({ format: "jwk" }) as Record<string, string>;
+    const p256Sig = signJws("ES256", p256Pkcs8, data);
+    expect(verifyJws("ES256", p256Jwk, data, p256Sig)).toBe(true);
+    for (const wrongAlg of ["ES384", "RS256", "PS256", "EdDSA"]) {
+      expect(verifyJws(wrongAlg, p256Jwk, data, p256Sig), "P-256 verify as " + wrongAlg).toBe(false);
+      expect(() => signJws(wrongAlg, p256Pkcs8, data), "P-256 sign as " + wrongAlg).toThrow();
+    }
+
+    const p384Pkcs8 = new Uint8Array(p384.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
+    const p384Jwk = p384.publicKey.export({ format: "jwk" }) as Record<string, string>;
+    const p384Sig = signJws("ES384", p384Pkcs8, data);
+    expect(verifyJws("ES384", p384Jwk, data, p384Sig)).toBe(true);
+    expect(verifyJws("ES256", p384Jwk, data, p384Sig)).toBe(false);
+    expect(() => signJws("ES256", p384Pkcs8, data)).toThrow();
+
+    const ed448Pkcs8 = new Uint8Array(ed448.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
+    const ed448Jwk = ed448.publicKey.export({ format: "jwk" }) as Record<string, string>;
+    expect(() => signJws("EdDSA", ed448Pkcs8, data)).toThrow();
+    expect(verifyJws("EdDSA", ed448Jwk, data, new Uint8Array(114))).toBe(false);
+
+    const rsaPkcs8 = new Uint8Array(rsa.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
+    const rsaJwk = rsa.publicKey.export({ format: "jwk" }) as Record<string, string>;
+    const rsaSig = signJws("RS256", rsaPkcs8, data);
+    expect(verifyJws("ES256", rsaJwk, data, rsaSig)).toBe(false);
+    expect(() => signJws("ES256", rsaPkcs8, data)).toThrow();
+  });
 });

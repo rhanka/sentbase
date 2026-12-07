@@ -189,7 +189,9 @@ export const caseC6: CaseDefinition = {
         assert(signed.ok, "sign after retiring unreferenced KEK versions", signed.ok ? "" : signed.error.code, "refused");
         const pub = published.find((entry) => entry.kid === signed.value.kid);
         assert(pub !== undefined, "signing kid present in listPublic");
-        assert(verifyJws(signed.value.alg, pub.jwk, probe, signed.value.signature), "signature verifies after retire-old");
+        assert(isSupportedAlg(pub.alg), "supported alg after retire-old", pub.alg, "not-covered");
+        equal(signed.value.alg, pub.alg, "signing alg matches published alg after retire-old");
+        assert(verifyJws(pub.alg, pub.jwk, probe, signed.value.signature), "signature verifies after retire-old");
         await run.close(verifier);
       },
     },
