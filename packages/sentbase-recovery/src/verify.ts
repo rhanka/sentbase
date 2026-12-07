@@ -400,8 +400,25 @@ export function verifyTarget(input: {
     // `pg_basebackup -X none`: the base cannot reach consistency without the WAL through `stopSeg`, and
     // the tail is only restorable through the last segment the archiver reported (`heartbeat.lastArchivedSeg`).
     const lastArchived = input.target.heartbeat?.lastArchivedSeg ?? null;
-    const archivedSeg =
-      lastArchived !== null && /^[0-9A-F]{24}$/.test(lastArchived) ? BigInt("0x" + lastArchived.slice(8)) : null;
+    let archivedSeg: bigint | null = null;
+    if (lastArchived !== null) {
+      const parsedLast = parseSegment(lastArchived, baseRecord.walSegmentSize);
+      if (parsedLast === null) {
+        findings.push({
+          check: "heartbeat-segment",
+          level: 3,
+          detail: `heartbeat lastArchivedSeg ${lastArchived} is not a valid WAL segment for segment size ${baseRecord.walSegmentSize}`,
+        });
+      } else if (parsedLast.timeline !== timeline) {
+        findings.push({
+          check: "heartbeat-segment",
+          level: 3,
+          detail: `heartbeat lastArchivedSeg ${lastArchived} is on timeline ${parsedLast.timeline}, expected ${timeline}`,
+        });
+      } else {
+        archivedSeg = parsedLast.index;
+      }
+    }
     const through = archivedSeg !== null && archivedSeg > maxStopSeg ? archivedSeg : maxStopSeg;
     const result = contiguity({
       names: walObjects,
