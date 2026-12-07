@@ -599,10 +599,13 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     }
   };
 
-  /** `pg_ctl status` exit 0 means the postmaster is up; anything else means it is confirmed down. */
+  /**
+   * Only `pg_ctl status` exit 3 ("no server running") confirms the postmaster is down; exit 0 and any
+   * other result (transport error, inaccessible data directory) count as alive, so the check fails closed.
+   */
   const postmasterAlive = async (): Promise<boolean> => {
     const status = await targetTransport.run(commandArgv.pgCtl(targetConfig.pgdata, "status"));
-    return status.code === 0;
+    return status.code !== 3;
   };
 
   /**
@@ -617,6 +620,12 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       { timeoutMs: replayTimeoutMs },
     );
     if (stopRes.code !== 0) {
+      // `pg_ctl stop` exits non-zero when the postmaster already exited on its own (a FATAL end of
+      // recovery): that is a confirmed stop, provided `pg_ctl status` agrees it is down.
+      if (!(await postmasterAlive().catch(() => true))) {
+        pgStarted = false;
+        return { ok: true };
+      }
       const tail = await targetTransport.readLogTail().catch(() => "");
       return { ok: false, logTail: tail || stopRes.stderr.trim() || undefined };
     }
