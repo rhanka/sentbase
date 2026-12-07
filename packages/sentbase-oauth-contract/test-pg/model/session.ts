@@ -61,9 +61,9 @@ export function modelSession(options: ModelSessionOptions): ModelSession {
   const wrap = (client: SqlClientPort): ModelClient => {
     const wrapper: ModelClient = {
       async query(text, values) {
-        // A failing statement is reported to the caller as a `StoreFailureV1` and nowhere else: a
-        // driver message in the host log is exactly what `c10.logs` exists to catch.
-        return (await client.query(text, values)).rows;
+        // Use config-object queries on checked-out clients on purpose (§8) so the SQL instrument is
+        // exercised on the same shape real libraries (pg, Drizzle) issue.
+        return (await client.query(values === undefined ? { text } : { text, values })).rows;
       },
     };
     clients.set(wrapper as unknown as object, wrapper);

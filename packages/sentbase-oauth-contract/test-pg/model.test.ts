@@ -1,6 +1,6 @@
 /**
  * The model fixture's own contract (§8): the suite can only be trusted if the double it is tested
- * against is honest. These checks are the double's, not the library's — they assert the model
+ * against is accurate. These checks are the double's, not the library's — they assert the model
  * behaves the way the ports say, so a failure here never indicts a candidate library.
  */
 

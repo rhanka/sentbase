@@ -53,7 +53,7 @@ export function modelKek(): ModelKek {
   };
 
   const active = addVersion();
-  const live = active.ref;
+  const live: KekRef = { ...active.ref };
 
   const find = (ref: KekRef): Version | undefined =>
     versions.find((version) => version.ref.keyId === ref.keyId && version.ref.version === ref.version);

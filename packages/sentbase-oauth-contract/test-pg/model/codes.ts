@@ -38,6 +38,9 @@ export interface CodeStoreOptions {
 }
 
 export function modelCodes(query: (tx: Tx) => ModelClient, options: CodeStoreOptions): CodeStore {
+  // The row keeps a SHA-256 of the code, never the code itself: an authorization code is a bearer
+  // credential for one redemption, and `c5.at-rest` / `c10.rows` refuse it at rest. Lookup hashes
+  // the presented value, so the column still identifies a row uniquely.
   return {
     async save(tx: Tx, code: string, payload: AuthCodeV1): Promise<void> {
       await query(tx).query(
@@ -45,7 +48,7 @@ export function modelCodes(query: (tx: Tx) => ModelClient, options: CodeStoreOpt
                             code_challenge, code_challenge_method, offline, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
-          code,
+          codeDigest(code),
           payload.clientId,
           payload.principalId,
           payload.tenantId,
@@ -65,7 +68,7 @@ export function modelCodes(query: (tx: Tx) => ModelClient, options: CodeStoreOpt
         `SELECT code, client_id, principal_id, tenant_id, redirect_uri, scope, code_challenge,
                 code_challenge_method, offline, expires_at, consumed_at
            FROM "${CODES}" WHERE code = $1`,
-        [q.code],
+        [codeDigest(q.code)],
       );
       const row = rows[0] as CodeRow | undefined;
       if (row === undefined) return refuse("invalid_grant");
@@ -76,7 +79,7 @@ export function modelCodes(query: (tx: Tx) => ModelClient, options: CodeStoreOpt
       if (!verifierMatches(q.codeVerifier, row.code_challenge)) return refuse("invalid_grant");
       const claimed = await client.query(
         `UPDATE "${CODES}" SET consumed_at = $2 WHERE code = $1 AND consumed_at IS NULL RETURNING code`,
-        [q.code, options.now()],
+        [codeDigest(q.code), options.now()],
       );
       if (claimed.length !== 1) return refuse("invalid_grant");
       return ok({
@@ -92,6 +95,11 @@ export function modelCodes(query: (tx: Tx) => ModelClient, options: CodeStoreOpt
       });
     },
   };
+}
+
+/** The stored form of an authorization code: hex SHA-256, so the row never carries the secret. */
+export function codeDigest(code: string): string {
+  return createHash("sha256").update(code, "utf8").digest("hex");
 }
 
 function sameText(left: string, right: string): boolean {

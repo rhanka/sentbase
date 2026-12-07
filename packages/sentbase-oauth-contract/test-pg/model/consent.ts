@@ -10,8 +10,13 @@
  */
 
 import type { ConsentKey, Json, Tx } from "../../src/ports/index.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { ModelClient } from "./session.js";
+
+/** State keys are hashed before touching SQL or storage so `c10.sql`/`c10.rows` stay clean. */
+export function stateDigest(key: string): string {
+  return createHash("sha256").update(key, "utf8").digest("hex");
+}
 
 export interface ConsentStore {
   grant(tx: Tx, key: ConsentKey, scopes: string[]): Promise<{ generation: string }>;
@@ -108,14 +113,14 @@ export function modelState(options: { query: (tx: Tx) => ModelClient; now: () =>
       await options.query(tx).query(
         `INSERT INTO "${STATE}" (key, payload, expires_at) VALUES ($1, $2, $3)
          ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at`,
-        [key, JSON.stringify(payload), new Date(options.now().getTime() + ttlSec * 1000)],
+        [stateDigest(key), JSON.stringify(payload), new Date(options.now().getTime() + ttlSec * 1000)],
       );
     },
 
     async consume(tx, key): Promise<Json | null> {
       const client = options.query(tx);
       const rows = (await client.query(`DELETE FROM "${STATE}" WHERE key = $1 RETURNING payload, expires_at`, [
-        key,
+        stateDigest(key),
       ])) as unknown as Array<{ payload: Json; expires_at: Date }>;
       const row = rows[0];
       if (row === undefined) return null;

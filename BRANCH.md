@@ -45,9 +45,11 @@ one conformance entry point and seal a receipt. The package never imports the li
   exception, never bypassed (rules/MASTER.md, Make-Only).
 - Impact: additive targets only (`check-ts` is extended to type-check the new package through the root
   `check:ts` script, not by rewriting existing recipes). No existing recipe changes semantics.
-- Addition (Lot B): `test-oauth-contract` runs `test-pg/` with `vitest.pg.config.ts` against the
-  database named by `L03_PG_URL`, and skips with an explicit message when that variable is absent, so
-  a checkout without a server stays green. Two workers at most, no file parallelism.
+- Addition (Lot B/D): `test-oauth-contract` starts a disposable digest-pinned `postgres:16-alpine`
+  container (reusing the pin from `tools/cnpg-lab/versions.json`, PostgreSQL License, CI-only) when
+  `L03_PG_URL` is unset, or targets `L03_PG_URL` when supplied, and runs `test-pg/` with
+  `vitest.pg.config.ts` (`--maxWorkers=2`, no file parallelism). `pack-oauth-contract` packs and
+  validates the tarball in an empty consumer directory.
 - Rollback: delete the added `.PHONY` targets and their recipes; no other file depends on them.
 
 ### BR13-EX2 — `.github/workflows/ci.yml`
@@ -72,11 +74,11 @@ one conformance entry point and seal a receipt. The package never imports the li
   - [x] Unit tests: JCS vectors, fixture digest, receipt verifiers (self-pair refused), pack boundary
   - [x] `pg.Pool` → `SqlPort` compile-only assignability assertion
   - [x] Lot gate: `make check-ts` + `make vitest`
-- [ ] **Lot B — Instruments, run(), cases C1/C2/C7/C8**
-  - [ ] `instrumentSql`, `instrumentKek`, `scan.ts`, `keyforms.ts`, `catalog.ts`, `barrier.ts`
-  - [ ] `run.ts` preflight, ordering, per-check timeout, seal
-  - [ ] Cases C1, C2, C7, C8; model subject for them
-  - [ ] Lot gate: `make test-oauth-contract` on those steps
+- [x] **Lot B — Instruments, run(), cases C1/C2/C7/C8**
+  - [x] `instrumentSql`, `instrumentKek`, `scan.ts`, `keyforms.ts`, `catalog.ts`, `barrier.ts`
+  - [x] `run.ts` preflight, ordering, per-check timeout, seal
+  - [x] Cases C1, C2, C7, C8; model subject for them
+  - [x] Lot gate: `make test-oauth-contract` on those steps
 - [ ] **Lot C — Remaining cases and route probes**
   - [ ] C3, C4, C5, C6, C9, C10; `route-probes.ts`; model subject completed; model token function
   - [ ] Lot gate: full run all-pass on the model
