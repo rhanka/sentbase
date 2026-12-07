@@ -1,6 +1,6 @@
 /** What each host hands to the suite (§3.5). */
 
-import type { InstrumentedKekProviderV1, KekHarness, KekVariant } from "./kek.js";
+import type { KekHarness, KekVariant } from "./kek.js";
 import type { MembershipHarness, WorldHarness } from "./membership.js";
 import type { Result } from "./result.js";
 import type { InstrumentedSqlPort, SqlPort, TestClockPort } from "./sql.js";
@@ -79,7 +79,7 @@ export interface HostFixtureV1 {
   world: WorldHarness;
   membership: MembershipHarness;
   policy: HostPolicyV1;
-  boot(opts: { schema: string; kek?: KekProviderOrVariant }): Promise<
+  boot(opts: { schema: string; kek?: KekVariant }): Promise<
     Result<OAuthStoresSubjectV1, "kek_unavailable" | "kek_refused" | "schema_ahead">
   >;
   /** The host chain applying the library migrations. */
@@ -94,6 +94,3 @@ export interface HostFixtureV1 {
   /** Real HTTP entry points, when the host mounts an issuer. */
   routes?: HostRoutes;
 }
-
-/** A boot may pass the instrumented provider or ask the host for a variant by name. */
-export type KekProviderOrVariant = InstrumentedKekProviderV1 | KekVariant;

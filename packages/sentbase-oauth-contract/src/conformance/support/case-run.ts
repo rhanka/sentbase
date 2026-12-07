@@ -32,6 +32,21 @@ export interface CaseRun {
   readonly identity: Identity;
   /** The main schema of this run. */
   readonly schema: string;
+  /** The three empty scratch schemas allocated for C9 (§4.1). */
+  readonly scratchSchemas: { readonly c9a: string; readonly c9b: string; readonly c9c: string };
+  /** All schemas allocated in this run (for C10 row scan). */
+  allSchemas(): string[];
+  /** Records a KEK version observed during the run (for the receipt's `kek.versionsSeen`). */
+  recordKekVersion(version: string): void;
+  /** Records a recovered kid whose private key verified against `listPublic()` (§4.2). */
+  recordVerifiedKid(kid: string): void;
+  /** Published kids seen via `jwks.create()` / `listPublic()`, mapped to whether their private key was captured. */
+  readonly publishedKids: Set<string>;
+  readonly verifiedKids: Set<string>;
+  /** SQL trace coverage violations observed during the run (§3 rules). */
+  readonly sqlCoverageIssues: string[];
+  /** Application log lines drained during the run (for `c10.logs`). */
+  readonly capturedLogs: string[];
   /**
    * A migrated schema of its own, for a check whose subject is schema-global state (the signing
    * key set) and would otherwise inherit what an earlier check left behind. Names are derived from
