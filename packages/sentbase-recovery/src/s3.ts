@@ -57,6 +57,7 @@ export class S3Client {
   private readonly env: NodeJS.ProcessEnv;
   private readonly execFile: S5Exec;
   private readonly binary: string;
+  readonly prefix: string | undefined;
   readonly timeoutMs: number;
 
   constructor(options: {
@@ -64,6 +65,7 @@ export class S3Client {
     role: CredentialRole;
     env: NodeJS.ProcessEnv;
     execFile: S5Exec;
+    prefix?: string;
     binary?: string;
     timeoutMs?: number;
   }) {
@@ -71,12 +73,23 @@ export class S3Client {
     this.role = options.role;
     this.env = options.env;
     this.execFile = options.execFile;
+    if (options.prefix !== undefined) {
+      assertInsideBucket(options.prefix);
+      if (/[*?[\]]/.test(options.prefix)) throw new Error("client prefix must not contain glob characters");
+    }
+    this.prefix = options.prefix;
     this.binary = options.binary ?? "s5cmd";
     this.timeoutMs = options.timeoutMs ?? 15 * 60_000;
   }
 
   get name(): string {
     return this.target.name;
+  }
+
+  private assertPrefix(key: string): void {
+    if (this.prefix !== undefined && !key.startsWith(this.prefix)) {
+      throw new Error(`key ${key} lies outside the configured prefix ${this.prefix}`);
+    }
   }
 
   private assertAllowed(verb: "put" | "get" | "list" | "delete"): void {
@@ -116,6 +129,7 @@ export class S3Client {
 
   async put(key: string, sealed: Buffer): Promise<void> {
     this.assertAllowed("put");
+    this.assertPrefix(key);
     const result = await this.run(["pipe", toUrl(this.target, key)], sealed.toString("binary"));
     if (result.code !== 0) {
       throw new Error(`put ${key} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
@@ -124,6 +138,7 @@ export class S3Client {
 
   async get(key: string): Promise<Buffer> {
     this.assertAllowed("get");
+    this.assertPrefix(key);
     const result = await this.run(["cat", "--raw", toUrl(this.target, key)]);
     if (result.code !== 0) {
       throw new Error(`get ${key} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
@@ -133,12 +148,16 @@ export class S3Client {
 
   /**
    * `ls` of a prefix or one object; a missing key is an empty listing, any other error is raised. A prefix
-   * gets a trailing `*` because `s5cmd ls` without it lists one delimiter level and returns directories
-   * rather than the objects below them.
+   * ending in `/` gets a trailing `*` because `s5cmd ls` without it lists one delimiter level and returns
+   * directories rather than the objects below them; an exact object key uses `--raw` without a wildcard.
    */
   async ls(prefixOrKey: string): Promise<ListEntryS3[]> {
     this.assertAllowed("list");
-    const result = await this.run(["--json", "ls", prefixUrl(this.target, prefixOrKey)]);
+    this.assertPrefix(prefixOrKey);
+    const lsArgs = prefixOrKey.endsWith("/")
+      ? ["--json", "ls", prefixUrl(this.target, prefixOrKey)]
+      : ["--json", "ls", "--raw", toUrl(this.target, prefixOrKey)];
+    const result = await this.run(lsArgs);
     if (result.code !== 0) {
       const output = `${result.stderr}\n${result.stdout}`;
       // A missing bucket is a configuration error, never an empty archive: it must fail closed.
@@ -153,12 +172,14 @@ export class S3Client {
 
   /** Size of one object, or null when it is absent. */
   async head(key: string): Promise<ListEntryS3 | null> {
+    if (key.endsWith("/")) throw new Error("head requires an object key, not a prefix");
     const entries = await this.ls(key);
     return entries.find((entry) => entry.key === key) ?? null;
   }
 
   async remove(key: string): Promise<void> {
     this.assertAllowed("delete");
+    this.assertPrefix(key);
     const result = await this.run(["rm", "--raw", toUrl(this.target, key)]);
     if (result.code !== 0) {
       throw new Error(`rm ${key} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
