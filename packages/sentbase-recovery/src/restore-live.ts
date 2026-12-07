@@ -738,7 +738,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     const checkResults: { name: string; row: string }[] = [];
     for (const check of config.checks) {
       const cleanedSql = check.sql.trim().replace(/;$/, "");
-      const res = await targetTransport.run(commandArgv.psql(config.source.role, cleanedSql));
+      const res = await targetTransport.run(commandArgv.psql(config.source.role, cleanedSql), {
+        timeoutMs: targetTransport.transferTimeoutMs,
+      });
       if (res.code !== 0) {
         await stopPg();
         return fail(`tenant check ${check.name} failed (${res.code}): ${res.stderr.trim()}`);
@@ -749,7 +751,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         .filter((line) => line.length > 0);
       if (rows.length !== 1) {
         await stopPg();
-        return fail(`tenant check ${check.name} returned ${rows.length} row(s), expected 1`);
+        return fail(
+          `tenant check ${check.name} returned ${rows.length} row(s), expected 1 (stdout=${JSON.stringify(res.stdout.slice(0, 200))}, stderr=${JSON.stringify(res.stderr.slice(0, 200))})`,
+        );
       }
       checkResults.push({ name: check.name, row: rows[0]! });
     }

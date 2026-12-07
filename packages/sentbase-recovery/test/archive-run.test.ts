@@ -110,7 +110,7 @@ function makeHarness(opts: HarnessOptions = {}) {
 
   const execFile: ExecFileImpl = async (file, args, options = {}) => {
     if (file === "s5cmd") {
-      const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[4];
+      const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[2];
       const url = args[args.length - 1]!;
       const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
       if (!match) return { stdout: "", stderr: "bad url", code: 1 };

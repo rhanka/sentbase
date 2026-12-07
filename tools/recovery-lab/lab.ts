@@ -98,18 +98,34 @@ async function waitHttp(url: string, timeoutMs = 30_000): Promise<void> {
 
 async function waitPostgresReady(container: string, timeoutMs = 60_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let consecutive = 0;
   while (Date.now() < deadline) {
     try {
-      await docker(["exec", "-u", "postgres", container, "pg_isready", "-U", "postgres"], 10_000);
-      return;
+      const out = await docker(
+        ["exec", "-u", "postgres", container, "psql", "-U", "postgres", "-d", "postgres", "-X", "-A", "-t", "-c", "SELECT 1"],
+        10_000,
+      );
+      if (out.trim() === "1") {
+        consecutive += 1;
+        // Require two consecutive successes across 1.2s so docker-entrypoint's temporary initdb server cannot fool us.
+        if (consecutive >= 2) return;
+        await sleep(1200);
+        continue;
+      }
     } catch {
-      await sleep(300);
+      consecutive = 0;
     }
+    await sleep(400);
   }
-  throw new Error(`timed out waiting for pg_isready in ${container}`);
+  throw new Error(`timed out waiting for PostgreSQL readiness in ${container}`);
 }
 
-export async function execPgSql(container: string, sql: string, role = "sentbase_archive"): Promise<string> {
+export async function execPgSql(
+  container: string,
+  sql: string,
+  role = "sentbase_archive",
+  timeoutMs = 60_000,
+): Promise<string> {
   return docker(
     [
       "exec",
@@ -129,7 +145,7 @@ export async function execPgSql(container: string, sql: string, role = "sentbase
       "-c",
       sql,
     ],
-    60_000,
+    timeoutMs,
   );
 }
 
@@ -267,16 +283,14 @@ export async function recreatePrimary(archiveTimeoutSeconds = 10): Promise<void>
   );
 
   const cmd = archiveCommand(SPOOL_SIBLING).replaceAll("'", "''");
-  await execPgSql(
-    primary,
-    [
-      "ALTER SYSTEM SET wal_level = 'replica';",
-      "ALTER SYSTEM SET archive_mode = 'on';",
-      `ALTER SYSTEM SET archive_timeout = '${archiveTimeoutSeconds}';`,
-      `ALTER SYSTEM SET archive_command = '${cmd}';`,
-    ].join(" "),
-    "postgres",
-  );
+  for (const stmt of [
+    "ALTER SYSTEM SET wal_level = 'replica'",
+    "ALTER SYSTEM SET archive_mode = 'on'",
+    `ALTER SYSTEM SET archive_timeout = '${archiveTimeoutSeconds}'`,
+    `ALTER SYSTEM SET archive_command = '${cmd}'`,
+  ]) {
+    await execPgSql(primary, stmt, "postgres");
+  }
 
   // One restart applies archive_mode = on (design §3.1).
   await docker(["restart", primary], 60_000);

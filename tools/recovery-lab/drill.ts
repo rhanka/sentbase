@@ -124,15 +124,15 @@ async function runDrill(sizeGb: number): Promise<void> {
   const initRes = await cli({ command: ["init"], options: { config: cfgPath } });
   if (initRes.exitCode !== 0) throw new Error(`S10 init failed: ${initRes.stdout}`);
 
-  // Generate synthetic database of ~sizeGb using ~1 KiB rows (800-byte payload + tuple overhead ≈ 1 KiB).
+  // Generate synthetic database of ~sizeGb using ~1 KiB rows (832-byte payload + tuple overhead ≈ 1 KiB).
+  await execPgSql(primary, "CREATE TABLE drill_data (id bigint primary key, payload text not null)");
   await execPgSql(
     primary,
-    [
-      "CREATE TABLE drill_data (id bigint primary key, payload text not null);",
-      `INSERT INTO drill_data SELECT g, repeat(md5(g::text), 26) FROM generate_series(1, ${plan.rows}) AS g;`,
-      "CHECKPOINT;",
-    ].join(" "),
+    `INSERT INTO drill_data SELECT g, repeat(md5(g::text), 26) FROM generate_series(1, ${plan.rows}) AS g`,
+    "sentbase_archive",
+    300_000,
   );
+  await execPgSql(primary, "CHECKPOINT", "sentbase_archive", 120_000);
   const dbSizeBytes = Number((await execPgSql(primary, "SELECT pg_database_size(current_database())")).trim());
 
   const transport = new ExecTransport({
