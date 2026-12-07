@@ -59,6 +59,8 @@ export function encodings(secret: Uint8Array): Uint8Array[] {
   forms.push(Buffer.from(hex, "latin1"), Buffer.from(hex.toUpperCase(), "latin1"));
   const canonical = Buffer.from(secret).toString("base64");
   forms.push(Buffer.from(canonical, "latin1"));
+  const canonicalUnpadded = canonical.replace(/=+$/, "");
+  if (canonicalUnpadded !== canonical) forms.push(Buffer.from(canonicalUnpadded, "latin1"));
   const url = Buffer.from(secret).toString("base64url");
   forms.push(Buffer.from(url, "latin1"));
   for (let filler = 1; filler < 3; filler++) {
@@ -72,13 +74,20 @@ export function encodings(secret: Uint8Array): Uint8Array[] {
       if (slice.length > 0) forms.push(Buffer.from(slice, "latin1"));
     }
   }
-  // A text secret can reappear percent-encoded; keep the escapes above the matcher's alphabet.
-  const escaped = Array.from(secret, (byte) =>
+  // A text secret can reappear percent-encoded with uppercase or lowercase hex digits (§4.2).
+  const raw = latin1(secret);
+  const escapedUpper = Array.from(secret, (byte) =>
     /[A-Za-z0-9\-._~]/.test(String.fromCharCode(byte))
       ? String.fromCharCode(byte)
       : "%" + byte.toString(16).toUpperCase().padStart(2, "0"),
   ).join("");
-  if (escaped !== latin1(secret)) forms.push(Buffer.from(escaped, "latin1"));
+  if (escapedUpper !== raw) forms.push(Buffer.from(escapedUpper, "latin1"));
+  const escapedLower = Array.from(secret, (byte) =>
+    /[A-Za-z0-9\-._~]/.test(String.fromCharCode(byte))
+      ? String.fromCharCode(byte)
+      : "%" + byte.toString(16).toLowerCase().padStart(2, "0"),
+  ).join("");
+  if (escapedLower !== raw && escapedLower !== escapedUpper) forms.push(Buffer.from(escapedLower, "latin1"));
   return forms.filter((form) => form.length > 0);
 }
 

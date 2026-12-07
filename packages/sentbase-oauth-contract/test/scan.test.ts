@@ -48,6 +48,27 @@ describe("encodings", () => {
     const pemBytes = Buffer.from("-----BEGIN PRIVATE KEY-----\nMFkw\n-----END PRIVATE KEY-----", "utf8");
     expect(registry.scanValue(pemBytes).map((hit) => hit.label)).toContain("private-key-marker");
   });
+
+  it("finds a 0xFB secret in unpadded standard base64 and base64url, and lowercase percent escapes", () => {
+    const fbSecret = new Uint8Array(32).fill(0xfb);
+    const registry = new SecretRegistry();
+    registry.add("data-key", fbSecret);
+    const stdPadded = Buffer.from(fbSecret).toString("base64");
+    const stdUnpadded = stdPadded.replace(/=+$/, "");
+    const urlUnpadded = Buffer.from(fbSecret).toString("base64url");
+    expect(stdUnpadded).toContain("+");
+    expect(stdUnpadded).toContain("/");
+    expect(registry.scanText(stdPadded).map((h) => h.label)).toContain("data-key");
+    expect(registry.scanText(stdUnpadded).map((h) => h.label)).toContain("data-key");
+    expect(registry.scanText(urlUnpadded).map((h) => h.label)).toContain("data-key");
+
+    const slashSecret = "sbcanary-ab/+cd/+ef/+gh/+ij";
+    registry.add("client-secret", slashSecret);
+    const upper = slashSecret.replace(/\//g, "%2F").replace(/\+/g, "%2B");
+    const lower = slashSecret.replace(/\//g, "%2f").replace(/\+/g, "%2b");
+    expect(registry.scanText(upper).map((h) => h.label)).toContain("client-secret");
+    expect(registry.scanText(lower).map((h) => h.label)).toContain("client-secret");
+  });
 });
 
 describe("SecretRegistry", () => {
