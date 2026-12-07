@@ -184,6 +184,20 @@ function evaluateNode(node: LicenceNode, allowed: Set<string>): boolean {
   return node.kind === "and" ? left && right : left || right;
 }
 
+function isInvalidLeaf(leaf: Leaf, policy: Partial<LicencePolicy> & { allow: string[] }): boolean {
+  return isUnasserted(leaf) || !knownId(leaf.id, policy);
+}
+
+/**
+ * Minimal failing leaves of an expression tree: a satisfied subtree contributes nothing; an `AND`
+ * contributes only its failing sides; an `OR` contributes both sides only when both fail.
+ */
+function failingLeaves(node: LicenceNode, allowed: Set<string>): Leaf[] {
+  if (evaluateNode(node, allowed)) return [];
+  if (node.kind === "leaf") return [node];
+  return [...failingLeaves(node.left, allowed), ...failingLeaves(node.right, allowed)];
+}
+
 export function evaluateExpression(
   expression: string,
   policy: Partial<LicencePolicy> & { allow: string[] },
@@ -195,13 +209,9 @@ export function evaluateExpression(
     return { valid: false, allowed: false };
   }
   const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
-  // An unasserted id anywhere makes the expression unusable: `MIT OR NOASSERTION` says nothing
-  // about the licence of the package, so the result is invalid rather than "MIT applies".
-  if (leaves(tree).some(isUnasserted)) return { valid: false, allowed: false };
-  // An id absent from the SPDX list invalidates the expression whatever the operator: it is a
-  // reading failure, not a licence. A known but refused id (GPL, SSPL, …) stays a valid refusal.
-  const unreadable = leaves(tree).some((leaf) => !isUnasserted(leaf) && !knownId(leaf.id, policy));
-  if (unreadable) return { valid: false, allowed: false };
+  // An unasserted or unknown id anywhere makes the expression unusable: `MIT OR NOASSERTION` says
+  // nothing about the licence of the package, so the result is invalid rather than "MIT applies".
+  if (leaves(tree).some((leaf) => isInvalidLeaf(leaf, policy))) return { valid: false, allowed: false };
   return { valid: true, allowed: evaluateNode(tree, allowed) };
 }
 
@@ -217,8 +227,10 @@ function familyOf(id: string, policy: Partial<LicencePolicy>): LicenceReasonClas
 }
 
 /**
- * Class of the most severe leaf that makes the expression false, or null when it is allowed.
- * Only the leaves that fail are classified: an allowed leaf carries no refusal.
+ * Class of the most severe leaf that makes the expression false, or null when it is valid and
+ * satisfied. Only leaves of minimal failing subtrees (plus any invalid/unasserted leaves) are
+ * classified: an `OR` satisfied by an allowed branch returns null, and an optional branch never
+ * overrides the mandatory refusal of a failing conjunct.
  * Order: source-available > network-copyleft > copyleft > licence-not-allowed > licence-unknown.
  */
 export function reasonClassFor(
@@ -232,11 +244,13 @@ export function reasonClassFor(
     return "licence-unknown";
   }
   const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
-  const refused = leaves(tree).filter((leaf) => !leafAllowed(leaf, allowed));
-  if (refused.length === 0) return null;
+  const invalid = leaves(tree).filter((leaf) => isInvalidLeaf(leaf, policy));
+  const satisfied = evaluateNode(tree, allowed);
+  if (invalid.length === 0 && satisfied) return null;
+  const toClassify = [...failingLeaves(tree, allowed), ...invalid];
   const classes = new Set<LicenceReasonClass>();
-  for (const leaf of refused) {
-    classes.add(isUnasserted(leaf) || !knownId(leaf.id, policy) ? "licence-unknown" : familyOf(leaf.id, policy));
+  for (const leaf of toClassify) {
+    classes.add(isInvalidLeaf(leaf, policy) ? "licence-unknown" : familyOf(leaf.id, policy));
   }
   return SEVERITY.find((reason) => classes.has(reason)) ?? "licence-unknown";
 }

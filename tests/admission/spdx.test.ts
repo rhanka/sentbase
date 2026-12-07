@@ -136,5 +136,11 @@ describe("spdx fail-closed boundaries", () => {
     expect(reasonClassFor("MIT AND LicenseRef-acme", POLICY)).toBe("licence-unknown");
     expect(reasonClassFor("GPL-3.0-only AND NOASSERTION", POLICY)).toBe("copyleft");
     expect(reasonClassFor("MIT OR ISC", POLICY)).toBeNull();
+    expect(reasonClassFor("MIT OR GPL-3.0-only", POLICY)).toBeNull();
+    expect(reasonClassFor("Unlicense OR MIT", POLICY)).toBeNull();
+    expect(reasonClassFor("Apache-2.0 WITH LLVM-exception OR MIT", POLICY)).toBeNull();
+    expect(reasonClassFor("Apache-2.0 OR BSL-1.0", POLICY)).toBeNull();
+    expect(reasonClassFor("(MIT OR SSPL-1.0) AND GPL-3.0-only", POLICY)).toBe("copyleft");
+    expect(reasonClassFor("(MIT OR Apache-2.0) AND Unicode-3.0", POLICY)).toBe("licence-not-allowed");
   });
 });
