@@ -4,6 +4,7 @@ import {
   ExecTransport,
   privilegeDropPrefix,
   type ExecFileImpl,
+  type ExecFileImplBytes,
 } from "../src/transport.js";
 
 type Call = { file: string; args: string[]; input?: string };
@@ -298,5 +299,56 @@ describe("commandArgv", () => {
       "-l",
       "20260101T000000Z-abcd",
     ]);
+  });
+});
+
+describe("ExecTransport cat", () => {
+  const source = { transport: "docker" as const, container: "pg-primary", ...base };
+
+  function bytesRecorder(result: { stdout?: Buffer; stderr?: string; code?: number }) {
+    const calls: { file: string; args: string[]; maxBuffer?: number }[] = [];
+    const execFileBytes: ExecFileBytesImpl = async (file, args, options) => {
+      calls.push({ file, args: [...args], maxBuffer: options?.maxBuffer });
+      return { stdout: result.stdout ?? Buffer.alloc(0), stderr: result.stderr ?? "", code: result.code ?? 0 };
+    };
+    return { calls, execFileBytes };
+  }
+
+  it("returns the raw bytes of a spool file and bounds the child by the cap", async () => {
+    // A segment carries arbitrary compressed bytes: two 0x80 bytes must survive untouched.
+    const raw = Buffer.from([0x80, 0x81, 0x00, 0xff]);
+    const { calls, execFileBytes } = bytesRecorder({ stdout: raw });
+    const transport = new ExecTransport({
+      execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
+      execFileBytes,
+      source,
+    });
+    expect(await transport.cat("000000010000000000000001", 1024)).toEqual(raw);
+    // The byte channel receives the inner argv: the transport wraps it exactly like run does.
+    expect(calls[0]!.file).toBe("docker");
+    expect(calls[0]!.args).toEqual([
+      "exec",
+      "-i",
+      "-u",
+      "postgres",
+      "--",
+      "pg-primary",
+      "cat",
+      `${base.spool}/000000010000000000000001`,
+    ]);
+    // The cap is the child's `maxBuffer`: the process is stopped while it streams, not after buffering.
+    expect(calls[0]!.maxBuffer).toBe(1024);
+  });
+
+  it("refuses an oversized read and a non-spool name", async () => {
+    const { execFileBytes } = bytesRecorder({ stdout: Buffer.alloc(8) });
+    const transport = new ExecTransport({
+      execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
+      execFileBytes,
+      source,
+    });
+    await expect(transport.cat("000000010000000000000001", 4)).rejects.toThrow(/above the 4 cap/);
+    await expect(transport.cat("../etc/passwd", 1024)).rejects.toThrow(/not a spool file name/);
+    await expect(transport.cat("000000010000000000000001", 0)).rejects.toThrow(/positive byte cap/);
   });
 });
