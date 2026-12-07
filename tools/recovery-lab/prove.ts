@@ -397,8 +397,9 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
         await waitSpoolEmpty();
         // Instant after the backup drain, before M1's insert: M1's commit follows this target,
         // while the deleted middle segment lies beyond the staging window.
-        targetPreM1 = (await execPgSql(primary, CLOCK_SQL)).trim();
+        // The table is created before the target so the before-gap restore can count markers (0, 0, 0).
         await execPgSql(primary, "DROP TABLE IF EXISTS s2_markers; CREATE TABLE s2_markers (tag text primary key)");
+        targetPreM1 = (await execPgSql(primary, CLOCK_SQL)).trim();
         await execPgSql(primary, "INSERT INTO s2_markers(tag) VALUES ('M1')");
         await switchAndWaitSpool();
         await waitSpoolEmpty();
