@@ -483,6 +483,21 @@ describe("decisions", () => {
     const decisionRow = decision({ covers: ["forbidden-variant"] as never, subjects: [{ ref: structural.ref, digest: structural.digest!, reasonsSha256: "" }] });
     expect(evaluateSubjects([structural], POLICY, [decisionRow], now)[0]!.verdict).toBe("blocked");
   });
+
+  it("is total over malformed subjects ([null]) and enforces verbatim trackEvent membership when trackEvents are supplied", () => {
+    const { reasonsSha256 } = evaluateSubjects([base], POLICY, [], now)[0]!;
+    const nullSubject = decision({ subjects: [null as never] });
+    expect(() => decisionCovers(nullSubject, base, now, POLICY)).not.toThrow();
+    expect(decisionCovers(nullSubject, base, now, POLICY)).toBe(false);
+
+    const valid = decision({
+      trackEvent: "01M8N3822F67N7BJQ1FMNMVRZ6",
+      subjects: [{ ref: base.ref, digest: base.digest!, reasonsSha256 }],
+    });
+    expect(decisionCovers(valid, base, now, POLICY, { trackEvents: new Set(["01M8N3822F67N7BJQ1FMNMVRZ6"]) })).toBe(true);
+    expect(decisionCovers(valid, base, now, POLICY, { trackEvents: new Set(["other-event"]) })).toBe(false);
+    expect(decisionCovers(valid, base, now, POLICY, { trackEvents: new Set() })).toBe(false);
+  });
 });
 
 describe("verdicts", () => {

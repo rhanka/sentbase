@@ -7,6 +7,7 @@ import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, listDir, readJson, readJsonIfPresent, sha256, stableJson, writeStable } from "./common.js";
 import { buildRegisterSubjects } from "./register.js";
+import { loadDecisions, VALID_SCOPES } from "./schema.js";
 import { reasonClassFor, reasonClassesFor } from "./spdx.js";
 
 export type ReasonClass =
@@ -383,18 +384,40 @@ export function dockerfileReasons(text: string, options: { buildOutputs: string[
 const DECISION_ID = /^EX-\d{8}-\d{2}$/;
 const TRACK_EVENT = /^[A-Za-z0-9._:-]+$/;
 
-/** Rule 6 of §4: `decidedDay <= nowDay < expiresDay` and a lifetime within `exceptionMaxDays`. */
-export function decisionCovers(decision: Decision, subject: Subject, nowDay: number, policy: Policy): boolean {
+/** Rule 6 of §4: `decidedDay <= nowDay < expiresDay` and a lifetime within `exceptionMaxDays`. Total over malformed input. */
+export function decisionCovers(
+  decision: Decision,
+  subject: Subject,
+  nowDay: number,
+  policy: Policy,
+  options: { trackEvents?: ReadonlySet<string> | null } = {},
+): boolean {
   if (!decision || typeof decision !== "object") return false;
   if (typeof decision.id !== "string" || !DECISION_ID.test(decision.id)) return false;
   if (typeof decision.decidedBy !== "string" || decision.decidedBy.trim() === "") return false;
   if (typeof decision.via !== "string" || decision.via.trim() === "") return false;
   if (typeof decision.verbatim !== "string" || decision.verbatim.trim() === "") return false;
   if (!Array.isArray(decision.subjects) || !Array.isArray(decision.covers)) return false;
+  if (decision.covers.some((cls) => typeof cls !== "string")) return false;
+  if (
+    decision.restrictScope !== null &&
+    (typeof decision.restrictScope !== "string" || !VALID_SCOPES.has(decision.restrictScope))
+  ) {
+    return false;
+  }
 
   const digest = subject.digest;
   if (digest === null) return false;
-  const entry = decision.subjects.find((item) => item.ref === subject.ref && item.digest === digest);
+  const entry = decision.subjects.find(
+    (item) =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof item.ref === "string" &&
+      typeof item.digest === "string" &&
+      typeof item.reasonsSha256 === "string" &&
+      item.ref === subject.ref &&
+      item.digest === digest,
+  );
   if (!entry) return false;
   const reasons = subject.reasons ?? [];
   if (entry.reasonsSha256 !== reasonsSha256(reasons)) return false;
@@ -409,7 +432,9 @@ export function decisionCovers(decision: Decision, subject: Subject, nowDay: num
   }
   if (decision.restrictScope !== null && decision.restrictScope !== subject.scope) return false;
   if (typeof decision.trackEvent !== "string" || !TRACK_EVENT.test(decision.trackEvent)) return false;
+  if (options.trackEvents && !options.trackEvents.has(decision.trackEvent)) return false;
 
+  if (typeof decision.decidedAt !== "string" || typeof decision.expires !== "string") return false;
   let decidedDay: number;
   let expiresDay: number;
   try {
@@ -510,6 +535,8 @@ export interface EvaluateOptions {
   evidenceByDigest?: Map<string, Evidence>;
   /** Optional `engines.node` constraint from root `package.json` (§3.6 rule 8). */
   enginesNode?: string | null;
+  /** Verbatim Track event ids from `.track/events.jsonl` when verifying decisions (§4 condition 6). */
+  trackEvents?: ReadonlySet<string> | null;
 }
 
 /**
@@ -708,7 +735,8 @@ export function evaluateSubjects(
     const reasons = sortedReasons(subject.reasons ?? subjectReasons(subject, policy, options));
     const sha = reasonsSha256(reasons);
     const withReasons: Subject = { ...subject, reasons };
-    const decision = decisions.find((item) => decisionCovers(item, withReasons, nowDay, policy)) ?? null;
+    const decision =
+      decisions.find((item) => decisionCovers(item, withReasons, nowDay, policy, { trackEvents: options.trackEvents })) ?? null;
     const verdict = reasons.length === 0 ? "conforming" : decision === null ? "blocked" : "exception-received";
     rows.push({
       kind: subject.kind,
@@ -785,6 +813,7 @@ export function loadRegister(root = ROOT): {
   pins: Pin[];
   evidence: Map<string, Evidence>;
   decisions: Decision[];
+  trackEvents: Set<string>;
   sboms: { npm: ReturnType<typeof readJson>; cargo: ReturnType<typeof readJson> };
 } {
   const admission = join(root, "admission");
@@ -794,15 +823,14 @@ export function loadRegister(root = ROOT): {
     if (!file.endsWith(".json")) continue;
     evidence.set(file.slice(0, -5), readJson<Evidence>(join(admission, "evidence/images", file)));
   }
-  const decisions = listDir(join(admission, "decisions"))
-    .filter((file) => file.endsWith(".json"))
-    .map((file) => readJson<Decision>(join(admission, "decisions", file)));
+  const loadedDecisions = loadDecisions(root);
   return {
     policy: readJson<Policy>(join(admission, "policy.json")),
     components: readJson(join(admission, "components.json")),
     pins: ledgerPins(versions),
     evidence,
-    decisions,
+    decisions: loadedDecisions.valid,
+    trackEvents: loadedDecisions.trackEvents,
     sboms: {
       npm: readJsonIfPresent(join(admission, "sbom/npm.cdx.json"), {} as ReturnType<typeof readJson>),
       cargo: readJsonIfPresent(join(admission, "sbom/cargo.cdx.json"), {} as ReturnType<typeof readJson>),
@@ -881,7 +909,9 @@ export function main(root = ROOT, nowDay = todayUtcDay()): { rows: Row[]; verdic
   const register = loadRegister(root);
   // One subject list for the verdicts and for the gate: `register.ts` owns it (§3.4).
   const subjects = buildRegisterSubjects(root, register.policy);
-  const rows = evaluateSubjects(subjects, register.policy, register.decisions, nowDay);
+  const rows = evaluateSubjects(subjects, register.policy, register.decisions, nowDay, {
+    trackEvents: register.trackEvents,
+  });
   const verdictsPath = join(root, "admission/verdicts.json");
   const reportPath = join(root, "admission/REPORT.md");
   writeStable(verdictsPath, JSON.parse(renderVerdicts(register.policy, rows)));

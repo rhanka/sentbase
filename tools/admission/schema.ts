@@ -2,8 +2,24 @@
 // Every check fails closed: missing fields, wrong types, unknown enums, or mismatched digests are
 // returned as explicit schema errors for the gate to report as drift (exit 2).
 
-import { HEX64 } from "./common.js";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { HEX64, ROOT, listDir, readJson } from "./common.js";
 import { SCANNER_VERSION } from "./image-inventory.js";
+import { utcDay, type Decision } from "./verdicts.js";
+
+const DECISION_ID = /^EX-\d{8}-\d{2}$/;
+const DECISION_FILE = /^EX-\d{8}-\d{2}\.json$/;
+const TRACK_EVENT = /^[A-Za-z0-9._:-]+$/;
+const COVERABLE_CLASSES: ReadonlySet<string> = new Set([
+  "closure-unverified",
+  "copyleft",
+  "licence-unknown",
+  "licence-not-allowed",
+  "network-copyleft",
+  "python-present",
+  "source-available",
+]);
 
 export const VALID_SCOPES: ReadonlySet<string> = new Set([
   "release",
@@ -233,4 +249,119 @@ export function validateArtifactEvidence(hex: string, raw: unknown): string[] {
   if (!isStringArray(raw.referencedImages)) errors.push("referencedImages");
   if (!isRecord(raw.scanner) || raw.scanner.version !== SCANNER_VERSION) errors.push("scanner.version");
   return errors;
+}
+
+/** Loads all verbatim Track event ids from `.track/events.jsonl` (empty set when absent). */
+export function loadTrackEventIds(root = ROOT): Set<string> {
+  const path = join(root, ".track/events.jsonl");
+  const ids = new Set<string>();
+  if (!existsSync(path)) return ids;
+  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { id?: unknown };
+      if (typeof parsed.id === "string" && parsed.id.length > 0) ids.add(parsed.id);
+    } catch {
+      // Ignore malformed lines; fail-closed membership check will simply not match them.
+    }
+  }
+  return ids;
+}
+
+/** Full shape and Track-event validation for one decision; empty when valid. */
+export function validateDecision(
+  raw: unknown,
+  options: { trackEvents?: ReadonlySet<string> | null } = {},
+): string[] {
+  if (!isRecord(raw)) return ["object"];
+  const problems: string[] = [];
+  if (typeof raw.id !== "string" || !DECISION_ID.test(raw.id)) problems.push("id");
+  for (const field of ["decidedBy", "via", "verbatim"] as const) {
+    if (typeof raw[field] !== "string" || (raw[field] as string).trim() === "") problems.push(field);
+  }
+  if (typeof raw.trackEvent !== "string" || !TRACK_EVENT.test(raw.trackEvent)) {
+    problems.push("trackEvent");
+  } else if (options.trackEvents && !options.trackEvents.has(raw.trackEvent)) {
+    problems.push("trackEvent");
+  }
+  for (const field of ["decidedAt", "expires"] as const) {
+    if (typeof raw[field] !== "string") {
+      problems.push(field);
+      continue;
+    }
+    try {
+      utcDay(raw[field] as string);
+    } catch {
+      problems.push(field);
+    }
+  }
+  if (raw.restrictScope !== null && (typeof raw.restrictScope !== "string" || !VALID_SCOPES.has(raw.restrictScope))) {
+    problems.push("restrictScope");
+  }
+  if (!Array.isArray(raw.subjects)) {
+    problems.push("subjects");
+  } else {
+    for (const item of raw.subjects) {
+      if (
+        !isRecord(item) ||
+        typeof item.ref !== "string" ||
+        item.ref.trim() === "" ||
+        typeof item.digest !== "string" ||
+        item.digest.trim() === "" ||
+        typeof item.reasonsSha256 !== "string" ||
+        !HEX64.test(item.reasonsSha256)
+      ) {
+        problems.push("subjects");
+        break;
+      }
+    }
+  }
+  if (
+    !Array.isArray(raw.covers) ||
+    raw.covers.length === 0 ||
+    raw.covers.some((cls) => typeof cls !== "string" || !COVERABLE_CLASSES.has(cls))
+  ) {
+    problems.push("covers");
+  }
+  return problems;
+}
+
+/**
+ * Shared decision loader used by both `loadRegister` (`verdicts.ts`) and `runCheck` (`check.ts`).
+ * Records filenames, validates full schema + verbatim Track membership, and returns invalid files
+ * as data rather than throwing.
+ */
+export function loadDecisions(root = ROOT): {
+  entries: unknown[];
+  valid: Decision[];
+  trackEvents: Set<string>;
+} {
+  const trackEvents = loadTrackEventIds(root);
+  const decisionsDir = join(root, "admission/decisions");
+  const entries: unknown[] = [];
+  const valid: Decision[] = [];
+  if (!existsSync(decisionsDir)) return { entries, valid, trackEvents };
+  for (const file of listDir(decisionsDir)) {
+    if (!DECISION_FILE.test(file)) {
+      entries.push({ __invalid: file });
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = readJson(join(decisionsDir, file));
+    } catch {
+      entries.push({ __invalid: file });
+      continue;
+    }
+    if (!isRecord(parsed)) {
+      entries.push({ __invalid: file });
+      continue;
+    }
+    entries.push({ ...parsed, __filename: file });
+    if (file === `${String(parsed.id ?? "")}.json` && validateDecision(parsed, { trackEvents }).length === 0) {
+      valid.push(parsed as unknown as Decision);
+    }
+  }
+  return { entries, valid, trackEvents };
 }
