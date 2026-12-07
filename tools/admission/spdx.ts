@@ -1,6 +1,8 @@
 // SPDX 2.3 licence expression parser and evaluator (D-A policy, DESIGN-LOT-0.2.r2 §3.5).
 // Two phases: the whole input must parse, then the complete tree is evaluated. No short-circuit.
 
+import { readFileSync } from "node:fs";
+
 export type LicenceNode =
   | { kind: "leaf"; id: string; plus: boolean; exception: string | null }
   | { kind: "and"; left: LicenceNode; right: LicenceNode }
@@ -128,7 +130,7 @@ class Parser {
   }
 }
 
-// Cargo's legacy `A/B` form is read as `A OR B`, and only between two bare ids.
+// Cargo's legacy `A/B` form is read as `A OR B`, and only between two bare ids (an empty side is invalid).
 function normalizeSlash(tokens: Token[]): Token[] {
   if (!tokens.some((token) => token.type === "/")) return tokens;
   const parts: Token[][] = [[]];
@@ -137,12 +139,6 @@ function normalizeSlash(tokens: Token[]): Token[] {
     else parts.at(-1)!.push(token);
   }
   const single = (part: Token[]) => part.length === 1 && part[0]!.type === "id";
-  // `MIT/` and `/MIT` mean "MIT only": the direction is written, the empty side is not an id.
-  if (parts.length === 2 && parts.some((part) => part.length === 0)) {
-    const filled = parts.find((part) => part.length > 0) ?? [];
-    if (!single(filled)) throw new Error("invalid SPDX expression: unsupported slash");
-    return [filled[0]!];
-  }
   if (parts.length !== 2 || !parts.every(single)) throw new Error("invalid SPDX expression: unsupported slash");
   return [parts[0]![0]!, { type: "OR", value: "OR" }, parts[1]![0]!];
 }
@@ -185,7 +181,9 @@ function evaluateNode(node: LicenceNode, allowed: Set<string>): boolean {
 }
 
 function isInvalidLeaf(leaf: Leaf, policy: Partial<LicencePolicy> & { allow: string[] }): boolean {
-  return isUnasserted(leaf) || !knownId(leaf.id, policy);
+  if (isUnasserted(leaf) || !knownId(leaf.id, policy)) return true;
+  if (leaf.exception !== null && !KNOWN_SPDX_EXCEPTIONS.has(leaf.exception.toUpperCase())) return true;
+  return false;
 }
 
 /**
@@ -287,20 +285,12 @@ function knownId(id: string, policy: Partial<LicencePolicy> & { allow: string[] 
   return KNOWN_SPDX_IDS.has(upper);
 }
 
-// The SPDX 3.2 licence identifiers the register may encounter. A leaf outside this set and outside
-// the policy is an invented id, never a valid licence: it is `licence-unknown`, not "not allowed".
-const KNOWN_SPDX_IDS: ReadonlySet<string> = new Set(
-  [
-    "0BSD", "AFL-1.1", "AFL-1.2", "AFL-2.0", "AFL-2.1", "AFL-3.0", "AGPL-1.0-only", "AGPL-1.0-or-later",
-    "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-1.0", "Apache-1.1", "Apache-2.0", "APSL-2.0", "Artistic-1.0",
-    "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-2-Clause-Patent", "BSD-3-Clause", "BSD-3-Clause-Clear",
-    "BSD-4-Clause", "BSL-1.0", "BUSL-1.1", "bzip2-1.0.6", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0",
-    "CC0-1.0", "CDDL-1.0", "CDDL-1.1", "CDLA-Permissive-2.0", "ClArtistic", "CPL-1.0", "curl", "EPL-1.0", "EPL-2.0",
-    "EUPL-1.1", "EUPL-1.2", "GFDL-1.3-only", "GFDL-1.3-or-later", "GPL-1.0-only", "GPL-1.0-or-later",
-    "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "HPND", "ICU", "IJG", "ISC",
-    "JSON", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only",
-    "LGPL-3.0-or-later", "Libpng", "MIT", "MIT-0", "MPL-1.0", "MPL-1.1", "MPL-2.0", "MS-PL", "NCSA", "OFL-1.1",
-    "OpenSSL", "OSL-3.0", "PostgreSQL", "Python-2.0", "Ruby", "SSPL-1.0", "TCL", "Unicode-3.0", "Unlicense",
-    "UPL-1.0", "Vim", "W3C", "WTFPL", "X11", "Zlib", "ZPL-2.0", "Commons-Clause",
-  ].map((id) => id.toUpperCase()),
-);
+// Complete pinned SPDX License List (v3.25.0, committed in `tools/admission/spdx-ids.json` with
+// upstream URLs and sha256 digests). An id or exception outside this list and outside the policy
+// is an unknown identifier (`licence-unknown`), never classified as `licence-not-allowed`.
+const SPDX_DATA = JSON.parse(readFileSync(new URL("./spdx-ids.json", import.meta.url), "utf8")) as {
+  licenses: string[];
+  exceptions: string[];
+};
+const KNOWN_SPDX_IDS: ReadonlySet<string> = new Set(SPDX_DATA.licenses.map((id) => id.toUpperCase()));
+const KNOWN_SPDX_EXCEPTIONS: ReadonlySet<string> = new Set(SPDX_DATA.exceptions.map((id) => id.toUpperCase()));

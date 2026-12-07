@@ -143,4 +143,27 @@ describe("spdx fail-closed boundaries", () => {
     expect(reasonClassFor("(MIT OR SSPL-1.0) AND GPL-3.0-only", POLICY)).toBe("copyleft");
     expect(reasonClassFor("(MIT OR Apache-2.0) AND Unicode-3.0", POLICY)).toBe("licence-not-allowed");
   });
+
+  it("rejects empty Cargo slash sides as syntax errors", () => {
+    for (const bad of ["MIT/", "/MIT", "/"]) {
+      expect(() => parseExpression(bad)).toThrow(/invalid/i);
+      expect(evaluateExpression(bad, { allow: ALLOW })).toEqual({ valid: false, allowed: false });
+      expect(reasonClassFor(bad, POLICY)).toBe("licence-unknown");
+    }
+  });
+
+  it("classifies valid SPDX ids from the full pinned list as licence-not-allowed rather than licence-unknown", () => {
+    for (const id of ["BlueOak-1.0.0", "BSD-3-Clause-Attribution", "MIT-Modern-Variant"]) {
+      expect(evaluateExpression(id, { allow: ALLOW })).toEqual({ valid: true, allowed: false });
+      expect(reasonClassFor(id, POLICY)).toBe("licence-not-allowed");
+    }
+  });
+
+  it("validates WITH exception ids against the pinned SPDX exception list", () => {
+    expect(evaluateExpression("Apache-2.0 WITH LLVM-exception", { allow: ALLOW })).toEqual({ valid: true, allowed: false });
+    expect(reasonClassFor("Apache-2.0 WITH LLVM-exception", POLICY)).toBe("licence-not-allowed");
+    expect(evaluateExpression("Apache-2.0 WITH Bogus-Exception", { allow: ALLOW })).toEqual({ valid: false, allowed: false });
+    expect(reasonClassFor("Apache-2.0 WITH Bogus-Exception", POLICY)).toBe("licence-unknown");
+    expect(reasonClassFor("Apache-2.0 WITH Bogus-Exception OR MIT", POLICY)).toBe("licence-unknown");
+  });
 });
