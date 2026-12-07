@@ -37,8 +37,6 @@ const ALG_BINDING: Record<SupportedAlg, AlgBinding> = {
   PS256: { kty: "RSA", keyType: "rsa" },
 };
 
-const CURVE_OF: Record<string, string> = { ES256: "P-256", ES384: "P-384", EdDSA: "Ed25519" };
-
 function jwkMatchesAlg(alg: SupportedAlg, jwk: Record<string, string>): boolean {
   const binding = ALG_BINDING[alg];
   if (jwk.kty !== binding.kty) return false;
@@ -100,22 +98,6 @@ export function verifyJws(alg: string, jwk: Record<string, string>, data: Uint8A
   if (!key || !keyMatchesAlg(alg, key)) return false;
   try {
     return cryptoVerify(digestAlg(alg), data, { key, ...cryptoOptions(alg) } as never, signature);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * True when the published JWK is the public half of the recovered private key. A key whose
- * curve or algorithm the suite does not support makes the caller report `not-covered`.
- */
-export function keyMatchesJwk(privateKeyPkcs8: Uint8Array, alg: string, jwk: Record<string, string>): boolean {
-  try {
-    const published = createPublicKey(createPrivateKey({ key: Buffer.from(privateKeyPkcs8), format: "der", type: "pkcs8" })).export({
-      format: "jwk",
-    }) as Record<string, string>;
-    if (CURVE_OF[alg] && published.crv !== CURVE_OF[alg]) return false;
-    return published.x === jwk.x && (jwk.y === undefined || published.y === jwk.y) && (jwk.n === undefined || published.n === jwk.n);
   } catch {
     return false;
   }
