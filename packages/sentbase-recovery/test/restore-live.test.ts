@@ -1,0 +1,447 @@
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import { zstdCompressSync } from "node:zlib";
+import { serializeRecord, sha256 } from "../src/backup.js";
+import { parseConfig, type RecoveryConfig } from "../src/config.js";
+import type { ExecFileImpl, SpawnImpl, SpawnedProcess } from "../src/exec.js";
+import { checkReceipt, rtoMinutes } from "../src/receipt.js";
+import { parseTargetConfig } from "../src/restore.js";
+import { runRestore } from "../src/restore-live.js";
+import { S3Client } from "../src/s3.js";
+import { encrypt, generateKeyPair, kidOf } from "../src/sbenc.js";
+import { ExecTransport } from "../src/transport.js";
+import type { BaseBackupRecord } from "../src/verify.js";
+
+const SEG_SIZE = 1024 * 1024;
+const ENV: NodeJS.ProcessEnv = {
+  PATH: "/usr/bin",
+  W_KEY: "w-ak",
+  W_SECRET: "w-sk",
+  R_KEY: "r-ak",
+  R_SECRET: "r-sk",
+  P_KEY: "p-ak",
+  P_SECRET: "p-sk",
+};
+
+function makeConfig(publicKey: string): RecoveryConfig {
+  return parseConfig({
+    tenant: "acme",
+    cluster: "prod",
+    profile: "standard",
+    source: {
+      transport: "docker",
+      container: "pg-primary",
+      pgdata: "/var/lib/postgresql/data/pgdata",
+      spool: "/var/lib/postgresql/data/sentbase-spool",
+      role: "sentbase_archive",
+      replicationRole: "sentbase_backup",
+      failureDomain: "eu-west",
+    },
+    targets: [
+      {
+        name: "offsite",
+        bucket: "acme-offsite",
+        endpoint: "https://s3-offsite.example.invalid",
+        region: "eu-west-1",
+        failureDomain: "eu-north",
+        required: true,
+        credentialsEnv: {
+          writer: { accessKey: "W_KEY", secretKey: "W_SECRET" },
+          reader: { accessKey: "R_KEY", secretKey: "R_SECRET" },
+          pruner: { accessKey: "P_KEY", secretKey: "P_SECRET" },
+        },
+      },
+    ],
+    encryption: { mode: "sbenc1", publicKey },
+    schedule: { pollSeconds: 1, heartbeatSeconds: 10, baseBackup: "daily" },
+    retention: { baseBackups: 7 },
+    checks: [{ name: "heartbeat-count", sql: "SELECT count(*) FROM heartbeat" }],
+  });
+}
+
+function seedArchive(keys: { publicKey: string }) {
+  const prefix = "acme/prod/v1/";
+  const backupId = "20261207T100000Z-1a2b";
+  const partKey = `${prefix}base/${backupId}/part-00000.zst.sbenc`;
+  const tarRaw = Buffer.from("synthetic-tar-bytes");
+  const partSealed = encrypt({
+    plaintext: zstdCompressSync(tarRaw),
+    objectKey: partKey,
+    publicKey: keys.publicKey,
+  });
+  const record: BaseBackupRecord = {
+    backupId,
+    systemIdentifier: "7411",
+    timeline: 1,
+    walSegmentSize: SEG_SIZE,
+    startLsn: "0/100028",
+    stopLsn: "0/100100",
+    startSeg: "1",
+    stopSeg: "1",
+    startTime: "2026-12-07T10:00:00Z",
+    stopTime: "2026-12-07T10:01:00Z",
+    uncompressedBytes: tarRaw.length,
+    parts: [
+      {
+        name: "part-00000.zst.sbenc",
+        plaintextBytes: tarRaw.length,
+        ciphertextBytes: partSealed.length,
+        sha256: sha256(partSealed),
+      },
+    ],
+    kid: kidOf(keys.publicKey),
+    toolVersion: "0.1.0",
+  };
+  const recBytes = serializeRecord(record);
+  const sealedRecKey = `${prefix}base/${backupId}/backup.json.sbenc`;
+  const sealedRec = encrypt({
+    plaintext: zstdCompressSync(recBytes),
+    objectKey: sealedRecKey,
+    publicKey: keys.publicKey,
+  });
+
+  const bucket = new Map<string, { body: Buffer; lastModified: string }>([
+    [`${prefix}fence/7411-00000001`, { body: Buffer.from("ok"), lastModified: "2026-12-07T09:00:00Z" }],
+    [`${prefix}base/${backupId}/backup.json`, { body: recBytes, lastModified: "2026-12-07T10:01:00Z" }],
+    [sealedRecKey, { body: sealedRec, lastModified: "2026-12-07T10:01:01Z" }],
+    [partKey, { body: partSealed, lastModified: "2026-12-07T10:00:30Z" }],
+  ]);
+  for (const [seg, ts] of [
+    ["000000010000000000000001", "2026-12-07T10:01:00Z"],
+    ["000000010000000000000002", "2026-12-07T10:05:00Z"],
+  ] as const) {
+    const key = `${prefix}wal/00000001/${seg}.zst.sbenc`;
+    const sealed = encrypt({
+      plaintext: zstdCompressSync(Buffer.alloc(SEG_SIZE, 0x33)),
+      objectKey: key,
+      publicKey: keys.publicKey,
+    });
+    bucket.set(key, { body: sealed, lastModified: ts });
+  }
+  bucket.set(`${prefix}status/archiver.json`, {
+    body: Buffer.from(
+      JSON.stringify({
+        checkedAt: "2026-12-07T10:30:00Z",
+        timeline: 1,
+        currentInsertLsn: "0/300028",
+        lastArchivedSeg: "000000010000000000000002",
+        lastArchivedAt: "2026-12-07T10:05:00Z",
+        unarchivedBytes: 0,
+        spoolDepth: 0,
+        oldestSpoolFileAgeSeconds: 0,
+        spoolFreeBytes: 100_000_000,
+        degradedTargets: [],
+      }),
+    ),
+    lastModified: "2026-12-07T10:30:00Z",
+  });
+  return { bucket, record, tarRaw };
+}
+
+function makeTargetHarness(
+  bucket: Map<string, { body: Buffer; lastModified: string }>,
+  opts: {
+    shortOfTargetFirst?: boolean;
+    shortOfTargetAlways?: boolean;
+    pgdataEntries?: string[];
+  } = {},
+) {
+  const writtenFiles = new Map<string, Buffer>();
+  const tarReceived: Buffer[] = [];
+  let pgCtlStarts = 0;
+  let resumed = false;
+  let pgRunning = false;
+  let logText = "";
+  let s3Calls: { env: NodeJS.ProcessEnv; sub: string }[] = [];
+
+  const execFile: ExecFileImpl = async (file, args, options = {}) => {
+    if (file === "s5cmd") {
+      const sub = args.includes("--json") ? args[args.indexOf("--json") + 1]! : args[4]!;
+      s3Calls.push({ env: options.env ?? {}, sub });
+      const url = args[args.length - 1]!;
+      const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
+      if (!match) return { stdout: "", stderr: "bad url", code: 1 };
+      const [, , rest] = match;
+      if (sub === "ls") {
+        const isGlob = rest!.endsWith("*");
+        const prefix = isGlob ? rest!.slice(0, -1) : rest!;
+        const lines: string[] = [];
+        for (const [key, item] of bucket.entries()) {
+          if (isGlob ? key.startsWith(prefix) : key === prefix) {
+            lines.push(JSON.stringify({ key, size: item.body.length, last_modified: item.lastModified }));
+          }
+        }
+        if (lines.length === 0) return { stdout: "", stderr: "ERROR no object found", code: 1 };
+        return { stdout: lines.join("\n") + "\n", stderr: "", code: 0 };
+      }
+      if (sub === "cat") {
+        const item = bucket.get(rest!);
+        if (!item) return { stdout: "", stderr: "ERROR NoSuchKey", code: 1 };
+        return { stdout: item.body.toString("binary"), stderr: "", code: 0 };
+      }
+    }
+    if (file === "docker") {
+      const sep = args.indexOf("--");
+      const cmd = args.slice(sep + 2);
+      if (cmd[0] === "mkdir" || cmd[0] === "chmod" || cmd[0] === "rm") {
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      if (cmd[0] === "ls") {
+        const entries = opts.pgdataEntries ?? [];
+        return { stdout: entries.join("\n") + (entries.length ? "\n" : ""), stderr: "", code: 0 };
+      }
+      if (cmd[0] === "df") {
+        // 10 GiB available
+        return {
+          stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 20971520 1048576 10485760 10% /data\n",
+          stderr: "",
+          code: 0,
+        };
+      }
+      if (cmd[0] === "pg_verifybackup") {
+        return { stdout: "backup successfully verified\n", stderr: "", code: 0 };
+      }
+      if (cmd[0] === "cat") {
+        const p = cmd[1]!;
+        if (p.endsWith("postgres.log")) return { stdout: logText, stderr: "", code: 0 };
+        const buf = writtenFiles.get(p);
+        if (!buf) return { stdout: "", stderr: "No such file or directory", code: 1 };
+        return { stdout: buf.toString("utf8"), stderr: "", code: 0 };
+      }
+      if (cmd[0] === "pg_ctl") {
+        if (cmd.includes("start")) {
+          pgCtlStarts += 1;
+          const autoConf = writtenFiles.get("/var/lib/postgresql/restore/pgdata/postgresql.auto.conf")?.toString("utf8") ?? "";
+          const hasTarget = autoConf.includes("recovery_target_time =");
+          if (hasTarget && (opts.shortOfTargetAlways || (opts.shortOfTargetFirst && pgCtlStarts === 1))) {
+            logText = "FATAL:  recovery ended before configured recovery target was reached\n";
+            return { stdout: "", stderr: "pg_ctl: could not start server", code: 1 };
+          }
+          pgRunning = true;
+          logText = "LOG:  last completed transaction was at log time 2026-12-07 10:04:00.000000+00\n";
+          return { stdout: "server started\n", stderr: "", code: 0 };
+        }
+        if (cmd.includes("stop")) {
+          pgRunning = false;
+          return { stdout: "server stopped\n", stderr: "", code: 0 };
+        }
+      }
+      if (cmd[0] === "psql") {
+        const sql = cmd[cmd.indexOf("-c") + 1]!;
+        if (sql.includes("pg_get_wal_replay_pause_state")) {
+          return { stdout: resumed ? "not paused\n" : "paused\n", stderr: "", code: 0 };
+        }
+        if (sql.includes("pg_wal_replay_resume")) {
+          resumed = true;
+          return { stdout: "\n", stderr: "", code: 0 };
+        }
+        if (sql.includes("pg_is_in_recovery")) {
+          const autoConf = writtenFiles.get("/var/lib/postgresql/restore/pgdata/postgresql.auto.conf")?.toString("utf8") ?? "";
+          const hasTarget = autoConf.includes("recovery_target_time =");
+          return { stdout: hasTarget && !resumed ? "t\n" : "f\n", stderr: "", code: 0 };
+        }
+        if (sql.includes("pg_last_xact_replay_timestamp")) {
+          return { stdout: "2026-12-07 10:02:59.500000+00\n", stderr: "", code: 0 };
+        }
+        if (sql.includes("SHOW server_version")) return { stdout: "16.9\n", stderr: "", code: 0 };
+        if (sql.includes("CREATE TEMP TABLE")) return { stdout: "", stderr: "", code: 0 };
+        if (sql.includes("SELECT count(*) FROM heartbeat")) return { stdout: "42\n", stderr: "", code: 0 };
+      }
+    }
+    return { stdout: "", stderr: `unexpected ${file} ${args.join(" ")}`, code: 1 };
+  };
+
+  const spawn: SpawnImpl = (_file, args) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const chunks: Buffer[] = [];
+    stdin.on("data", (c: Buffer) => chunks.push(Buffer.from(c)));
+    let resolveExit!: (res: { code: number; signal: NodeJS.Signals | null }) => void;
+    const exit = new Promise<{ code: number; signal: NodeJS.Signals | null }>((r) => {
+      resolveExit = r;
+    });
+    stdin.on("finish", () => {
+      const body = Buffer.concat(chunks);
+      if (args.includes("tar")) {
+        tarReceived.push(body);
+      } else {
+        const dest = args[args.length - 1]!;
+        writtenFiles.set(dest, body);
+      }
+      stdout.end();
+      stderr.end();
+      resolveExit({ code: 0, signal: null });
+    });
+    const proc: SpawnedProcess = {
+      stdin,
+      stdout,
+      stderr,
+      exit,
+      kill(sig) {
+        stdout.end();
+        stderr.end();
+        resolveExit({ code: 143, signal: sig ?? "SIGTERM" });
+      },
+    };
+    return proc;
+  };
+
+  return {
+    writtenFiles,
+    tarReceived,
+    get pgCtlStarts() {
+      return pgCtlStarts;
+    },
+    get pgRunning() {
+      return pgRunning;
+    },
+    s3Calls,
+    execFile,
+    spawn,
+  };
+}
+
+describe("live restore end-to-end", () => {
+  it("runs instant PITR with pause/resume, reader-only S3, permanent auto.conf, and valid receipt", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket, tarRaw } = seedArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        transport: targetConfig.transport,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+
+    const result = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:03:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.receipt).not.toBeNull();
+    expect(result.receipt!.targetReached).toBe("instant");
+    expect(Buffer.concat(h.tarReceived)).toEqual(tarRaw);
+    expect(h.pgRunning).toBe(false);
+    // Final postgresql.auto.conf contains permanent archive_mode = off without recovery_target_time.
+    const finalConf = h.writtenFiles.get(`${targetConfig.pgdata}/postgresql.auto.conf`)!.toString("utf8");
+    expect(finalConf).toContain("archive_mode = off");
+    expect(finalConf).not.toContain("recovery_target_time");
+    // Reader credentials only!
+    for (const call of h.s3Calls) {
+      expect(call.env.AWS_ACCESS_KEY_ID).toBe("r-ak");
+    }
+    // Receipt passes receipt check!
+    const checked = checkReceipt(result.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("refuses with exit 3 before writing any byte to PGDATA when no key or wrong key is supplied (S6)", async () => {
+    const keys = generateKeyPair();
+    const other = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+
+    for (const suppliedKeys of [[], [other.privateKey]]) {
+      const h = makeTargetHarness(bucket);
+      const targetTransport = new ExecTransport({
+        execFile: h.execFile,
+        spawn: h.spawn,
+        source: {
+          ...config.source,
+          container: targetConfig.container,
+          pgdata: targetConfig.pgdata,
+          spool: targetConfig.stagingDir,
+        },
+      });
+      const res = await runRestore({
+        config,
+        targetConfig,
+        targetTime: "latest",
+        allowEarlier: false,
+        privateKeys: suppliedKeys,
+        targetTransport,
+        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+        pollIntervalMs: 1,
+      });
+      expect(res.exitCode).toBe(3);
+      expect(h.tarReceived).toEqual([]);
+      expect(h.writtenFiles.size).toBe(0);
+    }
+  });
+
+  it("passes idle-period PITR with targetReached=end-of-wal and valid evidence (S11)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket, { shortOfTargetAlways: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z", // covered by heartbeat checkedAt 10:30:00Z with unarchivedBytes=0!
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.receipt!.targetReached).toBe("end-of-wal");
+    expect(h.pgCtlStarts).toBe(2);
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+});

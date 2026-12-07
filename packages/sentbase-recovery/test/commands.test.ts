@@ -76,13 +76,27 @@ describe("command dispatch", () => {
     expect(result.stdout).toContain("archive_timeout = 300");
   });
 
-  it("refuses unwired stage-B commands fail-closed until wired", async () => {
-    const dir = workspace({ "config.json": config, "target.json": {} });
+  it("refuses restore without --target-time or when target matches source", async () => {
+    const dir = workspace({
+      "config.json": config,
+      "same.json": {
+        transport: "docker",
+        container: config.source.container,
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+    });
     const cfgPath = join(dir, "config.json");
-    const targetPath = join(dir, "target.json");
+    const samePath = join(dir, "same.json");
     await expect(
-      runCommand({ command: ["restore"], options: { config: cfgPath, intoConfig: targetPath } }),
-    ).rejects.toThrow(/stage A.*deferred to stage B/i);
+      runCommand({ command: ["restore"], options: { config: cfgPath, intoConfig: samePath } }),
+    ).rejects.toThrow(/--target-time is required/);
+    await expect(
+      runCommand({
+        command: ["restore"],
+        options: { config: cfgPath, intoConfig: samePath, targetTime: "latest" },
+      }),
+    ).rejects.toThrow(/same container as source/);
   });
 
   it("writes a key pair and prints the public key and kid", async () => {

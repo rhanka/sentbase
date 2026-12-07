@@ -76,9 +76,9 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
 - [x] **Lot 3 — Live `backup run`**
   - [x] Implement live base backup (`src/backup-run.ts`) with advisory lock session, fence check, streaming `pg_basebackup` through `TarReader`, 64 MiB part slicing/compression/encryption/upload, WAL-range wait on required targets, and `backup.json` + `backup.json.sbenc` completion pair, tests first.
   - [x] Wire `backup run` in `src/commands.ts`.
-- [ ] **Lot 4 — Live `restore` end-to-end**
-  - [ ] Implement live restore (`src/restore-live.ts`) with target validation, base resolution and authentication, contiguity + `--allow-earlier`, disk preflight, part streaming into `tar -xf -`, `pg_verifybackup -n`, WAL staging, `postgresql.auto.conf` managed block, `pg_ctl` replay with pause/resume, widen-and-retry, end-of-WAL classification, `latest`, write probe + tenant checks, permanent `auto.conf`, `pg_ctl -m fast stop`, and receipt emission, tests first.
-  - [ ] Wire `restore` in `src/commands.ts`, update `cli.ts` usage.
+- [x] **Lot 4 — Live `restore` end-to-end**
+  - [x] Implement live restore (`src/restore-live.ts`) with target validation, base resolution and authentication, contiguity + `--allow-earlier`, disk preflight, part streaming into `tar -xf -`, `pg_verifybackup -n`, WAL staging, `postgresql.auto.conf` managed block, `pg_ctl` replay with pause/resume, widen-and-retry, end-of-WAL classification, `latest`, write probe + tenant checks, permanent `auto.conf`, `pg_ctl -m fast stop`, and receipt emission, tests first.
+  - [x] Wire `restore` in `src/commands.ts`, update `cli.ts` usage.
 - [ ] **Lot 5 — Disposable local Docker lab & scenario suite (S1–S15, S10 drill)**
   - [x] Update `Makefile` lab targets under `BR15-EX1`.
   - [ ] Implement `tools/recovery-lab/lab.ts` (`up` / `down` with pinned `postgres:16-alpine` and two `versitygw` instances, IAM writer/reader/pruner accounts and bucket policies, primary init).
