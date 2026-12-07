@@ -20,7 +20,7 @@ function heartbeat(overrides: Partial<Heartbeat> = {}): Heartbeat {
     checkedAt: minutesAgo(1),
     timeline: 1,
     currentInsertLsn: "0/5000000",
-    lastArchivedSeg: "000000010000000000000004",
+    lastArchivedSeg: "000000010000000000000003",
     lastArchivedAt: minutesAgo(2),
     unarchivedBytes: 0,
     spoolDepth: 0,
@@ -183,6 +183,17 @@ describe("report aggregation", () => {
     };
   }
 
+  /** The part objects a complete base must ship: `verify` refuses a base whose parts are absent. */
+  function partsOf(id: string, minutesOld = 120): ListingEntry[] {
+    return [
+      {
+        name: `${prefix}base/${id}/part-00001.zst.sbenc`,
+        bytes: 24_210_000,
+        lastModified: minutesAgo(minutesOld),
+      },
+    ];
+  }
+
   function report(target: TargetListing, bases: BasePrefix[]) {
     return verifyTarget({
       target,
@@ -202,6 +213,7 @@ describe("report aggregation", () => {
       required: true,
       objects: [
         { name: `${prefix}fence/7716262232635494419-00000001`, bytes: 0, lastModified: minutesAgo(600) },
+        ...partsOf("b1"),
         object(1, 30),
         object(2, 25),
         object(3, 20),
@@ -264,6 +276,11 @@ describe("report aggregation", () => {
     ]);
     expect(incomplete.findings.find((f) => f.check === "base")?.level).toBe(3);
     expect(incomplete.findings.find((f) => f.check === "incomplete-base")?.level).toBe(2);
+    // 600 min is 10 h: under the 24 h grace, so an abandoned base that young is not reported.
+    const recent = report(listing(), [
+      { backupId: "b1", record: null, hasCompletionMarker: false, oldestLastModified: minutesAgo(600) },
+    ]);
+    expect(recent.findings.find((f) => f.check === "incomplete-base")).toBeUndefined();
   });
 
   it("takes the worst level across targets", () => {
@@ -272,6 +289,98 @@ describe("report aggregation", () => {
       completeBase("b1", minutesAgo(120)),
     ]);
     expect(worstLevel([clean, warning])).toBe(2);
+  });
+
+  it("refuses a target whose tail was deleted past the newest base", () => {
+    // The base stops at segment 3, the archiver reported 5: segments 4 and 5 were pruned away.
+    const objects = listing().objects.filter((entry) => !/00000003000[45]/.test(entry.name));
+    const withTail = listing({ objects, heartbeat: heartbeat({ lastArchivedSeg: index(5) }) });
+    const result = report(withTail, [completeBase("b1", minutesAgo(120))]);
+    expect(result.level).toBe(3);
+    expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("4");
+  });
+
+  it("refuses a target with no WAL object at all", () => {
+    const objects = listing().objects.filter((entry) => !entry.name.includes("/wal/"));
+    const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
+    expect(result.level).toBe(3);
+    expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("no WAL segment");
+    expect(result.lastRestorableInstant).toBeNull();
+  });
+
+  it("refuses a zero-byte WAL object and a base whose parts are gone or resized", () => {
+    const zeroWal = listing().objects.map((entry) =>
+      entry.name.includes(index(2)) ? { ...entry, bytes: 0 } : entry,
+    );
+    expect(report(listing({ objects: zeroWal }), [completeBase("b1", minutesAgo(120))]).findings.find(
+      (f) => f.check === "wal-size",
+    )?.level).toBe(3);
+
+    const partName = `${prefix}base/b1/part-00001.zst.sbenc`;
+    const resized = listing({
+      objects: listing().objects.map((entry) => (entry.name === partName ? { ...entry, bytes: 1 } : entry)),
+    });
+    expect(report(resized, [completeBase("b1", minutesAgo(120))]).findings.find(
+      (f) => f.check === "base-parts",
+    )?.level).toBe(3);
+    const gone = listing({
+      objects: listing().objects.filter((entry) => entry.name !== partName),
+    });
+    expect(
+      report(gone, [completeBase("b1", minutesAgo(120))]).findings.find((f) => f.check === "base-parts")
+        ?.detail,
+    ).toContain("missing");
+  });
+
+  it("refuses a base from another system identifier or timeline than the fence and heartbeat", () => {
+    const foreign = report(listing(), [completeBase("b1", minutesAgo(120))]);
+    expect(foreign.findings.find((f) => f.check === "system-identifier")).toBeUndefined();
+
+    const otherSystem = verifyTarget({
+      target: listing(),
+      tenant: "geo",
+      cluster: "geo-prod",
+      systemIdentifier: "7716262232635494419",
+      expectedSystemIdentifier: "1234",
+      profileBaseIntervalMs: 24 * 60 * 60_000,
+      rpoMinutes: 15,
+      now,
+      bases: [completeBase("b1", minutesAgo(120))],
+    });
+    expect(otherSystem.level).toBe(3);
+
+    const wrongHeartbeat = listing({ heartbeat: heartbeat({ timeline: 2, lastArchivedSeg: index(3) }) });
+    expect(report(wrongHeartbeat, [completeBase("b1", minutesAgo(120))]).findings.find(
+      (f) => f.check === "heartbeat-timeline",
+    )?.level).toBe(3);
+  });
+
+  it("refuses a target the archiver reports degraded", () => {
+    const result = report(listing({ heartbeat: heartbeat({ degradedTargets: ["offsite"] }) }), [
+      completeBase("b1", minutesAgo(120)),
+    ]);
+    expect(result.findings.find((f) => f.check === "degraded")?.level).toBe(3);
+  });
+
+  it("never reads an unparsable timestamp as fresh", () => {
+    expect(
+      freshnessLevel({ heartbeat: heartbeat({ checkedAt: "not-a-time" }), newestSegmentAt: minutesAgo(1), now, rpoMinutes: 15 }),
+    ).toBe(3);
+    // Unarchived bytes with no WAL object in the bucket is not "lag 0".
+    expect(
+      freshnessLevel({
+        heartbeat: heartbeat({ unarchivedBytes: 16 * 1024 * 1024 }),
+        newestSegmentAt: null,
+        now,
+        rpoMinutes: 15,
+      }),
+    ).toBe(3);
+    const badStamp = report(
+      listing(),
+      [{ backupId: "b1", record: record({ stopTime: "yesterday-ish" }), hasCompletionMarker: true, oldestLastModified: minutesAgo(120) }],
+    );
+    expect(badStamp.findings.find((f) => f.check === "base-age")?.level).toBe(3);
+    expect(badStamp.newestBase).toBeNull();
   });
 });
 

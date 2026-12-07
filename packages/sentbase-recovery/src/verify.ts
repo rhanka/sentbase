@@ -50,6 +50,19 @@ export interface ListEntry {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
+/** Timestamp in ms, or null when the timestamp is absent or unparsable. */
+function parseInstant(text: string | null): number | null {
+  if (text === null) return null;
+  const value = Date.parse(text);
+  return Number.isNaN(value) ? null : value;
+}
+
+/** Age in minutes, or null when the timestamp is absent or unparsable. */
+function ageMinutes(text: string | null, now: number): number | null {
+  const instant = parseInstant(text);
+  return instant === null ? null : (now - instant) / MINUTE;
+}
+
 /**
  * Design §5 "Freshness". The heartbeat is what separates "idle and fully archived" from "archiver
  * stopped", so an idle database stays at level 0 however old its newest segment is.
@@ -62,7 +75,9 @@ export function freshnessLevel(input: {
 }): VerifyLevel {
   const { heartbeat, newestSegmentAt, now, rpoMinutes } = input;
   if (!heartbeat) return 3;
-  const checkedAge = (now - Date.parse(heartbeat.checkedAt)) / MINUTE;
+  // An unparsable heartbeat timestamp must not read as "just checked": nothing can be proven.
+  const checkedAge = ageMinutes(heartbeat.checkedAt, now);
+  if (checkedAge === null) return 3;
   if (checkedAge > rpoMinutes) return 3;
   const idleClean =
     checkedAge < 5 && heartbeat.unarchivedBytes === 0 && heartbeat.spoolDepth === 0;
@@ -71,8 +86,10 @@ export function freshnessLevel(input: {
   if (heartbeat.oldestSpoolFileAgeSeconds > 0) {
     candidates.push(heartbeat.oldestSpoolFileAgeSeconds / 60);
   }
-  if (heartbeat.unarchivedBytes > 0 && newestSegmentAt) {
-    candidates.push((now - Date.parse(newestSegmentAt)) / MINUTE);
+  if (heartbeat.unarchivedBytes > 0) {
+    // Unarchived bytes with no WAL object at all means the bucket kept nothing: that is not "lag 0".
+    const newest = ageMinutes(newestSegmentAt, now);
+    candidates.push(newest === null ? Number.POSITIVE_INFINITY : newest);
   }
   const lag = Math.max(...candidates);
   if (lag > rpoMinutes) return 3;
@@ -184,23 +201,56 @@ export function verifyTarget(input: {
     .map((base) => ({ base, stopTime: Date.parse(base.record!.stopTime) }))
     .sort((a, b) => b.stopTime - a.stopTime)[0];
 
+  const identity = input.expectedSystemIdentifier ?? input.systemIdentifier;
+  const baseRecord = newest?.base.record ?? null;
+  if (baseRecord && baseRecord.systemIdentifier !== identity) {
+    findings.push({
+      check: "system-identifier",
+      level: 3,
+      detail: `${baseRecord.backupId} was taken from system identifier ${baseRecord.systemIdentifier}, expected ${identity}`,
+    });
+  }
+  if (baseRecord && fence !== null && fenceEntries.length === 1) {
+    const fenceTimeline = Number.parseInt(fence.slice(expectedFence.length), 16);
+    if (fenceTimeline !== baseRecord.timeline) {
+      findings.push({
+        check: "fence-timeline",
+        level: 3,
+        detail: `fence ${fence} names timeline ${fenceTimeline}, newest base is ${baseRecord.timeline}`,
+      });
+    }
+  }
+  if (baseRecord && input.target.heartbeat && input.target.heartbeat.timeline !== baseRecord.timeline) {
+    findings.push({
+      check: "heartbeat-timeline",
+      level: 3,
+      detail: `heartbeat says timeline ${input.target.heartbeat.timeline}, newest base is ${baseRecord.timeline}`,
+    });
+  }
+
   if (!newest) {
     findings.push({ check: "base", level: 3, detail: "no complete base backup" });
   } else {
-    const ageMs = input.now - newest.stopTime;
+    // A base whose stopTime is unparsable has no provable age: it is not "fresh".
+    const ageMs = parseInstant(baseRecord!.stopTime) === null ? null : input.now - newest.stopTime;
     const level = baseAgeLevel({ ageMs, intervalMs: input.profileBaseIntervalMs, complete: true });
     if (level !== 0) {
       findings.push({
         check: "base-age",
         level,
-        detail: `newest complete base is ${Math.round(ageMs / MINUTE)} min old`,
+        detail:
+          ageMs === null
+            ? `newest complete base has an unparsable stopTime ${baseRecord!.stopTime}`
+            : `newest complete base is ${Math.round(ageMs / MINUTE)} min old`,
       });
     }
   }
   for (const base of basePrefixes) {
     if (base.record !== null && base.hasCompletionMarker) continue;
-    const ageMs = base.oldestLastModified === null ? Infinity : input.now - Date.parse(base.oldestLastModified);
-    if (ageMs > 24 * HOUR) {
+    const ageMs = ageMinutes(base.oldestLastModified, input.now);
+    // An unparsable listing timestamp cannot prove the base is recent: fail closed at the same level.
+    // `ageMinutes` returns minutes, so the 24 h grace is 24 * 60 minutes.
+    if (ageMs === null || ageMs > 24 * 60) {
       findings.push({
         check: "incomplete-base",
         level: 2,
@@ -209,26 +259,61 @@ export function verifyTarget(input: {
     }
   }
 
+  if (baseRecord) {
+    const present = new Map(input.target.objects.map((entry) => [entry.name, entry] as const));
+    const missingParts: string[] = [];
+    const wrongSizes: string[] = [];
+    for (const part of baseRecord.parts) {
+      const name = `${prefix}base/${baseRecord.backupId}/${part.name}`;
+      const entry = present.get(name);
+      if (!entry) {
+        missingParts.push(part.name);
+        continue;
+      }
+      if (entry.bytes !== part.ciphertextBytes) {
+        wrongSizes.push(`${part.name} (${entry.bytes} != ${part.ciphertextBytes})`);
+      }
+    }
+    if (missingParts.length || wrongSizes.length) {
+      findings.push({
+        check: "base-parts",
+        level: 3,
+        detail:
+          missingParts.length > 0
+            ? `${missingParts.length} base part(s) missing from the target: ${missingParts.slice(0, 5).join(",")}`
+            : `base part size mismatch: ${wrongSizes.slice(0, 5).join(",")}`,
+      });
+    }
+  }
+
   let lastInstant: string | null = null;
-  const baseRecord = newest?.base.record ?? null;
   if (baseRecord) {
     const timeline = baseRecord.timeline;
     const walPrefix = `${prefix}wal/`;
     const walObjects: string[] = [];
+    const emptyWal: string[] = [];
     for (const entry of input.target.objects) {
       if (!entry.name.startsWith(walPrefix)) continue;
       const relative = entry.name.slice(walPrefix.length);
       const slash = relative.indexOf("/");
       if (slash <= 0) continue;
-      walObjects.push(relative.slice(slash + 1).replace(/\.zst\.sbenc$/, ""));
+      const name = relative.slice(slash + 1).replace(/\.zst\.sbenc$/, "");
+      walObjects.push(name);
+      if (entry.bytes === 0 && /^[0-9A-F]{24}$/.test(name)) emptyWal.push(name);
     }
+    // `pg_basebackup -X none`: the base cannot reach consistency without the WAL through `stopSeg`, and
+    // the tail is only restorable through the last segment the archiver reported (`heartbeat.lastArchivedSeg`).
+    const lastArchived = input.target.heartbeat?.lastArchivedSeg ?? null;
+    const archivedSeg =
+      lastArchived !== null && /^[0-9A-F]{24}$/.test(lastArchived) ? BigInt("0x" + lastArchived.slice(8)) : null;
+    const stopSeg = BigInt(baseRecord.stopSeg);
+    const through = archivedSeg !== null && archivedSeg > stopSeg ? archivedSeg : stopSeg;
     const result = contiguity({
       names: walObjects,
       timeline,
       walSegmentSize: baseRecord.walSegmentSize,
       from: BigInt(baseRecord.startSeg),
-      // `pg_basebackup -X none`: the base cannot reach consistency without the WAL through `stopSeg`.
-      through: BigInt(baseRecord.stopSeg),
+      through,
     });
     if (result.foreignTimeline.length) {
       findings.push({
@@ -247,6 +332,26 @@ export function verifyTarget(input: {
         level: 3,
         detail: `missing segment index(es) ${missing}${result.missingTruncated ? "…" : ""}`,
       });
+    } else if (result.lastSegment === null) {
+      // No WAL object at all: the base alone cannot be replayed, so this is never a clean target.
+      findings.push({
+        check: "contiguity",
+        level: 3,
+        detail: "no WAL segment of this timeline is present",
+      });
+    } else if (result.lastSegment < stopSeg) {
+      findings.push({
+        check: "contiguity",
+        level: 3,
+        detail: `WAL ends at index ${result.lastSegment} but the base needs ${stopSeg} (-X none)`,
+      });
+    }
+    if (emptyWal.length) {
+      findings.push({
+        check: "wal-size",
+        level: 3,
+        detail: `${emptyWal.length} WAL object(s) of zero bytes: ${emptyWal.slice(0, 5).join(",")}`,
+      });
     }
     lastInstant = lastRestorableInstant(result, timeline, baseRecord.walSegmentSize);
   }
@@ -257,6 +362,14 @@ export function verifyTarget(input: {
       .map((entry) => entry.lastModified)
       .sort()
       .pop() ?? null;
+  if (input.target.heartbeat?.degradedTargets.includes(input.target.name)) {
+    // The archiver itself said this target is not receiving WAL: a replica nobody proves is level 3.
+    findings.push({
+      check: "degraded",
+      level: 3,
+      detail: `the archiver reports ${input.target.name} degraded`,
+    });
+  }
   const fresh = freshnessLevel({
     heartbeat: input.target.heartbeat,
     newestSegmentAt,
@@ -274,15 +387,17 @@ export function verifyTarget(input: {
   }
 
   const level = cap(Math.max(0, ...findings.map((finding) => finding.level)) as VerifyLevel);
+  const newestAge = baseRecord === null ? null : ageMinutes(baseRecord.stopTime, input.now);
   return {
     target: input.target.name,
     required: input.target.required,
     level,
     findings: input.target.required ? findings : findings.map((f) => ({ ...f, level: cap(f.level) })),
     lastRestorableInstant: lastInstant,
-    newestBase: newest
-      ? { backupId: newest.base.backupId, ageMinutes: Math.round((input.now - newest.stopTime) / MINUTE) }
-      : null,
+    newestBase:
+      newest && newestAge !== null
+        ? { backupId: newest.base.backupId, ageMinutes: Math.round(newestAge) }
+        : null,
   };
 }
 
