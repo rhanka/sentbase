@@ -31,8 +31,38 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Options are passed to `pg_ctl -o`, so they must be one flag string and never an absolute path. */
-const OPTION = /^-[A-Za-z] [A-Za-z0-9_=.,:/-]+$/;
+/**
+ * One PostgreSQL server option passed after a builder-owned `pg_ctl -o` flag: a short flag (`-F`), a
+ * short flag with a safe argument (`-c max_connections=100`, never `-o`), or a long `--key=value`.
+ */
+export const POSTGRES_OPTION_RE =
+  /^(?:-[A-NP-Za-np-z](?: [A-Za-z0-9_=.,:-]+)?|--[a-z][a-z0-9_-]*=[A-Za-z0-9_=.,:-]+)$/;
+
+/** Validates a space-joined string of PostgreSQL server options passed as the single value to `pg_ctl -o`. */
+export function isValidPostgresOptionsString(value: string): boolean {
+  if (!value || value !== value.trim() || /\s{2,}|[\t\r\n]/.test(value)) return false;
+  const tokens = value.split(" ");
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (/^--[a-z][a-z0-9_-]*=[A-Za-z0-9_=.,:-]+$/.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (/^-[A-NP-Za-np-z]$/.test(tok)) {
+      const next = tokens[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        if (!/^[A-Za-z0-9_=.,:-]+$/.test(next)) return false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
 /**
  * `stagingDir` and `pgdata` reach `restore_command = 'cp <stagingDir>/%f %p'`, which PostgreSQL hands to
@@ -43,14 +73,17 @@ const SHELL_PATH = /^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9/_.-]+$/;
 
 /**
  * Validates `target.json` (design §7). The target must not designate the source: restoring onto the live
- * container would overwrite the database it is reading its archive from.
+ * container would overwrite the database it is reading its archive from, so `source` is mandatory.
  */
 export function parseTargetConfig(
   input: unknown,
-  source?: Pick<SourceConfig, "transport" | "container" | "namespace" | "pod">,
+  source: Pick<SourceConfig, "transport" | "container" | "namespace" | "pod">,
 ): TargetConfig {
   const errors: string[] = [];
   if (!isObject(input)) throw new TargetConfigError(["target config must be a JSON object"]);
+  if (!isObject(source)) {
+    throw new TargetConfigError(["source is required to verify the restore target is distinct from the primary"]);
+  }
 
   const transport = input.transport;
   if (transport !== "docker" && transport !== "kubectl") {
@@ -85,8 +118,8 @@ export function parseTargetConfig(
       errors.push("target postgresOptions must be an array");
     } else {
       for (const option of input.postgresOptions) {
-        if (typeof option !== "string" || !OPTION.test(option)) {
-          errors.push(`target postgresOptions entry ${String(option)} is not a flag string`);
+        if (typeof option !== "string" || !POSTGRES_OPTION_RE.test(option)) {
+          errors.push(`target postgresOptions entry ${String(option)} is not a valid server option`);
           continue;
         }
         postgresOptions.push(option);
@@ -286,13 +319,14 @@ export function endOfWalPasses(input: {
     unarchivedBytes: number;
     spoolDepth?: number;
     degradedTargets?: readonly string[];
-    timeline?: number;
+    timeline: number;
   } | null;
-  /** The restored cluster's timeline: a heartbeat from another timeline says nothing about this chain. */
-  timeline?: number;
+  /** The restored cluster's timeline: required so a heartbeat from another timeline can never pass. */
+  timeline: number;
 }): boolean {
   const target = Date.parse(input.targetTime);
   if (Number.isNaN(target)) throw new Error(`invalid recovery target time ${input.targetTime}`);
+  if (!Number.isInteger(input.timeline) || input.timeline < 1) return false;
   if (input.newestSegmentAt && Date.parse(input.newestSegmentAt) >= target) return true;
   const heartbeat = input.heartbeat;
   if (!heartbeat) return false;
@@ -301,5 +335,6 @@ export function endOfWalPasses(input: {
   if (heartbeat.unarchivedBytes !== 0) return false;
   if ((heartbeat.spoolDepth ?? 0) !== 0) return false;
   if ((heartbeat.degradedTargets ?? []).length > 0) return false;
-  return input.timeline === undefined || heartbeat.timeline === undefined || heartbeat.timeline === input.timeline;
+  if (!Number.isInteger(heartbeat.timeline) || heartbeat.timeline < 1) return false;
+  return heartbeat.timeline === input.timeline;
 }

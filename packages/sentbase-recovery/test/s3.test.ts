@@ -37,7 +37,7 @@ const env = {
 } as NodeJS.ProcessEnv;
 
 function client(execFile: S5Exec, role: "writer" | "reader" | "pruner" = "writer") {
-  return new S3Client({ target, role, env, execFile, binary: "s5cmd" });
+  return new S3Client({ target, role, prefix: "geo/v1/", env, execFile, binary: "s5cmd" });
 }
 
 describe("url rendering", () => {
@@ -91,25 +91,31 @@ describe("credential roles", () => {
       },
     };
     const withToken = { ...env, CUSTOM_STS_TOK: "explicit-token" } as NodeJS.ProcessEnv;
-    const c = new S3Client({ target: targetWithToken, role: "writer", env: withToken, execFile });
+    const c = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env: withToken, execFile });
     await c.put("geo/v1/x", Buffer.from("abc"));
     expect(calls[0]!.env.AWS_SESSION_TOKEN).toBe("explicit-token");
 
     // Missing configured sessionToken fails closed.
-    const missingTok = new S3Client({ target: targetWithToken, role: "writer", env, execFile });
+    const missingTok = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env, execFile });
     await expect(missingTok.put("geo/v1/x", Buffer.from("abc"))).rejects.toThrow(/CUSTOM_STS_TOK/);
 
     // Legacy <secretKey>_SESSION_TOKEN is NOT implicitly read when sessionToken is not configured.
     const legacyCall = fake();
     const withLegacy = { ...env, SENTBASE_RW_SK_SESSION_TOKEN: "legacy-token" } as NodeJS.ProcessEnv;
-    const legacyClient = new S3Client({ target, role: "writer", env: withLegacy, execFile: legacyCall.execFile });
+    const legacyClient = new S3Client({
+      target,
+      role: "writer",
+      prefix: "geo/v1/",
+      env: withLegacy,
+      execFile: legacyCall.execFile,
+    });
     await legacyClient.put("geo/v1/x", Buffer.from("abc"));
     expect(legacyCall.calls[0]!.env.AWS_SESSION_TOKEN).toBeUndefined();
   });
 
   it("refuses when the environment lacks the role's variables", async () => {
     const { execFile } = fake();
-    const c = new S3Client({ target, role: "writer", env: {} as NodeJS.ProcessEnv, execFile });
+    const c = new S3Client({ target, role: "writer", prefix: "geo/v1/", env: {} as NodeJS.ProcessEnv, execFile });
     await expect(c.put("geo/v1/x", Buffer.from("a"))).rejects.toThrow(/SENTBASE_RW_AK/);
   });
 });
@@ -201,7 +207,7 @@ describe("argv rendering", () => {
       calls.push({ timeoutMs: options.timeoutMs });
       return { stdout: "", stderr: "", code: 0 };
     };
-    const c = new S3Client({ target, role: "reader", env, execFile, timeoutMs: 1234 });
+    const c = new S3Client({ target, role: "reader", prefix: "geo/v1/", env, execFile, timeoutMs: 1234 });
     await c.ls("geo/v1/");
     expect(calls[0]!.timeoutMs).toBe(1234);
   });
@@ -242,8 +248,11 @@ describe("argv rendering", () => {
     expect(found).toEqual({ key: "geo/v1/wal/a", size: 42, lastModified: "2026-12-06T10:00:00Z" });
   });
 
-  it("enforces tenant prefix confinement when constructed with a prefix", async () => {
+  it("requires a tenant prefix and enforces prefix confinement", async () => {
     const { execFile } = fake();
+    expect(
+      () => new S3Client({ target, role: "writer", prefix: "" as string, env, execFile }),
+    ).toThrow(/prefix/);
     const scoped = new S3Client({ target, role: "writer", prefix: "geo/geo-prod/v1/", env, execFile });
     await expect(scoped.put("other/prod/v1/x", Buffer.from("a"))).rejects.toThrow(/outside the configured prefix/);
     await expect(scoped.ls("other/prod/v1/")).rejects.toThrow(/outside the configured prefix/);

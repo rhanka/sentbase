@@ -101,7 +101,7 @@ Prepare a **new** running container or pod from the same pinned image with a dor
   "container": "pg-restore",
   "pgdata": "/var/lib/postgresql/data/pgdata",
   "stagingDir": "/var/lib/postgresql/staging",
-  "postgresOptions": ["-o -F"]
+  "postgresOptions": ["-F"]
 }
 ```
 

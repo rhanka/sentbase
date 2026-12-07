@@ -300,6 +300,27 @@ describe("commandArgv", () => {
       "20260101T000000Z-abcd",
     ]);
   });
+
+  it("renders pgCtl with one builder-owned -o flag carrying validated server options", async () => {
+    const argv = commandArgv.pgCtl(base.pgdata, "start", "-w", ["-F", "-c max_connections=100"]);
+    expect(argv).toEqual([
+      "pg_ctl",
+      "-D",
+      base.pgdata,
+      "start",
+      "-w",
+      "-o",
+      "-F -c max_connections=100",
+    ]);
+    const { calls, execFile } = recorder();
+    const transport = new ExecTransport({
+      execFile,
+      source: { transport: "docker", container: "pg-restore", ...base },
+    });
+    await transport.run(argv);
+    expect(calls[0]!.args.slice(-2)).toEqual(["-o", "-F -c max_connections=100"]);
+    await expect(transport.run(["pg_ctl", "-D", base.pgdata, "start", "-o", "-o -F"])).rejects.toThrow();
+  });
 });
 
 describe("ExecTransport cat", () => {
