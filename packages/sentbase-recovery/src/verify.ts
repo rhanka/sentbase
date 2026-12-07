@@ -227,6 +227,8 @@ export function verifyTarget(input: {
       timeline,
       walSegmentSize: baseRecord.walSegmentSize,
       from: BigInt(baseRecord.startSeg),
+      // `pg_basebackup -X none`: the base cannot reach consistency without the WAL through `stopSeg`.
+      through: BigInt(baseRecord.stopSeg),
     });
     if (result.foreignTimeline.length) {
       findings.push({

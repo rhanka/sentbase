@@ -88,6 +88,11 @@ export interface ContiguityInput {
   walSegmentSize: number;
   /** First segment that must be present, usually the oldest retained complete base's `startSeg`. */
   from: bigint;
+  /**
+   * Last segment that must be present: a base taken with `-X none` cannot reach consistency without
+   * the WAL through its `stopSeg`. Defaults to `from` when the caller only knows a lower bound.
+   */
+  through?: bigint;
   maxMissing?: number;
 }
 
@@ -118,20 +123,27 @@ export function contiguity(input: ContiguityInput): ContiguityResult {
     }
     present.add(parsed.index);
   }
-  if (present.size === 0) {
+  let lastSegment: bigint | null = null;
+  for (const index of present) if (index >= from && (lastSegment === null || index > lastSegment)) lastSegment = index;
+  if (lastSegment === null) {
     return { complete: false, missing: [], missingTruncated: false, lastSegment: null, foreignTimeline };
   }
-  let lastSegment = from;
-  for (const index of present) if (index > lastSegment) lastSegment = index;
+  const requiredEnd = input.through !== undefined && input.through > from ? input.through : from;
+  const targetEnd = lastSegment > requiredEnd ? lastSegment : requiredEnd;
   const missing: bigint[] = [];
-  for (let index = from; index < lastSegment; index++) {
+  let missingTruncated = false;
+  for (let index = from; index <= targetEnd; index++) {
     if (present.has(index)) continue;
-    if (missing.length < maxMissing) missing.push(index);
+    if (missing.length === maxMissing) {
+      missingTruncated = true;
+      break;
+    }
+    missing.push(index);
   }
   return {
     complete: missing.length === 0,
     missing,
-    missingTruncated: missing.length === maxMissing,
+    missingTruncated,
     lastSegment,
     foreignTimeline,
   };
