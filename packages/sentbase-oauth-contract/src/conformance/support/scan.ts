@@ -153,7 +153,8 @@ function withoutWhitespace(text: string): string {
   return text.replace(/[\t\n\v\f\r ]/g, "");
 }
 
-function bytesToUtf8(value: unknown): Uint8Array {
+/** The bytes a haystack holder would produce for a bind value, a column or a buffer. */
+export function bytesToUtf8(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return value;
   if (typeof value === "string") return new TextEncoder().encode(value);
   return new TextEncoder().encode(JSON.stringify(value) ?? String(value));
@@ -259,5 +260,3 @@ export function containsPrivateKeyMarker(text: string): boolean {
   }
   return false;
 }
-
-export { bytesToUtf8 };
