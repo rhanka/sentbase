@@ -34,6 +34,15 @@ describe("jcs", () => {
     expect(canonicalize('quote"')).toBe('"quote\\""');
     expect(canonicalize("back\\slash")).toBe('"back\\\\slash"');
     expect(canonicalize("\u00e9")).toBe('"\u00e9"');
+    expect(canonicalize("\ud83d\ude00")).toBe('"\ud83d\ude00"');
+  });
+
+  it("refuses lone surrogates while keeping valid surrogate pairs", () => {
+    expect(canonicalize({ s: "\ud87e\udc1e" })).toBe('{"s":"\ud87e\udc1e"}');
+    expect(() => canonicalize("\ud800")).toThrow(TypeError);
+    expect(() => canonicalize("\udc00")).toThrow(TypeError);
+    expect(() => canonicalize("a\ud800b")).toThrow(TypeError);
+    expect(() => canonicalize({ "\ud800": 1 })).toThrow(TypeError);
   });
 
   it("keeps arrays in order and drops nothing", () => {

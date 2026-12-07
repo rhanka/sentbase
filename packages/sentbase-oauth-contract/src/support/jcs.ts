@@ -19,14 +19,27 @@ const ESCAPES: Record<string, string> = {
 
 function quote(value: string): string {
   let out = '"';
-  for (const character of value) {
-    const escape = ESCAPES[character];
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const low = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        out += value.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      throw new TypeError("JCS refuses lone surrogates");
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw new TypeError("JCS refuses lone surrogates");
+    }
+    const ch = value[i]!;
+    const escape = ESCAPES[ch];
     if (escape !== undefined) {
       out += escape;
       continue;
     }
-    const code = character.codePointAt(0)!;
-    out += code < 0x20 ? "\\u" + code.toString(16).padStart(4, "0") : character;
+    out += unit < 0x20 ? "\\u" + unit.toString(16).padStart(4, "0") : ch;
   }
   return out + '"';
 }
