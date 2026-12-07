@@ -154,10 +154,10 @@ test-oauth-contract: npm-ci ## Test the oauth contract suite against a digest-pi
 	      -e POSTGRES_USER=l03 -e POSTGRES_PASSWORD=l03 -e POSTGRES_DB=l03 \
 	      $(L03_PG_IMAGE) -c max_connections=100 >/dev/null; \
 	    for i in $$(seq 1 60); do \
-	      if docker exec "$$ctr" pg_isready -U l03 -d l03 >/dev/null 2>&1; then break; fi; \
+	      if docker exec "$$ctr" pg_isready -h 127.0.0.1 -U l03 -d l03 >/dev/null 2>&1; then break; fi; \
 	      sleep 0.5; \
 	    done; \
-	    docker exec "$$ctr" pg_isready -U l03 -d l03 >/dev/null; \
+	    docker exec "$$ctr" pg_isready -h 127.0.0.1 -U l03 -d l03 >/dev/null; \
 	    pg_url="postgres://l03:l03@$$ctr:5432/l03"; \
 	    $(DOCKER_RUN) --network "$$net" -e L03_PG_URL="$$pg_url" -e L03_PG_ADMIN_URL="$$pg_url" -e L03_LOTC_ONLY $(TOOLCHAIN_IMAGE) \
 	      sh -ec 'exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2 $(L03_PG_FILTER)'; \
