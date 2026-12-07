@@ -363,11 +363,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       if (chain.lastSegment === null || chain.lastSegment < stopSeg) {
         return fail(`base ${record.backupId} has incomplete WAL coverage through stopSeg ${stopSeg}`);
       }
-      // Segments beyond the window end (including any after a later gap) are out of this restore.
-      availableSegments = allWal.filter((seg) => {
-        const parsed = parseSegment(seg.name, record.walSegmentSize)!;
-        return parsed.index <= windowEnd;
-      });
+      // Contiguity stays window-scoped (P1-1), but the full chain is retained so the
+      // single widen-and-retry can stage segments beyond the first window (S3).
+      availableSegments = [...allWal];
     }
 
     // Require history file presence up front for timeline > 1.
