@@ -137,6 +137,13 @@ check-ts: npm-ci ## TypeScript typecheck (npm run check:ts)
 check-no-python: npm-ci ## Verify no Python file leaked into the repo
 	$(TOOLCHAIN_RUN) $(NPM) run check:no-python
 
+.PHONY: test-oauth-contract
+test-oauth-contract: npm-ci ## Test the oauth contract suite against a database (L03_PG_URL)
+	@if [ -z "$$L03_PG_URL" ]; then echo 'test-oauth-contract: L03_PG_URL unset, skipped'; exit 0; fi; \
+	  $(DOCKER_RUN) -e L03_PG_URL -e L03_PG_ADMIN_URL $(TOOLCHAIN_IMAGE) \
+	  sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; \
+	    exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2'
+
 .PHONY: check-manifests
 check-manifests: npm-ci ## Validate Kubernetes manifests
 	$(TOOLCHAIN_RUN) $(NPM) run check:manifests

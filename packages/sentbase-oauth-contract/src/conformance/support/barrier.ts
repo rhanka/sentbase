@@ -65,13 +65,17 @@ export interface LockWaitOptions {
 export async function isWaitingOnLock(adminSql: SqlPort, pids: readonly number[]): Promise<boolean> {
   const live = pids.filter((pid) => Number.isInteger(pid) && pid > 0);
   if (live.length === 0) return false;
+  // The pid list is bound as an array, so one stray backend cannot answer for the peer the trace
+  // named. Rows for a pid that is gone simply do not come back.
   const rows = (
     await adminSql.query(
       `SELECT pid, wait_event_type FROM pg_catalog.pg_stat_activity WHERE pid = ANY($1::int[])`,
       [live],
     )
   ).rows;
-  return rows.some((row) => String(row.wait_event_type ?? "") === "Lock");
+  return rows.some(
+    (row) => live.includes(Number(row.pid)) && String(row.wait_event_type ?? "") === "Lock",
+  );
 }
 
 /**

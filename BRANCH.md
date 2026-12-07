@@ -25,6 +25,7 @@ one conformance entry point and seal a receipt. The package never imports the li
   - `BRANCH.md`
   - `packages/sentbase-oauth-contract/**`
   - `package.json` (root scripts only: `check:ts`, `test`, new conformance targets)
+  - `package-lock.json` (the new workspace's link entries only; `npm ci` refuses to run without them)
   - `docs/**` (licence and CI notes written by the build)
 - **Forbidden Paths (must not change in this branch)**:
   - `crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`
@@ -44,6 +45,9 @@ one conformance entry point and seal a receipt. The package never imports the li
   exception, never bypassed (rules/MASTER.md, Make-Only).
 - Impact: additive targets only (`check-ts` is extended to type-check the new package through the root
   `check:ts` script, not by rewriting existing recipes). No existing recipe changes semantics.
+- Addition (Lot B): `test-oauth-contract` runs `test-pg/` with `vitest.pg.config.ts` against the
+  database named by `L03_PG_URL`, and skips with an explicit message when that variable is absent, so
+  a checkout without a server stays green. Two workers at most, no file parallelism.
 - Rollback: delete the added `.PHONY` targets and their recipes; no other file depends on them.
 
 ### BR13-EX2 — `.github/workflows/ci.yml`
