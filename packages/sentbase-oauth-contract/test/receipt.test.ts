@@ -1,6 +1,14 @@
-import { buildReceipt, verifyReceiptPairV1, verifyReceiptV1 } from "../src/receipt/index.js";
+import {
+  buildReceipt,
+  CASE_CHECK_IDS,
+  CASE_IDS,
+  receiptDigest,
+  ROUTE_PROBE_IDS,
+  verifyReceiptPairV1,
+  verifyReceiptV1,
+} from "../src/receipt/index.js";
 import type { ReceiptDraftV1 } from "../src/receipt/index.js";
-import { sealAndRedact } from "../src/conformance/run.js";
+import { allCases, sealAndRedact } from "../src/conformance/run.js";
 import { SecretRegistry } from "../src/conformance/support/scan.js";
 import { describe, expect, it } from "vitest";
 
@@ -27,13 +35,16 @@ function draft(overrides: Partial<ReceiptDraftV1> = {}): ReceiptDraftV1 {
       c3PartialWithdrawal: "revoke-key",
     },
     kek: { providerId: "test-in-process", versionsSeen: ["v1"], recoverySource: "live-schema" },
-    cases: ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"].map((id) => ({
-      id: id as ReceiptDraftV1["cases"][number]["id"],
+    cases: CASE_IDS.map((id) => ({
+      id,
       result: "pass" as const,
-      checks: [{ id: id.toLowerCase() + ".example", result: "pass" as const }],
+      checks: CASE_CHECK_IDS[id].map((checkId) => ({ id: checkId, result: "pass" as const })),
       durationMs: 3,
     })),
-    routeProbes: { status: "covered", checks: [{ id: "r1.code-uniform", result: "pass" }] },
+    routeProbes: {
+      status: "covered",
+      checks: ROUTE_PROBE_IDS.map((id) => ({ id, result: "pass" as const })),
+    },
     startedAt: "2027-01-01T00:00:00.000Z",
     finishedAt: "2027-01-01T00:01:00.000Z",
     ...overrides,
@@ -108,11 +119,17 @@ describe("verifyReceiptV1", () => {
     registry.add("refresh-token", secret);
     const leaked = draft({
       cases: draft().cases.map((c) =>
-        c.id === "C10"
-          ? { ...c, checks: [{ id: "c10.receipt", result: "pass" as const }] }
-          : c.id === "C2"
-            ? { ...c, result: "fail" as const, checks: [{ id: "c2.rotate", result: "fail" as const, code: "assertion" as const, ref: "leaked " + secret }] }
-            : c,
+        c.id === "C2"
+          ? {
+              ...c,
+              result: "fail" as const,
+              checks: c.checks.map((ch) =>
+                ch.id === "c2.rotate"
+                  ? { id: ch.id, result: "fail" as const, code: "assertion" as const, ref: "leaked " + secret }
+                  : ch,
+              ),
+            }
+          : c,
       ),
     });
     const sealed = sealAndRedact(leaked, {}, registry);
@@ -133,7 +150,6 @@ describe("verifyReceiptPairV1", () => {
     buildReceipt(
       draft({
         host: { id: "sentbase-gateway", repository: "rhanka/sentbase", sha: SHA, dirty: false },
-        routeProbes: { status: "covered", checks: [{ id: "r1.code-uniform", result: "pass" }] },
       }),
     );
 
@@ -178,12 +194,26 @@ describe("verifyReceiptPairV1", () => {
     const failed = buildReceipt(
       draft({
         host: { id: "sentbase-gateway", repository: "rhanka/sentbase", sha: SHA, dirty: false },
-        cases: draft().cases.map((c) => (c.id === "C4" ? { ...c, result: "fail" as const } : c)),
+        cases: draft().cases.map((c) =>
+          c.id === "C4"
+            ? {
+                ...c,
+                result: "fail" as const,
+                checks: c.checks.map((ch) => (ch.id === "c4.remove" ? { id: ch.id, result: "fail" as const } : ch)),
+              }
+            : c,
+        ),
       }),
     );
     expect(verifyReceiptPairV1(sentropic(), failed, { sentbaseRoutes: "covered" }).issues).toContain("cases");
     const probe = buildReceipt(
-      draft({ host: { id: "sentbase-gateway", repository: "rhanka/sentbase", sha: SHA, dirty: false }, routeProbes: { status: "covered", checks: [{ id: "r1.code-uniform", result: "fail" }] } }),
+      draft({
+        host: { id: "sentbase-gateway", repository: "rhanka/sentbase", sha: SHA, dirty: false },
+        routeProbes: {
+          status: "covered",
+          checks: ROUTE_PROBE_IDS.map((id) => ({ id, result: id === "r1.code-uniform" ? ("fail" as const) : ("pass" as const) })),
+        },
+      }),
     );
     expect(verifyReceiptPairV1(sentropic(), probe, { sentbaseRoutes: "covered" }).issues).toContain("routes");
   });
@@ -191,5 +221,62 @@ describe("verifyReceiptPairV1", () => {
   it("refuses sides with an invalid digest", () => {
     const broken = { ...sentropic(), sha256: "0".repeat(64) };
     expect(verifyReceiptPairV1(broken, gateway(), { sentbaseRoutes: "covered" }).issues).toContain("digest");
+  });
+
+  it("refuses forged admissible dirty/prerelease/not-covered receipts and empty check lists without throwing", () => {
+    const dirty = buildReceipt(draft({ host: { ...draft().host, dirty: true } }));
+    const forgedBody = { ...dirty, admissible: true, inadmissibleReasons: [] };
+    const forgedDirty = { ...forgedBody, sha256: receiptDigest(forgedBody) };
+    expect(verifyReceiptV1(forgedDirty).ok).toBe(false);
+    expect(verifyReceiptV1(forgedDirty).issues).toContain("admissible");
+
+    const pre = buildReceipt(draft({ suite: { ...draft().suite, version: "0.1.0-pre.1" } }));
+    const forgedPreBody = { ...pre, admissible: true, inadmissibleReasons: [] };
+    const forgedPre = { ...forgedPreBody, sha256: receiptDigest(forgedPreBody) };
+    expect(verifyReceiptV1(forgedPre).ok).toBe(false);
+    expect(verifyReceiptV1(forgedPre).issues).toContain("admissible");
+
+    const emptyCase = draft({
+      cases: draft().cases.map((c) => (c.id === "C1" ? { ...c, checks: [] } : c)),
+    });
+    const emptyReceipt = buildReceipt(emptyCase);
+    expect(verifyReceiptV1(emptyReceipt).ok).toBe(false);
+    expect(verifyReceiptV1(emptyReceipt).issues).toContain("cases");
+
+    const notCoveredBody = {
+      ...buildReceipt(
+        draft({
+          cases: draft().cases.map((c) =>
+            c.id === "C10"
+              ? { ...c, result: "not-covered" as const, checks: c.checks.map((ch) => ({ ...ch, result: "not-covered" as const })) }
+              : c,
+          ),
+        }),
+      ),
+      admissible: true,
+      inadmissibleReasons: [],
+    };
+    const forgedNotCovered = { ...notCoveredBody, sha256: receiptDigest(notCoveredBody) };
+    expect(verifyReceiptV1(forgedNotCovered).ok).toBe(false);
+    expect(verifyReceiptV1(forgedNotCovered).issues).toContain("admissible");
+
+    const emptyRoutes = buildReceipt(draft({ routeProbes: { status: "covered", checks: [] } }));
+    expect(verifyReceiptV1(emptyRoutes).ok).toBe(false);
+    expect(verifyReceiptV1(emptyRoutes).issues).toContain("routes");
+
+    const withUndefined = { ...sentropic(), startedAt: undefined };
+    expect(() => verifyReceiptV1(withUndefined)).not.toThrow();
+    expect(verifyReceiptV1(withUndefined).ok).toBe(false);
+
+    expect(() => verifyReceiptPairV1({}, {}, { sentbaseRoutes: "covered" })).not.toThrow();
+    expect(verifyReceiptPairV1({}, {}, { sentbaseRoutes: "covered" }).ok).toBe(false);
+  });
+
+  it("matches the frozen CASE_CHECK_IDS set against all conformance case definitions", () => {
+    const defs = allCases();
+    expect(defs.map((d) => d.id)).toEqual([...CASE_IDS]);
+    for (const def of defs) {
+      expect(def.checks.map((c) => c.id)).toEqual([...CASE_CHECK_IDS[def.id as keyof typeof CASE_CHECK_IDS]]);
+    }
   });
 });
