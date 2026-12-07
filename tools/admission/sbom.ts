@@ -2,7 +2,7 @@
 // The committed lockfiles are the only input: node_modules is never read while generating an SBOM.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, readJsonIfPresent, sha256, stableJson } from "./common.js";
@@ -188,12 +188,25 @@ export function cargoComponents(metadata: CargoMetadata): Component[] {
 
 export function cargoInputSha256(root = ROOT): string {
   const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
-  const manifests = (["Cargo.toml", "crates"] as const).flatMap((entry) => {
-    const path = join(root, entry);
-    if (entry === "Cargo.toml" && existsSync(path)) return [readFileSync(path, "utf8")];
-    return [];
-  });
-  return sha256([lock, ...manifests].join("\n"));
+  // Every workspace manifest is an input: promoting a dev-dependency to a dependency leaves
+  // Cargo.lock unchanged, so only the manifests can show it.
+  return sha256([lock, ...cargoManifests(join(root, "crates"))].join("\n"));
+}
+
+/** Every `Cargo.toml` under a directory, sorted so the hash does not depend on the walk order. */
+function cargoManifests(directory: string): string[] {
+  if (!existsSync(directory)) return [];
+  const found: string[] = [];
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "target" && entry.name !== "node_modules") walk(path);
+      } else if (entry.name === "Cargo.toml") found.push(readFileSync(path, "utf8"));
+    }
+  };
+  walk(directory);
+  return found;
 }
 
 /**

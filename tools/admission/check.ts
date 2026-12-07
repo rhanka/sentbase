@@ -10,6 +10,7 @@ import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from
 import { buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
   evaluateSubjects,
+  utcDay,
   ledgerPins,
   renderReport,
   renderVerdicts,
@@ -52,6 +53,8 @@ export interface CheckInput {
   /** `repository:tag` values whose scope is `reference-blocked`. */
   referenceBlocked: string[];
   candidates: Candidate[];
+  /** Whether the committed npm SBOM equals a fresh in-memory generation. */
+  npmSbomFresh?: boolean;
 }
 
 export interface CheckReport {
@@ -61,26 +64,39 @@ export interface CheckReport {
   warnings: string[];
 }
 
-/** Minimal glob: `**` matches anything, `*` matches inside one path segment. */
+/**
+ * Converts a minimal glob: `**` matches anything across segments, `*` inside one segment, and
+ * `/**\/` also matches zero directories (`k8s/**\/*.yaml` covers `k8s/app.yaml`).
+ */
 function globToRegExp(pattern: string): RegExp {
   let source = "";
-  for (let index = 0; index < pattern.length; index += 1) {
+  let index = 0;
+  while (index < pattern.length) {
+    if (pattern.startsWith("/**/", index)) {
+      source += "(?:/.*/|/)";
+      index += 4;
+      continue;
+    }
     const char = pattern[index]!;
     if (char === "*" && pattern[index + 1] === "*") {
       source += ".*";
-      index += 1;
-    } else if (char === "*") source += "[^/]*";
+      index += 2;
+      continue;
+    }
+    if (char === "*") source += "[^/]*";
     else source += char.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    index += 1;
   }
   return new RegExp(`^${source}$`);
 }
+
 
 export function surfaceMatcher(policy: Policy): (path: string) => boolean {
   const patterns = policy.releaseSurface.map(globToRegExp);
   return (path) => patterns.some((pattern) => pattern.test(path));
 }
 
-const DIGEST = /sha256:([a-f0-9]{64})/g;
+const DIGEST = /sha256:([a-fA-F0-9]{64})/gi;
 
 /**
  * Rule RS: no file of the release surface names a blocked digest, a `reference-blocked` reference or a
@@ -93,8 +109,9 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
     if (!inSurface(path)) continue;
     if (path.endsWith("/")) continue; // a directory is not a file of the surface
     for (const match of content.matchAll(DIGEST)) {
-      if (context.blockedDigests.has(match[1]!) || context.blockedDigests.has(match[0])) {
-        reasons.push(`referenced-non-admitted:${path}:${match[0]}`);
+      // Compared case-insensitively on the bare hex, so a surface cannot evade RS by its casing.
+      if (context.blockedDigests.has(match[1]!.toLowerCase())) {
+        reasons.push(`referenced-non-admitted:${path}:${match[0].toLowerCase()}`);
       }
     }
     for (const reference of context.blockedReferences) {
@@ -111,6 +128,36 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
 
 function jsonEquals(left: unknown, right: unknown): boolean {
   return stableJson(left) === stableJson(right);
+}
+
+const DECISION_ID = /^EX-\d{8}-\d{2}$/;
+const COVERABLE_CLASSES = new Set([
+  "copyleft",
+  "licence-unknown",
+  "licence-not-allowed",
+  "network-copyleft",
+  "python-present",
+  "source-available",
+]);
+
+/** Schema problems of one decision; empty when it is well formed. */
+function decisionProblems(decision: unknown): string[] {
+  const value = decision as Record<string, unknown>;
+  const problems: string[] = [];
+  if (typeof value.id !== "string" || !DECISION_ID.test(value.id)) problems.push("id");
+  for (const field of ["decidedBy", "via", "verbatim", "trackEvent"] as const) {
+    if (typeof value[field] !== "string" || (value[field] as string).trim() === "") problems.push(field);
+  }
+  for (const field of ["decidedAt", "expires"] as const) {
+    try {
+      utcDay(String(value[field]));
+    } catch {
+      problems.push(field);
+    }
+  }
+  if (!Array.isArray(value.subjects)) problems.push("subjects");
+  if (!Array.isArray(value.covers) || value.covers.some((cls) => !COVERABLE_CLASSES.has(String(cls)))) problems.push("covers");
+  return problems;
 }
 
 /** Every rule of §5.3 over the in-memory register. Pure: the caller loads the files. */
@@ -139,14 +186,27 @@ export function checkRegister(input: CheckInput): CheckReport {
     if (!pinned.has(hex)) drift.push(`orphan-evidence:${hex}`);
   }
 
-  // 2. SBOM input hashes.
+  // 2. SBOM input hashes, and the npm document itself: it reads only committed files.
   if (input.inputSha256.npm !== input.committedInputSha256.npm) drift.push("sbom/npm.cdx.json inputSha256 is stale");
+  if (input.npmSbomFresh === false) drift.push("sbom/npm.cdx.json differs from a fresh generation");
   if (input.inputSha256.cargo !== input.committedInputSha256.cargo) drift.push("sbom/cargo.cdx.json inputSha256 is stale");
 
   // 5. every reference-blocked row is blocked.
   for (const reference of input.referenceBlocked) {
     const row = rows.find((item) => item.ref === reference);
-    if (row && row.verdict !== "blocked") drift.push(`reference-blocked:${reference}:${row.verdict}`);
+    // A missing row is as wrong as a passing one: the ledger names a pin the register never read.
+    if (!row) drift.push(`reference-blocked:${reference}:missing`);
+    else if (row.verdict !== "blocked") drift.push(`reference-blocked:${reference}:${row.verdict}`);
+  }
+
+  // 8. decisions: schema, filename binding and warnings, reported instead of thrown.
+  for (const decision of input.decisions as { __invalid?: string }[]) {
+    if (decision.__invalid !== undefined) {
+      failures.push(`invalid-decision:${decision.__invalid.replace(/\.json$/, "")}`);
+      continue;
+    }
+    const problems = decisionProblems(decision);
+    if (problems.length > 0) failures.push(`invalid-decision:${(decision as { id?: string }).id ?? "unknown"}:${problems.join(",")}`);
   }
 
   // 7. gate.
@@ -159,12 +219,15 @@ export function checkRegister(input: CheckInput): CheckReport {
   }
 
   // 6. rule RS.
+  // A digest is blocked when its subject is blocked, whatever the scope: the release surface must
+  // never name a pin the register refuses.
   const blockedDigests = new Set<string>();
   const blockedReferences: string[] = [];
   for (const row of rows) {
-    if (row.scope !== "reference-blocked" || row.digest === null) continue;
-    blockedDigests.add(row.digest.replace(/^sha256:/, ""));
-    blockedReferences.push(row.ref);
+    if (row.digest !== null && row.verdict === "blocked") blockedDigests.add(row.digest.replace(/^sha256:/, "").toLowerCase());
+    if (row.verdict === "blocked" && (row.scope === "reference-blocked" || row.scope === "lab-only" || row.scope === "candidate")) {
+      blockedReferences.push(row.ref);
+    }
   }
   failures.push(
     ...ruleReasons(input.files, {
@@ -248,6 +311,9 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     return document.metadata?.properties?.find((property) => property.name === "sentbase:inputSha256")?.value ?? "";
   };
   const npmInput = npmInputSha256(root);
+  // The npm SBOM reads only committed files, so it is recomputed even offline: a hand-edited
+  // licence cannot hide behind an intact `sentbase:inputSha256`.
+  const npmDrift = jsonEquals(JSON.parse(renderNpmSbom(root)), JSON.parse(npmText));
 
   const input: CheckInput = {
     policy,
@@ -263,6 +329,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     files: referencedFiles(root, policy),
     referenceBlocked: pins.filter((pin) => pin.scope === "reference-blocked").map((pin) => `${pin.repository}:${pin.tag}`),
     candidates,
+    npmSbomFresh: npmDrift,
   };
 
   const report = checkRegister(input);
