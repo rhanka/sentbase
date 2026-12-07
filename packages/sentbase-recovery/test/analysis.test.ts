@@ -201,4 +201,62 @@ describe("contiguity", () => {
     const result = contiguity({ names: names(1, 2, 3), timeline: 1, walSegmentSize: size, from: 1n });
     expect(lastRestorableInstant(result, 1, size)).toBe(formatSegment(1, 3n, size));
   });
+
+  it("is incomplete when only segments below `from` are present", () => {
+    // The chain starts at 5; stale segments 1..3 are retained but nothing at or after 5 exists.
+    const result = contiguity({ names: names(1, 2, 3), timeline: 1, walSegmentSize: size, from: 5n });
+    expect(result.complete).toBe(false);
+    expect(result.lastSegment).toBeNull();
+    expect(lastRestorableInstant(result, 1, size)).toBeNull();
+  });
+
+  it("is incomplete when `from` itself is the only segment below a required `through`", () => {
+    const result = contiguity({
+      names: names(1),
+      timeline: 1,
+      walSegmentSize: size,
+      from: 1n,
+      through: 4n,
+    });
+    expect(result.complete).toBe(false);
+    expect(result.missing).toEqual([2n, 3n, 4n]);
+    expect(result.lastSegment).toBe(1n);
+  });
+
+  it("is complete when every segment through `through` is present", () => {
+    const result = contiguity({
+      names: names(1, 2, 3, 4),
+      timeline: 1,
+      walSegmentSize: size,
+      from: 1n,
+      through: 4n,
+    });
+    expect(result).toMatchObject({ complete: true, missing: [], lastSegment: 4n });
+  });
+
+  it("stops scanning once the missing list is full on a sparse high segment", () => {
+    // Segment 100000 is present; scanning 2..100000 for gaps must stop at the cap, not the end.
+    const result = contiguity({
+      names: names(1, 100_000),
+      timeline: 1,
+      walSegmentSize: size,
+      from: 1n,
+      maxMissing: 3,
+    });
+    expect(result.missing).toEqual([2n, 3n, 4n]);
+    expect(result.missingTruncated).toBe(true);
+    expect(result.complete).toBe(false);
+  });
+
+  it("does not flag truncation when the missing list exactly fills the cap", () => {
+    const result = contiguity({
+      names: names(1, 5),
+      timeline: 1,
+      walSegmentSize: size,
+      from: 1n,
+      maxMissing: 3,
+    });
+    expect(result.missing).toEqual([2n, 3n, 4n]);
+    expect(result.missingTruncated).toBe(false);
+  });
 });
