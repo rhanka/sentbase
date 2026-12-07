@@ -58,9 +58,12 @@ one conformance entry point and seal a receipt. The package never imports the li
 - Impact: two new jobs, no change to existing jobs' steps other than calling the new make targets.
 - Rollback: delete the two jobs; `make check` remains runnable locally through the same targets.
 
-- subagent/agent: `deferred` — the pinned `postgres:16-alpine` digest and its lot 0.2 licence verdict are
-  not available in this build (§8 declares them `unverified`); the `test-oauth-contract` job and target
-  are therefore authored but skipped when `L03_PG_URL`/`L03_PG_ADMIN_URL` are absent.
+- subagent/agent: `unverified` — `test-oauth-contract` starts a disposable digest-pinned
+  `postgres:16-alpine` container (reusing the pin from `tools/cnpg-lab/versions.json`, PostgreSQL
+  License, CI-only) when `L03_PG_URL` is unset, or targets `L03_PG_URL` when supplied; its lot 0.2
+  licence verdict stays `unverified` until lot 0.2 records it.
+- subagent/agent: `waiver` — earlier Lot A–D commits in this branch exceeded the 150-line soft cap
+  in `rules/MASTER.md`; history is preserved without rewrite, pending conductor sign-off.
 - subagent/agent: `attention` — gates G1 and G2 are open (§10). The package ships as `0.1.0-pre.1`.
 
 ## Plan / Todo (lot-based)
