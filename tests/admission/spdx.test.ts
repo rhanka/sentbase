@@ -86,3 +86,55 @@ describe("spdx reason class", () => {
     expect(reasonClassFor("AGPL-3.0-only", policy)).toBe("network-copyleft");
   });
 });
+
+// A cross review found the evaluator failing open: an `OR` accepted an unasserted or unknown leaf
+// because the tree short-circuited, `+` was swallowed into the id, and `AND` leaves that passed
+// were classified as refused.
+describe("spdx fail-closed boundaries", () => {
+  const POLICY = {
+    allow: ALLOW,
+    copyleftFamilies: ["GPL", "LGPL", "MPL", "EPL", "CDDL", "EUPL"],
+    networkCopyleftFamilies: ["AGPL", "OSL"],
+    sourceAvailableFamilies: ["SSPL", "BUSL", "Elastic", "Commons-Clause"],
+  };
+
+  it.each(["MIT OR NOASSERTION", "MIT OR NONE", "NOASSERTION OR MIT", "MIT AND NOASSERTION"])(
+    "%s is invalid and refused",
+    (expression) => {
+      expect(evaluateExpression(expression, { allow: ALLOW })).toEqual({ valid: false, allowed: false });
+      expect(reasonClassFor(expression, POLICY)).toBe("licence-unknown");
+    },
+  );
+
+  it.each(["BogusLicence", "MIT OR BogusLicence", "LicenseRef-acme", "MIT OR LicenseRef-acme"])(
+    "%s is unknown and refused",
+    (expression) => {
+      const result = evaluateExpression(expression, { allow: ALLOW });
+      expect(result.allowed).toBe(false);
+      expect(reasonClassFor(expression, POLICY)).toBe("licence-unknown");
+    },
+  );
+
+  it.each(["MIT+foo", "GPL-2.0+ +", "(MIT)+", "(MIT) WITH LLVM-exception", "MIT + +"])(
+    "%s is a syntax error",
+    (expression) => {
+      expect(() => parseExpression(expression)).toThrow(/invalid/i);
+    },
+  );
+
+  it("reads a trailing plus as the operator, never as part of the id", () => {
+    const node = parseExpression("MPL-2.0+");
+    expect(node).toMatchObject({ kind: "leaf", id: "MPL-2.0", plus: true });
+    expect(reasonClassFor("MPL-2.0+", POLICY)).toBe("copyleft");
+    expect(reasonClassFor("MPL+", POLICY)).toBe("copyleft");
+  });
+
+  it("classifies only the leaves that made the expression false", () => {
+    // MIT is allowed: reading it through `familyOf` would report `licence-not-allowed`, which
+    // outranks `licence-unknown` in the severity order.
+    expect(reasonClassFor("MIT AND NOASSERTION", POLICY)).toBe("licence-unknown");
+    expect(reasonClassFor("MIT AND LicenseRef-acme", POLICY)).toBe("licence-unknown");
+    expect(reasonClassFor("GPL-3.0-only AND NOASSERTION", POLICY)).toBe("copyleft");
+    expect(reasonClassFor("MIT OR ISC", POLICY)).toBeNull();
+  });
+});
