@@ -26,7 +26,7 @@ function record(overrides: Record<string, unknown> = {}) {
     startTime: "2026-12-06T00:00:00Z",
     stopTime: "2026-12-06T00:05:00Z",
     uncompressedBytes: 24_204_800,
-    parts: [{ name: partName(1), plaintextBytes: 24_204_800, ciphertextBytes: 24_210_000, sha256: "ab" }],
+    parts: [{ name: partName(1), plaintextBytes: 24_204_800, ciphertextBytes: 24_210_000, sha256: "a".repeat(64) }],
     kid: "0123456789abcdef",
     toolVersion: "0.1.0",
     ...overrides,
@@ -68,6 +68,18 @@ describe("record from the manifest", () => {
   it("refuses a record missing the completion fields", () => {
     expect(() => parseRecord(JSON.stringify({ backupId: "x" }))).toThrow(/systemIdentifier/);
     expect(() => parseRecord("not json")).toThrow(/not JSON/);
+  });
+
+  it("refuses a record whose parts, timestamps or sizes are malformed", () => {
+    const good = record();
+    const broken = (overrides: Record<string, unknown>) => () => parseRecord(JSON.stringify({ ...good, ...overrides }));
+    expect(broken({ parts: [{ name: "part-00001.zst.sbenc" }] })).toThrow(/parts\[0\]\.plaintextBytes/);
+    expect(broken({ parts: [{ ...good.parts[0]!, name: "../../escape" }] })).toThrow(/parts\[0\]\.name/);
+    expect(broken({ parts: [{ ...good.parts[0]!, sha256: "not-hex" }] })).toThrow(/parts\[0\]\.sha256/);
+    expect(broken({ parts: [{ ...good.parts[0]!, ciphertextBytes: -1 }] })).toThrow(/parts\[0\]\.ciphertextBytes/);
+    expect(broken({ startTime: "yesterday" })).toThrow(/startTime/);
+    expect(broken({ stopTime: "2026-12-06 00:05:00" })).toThrow(/stopTime/);
+    expect(() => parseRecord("[]")).toThrow(/not a JSON object/);
   });
 });
 
@@ -122,6 +134,27 @@ describe("base selection", () => {
   it("refuses when nothing is usable", () => {
     const result = selectBase({ candidates: [candidate("x", "2026-12-06T00:05:00Z", { authenticated: false })], targetTime: "latest" });
     expect(result.ok).toBe(false);
+  });
+
+  // PostgreSQL commit stamps are microseconds; `Date.parse` keeps milliseconds, so a base stopping
+  // 400 µs after the target would be selected and its recovery_target_time could never be reached.
+  it("compares the fractional seconds of a target, not their milliseconds", () => {
+    const micros = [candidate("early", "2026-12-06T00:05:00.000100Z"), candidate("late", "2026-12-06T00:05:00.000500Z")];
+    const before = selectBase({ candidates: micros, targetTime: "2026-12-06T00:05:00.000200Z" });
+    expect(before.ok && before.base.backupId).toBe("early");
+    const between = selectBase({ candidates: micros, targetTime: "2026-12-06T00:05:00.000300Z" });
+    expect(between.ok && between.base.backupId).toBe("early");
+    const after = selectBase({ candidates: micros, targetTime: "2026-12-06T00:05:00.000600Z" });
+    expect(after.ok && after.base.backupId).toBe("late");
+    // The same rule orders the `latest` pick and the refusal that names the oldest base.
+    const latest = selectBase({ candidates: [...micros].reverse(), targetTime: "latest" });
+    expect(latest.ok && latest.base.backupId).toBe("late");
+  });
+
+  it("refuses a target whose microseconds cannot be read", () => {
+    const result = selectBase({ candidates: [candidate("x", "2026-12-06T00:05:00Z")], targetTime: "2026-12-06 00:05:00" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/invalid target time/);
   });
 });
 

@@ -65,6 +65,34 @@ export function serializeRecord(record: BaseBackupRecord): Buffer {
   return Buffer.from(JSON.stringify(record, null, 2) + "\n", "utf8");
 }
 
+/** RFC 3339 with an optional fraction: what `backup.json` records and what a recovery target may say. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const PART_NAME = /^part-\d{5}\.zst\.sbenc$/;
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * An RFC 3339 instant in nanoseconds, or null when it cannot be read. PostgreSQL commit stamps are
+ * microseconds while `Date.parse` keeps milliseconds, so two commits in the same millisecond would compare
+ * equal and a base stopping after the target would be selected.
+ */
+export function instantNanos(text: string): bigint | null {
+  if (!INSTANT.test(text) || Number.isNaN(Date.parse(text))) return null;
+  const dot = text.indexOf(".");
+  const zone = text.search(/(?:Z|[+-]\d{2}:\d{2})$/);
+  const fraction = dot === -1 ? "" : text.slice(dot + 1, zone);
+  const wholeMs = Date.parse(dot === -1 ? text : text.slice(0, dot) + text.slice(zone));
+  return BigInt(wholeMs) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
+}
+
+function requireInstant(record: Record<string, unknown>, field: string): void {
+  if (typeof record[field] !== "string" || instantNanos(record[field]) === null) {
+    throw new Error(`backup.json field ${field} is not an RFC 3339 instant`);
+  }
+}
+
 export function parseRecord(bytes: Buffer | string): BaseBackupRecord {
   const text = typeof bytes === "string" ? bytes : bytes.toString("utf8");
   let parsed: unknown;
@@ -73,7 +101,8 @@ export function parseRecord(bytes: Buffer | string): BaseBackupRecord {
   } catch {
     throw new Error("backup.json is not JSON");
   }
-  const record = parsed as BaseBackupRecord;
+  if (!isObject(parsed)) throw new Error("backup.json is not a JSON object");
+  const record = parsed as unknown as BaseBackupRecord;
   for (const field of [
     "backupId",
     "systemIdentifier",
@@ -86,9 +115,36 @@ export function parseRecord(bytes: Buffer | string): BaseBackupRecord {
   ] as const) {
     if (typeof record[field] !== "string") throw new Error(`backup.json field ${field} is missing`);
   }
+  requireInstant(parsed, "startTime");
+  requireInstant(parsed, "stopTime");
+  if (!/^\d{1,20}$/.test(record.startSeg) || !/^\d{1,20}$/.test(record.stopSeg)) {
+    throw new Error("backup.json segment indices are not decimal strings");
+  }
   if (!Array.isArray(record.parts)) throw new Error("backup.json parts are missing");
-  if (typeof record.walSegmentSize !== "number") throw new Error("backup.json walSegmentSize is missing");
-  if (typeof record.timeline !== "number") throw new Error("backup.json timeline is missing");
+  record.parts.forEach((part, index) => {
+    if (!isObject(part)) throw new Error(`backup.json parts[${index}] is not an object`);
+    if (typeof part.name !== "string" || !PART_NAME.test(part.name)) {
+      throw new Error(`backup.json parts[${index}].name is not a part object name`);
+    }
+    for (const field of ["plaintextBytes", "ciphertextBytes"] as const) {
+      const value = part[field];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw new Error(`backup.json parts[${index}].${field} is not a non-negative integer`);
+      }
+    }
+    if (typeof part.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(part.sha256)) {
+      throw new Error(`backup.json parts[${index}].sha256 is not a lowercase hex digest`);
+    }
+  });
+  if (typeof record.walSegmentSize !== "number" || !Number.isInteger(record.walSegmentSize) || record.walSegmentSize <= 0) {
+    throw new Error("backup.json walSegmentSize is not a positive integer");
+  }
+  if (typeof record.timeline !== "number" || !Number.isInteger(record.timeline) || record.timeline < 1) {
+    throw new Error("backup.json timeline is not a positive integer");
+  }
+  if (typeof record.uncompressedBytes !== "number" || !Number.isInteger(record.uncompressedBytes) || record.uncompressedBytes < 0) {
+    throw new Error("backup.json uncompressedBytes is not a non-negative integer");
+  }
   return record;
 }
 
@@ -116,24 +172,36 @@ export function selectBase(input: {
   if (usable.length === 0) {
     return { ok: false, reason: "no complete, authenticated base backup", lastRestorableInstant: null };
   }
-  if (input.targetTime === "latest") {
-    const newest = [...usable].sort((a, b) => Date.parse(b.record.stopTime) - Date.parse(a.record.stopTime))[0]!;
-    return { ok: true, base: newest };
-  }
-  const target = Date.parse(input.targetTime);
-  if (Number.isNaN(target)) return { ok: false, reason: `invalid target time ${input.targetTime}`, lastRestorableInstant: null };
-  const eligible = usable
-    .filter((candidate) => Date.parse(candidate.record.stopTime) <= target)
-    .sort((a, b) => Date.parse(b.record.stopTime) - Date.parse(a.record.stopTime));
-  if (eligible.length === 0) {
-    const oldest = [...usable].sort((a, b) => Date.parse(a.record.stopTime) - Date.parse(b.record.stopTime))[0]!;
+  const stamped = usable
+    .map((candidate) => ({ candidate, stopNanos: instantNanos(candidate.record.stopTime) }))
+    .filter((entry): entry is { candidate: BaseCandidate; stopNanos: bigint } => entry.stopNanos !== null);
+  if (stamped.length === 0) {
     return {
       ok: false,
-      reason: `target ${input.targetTime} precedes the oldest complete base (${oldest.record.stopTime})`,
-      lastRestorableInstant: oldest.record.stopTime,
+      reason: "no complete, authenticated base backup with a valid stopTime",
+      lastRestorableInstant: null,
     };
   }
-  return { ok: true, base: eligible[0]! };
+  const byStopDesc = (a: { stopNanos: bigint }, b: { stopNanos: bigint }): number =>
+    a.stopNanos > b.stopNanos ? -1 : a.stopNanos < b.stopNanos ? 1 : 0;
+  if (input.targetTime === "latest") {
+    const newest = [...stamped].sort(byStopDesc)[0]!;
+    return { ok: true, base: newest.candidate };
+  }
+  const target = instantNanos(input.targetTime);
+  if (target === null) {
+    return { ok: false, reason: `invalid target time ${input.targetTime}`, lastRestorableInstant: null };
+  }
+  const eligible = stamped.filter((entry) => entry.stopNanos <= target).sort(byStopDesc);
+  if (eligible.length === 0) {
+    const oldest = [...stamped].sort((a, b) => -byStopDesc(a, b))[0]!;
+    return {
+      ok: false,
+      reason: `target ${input.targetTime} precedes the oldest complete base (${oldest.candidate.record.stopTime})`,
+      lastRestorableInstant: oldest.candidate.record.stopTime,
+    };
+  }
+  return { ok: true, base: eligible[0]!.candidate };
 }
 
 /** Disk pre-flight of design §7 step 1, printed before anything is downloaded. */
