@@ -80,7 +80,7 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
   - [ ] Implement live restore (`src/restore-live.ts`) with target validation, base resolution and authentication, contiguity + `--allow-earlier`, disk preflight, part streaming into `tar -xf -`, `pg_verifybackup -n`, WAL staging, `postgresql.auto.conf` managed block, `pg_ctl` replay with pause/resume, widen-and-retry, end-of-WAL classification, `latest`, write probe + tenant checks, permanent `auto.conf`, `pg_ctl -m fast stop`, and receipt emission, tests first.
   - [ ] Wire `restore` in `src/commands.ts`, update `cli.ts` usage.
 - [ ] **Lot 5 — Disposable local Docker lab & scenario suite (S1–S15, S10 drill)**
-  - [ ] Update `Makefile` lab targets under `BR15-EX1`.
+  - [x] Update `Makefile` lab targets under `BR15-EX1`.
   - [ ] Implement `tools/recovery-lab/lab.ts` (`up` / `down` with pinned `postgres:16-alpine` and two `versitygw` instances, IAM writer/reader/pruner accounts and bucket policies, primary init).
   - [ ] Implement S1–S9, S11–S15 in `tools/recovery-lab/prove.ts` and S10 in `tools/recovery-lab/drill.ts` + unit tests in `tests/recovery-lab/`.
 - [ ] **Lot 6 — Live lab proof, timed drill, and docs**
