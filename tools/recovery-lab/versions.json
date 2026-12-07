@@ -6,8 +6,8 @@
     "url": "https://github.com/peak/s5cmd/releases/download/v2.2.2/s5cmd_2.2.2_Linux-64bit.tar.gz",
     "sha256": "a15f83d2a6dc091e43b2a120f29f8f6c86d146c381766c0197ec75d7985af2b6",
     "license": "MIT",
-    "admission": "lab-only",
-    "note": "Runner-side binary only, never an image in the repo pins; the lot 0.2 register owns the closure."
+    "admission": "pending-lot-0.2-closure",
+    "note": "Required by both the lab and production runner (not an image in the repo pins); D-A transitive licence closure is owned by lot 0.2 and gates real-data use alongside R4."
   },
   "versitygw": {
     "image": "docker.io/versity/versitygw",

@@ -14,7 +14,7 @@ export type SpoolKind = "segment" | "history" | "backup" | "ignored" | "unknown"
 const SEGMENT_RE = /^[0-9A-F]{24}$/;
 const HISTORY_RE = /^[0-9A-F]{8}\.history$/;
 const BACKUP_RE = /^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$/;
-const TEMP_RE = /^\.[0-9A-F]{24}\.tmp$/;
+const TEMP_RE = /^\.(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)\.tmp$/;
 
 /** Design §3.4 step 1: three handled shapes, one ignored shape, everything else warned and left. */
 export function classifySpoolName(name: string): SpoolKind {

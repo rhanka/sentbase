@@ -21,7 +21,7 @@ describe("recovery lab pins", () => {
     expect(pins.s5cmd.url).toMatch(/^https:\/\/github\.com\/peak\/s5cmd\/releases\/download\//);
     expect(pins.s5cmd.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(pins.s5cmd.license).toBe("MIT");
-    expect(pins.s5cmd.admission).toBe("lab-only");
+    expect(pins.s5cmd.admission).toBe("pending-lot-0.2-closure");
   });
 
   it("does not duplicate the image digests it reads from the CNPG lab", () => {

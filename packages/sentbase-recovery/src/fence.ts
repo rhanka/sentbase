@@ -1,10 +1,12 @@
+import { objectPrefix } from "./verify.js";
+
 /**
  * Prefix fence (design §3.6). A restored copy keeps the source's `Database system identifier`; only its
  * timeline changes, so the pair `(systemIdentifier, timeline)` is what binds a prefix to one database.
  */
 
 export function prefixFor(tenant: string, cluster: string): string {
-  return `${tenant}/${cluster}/v1/`;
+  return objectPrefix(tenant, cluster);
 }
 
 export function fenceKeyFor(prefix: string): string {

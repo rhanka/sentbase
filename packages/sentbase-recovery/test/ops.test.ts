@@ -337,7 +337,7 @@ describe("prune", () => {
       ...baseObjects(base),
       { name: "acme/prod/v1/wal/00000001/000000010000000000000000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:00:00Z" },
       { name: "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T10:05:00Z" },
-      { name: "acme/prod/v1/wal/00000002/00000002.history.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+      { name: "acme/prod/v1/wal/00000002.history.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
     ];
     const plan = planPrune({
       prefix: "acme/prod/v1/",
@@ -347,8 +347,8 @@ describe("prune", () => {
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
     expect(plan.errors).toEqual([]);
-    expect(plan.kept).toContain("acme/prod/v1/wal/00000002/00000002.history.zst.sbenc");
-    expect(plan.reasons["acme/prod/v1/wal/00000002/00000002.history.zst.sbenc"]).toMatch(/no position/);
+    expect(plan.kept).toContain("acme/prod/v1/wal/00000002.history.zst.sbenc");
+    expect(plan.reasons["acme/prod/v1/wal/00000002.history.zst.sbenc"]).toMatch(/no position/);
   });
 });
 

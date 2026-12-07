@@ -563,7 +563,7 @@ describe("object keys", () => {
     expect(walKey("geo/geo-prod/v1/", "0000000A0000000000000003")).toBe(
       "geo/geo-prod/v1/wal/0000000A/0000000A0000000000000003.zst.sbenc",
     );
-    expect(walKey("p/", "0000000A.history")).toBe("p/wal/0000000A/0000000A.history.zst.sbenc");
+    expect(walKey("p/", "0000000A.history")).toBe("p/wal/0000000A.history.zst.sbenc");
     expect(walKey("p/", "0000000A0000000000000003.0000000A.backup")).toBe(
       "p/wal/0000000A/0000000A0000000000000003.0000000A.backup.zst.sbenc",
     );

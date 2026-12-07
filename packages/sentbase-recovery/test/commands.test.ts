@@ -432,7 +432,7 @@ describe("default wired commands", () => {
     const run = makeRunCommand({ execFile, execFileBytes, env });
     const res = await run({ command: ["init"], options: { config: join(dir, "config.json") } });
     expect(res.exitCode).toBe(0);
-    const histKey = "acme/prod/v1/wal/00000002/00000002.history.zst.sbenc";
+    const histKey = "acme/prod/v1/wal/00000002.history.zst.sbenc";
     expect(buckets["acme-offsite"]!.has(histKey)).toBe(true);
     expect(buckets["acme-offsite"]!.has("acme/prod/v1/fence/7716262232635494419-00000002")).toBe(true);
 

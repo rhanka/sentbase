@@ -231,8 +231,10 @@ export function fenceKey(prefix: string): string {
 }
 
 export function walKey(prefix: string, name: string): string {
-  // The timeline of a WAL object is its high 8 hex digits, for every shape the archive stores.
+  // Design §3.3: segments and `.backup` labels live under `wal/<8-hex tli>/`, while `<8-hex tli>.history`
+  // lives directly under `wal/<8-hex tli>.history.zst.sbenc`.
   if (!WAL_OBJECT_RE.test(name)) throw new Error(`invalid WAL object name ${JSON.stringify(name)}`);
+  if (name.endsWith(".history")) return `${prefix}wal/${name}.zst.sbenc`;
   return `${prefix}wal/${name.slice(0, 8)}/${name}.zst.sbenc`;
 }
 
@@ -421,13 +423,21 @@ export function verifyTarget(input: {
       if (!entry.name.startsWith(walPrefix)) continue;
       const relative = entry.name.slice(walPrefix.length);
       const parts = relative.split("/");
+      // Design §3.3: `wal/<8-hex tli>.history.zst.sbenc` is a direct child of `wal/`.
+      if (parts.length === 1 && /^[0-9A-F]{8}\.history\.zst\.sbenc$/.test(parts[0]!)) {
+        const histTimeline = Number.parseInt(parts[0]!.slice(0, 8), 16);
+        if (histTimeline !== timeline) {
+          foreignWal.push(relative);
+        }
+        continue;
+      }
       if (parts.length !== 2 || !TIMELINE_DIR_RE.test(parts[0]!) || !parts[1]!.endsWith(".zst.sbenc")) {
         malformedWal.push(relative);
         continue;
       }
       const dirTimeline = Number.parseInt(parts[0]!, 16);
       const name = parts[1]!.slice(0, -".zst.sbenc".length);
-      if (!WAL_OBJECT_RE.test(name)) {
+      if (!WAL_OBJECT_RE.test(name) || name.endsWith(".history")) {
         malformedWal.push(relative);
         continue;
       }

@@ -20,7 +20,7 @@ export interface PrivilegeProbe {
  * argument is never accepted on its shape alone.
  */
 const SPOOL_NAME = /^(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)$/;
-const TEMP_NAME = /^\.?[0-9A-F]{24}\.tmp$/;
+const TEMP_NAME = /^\.?(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)\.tmp$/;
 const SAFE_ARG = /^(?!.*\.\.)[A-Za-z0-9_@%+=:.-]+$/;
 /** One `psql -c` statement: a single SELECT/SHOW/SET/BEGIN/COMMIT, never a second statement. */
 const SQL_TEXT = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT)\b[^;]*$/i;

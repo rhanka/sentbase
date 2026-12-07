@@ -3,7 +3,7 @@ import { decrypt } from "./sbenc.js";
 import { parseRecord, baseKey, requiredBytes, sha256, PART_BYTES } from "./backup.js";
 import { contiguity, formatSegment, parseSegment } from "./analysis.js";
 import { walWindowsToStage, historyFileFor, type SegmentObject } from "./restore.js";
-import type { BaseBackupRecord, PartRecord } from "./verify.js";
+import { walKey, type BaseBackupRecord, type PartRecord } from "./verify.js";
 
 /**
  * The byte side of design §7: what is downloaded, in which order, and what must be written into PGDATA before
@@ -115,13 +115,16 @@ export async function stageWal(input: {
     }
   }
 
-  // Timeline > 1 requires its history file before staging any WAL segments (design §3.6, §7 step 3).
+  // Timeline > 1 requires its history file at `wal/<8-hex tli>.history.zst.sbenc` (design §3.3, §3.6, §7 step 3).
   const historyName = historyFileFor(input.record.timeline);
-  const historyKey = historyName === null ? null : `${walPrefix}${historyName}.zst.sbenc`;
-  if (historyKey !== null && !rawListing.some((entry) => entry.key === historyKey)) {
-    throw new RestoreError([
-      `timeline ${input.record.timeline} requires ${historyKey}, which is absent from the archive`,
-    ]);
+  const historyKey = historyName === null ? null : walKey(input.prefix, historyName);
+  if (historyKey !== null) {
+    const historyListing = await input.source.ls(historyKey);
+    if (!historyListing.some((entry) => entry.key === historyKey)) {
+      throw new RestoreError([
+        `timeline ${input.record.timeline} requires ${historyKey}, which is absent from the archive`,
+      ]);
+    }
   }
 
   // Prove full contiguity from startSeg through the highest chosen segment (and never below stopSeg)

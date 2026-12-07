@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { zstdCompressSync } from "node:zlib";
 import { classifySpoolName, isExactSegment } from "./analysis.js";
-import type { Heartbeat } from "./verify.js";
+import { walKey, type Heartbeat } from "./verify.js";
 
 /** The runner loop of design §3.4, expressed as pure steps so the order is testable without a cluster. */
 
@@ -124,9 +124,8 @@ export interface ArchiveStep {
 }
 
 export function planArchive(input: ArchivePlanInput): ArchiveStep[] {
-  const hex = input.timeline.toString(16).toUpperCase().padStart(8, "0");
   return input.files.map((file) => {
-    const objectKey = `${input.prefix}wal/${hex}/${file.name}.zst.sbenc`;
+    const objectKey = walKey(input.prefix, file.name);
     const expected = input.expectedSizes[file.name];
     if (expected === undefined || !Number.isInteger(expected) || expected < 0) {
       throw new Error(`missing expected sealed size for ${file.name}`);

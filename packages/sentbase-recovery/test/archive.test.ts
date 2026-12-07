@@ -85,6 +85,14 @@ describe("archive plan", () => {
       ],
     });
     expect(steps[0]!.objectKey).toBe(`${prefix}wal/00000001/${seg(1)}.zst.sbenc`);
+    const histStep = planArchive({
+      prefix,
+      timeline: 2,
+      files: [{ name: "00000002.history", bytes: 42 }],
+      expectedSizes: { "00000002.history": 80 },
+      targets: [{ name: "offsite", required: true, present: { "00000002.history": null } }],
+    });
+    expect(histStep[0]!.objectKey).toBe(`${prefix}wal/00000002.history.zst.sbenc`);
     expect(steps[0]!.uploads.map((u) => u.action)).toEqual(["upload", "upload"]);
     expect(steps[0]!.alreadyComplete).toBe(false);
     expect(steps[0]!.removable).toBe(false);
