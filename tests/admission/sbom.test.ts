@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cargoScopeAssignment, npmComponents, readCargoMetadata, renderSbom } from "../../tools/admission/sbom.js";
+import { cargoComponents, cargoScopeAssignment, npmComponents, readCargoMetadata, renderSbom } from "../../tools/admission/sbom.js";
 
 // Fixtures are built in memory (or in an OS temporary directory): no lockfile is copied into the repo.
 const lockfile = (packages: Record<string, unknown>) => JSON.stringify({ lockfileVersion: 3, packages });
@@ -125,6 +125,20 @@ describe("cargo sbom", () => {
   it("rejects a metadata document without workspace members", () => {
     expect(() => cargoScopeAssignment({ ...METADATA, workspace_members: [] })).toThrow(/workspace/i);
     expect(() => readCargoMetadata("{not json")).toThrow(/cargo metadata/i);
+  });
+
+  it("includes workspace members in cargoComponents with firstParty and renders sentbase:firstParty", () => {
+    const components = cargoComponents(METADATA);
+    const app = components.find((c) => c.name === "app");
+    const normal = components.find((c) => c.name === "normal");
+    expect(app).toMatchObject({ scope: "release", firstParty: true, expression: "MIT" });
+    expect(normal).toMatchObject({ scope: "release", expression: "MIT OR Apache-2.0" });
+    expect(normal?.firstParty).toBeFalsy();
+    const bom = JSON.parse(renderSbom(components, { generator: "cargo", inputSha256: "b".repeat(64) })) as {
+      components: { name: string; properties: { name: string; value: string }[] }[];
+    };
+    const appBom = bom.components.find((c) => c.name === "app");
+    expect(appBom?.properties).toContainEqual({ name: "sentbase:firstParty", value: "true" });
   });
 
   it("drops first-party crates from the component list and keeps the rest", () => {

@@ -16,6 +16,7 @@ export interface Component {
   expression: string | null;
   scope: Scope;
   integrity: string | null;
+  firstParty?: boolean;
 }
 
 interface LockEntry {
@@ -173,6 +174,20 @@ export function cargoComponents(metadata: CargoMetadata): Component[] {
   const assignment = cargoScopeAssignment(metadata);
   const packages = new Map((metadata.packages ?? []).map((item) => [item.id, item]));
   const components: Component[] = [];
+  for (const id of metadata.workspace_members ?? []) {
+    const item = packages.get(id);
+    if (!item) continue;
+    const lic = typeof item.license === "string" && item.license.trim().length > 0 ? item.license.trim() : null;
+    components.push({
+      name: item.name,
+      version: item.version,
+      purl: `pkg:cargo/${item.name}@${item.version}`,
+      expression: lic,
+      scope: "release",
+      integrity: null,
+      firstParty: true,
+    });
+  }
   for (const [id, scope] of assignment) {
     const item = packages.get(id);
     if (!item) continue;
@@ -180,7 +195,7 @@ export function cargoComponents(metadata: CargoMetadata): Component[] {
       name: item.name,
       version: item.version,
       purl: `pkg:cargo/${item.name}@${item.version}`,
-      expression: item.license ?? null,
+      expression: typeof item.license === "string" && item.license.trim().length > 0 ? item.license.trim() : null,
       scope,
       integrity: null,
     });
@@ -254,7 +269,10 @@ export function renderSbom(components: Component[], options: { generator: "npm" 
       hashes: sriHashes(component.integrity),
       licenses: component.expression ? [{ expression: component.expression }] : [],
       name: component.name,
-      properties: [{ name: "sentbase:scope", value: component.scope }],
+      properties: [
+        ...(component.firstParty ? [{ name: "sentbase:firstParty", value: "true" }] : []),
+        { name: "sentbase:scope", value: component.scope },
+      ],
       purl: component.purl,
       type: "library",
       version: component.version,
