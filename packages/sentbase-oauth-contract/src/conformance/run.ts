@@ -66,6 +66,10 @@ export function allCases(): CaseDefinition[] {
 }
 
 const ALL_STEPS: StepId[] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "R", "C10"];
+const CASE_STEP_IDS: Array<CaseReceiptV1["id"]> = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"];
+
+/** Matches `BEGIN` or `START TRANSACTION` after stripping leading whitespace and SQL comments (§3). */
+const TX_OPEN = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(BEGIN|START\s+TRANSACTION)\b/i;
 
 /** Check ids of the steps this build has not authored yet, so they are reported `not-covered`. */
 const PENDING: Partial<Record<StepId, string[]>> = {
@@ -112,7 +116,75 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
   const opened: OAuthStoresSubjectV1[] = [];
   const errors: string[] = [];
   const refusals: string[] = [];
+  const capturedLogs: string[] = [];
+  const publishedKids = new Set<string>();
+  const verifiedKids = new Set<string>();
+  const sqlCoverageIssues: string[] = [];
+  const versionsSeen: string[] = [];
   const manifest = fixture.manifest({ schema: schemas.main });
+
+  /** Brackets `withTransaction` and mutating operations with `sql.onQuery` (§3 trace coverage rule). */
+  const observeSubject = (subject: OAuthStoresSubjectV1): OAuthStoresSubjectV1 => {
+    const bracketMut = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
+      let seen = 0;
+      const off = fixture.sql.onQuery(() => {
+        seen++;
+      });
+      try {
+        const result = await fn();
+        if (seen === 0) sqlCoverageIssues.push("no-sql:" + op);
+        return result;
+      } finally {
+        off();
+      }
+    };
+    return {
+      ...subject,
+      async withTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+        let sawBegin = false;
+        const off = fixture.sql.onQuery((entry) => {
+          if (entry.connectionId > 0 && TX_OPEN.test(entry.text)) sawBegin = true;
+        });
+        try {
+          const result = await subject.withTransaction(fn);
+          if (!sawBegin) sqlCoverageIssues.push("no-tx-begin");
+          return result;
+        } finally {
+          off();
+        }
+      },
+      codes: {
+        save: (tx, code, payload) => bracketMut("codes.save", () => subject.codes.save(tx, code, payload)),
+        redeem: (tx, q) => bracketMut("codes.redeem", () => subject.codes.redeem(tx, q)),
+      },
+      refresh: {
+        createFamily: (tx, grant) => bracketMut("refresh.createFamily", () => subject.refresh.createFamily(tx, grant)),
+        rotate: (tx, q) => bracketMut("refresh.rotate", () => subject.refresh.rotate(tx, q)),
+        revokeFamily: (tx, familyId) => bracketMut("refresh.revokeFamily", () => subject.refresh.revokeFamily(tx, familyId)),
+        familyStatus: (tx, familyId) => subject.refresh.familyStatus(tx, familyId),
+      },
+      consent: {
+        grant: (tx, key, scopes) => bracketMut("consent.grant", () => subject.consent.grant(tx, key, scopes)),
+        withdraw: (tx, key, scopes) => bracketMut("consent.withdraw", () => subject.consent.withdraw(tx, key, scopes)),
+        read: (tx, key) => subject.consent.read(tx, key),
+      },
+      membership: {
+        invalidate: (tx, key) => bracketMut("membership.invalidate", () => subject.membership.invalidate(tx, key)),
+      },
+      state: {
+        save: (tx, key, payload, ttlSec) => bracketMut("state.save", () => subject.state.save(tx, key, payload, ttlSec)),
+        consume: (tx, key) => bracketMut("state.consume", () => subject.state.consume(tx, key)),
+      },
+      jwks: {
+        ...subject.jwks,
+        create: () => bracketMut("jwks.create", () => subject.jwks.create()),
+        activate: (kid) => bracketMut("jwks.activate", () => subject.jwks.activate(kid)),
+        prune: () => bracketMut("jwks.prune", () => subject.jwks.prune()),
+        rewrap: (opts) => bracketMut("jwks.rewrap", () => subject.jwks.rewrap(opts)),
+      },
+    };
+  };
+
   const run: CaseRun = {
     fixture,
     vectors,
@@ -120,6 +192,19 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
     hostPolicy: fixture.policy,
     identity,
     schema: schemas.main,
+    scratchSchemas: { c9a: schemas.c9a, c9b: schemas.c9b, c9c: schemas.c9c },
+    allSchemas: () => [schemas.main, schemas.c9a, schemas.c9b, schemas.c9c, ...schemas.extra],
+    recordKekVersion(version: string) {
+      if (version && !versionsSeen.includes(version)) versionsSeen.push(version);
+    },
+    recordVerifiedKid(kid: string) {
+      publishedKids.add(kid);
+      verifiedKids.add(kid);
+    },
+    publishedKids,
+    verifiedKids,
+    sqlCoverageIssues,
+    capturedLogs,
     manifest,
     registry,
     errors,
@@ -129,10 +214,11 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
     knownChallenge: vectors.pkce.challenge,
     opened,
     async boot(schema = schemas.main) {
-      const booted = await fixture.boot({ schema, kek: fixture.kek.provider });
+      const booted = await fixture.boot({ schema, kek: "active" });
       if (!booted.ok) throw new Error("boot:" + booted.error.code);
-      opened.push(booted.value);
-      return booted.value;
+      const wrapped = observeSubject(booted.value);
+      opened.push(wrapped);
+      return wrapped;
     },
     async close(subject) {
       const index = opened.indexOf(subject);
@@ -193,7 +279,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
     run,
     locks,
     facts: receiptFacts(fixture, locks, partial),
-    world: { schemas, migrationHead: "", providerId: "", versionsSeen: [] },
+    world: { schemas, migrationHead: "", providerId: "", versionsSeen },
     catalog: "",
   };
 }
@@ -209,6 +295,19 @@ function preflight(fixture: HostFixtureV1, fixtures: { matches: boolean }, locks
   const policy = loadFixtures().policy;
   if (fixture.v !== 1) return { ok: false, detail: "fixture-v" };
   if (!policyIsWellFormed(policy)) return { ok: false, detail: "policy" };
+  const hostPolicyNums = [
+    fixture.policy.accessTokenTtlSeconds,
+    fixture.policy.refreshTtlSeconds,
+    fixture.policy.authCodeTtlSeconds,
+    fixture.policy.jwksPropagationSeconds,
+  ];
+  if (
+    hostPolicyNums.some((n) => !Number.isInteger(n) || n <= 0) ||
+    !Number.isInteger(fixture.policy.verificationSkewSeconds) ||
+    fixture.policy.verificationSkewSeconds < 0
+  ) {
+    return { ok: false, detail: "host-policy" };
+  }
   if (!fixtures.matches) return { ok: false, detail: "fixture-digest" };
   if (!instrumentSqlBranded(fixture.sql)) return { ok: false, detail: "sql-instrument" };
   if (!instrumentKekBranded(fixture.kek.provider)) return { ok: false, detail: "kek-instrument" };
@@ -217,6 +316,24 @@ function preflight(fixture: HostFixtureV1, fixtures: { matches: boolean }, locks
   if (!/^[a-z][a-z0-9_]{0,39}$/.test(fixture.schemaPrefix)) return { ok: false, detail: "schema-prefix" };
   if (fixture.clock.now().toISOString() !== loadFixtures().vectors.epoch) return { ok: false, detail: "clock-epoch" };
   return { ok: true };
+}
+
+/** Verifies the runtime pool can serve `racers + 2` concurrent checked-out clients (§5.1 step 1). */
+async function checkPoolCapacity(fixture: HostFixtureV1, needed: number, timeoutMs: number): Promise<void> {
+  const clients: Array<{ release(): void }> = [];
+  try {
+    await withTimeout(
+      Promise.all(
+        Array.from({ length: needed }, async () => {
+          const client = await fixture.sql.connect();
+          clients.push(client);
+        }),
+      ),
+      timeoutMs,
+    );
+  } finally {
+    for (const client of clients) client.release();
+  }
 }
 
 /** Facts §6 needs about how the run was materialised. */
@@ -324,16 +441,19 @@ async function peersOf(fixture: HostFixtureV1): Promise<ReceiptDraftV1["peers"]>
   }
   const { readFileSync } = await import("node:fs");
   let pgVersion = "";
+  let pgIntegrity = "";
   try {
     const locked = JSON.parse(readFileSync(fixture.packages.lockfilePath, "utf8")) as {
       packages?: Record<string, { version?: string; integrity?: string }>;
     };
     const entry = locked.packages?.["node_modules/" + fixture.packages.driver];
     pgVersion = entry?.version ?? "";
+    pgIntegrity = entry?.integrity ?? "";
   } catch {
     pgVersion = "";
+    pgIntegrity = "";
   }
-  return { node: process.versions.node, pg: { version: pgVersion, integrity: "" }, postgresServer };
+  return { node: process.versions.node, pg: { version: pgVersion, integrity: pgIntegrity }, postgresServer };
 }
 
 export async function runOAuthStoreConformanceV1(
@@ -358,6 +478,7 @@ export async function runOAuthStoreConformanceV1(
 
   if (state.ok) {
     try {
+      await checkPoolCapacity(fixture, fixtures.policy.racers + 2, fixtures.policy.checkTimeoutMs);
       for (const schema of [
         prepared.world.schemas.main,
         prepared.world.schemas.c9a,
@@ -385,13 +506,14 @@ export async function runOAuthStoreConformanceV1(
       const migrated = await fixture.migrate({ schema: prepared.world.schemas.main });
       if (!migrated.ok) throw new Error("migrate:" + migrated.error.code);
       prepared.world.migrationHead = migrated.value.applied.at(-1) ?? "";
-      const booted = await fixture.boot({ schema: prepared.world.schemas.main, kek: fixture.kek.provider });
+      const booted = await fixture.boot({ schema: prepared.world.schemas.main, kek: "active" });
       if (!booted.ok) throw new Error("boot:" + booted.error.code);
       await booted.value.close();
       prepared.catalog = await catalogDigest(fixture.adminSql, prepared.world.schemas.main, prepared.world.schemas.main);
       const kekRef = await fixture.kek.provider.activeKeyRef();
       prepared.world.providerId = kekRef.providerId;
-      prepared.world.versionsSeen = [kekRef.version];
+      run.recordKekVersion(kekRef.version);
+      for (const material of fixture.kek.testMaterial()) registry.add("kek", material);
     } catch (error) {
       state.ok = false;
       state.detail = "setup";
@@ -411,13 +533,14 @@ export async function runOAuthStoreConformanceV1(
     const entry = await runCase(definition, run, fixtures.policy.checkTimeoutMs, note);
     cases.push(entry);
     opts.onStep?.({ id: definition.id, result: entry.result, checks: entry.checks, durationMs: entry.durationMs });
-    for (const line of fixture.logs.drain()) note("log: " + line);
+    for (const line of fixture.logs.drain()) run.capturedLogs.push(line);
   }
   for (const [id, ids] of Object.entries(PENDING) as Array<[StepId, string[]]>) {
+    if (id === "R") continue;
     if (cases.some((entry) => entry.id === (id as CaseReceiptV1["id"]))) continue;
     cases.push(notCovered(id, ids));
   }
-  cases.sort((left, right) => ALL_STEPS.indexOf(left.id as StepId) - ALL_STEPS.indexOf(right.id as StepId));
+  cases.sort((left, right) => CASE_STEP_IDS.indexOf(left.id) - CASE_STEP_IDS.indexOf(right.id));
 
   const draft: ReceiptDraftV1 = {
     suite: {
@@ -473,11 +596,78 @@ export async function runOAuthStoreConformanceV1(
     finishedAt: new Date().toISOString(),
   };
 
-  const sealed = buildReceipt(draft, prepared.facts);
+  const sealed = sealAndRedact(draft, prepared.facts, registry);
+  // §4.1: drop run schemas only when every executed step passed; keep them on failure for diagnosis.
+  const allExecutedPassed =
+    state.ok &&
+    sealed.cases.filter((entry) => selected.has(entry.id)).every((entry) => entry.result === "pass") &&
+    (sealed.routeProbes.status === "N-A" ||
+      !selected.has("R") ||
+      sealed.routeProbes.checks.every((check) => check.result === "pass"));
+  if (allExecutedPassed) {
+    for (const schema of run.allSchemas()) {
+      await fixture.schemas.drop(schema).catch(() => undefined);
+    }
+  }
   const text = JSON.stringify(sealed, null, 2) + "\n";
   if (opts.writeReceiptPath) {
     mkdirSync(dirname(opts.writeReceiptPath), { recursive: true });
     writeFileSync(opts.writeReceiptPath, text);
   }
   return sealed;
+}
+
+/** Sets a string member addressed by a JSON pointer (RFC 6901) to `REDACTED`. */
+function redactPointer(root: unknown, pointer: string): boolean {
+  const segments = pointer
+    .split("/")
+    .slice(1)
+    .map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
+  if (segments.length === 0) return false;
+  let current: unknown = root;
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (current === null || typeof current !== "object") return false;
+    current = (current as Record<string, unknown>)[segments[i]!];
+  }
+  if (current === null || typeof current !== "object") return false;
+  const last = segments.at(-1)!;
+  const container = current as Record<string, unknown>;
+  if (typeof container[last] !== "string" || container[last] === "<redacted>") return false;
+  container[last] = "<redacted>";
+  return true;
+}
+
+/**
+ * §5.1 step 6: builds the receipt, scans its serialised text, redacts every offending string
+ * member and marks `c10.receipt` + `C10` fail (`receipt-redacted`), repeating until clean before
+ * computing the final digest.
+ */
+export function sealAndRedact(draft: ReceiptDraftV1, facts: ReceiptFactsV1, registry: SecretRegistry): ReceiptV1 {
+  const working: ReceiptDraftV1 = structuredClone(draft);
+  const workingFacts: ReceiptFactsV1 = { ...facts };
+  let receipt = buildReceipt(working, workingFacts);
+  const maxPasses = 256;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const hits = registry.scanReceipt(receipt);
+    if (hits.pointers.length === 0) return receipt;
+    let changed = false;
+    for (const pointer of hits.pointers) {
+      if (redactPointer(working, pointer)) changed = true;
+    }
+    const c10 = working.cases.find((entry) => entry.id === "C10");
+    if (c10) {
+      const check = c10.checks.find((item) => item.id === "c10.receipt");
+      if (check) {
+        check.result = "fail";
+        check.code = "secret-found";
+      } else {
+        c10.checks.push({ id: "c10.receipt", result: "fail", code: "secret-found" });
+      }
+      c10.result = "fail";
+    }
+    workingFacts.redacted = true;
+    receipt = buildReceipt(working, workingFacts);
+    if (!changed) break;
+  }
+  return receipt;
 }

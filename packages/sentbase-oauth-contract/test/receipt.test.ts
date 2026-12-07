@@ -1,5 +1,7 @@
 import { buildReceipt, verifyReceiptPairV1, verifyReceiptV1 } from "../src/receipt/index.js";
 import type { ReceiptDraftV1 } from "../src/receipt/index.js";
+import { sealAndRedact } from "../src/conformance/run.js";
+import { SecretRegistry } from "../src/conformance/support/scan.js";
 import { describe, expect, it } from "vitest";
 
 const SHA = "a".repeat(40);
@@ -98,6 +100,30 @@ describe("verifyReceiptV1", () => {
     for (const reason of ["workspace-link", "missing-integrity", "ambiguous-resolution", "unsupported-lockfile"]) {
       expect(receipt.inadmissibleReasons).toContain(reason);
     }
+  });
+
+  it("redacts registered secrets from a draft receipt, marks c10.receipt fail, and seals cleanly", () => {
+    const secret = "sbcanary-SECRETVALUE1234567890ABCDEF";
+    const registry = new SecretRegistry();
+    registry.add("refresh-token", secret);
+    const leaked = draft({
+      cases: draft().cases.map((c) =>
+        c.id === "C10"
+          ? { ...c, checks: [{ id: "c10.receipt", result: "pass" as const }] }
+          : c.id === "C2"
+            ? { ...c, checks: [{ id: "c2.rotate", result: "fail" as const, code: "assertion" as const, ref: "leaked " + secret }] }
+            : c,
+      ),
+    });
+    const sealed = sealAndRedact(leaked, {}, registry);
+    expect(JSON.stringify(sealed)).not.toContain(secret);
+    expect(sealed.admissible).toBe(false);
+    expect(sealed.inadmissibleReasons).toContain("receipt-redacted");
+    const c10 = sealed.cases.find((c) => c.id === "C10")!;
+    expect(c10.result).toBe("fail");
+    expect(c10.checks.find((ch) => ch.id === "c10.receipt")?.result).toBe("fail");
+    expect(sealed.cases.find((c) => c.id === "C2")!.checks[0]!.ref).toBe("<redacted>");
+    expect(verifyReceiptV1(sealed)).toEqual({ ok: true, issues: [] });
   });
 });
 
