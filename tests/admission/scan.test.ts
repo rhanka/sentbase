@@ -128,7 +128,7 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
         '  run)',
         '    case "$*" in',
         `      *"--list-images"*) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\n' ;;`,
-        `      *"--list-artifacts"*) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\n' ;;`,
+        `      *"--list-artifacts"*) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\nbinary k3d ${"d".repeat(64)} https://example.invalid/k3d\\n' ;;`,
         '      *) cat >/dev/null ;;',
         '    esac ;;',
         '  image) printf \'[{"RootFS":{"Layers":[]},"Config":{"Labels":{},"Env":[]}}]\\n\' ;;',
@@ -174,6 +174,7 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
     expect(def.calls.some((line) => line.includes("create ") && line.endsWith("/__inventory_only"))).toBe(true);
     expect(def.calls.some((line) => line.startsWith("run ") && line.includes(" -i ") && line.includes("scan.ts --image-stdin"))).toBe(true);
     expect(def.calls.some((line) => line.includes("scan.ts --artifact") && line.includes("b".repeat(64)))).toBe(true);
+    expect(def.calls.some((line) => line.includes("scan.ts --artifact") && line.includes("d".repeat(64)))).toBe(true);
     expect(def.calls.some((line) => line.startsWith("rmi --force "))).toBe(true);
 
     const kept = runScanSh({ KEEP: "1" });
@@ -182,10 +183,11 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
     expect(kept.calls.some((line) => line.startsWith("rmi "))).toBe(false);
   });
 
-  it("removes the created container via trap even if docker export fails", () => {
+  it("removes the created container and pulled image via trap even if docker export fails", () => {
     const failed = runScanSh({}, { failExport: true });
     expect(failed.exitCode).not.toBe(0);
     expect(failed.calls.some((line) => line === "rm -v stub-cid")).toBe(true);
+    expect(failed.calls.some((line) => line.startsWith("rmi --force ghcr.io/x/y@sha256:"))).toBe(true);
   });
 
   it("runs scan.sh on the host from the Makefile admission-scan target with TOOLCHAIN_IMAGE and exports documented Make variables", () => {
