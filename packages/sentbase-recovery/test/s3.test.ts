@@ -81,12 +81,30 @@ describe("credential roles", () => {
     expect(JSON.stringify(calls[0]!.env)).not.toContain("writer-secret");
   });
 
-  it("passes a session token when the environment holds one", async () => {
+  it("passes an explicitly named sessionToken and ignores the legacy derived suffix", async () => {
     const { calls, execFile } = fake();
-    const withToken = { ...env, SENTBASE_RW_SK_SESSION_TOKEN: "token-value" } as NodeJS.ProcessEnv;
-    const c = new S3Client({ target, role: "writer", env: withToken, execFile });
+    const targetWithToken: TargetConfig = {
+      ...target,
+      credentialsEnv: {
+        ...target.credentialsEnv,
+        writer: { ...target.credentialsEnv.writer, sessionToken: "CUSTOM_STS_TOK" },
+      },
+    };
+    const withToken = { ...env, CUSTOM_STS_TOK: "explicit-token" } as NodeJS.ProcessEnv;
+    const c = new S3Client({ target: targetWithToken, role: "writer", env: withToken, execFile });
     await c.put("geo/v1/x", Buffer.from("abc"));
-    expect(calls[0]!.env.AWS_SESSION_TOKEN).toBe("token-value");
+    expect(calls[0]!.env.AWS_SESSION_TOKEN).toBe("explicit-token");
+
+    // Missing configured sessionToken fails closed.
+    const missingTok = new S3Client({ target: targetWithToken, role: "writer", env, execFile });
+    await expect(missingTok.put("geo/v1/x", Buffer.from("abc"))).rejects.toThrow(/CUSTOM_STS_TOK/);
+
+    // Legacy <secretKey>_SESSION_TOKEN is NOT implicitly read when sessionToken is not configured.
+    const legacyCall = fake();
+    const withLegacy = { ...env, SENTBASE_RW_SK_SESSION_TOKEN: "legacy-token" } as NodeJS.ProcessEnv;
+    const legacyClient = new S3Client({ target, role: "writer", env: withLegacy, execFile: legacyCall.execFile });
+    await legacyClient.put("geo/v1/x", Buffer.from("abc"));
+    expect(legacyCall.calls[0]!.env.AWS_SESSION_TOKEN).toBeUndefined();
   });
 
   it("refuses when the environment lacks the role's variables", async () => {

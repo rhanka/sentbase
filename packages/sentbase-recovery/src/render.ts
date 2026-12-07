@@ -155,6 +155,12 @@ function credentialEnv(config: RecoveryConfig): Container["env"] {
       name: names.secretKey,
       valueFrom: { secretKeyRef: { name: secretName, key: "secretKey" } },
     });
+    if (names.sessionToken) {
+      env.push({
+        name: names.sessionToken,
+        valueFrom: { secretKeyRef: { name: secretName, key: "sessionToken" } },
+      });
+    }
   }
   return env;
 }
