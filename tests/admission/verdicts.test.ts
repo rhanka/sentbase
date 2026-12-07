@@ -202,6 +202,58 @@ describe("dockerfile rules", () => {
   });
 });
 
+// A cross review found three gaps in rule 6: a `RUN` split over a backslash continuation was
+// read as a single line (so `apk` on the second half escaped the scan), `apk --no-cache add` was
+// not matched, and `COPY --from=<stage>` was read as a plain source.
+describe("dockerfile rule 6 boundaries", () => {
+  const OUTPUTS = ["target/x86_64-unknown-linux-musl/release/opendb-node"];
+  const rules = (body: string) => dockerfileReasons(body, { buildOutputs: OUTPUTS });
+  const base = `FROM alpine:3.24@sha256:${"f".repeat(64)}`;
+
+  it("joins a backslash continuation before scanning the instruction", () => {
+    expect(rules([base, "RUN test -f /x && \\", "    apk add --no-cache curl"].join("\n"))).toContain(
+      "dockerfile-live-resolution",
+    );
+    expect(rules([base, "RUN apk add \\", "    --no-cache curl"].join("\n"))).toContain("dockerfile-live-resolution");
+  });
+
+  it("keeps a continuation as one instruction, so the install cannot hide behind ENV", () => {
+    // Joined, ENV carries no command; appended as a separate line, the ENV prefix masks the apk.
+    expect(rules([base, "ENV FOO=1 \\", "  BAR=2 apk add curl"].join("\n"))).not.toContain(
+      "dockerfile-live-resolution",
+    );
+    expect(rules([base, "RUN echo hi \\", "  && apk add curl"].join("\n"))).toContain("dockerfile-live-resolution");
+  });
+
+  it.each([
+    "RUN apk --no-cache add curl",
+    "RUN apk -U --no-cache add curl",
+    "RUN apk --update add curl",
+    "RUN apk --no-cache del curl",
+  ])("flags every mutating apk subcommand in any option order: %s", (line) => {
+    expect(rules([base, line].join("\n"))).toContain("dockerfile-live-resolution");
+  });
+
+  it("accepts a read-only apk query in any option order", () => {
+    expect(rules([base, "RUN apk --no-cache info -v | grep x", "USER opendb"].join("\n"))).toEqual([]);
+  });
+
+  it("anchors the base digest: a short or upper-case sha256 is not a pin", () => {
+    for (const reference of ["alpine:3.24@sha256:ff", `alpine@sha512:${"f".repeat(64)}`, `alpine@sha256:${"F".repeat(64)}`]) {
+      expect(rules([`FROM ${reference}`].join("\n"))).toContain("unpinned-base");
+    }
+  });
+
+  it("accepts a platform flag and a named stage, and flags a digest in a comment", () => {
+    expect(rules([`FROM --platform=linux/amd64 ${base.slice(5)}`, "USER opendb"].join("\n"))).toEqual([]);
+    // A stage alias is not a base image: it carries no digest, so it is unpinned.
+    expect(rules([base, "FROM builder AS second"].join("\n"))).toContain("unpinned-base");
+    expect(rules([`# FROM scratch@sha256:${"f".repeat(64)}`, "FROM alpine:3.24"].join("\n"))).toContain(
+      "unpinned-base",
+    );
+  });
+});
+
 describe("UTC day arithmetic", () => {
   it("converts an offseated instant to its UTC calendar day", () => {
     // 2026-12-07T23:30-05:00 is 2026-12-08T04:30Z: the UTC day is the 8th.
