@@ -38,6 +38,7 @@ import { caseC1 } from "./cases/c01-code.js";
 import { caseC2 } from "./cases/c02-refresh.js";
 import { caseC3 } from "./cases/c03-consent.js";
 import { caseC4 } from "./cases/c04-membership.js";
+import { caseC5 } from "./cases/c05-jwks.js";
 import { caseC7 } from "./cases/c07-state.js";
 import { caseC8 } from "./cases/c08-transactions.js";
 
@@ -61,14 +62,13 @@ export const SUITE_NAME = "@sentropic/sentbase-oauth-contract";
 
 /** Every case the suite owns, in the order of §5.1. */
 export function allCases(): CaseDefinition[] {
-  return [caseC1, caseC2, caseC3, caseC4, caseC7, caseC8];
+  return [caseC1, caseC2, caseC3, caseC4, caseC5, caseC7, caseC8];
 }
 
 const ALL_STEPS: StepId[] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "R", "C10"];
 
 /** Check ids of the steps this build has not authored yet, so they are reported `not-covered`. */
 const PENDING: Partial<Record<StepId, string[]>> = {
-  C5: ["c5.publish-before-use", "c5.activate", "c5.keep-old", "c5.at-rest", "c5.aad"],
   C6: [
     "c6.refuse-startup",
     "c6.rewrap-online",
@@ -87,7 +87,7 @@ interface Prepared {
   facts: ReceiptFactsV1;
   locks: LockfileReportV1;
   world: {
-    schemas: { main: string; c9a: string; c9b: string; c9c: string };
+    schemas: { main: string; c9a: string; c9b: string; c9c: string; extra: string[] };
     migrationHead: string;
     providerId: string;
     versionsSeen: string[];
@@ -106,6 +106,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
     c9a: `${fixture.schemaPrefix}_${runIdValue}_c9a`,
     c9b: `${fixture.schemaPrefix}_${runIdValue}_c9b`,
     c9c: `${fixture.schemaPrefix}_${runIdValue}_c9c`,
+    extra: [] as string[],
   };
   const identity: CaseRun["identity"] = { runId: runIdValue, tenants: {}, workspaces: {}, principals: {}, clients: {} };
   const opened: OAuthStoresSubjectV1[] = [];
@@ -175,6 +176,16 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
       };
     },
     json: (value) => value as never,
+    async isolate(label: string): Promise<string> {
+      const name = `${schemas.main}_${label}`;
+      if (!schemas.extra.includes(name)) {
+        schemas.extra.push(name);
+        await fixture.schemas.create(name);
+        const migrated = await fixture.migrate({ schema: name });
+        if (!migrated.ok) throw new Error("isolate:" + migrated.error.code);
+      }
+      return name;
+    },
   };
   const locks = safeLockfile(fixture);
   const partial = false;
@@ -347,7 +358,14 @@ export async function runOAuthStoreConformanceV1(
 
   if (state.ok) {
     try {
-      for (const schema of Object.values(prepared.world.schemas)) await fixture.schemas.create(schema);
+      for (const schema of [
+        prepared.world.schemas.main,
+        prepared.world.schemas.c9a,
+        prepared.world.schemas.c9b,
+        prepared.world.schemas.c9c,
+      ]) {
+        await fixture.schemas.create(schema);
+      }
       const provisioned = await fixture.world.provision({
         runId: run.identity.runId,
         tenants: fixtures.vectors.world.tenants,
@@ -422,7 +440,13 @@ export async function runOAuthStoreConformanceV1(
       licenceVerdictRef: fixture.provenance.licenceVerdictRef,
     },
     schema: {
-      names: Object.values(prepared.world.schemas),
+      names: [
+        prepared.world.schemas.main,
+        prepared.world.schemas.c9a,
+        prepared.world.schemas.c9b,
+        prepared.world.schemas.c9c,
+        ...prepared.world.schemas.extra,
+      ],
       migrationHead: prepared.world.migrationHead,
       catalogDigest: prepared.catalog,
     },

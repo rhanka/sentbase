@@ -26,7 +26,14 @@ export interface ModelSubjectOptions {
   schema: string;
   kek: InstrumentedKekProviderV1;
   now: () => Date;
-  policy: { refreshTtlSeconds: number; jwksPropagationSeconds: number };
+  policy: {
+    refreshTtlSeconds: number;
+    jwksPropagationSeconds: number;
+    accessTokenTtlSeconds: number;
+    verificationSkewSeconds: number;
+  };
+  /** Whether the wired KEK harness still serves a version; omitted for a KEK that never refuses. */
+  kekAvailable?: (ref: { providerId: string; keyId: string; version: string }) => Promise<boolean>;
   logs?: string[];
 }
 
@@ -84,6 +91,9 @@ export function modelSubject(options: ModelSubjectOptions): ModelSubject {
     now,
     kek: options.kek,
     jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
+    accessTokenTtlSeconds: options.policy.accessTokenTtlSeconds,
+    verificationSkewSeconds: options.policy.verificationSkewSeconds,
+    ...(options.kekAvailable === undefined ? {} : { kekAvailable: options.kekAvailable }),
     ...(options.logs === undefined ? {} : { logs: options.logs }),
   });
 

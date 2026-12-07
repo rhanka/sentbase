@@ -23,6 +23,8 @@ export interface ModelKek extends KekHarness {
   variant(name: "active" | "missing" | "empty" | "known-fallback"): InstrumentedKekProviderV1 | null;
   /** The material of the active version, as `testMaterial()` reports it. */
   activeMaterial(): Uint8Array;
+  /** False once `retire()` was called for `ref`: the provider would refuse it (`c6`). */
+  serves(ref: KekRef): boolean;
 }
 
 /** A version string the fixture can predict: `v1`, `v2`, … */
@@ -136,6 +138,10 @@ export function modelKek(): ModelKek {
     activeMaterial(): Uint8Array {
       const version = find(live);
       return new Uint8Array(version?.material ?? new Uint8Array());
+    },
+    serves(ref: KekRef): boolean {
+      const version = find(ref);
+      return version !== undefined && !version.retired;
     },
     variant(name) {
       if (name === "active") return instrumented;

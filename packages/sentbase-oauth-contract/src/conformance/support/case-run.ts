@@ -32,6 +32,12 @@ export interface CaseRun {
   readonly identity: Identity;
   /** The main schema of this run. */
   readonly schema: string;
+  /**
+   * A migrated schema of its own, for a check whose subject is schema-global state (the signing
+   * key set) and would otherwise inherit what an earlier check left behind. Names are derived from
+   * the main schema, so `schemas.drop` can remove them and a receipt can name them.
+   */
+  isolate(label: string): Promise<string>;
   readonly manifest: ReturnType<HostFixtureV1["manifest"]>;
   readonly registry: SecretRegistry;
   /** Everything `c10.errors` will scan: refusals and rejections, rendered. */
