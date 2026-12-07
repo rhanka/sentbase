@@ -9,7 +9,10 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { runCheck } from "../src/conformance/support/check-context.js";
 import { runRace } from "../src/conformance/support/race.js";
+import type { CaseRun } from "../src/conformance/support/case-run.js";
+import type { OAuthStoresSubjectV1 } from "../src/ports/index.js";
 
 /** Counts how many racers were in flight at the same time. */
 function concurrency(): { enter: () => void; leave: () => void; peak: () => number } {
@@ -85,5 +88,29 @@ describe("runRace", () => {
       [2, 2],
       [3, 3],
     ]);
+  });
+
+  it("closes subjects opened by a timed-out check before returning", async () => {
+    let closed = 0;
+    const stubSubject = {
+      async close() {
+        closed++;
+      },
+    } as unknown as OAuthStoresSubjectV1;
+    const run = { opened: [], errors: [] } as unknown as CaseRun;
+    const outcome = await runCheck(
+      run,
+      {
+        id: "c1.hang",
+        async run(r) {
+          r.opened.push(stubSubject);
+          await new Promise(() => undefined);
+        },
+      },
+      25,
+    );
+    expect(outcome.receipt).toEqual({ id: "c1.hang", result: "fail", code: "timeout" });
+    expect(closed).toBe(1);
+    expect(run.opened).toHaveLength(0);
   });
 });
