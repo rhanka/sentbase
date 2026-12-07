@@ -106,6 +106,13 @@ describe("doctor", () => {
     const report = doctor(doctorInput({ tablespaces: 0 }));
     expect(report.findings.map((f) => f.check)).not.toContain("tablespaces");
   });
+
+  it("refuses a recovering standby and a replicationRole without REPLICATION", () => {
+    const report = doctor(doctorInput({ inRecovery: true, replicationRoleOk: false }));
+    expect(report.exitCode).toBe(3);
+    expect(report.findings.find((f) => f.check === "recovery-state")?.level).toBe(3);
+    expect(report.findings.find((f) => f.check === "replication-role")?.level).toBe(3);
+  });
 });
 
 describe("prune", () => {

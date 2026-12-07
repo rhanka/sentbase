@@ -27,7 +27,13 @@ import {
 } from "./exec.js";
 import { assertFenceEmpty, fenceEntryName, fenceKeyFor, parseFence } from "./fence.js";
 import { keygen } from "./keygen.js";
-import { dataChecksums, probeExecUser, readLiveDatabase, tablespaceCount } from "./live.js";
+import {
+  dataChecksums,
+  hasReplicationAttribute,
+  probeExecUser,
+  readLiveDatabase,
+  tablespaceCount,
+} from "./live.js";
 import { planPrune, pruneCandidates, type PruneRecordEntry } from "./prune.js";
 import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
 import { renderAll } from "./render.js";
@@ -39,6 +45,7 @@ import { ExecTransport } from "./transport.js";
 import {
   fenceKey,
   objectPrefix,
+  parseHeartbeat,
   verifyTarget,
   walKey,
   worstLevel,
@@ -144,6 +151,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     let tablespaces = 0;
     let checksums = false;
     let spoolFreeBytes = 0;
+    let inRecovery = false;
+    let replicationRoleOk = false;
     const canDrop =
       config.source.transport === "docker" ||
       probe.uid === (probe.postgresUid ?? 70) ||
@@ -152,8 +161,10 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       transport.setPrivilegePrefix(probe);
       const live = await readLiveDatabase(transport, config.source.role);
       walSegmentSize = live.walSegmentSize;
+      inRecovery = live.inRecovery;
       tablespaces = await tablespaceCount(transport, config.source.role);
       checksums = await dataChecksums(transport, config.source.role);
+      replicationRoleOk = await hasReplicationAttribute(transport, config.source.replicationRole);
       const df = await transport.run(["df", "-Pk", config.source.spool]);
       spoolFreeBytes = df.code === 0 ? parseDfAvailableBytes(df.stdout) : 0;
     }
@@ -175,6 +186,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       failureDomainOk: config.targets.some(
         (target) => target.required && target.failureDomain !== config.source.failureDomain,
       ),
+      inRecovery,
+      replicationRoleOk: canDrop ? replicationRoleOk : undefined,
     });
 
     const findings: DoctorFinding[] = [...baseReport.findings];
@@ -214,6 +227,9 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const transport = makeTransport(config);
     transport.setPrivilegePrefix(probe);
     const live = await readLiveDatabase(transport, config.source.role);
+    if (live.inRecovery) {
+      throw new Error("refusing init: database is in recovery (standby), not a primary");
+    }
     const prefix = objectPrefix(config.tenant, config.cluster);
     const fenceDir = fenceKeyFor(prefix);
     const entryKey = `${fenceDir}${fenceEntryName(live.systemIdentifier, live.timeline)}`;
@@ -305,12 +321,14 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       const objects = s3Entries.map(toListEntry);
 
       let heartbeat: Heartbeat | null = null;
+      let heartbeatError: string | null = null;
       const beatKey = heartbeatKey(prefix);
       if (objects.some((entry) => entry.name === beatKey)) {
         try {
-          heartbeat = JSON.parse((await reader.get(beatKey)).toString("utf8")) as Heartbeat;
-        } catch {
+          heartbeat = parseHeartbeat(JSON.parse((await reader.get(beatKey)).toString("utf8")));
+        } catch (error) {
           heartbeat = null;
+          heartbeatError = error instanceof Error ? error.message : String(error);
         }
       }
 
@@ -370,7 +388,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       const systemIdentifier = parsedFence?.systemIdentifier ?? "<missing>";
 
       const report = verifyTarget({
-        target: { name: target.name, required: target.required, objects, heartbeat },
+        target: { name: target.name, required: target.required, objects, heartbeat, heartbeatError },
         tenant: config.tenant,
         cluster: config.cluster,
         systemIdentifier,
