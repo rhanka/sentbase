@@ -173,7 +173,7 @@ lab-recovery-prove: npm-ci ## Run the recovery scenario suite and write one rece
 
 .PHONY: lab-recovery-drill
 lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_GB=n (default 1)
-	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/drill.ts --size-gb ${SIZE_GB:-1}
+	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
 .PHONY: check
 check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-ci scope-check ## Full check pipeline
