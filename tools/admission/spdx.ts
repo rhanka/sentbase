@@ -243,7 +243,7 @@ export function reasonClassFor(
 
 // A leaf is known when it is an allow-listed SPDX id, a policy family, or any other id of the SPDX
 // licence list. `LicenseRef-*` and ids outside that list are by construction unasserted here.
-function knownId(id: string, policy: Partial<LicencePolicy>): boolean {
+function knownId(id: string, policy: Partial<LicencePolicy> & { allow: string[] }): boolean {
   const upper = id.toUpperCase();
   if (policy.allow.some((entry) => entry.toUpperCase() === upper)) return true;
   const families = [
