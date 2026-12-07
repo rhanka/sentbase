@@ -5,7 +5,14 @@ import {
   ruleReasons,
   type CheckReport,
 } from "../../tools/admission/check.js";
-import { evaluateSubjects, renderVerdicts, type Policy, type Row, type Subject } from "../../tools/admission/verdicts.js";
+import {
+  evaluateSubjects,
+  renderReport,
+  renderVerdicts,
+  type Policy,
+  type Row,
+  type Subject,
+} from "../../tools/admission/verdicts.js";
 
 const POLICY: Policy = {
   allow: ["MIT", "Apache-2.0", "ISC"],
@@ -76,7 +83,8 @@ function fixture(options: {
 
     subjects: subjects.map((item, index): Subject => ({ ...item, reasons: rows[index]!.reasons })),
     verdictsText: verdicts,
-    reportText: "",
+    // The report is part of the register: a missing one is drift (P0-1).
+    reportText: renderReport(rows),
     evidence,
     artifacts: new Map<string, unknown>(),
     decisions: [],
@@ -102,6 +110,23 @@ describe("drift and gate", () => {
     const report = checkRegister(fixture({ overwriteVerdicts: edited }));
     expect(report.exitCode).toBe(2);
     expect(report.drift.join(" ")).toContain("verdicts.json");
+  });
+
+  it("exits 2 on a missing or hand-edited REPORT.md", () => {
+    for (const reportText of ["", "tampered\n"]) {
+      const input = fixture();
+      input.reportText = reportText;
+      const report = checkRegister(input);
+      expect(report.exitCode).toBe(2);
+      expect(report.drift.join(" ")).toContain("REPORT.md");
+    }
+  });
+
+  it("keeps REPORT.md byte-reproducible across two UTC days", () => {
+    // The report carries no generation day, so a check at a later midnight is not drift.
+    const rows = evaluateSubjects([conforming, blockedSubject], POLICY, [], nowDay);
+    expect(renderReport(rows)).toBe(renderReport(rows));
+    expect(renderReport(rows)).not.toMatch(/UTC day|\d{4}-\d{2}-\d{2}/);
   });
 
   it("exits 2 when a pin has no evidence", () => {
@@ -147,7 +172,9 @@ describe("drift and gate", () => {
     const input = fixture();
     input.subjects = [subject({ evidence: { ...conforming.evidence, ledger: "not-admitted" } }), blockedSubject];
     input.referenceBlocked = [];
-    input.verdictsText = renderVerdicts(POLICY, evaluateSubjects(input.subjects, POLICY, [], nowDay));
+    const rows = evaluateSubjects(input.subjects, POLICY, [], nowDay);
+    input.verdictsText = renderVerdicts(POLICY, rows);
+    input.reportText = renderReport(rows);
     const report = checkRegister(input);
     expect(report.exitCode).toBe(1);
     expect(report.failures.join(" ")).toContain("ledger-not-admitted");
@@ -157,7 +184,9 @@ describe("drift and gate", () => {
     const input = fixture({ dropEvidence: true });
     input.subjects = [subject({ evidence: { ...conforming.evidence, ledger: "not-admitted" } })];
     input.referenceBlocked = [];
-    input.verdictsText = renderVerdicts(POLICY, evaluateSubjects(input.subjects, POLICY, [], nowDay));
+    const rows = evaluateSubjects(input.subjects, POLICY, [], nowDay);
+    input.verdictsText = renderVerdicts(POLICY, rows);
+    input.reportText = renderReport(rows);
     const report = checkRegister(input);
     expect(report.exitCode).toBe(2);
     expect(report.failures.length).toBeGreaterThan(0);

@@ -7,13 +7,12 @@ import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, listDir, readJson, sha256, stableJson, writeStable } from "./common.js";
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
+import { buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
   evaluateSubjects,
-  imageSubjects,
   ledgerPins,
   renderReport,
   renderVerdicts,
-  subjectReasons,
   todayUtcDay,
   type Evidence,
   type Policy,
@@ -124,8 +123,9 @@ export function checkRegister(input: CheckInput): CheckReport {
   const rows = evaluateSubjects(input.subjects, input.policy, input.decisions as never, input.nowDay);
   const expectedVerdicts = renderVerdicts(input.policy, rows);
   if (!jsonEquals(JSON.parse(expectedVerdicts), JSON.parse(input.verdictsText))) drift.push("verdicts.json is stale or hand-edited");
-  const expectedReport = renderReport(rows, input.nowDay);
-  if (input.reportText !== "" && input.reportText !== expectedReport) drift.push("REPORT.md is stale or hand-edited");
+  const expectedReport = renderReport(rows);
+  // The report is part of the register: absent is as wrong as stale, never silently exempt.
+  if (input.reportText !== expectedReport) drift.push("REPORT.md is stale, hand-edited or missing");
 
   // 3. every pin has evidence, every evidence file has a pin.
   const pinned = new Set<string>();
@@ -223,11 +223,9 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   }
   const versions = readJson<Parameters<typeof ledgerPins>[0]>(join(root, "tools/cnpg-lab/versions.json"));
   const pins = ledgerPins(versions);
-  const subjects = imageSubjects(pins, evidence);
+  // The same subject list `make admission-verdicts` writes: one builder for both halves.
+  const subjects = buildRegisterSubjects(root, policy);
   const candidates = readJson<Candidate[]>(join(admission, "components.json"));
-  for (const candidate of candidates) {
-    subjects.push({ kind: "component", ref: candidate.id, digest: null, scope: "candidate" });
-  }
 
   const decisions: unknown[] = [];
   const decisionsDir = join(admission, "decisions");
@@ -241,17 +239,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     }
   }
 
-  // The forbidden-digest set feeds rule 5; recompute it here so the rows match the verdicts tool.
-  const forbidden = new Set<string>();
-  for (const pin of pins) {
-    const operand = policy.operands.find((entry) => entry.repository === pin.repository);
-    if (operand && operand.forbiddenTagPatterns.some((pattern) => new RegExp(pattern).test(pin.tag))) forbidden.add(pin.digest);
-  }
-  const withReasons = subjects.map((subject) =>
-    subject.kind === "component"
-      ? { ...subject, reasons: subjectReasons(subject, policy) }
-      : { ...subject, reasons: subjectReasons(subject, policy, { forbiddenDigests: forbidden }) },
-  );
+  const withReasons = subjects;
 
   const npmText = readFileSync(join(admission, "sbom/npm.cdx.json"), "utf8");
   const cargoText = readFileSync(join(admission, "sbom/cargo.cdx.json"), "utf8");
@@ -281,11 +269,19 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   const rows = evaluateSubjects(withReasons, policy, decisions as never, nowDay);
   let status: Record<string, unknown> | null = null;
   if (report.exitCode === EXIT_OK) {
+    // The receipt refuses a lapsed exception, so the earliest expiry is computed here, not left null.
+    const expiries = new Map<string, string | null>();
+    for (const row of rows) {
+      expiries.set(
+        row.ref,
+        nearestCoveringDecision(decisions as never, row.ref, row.reasons, nowDay, policy, row.digest),
+      );
+    }
     status = {
       sourceSha: process.env.GITHUB_SHA ?? null,
       policySha256: sha256(stableJson(policy)),
       verdictsSha256: sha256(expectedVerdictsText(policy, rows)),
-      ourImage: ourImage(rows),
+      ourImage: ourImage(rows, expiries),
       gate: "pass",
     };
   }
@@ -296,9 +292,15 @@ function expectedVerdictsText(policy: Policy, rows: Row[]): string {
   return renderVerdicts(policy, rows);
 }
 
-function ourImage(rows: Row[]): { verdict: string; earliestExpiry: string | null } {
+/**
+ * The receipt's view of our own image: its Dockerfile row and the earliest expiry of the decisions
+ * that keep it admissible. A subject that is not in the register is reported as `blocked`, never
+ * admitted by default.
+ */
+export function ourImage(rows: Row[], decisionExpiries: Map<string, string | null>): { verdict: string; earliestExpiry: string | null } {
   const row = rows.find((item) => item.ref === "Dockerfile.alpine");
-  return { verdict: row?.verdict ?? "blocked", earliestExpiry: null };
+  if (!row) return { verdict: "blocked", earliestExpiry: null };
+  return { verdict: row.verdict, earliestExpiry: decisionExpiries.get(row.ref) ?? null };
 }
 
 function main(): number {
