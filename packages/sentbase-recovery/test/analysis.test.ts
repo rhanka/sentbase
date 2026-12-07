@@ -82,8 +82,11 @@ describe("spool name filter", () => {
     expect(classifySpoolName("000000010000000000000003.00000028.backup")).toBe("backup");
   });
 
-  it("ignores the temporary files the archive_command writes", () => {
+  it("ignores the temporary files the archive_command writes for segments, history, and backup labels", () => {
     expect(classifySpoolName(".000000010000000000000001.tmp")).toBe("ignored");
+    expect(classifySpoolName(".00000002.history.tmp")).toBe("ignored");
+    expect(classifySpoolName(".000000010000000000000003.00000028.backup.tmp")).toBe("ignored");
+    expect(classifySpoolName(".notes.txt.tmp")).toBe("unknown");
   });
 
   it("reports anything else so the caller can warn and leave it", () => {

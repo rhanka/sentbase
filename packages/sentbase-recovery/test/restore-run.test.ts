@@ -103,12 +103,10 @@ describe("loadBase", () => {
 describe("stageWal", () => {
   it("stages the window in order and the timeline history", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("hist"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("hist")),
     };
     for (const index of [0, 1, 2, 3]) objects[segment(index)] = sealed(segment(index), Buffer.alloc(16, index));
     const staged = await stageWal({
@@ -134,12 +132,10 @@ describe("stageWal", () => {
 
   it("refuses when a segment of the base window is missing", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("hist"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("hist")),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
       [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
@@ -159,12 +155,10 @@ describe("stageWal", () => {
 
   it("stages the base window even when LastModified lags the target time", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("1\t0/3000000\tno recovery target specified\n"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("1\t0/3000000\tno recovery target specified\n")),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
@@ -172,7 +166,10 @@ describe("stageWal", () => {
     };
     const source = {
       get: async (key: string) => objects[key]!,
-      ls: async () => Object.keys(objects).map((key) => ({ key, size: 1, lastModified: "2030-01-01T00:00:00Z" })),
+      ls: async (p: string) =>
+        Object.keys(objects)
+          .filter((key) => key.startsWith(p))
+          .map((key) => ({ key, size: 1, lastModified: "2030-01-01T00:00:00Z" })),
     };
     const staged = await stageWal({
       source,
@@ -191,8 +188,8 @@ describe("stageWal", () => {
     await expect(
       stageWal({
         source: sourceOf({
-          [`${prefix}wal/00000002/00000002.history.zst.sbenc`]: sealed(
-            `${prefix}wal/00000002/00000002.history.zst.sbenc`,
+          [`${prefix}wal/00000002.history.zst.sbenc`]: sealed(
+            `${prefix}wal/00000002.history.zst.sbenc`,
             Buffer.from("hist"),
           ),
           [foreign]: sealed(foreign, Buffer.alloc(16)),
@@ -209,13 +206,11 @@ describe("stageWal", () => {
 
   it("ignores a segment nested under a sub-path of the timeline directory", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const nested = `${walPrefix}sub/000000020000000000000009.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("hist"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("hist")),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
@@ -258,12 +253,10 @@ describe("stageWal", () => {
 
   it("refuses a gap after stopSeg (stopSeg + 1 missing while stopSeg + 2 exists) before fetching bodies", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("hist"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("hist")),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
@@ -296,12 +289,10 @@ describe("stageWal", () => {
 
   it("refuses a decrypted WAL segment whose length does not equal walSegmentSize", async () => {
     const walPrefix = `${prefix}wal/00000002/`;
+    const histKey = `${prefix}wal/00000002.history.zst.sbenc`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
-        `${walPrefix}00000002.history.zst.sbenc`,
-        Buffer.from("hist"),
-      ),
+      [histKey]: sealed(histKey, Buffer.from("hist")),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(12)), // wrong length!
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),

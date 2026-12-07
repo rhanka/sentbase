@@ -3,8 +3,10 @@ import { formatSegment } from "../src/analysis.js";
 import { assertFenceEmpty, fenceEntryName, fenceKeyFor, parseFence, prefixFor, verifyFence } from "../src/fence.js";
 
 describe("prefix", () => {
-  it("nests the tenant, cluster and format version under the bucket", () => {
+  it("nests the tenant, cluster and format version under the bucket and rejects invalid slugs", () => {
     expect(prefixFor("geo", "geo-prod")).toBe("geo/geo-prod/v1/");
+    expect(() => prefixFor("../other", "geo-prod")).toThrow(/invalid tenant slug/);
+    expect(() => prefixFor("geo", "bad/cluster")).toThrow(/invalid cluster slug/);
   });
 
   it("builds the fence key with a trailing slash so a listing returns the entries", () => {

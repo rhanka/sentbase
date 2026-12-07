@@ -38,7 +38,17 @@ export interface RecoveryPins {
   versitygw: { image: string; tag: string; license: string; admission: string };
 }
 
-const ALLOWED_LICENCES = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0", "PostgreSQL", "Zlib"];
+const ALLOWED_LICENCES = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "CC0-1.0",
+  "PostgreSQL",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+];
 const ASSET_URL = /^https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9-]+\/releases\/download\/[^\s]+$/;
 
 export function validateRecoveryPins(pins: RecoveryPins): RecoveryPins {
@@ -53,8 +63,11 @@ export function validateRecoveryPins(pins: RecoveryPins): RecoveryPins {
     if (!ALLOWED_LICENCES.includes(asset.license)) {
       throw new Error(`${name} licence ${asset.license} is outside the D-A policy`);
     }
-    if (asset.admission !== "lab-only") throw new Error(`${name} must be admitted as lab-only`);
   }
+  if (pins.s5cmd.admission !== "pending-lot-0.2-closure") {
+    throw new Error("s5cmd admission must remain pending-lot-0.2-closure until lot 0.2 closes D-A");
+  }
+  if (pins.versitygw.admission !== "lab-only") throw new Error("versitygw must be admitted as lab-only");
   return pins;
 }
 
