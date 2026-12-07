@@ -52,17 +52,83 @@ export function writeEvidenceFile(digest: string, kind: "images" | "artifacts", 
   return path;
 }
 
+interface InspectImage {
+  RootFS?: { Layers?: string[] };
+  Config?: { Labels?: Record<string, string>; Env?: string[] };
+}
+
+/** Parses `docker image inspect` output in either array (`[...]`) or object (`{...}`) form. */
+function parseInspect(inspectJson: string): InspectImage {
+  const parsed: unknown = JSON.parse(inspectJson);
+  const image = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!image || typeof image !== "object") {
+    throw new Error("docker image inspect returned no image object");
+  }
+  return image as InspectImage;
+}
+
+/**
+ * Resolves the `linux/amd64` platform manifest digest from `docker buildx imagetools inspect --raw`.
+ * Single-arch manifests or empty input fall back to `pinnedDigest`.
+ */
+export function resolvePlatformManifestDigest(indexJson: string, pinnedDigest: string): string {
+  if (!indexJson.trim()) return pinnedDigest;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(indexJson);
+  } catch {
+    return pinnedDigest;
+  }
+  if (!parsed || typeof parsed !== "object") return pinnedDigest;
+  const manifests = (parsed as { manifests?: unknown }).manifests;
+  if (!Array.isArray(manifests)) return pinnedDigest;
+  for (const item of manifests) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as {
+      digest?: unknown;
+      platform?: { os?: unknown; architecture?: unknown };
+      annotations?: Record<string, unknown>;
+    };
+    if (entry.annotations?.["vnd.docker.reference.type"] === "attestation-manifest") continue;
+    if (
+      entry.platform?.os === "linux" &&
+      entry.platform?.architecture === "amd64" &&
+      typeof entry.digest === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(entry.digest)
+    ) {
+      return entry.digest;
+    }
+  }
+  return pinnedDigest;
+}
+
+/** Verifies downloaded artifact bytes against the pinned sha256 and builds the artifact evidence. */
+export function scanArtifact(
+  bytes: Buffer,
+  options: { url: string; kind: "k8s-manifest" | "binary"; expectedSha256: string },
+) {
+  const expected = hexOf(options.expectedSha256);
+  const actual = sha256(bytes);
+  if (actual !== expected) {
+    throw new Error(`artifact sha256 mismatch for ${options.url}: expected ${expected}, got ${actual}`);
+  }
+  return {
+    sha256: actual,
+    urls: [options.url],
+    byteLength: bytes.length,
+    kind: options.kind,
+    referencedImages: options.kind === "k8s-manifest" ? loadManifestImages(bytes.toString("utf8")) : [],
+    scanner: { version: 1 },
+  };
+}
+
 /** Evidence for one pulled digest, from the `docker inspect` JSON and the flattened export. */
 export async function scanImage(
   inspectJson: string,
   exportStream: Readable,
-  options: { policy: Policy; digest: string; platformManifestDigest?: string },
+  options: { policy: Policy; digest: string; platformManifestDigest?: string; indexJson?: string },
 ) {
-  const inspect = JSON.parse(inspectJson) as {
-    RootFS?: { Layers?: string[] };
-    Config?: { Labels?: Record<string, string>; Env?: string[] };
-  }[];
-  const image = inspect[0] ?? {};
+  const image = parseInspect(inspectJson);
   const labels = image.Config?.Labels ?? {};
   const env = Object.fromEntries(
     (image.Config?.Env ?? []).map((entry) => {
@@ -81,9 +147,11 @@ export async function scanImage(
     inventoryBinaries: union(operands.flatMap((operand) => operand.inventoryBinaries ?? [])),
     commonLicenceFamilies: options.policy.commonLicenceFamilies ?? {},
   });
+  const platformManifestDigest =
+    options.platformManifestDigest ?? resolvePlatformManifestDigest(options.indexJson ?? "", options.digest);
   return inventoryEvidence(inventory, {
     pinnedDigest: options.digest,
-    platformManifestDigest: options.platformManifestDigest ?? options.digest,
+    platformManifestDigest,
     diffIds: image.RootFS?.Layers ?? [],
     labels,
     env,
@@ -99,36 +167,43 @@ async function main(): Promise<number> {
   const [mode, ...rest] = process.argv.slice(2);
   const policy = readJson<Policy>(join(ADMISSION, "policy.json"));
   if (mode === "--image-stdin") {
-    const [digest, inspectFile] = rest;
+    const [digest, inspectFile, ...extra] = rest;
     if (!digest || !inspectFile) {
-      process.stderr.write("usage: scan.ts --image-stdin <digest> <inspect.json>\n");
+      process.stderr.write("usage: scan.ts --image-stdin <digest> <inspect.json> [--index <index.json>]\n");
       return 3;
     }
-    const evidence = await scanImage(readFileSync(inspectFile, "utf8"), process.stdin, { policy, digest });
+    const indexFlag = extra.indexOf("--index");
+    const indexFile = indexFlag >= 0 ? extra[indexFlag + 1] : undefined;
+    const indexJson = indexFile && existsSync(indexFile) ? readFileSync(indexFile, "utf8") : "";
+    const evidence = await scanImage(readFileSync(inspectFile, "utf8"), process.stdin, {
+      policy,
+      digest,
+      indexJson,
+    });
     writeEvidenceFile(digest, "images", evidence);
     process.stdout.write(`evidence/images/${hexOf(digest)}.json\n`);
     return 0;
   }
   if (mode === "--artifact") {
-    const [url, kind, file] = rest;
-    if (!url || !kind || !file) {
-      process.stderr.write("usage: scan.ts --artifact <url> <k8s-manifest|binary> <file>\n");
+    const [url, kind, expectedSha, file] = rest;
+    if (!url || (kind !== "k8s-manifest" && kind !== "binary") || !expectedSha || !file) {
+      process.stderr.write("usage: scan.ts --artifact <url> <k8s-manifest|binary> <expected-sha256> <file>\n");
       return 3;
     }
     const bytes = readFileSync(file);
-    const digest = sha256(bytes);
-    writeEvidenceFile(digest, "artifacts", {
-      sha256: digest,
-      urls: [url],
-      byteLength: bytes.length,
-      kind,
-      referencedImages: kind === "k8s-manifest" ? loadManifestImages(bytes.toString("utf8")) : [],
-      scanner: { version: 1 },
-    });
-    process.stdout.write(`evidence/artifacts/${digest}.json\n`);
-    return 0;
+    try {
+      const artifact = scanArtifact(bytes, { url, kind, expectedSha256: expectedSha });
+      writeEvidenceFile(artifact.sha256, "artifacts", artifact);
+      process.stdout.write(`evidence/artifacts/${artifact.sha256}.json\n`);
+      return 0;
+    } catch (error) {
+      process.stderr.write(`${(error as Error).message}\n`);
+      return 1;
+    }
   }
-  process.stderr.write("usage: scan.ts --image-stdin <digest> <inspect.json> | --artifact <url> <kind> <file>\n");
+  process.stderr.write(
+    "usage: scan.ts --image-stdin <digest> <inspect.json> [--index <index.json>] | --artifact <url> <kind> <expected-sha256> <file>\n",
+  );
   return 3;
 }
 

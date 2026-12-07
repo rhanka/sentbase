@@ -156,8 +156,7 @@ sbom-licence-overlay: npm-ci ## Admission: propose npm-licences.json entries fro
 	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/sbom.ts --overlay
 
 admission-scan: npm-ci ## Admission: refresh per-digest image and artifact evidence (IMAGES=regex RESCAN=1 KEEP=1)
-	$(DOCKER_RUN) -e IMAGES -e RESCAN -e KEEP $(TOOLCHAIN_IMAGE) \
-	  sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec "$$@"' -- sh tools/admission/scan.sh
+	ADMISSION_WORK="$(WORKTREE)" TOOLCHAIN_IMAGE="$(TOOLCHAIN_IMAGE)" sh tools/admission/scan.sh
 
 admission-verdicts: npm-ci ## Admission: recompute verdicts.json and REPORT.md
 	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/verdicts.ts
