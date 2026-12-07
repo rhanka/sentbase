@@ -304,6 +304,23 @@ describe("key material", () => {
       /not a valid curve point/,
     );
   });
+
+  it("wipes ephemeral private and data key buffers even when encrypt throws during exchange", () => {
+    const zeroPoint = Buffer.alloc(32).toString("base64url");
+    const eph = Buffer.alloc(32, 0xaa);
+    const dk = Buffer.alloc(32, 0xbb);
+    const np = Buffer.alloc(7, 0xcc);
+    expect(() =>
+      encrypt({
+        plaintext: Buffer.from("x"),
+        objectKey: OBJECT_KEY,
+        publicKey: zeroPoint,
+        random: { ephemeralPrivate: () => eph, dataKey: () => dk, noncePrefix: () => np },
+      }),
+    ).toThrow(/not a valid curve point/);
+    expect(eph.every((b) => b === 0)).toBe(true);
+    expect(dk.every((b) => b === 0)).toBe(true);
+  });
 });
 
 describe("fixed vectors", () => {
