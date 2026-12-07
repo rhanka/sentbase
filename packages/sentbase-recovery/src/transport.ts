@@ -150,8 +150,12 @@ export class ExecTransport {
   async cat(name: string, cap: number): Promise<Buffer> {
     if (!SPOOL_NAME.test(name)) throw new Error(`refusing to cat ${name}: not a spool file name`);
     if (!Number.isInteger(cap) || cap <= 0) throw new Error(`cat needs a positive byte cap, got ${cap}`);
-    const inside = this.reserve([...this.prefix!, "cat", `${this.source.spool}/${name}`]);
-    const result = await this.execFileBytes("docker", inside, { maxBuffer: cap });
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const inside = this.reserve([...this.prefix, "cat", `${this.source.spool}/${name}`]);
+    const result = await this.execFileBytes(binary, inside, { maxBuffer: cap });
     if (result.code !== 0) throw new Error(`cat ${name} exited ${result.code}: ${result.stderr.trim()}`);
     // The child is killed at `cap`, so a bigger buffer means the cap was exceeded, not silently truncated.
     if (result.stdout.length > cap) {
