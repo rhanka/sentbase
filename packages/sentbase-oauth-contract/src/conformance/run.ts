@@ -13,6 +13,7 @@ import {
   buildReceipt,
   type CaseReceiptV1,
   type CheckReceiptV1,
+  type FailureCode,
   type InadmissibleReason,
   type ReceiptDraftV1,
   type ReceiptFactsV1,
@@ -22,6 +23,7 @@ import type { HostFixtureV1, OAuthStoresSubjectV1 } from "../ports/index.js";
 import { createGate, type Gate } from "./support/barrier.js";
 import {
   caseResult,
+  CheckFailure,
   runCheck,
   type CaseDefinition,
 } from "./support/check-context.js";
@@ -401,8 +403,10 @@ async function runCase(
   };
   try {
     if (definition.setup) await guard("setup", () => definition.setup!(run));
-  } catch {
-    for (const check of definition.checks) checks.push({ id: check.id, result: "fail", code: "timeout" });
+  } catch (error) {
+    const code: FailureCode = error instanceof CheckFailure ? error.code : "protocol-error";
+    await closeLeftovers(run);
+    for (const check of definition.checks) checks.push({ id: check.id, result: "fail", code });
     return { id: definition.id as CaseReceiptV1["id"], result: caseResult(checks), checks, durationMs: Date.now() - started };
   }
   for (const check of definition.checks) checks.push((await runCheck(run, check, timeoutMs)).receipt);
@@ -429,7 +433,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+        timer = setTimeout(() => reject(new CheckFailure("timeout")), timeoutMs);
       }),
     ]);
   } finally {

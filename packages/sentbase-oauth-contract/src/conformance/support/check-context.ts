@@ -120,15 +120,24 @@ export async function runCheck(
   timeoutMs: number,
 ): Promise<{ receipt: CheckReceiptV1; durationMs: number }> {
   const started = Date.now();
+  const openedBefore = run.opened.length;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new CheckFailure("timeout")), timeoutMs);
   });
   try {
+    // Promise.race cannot cancel an in-flight JS promise; on timeout we close any subjects opened
+    // by this check before the next check starts so later checks do not inherit them.
     await Promise.race([check.run(run), timeout]);
     return { receipt: { id: check.id, result: "pass" }, durationMs: Date.now() - started };
   } catch (error) {
     if (error instanceof CheckFailure) {
+      if (error.code === "timeout") {
+        const openedByCheck = run.opened.splice(openedBefore);
+        for (const subject of openedByCheck) {
+          await subject.close().catch(() => undefined);
+        }
+      }
       const receipt: CheckReceiptV1 = {
         id: check.id,
         result: error.code === "not-covered" ? "not-covered" : "fail",
