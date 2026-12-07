@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { posix } from "node:path";
-import { scanTar, type TarEntry } from "../cnpg-lab/tar.js";
+import { MAX_BUFFER, MAX_DATABASE, scanTar, TarLimitError, type TarEntry, type TarOptions } from "../cnpg-lab/tar.js";
 
 export interface IndexEntry {
   type: "file" | "hardlink" | "symlink" | "directory" | "other";
@@ -30,7 +30,24 @@ export interface PackageFact {
   families: string[];
 }
 
+export interface OversizedEntryFact {
+  path: string;
+  size: number;
+  limit: number;
+}
+
 export const SCANNER_VERSION = 2;
+
+// Justified per-category buffer caps:
+// - package databases (`dpkg/status`, `status.d/*`, `apk/db/installed`): 32 MiB (`MAX_DATABASE`);
+// - Debian copyright files (`/usr/share/doc/<pkg>/copyright`): 8 MiB (real packages such as
+//   `libboost-serialization1.74.0` in `postgis:16-3.4` reach 2.05 MiB);
+// - dpkg `.list` ownership files: 4 MiB;
+// - small metadata / licence files (`/etc/os-release`, `/usr/share/common-licenses/*`): 1 MiB (`MAX_BUFFER`).
+export const MAX_DATABASE_BYTES = MAX_DATABASE;
+export const MAX_COPYRIGHT_BYTES = 8 * 1024 * 1024;
+export const MAX_INFO_LIST_BYTES = 4 * 1024 * 1024;
+export const MAX_METADATA_BYTES = MAX_BUFFER;
 
 export interface Inventory {
   index: Record<string, IndexEntry>;
@@ -40,6 +57,8 @@ export interface Inventory {
   inventoryBinaries: Record<string, string[]>;
   /** Regular executable files not owned by any dpkg `.list` or apk database entry. */
   unpackagedExecutables: string[];
+  /** Buffered or tar-limited entries that exceeded their cap and could not be inspected (fail closed). */
+  oversizedEntries: OversizedEntryFact[];
   bodies: Map<string, string>;
   postgres: {
     major: number | null;
@@ -65,6 +84,8 @@ export interface InventoryOptions {
   inventoryBinaries: string[];
   /** `policy.commonLicenceFamilies`: maps a `/usr/share/common-licenses/<name>` reference to a family. */
   commonLicenceFamilies?: Record<string, string>;
+  /** Optional low-level `scanTar` entry/archive byte caps (for tests). */
+  tarLimits?: TarOptions["limits"];
 }
 
 const PYTHON_INTERPRETER = /^(?:python(?:[23](?:\.\d+)?[a-z]?)?|pypy[0-9.]*|micropython[0-9.]*)$/;
@@ -241,6 +262,18 @@ const COPYRIGHT = /^\/usr\/share\/doc\/([^/]+)\/copyright$/;
 // The licence texts a copyright may be, or point at.
 const LICENCE_FILES = /^(?:\/usr\/share\/common-licenses\/[^/]+|\/usr\/share\/licenses\/.+)$/;
 
+function isDpkgStatusD(path: string): boolean {
+  return DPKG_STATUS_D.test(path) && !path.endsWith(".md5sums");
+}
+
+function bufferCapFor(path: string): number | null {
+  if (path === DPKG_STATUS || isDpkgStatusD(path) || APK_DATABASES.includes(path)) return MAX_DATABASE_BYTES;
+  if (COPYRIGHT.test(path)) return MAX_COPYRIGHT_BYTES;
+  if (DPKG_INFO_LIST.test(path)) return MAX_INFO_LIST_BYTES;
+  if (path === "/etc/os-release" || path === "/usr/lib/os-release" || LICENCE_FILES.test(path)) return MAX_METADATA_BYTES;
+  return null;
+}
+
 /**
  * Reads a flattened image export once and returns the facts of §3.3.
  * `major` comes from the operand tag when the caller resolved a tag; otherwise it is read from
@@ -270,11 +303,12 @@ export async function buildImageInventory(
   const bodies = new Map<string, string>();
   const hashes = new Map<string, string>();
   const heads = new Map<string, string>();
+  const oversizedMap = new Map<string, OversizedEntryFact>();
 
   // Head, buffer and hash results are attached to the entry the visitor last announced.
   let pendingPath: string | null = null;
   const visitor = {
-    visit(entry: TarEntry): { head?: boolean; buffer?: boolean; hash?: boolean } {
+    visit(entry: TarEntry): { head?: boolean; buffer?: boolean; maxBufferBytes?: number; hash?: boolean } {
       pendingPath = entry.path;
       const type: IndexEntry["type"] =
         ["0", "\0", "7"].includes(entry.type)
@@ -288,16 +322,18 @@ export async function buildImageInventory(
                 : "other";
       index[entry.path] = { type, mode: modeString(entry.mode), size: entry.size, linkname: entry.linkname };
       const isRegular = type === "file";
-      const wantsBuffer =
-        isRegular &&
-        (entry.path === DPKG_STATUS ||
-          entry.path === "/etc/os-release" ||
-          entry.path === "/usr/lib/os-release" ||
-          APK_DATABASES.includes(entry.path) ||
-          DPKG_STATUS_D.test(entry.path) ||
-          DPKG_INFO_LIST.test(entry.path) ||
-          COPYRIGHT.test(entry.path) ||
-          LICENCE_FILES.test(entry.path));
+      const bufferCap = isRegular ? bufferCapFor(entry.path) : null;
+      let wantsBuffer = false;
+      if (bufferCap !== null) {
+        if (entry.size > bufferCap) {
+          // Never crash the scan and never silently skip: record the oversized entry so verdicts fail closed.
+          oversizedMap.set(entry.path, { path: entry.path, size: entry.size, limit: bufferCap });
+          bodies.delete(entry.path);
+        } else {
+          wantsBuffer = true;
+          oversizedMap.delete(entry.path);
+        }
+      }
       const needsHead = isRegular && (entry.mode & 0o111) !== 0 && entry.size > 0;
       // Every executable regular file is hashed (streaming sha256, O(1) memory): a required binary
       // may symlink to a target under `/usr/share/...` or `/usr/libexec/...`, and an empty hash
@@ -305,7 +341,12 @@ export async function buildImageInventory(
       const name = posix.basename(entry.path);
       const executable = (entry.mode & 0o111) !== 0 && entry.size > 0;
       const needsHash = isRegular && (wantedNames.has(name) || serverDeclaredList.includes(entry.path) || executable);
-      return { head: needsHead, buffer: wantsBuffer, hash: needsHash };
+      return {
+        head: needsHead,
+        buffer: wantsBuffer,
+        ...(wantsBuffer ? { maxBufferBytes: bufferCap! } : {}),
+        hash: needsHash,
+      };
     },
     data(chunk: { kind: "head" | "buffer" | "hash"; bytes?: Buffer; text?: string; hex?: string }) {
       if (!pendingPath) return;
@@ -315,12 +356,21 @@ export async function buildImageInventory(
     },
   };
 
-  await scanTar(input, visitor);
+  try {
+    await scanTar(input, visitor, options.tarLimits ? { limits: options.tarLimits } : {});
+  } catch (error) {
+    if (!(error instanceof TarLimitError)) throw error;
+    oversizedMap.set(error.path, { path: error.path, size: error.size, limit: error.limit });
+    // Drain the remaining stream so an upstream `docker export` pipe exits cleanly instead of SIGPIPE.
+    for await (const _chunk of input) {
+      // discard remaining bytes after limit error
+    }
+  }
 
   // Postgres major and package ownership come from the package databases.
   const dpkgPackages: DbPackage[] = [];
   for (const [path, body] of bodies) {
-    if (path === DPKG_STATUS || DPKG_STATUS_D.test(path)) dpkgPackages.push(...parseStatus(body, "dpkg"));
+    if (path === DPKG_STATUS || isDpkgStatusD(path)) dpkgPackages.push(...parseStatus(body, "dpkg"));
   }
   const apkPackages: DbPackage[] = [];
   for (const path of APK_DATABASES) {
@@ -419,12 +469,15 @@ export async function buildImageInventory(
     })
     .sort();
 
+  const oversizedEntries = [...oversizedMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
   return {
     index,
     binaries,
     resolved,
     inventoryBinaries,
     unpackagedExecutables,
+    oversizedEntries,
     bodies,
     postgres: {
       major,
@@ -565,6 +618,7 @@ export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
     binaries: inventory.binaries,
     inventoryBinaries: inventory.inventoryBinaries,
     unpackagedExecutables: inventory.unpackagedExecutables,
+    oversizedEntries: inventory.oversizedEntries,
     postgres: inventory.postgres,
     packages: inventory.packages,
     upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },

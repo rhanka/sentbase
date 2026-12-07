@@ -60,10 +60,10 @@ decisions (`EX-*.json`), and hand over the blocked component list and open quest
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/lot02b` on branch `feat/lot-0.2b-admission-evidence` and install git hooks (`make hooks`).
   - [x] Write `BRANCH.md` with step 6a scope boundaries and verify `make scope-check`.
-- [ ] **Lot 1 — Fix scanner crash on oversized buffered tar entry (tests first)**
-  - [ ] Reproduce and identify the exact entry (image, path, size) causing `Oversized tar entry for the visitor` on the 7th pin (`docker.io/postgis/postgis@sha256:44126d87...`).
-  - [ ] Implement the justified cap and fail-closed oversized-entry reporting without crashing the scan or silently skipping.
-  - [ ] Add regression tests in `tests/admission/` and verify `make test-admission MAXWORKERS=2` and `make check-ts`.
+- [x] **Lot 1 — Fix scanner crash on oversized buffered tar entry (tests first)**
+  - [x] Reproduce and identify the exact entry (image, path, size) causing `Oversized tar entry for the visitor` on the 7th pin (`docker.io/postgis/postgis@sha256:44126d87...`).
+  - [x] Implement the justified cap and fail-closed oversized-entry reporting without crashing the scan or silently skipping.
+  - [x] Add regression tests in `tests/admission/` and verify `make test-admission MAXWORKERS=2` and `make check-ts`.
 - [ ] **Lot 2 — Full admission scan and evidence commits**
   - [ ] Run `make admission-scan` over all pinned images and URL artifacts (sequential pulls, no `KEEP=1`).
   - [ ] Commit `admission/evidence/**` in atomic batches of at most 15 files.

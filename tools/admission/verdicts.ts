@@ -48,6 +48,7 @@ const STRUCTURAL_PREFIXES = [
   "first-party-not-mit",
   "ledger-contradiction",
   "referenced-non-admitted",
+  "oversized-entry:",
 ] as const;
 
 /**
@@ -173,6 +174,7 @@ export interface Evidence {
   binaries?: Record<string, BinaryFact | undefined>;
   inventoryBinaries?: Record<string, string[]>;
   unpackagedExecutables?: string[];
+  oversizedEntries?: { path: string; size: number; limit: number }[];
   postgres?: {
     major: number | null;
     serverPackage: { name: string; version: string; ownsServer: boolean } | null;
@@ -711,6 +713,13 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
   reasons.push(...licenceReasons(evidence.packages ?? [], policy, subject.firstParty ?? false));
   reasons.push(...operandReasons(subject, policy, { forbiddenDigests: options.forbiddenDigests }));
   reasons.push(...nodeMajorReasons(subject, policy, { enginesNode: options.enginesNode }));
+
+  // Oversized entries that could not be buffered or scanned fail closed structurally: never silently skipped.
+  if (Array.isArray(evidence.oversizedEntries)) {
+    for (const item of evidence.oversizedEntries) {
+      reasons.push(`oversized-entry:${item.path}`);
+    }
+  }
 
   // Rule 3: Python in every scope. The scope only decides whether `blocked` gates.
   if (pythonPresent(evidence)) reasons.push("python-present");

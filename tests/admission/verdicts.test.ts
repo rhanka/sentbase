@@ -95,6 +95,7 @@ describe("reason classes", () => {
     ["forbidden-variant", "structural"],
     ["ledger-not-admitted", "structural"],
     ["no-evidence", "structural"],
+    ["oversized-entry:/usr/share/doc/huge/copyright", "structural"],
   ])("%s is %s", (reason, expected) => {
     expect(reasonClass(reason)).toBe(expected);
   });
@@ -584,5 +585,23 @@ describe("verdicts", () => {
     expect(md).toContain("| Subject | Digest | Base | Python | Verdict | Reasons |");
     expect(md).toContain("matched-layers:alpine:3.24");
     expect(md).toContain("| yes |");
+  });
+
+  it("blocks a digest with oversizedEntries using structural oversized-entry:<path> reasons", () => {
+    const sub: Subject = {
+      kind: "image",
+      ref: "docker.io/x/y:1",
+      digest: "sha256:" + "7".repeat(64),
+      scope: "release",
+      evidence: operand({
+        packages: [{ origin: "dpkg", name: "base", version: "1", licences: ["MIT"], licenceSource: "dep5", families: [] }],
+        unpackagedExecutables: [],
+        oversizedEntries: [{ path: "/etc/os-release", size: 2_000_000, limit: 1_048_576 }],
+      }),
+    };
+    const reasons = subjectReasons(sub, POLICY);
+    expect(reasons).toEqual(["oversized-entry:/etc/os-release"]);
+    const rows = evaluateSubjects([sub], POLICY, [], now);
+    expect(rows[0]!.verdict).toBe("blocked");
   });
 });
