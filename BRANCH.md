@@ -67,8 +67,8 @@ decisions (`EX-*.json`), and hand over the blocked component list and open quest
 - [x] **Lot 2 — Full admission scan and evidence commits**
   - [x] Run `make admission-scan` over all pinned images and URL artifacts (sequential pulls, no `KEEP=1`).
   - [x] Commit `admission/evidence/**` in atomic batches of at most 15 files.
-- [ ] **Lot 3 — Verdicts, report, and blocked-component handoff**
-  - [ ] Run `make admission-verdicts` and commit `admission/verdicts.json` and `admission/REPORT.md`.
+- [x] **Lot 3 — Verdicts, report, and blocked-component handoff**
+  - [x] Run `make admission-verdicts` and commit `admission/verdicts.json` and `admission/REPORT.md`.
   - [ ] Write blocked components and open questions Q1–Q3 to `LOT02B-blocked.md` (out of tree).
 - [ ] **Lot 4 — Verification gates & builder report**
   - [ ] Run `make lint`, `make vitest` (<= 2 workers), `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, and record `make check-admission-offline`.
