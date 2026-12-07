@@ -73,9 +73,9 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
 - [x] **Lot 2 — Live `archive once` and `archive run`**
   - [x] Implement live archiver (`src/archive-run.ts`) with long-lived `psql` advisory lock session, fence check on start and every pass, spool listing/ordering/size check/zstd+sbenc1/s5cmd upload/confirmation/`rm`, and heartbeat emission, tests first.
   - [x] Wire `archive once` and `archive run` in `src/commands.ts`.
-- [ ] **Lot 3 — Live `backup run`**
-  - [ ] Implement live base backup (`src/backup-run.ts`) with advisory lock session, fence check, streaming `pg_basebackup` through `TarReader`, 64 MiB part slicing/compression/encryption/upload, WAL-range wait on required targets, and `backup.json` + `backup.json.sbenc` completion pair, tests first.
-  - [ ] Wire `backup run` in `src/commands.ts`.
+- [x] **Lot 3 — Live `backup run`**
+  - [x] Implement live base backup (`src/backup-run.ts`) with advisory lock session, fence check, streaming `pg_basebackup` through `TarReader`, 64 MiB part slicing/compression/encryption/upload, WAL-range wait on required targets, and `backup.json` + `backup.json.sbenc` completion pair, tests first.
+  - [x] Wire `backup run` in `src/commands.ts`.
 - [ ] **Lot 4 — Live `restore` end-to-end**
   - [ ] Implement live restore (`src/restore-live.ts`) with target validation, base resolution and authentication, contiguity + `--allow-earlier`, disk preflight, part streaming into `tar -xf -`, `pg_verifybackup -n`, WAL staging, `postgresql.auto.conf` managed block, `pg_ctl` replay with pause/resume, widen-and-retry, end-of-WAL classification, `latest`, write probe + tenant checks, permanent `auto.conf`, `pg_ctl -m fast stop`, and receipt emission, tests first.
   - [ ] Wire `restore` in `src/commands.ts`, update `cli.ts` usage.

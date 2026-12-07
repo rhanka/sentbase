@@ -80,9 +80,6 @@ describe("command dispatch", () => {
     const dir = workspace({ "config.json": config, "target.json": {} });
     const cfgPath = join(dir, "config.json");
     const targetPath = join(dir, "target.json");
-    await expect(runCommand({ command: ["backup", "run"], options: { config: cfgPath } })).rejects.toThrow(
-      /stage A.*deferred to stage B/i,
-    );
     await expect(
       runCommand({ command: ["restore"], options: { config: cfgPath, intoConfig: targetPath } }),
     ).rejects.toThrow(/stage A.*deferred to stage B/i);

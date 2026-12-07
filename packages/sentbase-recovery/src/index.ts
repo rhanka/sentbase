@@ -151,6 +151,12 @@ export {
 } from "./tar.js";
 
 export {
+  runBackup,
+  type BackupRunOptions,
+  type BackupRunResult,
+} from "./backup-run.js";
+
+export {
   PART_BYTES,
   newBackupId,
   partName,
