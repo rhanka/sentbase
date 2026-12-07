@@ -32,11 +32,11 @@ otherwise it is reported with the failure and its Dependabot PR stays open.
 - No exception declared yet.
 
 ## Licences of the bumped versions
-- anyhow 1.0.105, thiserror 2.0.21: MIT OR Apache-2.0. bytes 1.12.2: MIT. crc32fast 1.5.6: MIT OR Apache-2.0.
+- anyhow 1.0.105, thiserror 2.0.21: MIT OR Apache-2.0. bytes 1.12.2: MIT. crc32fast 1.5.6: MIT OR Apache-2.0. serde_json 1.0.157: MIT OR Apache-2.0.
 - pg / @types/pg 8.23.1: MIT. yaml 2.9.1: ISC. drizzle-orm 0.45.4: Apache-2.0.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 1 — Cargo patch bumps** (#41 bytes, #45 anyhow, #46 crc32fast, #47 thiserror): `Cargo.lock` only; `make lint`, `make test`, `make cargo-audit`.
+- [x] **Lot 1 — Cargo patch bumps** (#41 bytes, #45 anyhow, #46 crc32fast, #47 thiserror) plus serde_json 1.0.154 → 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (published 2026-12-06): `Cargo.lock` only; `make lint`, `make test`, `make cargo-audit` PASS (remaining entries are unmaintained/unsound/yanked warnings, unchanged).
 - [ ] **Lot 2 — npm minor bumps** (#40 pg + @types/pg, #42 yaml, #48 drizzle-orm): `make vitest`, `make check-ts`, `make npm-audit`.
 - [ ] **Lot 3 — Major bumps, each only if all gates pass**: #43 openraft 0.9 → 0.10, #44 typescript 5.9 → 7.0.
 - [ ] **Lot N — Final validation**: `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution`; close the replaced Dependabot PRs after merge.
