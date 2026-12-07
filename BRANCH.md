@@ -64,9 +64,9 @@ decisions (`EX-*.json`), and hand over the blocked component list and open quest
   - [x] Reproduce and identify the exact entry (image, path, size) causing `Oversized tar entry for the visitor` on the 7th pin (`docker.io/postgis/postgis@sha256:44126d87...`).
   - [x] Implement the justified cap and fail-closed oversized-entry reporting without crashing the scan or silently skipping.
   - [x] Add regression tests in `tests/admission/` and verify `make test-admission MAXWORKERS=2` and `make check-ts`.
-- [ ] **Lot 2 — Full admission scan and evidence commits**
-  - [ ] Run `make admission-scan` over all pinned images and URL artifacts (sequential pulls, no `KEEP=1`).
-  - [ ] Commit `admission/evidence/**` in atomic batches of at most 15 files.
+- [x] **Lot 2 — Full admission scan and evidence commits**
+  - [x] Run `make admission-scan` over all pinned images and URL artifacts (sequential pulls, no `KEEP=1`).
+  - [x] Commit `admission/evidence/**` in atomic batches of at most 15 files.
 - [ ] **Lot 3 — Verdicts, report, and blocked-component handoff**
   - [ ] Run `make admission-verdicts` and commit `admission/verdicts.json` and `admission/REPORT.md`.
   - [ ] Write blocked components and open questions Q1–Q3 to `LOT02B-blocked.md` (out of tree).
