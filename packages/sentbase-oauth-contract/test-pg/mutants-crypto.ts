@@ -115,6 +115,51 @@ export function cryptoMutants(): Mutant[] {
       },
     },
     {
+      id: "plaintext-private-key-at-rest",
+      defect: "private signing key stored in plaintext alongside the envelope in l03_signing_keys",
+      target: "c5.at-rest",
+      coupled: ["c10.rows", "c10.sql"],
+      mutateFixture: (fixture) => {
+        const origBoot = fixture.boot;
+        fixture.boot = async (opts) => {
+          const res = await origBoot(opts);
+          if (!res.ok) return res;
+          const inner = res.value;
+          return {
+            ok: true,
+            value: {
+              ...inner,
+              jwks: {
+                ...inner.jwks,
+                async create() {
+                  const created = await inner.jwks.create();
+                  const latestDek = fixture.kek.provider.observedDataKeys().at(-1);
+                  if (latestDek) {
+                    const row = (
+                      await fixture.adminSql.query(
+                        `SELECT kid, alg, public_jwk, wrapped_key FROM "${opts.schema}".l03_signing_keys WHERE kid = $1`,
+                        [created.kid],
+                      )
+                    ).rows[0];
+                    if (row) {
+                      const aad = envelopeAad(String(row.kid), String(row.alg), row.public_jwk as Record<string, string>);
+                      const der = openPrivateKey(new Uint8Array(row.wrapped_key as Buffer), latestDek, aad);
+                      const b64 = Buffer.from(der).toString("base64");
+                      await fixture.sql.query(
+                        `UPDATE "${opts.schema}".l03_signing_keys SET aad = $2 WHERE kid = $1`,
+                        [created.kid, b64],
+                      );
+                    }
+                  }
+                  return created;
+                },
+              },
+            },
+          };
+        };
+      },
+    },
+    {
       id: "aad-not-bound-to-kid",
       defect: "envelope AAD is constant instead of bound to kid",
       target: "c5.aad",

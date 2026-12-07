@@ -70,9 +70,9 @@ async function runMutant(mutant: Mutant | null): Promise<string[]> {
 }
 
 describe("kill matrix (§8)", () => {
-  it("declares all 28 mutants with distinct targets and coupled checks only in C8, C10 and R", () => {
+  it("declares all 30 mutants with unique ids and coupled checks only in C8, C10 and R", () => {
     const list = mutants();
-    expect(list.length).toBe(28);
+    expect(list.length).toBe(30);
     expect(matrixProblems(list)).toEqual([]);
   });
 
