@@ -20,7 +20,7 @@ const record: BaseBackupRecord = {
   startTime: "2026-12-05T10:00:00Z",
   stopTime: "2026-12-05T10:05:00Z",
   uncompressedBytes: 1024,
-  parts: [{ name: "part-00000.zst.sbenc", plaintextBytes: 4, ciphertextBytes: 0, sha256: "" }],
+  parts: [{ name: "part-00000.zst.sbenc", plaintextBytes: 4, ciphertextBytes: 0, sha256: "0".repeat(64) }],
   kid: null,
   toolVersion: "0.1.0",
 };
