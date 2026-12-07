@@ -13,6 +13,7 @@ import {
   stableJson,
 } from "./common.js";
 import { allArtifactPins, allDockerfilePins, allImagePins, type ArtifactPin } from "./pins.js";
+import { assertValidScope } from "./schema.js";
 import {
   decisionCovers,
   dockerfileReasons,
@@ -81,6 +82,7 @@ export function sbomSubjects(sbom: Sbom, kind: "npm" | "crate"): Subject[] {
   const subjects: Subject[] = [];
   for (const component of sbom.components ?? []) {
     const scope = component.properties?.find((property) => property.name === "sentbase:scope")?.value ?? "release";
+    assertValidScope(scope, `sbom:${component.purl}`);
     const firstParty = component.properties?.some(
       (property) => property.name === "sentbase:firstParty" && property.value === "true",
     );
@@ -262,7 +264,11 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
   }
 
   const components: Subject[] = readJsonIfPresent<{ id: string; scope?: string }[]>(join(admission, "components.json"), []).map(
-    (component) => ({ kind: "component", ref: component.id, digest: null, scope: component.scope ?? "candidate" }),
+    (component) => {
+      const scope = component.scope ?? "candidate";
+      assertValidScope(scope, `components.json:${component.id}`);
+      return { kind: "component", ref: component.id, digest: null, scope };
+    },
   );
 
   const evaluateOne = (subject: Subject): Subject =>
@@ -291,8 +297,19 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
 
   const dockerfiles: Subject[] = [];
   for (const df of allDockerfilePins(root)) {
+    assertValidScope(df.scope, df.ref);
+    if (!df.exists) {
+      dockerfiles.push({
+        kind: "dockerfile",
+        ref: df.ref,
+        digest: null,
+        scope: df.scope,
+        reasons: ["no-evidence"],
+      });
+      continue;
+    }
     const filePath = join(root, df.ref);
-    const text = df.exists ? readFileSync(filePath, "utf8") : "";
+    const text = readFileSync(filePath, "utf8");
     const buildOutputs = df.ref === "Dockerfile.alpine" ? dockerfileBuildOutputs(policy) : [];
     const ruleReasons = dockerfileReasons(text, { buildOutputs });
     const reasons =
@@ -308,7 +325,7 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     });
   }
 
-  return [
+  const all = [
     ...evaluatedImages,
     ...evaluatedNpm,
     ...evaluatedCargo,
@@ -317,6 +334,8 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     ...evaluatedFirstParty,
     ...evaluatedComponents,
   ];
+  for (const subject of all) assertValidScope(subject.scope, subject.ref);
+  return all;
 }
 
 /**

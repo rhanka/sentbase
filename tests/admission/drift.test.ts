@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkRegister, referencedFiles, ruleReasons, surfaceMatcher } from "../../tools/admission/check.js";
+import { checkRegister, referencedFiles, ruleReasons, runCheck, surfaceMatcher } from "../../tools/admission/check.js";
 import { cargoInputSha256, npmInputSha256 } from "../../tools/admission/sbom.js";
 import {
   decisionCovers,
@@ -214,7 +214,18 @@ describe("decision validation", () => {
       digest: `sha256:${"e".repeat(64)}`,
       scope: "release",
       reasons: ["closure-unverified"],
-      evidence: { packages: [] },
+      evidence: {
+        pinnedDigest: `sha256:${"e".repeat(64)}`,
+        platform: "linux/amd64",
+        platformManifestDigest: `sha256:${"e".repeat(64)}`,
+        config: { diffIds: [], labels: {}, env: {} },
+        python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+        binaries: {},
+        unpackagedExecutables: ["/app"],
+        packages: [],
+        upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
+        scanner: { version: 2 },
+      } as never,
     };
     const expiring: Decision = {
       id: "EX-20261201-01",
@@ -287,5 +298,67 @@ describe("npm input hash", () => {
     writeFileSync(join(root, "admission/npm-licences.json"), '{"x@1":{"integrity":"sha512-a","expression":"MIT","evidence":"e"}}\n');
     expect(npmInputSha256(root)).not.toBe(before);
     rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe("register schema validation and fail-closed missing inputs", () => {
+  it("reports missing or malformed verdicts.json, SBOMs, or components.json as drift (exit 2) without throwing", () => {
+    const root = mkdtempSync(join(tmpdir(), "sentbase-schema-"));
+    try {
+      mkdirSync(join(root, "admission/sbom"), { recursive: true });
+      mkdirSync(join(root, "tools/cnpg-lab"), { recursive: true });
+      writeFileSync(join(root, "admission/policy.json"), JSON.stringify(POLICY));
+      writeFileSync(join(root, "admission/components.json"), "{not valid json");
+      writeFileSync(join(root, "admission/sbom/npm.cdx.json"), "{not valid json");
+      writeFileSync(join(root, "admission/sbom/cargo.cdx.json"), "{not valid json");
+      writeFileSync(join(root, "tools/cnpg-lab/versions.json"), JSON.stringify({ images: [], legacy: {} }));
+      writeFileSync(join(root, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+      writeFileSync(join(root, "admission/npm-licences.json"), "{}\n");
+      writeFileSync(join(root, "Cargo.lock"), "version = 4\n");
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "sentbase", license: "MIT" }));
+      // verdicts.json and REPORT.md are absent.
+      const { report } = runCheck(root, { offline: true, nowDay });
+      expect(report.exitCode).toBe(2);
+      expect(report.drift.join(" ")).toContain("verdicts.json");
+      expect(report.drift.join(" ")).toContain("components.json");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects reduced or mismatched image evidence as schema drift (exit 2)", () => {
+    const hex = "e".repeat(64);
+    const reducedEvidence = {
+      pinnedDigest: `sha256:${"f".repeat(64)}`, // wrong digest
+      packages: [{ origin: "dpkg", name: "a", version: "1", licences: ["MIT"], licenceSource: "dep5", families: [] }],
+      unpackagedExecutables: [],
+      // missing platform, config, python, scanner.version
+    };
+    const sub: Subject = {
+      kind: "image",
+      ref: "ghcr.io/x/y:1",
+      digest: `sha256:${hex}`,
+      scope: "release",
+      reasons: [],
+      evidence: reducedEvidence as never,
+    };
+    const evaluated = evaluateSubjects([sub], POLICY, [], nowDay);
+    const report = checkRegister({
+      policy: POLICY,
+      subjects: [sub],
+      verdictsText: renderVerdicts(POLICY, evaluated),
+      reportText: renderReport(evaluated),
+      evidence: new Map([[hex, reducedEvidence]]),
+      artifacts: new Map(),
+      decisions: [],
+      nowDay,
+      inputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      committedInputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      files: new Map(),
+      referenceBlocked: [],
+      candidates: [],
+    });
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("invalid-evidence");
   });
 });

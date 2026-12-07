@@ -445,6 +445,21 @@ describe("register subjects", () => {
     archived(root);
   });
 
+  it("marks a missing Dockerfile.alpine as blocked with no-evidence instead of conforming", () => {
+    const root = tree();
+    rmSync(join(root, "Dockerfile.alpine"));
+    const subjects = buildRegisterSubjects(root, POLICY);
+    const df = subjects.find((s) => s.ref === "Dockerfile.alpine");
+    expect(df).toMatchObject({ kind: "dockerfile", scope: "release", digest: null, reasons: ["no-evidence"] });
+    archived(root);
+  });
+
+  it("rejects an unknown scope in components.json at subject construction", () => {
+    const root = tree({ components: [{ id: "bad", kind: "native-binary", scope: "typo-scope", referencePatterns: [] }] });
+    expect(() => buildRegisterSubjects(root, POLICY)).toThrow(/scope/i);
+    archived(root);
+  });
+
   it("reports a blocked first-party row for @sentropic/sentbase-cloudnative on the committed repo", () => {
     const subjects = buildRegisterSubjects(process.cwd(), POLICY);
     const cloudnative = subjects.find((s) => s.ref.includes("sentbase-cloudnative"));

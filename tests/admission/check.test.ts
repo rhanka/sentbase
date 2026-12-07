@@ -34,22 +34,33 @@ const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
 
 const PACKAGE = { origin: "dpkg", name: "libc6", version: "2.41", licences: ["MIT"], licenceSource: "dep5", families: [] };
 
-const subject = (overrides: Partial<Subject> = {}): Subject => ({
-  kind: "image",
-  ref: "ghcr.io/x/y:1",
-  digest: "sha256:" + "2".repeat(64),
-  scope: "release",
-  evidence: {
-    pinnedDigest: "sha256:" + "2".repeat(64),
-    packages: [PACKAGE],
-    unpackagedExecutables: [],
-    python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
-    binaries: {
-      "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },
-    },
+const makeEvidence = (digest: string, overrides: Record<string, unknown> = {}) => ({
+  pinnedDigest: digest,
+  platform: "linux/amd64",
+  platformManifestDigest: digest,
+  config: { diffIds: [], labels: {}, env: {} },
+  packages: [PACKAGE],
+  unpackagedExecutables: [],
+  python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+  binaries: {
+    "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },
   },
+  upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
+  scanner: { version: 2 },
   ...overrides,
 });
+
+const subject = (overrides: Partial<Subject> = {}): Subject => {
+  const digest = overrides.digest ?? "sha256:" + "2".repeat(64);
+  return {
+    kind: "image",
+    ref: "ghcr.io/x/y:1",
+    digest,
+    scope: "release",
+    evidence: makeEvidence(digest),
+    ...overrides,
+  };
+};
 
 const conforming = subject({ scope: "release" });
 const blockedSubject = subject({
@@ -57,13 +68,7 @@ const blockedSubject = subject({
   digest: "sha256:" + "3".repeat(64),
   scope: "reference-blocked",
   // A negative ledger row: `admission: not-admitted` is a structural reason.
-  evidence: {
-    pinnedDigest: "sha256:" + "3".repeat(64),
-    packages: [PACKAGE],
-    python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
-    binaries: { "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) } },
-    ledger: "not-admitted",
-  },
+  evidence: makeEvidence("sha256:" + "3".repeat(64), { ledger: "not-admitted" }),
 });
 
 // The register the fixtures describe: two pins with committed evidence, one verdicts file as computed.
