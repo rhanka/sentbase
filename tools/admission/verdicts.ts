@@ -7,7 +7,7 @@ import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, listDir, readJson, readJsonIfPresent, sha256, stableJson, writeStable } from "./common.js";
 import { buildRegisterSubjects } from "./register.js";
-import { reasonClassFor } from "./spdx.js";
+import { reasonClassFor, reasonClassesFor } from "./spdx.js";
 
 export type ReasonClass =
   | "copyleft"
@@ -446,12 +446,25 @@ export function licenceReasons(packages: PackageFact[], policy: Policy, firstPar
       continue;
     }
     // `apk-L` and `spdx` already hold SPDX expressions. DEP-5 fields hold short names
-    // (`Expat`, `GPL-2+`) that DEP-5 defines as aliases of SPDX ids: map each one first, and let a
-    // short name the table does not know reach the classifier as it is, where it is refused as
-    // `licence-unknown` unless it is an allow-listed SPDX id.
-    const expressions = pkg.licenceSource === "dep5" ? pkg.licences.map((name) => dep5Alias(name, policy)) : pkg.licences;
+    // (`Expat`, `GPL-2+`) and lower-case operators (`and`, `or`, `with`): normalize token-wise
+    // first, then evaluate the combined AND expression. For DEP-5, an unmapped/missing licence
+    // emits `licence-unknown` in addition to any recognised refusal (§3.5).
+    const expressions = pkg.licenceSource === "dep5" ? pkg.licences.map((name) => normalizeDep5Expression(name, policy)) : pkg.licences;
     // Several DEP-5 stanzas of one copyright are the licences of the same package: they hold with AND.
     const expression = expressions.length === 1 ? expressions[0]! : expressions.map((one) => `(${one})`).join(" AND ");
+    if (pkg.licenceSource === "dep5") {
+      const classes = reasonClassesFor(expression, { ...policy, allow });
+      if (classes.length === 0) continue;
+      if (firstParty) {
+        reasons.push(`first-party-not-mit:${origin}:${pkg.name}(${expression})`);
+        continue;
+      }
+      for (const cls of classes) {
+        if (cls === "licence-unknown") reasons.push(`licence-unknown:${origin}:${pkg.name}`);
+        else reasons.push(`${cls}:${origin}:${pkg.name}(${expression})`);
+      }
+      continue;
+    }
     const cls = reasonClassFor(expression, { ...policy, allow });
     if (cls === null) continue;
     if (firstParty) {
@@ -465,13 +478,18 @@ export function licenceReasons(packages: PackageFact[], policy: Policy, firstPar
 }
 
 /**
- * Maps a DEP-5 short licence name to its SPDX id through `dep5Aliases`, leaving the name untouched
- * when the table has no entry for it. The mapping is done per whole name, never inside a compound
- * DEP-5 expression, which is already an SPDX expression.
+ * Normalizes one DEP-5 `License:` field token-wise: maps whole short-name tokens (including
+ * trailing `+` forms like `GPL-2+`) through `dep5Aliases`, translates standalone `and`/`or`/`with`
+ * to upper-case SPDX operators, and preserves parentheses and unknown tokens (which fail closed).
  */
-function dep5Alias(name: string, policy: Policy): string {
-  const alias = policy.dep5Aliases?.[name];
-  return alias ?? name;
+export function normalizeDep5Expression(raw: string, policy: Policy): string {
+  const aliases = policy.dep5Aliases ?? {};
+  const aliasesCi = new Map(Object.entries(aliases).map(([k, v]) => [k.toLowerCase(), v]));
+  return raw.replace(/[A-Za-z0-9.+-]+/g, (token) => {
+    const lower = token.toLowerCase();
+    if (lower === "and" || lower === "or" || lower === "with") return lower.toUpperCase();
+    return aliases[token] ?? aliasesCi.get(lower) ?? token;
+  });
 }
 
 // --- rule application -------------------------------------------------------------------
