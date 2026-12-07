@@ -36,7 +36,7 @@ function entry(input: { name: string; body: Buffer; type?: string; prefix?: stri
 }
 
 function collect(chunks: Buffer[]): TarEntry[] {
-  const reader = new TarReader();
+  const reader = new TarReader({ captureAll: true });
   const entries: TarEntry[] = [];
   for (const chunk of chunks) {
     for (const tarEntry of reader.push(chunk)) entries.push(tarEntry);
@@ -63,13 +63,15 @@ describe("tar reader", () => {
   it("decodes the base-256 size PostgreSQL uses for large files", () => {
     const size = 9 * 1024 ** 3;
     const block = header({ name: "base/1/big", size });
-    // No body yet: the entry is pending, with the size read from the base-256 field.
-    const reader = new TarReader({ maxEntryBytes: size });
-    const entries = reader.push(block);
-    expect(reader.pendingSize()).toBe(size);
-    expect(entries).toEqual([]);
-    // The same header under the default cap is refused rather than buffered.
-    expect(() => new TarReader().push(block)).toThrow(/exceeds the 268435456-byte cap/);
+    // In default streaming mode, a large relation file is accepted without buffering.
+    const streaming = new TarReader();
+    expect(streaming.push(block)).toEqual([]);
+    expect(streaming.pendingSize()).toBe(size);
+    // In whole-entry mode, the same header under the default cap is refused rather than buffered.
+    expect(() => new TarReader({ captureAll: true }).push(block)).toThrow(/exceeds the 268435456-byte cap/);
+    // A manifest above the 256 MiB cap is always refused, even in streaming mode.
+    const hugeManifest = header({ name: "backup_manifest", size });
+    expect(() => new TarReader().push(hugeManifest)).toThrow(/exceeds the 268435456-byte cap/);
   });
 
   it("joins a ustar prefix and name", () => {
@@ -96,13 +98,56 @@ describe("tar reader", () => {
   });
 
   it("keeps memory bounded by handing each entry out as soon as it is complete", () => {
-    const reader = new TarReader({ maxEntryBytes: 1024 });
+    const reader = new TarReader({ captureAll: true, maxEntryBytes: 1024 });
     const big = Buffer.alloc(2048, 0x41);
     expect(() => {
       for (const chunk of [header({ name: "big", size: big.length }), big.subarray(0, 1024), big.subarray(1024)]) {
         reader.push(chunk);
       }
     }).toThrow(/exceeds/);
+  });
+
+  it("streams a synthetic entry larger than 256 MiB in small chunks while capturing backup_manifest and accepting end()", () => {
+    const bigSize = 260 * 1024 * 1024; // 260 MiB > 256 MiB default cap
+    const chunkSize = 1024 * 1024; // 1 MiB reusable buffer, no 260 MiB allocation
+    const oneMb = Buffer.alloc(chunkSize, 0x2a);
+    let streamedBytes = 0;
+    const streamedEntries: { name: string; size: number }[] = [];
+    const reader = new TarReader({
+      onChunk(name, chunk) {
+        if (name === "base/16384/16385") streamedBytes += chunk.length;
+      },
+      onStreamedEntry(info) {
+        streamedEntries.push(info);
+      },
+    });
+    const captured: TarEntry[] = [];
+    captured.push(...reader.push(header({ name: "base/16384/16385", size: bigSize })));
+    for (let i = 0; i < bigSize / chunkSize; i++) {
+      captured.push(...reader.push(oneMb));
+    }
+    const manifestBody = Buffer.from('{"WAL-Ranges":[{"Timeline":1,"Start-LSN":"0/1000000","End-LSN":"0/2000000"}]}');
+    captured.push(...reader.push(entry({ name: "backup_manifest", body: manifestBody })));
+    captured.push(...reader.push(Buffer.alloc(TAR_BLOCK * 2, 0)));
+
+    expect(streamedBytes).toBe(bigSize);
+    expect(streamedEntries).toEqual([{ name: "base/16384/16385", size: bigSize }]);
+    expect(captured.map((e) => e.name)).toEqual(["backup_manifest"]);
+    expect(captured[0]!.bytes.equals(manifestBody)).toBe(true);
+    expect(reader.finished()).toBe(true);
+    expect(() => reader.end()).not.toThrow();
+  });
+
+  it("returns cleanly from end() on a valid finished archive", () => {
+    const archive = Buffer.concat([
+      entry({ name: "backup_manifest", body: Buffer.from("{}") }),
+      Buffer.alloc(TAR_BLOCK * 2, 0),
+    ]);
+    const reader = new TarReader();
+    const out = reader.push(archive);
+    expect(out.map((e) => e.name)).toEqual(["backup_manifest"]);
+    expect(reader.finished()).toBe(true);
+    expect(() => reader.end()).not.toThrow();
   });
 });
 
@@ -159,7 +204,7 @@ describe("tar reader hardening", () => {
       zeroBlock(),
       zeroBlock(),
     ]);
-    const reader = new TarReader({ maxEntryBytes: TAR_BLOCK });
+    const reader = new TarReader({ captureAll: true, maxEntryBytes: TAR_BLOCK });
     const names: string[] = [];
     for (const chunk of [archive]) for (const entry of reader.push(chunk)) names.push(entry.name);
     expect(names).toEqual(["PG_VERSION"]);
@@ -195,7 +240,7 @@ describe("tar reader hardening", () => {
       zeroBlock(),
       zeroBlock(),
     ]);
-    const reader = new TarReader({ maxEntryBytes: TAR_BLOCK });
+    const reader = new TarReader({ captureAll: true, maxEntryBytes: TAR_BLOCK });
     expect(() => reader.push(archive)).toThrow(/exceeds the 512-byte cap/);
   });
 
