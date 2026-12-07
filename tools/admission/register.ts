@@ -16,6 +16,7 @@ import { allArtifactPins, allDockerfilePins, allImagePins, type ArtifactPin } fr
 import { assertValidScope } from "./schema.js";
 import {
   decisionCovers,
+  detectImageBases,
   dockerfileReasons,
   imageSubjects,
   ledgerPins,
@@ -221,7 +222,11 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     if (operand && operand.forbiddenTagPatterns.some((pattern) => new RegExp(pattern).test(pin.tag))) forbidden.add(pin.digest);
   }
 
-  const images = imageSubjects(pins, evidence);
+  const images = imageSubjects(pins, evidence).map((subject, idx) =>
+    pins[idx]?.source === "tools/Dockerfile.pins" && pins[idx]?.stage === "node"
+      ? { ...subject, nodeStage: true }
+      : subject,
+  );
   const npm = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/npm.cdx.json"), {}), "npm");
   const cargo = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/cargo.cdx.json"), {}), "crate");
   const artifacts = artifactSubjects(admission, artifactPins, ledgerReferences(ledgerOnlyPins));
@@ -230,7 +235,8 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
   // enumerated unconditionally; a missing, blank, non-string, or non-MIT licence fails with
   // structural `first-party-not-mit` (§3.5).
   const firstParty: Subject[] = [];
-  const manifest = readJsonIfPresent<{ license?: unknown }>(join(root, "package.json"), {});
+  const manifest = readJsonIfPresent<{ license?: unknown; engines?: { node?: unknown } }>(join(root, "package.json"), {});
+  const enginesNode = typeof manifest.engines?.node === "string" ? manifest.engines.node : null;
   const rootLicence = typeof manifest.license === "string" && manifest.license.trim().length > 0 ? manifest.license.trim() : null;
   firstParty.push({
     kind: "npm",
@@ -274,9 +280,9 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
   const evaluateOne = (subject: Subject): Subject =>
     subject.kind === "component" || subject.reasons !== undefined
       ? { ...subject, reasons: sortedReasons(subject.reasons ?? subjectReasons(subject, policy)) }
-      : { ...subject, reasons: subjectReasons(subject, policy, { forbiddenDigests: forbidden }) };
+      : { ...subject, reasons: subjectReasons(subject, policy, { forbiddenDigests: forbidden, enginesNode }) };
 
-  const evaluatedImages = images.map(evaluateOne);
+  const evaluatedImages = detectImageBases(images.map(evaluateOne));
   const evaluatedNpm = npm.map(evaluateOne);
   const evaluatedCargo = cargo.map(evaluateOne);
   const evaluatedArtifacts = artifacts.map(evaluateOne);

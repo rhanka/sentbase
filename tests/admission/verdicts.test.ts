@@ -6,8 +6,10 @@ import {
   dockerfileReasons,
   evaluateSubjects,
   licenceReasons,
+  nodeMajorReasons,
   operandReasons,
   reasonClass,
+  renderReport,
   subjectReasons,
   utcDay,
   type Decision,
@@ -527,5 +529,40 @@ describe("verdicts", () => {
     const row = evaluateSubjects([messy], POLICY, [], now)[0]!;
     expect(row.reasons).toEqual([...row.reasons!].sort());
     expect(row.reasonsSha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("enforces allowedNodeMajors (20 blocked, 24 and 26 allowed) and cross-checks NODE_VERSION and engines.node", () => {
+    const nodeSub = (tag: string, nodeVersion?: string): Subject => ({
+      kind: "image",
+      ref: `node:${tag}`,
+      digest: "sha256:" + "1".repeat(64),
+      scope: "toolchain",
+      nodeStage: true,
+      evidence: operand({
+        config: { diffIds: [], labels: {}, env: nodeVersion ? { NODE_VERSION: nodeVersion } : {} },
+        packages: [{ origin: "dpkg", name: "base", version: "1", licences: ["MIT"], licenceSource: "dep5", families: [] }],
+        unpackagedExecutables: [],
+      }),
+    });
+    expect(nodeMajorReasons(nodeSub("20-bookworm", "20.18.0"), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(nodeSub("24-bookworm", "24.1.0"), POLICY)).toEqual([]);
+    expect(nodeMajorReasons(nodeSub("26-bookworm", "26.0.0"), POLICY)).toEqual([]);
+    expect(nodeMajorReasons(nodeSub("26-bookworm", "27.0.0"), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(nodeSub("26-bookworm", "26.0.0"), POLICY, { enginesNode: ">=20" })).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(nodeSub("26-bookworm", "26.0.0"), POLICY, { enginesNode: ">=24" })).toEqual([]);
+    expect(subjectReasons(nodeSub("27-bookworm", "27.0.0"), POLICY)).toContain("node-major-not-allowed");
+  });
+
+  it("renders Base and Python columns in REPORT.md", () => {
+    const withBase = {
+      ...image("ghcr.io/x/y:1", "sha256:" + "8".repeat(64)),
+      base: { kind: "matched-layers", ref: "alpine:3.24" },
+      reasons: ["python-present"],
+    } as Subject;
+    const rows = evaluateSubjects([withBase], POLICY, [], now);
+    const md = renderReport(rows);
+    expect(md).toContain("| Subject | Digest | Base | Python | Verdict | Reasons |");
+    expect(md).toContain("matched-layers:alpine:3.24");
+    expect(md).toContain("| yes |");
   });
 });

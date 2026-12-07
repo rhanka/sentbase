@@ -460,6 +460,58 @@ describe("register subjects", () => {
     archived(root);
   });
 
+  it("detects image bases by matched-layers, declared label, os-release, and unknown fallback", () => {
+    const L1 = "sha256:" + "1".repeat(64);
+    const L2 = "sha256:" + "2".repeat(64);
+    const root = tree({
+      imageEvidence: {
+        [BASE_DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(BASE_DIGEST),
+          config: { diffIds: [L1], labels: {}, env: {} },
+          osRelease: { id: "alpine", versionId: "3.24" },
+        },
+        [DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(DIGEST),
+          config: { diffIds: [L1, L2], labels: {}, env: {} },
+          osRelease: { id: "alpine", versionId: "3.24" },
+        },
+        [NODE_DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(NODE_DIGEST),
+          config: { diffIds: [], labels: { "org.opencontainers.image.base.name": "debian:bookworm-slim" }, env: { NODE_VERSION: "26.1.0" } },
+          osRelease: { id: "debian", versionId: "12" },
+        },
+        [RUST_DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(RUST_DIGEST),
+          config: { diffIds: [], labels: {}, env: {} },
+          osRelease: { id: "debian", versionId: "12" },
+        },
+        [MUSL_DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(MUSL_DIGEST),
+          config: { diffIds: [], labels: {}, env: {} },
+          osRelease: { id: null, versionId: null },
+        },
+      },
+    });
+    const subjects = buildRegisterSubjects(root, POLICY);
+    expect(subjects.find((s) => s.ref === "ghcr.io/x/y:16")?.base).toEqual({
+      kind: "matched-layers",
+      ref: "alpine:3.24",
+    });
+    expect(subjects.find((s) => s.ref === "node:26-bookworm")?.base).toEqual({
+      kind: "declared",
+      ref: "debian:bookworm-slim",
+    });
+    expect(subjects.find((s) => s.ref === "rust:bookworm")?.base).toEqual({
+      kind: "os-release",
+      ref: "debian:12",
+    });
+    expect(subjects.find((s) => s.ref === "rust:alpine")?.base).toEqual({
+      kind: "unknown",
+      ref: null,
+    });
+    archived(root);
+  });
+
   it("reports a blocked first-party row for @sentropic/sentbase-cloudnative on the committed repo", () => {
     const subjects = buildRegisterSubjects(process.cwd(), POLICY);
     const cloudnative = subjects.find((s) => s.ref.includes("sentbase-cloudnative"));
