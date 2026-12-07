@@ -32,8 +32,8 @@ export const s3SecondVolume = `${labPrefix}-s3-second-data`;
 
 export const S3_OFFSITE_PORT = 19100;
 export const S3_OFFSITE_ADMIN_PORT = 19101;
-export const S3_SECOND_PORT = 19200;
-export const S3_SECOND_ADMIN_PORT = 19201;
+export const S3_SECOND_PORT = 19110;
+export const S3_SECOND_ADMIN_PORT = 19111;
 
 export const OFFSITE_BUCKET = "lab-offsite";
 export const SECOND_BUCKET = "lab-second";
