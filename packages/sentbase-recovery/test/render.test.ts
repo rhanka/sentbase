@@ -52,8 +52,15 @@ describe("postgresql settings", () => {
   it("renders the idempotent archive command of the design", () => {
     const command = archiveCommand("/var/lib/postgresql/sentbase-spool");
     expect(command).toBe(
-      'd=/var/lib/postgresql/sentbase-spool; [ -d "$d" ] || exit 1; if [ -f "$d/%f" ]; then cmp -s "%p" "$d/%f"; else cp "%p" "$d/.%f.tmp" && sync "$d/.%f.tmp" && mv "$d/.%f.tmp" "$d/%f" && sync "$d"; fi',
+      'd="/var/lib/postgresql/sentbase-spool"; [ -d "$d" ] || exit 1; if [ -f "$d/%f" ]; then cmp -s "%p" "$d/%f"; else cp "%p" "$d/.%f.tmp" && sync "$d/.%f.tmp" && mv "$d/.%f.tmp" "$d/%f" && sync "$d"; fi',
     );
+  });
+
+  it("quotes the spool so a path can never split the archive_command assignment", () => {
+    // `archive_command` is parsed as a single-quoted config value and then handed to `/bin/sh -c`.
+    expect(archiveCommand("/var/lib/pg spool")).toContain('d="/var/lib/pg spool"');
+    const conf = postgresqlConf("/var/lib/sentbase-spool");
+    expect(conf.split("archive_command = '")[1]!.split("'\n")[0]).toBe(archiveCommand("/var/lib/sentbase-spool"));
   });
 
   it("renders wal_level, archive_mode and archive_timeout", () => {
