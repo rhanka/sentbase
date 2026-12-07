@@ -20,7 +20,7 @@ export interface Component {
 
 interface LockEntry {
   version?: string;
-  license?: string;
+  license?: unknown;
   dev?: boolean;
   link?: boolean;
   integrity?: string;
@@ -47,7 +47,7 @@ function npmName(path: string): string | null {
  * bound to the same integrity. A different integrity is a forged overlay entry and is ignored.
  */
 function npmExpression(name: string, version: string, entry: LockEntry, overlay: Overlay): string | null {
-  if (entry.license) return entry.license;
+  if (typeof entry.license === "string" && entry.license.trim().length > 0) return entry.license.trim();
   const candidate = overlay[`${name}@${version}`];
   if (!candidate) return null;
   const integrity = entry.integrity ?? "";
@@ -144,7 +144,9 @@ export function cargoScopeAssignment(metadata: CargoMetadata): Map<string, Scope
     if (seen.has(key)) continue;
     seen.add(key);
     for (const dep of nodes.get(id)?.deps ?? []) {
-      const kinds = (dep.dep_kinds ?? []).map((kind) => kind.kind ?? "normal");
+      // Missing or empty `dep_kinds` fails closed as `normal` (`release`), never silently `toolchain`.
+      const rawKinds = dep.dep_kinds && dep.dep_kinds.length > 0 ? dep.dep_kinds : [{ kind: "normal" }];
+      const kinds = rawKinds.map((kind) => kind.kind ?? "normal");
       // A target-filtered edge (`cfg(windows)`) is not in the resolve graph for this platform.
       const release = kinds.includes("normal") || kinds.includes("build");
       const depScope: Scope = scope === "release" && release ? "release" : "toolchain";
@@ -211,6 +213,26 @@ function cargoManifests(directory: string): string[] {
   return found;
 }
 
+const SRI_ALGORITHMS: Record<string, string> = {
+  sha512: "SHA-512",
+  sha256: "SHA-256",
+  sha1: "SHA-1",
+};
+
+/**
+ * CycloneDX 1.6 hashes require lowercase hex and the matching algorithm name; npm lockfiles store
+ * base64 SRI strings (sometimes space-separated). Parse the first token and decode to hex.
+ */
+function sriHashes(integrity: string | null): { alg: string; content: string }[] {
+  if (!integrity) return [];
+  const first = integrity.trim().split(/\s+/)[0] ?? "";
+  const match = /^(sha512|sha256|sha1)-([A-Za-z0-9+/=]+)$/.exec(first);
+  if (!match) return [];
+  const alg = SRI_ALGORITHMS[match[1]!]!;
+  const content = Buffer.from(match[2]!, "base64").toString("hex");
+  return content.length > 0 ? [{ alg, content }] : [];
+}
+
 /**
  * Minimal CycloneDX 1.6 document: no serialNumber, no timestamp, components sorted by purl.
  * `inputSha256` is recorded as a property so drift in the lockfiles is detectable.
@@ -229,7 +251,7 @@ export function renderSbom(components: Component[], options: { generator: "npm" 
     specVersion: "1.6",
     version: 1,
     components: sorted.map((component) => ({
-      hashes: component.integrity ? [{ alg: "SHA-512", content: component.integrity.replace(/^sha512-/, "") }] : [],
+      hashes: sriHashes(component.integrity),
       licenses: component.expression ? [{ expression: component.expression }] : [],
       name: component.name,
       properties: [{ name: "sentbase:scope", value: component.scope }],
@@ -265,7 +287,7 @@ export function proposeOverlay(root = ROOT): Overlay {
   const existing = readOverlay(join(root, "admission", "npm-licences.json"));
   const proposal: Overlay = {};
   for (const [path, entry] of Object.entries(lock.packages ?? {})) {
-    if (entry.license || entry.link || !entry.version || !entry.integrity) continue;
+    if ((typeof entry.license === "string" && entry.license.trim().length > 0) || entry.link || !entry.version || !entry.integrity) continue;
     const manifest = join(root, path, "package.json");
     if (!existsSync(manifest)) continue;
     const declared = JSON.parse(readFileSync(manifest, "utf8")) as { license?: string };
