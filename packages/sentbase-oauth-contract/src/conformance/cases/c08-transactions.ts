@@ -18,7 +18,7 @@ import {
   type CaseRun,
 } from "../support/case-run.js";
 import { awaitLockWait, track } from "../support/barrier.js";
-import { call, guarded } from "../support/guard.js";
+import { call, guarded, settle } from "../support/guard.js";
 import { renderError } from "../support/check-context.js";
 import { rowDigest } from "../support/rows.js";
 
@@ -268,9 +268,11 @@ export const caseC8: CaseDefinition = {
           timeoutMs: T(5),
         });
         gate.open();
-        const rotated = await t1.promise;
+        // `withTransaction` returns the callback's own `Result`, so the outcome the check sees has
+        // two layers; `call` is what unwraps both, exactly as C1 and C2 read a rotate.
+        const rotated = await settle(await t1.promise);
         await t2.promise;
-        assert(rotated.kind === "value", "rotate before a racing revoke");
+        assert(rotated.kind === "value", "rotate before a racing revoke", rotated.kind);
         const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
         equal(after.status, "revoked", "family after rotate-then-revoke");
         equal(after.liveLeaves, 0, "liveLeaves after rotate-then-revoke");
