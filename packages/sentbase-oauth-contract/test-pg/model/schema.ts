@@ -28,7 +28,7 @@ export const VERSION_TABLE = "l03_version";
 export const VERSION_COLUMN = "version";
 export const SIGNING_KEYS = "l03_signing_keys";
 export const REFRESH_TOKENS = "l03_refresh_tokens";
-export const MIGRATION_HEAD = 4;
+export const MIGRATION_HEAD = 5;
 
 /** The statements of each migration, keyed by an ordered id. */
 const MIGRATIONS: Array<{ id: string; statements: (schema: string) => string[] }> = [
@@ -115,6 +115,17 @@ const MIGRATIONS: Array<{ id: string; statements: (schema: string) => string[] }
        )`,
     ],
   },
+  {
+    // `rotate` and `revokeFamily` reach their leaves by `family_id`, and `familyStatus` counts the
+    // live ones the same way. Without this index each of those statements scans every token the
+    // schema has ever held, so a family that rotates repeatedly gets slower with every rotation —
+    // which is what made `c2.race`'s later rounds cost seconds rather than milliseconds.
+    id: "0005_refresh_token_family_idx",
+    statements: (schema) => [
+      `CREATE INDEX IF NOT EXISTS l03_refresh_tokens_family_id
+         ON "${schema}".${REFRESH_TOKENS} (family_id)`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((migration) => migration.id);
@@ -137,16 +148,21 @@ export async function migrate(
     if (options.advisoryLockMs !== undefined) {
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [schema]);
     }
-    for (const migration of MIGRATIONS) {
-      for (const statement of migration.statements(schema)) await client.query(statement);
-      applied.push(migration.id);
-    }
-    const current = await readVersion(client, schema);
-    if (current > MIGRATION_HEAD) {
+    // A schema the model has already migrated is not migrated again: the version marker says how
+    // far it got, and a replay applies nothing. That is what `c9.replay-noop` observes, and it is
+    // how a real chain avoids re-running DDL that would fail the second time. A schema with no
+    // marker yet is fresh, and the first migration is what creates it.
+    const done = (await markerExists(client, schema)) ? await readVersion(client, schema) : 0;
+    if (done > MIGRATION_HEAD) {
       await client.query("ROLLBACK");
       return { ok: false, error: { v: 1, code: "schema_ahead" } };
     }
-    if (current < MIGRATION_HEAD) {
+    for (const [index, migration] of MIGRATIONS.entries()) {
+      if (index + 1 <= done) continue;
+      for (const statement of migration.statements(schema)) await client.query(statement);
+      applied.push(migration.id);
+    }
+    if (done < MIGRATION_HEAD) {
       await client.query(`UPDATE "${schema}".${VERSION_TABLE} SET ${VERSION_COLUMN} = $1`, [MIGRATION_HEAD]);
     }
     await client.query("COMMIT");
@@ -157,6 +173,17 @@ export async function migrate(
   } finally {
     client.release();
   }
+}
+
+/** Whether the version marker table exists in `schema`: false on a schema never migrated. */
+async function markerExists(client: PoolClient | Pool, schema: string): Promise<boolean> {
+  const rows = (
+    await client.query(
+      `SELECT 1 AS present FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2`,
+      [schema, VERSION_TABLE],
+    )
+  ).rows;
+  return rows.length > 0;
 }
 
 export async function readVersion(client: PoolClient | Pool, schema: string): Promise<number> {
