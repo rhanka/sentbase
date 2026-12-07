@@ -5,6 +5,8 @@ import type { ExecFileImpl, ExecResult } from "./exec.js";
 
 export interface PrivilegeProbe {
   uid: number;
+  /** `id -u postgres` in the container: Alpine 70, Debian 999, CloudNativePG 26. */
+  postgresUid?: number | null;
   available: string[];
 }
 
@@ -76,6 +78,16 @@ export class ExecTransport {
     return argv[0] === "pg_ctl" && argv[index - 1] === "-o" && OPTION.test(argv[index]!);
   }
 
+  /**
+   * The one shell script the runner uses: `sh -c 'command -v "$1"' sh <helper>`. `command` is a builtin, so
+   * the probe cannot run it directly; the helper name is the only interpolated value and it is a constant.
+   */
+  private isPresenceProbe(argv: readonly string[], index: number): boolean {
+    if (argv[0] !== "sh" || argv[1] !== "-c" || argv[2] !== 'command -v "$1"') return false;
+    // Trailing positions: `sh`, `-c`, script, `$0`, helper.
+    return (index === 2 || index === 3 || index === 4) && argv.length === 5;
+  }
+
   /** Run one argv inside the database container; never builds a shell string. */
   async run(argv: readonly string[], options: { input?: string } = {}): Promise<ExecResult> {
     if (argv.length === 0) throw new Error("empty argv");
@@ -122,7 +134,9 @@ export class ExecTransport {
   /** Path-shaped arguments are checked against their declared root before any other rule applies. */
   private assertArgument(argv: readonly string[], index: number): void {
     const arg = argv[index]!;
-    if (this.isSqlSlot(argv, index) || this.isOptionSlot(argv, index)) return;
+    if (this.isSqlSlot(argv, index) || this.isOptionSlot(argv, index) || this.isPresenceProbe(argv, index)) {
+      return;
+    }
     if (arg.includes("/") || arg === "..") {
       // `-C <pgdata>` / `pg_verifybackup -n <pgdata>` address the root itself; both roots are declared.
       if (arg === this.source.spool || arg === this.source.pgdata) return;
@@ -146,10 +160,12 @@ export class ExecTransport {
 
 /**
  * Design §2: every database-side command runs as `postgres`. The official image's entrypoint moved to
- * `gosu` while older builds ship `su-exec`, so the uid decides and both are probed.
+ * `gosu` while older builds ship `su-exec`, so the uid decides and both are probed. The postgres uid is
+ * distribution specific (70 Alpine, 999 Debian, 26 CloudNativePG), so it comes from the container.
  */
 export function privilegeDropPrefix(probe: PrivilegeProbe): string[] {
-  if (probe.uid === 70) return [];
+  const postgresUid = probe.postgresUid ?? 70;
+  if (probe.uid === postgresUid) return [];
   if (probe.uid !== 0) throw new Error(`exec runs as uid ${probe.uid}; refusing to run database commands`);
   for (const helper of ["su-exec", "gosu"]) {
     if (probe.available.includes(helper)) return [helper, "postgres"];

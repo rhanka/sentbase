@@ -192,6 +192,15 @@ describe("privilege drop detection", () => {
     expect(privilegeDropPrefix({ uid: 70, available: ["su-exec", "gosu"] })).toEqual([]);
   });
 
+  it("reads the postgres uid from the container instead of assuming Alpine", () => {
+    expect(privilegeDropPrefix({ uid: 999, postgresUid: 999, available: [] })).toEqual([]);
+    expect(privilegeDropPrefix({ uid: 26, postgresUid: 26, available: [] })).toEqual([]);
+    // A Debian container where the exec runs as Alpine's 70 is not the postgres user.
+    expect(() => privilegeDropPrefix({ uid: 70, postgresUid: 999, available: ["gosu"] })).toThrow(
+      "exec runs as uid 70; refusing to run database commands",
+    );
+  });
+
   it("prefers su-exec when the container is root and ships it", () => {
     expect(privilegeDropPrefix({ uid: 0, available: ["su-exec", "gosu"] })).toEqual(["su-exec", "postgres"]);
   });
@@ -209,6 +218,48 @@ describe("privilege drop detection", () => {
   it("refuses root when neither helper exists", () => {
     expect(() => privilegeDropPrefix({ uid: 0, available: [] })).toThrow(
       "no privilege drop available for uid 0",
+    );
+  });
+});
+
+describe("privilege prefix wiring", () => {
+  const docker = { transport: "docker" as const, container: "pg-primary", ...base };
+  const kubectl = {
+    transport: "kubectl" as const,
+    namespace: "geo-prod",
+    pod: "pg-primary-0",
+    container: "postgres",
+    ...base,
+  };
+
+  it("refuses to run a kubectl exec before the container user is probed", async () => {
+    const { calls, execFile } = recorder();
+    const transport = new ExecTransport({ execFile, source: kubectl });
+    expect(transport.probed).toBe(false);
+    await expect(transport.run(["id", "-u"])).rejects.toThrow(/no privilege decision yet/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("never stacks a drop helper on a docker exec that already drops privilege", async () => {
+    const { calls, execFile } = recorder();
+    const transport = new ExecTransport({ execFile, source: docker });
+    transport.setPrivilegePrefix({ uid: 0, postgresUid: 999, available: ["su-exec"] });
+    await transport.run(["id", "-u"]);
+    expect(calls[0]!.args).toEqual(["exec", "-i", "-u", "postgres", "--", "pg-primary", "id", "-u"]);
+  });
+
+  it("runs a kubectl exec under the helper once probed", async () => {
+    const { calls, execFile } = recorder();
+    const transport = new ExecTransport({ execFile, source: kubectl });
+    transport.setPrivilegePrefix({ uid: 0, postgresUid: 999, available: ["gosu"] });
+    await transport.run(["id", "-u"]);
+    expect(calls[0]!.args.slice(8)).toEqual(["gosu", "postgres", "id", "-u"]);
+  });
+
+  it("refuses an unprivileged uid that is not postgres", () => {
+    const transport = new ExecTransport({ execFile: recorder().execFile, source: kubectl });
+    expect(() => transport.setPrivilegePrefix({ uid: 1000, postgresUid: 999, available: ["gosu"] })).toThrow(
+      /refusing to run database commands/,
     );
   });
 });

@@ -88,17 +88,23 @@ describe("live database facts", () => {
 });
 
 describe("doctor probes", () => {
-  it("reads the exec uid and the privilege helpers", async () => {
+  it("reads the exec uid, the postgres uid and the privilege helpers", async () => {
     const calls: string[][] = [];
     const execFile: ExecFileImpl = async (_file, args) => {
       calls.push([...args]);
-      if (args.includes("id")) return { stdout: "0\n", stderr: "", code: 0 };
+      if (args.slice(-3).join(" ") === "id -u postgres") return { stdout: "999\n", stderr: "", code: 0 };
+      if (args.slice(-2).join(" ") === "id -u") return { stdout: "0\n", stderr: "", code: 0 };
       if (args.includes("su-exec")) return { stdout: "/usr/local/bin/su-exec\n", stderr: "", code: 0 };
       return { stdout: "", stderr: "not found", code: 1 };
     };
     const transport = new ExecTransport({ execFile, source });
-    await expect(probeExecUser(transport)).resolves.toEqual({ uid: 0, available: ["su-exec"] });
-    expect(calls.length).toBe(3);
+    await expect(probeExecUser(transport)).resolves.toEqual({
+      uid: 0,
+      postgresUid: 999,
+      available: ["su-exec"],
+    });
+    // `command` is a shell builtin on Debian and Alpine, so the helper probe runs through `sh -c`.
+    expect(calls.some((args) => args.includes("sh"))).toBe(true);
   });
 
   it("counts tablespaces, reads the replication attribute and the checksum setting", async () => {
