@@ -3,6 +3,7 @@ import {
   decisionCovers,
   dockerfileReasons,
   evaluateSubjects,
+  licenceReasons,
   operandReasons,
   reasonClass,
   utcDay,
@@ -160,6 +161,30 @@ describe("operand rules", () => {
     expect(operandReasons({ ...image("ghcr.io/cloudnative-pg/postgresql:16-standard-bookworm", "sha256:" + "1".repeat(64)), evidence }, POLICY)).toContain(
       "missing-binary:/usr/lib/postgresql/16/bin/pg_basebackup",
     );
+  });
+});
+
+// A cross review found `dep5Aliases` declared but never applied: a DEP-5 short name such as
+// `Expat` or `GPL-2+` reached the classifier verbatim and was reported as unknown, and a name absent
+// from the table was treated as an unread licence rather than as one more short name.
+describe("licence reasons for a DEP-5 package", () => {
+  const pkg = (licences: string[]) => ({ origin: "dpkg" as const, name: "libfoo", version: "1.0", licences, licenceSource: "dep5" as const, families: [] });
+
+  it("maps a DEP-5 short name to its SPDX id before classifying", () => {
+    expect(licenceReasons([pkg(["Expat"])], POLICY)).toEqual([]);
+    expect(licenceReasons([pkg(["GPL-2+"])], POLICY)).toEqual(["copyleft:dpkg:libfoo(GPL-2.0-or-later)"]);
+  });
+
+  it("requires every DEP-5 field of the copyright to pass", () => {
+    expect(licenceReasons([pkg(["Expat", "PostgreSQL"])], POLICY)).toEqual([]);
+    expect(licenceReasons([pkg(["Expat", "GPL-3+"])], POLICY)).toEqual([
+      // The reason quotes the mapped ids: the alias table is what the verdict was decided on.
+      "copyleft:dpkg:libfoo((MIT) AND (GPL-3.0-or-later))",
+    ]);
+  });
+
+  it("refuses a short name the alias table does not know", () => {
+    expect(licenceReasons([pkg(["Artistic-9"])], POLICY)).toEqual(["licence-unknown:dpkg:libfoo"]);
   });
 });
 

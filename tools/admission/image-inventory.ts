@@ -121,14 +121,23 @@ function isDep5(text: string): boolean {
   return /^Format:[ \t]*\S/m.test(text.split(/\r?\n\r?\n/)[0] ?? "");
 }
 
+/**
+ * The licence expressions a DEP-5 copyright states, one per `License:` field, deduplicated in
+ * first-seen order. A field is kept whole: `GPL-2.0-only or PostgreSQL` and
+ * `Apache-2.0 with LLVM-exception` are single DEP-5 expressions, never a list of words. A clause
+ * indented under a field or starting with `#` is prose or a comment and is not read.
+ */
 function dep5Licences(text: string): string[] {
-  const names = new Set<string>();
+  const expressions: string[] = [];
   for (const stanza of text.split(/\r?\n\r?\n/)) {
     for (const match of stanza.matchAll(/^License:[ \t]*(.*)$/gm)) {
-      for (const name of match[1]!.trim().split(/\s+/)) if (name) names.add(name);
+      const expression = match[1]!.trim().replace(/\s+/g, " ");
+      if (expression) expressions.push(expression);
     }
   }
-  return [...names].sort();
+  // The caller joins the entries with AND: several stanzas of one copyright are the licences of
+  // the same package, so they hold together.
+  return [...new Set(expressions)];
 }
 
 // The licence references a prose copyright file names.
@@ -164,11 +173,15 @@ interface DbPackage {
   apkLicence: string | null;
 }
 
+// The only dpkg status word that means the package is part of the image. `not-installed`,
+// `config-files`, `unpacked`, `half-configured` and an absent Status are all refused.
+const DPKG_INSTALLED = "install ok installed";
+
 function parseStatus(body: string, origin: "dpkg" | "apk"): DbPackage[] {
   const packages: DbPackage[] = [];
   for (const stanza of body.split(/\r?\n\r?\n/)) {
     const fields = Object.fromEntries([...stanza.matchAll(/^([\w-]+):[ \t]*(.*)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
-    if (origin === "dpkg" && fields.Status && !fields.Status.endsWith("installed")) continue;
+    if (origin === "dpkg" && fields.Status !== DPKG_INSTALLED) continue;
     const name = origin === "dpkg" ? fields.Package : fields.P;
     const version = origin === "dpkg" ? fields.Version : fields.V;
     if (name && version) packages.push({ name, version, apkLicence: origin === "apk" ? fields.L ?? null : null });
@@ -362,7 +375,17 @@ function packageFacts(
     if (!body) {
       facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: [], licenceSource: "none", families: [] });
     } else if (isDep5(body)) {
-      facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: dep5Licences(body), licenceSource: "dep5", families: [] });
+      // A DEP-5 file that states no `License:` field says nothing: it is `none`, which verdicts
+      // refuse, never an empty list that could read as "no licence to check".
+      const licences = dep5Licences(body);
+      facts.push({
+        origin: "dpkg",
+        name: pkg.name,
+        version: pkg.version,
+        licences,
+        licenceSource: licences.length === 0 ? "none" : "dep5",
+        families: [],
+      });
     } else {
       const references = proseReferences(body);
       facts.push({

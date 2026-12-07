@@ -411,8 +411,13 @@ export function licenceReasons(packages: PackageFact[], policy: Policy, firstPar
       reasons.push(`licence-unknown:${origin}:${pkg.name}`);
       continue;
     }
-    // `apk-L`, `dep5` and `spdx` all yield SPDX expressions; dep5 already combined them with AND.
-    const expression = pkg.licences.join(" AND ");
+    // `apk-L` and `spdx` already hold SPDX expressions. DEP-5 fields hold short names
+    // (`Expat`, `GPL-2+`) that DEP-5 defines as aliases of SPDX ids: map each one first, and let a
+    // short name the table does not know reach the classifier as it is, where it is refused as
+    // `licence-unknown` unless it is an allow-listed SPDX id.
+    const expressions = pkg.licenceSource === "dep5" ? pkg.licences.map((name) => dep5Alias(name, policy)) : pkg.licences;
+    // Several DEP-5 stanzas of one copyright are the licences of the same package: they hold with AND.
+    const expression = expressions.length === 1 ? expressions[0]! : expressions.map((one) => `(${one})`).join(" AND ");
     const cls = reasonClassFor(expression, { ...policy, allow });
     if (cls === null) continue;
     if (firstParty && cls !== "licence-unknown") {
@@ -423,6 +428,16 @@ export function licenceReasons(packages: PackageFact[], policy: Policy, firstPar
     else reasons.push(`${cls}:${origin}:${pkg.name}(${expression})`);
   }
   return sortedReasons(reasons);
+}
+
+/**
+ * Maps a DEP-5 short licence name to its SPDX id through `dep5Aliases`, leaving the name untouched
+ * when the table has no entry for it. The mapping is done per whole name, never inside a compound
+ * DEP-5 expression, which is already an SPDX expression.
+ */
+function dep5Alias(name: string, policy: Policy): string {
+  const alias = policy.dep5Aliases?.[name];
+  return alias ?? name;
 }
 
 // --- rule application -------------------------------------------------------------------

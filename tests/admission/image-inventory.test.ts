@@ -265,7 +265,12 @@ describe("image inventory: licences", () => {
       ]),
     );
     expect(inventory.packages).toContainEqual(
-      expect.objectContaining({ origin: "dpkg", name: "postgresql-16", licenceSource: "dep5", licences: ["Expat", "PostgreSQL"] }),
+      expect.objectContaining({
+        origin: "dpkg",
+        name: "postgresql-16",
+        licenceSource: "dep5",
+        licences: ["Expat", "PostgreSQL"],
+      }),
     );
   });
 
@@ -304,6 +309,100 @@ describe("image inventory: licences", () => {
   it("uploads the os-release facts", async () => {
     const inventory = await scan(operand());
     expect(inventory.osRelease).toEqual({ id: "debian", versionId: "12" });
+  });
+});
+
+// A cross review found the DEP-5 reader corrupting its input: `or`/`with` were split as bare
+// words, a copyright without any `License:` stanza came back as "no licences" instead of a package
+// whose licence is unknown, and deactivated packages were admitted.
+describe("image inventory: DEP-5 and dpkg boundaries", () => {
+  const dep5 = (...stanzas: string[]) =>
+    ["Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/", ...stanzas].join("\n");
+
+  it("keeps the lowercase \"or\" of a DEP-5 licence field inside one expression", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5("License: GPL-2.0-only or PostgreSQL", " text"),
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "postgresql-16", licences: ["GPL-2.0-only or PostgreSQL"] }),
+    );
+  });
+
+  it("keeps a \"with\" exception clause inside one expression", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5("License: Apache-2.0 with LLVM-exception", " text"),
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "postgresql-16", licences: ["Apache-2.0 with LLVM-exception"] }),
+    );
+  });
+
+  it("keeps one expression per DEP-5 stanza, in file order", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5("License: Expat", " text", "License: PostgreSQL", " text"),
+        },
+      ]),
+    );
+    // The reader returns one expression per DEP-5 field; verdicts decides how they combine.
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "postgresql-16", licences: ["Expat", "PostgreSQL"] }),
+    );
+  });
+
+  it("reads a files stanza License too, ignoring comment lines", async () => {
+    const inventory = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5("Files: *", "Copyright: someone", "License: ISC", " #License: GPL-3.0-only", " text"),
+        },
+      ]),
+    );
+    expect(inventory.packages).toContainEqual(expect.objectContaining({ name: "postgresql-16", licences: ["ISC"] }));
+  });
+
+  it("fails closed on a DEP-5 file that states no licence at all", async () => {
+    const inventory = await scan(
+      operand([{ name: "usr/share/doc/postgresql-16/copyright", contents: dep5("Files: *", " text") }]),
+    );
+    // An empty licence list is a package we could not read: `none`, never an allowed expression.
+    expect(inventory.packages).toContainEqual(
+      expect.objectContaining({ name: "postgresql-16", licenceSource: "none", licences: [] }),
+    );
+  });
+
+  it.each([
+    ["deinstall ok config-files", false],
+    ["install ok not-installed", false],
+    ["unknown ok installed", false],
+    ["hold ok installed", false],
+    ["install ok installed", true],
+  ])("admits a dpkg package only when Status is install ok installed: %s", (status, admitted) => {
+    const body = ["Package: postgresql-16", `Status: ${status}`, "Version: 16.6-1", "", "Package: busybox", "Status: install ok installed", "Version: 1.36.1", ""].join("\n");
+    return scan(operand([{ name: "var/lib/dpkg/status", contents: body }])).then((inventory) => {
+      const names = inventory.packages.map((pkg) => pkg.name);
+      expect(names.includes("postgresql-16")).toBe(admitted);
+      expect(names).toContain("busybox");
+    });
+  });
+
+  it("admits no dpkg package from a stanza without a Status field", async () => {
+    const body = ["Package: postgresql-16", "Version: 16.6-1", "", "Package: busybox", "Status: install ok installed", "Version: 1.36.1", ""].join("\n");
+    const inventory = await scan(operand([{ name: "var/lib/dpkg/status", contents: body }]));
+    expect(inventory.packages.map((pkg) => pkg.name)).not.toContain("postgresql-16");
   });
 });
 
