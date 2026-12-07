@@ -86,7 +86,7 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
 - [x] **Lot 6 — Live lab proof, timed drill, and docs**
   - [x] Run `make lab-recovery-pin`, `make lab-recovery-up`, `make lab-recovery-prove`, `make lab-recovery-drill SIZE_GB=1`, fix any failures, and run `make lab-recovery-down`. Evidence: `R1-summary.json` lists all 14 scenarios (S1–S9, S11–S15) passed with none failed; `R2-drill.json` verdict pass at `SIZE_GB=1` (phase 141821 ms vs 120 min RTO).
   - [x] Record observed assumptions U1–U5 in `docs/recovery/ASSUMPTIONS.md` and update `docs/recovery/RUNBOOK.md` for stage B. Evidence: `ASSUMPTIONS.md` has a lab-verified U1–U5 section citing scenario ids and receipt fields (U6–U8 plus session-token/versioning remainders stay unverified); `RUNBOOK.md` documents the wired stage-B commands, lab targets, receipt paths, and the 1 GB drill timings.
-- [ ] **Lot N — Final validation**
-  - [ ] `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Confirm `make lab-recovery-down` ran and free disk ≥ 50 GB.
-  - [ ] Write concise report to `/home/antoinefa/src/sentbase/tmp/dossiers/wave1/BUILD-LOT10B-report.md`.
+- [x] **Lot N — Final validation**
+  - [x] `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. Evidence: all PASS on 2026-12-07 (vitest 66 files / 1179 tests, attribution 11 commits).
+  - [x] Confirm `make lab-recovery-down` ran and free disk ≥ 50 GB. Evidence: down rc=0 after prove and drill; 89 GB free.
+  - [x] Write concise report to `/home/antoinefa/src/sentbase/tmp/dossiers/wave1/BUILD-LOT10B-report.md`.
