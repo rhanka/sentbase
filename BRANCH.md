@@ -88,6 +88,6 @@ one conformance entry point and seal a receipt. The package never imports the li
   - [x] `make pack-oauth-contract`, CI jobs, PostgreSQL test image licence entry
   - [x] Lot gate: kill matrix holds; tarball checks green; `make check`
 - [ ] **Lot N — Final validation**
-  - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`,
+  - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check`,
         `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [ ] PR body = this `BRANCH.md`. Owner sign-off; remove `BRANCH.md` in the last commit before merge.
