@@ -122,6 +122,26 @@ describe("recovery configuration", () => {
     expect(block).toContain("recovery_target_action = 'pause'");
   });
 
+  it("keeps the microseconds of a PITR target instead of truncating to milliseconds", () => {
+    const block = managedBlock({
+      timeline: 1,
+      stagingDir: "/s",
+      // Two commits inside the same millisecond: the microsecond digits are what separates them.
+      targetTime: "2026-12-05T10:00:00.123456Z",
+    });
+    expect(block).toContain("recovery_target_time = '2026-12-05T10:00:00.123456Z'");
+    const offset = managedBlock({ timeline: 1, stagingDir: "/s", targetTime: "2026-12-05T11:00:00.5+01:00" });
+    expect(offset).toContain("recovery_target_time = '2026-12-05T11:00:00.5+01:00'");
+  });
+
+  it("refuses a target time that is not an RFC 3339 instant or has too many fraction digits", () => {
+    for (const bad of ["2026-12-05", "2026-12-05 10:00:00Z", "2026-12-05T10:00:00.1234567Z", "yesterday"]) {
+      expect(() => managedBlock({ timeline: 1, stagingDir: "/s", targetTime: bad })).toThrow(
+        /invalid recovery target time/,
+      );
+    }
+  });
+
   it("keeps existing lines and replaces only the managed block", () => {
     const existing = [
       "shared_buffers = '256MB'",
@@ -199,6 +219,36 @@ describe("WAL staging window", () => {
   it("stages the timeline history only when the timeline is above one", () => {
     expect(historyFileFor(1)).toBeNull();
     expect(historyFileFor(3)).toBe("00000003.history");
+  });
+
+  it("never stages a segment older than the base's startSeg", () => {
+    const names = walWindowsToStage({
+      segments: segments([1, 2, 3]),
+      targetTime: null,
+      latest: true,
+      startSeg: segments([2])[0]!.name,
+    });
+    expect(names).toEqual([segments([2])[0]!.name, segments([3])[0]!.name]);
+  });
+
+  it("refuses to compute a window with neither a target time nor latest", () => {
+    expect(() => walWindowsToStage({ segments: segments([1]), targetTime: null, latest: false })).toThrow(
+      /needs a recovery target time or latest/,
+    );
+  });
+
+  it("refuses unparsable target and listing timestamps instead of staging everything", () => {
+    const segments = [{ name: "000000010000000000000001", lastModified: "2026-12-05T09:50:00Z" }];
+    expect(() => walWindowsToStage({ segments, targetTime: "not-a-time", latest: false })).toThrow(
+      /invalid recovery target time/,
+    );
+    expect(() =>
+      walWindowsToStage({
+        segments: [{ name: "000000010000000000000001", lastModified: "whenever" }],
+        targetTime: "2026-12-05T10:00:00Z",
+        latest: false,
+      }),
+    ).toThrow(/invalid lastModified/);
   });
 });
 

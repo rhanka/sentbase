@@ -156,9 +156,13 @@ export function managedBlock(input: BlockInput): string {
 }
 
 function targetInstant(targetTime: string): string {
-  const parsed = Date.parse(targetTime);
-  if (Number.isNaN(parsed)) throw new Error(`invalid recovery target time ${targetTime}`);
-  return new Date(parsed).toISOString().replace(/\.000Z$/, "Z");
+  // PostgreSQL compares `recovery_target_time` against microsecond commit stamps, so the fraction the
+  // caller gave must survive verbatim: `Date` only keeps milliseconds and would move the target earlier.
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/.exec(targetTime);
+  if (!match || Number.isNaN(Date.parse(targetTime))) {
+    throw new Error(`invalid recovery target time ${targetTime}`);
+  }
+  return `${match[1]}${match[2] ?? ""}${match[3]}`;
 }
 
 /**
@@ -202,14 +206,31 @@ export function walWindowsToStage(input: {
   segments: readonly SegmentObject[];
   targetTime: string | null;
   latest: boolean;
+  /** First segment the base backup covers; anything older belongs to another base and is not staged. */
+  startSeg?: string;
 }): string[] {
-  const ordered = [...input.segments].sort((a, b) => a.name.localeCompare(b.name));
-  if (input.latest || input.targetTime === null) return ordered.map((segment) => segment.name);
-  const limit = Date.parse(input.targetTime) + 30 * 60_000;
+  if (!input.latest && input.targetTime === null) {
+    // With neither a target nor `latest` there is no window to compute: staging everything would hide it.
+    throw new Error("wal window needs a recovery target time or latest");
+  }
+  const limit = input.latest ? null : Date.parse(input.targetTime!);
+  if (limit !== null && Number.isNaN(limit)) {
+    throw new Error(`invalid recovery target time ${input.targetTime}`);
+  }
+  for (const segment of input.segments) {
+    if (Number.isNaN(Date.parse(segment.lastModified))) {
+      throw new Error(`invalid lastModified for segment ${segment.name}`);
+    }
+  }
+  // WAL names are fixed-width uppercase hex, so a code-unit comparison is the segment order.
+  const ordered = [...input.segments].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const from = input.startSeg ?? null;
+  const window = from === null ? ordered : ordered.filter((segment) => segment.name >= from);
+  if (limit === null) return window.map((segment) => segment.name);
   const staged: string[] = [];
-  for (const segment of ordered) {
+  for (const segment of window) {
     staged.push(segment.name);
-    if (Date.parse(segment.lastModified) > limit) break;
+    if (Date.parse(segment.lastModified) > limit + 30 * 60_000) break;
   }
   return staged;
 }
