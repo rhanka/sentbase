@@ -10,6 +10,14 @@ import { assert, type CaseDefinition, type CaseRun } from "../support/case-run.j
 import { fail } from "../support/check-context.js";
 import { rowValues } from "../support/rows.js";
 
+const scanElapsedByRun = new WeakMap<CaseRun, number>();
+
+function checkScanBudget(run: CaseRun, startedAt: number): void {
+  const total = (scanElapsedByRun.get(run) ?? 0) + (Date.now() - startedAt);
+  scanElapsedByRun.set(run, total);
+  if (total > run.policy.rawScanBudgetMs) fail("timeout", "scan-budget");
+}
+
 function verifyKeyCoverage(run: CaseRun): void {
   // §3 rules: zero observed wrap calls after jwks.create makes C10 not-covered.
   if (run.publishedKids.size > 0 && run.fixture.kek.provider.calls().wrap === 0) {
@@ -37,6 +45,7 @@ export const caseC10: CaseDefinition = {
       id: "c10.logs",
       async run(run) {
         verifyKeyCoverage(run);
+        const started = Date.now();
         for (const line of run.fixture.logs.drain()) run.capturedLogs.push(line);
         for (const line of run.capturedLogs) {
           const hits = run.registry.scanText(line);
@@ -47,12 +56,14 @@ export const caseC10: CaseDefinition = {
             "secret-found",
           );
         }
+        checkScanBudget(run, started);
       },
     },
     {
       id: "c10.errors",
       async run(run) {
         verifyKeyCoverage(run);
+        const started = Date.now();
         for (const rendered of [...run.errors, ...run.refusals]) {
           const hits = run.registry.scanText(rendered);
           assert(
@@ -62,12 +73,14 @@ export const caseC10: CaseDefinition = {
             "secret-found",
           );
         }
+        checkScanBudget(run, started);
       },
     },
     {
       id: "c10.sql",
       async run(run) {
         verifyKeyCoverage(run);
+        const started = Date.now();
         const trace = run.fixture.sql.trace();
         if (trace.length === 0) fail("not-covered", "empty-sql-trace");
         if (trace.some((entry) => entry.opaque === true)) fail("not-covered", "opaque-sql-entry");
@@ -91,12 +104,14 @@ export const caseC10: CaseDefinition = {
             );
           }
         }
+        checkScanBudget(run, started);
       },
     },
     {
       id: "c10.rows",
       async run(run) {
         verifyKeyCoverage(run);
+        const started = Date.now();
         for (const schema of run.allSchemas()) {
           const manifest = run.fixture.manifest({ schema });
           const values = await rowValues(run.fixture.adminSql, manifest);
@@ -111,6 +126,7 @@ export const caseC10: CaseDefinition = {
             );
           }
         }
+        checkScanBudget(run, started);
       },
     },
     {

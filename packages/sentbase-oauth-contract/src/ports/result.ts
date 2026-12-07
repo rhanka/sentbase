@@ -20,11 +20,3 @@ export interface StoreFailureV1 {
   code: "storage_failure";
   ref?: string;
 }
-
-export function ok<T>(value: T): { ok: true; value: T } {
-  return { ok: true, value };
-}
-
-export function refuse<C extends string>(code: C): { ok: false; error: { v: 1; code: C } } {
-  return { ok: false, error: { v: 1, code } };
-}

@@ -1,7 +1,6 @@
 /** Structural ports of the L0-3 OAuth stores conformance suite (§3). Types only. */
 
 export type { Result, Tx, Json, StoreFailureV1 } from "./result.js";
-export { refuse, ok } from "./result.js";
 export type {
   ClockPort,
   InstrumentedSqlPort,
