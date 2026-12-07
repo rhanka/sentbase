@@ -1,0 +1,748 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:75f1d9657d880da5f75298e8f40e9928bb6e260c50d26f97af196845307e3064",
+      "sha256:93dfde099cbff2228318a1a7bddcbbbe5fea602e89dd1c38e50802290d4bcbca",
+      "sha256:1bd5948cfb9aaffea734bc8e11e4e487ad95906215848c39a907ccb15313d0a6"
+    ],
+    "env": {
+      "CARGO_HOME": "/usr/local/cargo",
+      "PATH": "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "RUSTUP_HOME": "/usr/local/rustup",
+      "RUST_VERSION": "1.100.0"
+    },
+    "labels": {
+      "org.opencontainers.image.source": "https://github.com/rust-lang/docker-rust"
+    }
+  },
+  "fileBytes": 1041905486,
+  "inventoryBinaries": {
+    "pg_dump": [],
+    "pg_restore": []
+  },
+  "osRelease": {
+    "id": "alpine",
+    "versionId": "3.24.4"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-base",
+      "origin": "spdx",
+      "version": "3.24.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout",
+      "origin": "apk",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout",
+      "origin": "spdx",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout-data",
+      "origin": "apk",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout-data",
+      "origin": "spdx",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-keys",
+      "origin": "apk",
+      "version": "2.6-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-keys",
+      "origin": "spdx",
+      "version": "2.6-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-release",
+      "origin": "apk",
+      "version": "3.24.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-release",
+      "origin": "spdx",
+      "version": "3.24.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "apk-tools",
+      "origin": "apk",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "apk-tools",
+      "origin": "spdx",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause"
+      ],
+      "name": "binutils",
+      "origin": "apk",
+      "version": "2.45.1-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "binutils",
+      "origin": "spdx",
+      "version": "2.45.1-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox",
+      "origin": "spdx",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox-binsh",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox-binsh",
+      "origin": "spdx",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MPL-2.0 AND MIT"
+      ],
+      "name": "ca-certificates",
+      "origin": "apk",
+      "version": "20261020-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT OR MPL-2.0"
+      ],
+      "name": "ca-certificates",
+      "origin": "spdx",
+      "version": "20261020-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MPL-2.0 AND MIT"
+      ],
+      "name": "ca-certificates-bundle",
+      "origin": "apk",
+      "version": "20261020-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT OR MPL-2.0"
+      ],
+      "name": "ca-certificates-bundle",
+      "origin": "spdx",
+      "version": "20261020-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "gcc",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "gcc",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-3.0-or-later OR GPL-2.0-or-later"
+      ],
+      "name": "gmp",
+      "origin": "apk",
+      "version": "6.3.0-r4"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-3.0-or-later"
+      ],
+      "name": "gmp",
+      "origin": "spdx",
+      "version": "6.3.0-r4"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "isl26",
+      "origin": "apk",
+      "version": "0.26-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "isl26",
+      "origin": "spdx",
+      "version": "0.26-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "jansson",
+      "origin": "apk",
+      "version": "2.15.0-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "jansson",
+      "origin": "spdx",
+      "version": "2.15.0-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "libapk",
+      "origin": "apk",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "libapk",
+      "origin": "spdx",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libatomic",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "libatomic",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libcrypto3",
+      "origin": "apk",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libcrypto3",
+      "origin": "spdx",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libgcc",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "libgcc",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libgcc-static",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "libgcc-static",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libgomp",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "libgomp",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libssl3",
+      "origin": "apk",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libssl3",
+      "origin": "spdx",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libstdc++",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-or-later OR LGPL-2.1-or-later"
+      ],
+      "name": "libstdc++",
+      "origin": "spdx",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-3.0-or-later"
+      ],
+      "name": "mpc1",
+      "origin": "apk",
+      "version": "1.3.1-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "LGPL-3.0-or-later"
+      ],
+      "name": "mpc1",
+      "origin": "spdx",
+      "version": "1.3.1-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-3.0-or-later"
+      ],
+      "name": "mpfr4",
+      "origin": "apk",
+      "version": "4.2.2-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "LGPL-3.0-or-later"
+      ],
+      "name": "mpfr4",
+      "origin": "spdx",
+      "version": "4.2.2-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl",
+      "origin": "apk",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl",
+      "origin": "spdx",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl-dev",
+      "origin": "apk",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl-dev",
+      "origin": "spdx",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT AND BSD-2-Clause AND GPL-2.0-or-later"
+      ],
+      "name": "musl-utils",
+      "origin": "apk",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "BSD-2-Clause OR GPL-2.0-or-later OR MIT"
+      ],
+      "name": "musl-utils",
+      "origin": "spdx",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "openssl",
+      "origin": "spdx",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "pax-utils",
+      "origin": "spdx",
+      "version": "1.3.9-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "none",
+      "licences": [],
+      "name": "sbom",
+      "origin": "spdx",
+      "version": ""
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "scanelf",
+      "origin": "apk",
+      "version": "1.3.9-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "scanelf",
+      "origin": "spdx",
+      "version": "1.3.9-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "ssl_client",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "ssl_client",
+      "origin": "spdx",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Zlib"
+      ],
+      "name": "zlib",
+      "origin": "apk",
+      "version": "1.3.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "Zlib"
+      ],
+      "name": "zlib",
+      "origin": "spdx",
+      "version": "1.3.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later"
+      ],
+      "name": "zstd",
+      "origin": "spdx",
+      "version": "1.5.7-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later"
+      ],
+      "name": "zstd-libs",
+      "origin": "apk",
+      "version": "1.5.7-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "spdx",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later"
+      ],
+      "name": "zstd-libs",
+      "origin": "spdx",
+      "version": "1.5.7-r2"
+    }
+  ],
+  "pinnedDigest": "sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:cfbeb9c8c956f048a081ae034a7c8ffbd60242f3ff76b645d3a41523f665f761",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [
+    "/bin/busybox"
+  ],
+  "unpackagedExecutables": [
+    "/usr/local/cargo/bin/rustup",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/cargo",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/rust-gdb",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/rust-gdbgui",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/rust-lldb",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/rustc",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/bin/rustdoc",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/gcc-ld/ld.lld",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/gcc-ld/ld64.lld",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/gcc-ld/lld-link",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/gcc-ld/wasm-ld",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-lld",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-objcopy",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/bin/wasm-component-ld",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl/lib/libstd-3d07eacd58376ffa.so",
+    "/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-musl/libexec/rust-analyzer-proc-macro-srv"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 36,
+    "predicateType": "https://spdx.dev/Document",
+    "present": true,
+    "sha256": "9a2dbaaf38e7f392ad46fd166ae92f01a4b3d13567e5239868be6e07e00392f9"
+  },
+  "walG": []
+}
