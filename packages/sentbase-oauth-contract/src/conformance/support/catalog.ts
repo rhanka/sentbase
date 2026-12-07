@@ -171,19 +171,3 @@ export async function schemaList(sql: SqlPort): Promise<string[]> {
   const rows = (await sql.query("SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname")).rows;
   return rows.map((row) => String(row.nspname));
 }
-
-/** Objects of `schema` that depend on an extension (§5.2 `c5.at-rest`). */
-export async function extensionDependencies(sql: SqlPort, schema: string): Promise<number> {
-  const rows = (
-    await sql.query(
-      `SELECT count(*)::int AS count
-         FROM pg_catalog.pg_depend d
-         JOIN pg_catalog.pg_class c ON c.oid = CASE WHEN d.classid = pg_catalog.pg_class::regclass THEN d.objid ELSE NULL END
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE d.refclassid = pg_catalog.pg_extension::regclass
-          AND n.nspname = $1`,
-      [schema],
-    )
-  ).rows;
-  return Number(rows[0]?.count ?? 0);
-}

@@ -182,7 +182,7 @@ export const caseC4: CaseDefinition = {
         );
         // The value the receipt carries is the one the routes observe; C4 only proves a subject boots
         // and that both numbers are the integers §6 requires.
-        equal((await subject.jwks.listPublic()).length >= 0, true, "a booted subject");
+        assert(Array.isArray(await subject.jwks.listPublic()), "a booted subject lists public JWKs");
       },
     },
   ],
