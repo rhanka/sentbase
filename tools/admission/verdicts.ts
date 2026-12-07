@@ -271,6 +271,7 @@ export function operandReasons(
     else if (server.version !== client.version) reasons.push("binary-version-mismatch");
     const serverFact = evidence.binaries?.[serverPath];
     if (!serverFact || serverFact.size === 0) reasons.push(`missing-binary:${serverPath}`);
+    else if (!isExecutable(serverFact)) reasons.push(`binary-not-executable:${serverPath}`);
   }
   return sortedReasons(reasons);
 }
@@ -481,8 +482,10 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
     else {
       const allow = subject.firstParty ? policy.firstPartyAllow : policy.allow;
       const cls = reasonClassFor(expression, { ...policy, allow });
-      if (cls === "licence-unknown") reasons.push(`licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`);
-      else if (cls === "licence-not-allowed" && subject.firstParty) reasons.push(`first-party-not-mit:${subject.ref}`);
+      // A first-party workspace is ours: any licence outside `firstPartyAllow` is the structural
+      // `first-party-not-mit`, never a class a decision could cover (§3.6).
+      if (subject.firstParty) reasons.push(`first-party-not-mit:${subject.ref}`);
+      else if (cls === "licence-unknown") reasons.push(`licence-unknown:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}`);
       else if (cls !== null) reasons.push(`${cls}:${subject.kind === "npm" ? "npm" : "cargo"}:${subject.ref}(${expression})`);
     }
     return sortedReasons(reasons);
@@ -497,12 +500,12 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
   // Rule 3: Python in every scope. The scope only decides whether `blocked` gates.
   if (pythonPresent(evidence)) reasons.push("python-present");
 
-  // Rule 2: a closure not described by a package database.
+  // Rule 2: the closure is the package database. `evidence.binaries` only lists the operand paths,
+  // so it says nothing about the rest of the image: what lifts the reason is a package database that
+  // enumerates the packages, or a verified upstream SBOM (§3.6 rule 2).
   const sbom = evidence.upstreamSbom;
-  const closureVerified = (sbom?.present ?? false) && (sbom?.applicationPackageCount ?? 0) > 0;
-  if (!closureVerified && subject.kind === "image" && evidence.binaries && Object.keys(evidence.binaries).length === 0) {
-    reasons.push("closure-unverified");
-  }
+  const closureVerified = ((sbom?.present ?? false) && (sbom?.applicationPackageCount ?? 0) > 0) || (evidence.packages?.length ?? 0) > 0;
+  if (!closureVerified && subject.kind === "image") reasons.push("closure-unverified");
 
   // Rule 4: ledger.
   if (evidence.ledger === "not-admitted") reasons.push("ledger-not-admitted");
