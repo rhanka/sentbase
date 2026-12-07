@@ -10,6 +10,7 @@ import {
   constants,
   createPrivateKey,
   createPublicKey,
+  sign as cryptoSign,
   verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
@@ -18,6 +19,18 @@ export const SUPPORTED_ALGS = ["ES256", "ES384", "EdDSA", "RS256", "PS256"] as c
 export type SupportedAlg = (typeof SUPPORTED_ALGS)[number];
 
 const CURVE_OF: Record<string, string> = { ES256: "P-256", ES384: "P-384", EdDSA: "Ed25519" };
+
+function digestAlg(alg: SupportedAlg): string | null {
+  if (alg === "EdDSA") return null;
+  if (alg === "ES384") return "sha384";
+  return "sha256";
+}
+
+function cryptoOptions(alg: SupportedAlg): Record<string, unknown> {
+  if (alg === "ES256" || alg === "ES384") return { dsaEncoding: "ieee-p1363" };
+  if (alg === "PS256") return { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 };
+  return {};
+}
 
 export function isSupportedAlg(alg: string): alg is SupportedAlg {
   return (SUPPORTED_ALGS as readonly string[]).includes(alg);
@@ -32,6 +45,13 @@ export function publicKeyOf(jwk: Record<string, string>): KeyObject | null {
   }
 }
 
+/** Signs `data` into JOSE JWS signature bytes (RFC 7518 §3) from a PKCS#8 DER private key. */
+export function signJws(alg: string, privateKeyPkcs8: Uint8Array, data: Uint8Array): Uint8Array {
+  if (!isSupportedAlg(alg)) throw new Error("unsupported-alg:" + alg);
+  const key = createPrivateKey({ key: Buffer.from(privateKeyPkcs8), format: "der", type: "pkcs8" });
+  return new Uint8Array(cryptoSign(digestAlg(alg), data, { key, ...cryptoOptions(alg) } as never));
+}
+
 /**
  * Verifies a JWS signature (RFC 7518 §3) over `data`.
  *
@@ -41,15 +61,8 @@ export function publicKeyOf(jwk: Record<string, string>): KeyObject | null {
 export function verifyJws(alg: string, jwk: Record<string, string>, data: Uint8Array, signature: Uint8Array): boolean {
   const key = publicKeyOf(jwk);
   if (!key || !isSupportedAlg(alg)) return false;
-  const options: Record<string, unknown> = {};
-  if (alg === "ES256" || alg === "ES384") {
-    options.dsaEncoding = "ieee-p1363";
-  } else if (alg === "PS256") {
-    options.padding = constants.RSA_PKCS1_PSS_PADDING;
-    options.saltLength = 32;
-  }
   try {
-    return cryptoVerify(null, data, { key, ...options } as never, signature);
+    return cryptoVerify(digestAlg(alg), data, { key, ...cryptoOptions(alg) } as never, signature);
   } catch {
     return false;
   }

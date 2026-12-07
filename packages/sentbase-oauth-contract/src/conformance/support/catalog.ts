@@ -120,7 +120,7 @@ export async function catalogSnapshot(sql: SqlPort, schema: string, normaliseTo 
   const data = await snapshot(sql, schema);
   const text = stable(data);
   if (schema === normaliseTo) return text;
-  return text.split(JSON.stringify(schema)).join(JSON.stringify(normaliseTo));
+  return text.split(schema).join(normaliseTo);
 }
 
 /** The catalogue digest of §5.2 C9: SHA-256 over the normalised snapshot. */

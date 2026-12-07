@@ -69,11 +69,22 @@ describe("instrumentSql", () => {
     expect(Buffer.from(captured).toString()).toBe("secret");
   });
 
-  it("records an input it cannot normalise as opaque", async () => {
+  it("records an input it cannot normalise as opaque and preserves standard QueryConfig options", async () => {
     const pool = fakePool([1]);
     const sql = instrumentSql(pool);
+    await sql.query({ text: "SELECT 1", values: [], rowMode: "array" } as unknown as SqlQueryInput);
+    expect(sql.trace()[0]!.opaque).toBeUndefined();
     await sql.query({ text: "SELECT 1", values: [], callback: () => {} } as unknown as SqlQueryInput);
-    expect(sql.trace()[0]!.opaque).toBe(true);
+    expect(sql.trace()[1]!.opaque).toBe(true);
+    await sql.query({ submit: () => {} } as unknown as SqlQueryInput);
+    expect(sql.trace()[2]!.opaque).toBe(true);
+  });
+
+  it("passes non-instrumented pool members through unchanged", () => {
+    const pool = Object.assign(fakePool([1]), { customTag: "drizzle-ready", ping: () => "pong" });
+    const sql = instrumentSql(pool) as unknown as typeof pool;
+    expect(sql.customTag).toBe("drizzle-ready");
+    expect(sql.ping()).toBe("pong");
   });
 
   it("notifies listeners and unsubscribes them", async () => {

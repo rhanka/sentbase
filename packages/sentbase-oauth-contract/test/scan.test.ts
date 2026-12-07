@@ -30,21 +30,30 @@ describe("encodings", () => {
     for (const form of trimmed) expect(form.length).toBeLessThan(canonical.length);
   });
 
-  it("finds a secret behind 1 and 2 filler bytes of a larger encoded structure", () => {
+  it("finds a secret behind 1 and 2 filler bytes in both base64 and base64url", () => {
     const registry = new SecretRegistry();
     registry.add("data-key", bytes(secret));
     for (const filler of [1, 2]) {
       const wrapped = Buffer.concat([Buffer.alloc(filler, 0x7a), Buffer.from(secret), Buffer.alloc(3, 0x7a)]);
-      const encoded = wrapped.toString("base64");
-      expect(registry.scanText("{\"wrapped\":\"" + encoded + "\"}").length, "filler " + filler).toBeGreaterThan(0);
+      for (const encoding of ["base64", "base64url"] as const) {
+        const encoded = wrapped.toString(encoding);
+        expect(registry.scanText("{\"wrapped\":\"" + encoded + "\"}").length, `${encoding} filler ${filler}`).toBeGreaterThan(0);
+      }
     }
+  });
+
+  it("scans bytea values as both raw bytes and UTF-8 text (including PEM markers)", () => {
+    const registry = new SecretRegistry();
+    registry.add("data-key", bytes(secret));
+    const pemBytes = Buffer.from("-----BEGIN PRIVATE KEY-----\nMFkw\n-----END PRIVATE KEY-----", "utf8");
+    expect(registry.scanValue(pemBytes).map((hit) => hit.label)).toContain("private-key-marker");
   });
 });
 
 describe("SecretRegistry", () => {
   it("refuses a secret shorter than 16 bytes", () => {
     const registry = new SecretRegistry();
-    expect(() => registry.add("short", bytes("sbcanary-abc"))).toThrow(/16/);
+    expect(() => registry.add("client-secret", bytes("sbcanary-abc"))).toThrow(/16/);
   });
 
   it("finds a secret in a longer text haystack", () => {
