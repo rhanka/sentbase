@@ -12,7 +12,12 @@ import {
   type RecoveryConfig,
   type TargetConfig,
 } from "./config.js";
-import { deepBlockedReason, deepVerify, kidOf } from "./deep.js";
+import {
+  createDeepVerifier,
+  deepBlockedReason,
+  kidOf,
+  type DeepBaseCrossCheck,
+} from "./deep.js";
 import { doctor, type DoctorFinding } from "./doctor.js";
 import {
   defaultExecFile,
@@ -272,6 +277,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         baseGroups.set(backupId, group);
       }
       const bases: BasePrefix[] = [];
+      const deepBases: DeepBaseCrossCheck[] = [];
+      const deepManifestErrors: string[] = [];
       for (const [backupId, entries] of baseGroups) {
         const jsonKey = `${basePrefix}${backupId}/backup.json`;
         const sealedKey = `${jsonKey}.sbenc`;
@@ -279,14 +286,31 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         const oldestLastModified =
           entries.map((entry) => entry.lastModified).filter(Boolean).sort()[0] ?? null;
         let record: BaseBackupRecord | null = null;
+        let cleartextManifest: Buffer | null = null;
         if (entries.some((entry) => entry.name === jsonKey)) {
           try {
-            record = parseRecord(await reader.get(jsonKey));
+            cleartextManifest = await reader.get(jsonKey);
+            record = parseRecord(cleartextManifest);
           } catch {
             record = null;
           }
         }
         bases.push({ backupId, record, hasCompletionMarker, oldestLastModified });
+        if (hasCompletionMarker) {
+          if (cleartextManifest !== null && record !== null) {
+            deepBases.push({
+              backupId,
+              manifestName: jsonKey,
+              cleartextManifest,
+              sealedManifestName: sealedKey,
+              record,
+            });
+          } else {
+            deepManifestErrors.push(
+              `${jsonKey}: marker-bearing base has missing or unparseable cleartext backup.json`,
+            );
+          }
+        }
       }
 
       const fencePrefix = fenceKey(prefix);
@@ -310,18 +334,21 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         const sealedKeys = s3Entries
           .filter((entry) => entry.key.endsWith(".sbenc"))
           .map((entry) => entry.key);
-        const deepObjects = [];
-        for (const key of sealedKeys) {
-          deepObjects.push({ name: key, sealed: await reader.get(key) });
-        }
-        const deepReport = deepVerify({
-          objects: deepObjects,
+        const verifier = createDeepVerifier({
           mode: config.encryption.mode,
           privateKeys,
           expectedKid,
+          bases: deepBases,
         });
+        for (const key of sealedKeys) {
+          verifier.verifyObject({ name: key, sealed: await reader.get(key) });
+        }
+        const deepReport = verifier.finish();
         const cap = (level: VerifyLevel): VerifyLevel =>
           target.required ? level : (Math.min(level, 2) as VerifyLevel);
+        for (const detail of deepManifestErrors) {
+          report.findings.push({ check: "manifest", level: cap(3), detail });
+        }
         for (const finding of deepReport.findings) {
           report.findings.push({ ...finding, level: cap(finding.level) });
         }

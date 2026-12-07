@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { deepVerify, deepBlockedReason, type DeepBaseCrossCheck } from "../src/deep.js";
 import { encrypt, generateKeyPair, kidOf } from "../src/sbenc.js";
+import { sha256 } from "../src/backup.js";
 import { zstdCompressSync } from "node:zlib";
 
 const keys = generateKeyPair();
@@ -124,31 +125,93 @@ describe("verify --deep", () => {
     expect(report.findings[0]!.detail).toMatch(/acme\/prod\/v1\/status\/archiver\.json/);
   });
 
-  it("cross-checks the cleartext manifest against the sealed one", () => {
-    const manifest = "acme/prod/v1/base/20261205T100000Z-1a2b/backup.json";
+  it("cross-checks the cleartext manifest against the decompressed sealed manifest and checks part sha256/sizes", () => {
+    const backupId = "20261205T100000Z-1a2b";
+    const manifest = `acme/prod/v1/base/${backupId}/backup.json`;
     const sealedManifest = `${manifest}.sbenc`;
+    const partKey = `acme/prod/v1/base/${backupId}/part-00000.zst.sbenc`;
+    const partPlain = Buffer.from("tar-payload-bytes-0001");
+    const partSealed = encrypt({
+      plaintext: zstdCompressSync(partPlain),
+      objectKey: partKey,
+      publicKey: keys.publicKey,
+    });
+    const clearBytes = Buffer.from('{"backupId":"20261205T100000Z-1a2b","v":1}');
     const base: DeepBaseCrossCheck = {
+      backupId,
       manifestName: manifest,
+      cleartextManifest: clearBytes,
       sealedManifestName: sealedManifest,
-      record: { backupId: "20261205T100000Z-1a2b", parts: [] },
+      record: {
+        backupId,
+        parts: [
+          {
+            name: "part-00000.zst.sbenc",
+            sha256: sha256(partSealed),
+            plaintextBytes: partPlain.length,
+            ciphertextBytes: partSealed.length,
+          },
+        ],
+      },
     };
-    const objects = [
-      { name: manifest, sealed: sealedObject(manifest, '{"backupId":"a"}') },
-      { name: sealedManifest, sealed: sealedObject(sealedManifest, '{"backupId":"b"}') },
-    ];
-    const report = deepVerify({ objects, base, privateKeys: [keys.privateKey], expectedKid: kidOf(keys.publicKey) });
-    expect(report.exitCode).toBe(3);
-    expect(report.findings[0]!.check).toBe("manifest");
 
-    const same = deepVerify({
+    // Matching cleartext, decompressed sealed manifest, and part sha256/plaintextBytes/ciphertextBytes pass.
+    const clean = deepVerify({
       objects: [
-        { name: manifest, sealed: sealedObject(manifest, '{"backupId":"a"}') },
-        { name: sealedManifest, sealed: sealedObject(sealedManifest, '{"backupId":"a"}') },
+        { name: sealedManifest, sealed: sealedObject(sealedManifest, clearBytes.toString("utf8")) },
+        { name: partKey, sealed: partSealed },
       ],
-      base,
+      bases: [base],
       privateKeys: [keys.privateKey],
       expectedKid: kidOf(keys.publicKey),
     });
-    expect(same.findings).toEqual([]);
+    expect(clean.findings).toEqual([]);
+    expect(clean.exitCode).toBe(0);
+
+    // Cleartext differs from decompressed sealed manifest -> level 3 manifest finding.
+    const mismatch = deepVerify({
+      objects: [
+        { name: sealedManifest, sealed: sealedObject(sealedManifest, '{"backupId":"20261205T100000Z-1a2b","v":2}') },
+        { name: partKey, sealed: partSealed },
+      ],
+      bases: [base],
+      privateKeys: [keys.privateKey],
+      expectedKid: kidOf(keys.publicKey),
+    });
+    expect(mismatch.exitCode).toBe(3);
+    expect(mismatch.findings.some((f) => f.check === "manifest")).toBe(true);
+
+    // Same-size validly re-encrypted replacement part -> caught by part sha256.
+    const replacementPlain = Buffer.from("tar-payload-bytes-9999");
+    const replacementSealed = encrypt({
+      plaintext: zstdCompressSync(replacementPlain),
+      objectKey: partKey,
+      publicKey: keys.publicKey,
+    });
+    expect(replacementSealed.length).toBe(partSealed.length);
+    const swapped = deepVerify({
+      objects: [
+        { name: sealedManifest, sealed: sealedObject(sealedManifest, clearBytes.toString("utf8")) },
+        { name: partKey, sealed: replacementSealed },
+      ],
+      bases: [base],
+      privateKeys: [keys.privateKey],
+      expectedKid: kidOf(keys.publicKey),
+    });
+    expect(swapped.exitCode).toBe(3);
+    expect(swapped.findings.some((f) => f.check === "part sha256")).toBe(true);
+
+    // record.backupId !== directory backupId -> level 3 manifest finding.
+    const badId = deepVerify({
+      objects: [
+        { name: sealedManifest, sealed: sealedObject(sealedManifest, clearBytes.toString("utf8")) },
+        { name: partKey, sealed: partSealed },
+      ],
+      bases: [{ ...base, record: { ...base.record, backupId: "20261205T100000Z-ffff" } }],
+      privateKeys: [keys.privateKey],
+      expectedKid: kidOf(keys.publicKey),
+    });
+    expect(badId.exitCode).toBe(3);
+    expect(badId.findings.some((f) => f.check === "manifest")).toBe(true);
   });
 });

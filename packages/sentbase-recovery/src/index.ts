@@ -213,12 +213,15 @@ export { planReplicate, type ReplicatePlan } from "./replicate.js";
 
 export {
   crossCheckBase,
+  createDeepVerifier,
   deepVerify,
   deepBlockedReason,
   type DeepBaseCrossCheck,
   type DeepFinding,
   type DeepObject,
   type DeepReport,
+  type DeepVerifier,
+  type VerifiedObjectSummary,
 } from "./deep.js";
 
 export { parseArgs, usage, main, UsageError, type Cli, type CliResult, type Invocation } from "./cli.js";

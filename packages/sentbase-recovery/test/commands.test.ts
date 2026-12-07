@@ -425,6 +425,60 @@ describe("default wired commands", () => {
     await expect(
       run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: true } }),
     ).rejects.toThrow(/--key-env/);
+
+    // Tamper ONLY cleartext backup.json (valid JSON with matching part sizes): shallow passes, deep MUST fail.
+    const tamperedRec = serializeRecord({ ...rec, toolVersion: "9.9.9" });
+    const tamperedBuckets = {
+      "acme-offsite": new Map(buckets["acme-offsite"]),
+    };
+    tamperedBuckets["acme-offsite"]!.set("acme/prod/v1/base/20261206T100000Z-1a2b/backup.json", {
+      body: tamperedRec,
+      lastModified: "2026-12-06T10:05:00Z",
+    });
+    const runTampered = makeRunCommand({
+      execFile: makeFakeS3(tamperedBuckets).execFile,
+      env: { ...env, RECOVERY_KEY: keys.privateKey },
+      now: () => nowMs,
+    });
+    expect(
+      (await runTampered({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } })).exitCode,
+    ).toBe(0);
+    const tamperedDeep = await runTampered({
+      command: ["verify"],
+      options: { config: join(dir, "config.json"), deep: true, keyEnv: ["RECOVERY_KEY"] },
+    });
+    expect(tamperedDeep.exitCode).toBe(3);
+    expect(tamperedDeep.stdout).toMatch(/manifest/);
+
+    // Replace part-00000 with a different valid sbenc1 object of the EXACT same ciphertext size:
+    // shallow passes, deep MUST fail on part sha256.
+    const replacementSealed = encrypt({
+      plaintext: zstdCompressSync(Buffer.from("ALT")),
+      objectKey: partKey,
+      publicKey: keys.publicKey,
+    });
+    expect(replacementSealed.length).toBe(partSealed.length);
+    const swappedBuckets = {
+      "acme-offsite": new Map(buckets["acme-offsite"]),
+    };
+    swappedBuckets["acme-offsite"]!.set(partKey, {
+      body: replacementSealed,
+      lastModified: "2026-12-06T10:04:00Z",
+    });
+    const runSwapped = makeRunCommand({
+      execFile: makeFakeS3(swappedBuckets).execFile,
+      env: { ...env, RECOVERY_KEY: keys.privateKey },
+      now: () => nowMs,
+    });
+    expect(
+      (await runSwapped({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } })).exitCode,
+    ).toBe(0);
+    const swappedDeep = await runSwapped({
+      command: ["verify"],
+      options: { config: join(dir, "config.json"), deep: true, keyEnv: ["RECOVERY_KEY"] },
+    });
+    expect(swappedDeep.exitCode).toBe(3);
+    expect(swappedDeep.stdout).toMatch(/part sha256/);
   });
 
   it("wires prune dry-run and --apply with pruner credentials for list/delete", async () => {
