@@ -531,7 +531,7 @@ describe("image receipt expiry", () => {
   const decision = (overrides: Partial<Decision> = {}): Decision => ({
     id: "EX-20261201-01",
     decidedBy: "owner",
-    decidedAt: "2026-12-01",
+    decidedAt: "2026-12-01T10:00:00Z",
     via: "dossier",
     verbatim: "accepted",
     subjects: [{ ...subject, reasonsSha256: reasonsSha256(subject.reasons) }],

@@ -69,12 +69,43 @@ export function reasonClass(reason: string): ReasonClass {
 
 // --- UTC day arithmetic (§4) -------------------------------------------------------------
 
-/** Integer UTC calendar day of a plain date or an ISO-8601 instant, offset resolved first. */
-export function utcDay(value: string): number {
-  const instant = /T/.test(value) ? Date.parse(value) : Date.parse(`${value}T00:00:00Z`);
-  if (Number.isNaN(instant)) throw new Error(`invalid date or instant ${value}`);
-  const date = new Date(instant);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 86_400_000;
+const PLAIN_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
+}
+
+/**
+ * Integer UTC calendar day of a plain date (`YYYY-MM-DD`) or an ISO-8601 instant with an explicit
+ * timezone offset (`Z` or `±HH:MM`), offset resolved first. Rejects offset-less instants and
+ * non-existent calendar dates.
+ */
+export function utcDay(value: string, expectedKind?: "date" | "instant"): number {
+  const dateMatch = PLAIN_DATE.exec(value);
+  if (dateMatch) {
+    if (expectedKind === "instant") throw new Error(`invalid ISO instant (plain date given): ${value}`);
+    const year = Number(dateMatch[1]);
+    const month = Number(dateMatch[2]);
+    const day = Number(dateMatch[3]);
+    if (!isValidCalendarDate(year, month, day)) throw new Error(`invalid calendar date: ${value}`);
+    return Date.UTC(year, month - 1, day) / 86_400_000;
+  }
+  const instantMatch = ISO_INSTANT.exec(value);
+  if (instantMatch) {
+    if (expectedKind === "date") throw new Error(`invalid plain date (instant given): ${value}`);
+    const year = Number(instantMatch[1]);
+    const month = Number(instantMatch[2]);
+    const day = Number(instantMatch[3]);
+    if (!isValidCalendarDate(year, month, day)) throw new Error(`invalid calendar date in instant: ${value}`);
+    const instant = Date.parse(value);
+    if (Number.isNaN(instant)) throw new Error(`invalid ISO instant: ${value}`);
+    const date = new Date(instant);
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 86_400_000;
+  }
+  throw new Error(`invalid date or instant: ${value}`);
 }
 
 export function todayUtcDay(): number {
@@ -343,16 +374,21 @@ function runCommandText(body: string): string {
  */
 export function dockerfileReasons(text: string, options: { buildOutputs: string[] }): string[] {
   const reasons: string[] = [];
+  const pinnedStages = new Set<string>();
   for (const line of instructions(text)) {
     const [verb] = shellWords(line);
     const upper = (verb ?? "").toUpperCase();
     if (upper === "FROM") {
       const words = shellWords(line).filter((word) => !word.startsWith("--"));
       const reference = words[1] ?? "";
-      // A stage alias (`AS build`) is not a base image: it has no digest, so it never passes.
-      const stage = words.slice(2).map((word) => word.toUpperCase());
-      const alias = stage[0] === "AS";
-      if (alias || !PINNED_DIGEST.test(reference) || VARIABLE.test(reference)) reasons.push("unpinned-base");
+      const stageName = (words[2] ?? "").toUpperCase() === "AS" ? words[3] : undefined;
+      const isPinnedRef = PINNED_DIGEST.test(reference) && !VARIABLE.test(reference);
+      const isPinnedStage = !VARIABLE.test(reference) && pinnedStages.has(reference.toLowerCase());
+      if (isPinnedRef || isPinnedStage) {
+        if (stageName) pinnedStages.add(stageName.toLowerCase());
+      } else {
+        reasons.push("unpinned-base");
+      }
       continue;
     }
     const body = line.slice(verb!.length);
@@ -438,8 +474,8 @@ export function decisionCovers(
   let decidedDay: number;
   let expiresDay: number;
   try {
-    decidedDay = utcDay(decision.decidedAt);
-    expiresDay = utcDay(decision.expires);
+    decidedDay = utcDay(decision.decidedAt, "instant");
+    expiresDay = utcDay(decision.expires, "date");
   } catch {
     return false;
   }

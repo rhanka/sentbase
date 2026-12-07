@@ -17,6 +17,7 @@ export interface Component {
   scope: Scope;
   integrity: string | null;
   firstParty?: boolean;
+  dependsOn?: string[];
 }
 
 interface LockEntry {
@@ -25,6 +26,8 @@ interface LockEntry {
   dev?: boolean;
   link?: boolean;
   integrity?: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
 }
 
 interface OverlayEntry {
@@ -55,22 +58,52 @@ function npmExpression(name: string, version: string, entry: LockEntry, overlay:
   return candidate.integrity === integrity ? candidate.expression : null;
 }
 
+/** Package URL spec for npm: scoped names encode `@` as `%40` and preserve the `/` separator. */
+function npmPurl(name: string, version: string): string {
+  const encoded = name.startsWith("@") ? `%40${name.slice(1)}` : name;
+  return `pkg:npm/${encoded}@${version}`;
+}
+
 export function npmComponents(lockfileText: string, overlay: Overlay = {}): Component[] {
   const lock = JSON.parse(lockfileText) as { packages?: Record<string, LockEntry> };
-  const components: Component[] = [];
-  for (const [path, entry] of Object.entries(lock.packages ?? {})) {
+  const packages = lock.packages ?? {};
+  const purlByPath = new Map<string, string>();
+  const rawEntries: { path: string; name: string; version: string; purl: string; entry: LockEntry }[] = [];
+  for (const [path, entry] of Object.entries(packages)) {
     const name = npmName(path);
     if (!name || entry.link) continue;
     const version = entry.version ?? "";
-    components.push({
+    const purl = npmPurl(name, version);
+    purlByPath.set(path, purl);
+    rawEntries.push({ path, name, version, purl, entry });
+  }
+  const resolveDep = (fromPath: string, depName: string): string | null => {
+    let dir = fromPath;
+    for (;;) {
+      const candidate = dir ? `${dir}/node_modules/${depName}` : `node_modules/${depName}`;
+      const hit = purlByPath.get(candidate);
+      if (hit) return hit;
+      if (!dir) return null;
+      const idx = dir.lastIndexOf("/node_modules/");
+      dir = idx >= 0 ? dir.slice(0, idx) : "";
+    }
+  };
+  const components: Component[] = rawEntries.map(({ path, name, version, purl, entry }) => {
+    const depNames = [
+      ...Object.keys(entry.dependencies ?? {}),
+      ...Object.keys(entry.optionalDependencies ?? {}),
+    ];
+    const dependsOn = [...new Set(depNames.map((d) => resolveDep(path, d)).filter((x): x is string => x !== null))].sort();
+    return {
       name,
       version,
-      purl: `pkg:npm/${name.replace("/", "%2F")}@${version}`,
+      purl,
       expression: npmExpression(name, version, entry, overlay),
       scope: entry.dev ? "toolchain" : "release",
       integrity: entry.integrity ?? null,
-    });
-  }
+      dependsOn,
+    };
+  });
   return components.sort((a, b) => (a.purl < b.purl ? -1 : a.purl > b.purl ? 1 : 0));
 }
 
@@ -185,6 +218,15 @@ export function parseCargoLockChecksums(lockText: string): Map<string, string> {
 export function cargoComponents(metadata: CargoMetadata, checksums?: ReadonlyMap<string, string>): Component[] {
   const assignment = cargoScopeAssignment(metadata);
   const packages = new Map((metadata.packages ?? []).map((item) => [item.id, item]));
+  const nodes = new Map((metadata.resolve?.nodes ?? []).map((node) => [node.id, node]));
+  const purlOf = (id: string): string | null => {
+    const item = packages.get(id);
+    return item ? `pkg:cargo/${item.name}@${item.version}` : null;
+  };
+  const depsOf = (id: string): string[] => {
+    const deps = nodes.get(id)?.deps ?? [];
+    return [...new Set(deps.map((d) => purlOf(d.pkg ?? d.name)).filter((x): x is string => x !== null))].sort();
+  };
   const components: Component[] = [];
   for (const id of metadata.workspace_members ?? []) {
     const item = packages.get(id);
@@ -198,6 +240,7 @@ export function cargoComponents(metadata: CargoMetadata, checksums?: ReadonlyMap
       scope: "release",
       integrity: null,
       firstParty: true,
+      dependsOn: depsOf(id),
     });
   }
   for (const [id, scope] of assignment) {
@@ -211,6 +254,7 @@ export function cargoComponents(metadata: CargoMetadata, checksums?: ReadonlyMap
       expression: typeof item.license === "string" && item.license.trim().length > 0 ? item.license.trim() : null,
       scope,
       integrity: checksum ? `sha256:${checksum}` : null,
+      dependsOn: depsOf(id),
     });
   }
   return components.sort((a, b) => (a.purl < b.purl ? -1 : a.purl > b.purl ? 1 : 0));
@@ -276,6 +320,7 @@ export function renderSbom(components: Component[], options: { generator: "npm" 
     metadata: {
       component: { name: `sentbase-${options.generator}-closure`, type: "application" },
       properties: [
+        { name: "sentbase:cyclonedxSubset", value: "minimal-1.6" },
         { name: "sentbase:generator", value: options.generator },
         { name: "sentbase:inputSha256", value: options.inputSha256 },
       ],
@@ -294,7 +339,10 @@ export function renderSbom(components: Component[], options: { generator: "npm" 
       type: "library",
       version: component.version,
     })),
-    dependencies: sorted.map((component) => ({ ref: component.purl })),
+    dependencies: sorted.map((component) => ({
+      ref: component.purl,
+      ...(component.dependsOn && component.dependsOn.length > 0 ? { dependsOn: [...new Set(component.dependsOn)].sort() } : {}),
+    })),
   };
   return stableJson(document);
 }

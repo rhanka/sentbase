@@ -5426,21 +5426,47 @@
   ],
   "dependencies": [
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/getrandom@0.3.4",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/version_check@0.9.5",
+        "pkg:cargo/zerocopy@0.8.48"
+      ],
       "ref": "pkg:cargo/ahash@0.8.12"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/memchr@2.8.0"
+      ],
       "ref": "pkg:cargo/aho-corasick@1.1.4"
     },
     {
       "ref": "pkg:cargo/allocator-api2@0.2.21"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anstyle@1.0.14",
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/unicode-width@0.2.3"
+      ],
       "ref": "pkg:cargo/annotate-snippets@0.12.18"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anstyle-parse@1.0.0",
+        "pkg:cargo/anstyle-query@1.1.5",
+        "pkg:cargo/anstyle@1.0.14",
+        "pkg:cargo/colorchoice@1.0.5",
+        "pkg:cargo/is_terminal_polyfill@1.70.2",
+        "pkg:cargo/utf8parse@0.2.2"
+      ],
       "ref": "pkg:cargo/anstream@1.0.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/utf8parse@0.2.2"
+      ],
       "ref": "pkg:cargo/anstyle-parse@1.0.0"
     },
     {
@@ -5450,6 +5476,9 @@
       "ref": "pkg:cargo/anstyle@1.0.14"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/serde@1.0.229"
+      ],
       "ref": "pkg:cargo/anyerror@0.1.13"
     },
     {
@@ -5462,15 +5491,36 @@
       "ref": "pkg:cargo/arrayvec@0.7.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/event-listener-strategy@0.5.4",
+        "pkg:cargo/event-listener@5.4.1",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/pin-project-lite@0.2.17"
+      ],
       "ref": "pkg:cargo/async-broadcast@0.7.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/async-stream-impl@0.3.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/async-stream-impl@0.3.6",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/pin-project-lite@0.2.17"
+      ],
       "ref": "pkg:cargo/async-stream@0.3.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/async-trait@0.1.92"
     },
     {
@@ -5480,6 +5530,10 @@
       "ref": "pkg:cargo/autocfg@1.5.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/fastrand@2.4.1",
+        "pkg:cargo/tokio@1.52.2"
+      ],
       "ref": "pkg:cargo/backon@1.6.0"
     },
     {
@@ -5492,21 +5546,46 @@
       "ref": "pkg:cargo/bitflags@2.11.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/generic-array@0.14.7"
+      ],
       "ref": "pkg:cargo/block-buffer@0.10.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/proc-macro-crate@3.5.0",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/borsh-derive@1.6.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/borsh-derive@1.6.1",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/cfg_aliases@0.2.1"
+      ],
       "ref": "pkg:cargo/borsh@1.6.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/rust_decimal@1.43.0",
+        "pkg:cargo/schemars@1.2.1",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/utf8-width@0.1.8"
+      ],
       "ref": "pkg:cargo/byte-unit@5.2.0"
     },
     {
       "ref": "pkg:cargo/bytes@1.11.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/find-msvc-tools@0.1.9",
+        "pkg:cargo/shlex@1.3.0"
+      ],
       "ref": "pkg:cargo/cc@1.2.61"
     },
     {
@@ -5516,15 +5595,36 @@
       "ref": "pkg:cargo/cfg_aliases@0.2.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/iana-time-zone@0.1.65",
+        "pkg:cargo/num-traits@0.2.19",
+        "pkg:cargo/serde@1.0.229"
+      ],
       "ref": "pkg:cargo/chrono@0.4.45"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/clap_builder@4.6.7",
+        "pkg:cargo/clap_derive@4.6.7"
+      ],
       "ref": "pkg:cargo/clap@4.6.7"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anstream@1.0.0",
+        "pkg:cargo/anstyle@1.0.14",
+        "pkg:cargo/clap_lex@1.1.0",
+        "pkg:cargo/strsim@0.11.1"
+      ],
       "ref": "pkg:cargo/clap_builder@4.6.7"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/heck@0.5.0",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/clap_derive@4.6.7"
     },
     {
@@ -5534,6 +5634,9 @@
       "ref": "pkg:cargo/colorchoice@1.0.5"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/crossbeam-utils@0.8.21"
+      ],
       "ref": "pkg:cargo/concurrent-queue@2.5.0"
     },
     {
@@ -5543,69 +5646,151 @@
       "ref": "pkg:cargo/cpufeatures@0.2.17"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4"
+      ],
       "ref": "pkg:cargo/crc32fast@1.5.0"
     },
     {
       "ref": "pkg:cargo/crossbeam-utils@0.8.21"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/generic-array@0.14.7",
+        "pkg:cargo/typenum@1.20.0"
+      ],
       "ref": "pkg:cargo/crypto-common@0.1.7"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/darling_core@0.24.1",
+        "pkg:cargo/darling_macro@0.24.1"
+      ],
       "ref": "pkg:cargo/darling@0.24.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ident_case@1.0.1",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/strsim@0.11.1",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/darling_core@0.24.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/darling_core@0.24.1",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/darling_macro@0.24.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117",
+        "pkg:cargo/unicode-xid@0.2.6"
+      ],
       "ref": "pkg:cargo/derive_more-impl@1.0.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/rustc_version@0.4.1",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/derive_more-impl@2.1.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/derive_more-impl@1.0.0"
+      ],
       "ref": "pkg:cargo/derive_more@1.0.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/derive_more-impl@2.1.1"
+      ],
       "ref": "pkg:cargo/derive_more@2.1.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/block-buffer@0.10.4",
+        "pkg:cargo/crypto-common@0.1.7"
+      ],
       "ref": "pkg:cargo/digest@0.10.7"
     },
     {
       "ref": "pkg:cargo/dyn-clone@1.0.20"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/enum-ordinalize@4.4.2",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/educe@0.8.2"
     },
     {
       "ref": "pkg:cargo/either@1.15.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/core_detect@1.0.0",
+        "pkg:cargo/multiversion_no_op@1.0.0",
+        "pkg:cargo/rustversion@1.0.22",
+        "pkg:cargo/scopeguard@1.2.0",
+        "pkg:cargo/simdutf8@0.1.5"
+      ],
       "ref": "pkg:cargo/encoding_rs@0.8.44"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/encoding_rs@0.8.44"
+      ],
       "ref": "pkg:cargo/encoding_rs_io@0.1.8"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/enum-ordinalize-derive@4.4.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/enum-ordinalize-derive@4.4.2"
+      ],
       "ref": "pkg:cargo/enum-ordinalize@4.4.2"
     },
     {
       "ref": "pkg:cargo/equivalent@1.0.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/errno@0.3.14"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/event-listener@5.4.1",
+        "pkg:cargo/pin-project-lite@0.2.17"
+      ],
       "ref": "pkg:cargo/event-listener-strategy@0.5.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/concurrent-queue@2.5.0",
+        "pkg:cargo/parking@2.2.1",
+        "pkg:cargo/pin-project-lite@0.2.17"
+      ],
       "ref": "pkg:cargo/event-listener@5.4.1"
     },
     {
@@ -5618,21 +5803,38 @@
       "ref": "pkg:cargo/foldhash@0.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/percent-encoding@2.3.2"
+      ],
       "ref": "pkg:cargo/form_urlencoded@1.2.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-sink@0.3.32"
+      ],
       "ref": "pkg:cargo/futures-channel@0.3.32"
     },
     {
       "ref": "pkg:cargo/futures-core@0.3.32"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-task@0.3.32",
+        "pkg:cargo/futures-util@0.3.32"
+      ],
       "ref": "pkg:cargo/futures-executor@0.3.32"
     },
     {
       "ref": "pkg:cargo/futures-io@0.3.32"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/futures-macro@0.3.32"
     },
     {
@@ -5642,27 +5844,72 @@
       "ref": "pkg:cargo/futures-task@0.3.32"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/futures-channel@0.3.32",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-io@0.3.32",
+        "pkg:cargo/futures-macro@0.3.32",
+        "pkg:cargo/futures-sink@0.3.32",
+        "pkg:cargo/futures-task@0.3.32",
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/slab@0.4.12"
+      ],
       "ref": "pkg:cargo/futures-util@0.3.32"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/futures-channel@0.3.32",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-executor@0.3.32",
+        "pkg:cargo/futures-io@0.3.32",
+        "pkg:cargo/futures-sink@0.3.32",
+        "pkg:cargo/futures-task@0.3.32",
+        "pkg:cargo/futures-util@0.3.32"
+      ],
       "ref": "pkg:cargo/futures@0.3.32"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/typenum@1.20.0",
+        "pkg:cargo/version_check@0.9.5"
+      ],
       "ref": "pkg:cargo/generic-array@0.14.7"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/getrandom@0.2.17"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/getrandom@0.3.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/getrandom@0.4.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/arraydeque@0.5.1",
+        "pkg:cargo/smallvec@1.16.6"
+      ],
       "ref": "pkg:cargo/granit-parser@2.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/allocator-api2@0.2.21",
+        "pkg:cargo/equivalent@1.0.2",
+        "pkg:cargo/foldhash@0.2.0"
+      ],
       "ref": "pkg:cargo/hashbrown@0.16.1"
     },
     {
@@ -5672,30 +5919,95 @@
       "ref": "pkg:cargo/heck@0.5.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/hostname@0.4.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/http-body@1.0.1",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/pin-project-lite@0.2.17"
+      ],
       "ref": "pkg:cargo/http-body-util@0.1.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/http@1.4.0"
+      ],
       "ref": "pkg:cargo/http-body@1.0.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/itoa@1.0.18"
+      ],
       "ref": "pkg:cargo/http@1.4.0"
     },
     {
       "ref": "pkg:cargo/httparse@1.10.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/hyper-util@0.1.21",
+        "pkg:cargo/hyper@1.9.0",
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/rustls@0.23.46",
+        "pkg:cargo/tokio-rustls@0.26.4",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tower-service@0.3.3"
+      ],
       "ref": "pkg:cargo/hyper-rustls@0.27.9"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/hyper-util@0.1.21",
+        "pkg:cargo/hyper@1.9.0",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tower-service@0.3.3"
+      ],
       "ref": "pkg:cargo/hyper-timeout@0.5.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/futures-channel@0.3.32",
+        "pkg:cargo/futures-util@0.3.32",
+        "pkg:cargo/http-body@1.0.1",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/httparse@1.10.1",
+        "pkg:cargo/hyper@1.9.0",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/socket2@0.6.3",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tower-service@0.3.3",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/hyper-util@0.1.21"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/atomic-waker@1.1.2",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/futures-channel@0.3.32",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/http-body@1.0.1",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/httparse@1.10.1",
+        "pkg:cargo/itoa@1.0.18",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/smallvec@1.16.6",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/want@0.3.1"
+      ],
       "ref": "pkg:cargo/hyper@1.9.0"
     },
     {
@@ -5705,6 +6017,11 @@
       "ref": "pkg:cargo/ident_case@1.0.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/equivalent@1.0.2",
+        "pkg:cargo/hashbrown@0.17.0",
+        "pkg:cargo/serde_core@1.0.229"
+      ],
       "ref": "pkg:cargo/indexmap@2.14.0"
     },
     {
@@ -5714,36 +6031,147 @@
       "ref": "pkg:cargo/itoa@1.0.18"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/log@0.4.29"
+      ],
       "ref": "pkg:cargo/jiff-core@0.1.8"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/jiff-core@0.1.8",
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/serde_core@1.0.229"
+      ],
       "ref": "pkg:cargo/jiff@0.2.46"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/jsonptr@0.7.1",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/thiserror@2.0.18"
+      ],
       "ref": "pkg:cargo/json-patch@4.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pest@2.8.6",
+        "pkg:cargo/pest_derive@2.8.6",
+        "pkg:cargo/regex@1.12.3",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/thiserror@2.0.18"
+      ],
       "ref": "pkg:cargo/jsonpath-rust@1.0.13"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154"
+      ],
       "ref": "pkg:cargo/jsonptr@0.7.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/base64@0.22.1",
+        "pkg:cargo/jiff@0.2.46",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154"
+      ],
       "ref": "pkg:cargo/k8s-openapi@0.29.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/base64@0.23.1",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/either@1.15.0",
+        "pkg:cargo/futures@0.3.32",
+        "pkg:cargo/http-body-util@0.1.3",
+        "pkg:cargo/http-body@1.0.1",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/hyper-rustls@0.27.9",
+        "pkg:cargo/hyper-timeout@0.5.2",
+        "pkg:cargo/hyper-util@0.1.21",
+        "pkg:cargo/hyper@1.9.0",
+        "pkg:cargo/jiff@0.2.46",
+        "pkg:cargo/jsonpath-rust@1.0.13",
+        "pkg:cargo/k8s-openapi@0.29.0",
+        "pkg:cargo/kube-core@5.2.0",
+        "pkg:cargo/pem@4.0.0",
+        "pkg:cargo/percent-encoding@2.3.2",
+        "pkg:cargo/rustls-platform-verifier@0.7.1",
+        "pkg:cargo/rustls@0.23.46",
+        "pkg:cargo/secrecy@0.10.3",
+        "pkg:cargo/serde-saphyr@2.2.0",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/thiserror@2.0.18",
+        "pkg:cargo/tokio-util@0.7.18",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tower-http@0.7.1",
+        "pkg:cargo/tower@0.5.3",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/kube-client@5.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/derive_more@2.1.1",
+        "pkg:cargo/form_urlencoded@1.2.2",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/jiff@0.2.46",
+        "pkg:cargo/json-patch@4.2.0",
+        "pkg:cargo/k8s-openapi@0.29.0",
+        "pkg:cargo/schemars@1.2.1",
+        "pkg:cargo/serde-value@0.7.0",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/thiserror@2.0.18"
+      ],
       "ref": "pkg:cargo/kube-core@5.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/darling@0.24.1",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/kube-derive@5.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ahash@0.8.12",
+        "pkg:cargo/async-broadcast@0.7.2",
+        "pkg:cargo/async-stream@0.3.6",
+        "pkg:cargo/backon@1.6.0",
+        "pkg:cargo/educe@0.8.2",
+        "pkg:cargo/futures@0.3.32",
+        "pkg:cargo/hashbrown@0.16.1",
+        "pkg:cargo/hostname@0.4.2",
+        "pkg:cargo/json-patch@4.2.0",
+        "pkg:cargo/k8s-openapi@0.29.0",
+        "pkg:cargo/kube-client@5.2.0",
+        "pkg:cargo/parking_lot@0.13.0",
+        "pkg:cargo/pin-project@1.1.12",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/thiserror@2.0.18",
+        "pkg:cargo/tokio-util@0.7.18",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/kube-runtime@5.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/k8s-openapi@0.29.0",
+        "pkg:cargo/kube-client@5.2.0",
+        "pkg:cargo/kube-core@5.2.0",
+        "pkg:cargo/kube-derive@5.2.0",
+        "pkg:cargo/kube-runtime@5.2.0"
+      ],
       "ref": "pkg:cargo/kube@5.2.0"
     },
     {
@@ -5756,6 +6184,9 @@
       "ref": "pkg:cargo/linux-raw-sys@0.12.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/scopeguard@1.2.0"
+      ],
       "ref": "pkg:cargo/lock_api@0.5.0"
     },
     {
@@ -5765,6 +6196,9 @@
       "ref": "pkg:cargo/maplit@1.0.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/regex-automata@0.4.14"
+      ],
       "ref": "pkg:cargo/matchers@0.2.0"
     },
     {
@@ -5774,6 +6208,9 @@
       "ref": "pkg:cargo/mime@0.3.17"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/mio@1.2.0"
     },
     {
@@ -5786,147 +6223,383 @@
       "ref": "pkg:cargo/nu-ansi-term@0.50.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/autocfg@1.5.0"
+      ],
       "ref": "pkg:cargo/num-traits@0.2.19"
     },
     {
       "ref": "pkg:cargo/once_cell@1.21.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/thiserror@2.0.18"
+      ],
       "ref": "pkg:cargo/opendb-common@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/opendb-common@0.1.0",
+        "pkg:cargo/opendb-storage@0.1.0",
+        "pkg:cargo/openraft@0.9.24",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/tokio@1.52.2"
+      ],
       "ref": "pkg:cargo/opendb-consensus@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anyhow@1.0.102",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/clap@4.6.7",
+        "pkg:cargo/opendb-common@0.1.0",
+        "pkg:cargo/opendb-consensus@0.1.0",
+        "pkg:cargo/opendb-sql@0.1.0",
+        "pkg:cargo/opendb-storage@0.1.0",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tracing-subscriber@0.3.23",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/opendb-node@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anyhow@1.0.102",
+        "pkg:cargo/async-trait@0.1.92",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/clap@4.6.7",
+        "pkg:cargo/futures@0.3.32",
+        "pkg:cargo/k8s-openapi@0.29.0",
+        "pkg:cargo/kube@5.2.0",
+        "pkg:cargo/schemars@1.2.1",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/serde_yaml@0.9.34+deprecated",
+        "pkg:cargo/thiserror@2.0.18",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tracing-subscriber@0.3.23",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/opendb-operator@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/opendb-common@0.1.0",
+        "pkg:cargo/opendb-storage@0.1.0",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154"
+      ],
       "ref": "pkg:cargo/opendb-sql@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/crc32fast@1.5.0",
+        "pkg:cargo/opendb-common@0.1.0",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/tokio@1.52.2"
+      ],
       "ref": "pkg:cargo/opendb-storage@0.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/semver@1.0.28",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/openraft-macros@0.9.24"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anyerror@0.1.13",
+        "pkg:cargo/byte-unit@5.2.0",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/clap@4.6.7",
+        "pkg:cargo/derive_more@1.0.0",
+        "pkg:cargo/futures@0.3.32",
+        "pkg:cargo/maplit@1.0.2",
+        "pkg:cargo/openraft-macros@0.9.24",
+        "pkg:cargo/rand@0.8.6",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/thiserror@1.0.69",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tracing-futures@0.2.5",
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/validit@0.2.5"
+      ],
       "ref": "pkg:cargo/openraft@0.9.24"
     },
     {
       "ref": "pkg:cargo/openssl-probe@0.2.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/num-traits@0.2.19"
+      ],
       "ref": "pkg:cargo/ordered-float@2.10.1"
     },
     {
       "ref": "pkg:cargo/parking@2.2.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/lock_api@0.5.0",
+        "pkg:cargo/parking_lot_core@0.10.0"
+      ],
       "ref": "pkg:cargo/parking_lot@0.13.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/smallvec@1.16.6"
+      ],
       "ref": "pkg:cargo/parking_lot_core@0.10.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/base64@0.23.1",
+        "pkg:cargo/serde_core@1.0.229"
+      ],
       "ref": "pkg:cargo/pem@4.0.0"
     },
     {
       "ref": "pkg:cargo/percent-encoding@2.3.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/ucd-trie@0.1.7"
+      ],
       "ref": "pkg:cargo/pest@2.8.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pest@2.8.6",
+        "pkg:cargo/pest_generator@2.8.6"
+      ],
       "ref": "pkg:cargo/pest_derive@2.8.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pest@2.8.6",
+        "pkg:cargo/pest_meta@2.8.6",
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/pest_generator@2.8.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pest@2.8.6",
+        "pkg:cargo/sha2@0.10.9"
+      ],
       "ref": "pkg:cargo/pest_meta@2.8.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/pin-project-internal@1.1.12"
     },
     {
       "ref": "pkg:cargo/pin-project-lite@0.2.17"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pin-project-internal@1.1.12"
+      ],
       "ref": "pkg:cargo/pin-project@1.1.12"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/zerocopy@0.8.48"
+      ],
       "ref": "pkg:cargo/ppv-lite86@0.2.21"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/toml_edit@0.25.11+spec-1.1.0"
+      ],
       "ref": "pkg:cargo/proc-macro-crate@3.5.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/unicode-ident@1.0.24"
+      ],
       "ref": "pkg:cargo/proc-macro2@1.0.106"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106"
+      ],
       "ref": "pkg:cargo/quote@1.0.45"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/rand_chacha@0.3.1",
+        "pkg:cargo/rand_core@0.6.4"
+      ],
       "ref": "pkg:cargo/rand@0.8.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/rand_chacha@0.9.0",
+        "pkg:cargo/rand_core@0.9.5"
+      ],
       "ref": "pkg:cargo/rand@0.9.5"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ppv-lite86@0.2.21",
+        "pkg:cargo/rand_core@0.6.4"
+      ],
       "ref": "pkg:cargo/rand_chacha@0.3.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ppv-lite86@0.2.21",
+        "pkg:cargo/rand_core@0.9.5"
+      ],
       "ref": "pkg:cargo/rand_chacha@0.9.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/getrandom@0.2.17"
+      ],
       "ref": "pkg:cargo/rand_core@0.6.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/getrandom@0.3.4"
+      ],
       "ref": "pkg:cargo/rand_core@0.9.5"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/ref-cast-impl@1.0.25"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ref-cast-impl@1.0.25"
+      ],
       "ref": "pkg:cargo/ref-cast@1.0.25"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/aho-corasick@1.1.4",
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/regex-syntax@0.8.10"
+      ],
       "ref": "pkg:cargo/regex-automata@0.4.14"
     },
     {
       "ref": "pkg:cargo/regex-syntax@0.8.10"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/aho-corasick@1.1.4",
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/regex-automata@0.4.14",
+        "pkg:cargo/regex-syntax@0.8.10"
+      ],
       "ref": "pkg:cargo/regex@1.12.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cc@1.2.61",
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/getrandom@0.2.17",
+        "pkg:cargo/untrusted@0.9.0"
+      ],
       "ref": "pkg:cargo/ring@0.17.14"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/arrayvec@0.7.6",
+        "pkg:cargo/borsh@1.6.1",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/num-traits@0.2.19",
+        "pkg:cargo/rand@0.8.6",
+        "pkg:cargo/rand@0.9.5",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154"
+      ],
       "ref": "pkg:cargo/rust_decimal@1.43.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/semver@1.0.28"
+      ],
       "ref": "pkg:cargo/rustc_version@0.4.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.11.1",
+        "pkg:cargo/errno@0.3.14",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/linux-raw-sys@0.12.1"
+      ],
       "ref": "pkg:cargo/rustix@1.1.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/openssl-probe@0.2.1",
+        "pkg:cargo/rustls-pki-types@1.14.1"
+      ],
       "ref": "pkg:cargo/rustls-native-certs@0.8.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/zeroize@1.8.2"
+      ],
       "ref": "pkg:cargo/rustls-pki-types@1.14.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/rustls-native-certs@0.8.3",
+        "pkg:cargo/rustls-webpki@0.103.17",
+        "pkg:cargo/rustls@0.23.46"
+      ],
       "ref": "pkg:cargo/rustls-platform-verifier@0.7.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ring@0.17.14",
+        "pkg:cargo/rustls-pki-types@1.14.1",
+        "pkg:cargo/untrusted@0.9.0"
+      ],
       "ref": "pkg:cargo/rustls-webpki@0.103.17"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/ring@0.17.14",
+        "pkg:cargo/rustls-pki-types@1.14.1",
+        "pkg:cargo/rustls-webpki@0.103.17",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.8.2"
+      ],
       "ref": "pkg:cargo/rustls@0.23.46"
     },
     {
@@ -5936,54 +6609,124 @@
       "ref": "pkg:cargo/ryu@1.0.23"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/dyn-clone@1.0.20",
+        "pkg:cargo/ref-cast@1.0.25",
+        "pkg:cargo/schemars_derive@1.2.1",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.154"
+      ],
       "ref": "pkg:cargo/schemars@1.2.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/serde_derive_internals@0.29.1",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/schemars_derive@1.2.1"
     },
     {
       "ref": "pkg:cargo/scopeguard@1.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/zeroize@1.8.2"
+      ],
       "ref": "pkg:cargo/secrecy@0.10.3"
     },
     {
       "ref": "pkg:cargo/semver@1.0.28"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/annotate-snippets@0.12.18",
+        "pkg:cargo/base64@0.22.1",
+        "pkg:cargo/encoding_rs_io@0.1.8",
+        "pkg:cargo/granit-parser@2.2.0",
+        "pkg:cargo/nohash-hasher@0.2.0",
+        "pkg:cargo/num-traits@0.2.19",
+        "pkg:cargo/serde_core@1.0.229",
+        "pkg:cargo/smallvec@1.16.6",
+        "pkg:cargo/zmij@1.0.21"
+      ],
       "ref": "pkg:cargo/serde-saphyr@2.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/ordered-float@2.10.1",
+        "pkg:cargo/serde@1.0.229"
+      ],
       "ref": "pkg:cargo/serde-value@0.7.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/serde_core@1.0.229",
+        "pkg:cargo/serde_derive@1.0.229"
+      ],
       "ref": "pkg:cargo/serde@1.0.229"
     },
     {
       "ref": "pkg:cargo/serde_core@1.0.229"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@3.0.10"
+      ],
       "ref": "pkg:cargo/serde_derive@1.0.229"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/serde_derive_internals@0.29.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/itoa@1.0.18",
+        "pkg:cargo/memchr@2.8.0",
+        "pkg:cargo/serde_core@1.0.229",
+        "pkg:cargo/zmij@1.0.21"
+      ],
       "ref": "pkg:cargo/serde_json@1.0.154"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/indexmap@2.14.0",
+        "pkg:cargo/itoa@1.0.18",
+        "pkg:cargo/ryu@1.0.23",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/unsafe-libyaml@0.2.11"
+      ],
       "ref": "pkg:cargo/serde_yaml@0.9.34+deprecated"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/cpufeatures@0.2.17",
+        "pkg:cargo/digest@0.10.7"
+      ],
       "ref": "pkg:cargo/sha2@0.10.9"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/lazy_static@1.5.0"
+      ],
       "ref": "pkg:cargo/sharded-slab@0.1.7"
     },
     {
       "ref": "pkg:cargo/shlex@1.3.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/errno@0.3.14",
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/signal-hook-registry@1.4.8"
     },
     {
@@ -5996,6 +6739,9 @@
       "ref": "pkg:cargo/smallvec@1.16.6"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191"
+      ],
       "ref": "pkg:cargo/socket2@0.6.3"
     },
     {
@@ -6005,54 +6751,141 @@
       "ref": "pkg:cargo/subtle@2.6.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/unicode-ident@1.0.24"
+      ],
       "ref": "pkg:cargo/syn@2.0.117"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/unicode-ident@1.0.24"
+      ],
       "ref": "pkg:cargo/syn@3.0.10"
     },
     {
       "ref": "pkg:cargo/sync_wrapper@1.0.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/fastrand@2.4.1",
+        "pkg:cargo/getrandom@0.4.2",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/rustix@1.1.4"
+      ],
       "ref": "pkg:cargo/tempfile@3.27.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/thiserror-impl@1.0.69"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/thiserror-impl@2.0.18"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/thiserror-impl@1.0.69"
+      ],
       "ref": "pkg:cargo/thiserror@1.0.69"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/thiserror-impl@2.0.18"
+      ],
       "ref": "pkg:cargo/thiserror@2.0.18"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.4"
+      ],
       "ref": "pkg:cargo/thread_local@1.1.9"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/tokio-macros@2.7.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/rustls@0.23.46",
+        "pkg:cargo/tokio@1.52.2"
+      ],
       "ref": "pkg:cargo/tokio-rustls@0.26.4"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-sink@0.3.32",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/slab@0.4.12",
+        "pkg:cargo/tokio@1.52.2"
+      ],
       "ref": "pkg:cargo/tokio-util@0.7.18"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/mio@1.2.0",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/signal-hook-registry@1.4.8",
+        "pkg:cargo/socket2@0.6.3",
+        "pkg:cargo/tokio-macros@2.7.0"
+      ],
       "ref": "pkg:cargo/tokio@1.52.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/serde_core@1.0.229"
+      ],
       "ref": "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/indexmap@2.14.0",
+        "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0",
+        "pkg:cargo/toml_parser@1.1.2+spec-1.1.0",
+        "pkg:cargo/winnow@1.0.2"
+      ],
       "ref": "pkg:cargo/toml_edit@0.25.11+spec-1.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/winnow@1.0.2"
+      ],
       "ref": "pkg:cargo/toml_parser@1.1.2+spec-1.1.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/base64@0.22.1",
+        "pkg:cargo/bitflags@2.11.1",
+        "pkg:cargo/bytes@1.11.1",
+        "pkg:cargo/http-body@1.0.1",
+        "pkg:cargo/http@1.4.0",
+        "pkg:cargo/mime@0.3.17",
+        "pkg:cargo/percent-encoding@2.3.2",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/tower-layer@0.3.3",
+        "pkg:cargo/tower-service@0.3.3",
+        "pkg:cargo/tower@0.5.3",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/tower-http@0.7.1"
     },
     {
@@ -6062,24 +6895,70 @@
       "ref": "pkg:cargo/tower-service@0.3.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/futures-core@0.3.32",
+        "pkg:cargo/futures-util@0.3.32",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/sync_wrapper@1.0.2",
+        "pkg:cargo/tokio-util@0.7.18",
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tower-layer@0.3.3",
+        "pkg:cargo/tower-service@0.3.3",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/tower@0.5.3"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ],
       "ref": "pkg:cargo/tracing-attributes@0.1.31"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/once_cell@1.21.4"
+      ],
       "ref": "pkg:cargo/tracing-core@0.1.36"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/pin-project@1.1.12",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/tracing-futures@0.2.5"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/tracing-core@0.1.36"
+      ],
       "ref": "pkg:cargo/tracing-log@0.2.0"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/matchers@0.2.0",
+        "pkg:cargo/nu-ansi-term@0.50.3",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/regex-automata@0.4.14",
+        "pkg:cargo/sharded-slab@0.1.7",
+        "pkg:cargo/smallvec@1.16.6",
+        "pkg:cargo/thread_local@1.1.9",
+        "pkg:cargo/tracing-core@0.1.36",
+        "pkg:cargo/tracing-log@0.2.0",
+        "pkg:cargo/tracing@0.1.44"
+      ],
       "ref": "pkg:cargo/tracing-subscriber@0.3.23"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/log@0.4.29",
+        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/tracing-attributes@0.1.31",
+        "pkg:cargo/tracing-core@0.1.36"
+      ],
       "ref": "pkg:cargo/tracing@0.1.44"
     },
     {
@@ -6113,15 +6992,24 @@
       "ref": "pkg:cargo/utf8parse@0.2.2"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/anyerror@0.1.13"
+      ],
       "ref": "pkg:cargo/validit@0.2.5"
     },
     {
       "ref": "pkg:cargo/version_check@0.9.5"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/try-lock@0.2.5"
+      ],
       "ref": "pkg:cargo/want@0.3.1"
     },
     {
+      "dependsOn": [
+        "pkg:cargo/memchr@2.8.0"
+      ],
       "ref": "pkg:cargo/winnow@1.0.2"
     },
     {
@@ -6140,6 +7028,10 @@
       "type": "application"
     },
     "properties": [
+      {
+        "name": "sentbase:cyclonedxSubset",
+        "value": "minimal-1.6"
+      },
       {
         "name": "sentbase:generator",
         "value": "cargo"

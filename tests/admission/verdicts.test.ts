@@ -347,9 +347,10 @@ describe("dockerfile rule 6 boundaries", () => {
     }
   });
 
-  it("accepts a platform flag and a named stage, and flags a digest in a comment", () => {
+  it("accepts a platform flag and a pinned named stage (with stage provenance), and flags unpinned stages or comment digests", () => {
     expect(rules([`FROM --platform=linux/amd64 ${base.slice(5)}`, "USER opendb"].join("\n"))).toEqual([]);
-    // A stage alias is not a base image: it carries no digest, so it is unpinned.
+    expect(rules([`${base} AS build`, "FROM build AS runtime", "USER opendb"].join("\n"))).toEqual([]);
+    // An undefined stage alias carries no pinned provenance, so it is unpinned.
     expect(rules([base, "FROM builder AS second"].join("\n"))).toContain("unpinned-base");
     expect(rules([`# FROM scratch@sha256:${"f".repeat(64)}`, "FROM alpine:3.24"].join("\n"))).toContain(
       "unpinned-base",
@@ -358,11 +359,15 @@ describe("dockerfile rule 6 boundaries", () => {
 });
 
 describe("UTC day arithmetic", () => {
-  it("converts an offseated instant to its UTC calendar day", () => {
+  it("converts an offseated instant to its UTC calendar day and rejects offset-less instants or invalid calendar dates", () => {
     // 2026-12-07T23:30-05:00 is 2026-12-08T04:30Z: the UTC day is the 8th.
-    expect(utcDay("2026-12-07T23:30:00-05:00")).toBe(Date.UTC(2026, 11, 8) / 86_400_000);
-    expect(utcDay("2026-12-08T01:30:00+02:00")).toBe(Date.UTC(2026, 11, 7) / 86_400_000);
-    expect(utcDay("2026-12-07")).toBe(Date.UTC(2026, 11, 7) / 86_400_000);
+    expect(utcDay("2026-12-07T23:30:00-05:00", "instant")).toBe(Date.UTC(2026, 11, 8) / 86_400_000);
+    expect(utcDay("2026-12-08T01:30:00+02:00", "instant")).toBe(Date.UTC(2026, 11, 7) / 86_400_000);
+    expect(utcDay("2026-12-07", "date")).toBe(Date.UTC(2026, 11, 7) / 86_400_000);
+    expect(() => utcDay("2026-12-07T10:00:00")).toThrow(/invalid/i);
+    expect(() => utcDay("2027-02-30", "date")).toThrow(/invalid/i);
+    expect(() => utcDay("2027-03-07T00:00:00Z", "date")).toThrow(/invalid/i);
+    expect(() => utcDay("2026-12-07", "instant")).toThrow(/invalid/i);
   });
 });
 
