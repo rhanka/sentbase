@@ -77,13 +77,21 @@ export async function dataChecksums(transport: ExecTransport, role: string): Pro
   return text === "on";
 }
 
-/** `id -u` and the privilege helpers, used once by `doctor` (design §2). */
-export async function probeExecUser(transport: ExecTransport): Promise<{ uid: number; available: string[] }> {
+/**
+ * `id -u` of the exec user, the container's `postgres` uid and the privilege helpers, used once by
+ * `doctor` (design §2). `command` is a shell builtin on Debian and Alpine, so the probe goes through `sh`.
+ */
+export async function probeExecUser(
+  transport: ExecTransport,
+): Promise<{ uid: number; postgresUid: number | null; available: string[] }> {
   const uid = single(await transport.run(["id", "-u"]), "id -u");
+  const readable = (result: { code: number; stdout: string }): string | null =>
+    result.code === 0 && result.stdout.trim() !== "" ? result.stdout.trim() : null;
+  const postgresUid = readable(await transport.run(["id", "-u", "postgres"]));
   const available: string[] = [];
   for (const helper of ["su-exec", "gosu"]) {
-    const result = await transport.run(["command", "-v", helper]);
+    const result = await transport.run(["sh", "-c", 'command -v "$1"', "sh", helper]);
     if (result.code === 0 && result.stdout.trim() !== "") available.push(helper);
   }
-  return { uid: Number(uid), available };
+  return { uid: Number(uid), postgresUid: postgresUid === null ? null : Number(postgresUid), available };
 }
