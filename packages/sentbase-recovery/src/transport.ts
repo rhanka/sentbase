@@ -1,8 +1,8 @@
 import type { SourceConfig } from "./config.js";
 import { isValidPostgresOptionsString, POSTGRES_OPTION_RE } from "./restore.js";
 
-export type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
-import type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
+export type { ExecFileImpl, ExecFileImplBytes, ExecResult, SpawnImpl, SpawnedProcess } from "./exec.js";
+import { defaultSpawn, type ExecFileImpl, type ExecFileImplBytes, type ExecResult, type SpawnImpl, type SpawnedProcess } from "./exec.js";
 
 export interface PrivilegeProbe {
   uid: number;
@@ -22,13 +22,17 @@ export interface PrivilegeProbe {
 const SPOOL_NAME = /^(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)$/;
 const TEMP_NAME = /^\.?(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)\.tmp$/;
 const SAFE_ARG = /^(?!.*\.\.)[A-Za-z0-9_@%+=:.-]+$/;
-/** One `psql -c` statement: a single SELECT/SHOW/SET/BEGIN/COMMIT, never a second statement. */
-const SQL_TEXT = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT)\b[^;]*$/i;
+/** One `psql -c` statement: a single SELECT/SHOW/SET/BEGIN/COMMIT or CREATE TEMP TABLE, never a second statement. */
+const SQL_TEXT = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT|CREATE\s+TEMP(?:ORARY)?\s+TABLE)\b[^;]*$/i;
+const PGDATA_WRITABLE_FILES = new Set(["postgresql.auto.conf", "recovery.signal"]);
+const PGDATA_READABLE_FILES = new Set(["postgresql.auto.conf"]);
 
 export class ExecTransport {
   private readonly execFile: ExecFileImpl;
   /** Binary channel for `cat`: never decoded, bounded by the caller's cap while it streams. */
   private readonly execFileBytes: ExecFileImplBytes;
+  /** Streaming channel for `pg_basebackup`, `tar -xf -`, long-lived `psql` lock sessions, and file writes. */
+  private readonly spawnImpl: SpawnImpl;
   private readonly source: SourceConfig;
   /** null means "not probed yet": a kubectl exec must be probed once, a docker exec already drops. */
   private prefix: string[] | null;
@@ -38,6 +42,7 @@ export class ExecTransport {
   constructor(options: {
     execFile: ExecFileImpl;
     execFileBytes?: ExecFileImplBytes;
+    spawn?: SpawnImpl;
     source: SourceConfig;
     privilegePrefix?: string[];
     /** Short default deadline for probes and control queries (default: 30 s). */
@@ -47,6 +52,7 @@ export class ExecTransport {
   }) {
     this.execFile = options.execFile;
     this.execFileBytes = options.execFileBytes ?? (options.execFile as unknown as ExecFileImplBytes);
+    this.spawnImpl = options.spawn ?? defaultSpawn;
     this.source = options.source;
     this.prefix =
       options.privilegePrefix ?? (options.source.transport === "docker" ? [] : null);
@@ -206,6 +212,78 @@ export class ExecTransport {
     return result.stdout;
   }
 
+  /** Spawn a streaming child process inside the database container with an explicit validated argv. */
+  spawn(argv: readonly string[]): SpawnedProcess {
+    if (argv.length === 0) throw new Error("empty argv");
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    for (let index = 0; index < argv.length; index++) this.assertArgument(argv, index);
+    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const inside = this.reserve([...this.prefix, ...argv]);
+    return this.spawnImpl(binary, inside);
+  }
+
+  private async streamWriteToValidatedPath(targetPath: string, bytes: Buffer): Promise<void> {
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    // Constant POSIX sh redirection script: the destination path is passed strictly as $1 after validation.
+    const inside = this.reserve([...this.prefix, "sh", "-c", 'cat > "$1"', "sh", targetPath]);
+    const proc = this.spawnImpl(binary, inside);
+    const errChunks: Buffer[] = [];
+    proc.stderr.on("data", (chunk: Buffer) => errChunks.push(Buffer.from(chunk)));
+    proc.stdout.resume();
+    await new Promise<void>((resolve, reject) => {
+      proc.stdin.once("error", reject);
+      proc.stdin.end(bytes, () => resolve());
+    }).catch(() => {
+      // Wait for exit below to report the child stderr cleanly.
+    });
+    const res = await proc.exit;
+    if (res.code !== 0) {
+      throw new Error(`write ${targetPath} exited ${res.code}: ${Buffer.concat(errChunks).toString("utf8").trim()}`);
+    }
+  }
+
+  /** Write a validated WAL/history file into `spool` (used as `stagingDir` during restore). */
+  async writeSpoolFile(name: string, bytes: Buffer): Promise<void> {
+    if (!SPOOL_NAME.test(name)) throw new Error(`refusing to write ${name}: not a spool file name`);
+    await this.streamWriteToValidatedPath(`${this.source.spool}/${name}`, bytes);
+  }
+
+  /** Write an allowlisted recovery control file inside `pgdata` (`postgresql.auto.conf` or `recovery.signal`). */
+  async writePgdataFile(name: "postgresql.auto.conf" | "recovery.signal", content: string): Promise<void> {
+    if (!PGDATA_WRITABLE_FILES.has(name)) throw new Error(`refusing to write ${name} inside pgdata`);
+    await this.streamWriteToValidatedPath(`${this.source.pgdata}/${name}`, Buffer.from(content, "utf8"));
+  }
+
+  /** Read an allowlisted control file inside `pgdata`, returning null when absent. */
+  async readPgdataFile(name: "postgresql.auto.conf", cap = 1024 * 1024): Promise<string | null> {
+    if (!PGDATA_READABLE_FILES.has(name)) throw new Error(`refusing to read ${name} inside pgdata`);
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    const result = await this.run(["cat", `${this.source.pgdata}/${name}`]);
+    if (result.code !== 0) {
+      if (/No such file|not found/i.test(result.stderr)) return null;
+      throw new Error(`cat ${name} exited ${result.code}: ${result.stderr.trim()}`);
+    }
+    if (Buffer.byteLength(result.stdout, "utf8") > cap) {
+      throw new Error(`${name} exceeds the ${cap}-byte cap`);
+    }
+    return result.stdout;
+  }
+
+  /** Read `postgres.log` from the staging directory (`spool`), returning empty string when absent. */
+  async readLogTail(maxBytes = 64 * 1024): Promise<string> {
+    const result = await this.run(["cat", `${this.source.spool}/postgres.log`]);
+    if (result.code !== 0) return "";
+    if (result.stdout.length <= maxBytes) return result.stdout;
+    return result.stdout.slice(-maxBytes);
+  }
+
   /** Path-shaped arguments are checked against their declared root before any other rule applies. */
   private assertArgument(argv: readonly string[], index: number): void {
     const arg = argv[index]!;
@@ -215,7 +293,15 @@ export class ExecTransport {
     if (arg.includes("/") || arg === "..") {
       // `-C <pgdata>` / `pg_verifybackup -n <pgdata>` address the root itself; both roots are declared.
       if (arg === this.source.spool || arg === this.source.pgdata) return;
-      if (this.underRoot(arg, this.source.spool, (name) => SPOOL_NAME.test(name) || TEMP_NAME.test(name))) return;
+      if (
+        this.underRoot(
+          arg,
+          this.source.spool,
+          (name) => SPOOL_NAME.test(name) || TEMP_NAME.test(name) || name === "postgres.log",
+        )
+      ) {
+        return;
+      }
       if (this.underRoot(arg, this.source.pgdata, (rest) => /^[A-Za-z0-9_.-]+$/.test(rest))) return;
       throw new Error(`refusing path argument at position ${index}: outside the declared roots`);
     }
