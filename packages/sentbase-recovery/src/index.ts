@@ -111,6 +111,12 @@ export {
 } from "./fence.js";
 
 export {
+  runArchive,
+  type ArchiveRunOptions,
+  type ArchiveRunResult,
+} from "./archive-run.js";
+
+export {
   orderSpool,
   checkSegmentSize,
   decideUpload,

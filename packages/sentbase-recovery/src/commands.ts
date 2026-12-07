@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { runArchive } from "./archive-run.js";
 import { heartbeatKey, probeKey, sealObject } from "./archive.js";
 import { parseRecord } from "./backup.js";
 import {
@@ -22,8 +23,10 @@ import { doctor, type DoctorFinding } from "./doctor.js";
 import {
   defaultExecFile,
   defaultExecFileBytes,
+  defaultSpawn,
   type ExecFileImpl,
   type ExecFileImplBytes,
+  type SpawnImpl,
 } from "./exec.js";
 import { assertFenceEmpty, fenceEntryName, fenceKeyFor, parseFence } from "./fence.js";
 import { keygen } from "./keygen.js";
@@ -70,8 +73,11 @@ export interface Sources {
   objectSources?: Record<string, { get(key: string): Promise<Buffer>; ls(prefix: string): Promise<ListEntryS3[]> }>;
   execFile?: ExecFileImpl;
   execFileBytes?: ExecFileImplBytes;
+  spawn?: SpawnImpl;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  signal?: AbortSignal;
+  onLine?: (line: string) => void;
   nodeVersion?: string;
   hasBinary?: (name: string) => boolean;
   doctor?: (config: RecoveryConfig) => Promise<CliResult>;
@@ -132,6 +138,7 @@ function toListEntry(entry: ListEntryS3): ListEntry {
 export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   const execFile = sources.execFile ?? defaultExecFile;
   const execFileBytes = sources.execFileBytes ?? defaultExecFileBytes;
+  const spawn = sources.spawn ?? defaultSpawn;
   const env = sources.env ?? process.env;
   const now = sources.now ?? (() => Date.now());
   const nodeVersion = sources.nodeVersion ?? process.versions.node;
@@ -141,7 +148,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     new S3Client({ target, role, prefix, env, execFile });
 
   const makeTransport = (config: RecoveryConfig, privilegePrefix?: string[]): ExecTransport =>
-    new ExecTransport({ execFile, execFileBytes, source: config.source, privilegePrefix });
+    new ExecTransport({ execFile, execFileBytes, spawn, source: config.source, privilegePrefix });
 
   const defaultDoctor = async (config: RecoveryConfig): Promise<CliResult> => {
     const probeTransport = makeTransport(config, []);
@@ -317,7 +324,30 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
 
     for (const target of config.targets) {
       const reader = makeS3(target, "reader", prefix);
-      const s3Entries = await reader.ls(prefix);
+      let s3Entries: ListEntryS3[];
+      try {
+        s3Entries = await reader.ls(prefix);
+      } catch (error) {
+        if (!target.required) {
+          reports.push({
+            target: target.name,
+            required: false,
+            level: 2,
+            findings: [
+              {
+                check: "unreachable",
+                level: 2,
+                detail: error instanceof Error ? error.message : String(error),
+              },
+            ],
+            lastContiguousSegment: null,
+            lastRestorableInstant: null,
+            newestBase: null,
+          });
+          continue;
+        }
+        throw error;
+      }
       const objects = s3Entries.map(toListEntry);
 
       let heartbeat: Heartbeat | null = null;
@@ -535,6 +565,41 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     });
   };
 
+  const defaultArchive = async (once: boolean, config: RecoveryConfig): Promise<CliResult> => {
+    const probeTransport = makeTransport(config, []);
+    const probe = await probeExecUser(probeTransport);
+    const transport = makeTransport(config);
+    transport.setPrivilegePrefix(probe);
+    const controller = sources.signal ? null : new AbortController();
+    const onSig = () => controller?.abort();
+    if (!once && controller) {
+      process.once("SIGINT", onSig);
+      process.once("SIGTERM", onSig);
+    }
+    try {
+      const result = await runArchive({
+        config,
+        once,
+        transport,
+        makeS3,
+        now,
+        signal: sources.signal ?? controller?.signal,
+        onLine: sources.onLine ?? (once ? undefined : (line) => process.stdout.write(`${line}\n`)),
+      });
+      const stdout = once
+        ? result.lines.map((line) => `${line}\n`).join("")
+        : sources.onLine
+          ? ""
+          : "";
+      return { exitCode: result.exitCode, stdout, stderr: "" };
+    } finally {
+      if (!once && controller) {
+        process.off("SIGINT", onSig);
+        process.off("SIGTERM", onSig);
+      }
+    }
+  };
+
   return async (invocation: Invocation): Promise<{ exitCode: number; stdout: string }> => {
     const command = invocation.command.join(" ");
     switch (command) {
@@ -575,12 +640,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       case "archive once":
       case "archive run": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.archive) {
-          throw new Error(
-            `${command} is not wired for live execution in stage A (library/CLI increment; deferred to stage B)`,
-          );
-        }
-        return sources.archive(command === "archive once", config);
+        return (sources.archive ?? defaultArchive)(command === "archive once", config);
       }
       case "backup run": {
         const config = loadConfig(invocation.options.config);

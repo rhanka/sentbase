@@ -38,6 +38,7 @@ export function planReplicate(input: {
   const copies: string[] = [];
   const skips: string[] = [];
   const conflicts: ReplicateConflict[] = [];
+  const heartbeatObjectKey = `${input.prefix}status/archiver.json`;
   for (const entry of input.source) {
     if (!entry.name.startsWith(input.prefix)) continue;
     const existing = present.get(entry.name);
@@ -47,6 +48,11 @@ export function planReplicate(input: {
     }
     if (existing.bytes === entry.bytes) {
       skips.push(entry.name);
+      continue;
+    }
+    // Design §3.5: the heartbeat is the only key rewritten by design; every archive object conflict refuses.
+    if (entry.name === heartbeatObjectKey) {
+      copies.push(entry.name);
       continue;
     }
     conflicts.push({ name: entry.name, sourceBytes: entry.bytes, destinationBytes: existing.bytes });
