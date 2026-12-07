@@ -1,9 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { evidencePath, loadManifestImages } from "../../tools/admission/scan.js";
+import {
+  evidencePath,
+  loadManifestImages,
+  resolvePlatformManifestDigest,
+  scanArtifact,
+  scanImage,
+} from "../../tools/admission/scan.js";
 
 describe("scan: evidence file names", () => {
   it("uses the bare 64-hex digest, never the sha256: prefix", () => {
@@ -42,25 +50,74 @@ describe("scan: manifest images", () => {
   });
 });
 
-describe("scan.sh: KEEP=1 and Makefile env forwarding", () => {
-  function runScanSh(envPatch: Record<string, string | undefined>): string[] {
+describe("scan: inspect contract, platform manifest digest and artifact verification", () => {
+  const emptyTar = () => Buffer.alloc(1024);
+
+  it("parses both array and single-object docker image inspect output", async () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const obj = {
+      RootFS: { Layers: [`sha256:${"1".repeat(64)}`] },
+      Config: { Labels: { "org.opencontainers.image.base.name": "debian:12" }, Env: ["NODE_VERSION=26.1.0"] },
+    };
+    const fromArray = await scanImage(JSON.stringify([obj]), Readable.from([emptyTar()]), {
+      policy: {},
+      digest,
+    });
+    expect(fromArray.config.diffIds).toEqual([`sha256:${"1".repeat(64)}`]);
+    expect(fromArray.config.env.NODE_VERSION).toBe("26.1.0");
+
+    const fromObject = await scanImage(JSON.stringify(obj), Readable.from([emptyTar()]), {
+      policy: {},
+      digest,
+    });
+    expect(fromObject.config.diffIds).toEqual([`sha256:${"1".repeat(64)}`]);
+    expect(fromObject.config.env.NODE_VERSION).toBe("26.1.0");
+  });
+
+  it("resolves the linux/amd64 platform manifest digest from a multi-arch OCI index", () => {
+    const indexDigest = `sha256:${"1".repeat(64)}`;
+    const amd64Digest = `sha256:${"2".repeat(64)}`;
+    const arm64Digest = `sha256:${"3".repeat(64)}`;
+    const attestDigest = `sha256:${"4".repeat(64)}`;
+    const index = JSON.stringify({
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        { digest: arm64Digest, platform: { os: "linux", architecture: "arm64" } },
+        { digest: amd64Digest, platform: { os: "linux", architecture: "amd64" } },
+        {
+          digest: attestDigest,
+          platform: { os: "unknown", architecture: "unknown" },
+          annotations: { "vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": amd64Digest },
+        },
+      ],
+    });
+    expect(resolvePlatformManifestDigest(index, indexDigest)).toBe(amd64Digest);
+    expect(resolvePlatformManifestDigest("", indexDigest)).toBe(indexDigest);
+  });
+
+  it("refuses to accept a downloaded artifact whose sha256 disagrees with the pin", () => {
+    const bytes = Buffer.from("image: ghcr.io/x/y:1\n", "utf8");
+    const goodSha = createHash("sha256").update(bytes).digest("hex");
+    const badSha = "0".repeat(64);
+    const ok = scanArtifact(bytes, { url: "https://example.org/op.yaml", kind: "k8s-manifest", expectedSha256: goodSha });
+    expect(ok.sha256).toBe(goodSha);
+    expect(ok.referencedImages).toEqual(["ghcr.io/x/y:1"]);
+    expect(() =>
+      scanArtifact(bytes, { url: "https://example.org/op.yaml", kind: "k8s-manifest", expectedSha256: badSha }),
+    ).toThrow(/sha256 mismatch/i);
+  });
+});
+
+describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring", () => {
+  function runScanSh(envPatch: Record<string, string | undefined>, options: { failExport?: boolean } = {}): {
+    calls: string[];
+    exitCode: number;
+  } {
     const work = mkdtempSync(join(tmpdir(), "sentbase-scansh-"));
     const bin = join(work, "bin");
     const log = join(work, "docker.log");
     mkdirSync(bin, { recursive: true });
     mkdirSync(join(work, "tools/cnpg-lab"), { recursive: true });
-    mkdirSync(join(work, "node_modules/.bin"), { recursive: true });
-    writeFileSync(
-      join(work, "tools/cnpg-lab/versions.json"),
-      JSON.stringify({
-        images: [{ repository: "ghcr.io/x/y", tag: "1", digest: `sha256:${"a".repeat(64)}` }],
-        legacy: { k3s: { repository: "ghcr.io/x/y", tag: "1", digest: `sha256:${"a".repeat(64)}` } },
-        operator: { url: "https://example.invalid/operator.yaml" },
-        plugin: { url: "https://example.invalid/plugin.yaml" },
-        certManager: { url: "https://example.invalid/cm.yaml" },
-        k3d: { url: "https://example.invalid/k3d" },
-      }),
-    );
     const stubDocker = join(bin, "docker");
     writeFileSync(
       stubDocker,
@@ -68,9 +125,16 @@ describe("scan.sh: KEEP=1 and Makefile env forwarding", () => {
         "#!/bin/sh",
         `printf '%s\\n' "$*" >> "${log}"`,
         'case "$1" in',
+        '  run)',
+        '    case "$*" in',
+        `      *"--list-images"*) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\n' ;;`,
+        `      *"--list-artifacts"*) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\n' ;;`,
+        '      *) cat >/dev/null ;;',
+        '    esac ;;',
         '  image) printf \'[{"RootFS":{"Layers":[]},"Config":{"Labels":{},"Env":[]}}]\\n\' ;;',
+        '  buildx) printf \'{"manifests":[{"digest":"sha256:%s","platform":{"os":"linux","architecture":"amd64"}}]}\\n\' "' + "c".repeat(64) + '" ;;',
         '  create) printf \'stub-cid\\n\' ;;',
-        '  export) printf \'\' ;;',
+        options.failExport ? '  export) exit 1 ;;' : '  export) printf \'\' ;;',
         "esac",
       ].join("\n"),
     );
@@ -78,50 +142,57 @@ describe("scan.sh: KEEP=1 and Makefile env forwarding", () => {
     const stubCurl = join(bin, "curl");
     writeFileSync(stubCurl, '#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--output" ]; then : > "$2"; shift 2; else shift; fi; done\n');
     chmodSync(stubCurl, 0o755);
-    const stubTsx = join(work, "node_modules/.bin/tsx");
-    writeFileSync(
-      stubTsx,
-      [
-        "#!/bin/sh",
-        'case "$2" in',
-        `  --list-images) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\n' ;;`,
-        `  --list-artifacts) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\n' ;;`,
-        "  *) cat >/dev/null ;;",
-        "esac",
-      ].join("\n"),
-    );
-    chmodSync(stubTsx, 0o755);
+    let exitCode = 0;
     try {
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         PATH: `${bin}:${process.env.PATH ?? ""}`,
         ADMISSION_WORK: work,
+        TOOLCHAIN_IMAGE: "sentbase-toolchain:stub",
       };
       for (const [k, v] of Object.entries(envPatch)) {
         if (v === undefined) delete env[k];
         else env[k] = v;
       }
-      execFileSync("sh", [join(process.cwd(), "tools/admission/scan.sh")], { cwd: work, env, stdio: "pipe" });
-      return readFileSync(log, "utf8").trim().split("\n");
+      try {
+        execFileSync("sh", [join(process.cwd(), "tools/admission/scan.sh")], { cwd: work, env, stdio: "pipe" });
+      } catch (err) {
+        exitCode = (err as { status?: number }).status ?? 1;
+      }
+      const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+      return { calls, exitCode };
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
   }
 
-  it("removes the pulled image by default and keeps it when KEEP=1", () => {
-    const defaultCalls = runScanSh({ KEEP: undefined });
-    expect(defaultCalls.some((line) => line.startsWith("rmi --force "))).toBe(true);
+  it("runs docker on the host, pipes export into docker run -i toolchain, passes dummy cmd and removes image unless KEEP=1", () => {
+    const def = runScanSh({ KEEP: undefined });
+    expect(def.exitCode).toBe(0);
+    expect(def.calls.some((line) => line.startsWith("image inspect ghcr.io/x/y@sha256:"))).toBe(true);
+    expect(def.calls.some((line) => line.includes("buildx imagetools inspect --raw"))).toBe(true);
+    expect(def.calls.some((line) => line.includes("create ") && line.endsWith("/__inventory_only"))).toBe(true);
+    expect(def.calls.some((line) => line.startsWith("run ") && line.includes(" -i ") && line.includes("scan.ts --image-stdin"))).toBe(true);
+    expect(def.calls.some((line) => line.includes("scan.ts --artifact") && line.includes("b".repeat(64)))).toBe(true);
+    expect(def.calls.some((line) => line.startsWith("rmi --force "))).toBe(true);
 
-    const keptCalls = runScanSh({ KEEP: "1" });
-    expect(keptCalls.some((line) => line.startsWith("pull "))).toBe(true);
-    expect(keptCalls.some((line) => line.startsWith("rmi "))).toBe(false);
+    const kept = runScanSh({ KEEP: "1" });
+    expect(kept.exitCode).toBe(0);
+    expect(kept.calls.some((line) => line.startsWith("pull "))).toBe(true);
+    expect(kept.calls.some((line) => line.startsWith("rmi "))).toBe(false);
   });
 
-  it("forwards IMAGES, RESCAN and KEEP from the Makefile admission-scan target", () => {
+  it("removes the created container via trap even if docker export fails", () => {
+    const failed = runScanSh({}, { failExport: true });
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.calls.some((line) => line === "rm -v stub-cid")).toBe(true);
+  });
+
+  it("runs scan.sh on the host from the Makefile admission-scan target with TOOLCHAIN_IMAGE", () => {
     const makefile = readFileSync(join(process.cwd(), "Makefile"), "utf8");
     const block = /^admission-scan:[\s\S]*?(?=\n[a-zA-Z0-9_.-]+:)/m.exec(makefile)?.[0] ?? "";
-    expect(block).toContain("-e IMAGES");
-    expect(block).toContain("-e RESCAN");
-    expect(block).toContain("-e KEEP");
+    expect(block).toContain("tools/admission/scan.sh");
+    expect(block).toContain("TOOLCHAIN_IMAGE");
+    expect(block).not.toContain("$(DOCKER_RUN)");
   });
 });
