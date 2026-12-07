@@ -76,6 +76,24 @@ describe("command dispatch", () => {
     expect(result.stdout).toContain("archive_timeout = 300");
   });
 
+  it("refuses unwired stage-B commands fail-closed with an explicit stage-A scope message", async () => {
+    const dir = workspace({ "config.json": config, "target.json": {} });
+    const cfgPath = join(dir, "config.json");
+    const targetPath = join(dir, "target.json");
+    await expect(runCommand({ command: ["archive", "once"], options: { config: cfgPath } })).rejects.toThrow(
+      /stage A.*deferred to stage B/i,
+    );
+    await expect(runCommand({ command: ["archive", "run"], options: { config: cfgPath } })).rejects.toThrow(
+      /stage A.*deferred to stage B/i,
+    );
+    await expect(runCommand({ command: ["backup", "run"], options: { config: cfgPath } })).rejects.toThrow(
+      /stage A.*deferred to stage B/i,
+    );
+    await expect(
+      runCommand({ command: ["restore"], options: { config: cfgPath, intoConfig: targetPath } }),
+    ).rejects.toThrow(/stage A.*deferred to stage B/i);
+  });
+
   it("writes a key pair and prints the public key and kid", async () => {
     const dir = workspace({});
     const out = join(dir, "key.txt");

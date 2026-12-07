@@ -479,12 +479,20 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       case "archive once":
       case "archive run": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.archive) throw new Error("archive needs a live source; none was configured");
+        if (!sources.archive) {
+          throw new Error(
+            `${command} is not wired for live execution in stage A (library/CLI increment; deferred to stage B)`,
+          );
+        }
         return sources.archive(command === "archive once", config);
       }
       case "backup run": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.backup) throw new Error("backup needs a live source; none was configured");
+        if (!sources.backup) {
+          throw new Error(
+            "backup run is not wired for live execution in stage A (library/CLI increment; deferred to stage B)",
+          );
+        }
         return sources.backup(config);
       }
       case "verify": {
@@ -494,7 +502,11 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       case "restore": {
         const config = loadConfig(invocation.options.config);
         needed(invocation.options.intoConfig, "--into-config");
-        if (!sources.restore) throw new Error("restore needs a live source; none was configured");
+        if (!sources.restore) {
+          throw new Error(
+            "restore is not wired for live execution in stage A (library/CLI increment; deferred to stage B)",
+          );
+        }
         return sources.restore(invocation, config);
       }
       case "replicate": {
