@@ -1,7 +1,7 @@
 import { zstdDecompressSync } from "node:zlib";
 import { decrypt } from "./sbenc.js";
 import { parseRecord, baseKey, requiredBytes, sha256, PART_BYTES } from "./backup.js";
-import { parseSegment } from "./analysis.js";
+import { formatSegment, parseSegment } from "./analysis.js";
 import { walWindowsToStage, historyFileFor, type SegmentObject } from "./restore.js";
 import type { BaseBackupRecord, PartRecord } from "./verify.js";
 
@@ -97,7 +97,13 @@ export async function stageWal(input: {
     return parsed !== null && parsed.timeline === input.record.timeline && parsed.index >= startSeg;
   };
   const chosen = new Set(
-    walWindowsToStage({ segments: listing, targetTime: input.targetTime, latest: input.latest }),
+    walWindowsToStage({
+      segments: listing,
+      targetTime: input.targetTime,
+      latest: input.latest,
+      // The base covers `[startSeg, stopSeg]`: an older segment belongs to a previous base.
+      startSeg: formatSegment(input.record.timeline, startSeg, input.record.walSegmentSize),
+    }),
   );
   // The base was taken with `-X none`, so the segments through `stopSeg` are part of the recovery set
   // whatever their `LastModified` says: a replication target stamps the copy time, not the write time.
