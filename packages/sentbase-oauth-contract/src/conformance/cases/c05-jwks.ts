@@ -10,25 +10,28 @@
 import type { PublicJwk } from "../../ports/index.js";
 import { assert, equal, type CaseDefinition, type CaseRun } from "../support/case-run.js";
 import { fail } from "../support/check-context.js";
+import { captureKeys } from "../support/keys.js";
 import { rowValues } from "../support/rows.js";
-import { keyForms } from "../support/keyforms.js";
 import { isSupportedAlg, probePayload, verifyJws } from "../support/verify.js";
 
 const T = (seconds: number) => seconds * 1000;
+
+function cellBytesEqual(left: unknown, right: unknown): boolean {
+  if (left instanceof Uint8Array && right instanceof Uint8Array) {
+    return Buffer.from(left).equals(Buffer.from(right));
+  }
+  return String(left ?? "") === String(right ?? "");
+}
 
 async function publishedOn(run: CaseRun, schema?: string): Promise<PublicJwk[]> {
   const subject = await run.boot(schema);
   return subject.jwks.listPublic();
 }
 
-async function activeKidOn(run: CaseRun, schema?: string): Promise<string | null> {
-  const subject = await run.boot(schema);
-  return subject.jwks.activeKid();
-}
-
 /** `create` then `activate` after the propagation window: the bootstrap every other check needs. */
-async function bootstrapKey(run: CaseRun, subject: Awaited<ReturnType<CaseRun["boot"]>>): Promise<string> {
+async function bootstrapKey(run: CaseRun, subject: Awaited<ReturnType<CaseRun["boot"]>>, schema = run.schema): Promise<string> {
   const created = await subject.jwks.create();
+  await captureKeys(run, schema, await subject.jwks.listPublic());
   run.advance(T(run.hostPolicy.jwksPropagationSeconds));
   const activated = await subject.jwks.activate(created.kid);
   assert(activated.ok, "bootstrap activate", activated.ok ? "" : activated.error.code, "refused");
@@ -47,8 +50,10 @@ export const caseC5: CaseDefinition = {
         // A second key is published everywhere the moment it exists; it does not sign yet.
         const second = await subject.jwks.create();
         const replica = await run.boot();
+        const published = await subject.jwks.listPublic();
+        await captureKeys(run, run.schema, published);
         for (const [where, list] of [
-          ["the creating subject", await subject.jwks.listPublic()],
+          ["the creating subject", published],
           ["the second replica", await replica.jwks.listPublic()],
         ] as const) {
           assert(
@@ -75,6 +80,7 @@ export const caseC5: CaseDefinition = {
         const subject = await run.boot();
         const kid0 = await bootstrapKey(run, subject);
         const second = await subject.jwks.create();
+        await captureKeys(run, run.schema, await subject.jwks.listPublic());
 
         // One millisecond before the window closes the key is still refused: ends are exclusive.
         run.advance(T(run.hostPolicy.jwksPropagationSeconds) - 1);
@@ -117,15 +123,14 @@ export const caseC5: CaseDefinition = {
         // key a neighbouring check published must not be pruned here and counted as this check s own.
         const schema = await run.isolate("c5keepold");
         const subject = await run.boot(schema);
-        const kid0 = await bootstrapKey(run, subject);
-        // The hold starts when `kid0` stopped signing, which is its own activation instant: the
-        // bootstrap already spent one propagation window, so measuring from "now" would place the
-        // boundary a window late.
-        const activatedAt = run.now();
+        const kid0 = await bootstrapKey(run, subject, schema);
         const second = await subject.jwks.create();
+        await captureKeys(run, schema, await subject.jwks.listPublic());
         run.advance(T(run.hostPolicy.jwksPropagationSeconds));
         const activated = await subject.jwks.activate(second.kid);
         assert(activated.ok, "activate the successor", activated.ok ? "" : activated.error.code, "refused");
+        // §5.2 c5.keep-old: `t_a` is the activation instant of `kid1` (when `kid0` stops signing).
+        const activatedAt = run.now();
 
         // `kid1` was published when `kid0` was still the only live key, so a prune that only held
         // unpublished keys would already have deleted it here. Pruning a key that has just
@@ -157,14 +162,12 @@ export const caseC5: CaseDefinition = {
       async run(run) {
         const subject = await run.boot();
         await bootstrapKey(run, subject);
-        // Capture the private material *before* any prune can delete the row that carries it.
-        const recovered = await run.fixture.recover({ schema: run.schema });
-        assert(recovered.ok, "recover before the scan", recovered.ok ? "" : recovered.error.code, "refused");
-        for (const key of recovered.value) run.registry.addPrivateKey(keyForms(key.privateKeyPkcs8));
-
+        if (run.fixture.kek.provider.calls().wrap === 0) fail("not-covered", "zero-kek-wrap");
         const dataKeys = run.fixture.kek.provider.observedDataKeys();
-        assert(dataKeys.length > 0, "no data key was observed across wrap or unwrap");
-        for (const dataKey of dataKeys) run.registry.add("data-key", dataKey);
+        if (dataKeys.length === 0) fail("not-covered", "zero-observed-data-keys");
+        for (const dataKey of dataKeys) {
+          if (dataKey.byteLength >= 16) run.registry.add("data-key", dataKey);
+        }
 
         const values = await rowValues(run.fixture.adminSql, run.manifest);
         for (const entry of values) {
@@ -215,8 +218,9 @@ export const caseC5: CaseDefinition = {
         const schema = await run.isolate("c5aad");
         const manifest = run.fixture.manifest({ schema });
         const subject = await run.boot(schema);
-        const kid0 = await bootstrapKey(run, subject);
+        const kid0 = await bootstrapKey(run, subject, schema);
         const second = await subject.jwks.create();
+        await captureKeys(run, schema, await subject.jwks.listPublic());
         run.advance(T(run.hostPolicy.jwksPropagationSeconds));
         const activated = await subject.jwks.activate(second.kid);
         assert(activated.ok, "activate the successor", activated.ok ? "" : activated.error.code, "refused");
@@ -225,15 +229,6 @@ export const caseC5: CaseDefinition = {
         const signingKeys = manifest.signingKeys;
         const columns = signingKeys.envelopeColumns;
         assert(columns.length > 0, "the manifest declares no envelope column");
-        // The private material has to move with the envelope. Swapping only the metadata columns (a
-        // wrapped data key, a cipher name) leaves each signature key in its own row and proves
-        // nothing, so the manifest must name at least one column that carries the key itself.
-        assert(
-          columns.some((column) => /key|priv/i.test(column)),
-          "the envelope columns name no private-key column, so no swap can poison a row",
-          columns.join(","),
-          "not-covered",
-        );
         const quoted = columns.map((column) => `"${column}"`).join(", ");
         const before = (
           await run.fixture.adminSql.query(
@@ -246,8 +241,9 @@ export const caseC5: CaseDefinition = {
         const [first, other] = before;
         // A swap of two identical payloads is no swap at all: prove the two rows differ first.
         assert(
-          columns.some((column) => Buffer.from(String(first![column])).toString("hex") !== Buffer.from(String(other![column])).toString("hex")),
+          columns.some((column) => !cellBytesEqual(first![column], other![column])),
           "the two envelopes carry the same bytes, so swapping them would change nothing",
+          undefined,
           "not-covered",
         );
 

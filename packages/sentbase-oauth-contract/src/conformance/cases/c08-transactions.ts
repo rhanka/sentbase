@@ -21,6 +21,7 @@ import { awaitLockWait, track } from "../support/barrier.js";
 import { at, runRace } from "../support/race.js";
 import { call, guarded, settle } from "../support/guard.js";
 import { renderError } from "../support/check-context.js";
+import { captureKeys } from "../support/keys.js";
 import { rowDigest } from "../support/rows.js";
 
 const T = (seconds: number) => seconds * 1000;
@@ -189,8 +190,9 @@ export const caseC8: CaseDefinition = {
         const subject = await run.boot(schema);
         await subject.jwks.create();
         await subject.jwks.create();
-        const before = await rowDigest(run.fixture.adminSql, manifest);
         const published = await subject.jwks.listPublic();
+        await captureKeys(run, schema, published);
+        const before = await rowDigest(run.fixture.adminSql, manifest);
         await run.fixture.adminSql.query(
           `CREATE OR REPLACE FUNCTION "${schema}".${trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
            BEGIN RAISE EXCEPTION 'l03 injected failure'; END $$`,
