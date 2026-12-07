@@ -7,7 +7,7 @@
 # KEEP=1          keep the pulled image after the scan
 set -eu
 
-work=/workspace
+work="${ADMISSION_WORK:-/workspace}"
 evidence="$work/admission/evidence/images"
 inspect_dir="$work/tmp/ci/admission-scan"
 mkdir -p "$evidence" "$inspect_dir"
@@ -42,7 +42,9 @@ while read -r repository digest; do
   id=$(docker create --platform linux/amd64 --pull=never --network none "$repository@$digest")
   docker export "$id" | node_modules/.bin/tsx tools/admission/scan.ts --image-stdin "$digest" "$inspect_dir/inspect.json" >/dev/null
   docker rm -v "$id" >/dev/null
-  docker rmi --force "$repository@$digest" >/dev/null 2>&1 || true
+  if [ "${KEEP:-0}" != "1" ]; then
+    docker rmi --force "$repository@$digest" >/dev/null 2>&1 || true
+  fi
   scanned=$((scanned + 1))
 done <"$inspect_dir/pins.txt"
 
