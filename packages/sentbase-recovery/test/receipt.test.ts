@@ -73,9 +73,62 @@ describe("receipt", () => {
     expect(result.findings.join(" ")).toMatch(/RTO/);
   });
 
-  it("fails when the receipt does not record a reached target", () => {
-    const receipt = buildReceipt(input({ targetReached: "end-of-wal" }));
-    expect(checkReceipt(receipt, { rtoMinutes: 120, requireInstant: true }).pass).toBe(false);
+  it("fails when end-of-wal lacks archive-extent evidence and passes when S11 evidence proves coverage", () => {
+    // Unsupported end-of-wal fails.
+    const unsupported = buildReceipt(input({ targetReached: "end-of-wal" }));
+    expect(checkReceipt(unsupported, { rtoMinutes: 120 }).pass).toBe(false);
+
+    // S11 idle-period restore with heartbeat at/after target, 0 unarchived bytes, 0 spool depth, matching timeline passes.
+    const s11Heartbeat = buildReceipt(
+      input({
+        targetTime: "2026-12-05T10:00:00Z",
+        targetReached: "end-of-wal",
+        endOfWalEvidence: {
+          baseTimeline: 1,
+          heartbeat: {
+            checkedAt: "2026-12-05T10:05:00Z",
+            timeline: 1,
+            unarchivedBytes: 0,
+            spoolDepth: 0,
+          },
+        },
+      }),
+    );
+    expect(checkReceipt(s11Heartbeat, { rtoMinutes: 120 })).toEqual({ pass: true, findings: [] });
+
+    // S11 with newestSegmentAt >= targetTime also passes.
+    const s11Segment = buildReceipt(
+      input({
+        targetTime: "2026-12-05T10:00:00Z",
+        targetReached: "end-of-wal",
+        endOfWalEvidence: {
+          baseTimeline: 1,
+          newestSegmentAt: "2026-12-05T10:01:00Z",
+        },
+      }),
+    );
+    expect(checkReceipt(s11Segment, { rtoMinutes: 120 })).toEqual({ pass: true, findings: [] });
+
+    // Wrong timeline or nonzero spoolDepth fails.
+    const wrongTli = buildReceipt(
+      input({
+        targetTime: "2026-12-05T10:00:00Z",
+        targetReached: "end-of-wal",
+        endOfWalEvidence: {
+          baseTimeline: 1,
+          heartbeat: { checkedAt: "2026-12-05T10:05:00Z", timeline: 2, unarchivedBytes: 0, spoolDepth: 0 },
+        },
+      }),
+    );
+    expect(checkReceipt(wrongTli, { rtoMinutes: 120 }).pass).toBe(false);
+  });
+
+  it("refuses targetTime/targetReached mismatches such as latest with instant", () => {
+    const latestInstant = buildReceipt(input({ targetTime: "latest", targetReached: "instant" }));
+    expect(checkReceipt(latestInstant, { rtoMinutes: 120 }).pass).toBe(false);
+
+    const instantLatest = buildReceipt(input({ targetTime: "2026-12-05T10:00:00Z", targetReached: "latest" }));
+    expect(checkReceipt(instantLatest, { rtoMinutes: 120 }).pass).toBe(false);
   });
 
   it("refuses a receipt whose verdict is not a pass", () => {
