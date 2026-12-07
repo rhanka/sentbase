@@ -46,6 +46,7 @@ export interface SbomComponent {
   purl: string;
   name: string;
   version: string;
+  hashes?: { alg: string; content: string }[];
   licenses?: { expression?: string }[];
   properties?: { name: string; value: string }[];
 }
@@ -67,6 +68,14 @@ export function dockerfileBuildOutputs(policy: Policy): string[] {
   return policy.dockerfileBuildOutputs ?? [];
 }
 
+function sbomDigest(hashes: { alg: string; content: string }[] | undefined): string | null {
+  const first = hashes?.[0];
+  if (!first || typeof first.alg !== "string" || typeof first.content !== "string") return null;
+  const alg = first.alg.toLowerCase().replaceAll("-", "");
+  const content = first.content.toLowerCase();
+  return alg && /^[a-f0-9]+$/.test(content) ? `${alg}:${content}` : null;
+}
+
 /** The npm and cargo closure, one subject per component (§3.4). */
 export function sbomSubjects(sbom: Sbom, kind: "npm" | "crate"): Subject[] {
   const subjects: Subject[] = [];
@@ -79,7 +88,7 @@ export function sbomSubjects(sbom: Sbom, kind: "npm" | "crate"): Subject[] {
     subjects.push({
       kind,
       ref: component.purl,
-      digest: null,
+      digest: sbomDigest(component.hashes),
       scope,
       ...(firstParty ? { firstParty: true } : {}),
       evidence: expression === null ? { packages: [] } : { packages: [], ledger: expression },
