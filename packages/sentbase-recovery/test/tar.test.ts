@@ -135,3 +135,76 @@ describe("manifest WAL ranges", () => {
     ).toThrow(/end LSN/);
   });
 });
+
+describe("tar reader hardening", () => {
+  const zeroBlock = () => Buffer.alloc(TAR_BLOCK, 0);
+
+  it("discards a non-file body instead of emitting it as a file", () => {
+    const paxBody = Buffer.from("30 comment=sentbase\n");
+    const archive = Buffer.concat([
+      entry({ name: "PaxHeader", body: paxBody, type: "x" }),
+      entry({ name: "PG_VERSION", body: Buffer.from("16\n") }),
+      zeroBlock(),
+      zeroBlock(),
+    ]);
+    const entries = collect([archive]);
+    expect(entries.map((entry) => entry.name)).toEqual(["PG_VERSION"]);
+  });
+
+  it("does not apply the entry cap to a discarded non-file body, but still skips it", () => {
+    const body = Buffer.alloc(TAR_BLOCK * 4, 0x41);
+    const archive = Buffer.concat([
+      entry({ name: "bigdir/", body, type: "5" }),
+      entry({ name: "PG_VERSION", body: Buffer.from("16\n") }),
+      zeroBlock(),
+      zeroBlock(),
+    ]);
+    const reader = new TarReader({ maxEntryBytes: TAR_BLOCK });
+    const names: string[] = [];
+    for (const chunk of [archive]) for (const entry of reader.push(chunk)) names.push(entry.name);
+    expect(names).toEqual(["PG_VERSION"]);
+    expect(reader.pendingSize()).toBeNull();
+  });
+
+  it("refuses a single zero block as the end of the archive", () => {
+    const archive = Buffer.concat([entry({ name: "PG_VERSION", body: Buffer.from("16\n") }), zeroBlock()]);
+    const reader = new TarReader();
+    reader.push(archive);
+    expect(reader.finished()).toBe(false);
+    expect(() => reader.end()).toThrow(/single zero block/);
+  });
+
+  it("refuses a trailer whose second block is not zero", () => {
+    const archive = Buffer.concat([
+      entry({ name: "PG_VERSION", body: Buffer.from("16\n") }),
+      zeroBlock(),
+      entry({ name: "trailing", body: Buffer.from("x") }),
+    ]);
+    expect(() => collect([archive])).toThrow(/single zero block/);
+  });
+
+  it("treats a non-octal checksum field as a bad header, not an exception from readNumeric", () => {
+    const bad = header({ name: "PG_VERSION", size: 1 });
+    bad.write("zzzzzzz ", 148, 8, "ascii");
+    expect(() => collect([bad])).toThrow(/checksum mismatch/);
+  });
+
+  it("refuses an entry above the cap", () => {
+    const archive = Buffer.concat([
+      entry({ name: "big", body: Buffer.alloc(TAR_BLOCK * 2, 0x42) }),
+      zeroBlock(),
+      zeroBlock(),
+    ]);
+    const reader = new TarReader({ maxEntryBytes: TAR_BLOCK });
+    expect(() => reader.push(archive)).toThrow(/exceeds the 512-byte cap/);
+  });
+
+  it("requires exactly one WAL range and refuses a non-object range", () => {
+    const one = { Timeline: 1, "Start-LSN": "0/3000028", "End-LSN": "0/3000100" };
+    expect(() => readManifestWalRanges(JSON.stringify({ "WAL-Ranges": [one, one] }))).toThrow(
+      /exactly one WAL-Ranges/,
+    );
+    expect(() => readManifestWalRanges(JSON.stringify({ "WAL-Ranges": [] }))).toThrow(/exactly one/);
+    expect(() => readManifestWalRanges(JSON.stringify({ "WAL-Ranges": ["nope"] }))).toThrow(/not an object/);
+  });
+});

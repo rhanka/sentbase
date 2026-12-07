@@ -239,6 +239,15 @@ export const commandArgv = {
     ...extra,
   ],
   pgCtl: (pgdata: string, ...rest: string[]): string[] => ["pg_ctl", "-D", pgdata, ...rest],
-  tarExtract: (pgdata: string): string[] => ["tar", "-xf", "-", "-C", pgdata],
+  tarExtract: (pgdata: string): string[] => [
+    "tar",
+    "-xf",
+    "-",
+    "-C",
+    pgdata,
+    // The restored tree belongs to the database user, not to whoever wrote the archive.
+    "--no-same-owner",
+    "--no-same-permissions",
+  ],
   rm: (path: string): string[] => ["rm", "-f", path],
 };

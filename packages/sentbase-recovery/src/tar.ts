@@ -38,7 +38,13 @@ export function readNumeric(block: Buffer, offset: number, length: number): numb
 }
 
 export function checkHeaderChecksum(block: Buffer): boolean {
-  const stored = readNumeric(block, 148, 8);
+  let stored: number;
+  try {
+    stored = readNumeric(block, 148, 8);
+  } catch {
+    // A non-octal checksum field is just a header that does not verify; it must not abort the stream.
+    return false;
+  }
   let sum = 0;
   for (let i = 0; i < TAR_BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : block[i] ?? 0;
   return sum === stored;
@@ -51,7 +57,7 @@ export interface TarReaderOptions {
 
 export class TarReader {
   private buffer: Buffer = Buffer.alloc(0);
-  private state: "header" | "body" | "emit" | "padding" | "done" = "header";
+  private state: "header" | "body" | "skip" | "emit" | "padding" | "zero" | "done" = "header";
   private remaining = 0;
   private skip = 0;
   private current: { name: string; size: number; chunks: Buffer[] } | null = null;
@@ -78,10 +84,11 @@ export class TarReader {
         if (this.buffer.length < TAR_BLOCK) break;
         const block = this.buffer.subarray(0, TAR_BLOCK);
         if (block.every((byte) => byte === 0)) {
-          // One zero block marks the end; a second one is padding and trailing bytes are ignored.
-          this.state = "done";
-          this.buffer = Buffer.alloc(0);
-          break;
+          // The end-of-archive marker is two zero blocks; a lone block could be a truncated archive.
+          this.buffer = this.buffer.subarray(TAR_BLOCK);
+          this.state = "zero";
+          progressed = true;
+          continue;
         }
         if (!checkHeaderChecksum(block)) throw new Error("tar header checksum mismatch");
         const size = readNumeric(block, 124, 12);
@@ -90,11 +97,11 @@ export class TarReader {
         const name = readString(block, 0, 100);
         this.buffer = this.buffer.subarray(TAR_BLOCK);
         if (!TYPE_FILE.has(type)) {
-          // Directory, link, device: skip the body and continue.
-          this.state = size > 0 ? "body" : "header";
+          // Directory, link, device, PAX header: the body is discarded, never buffered and never emitted.
+          this.current = null;
           this.remaining = size;
-          this.current = { name: name, size, chunks: [] };
-          if (size === 0) this.current = null;
+          this.skip = (TAR_BLOCK - (size % TAR_BLOCK)) % TAR_BLOCK;
+          this.state = size > 0 ? "skip" : "header";
           progressed = true;
           continue;
         }
@@ -106,6 +113,24 @@ export class TarReader {
         this.remaining = size;
         progressed = true;
         continue;
+      }
+      if (this.state === "skip") {
+        const take = Math.min(this.remaining, this.buffer.length);
+        this.buffer = this.buffer.subarray(take);
+        this.remaining -= take;
+        if (this.remaining === 0) {
+          this.state = this.skip > 0 ? "padding" : "header";
+          progressed = true;
+        }
+        continue;
+      }
+      if (this.state === "zero") {
+        if (this.buffer.length < TAR_BLOCK) break;
+        const block = this.buffer.subarray(0, TAR_BLOCK);
+        if (!block.every((byte) => byte === 0)) throw new Error("tar end-of-archive is a single zero block");
+        this.state = "done";
+        this.buffer = Buffer.alloc(0);
+        break;
       }
       if (this.state === "body") {
         const take = Math.min(this.remaining, this.buffer.length);
@@ -146,17 +171,18 @@ export class TarReader {
     return out;
   }
 
-  /** True once the end-of-archive marker has been read. */
+  /** True once the two-block end-of-archive marker has been read. */
   finished(): boolean {
     return this.state === "done";
   }
 
   end(): void {
-    if (this.state === "done") return;
+    if (this.state === "zero") throw new Error("tar end-of-archive is a single zero block");
     if (this.current || this.remaining > 0) throw new Error("tar archive truncated: entry body incomplete");
     if (this.buffer.length > 0 && this.state === "header") {
       throw new Error("tar archive truncated: partial header");
     }
+    throw new Error("tar archive has no end-of-archive marker");
   }
 }
 
@@ -175,11 +201,18 @@ export function readManifestWalRanges(manifestText: string): WalRange {
     throw new Error("backup_manifest is not JSON");
   }
   const ranges = parsed["WAL-Ranges"];
-  if (!Array.isArray(ranges) || ranges.length === 0) throw new Error("backup_manifest has no WAL-Ranges");
-  const first = ranges[0] as Record<string, unknown>;
-  const timeline = first.Timeline;
-  const startLsn = first["Start-LSN"];
-  const stopLsn = first["End-LSN"];
+  // A base backup has exactly one WAL range: more than one would mean a timeline switch mid-backup.
+  if (!Array.isArray(ranges) || ranges.length !== 1) {
+    throw new Error("backup_manifest must carry exactly one WAL-Ranges entry");
+  }
+  const first = ranges[0];
+  if (typeof first !== "object" || first === null || Array.isArray(first)) {
+    throw new Error("backup_manifest WAL-Ranges entry is not an object");
+  }
+  const range = first as Record<string, unknown>;
+  const timeline = range.Timeline;
+  const startLsn = range["Start-LSN"];
+  const stopLsn = range["End-LSN"];
   if (typeof timeline !== "number" || typeof startLsn !== "string" || typeof stopLsn !== "string") {
     throw new Error("backup_manifest WAL-Ranges entry is incomplete");
   }
