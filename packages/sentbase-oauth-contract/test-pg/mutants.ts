@@ -36,10 +36,10 @@ const COUPLABLE = /^(c8\.|c10\.|r\d\.)/;
 /** Structural rules of the kill matrix itself, checked before running any mutant. */
 export function matrixProblems(list: readonly Mutant[]): string[] {
   const problems: string[] = [];
-  const targets = new Set<string>();
+  const ids = new Set<string>();
   for (const mutant of list) {
-    if (targets.has(mutant.target)) problems.push(mutant.id + ": duplicate target " + mutant.target);
-    targets.add(mutant.target);
+    if (ids.has(mutant.id)) problems.push(mutant.id + ": duplicate id");
+    ids.add(mutant.id);
     if (mutant.coupled.includes(mutant.target)) problems.push(mutant.id + ": coupled names its own target");
     for (const check of mutant.coupled) {
       if (!COUPLABLE.test(check)) problems.push(mutant.id + ": coupled names " + check + " outside C8, C10 and R");

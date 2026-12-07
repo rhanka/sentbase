@@ -5,6 +5,7 @@
 import { randomBytes } from "node:crypto";
 import type { OAuthStoresSubjectV1, Tx } from "../src/ports/index.js";
 import type { Mutant } from "./mutants.js";
+import { codeDigest } from "./model/codes.js";
 import { HOST_SCHEMA, readMembership } from "./model/host.js";
 import { tokenDigest } from "./model/refresh.js";
 import { ok, refuse } from "./model/session.js";
@@ -13,7 +14,7 @@ export function opsMutants(): Mutant[] {
   return [
     {
       id: "leaf-consumed-in-separate-commit",
-      defect: "refresh.rotate commits leaf consumption separately from inserting its successor",
+      defect: "refresh.rotate commits leaf consumption on a second connection before inserting its successor in tx",
       target: "c8.storage-failure",
       coupled: [],
       apply: (subject, ctx): OAuthStoresSubjectV1 => ({
@@ -21,37 +22,79 @@ export function opsMutants(): Mutant[] {
         refresh: {
           ...subject.refresh,
           async rotate(tx: Tx, q) {
+            const client = subject.session.clientOf(tx);
             const hashed = tokenDigest(q.token);
-            const check = (await ctx.adminSql.query(
-              `SELECT f.family_id, f.client_id, f.status, f.expires_at, t.consumed_at
-                 FROM "${ctx.schema}".l03_refresh_tokens t
-                 JOIN "${ctx.schema}".l03_refresh_families f ON f.family_id = t.family_id
-                WHERE t.token = $1`,
+            const leaves = (await client.query(
+              `SELECT token, family_id, consumed_at, expires_at FROM "l03_refresh_tokens" WHERE token = $1`,
               [hashed],
-            )).rows[0];
-            if (
-              check &&
-              check.consumed_at === null &&
-              check.status === "active" &&
-              check.client_id === q.clientId &&
-              (check.expires_at as Date).getTime() > ctx.now().getTime()
-            ) {
-              // Consume the leaf out-of-band before the insert trigger can fail the transaction.
-              const triggerExists = (await ctx.adminSql.query(
-                `SELECT 1 FROM pg_trigger t
-                   JOIN pg_class c ON c.oid = t.tgrelid
-                   JOIN pg_namespace n ON n.oid = c.relnamespace
-                  WHERE n.nspname = $1 AND c.relname = 'l03_refresh_tokens' AND NOT t.tgisinternal`,
-                [ctx.schema],
-              )).rows.length > 0;
-              if (triggerExists) {
-                await ctx.adminSql.query(
-                  `UPDATE "${ctx.schema}".l03_refresh_tokens SET consumed_at = $2 WHERE token = $1`,
-                  [hashed, ctx.now()],
-                );
-              }
+            )) as Array<{ token: string; family_id: string; consumed_at: Date | null; expires_at: Date }>;
+            const leaf = leaves[0];
+            if (!leaf) return refuse("invalid_grant");
+            const families = (await client.query(
+              `SELECT family_id, client_id, principal_id, tenant_id, workspace_id, scope, status, expires_at, consent_generation
+                 FROM "l03_refresh_families" WHERE family_id = $1 FOR UPDATE`,
+              [leaf.family_id],
+            )) as Array<Record<string, unknown>>;
+            const family = families[0];
+            if (!family) return refuse("invalid_grant");
+            const consumed = (await client.query(
+              `SELECT consumed_at FROM "l03_refresh_tokens" WHERE token = $1`,
+              [hashed],
+            )) as Array<{ consumed_at: Date | null }>;
+            if (consumed[0]?.consumed_at !== null) {
+              await client.query(`UPDATE "l03_refresh_families" SET status = 'revoked' WHERE family_id = $1`, [
+                String(family.family_id),
+              ]);
+              await client.query(
+                `UPDATE "l03_refresh_tokens" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`,
+                [String(family.family_id), ctx.now()],
+              );
+              return refuse("invalid_grant");
             }
-            return subject.refresh.rotate(tx, q);
+            if (family.status !== "active" || family.client_id !== q.clientId) return refuse("invalid_grant");
+            if ((family.expires_at as Date).getTime() <= ctx.now().getTime()) return refuse("invalid_grant");
+            const consent = await subject.consent.read(tx, {
+              clientId: String(family.client_id),
+              principalId: String(family.principal_id),
+              tenantId: String(family.tenant_id),
+            });
+            if (!consent || consent.generation !== String(family.consent_generation)) return refuse("invalid_grant");
+            const fact = await readMembership((text, values) => client.query(text, values), {
+              principalId: String(family.principal_id),
+              tenantId: String(family.tenant_id),
+              ...(family.workspace_id === null ? {} : { workspaceId: String(family.workspace_id) }),
+            });
+            if (!fact.accountActive || fact.membership !== "approved") {
+              await client.query(`UPDATE "l03_refresh_families" SET status = 'revoked' WHERE family_id = $1`, [
+                String(family.family_id),
+              ]);
+              await client.query(
+                `UPDATE "l03_refresh_tokens" SET consumed_at = $2 WHERE family_id = $1 AND consumed_at IS NULL`,
+                [String(family.family_id), ctx.now()],
+              );
+              return refuse("invalid_grant");
+            }
+            // Unconditionally consume the leaf in an autocommit query on a separate connection
+            // before inserting the successor inside the caller's transaction.
+            const claimed = (
+              await ctx.adminSql.query(
+                `UPDATE "${ctx.schema}".l03_refresh_tokens SET consumed_at = $2
+                  WHERE token = $1 AND consumed_at IS NULL RETURNING token`,
+                [hashed, ctx.now()],
+              )
+            ).rows;
+            if (claimed.length !== 1) return refuse("invalid_grant");
+            const next = randomBytes(32).toString("base64url");
+            await client.query(
+              `INSERT INTO "l03_refresh_tokens" (token, family_id, expires_at) VALUES ($1, $2, $3)`,
+              [tokenDigest(next), String(family.family_id), family.expires_at as Date],
+            );
+            return ok({
+              familyId: String(family.family_id),
+              token: next,
+              scope: String(family.scope),
+              expiresAt: family.expires_at as Date,
+            });
           },
         },
       }),
@@ -141,15 +184,19 @@ export function opsMutants(): Mutant[] {
     },
     {
       id: "non-idempotent-migration",
-      defect: "replaying migrate reports migrations applied again",
+      defect: "replaying migrate alters schema DDL (replaces a routine body) while still returning applied: []",
       target: "c9.replay-noop",
       coupled: [],
       mutateFixture: (fixture) => {
         const origMigrate = fixture.migrate;
+        let replays = 0;
         fixture.migrate = async (opts) => {
           const res = await origMigrate(opts);
           if (res.ok && res.value.applied.length === 0) {
-            return { ok: true, value: { applied: ["0005_refresh_token_family_idx"] } };
+            replays++;
+            await fixture.adminSql.query(
+              `CREATE OR REPLACE FUNCTION "${opts.schema}".l03_replay_drift() RETURNS integer LANGUAGE sql AS $$ SELECT ${replays} $$`,
+            );
           }
           return res;
         };
@@ -271,7 +318,7 @@ export function opsMutants(): Mutant[] {
       },
     },
     {
-      id: "non-uniform-code-route-and-missing-no-store",
+      id: "missing-no-store-on-code-refusal",
       defect: "/token omits cache-control: no-store on authorization_code refusals",
       target: "r1.code-uniform",
       coupled: [],
@@ -286,6 +333,44 @@ export function opsMutants(): Mutant[] {
               const nextHeaders = { ...res.headers };
               delete nextHeaders["cache-control"];
               return { ...res, headers: nextHeaders };
+            }
+            return res;
+          },
+        };
+      },
+    },
+    {
+      id: "distinct-expired-code-description",
+      defect: "/token returns a distinct error_description for an expired authorization code",
+      target: "r1.code-uniform",
+      coupled: [],
+      mutateFixture: (fixture) => {
+        const origRoutes = fixture.routes;
+        const origMigrate = fixture.migrate;
+        let mainSchema = "";
+        fixture.migrate = async (opts) => {
+          if (mainSchema === "") mainSchema = opts.schema;
+          return origMigrate(opts);
+        };
+        if (!origRoutes) return;
+        fixture.routes = {
+          issueCode: (grant) => origRoutes.issueCode(grant),
+          async token(form, headers) {
+            const res = await origRoutes.token(form, headers);
+            if (res.status === 400 && form.grant_type === "authorization_code" && form.code && mainSchema) {
+              const rows = (
+                await fixture.adminSql.query(
+                  `SELECT expires_at, consumed_at FROM "${mainSchema}".l03_auth_codes WHERE code = $1`,
+                  [codeDigest(form.code)],
+                )
+              ).rows;
+              const row = rows[0];
+              if (row && row.consumed_at === null && (row.expires_at as Date).getTime() <= fixture.clock.now().getTime()) {
+                return {
+                  ...res,
+                  body: '{"error":"invalid_grant","error_description":"Authorization code has expired."}',
+                };
+              }
             }
             return res;
           },
