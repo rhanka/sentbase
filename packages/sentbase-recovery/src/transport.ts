@@ -1,4 +1,5 @@
 import type { SourceConfig } from "./config.js";
+import { isValidPostgresOptionsString, POSTGRES_OPTION_RE } from "./restore.js";
 
 export type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
 import type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
@@ -23,8 +24,6 @@ const TEMP_NAME = /^\.?[0-9A-F]{24}\.tmp$/;
 const SAFE_ARG = /^(?!.*\.\.)[A-Za-z0-9_@%+=:.-]+$/;
 /** One `psql -c` statement: a single SELECT/SHOW/SET/BEGIN/COMMIT, never a second statement. */
 const SQL_TEXT = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT)\b[^;]*$/i;
-/** `postgresOptions` entries reach `pg_ctl -o`, which hands them to the server as one argument. */
-const OPTION = /^-[A-Za-z] [A-Za-z0-9_=.,:/-]+$/;
 
 export class ExecTransport {
   private readonly execFile: ExecFileImpl;
@@ -83,7 +82,7 @@ export class ExecTransport {
 
   private isOptionSlot(argv: readonly string[], index: number): boolean {
     // `pg_ctl -o "<server options>"`: the `-o` value is handed to postgres, not to a shell.
-    return argv[0] === "pg_ctl" && argv[index - 1] === "-o" && OPTION.test(argv[index]!);
+    return argv[0] === "pg_ctl" && argv[index - 1] === "-o" && isValidPostgresOptionsString(argv[index]!);
   }
 
   /**
@@ -269,7 +268,22 @@ export const commandArgv = {
     pgdata,
     ...extra,
   ],
-  pgCtl: (pgdata: string, ...rest: string[]): string[] => ["pg_ctl", "-D", pgdata, ...rest],
+  pgCtl: (pgdata: string, ...rest: (string | readonly string[])[]): string[] => {
+    const out = ["pg_ctl", "-D", pgdata];
+    for (const item of rest) {
+      if (typeof item === "string") {
+        out.push(item);
+      } else if (item.length > 0) {
+        for (const opt of item) {
+          if (!POSTGRES_OPTION_RE.test(opt)) {
+            throw new Error(`refusing invalid postgresOptions entry for pg_ctl -o`);
+          }
+        }
+        out.push("-o", item.join(" "));
+      }
+    }
+    return out;
+  },
   tarExtract: (pgdata: string): string[] => [
     "tar",
     "-xf",

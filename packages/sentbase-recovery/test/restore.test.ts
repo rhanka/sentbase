@@ -16,6 +16,7 @@ import {
 const spool = "/var/lib/postgresql/sentbase-spool";
 
 describe("target config", () => {
+  const source = { transport: "docker" as const, container: "pg-primary", namespace: undefined, pod: undefined };
   const base = {
     transport: "docker",
     container: "pg-restore",
@@ -24,25 +25,25 @@ describe("target config", () => {
   };
 
   it("accepts a docker target and defaults postgresOptions to an empty list", () => {
-    const target = parseTargetConfig(base);
+    const target = parseTargetConfig(base, source);
     expect(target.postgresOptions).toEqual([]);
     expect(target.container).toBe("pg-restore");
   });
 
   it("requires namespace and pod for a kubectl target", () => {
-    expect(() => parseTargetConfig({ ...base, transport: "kubectl" })).toThrow(TargetConfigError);
-    const target = parseTargetConfig({ ...base, transport: "kubectl", namespace: "ns", pod: "pg-restore-0" });
+    expect(() => parseTargetConfig({ ...base, transport: "kubectl" }, source)).toThrow(TargetConfigError);
+    const target = parseTargetConfig({ ...base, transport: "kubectl", namespace: "ns", pod: "pg-restore-0" }, source);
     expect(target.pod).toBe("pg-restore-0");
   });
 
   it("refuses a staging directory inside pgdata", () => {
     expect(() =>
-      parseTargetConfig({ ...base, stagingDir: "/var/lib/postgresql/data/pgdata/staging" }),
+      parseTargetConfig({ ...base, stagingDir: "/var/lib/postgresql/data/pgdata/staging" }, source),
     ).toThrow(/stagingDir must be outside pgdata/);
   });
 
   it("refuses a relative pgdata", () => {
-    expect(() => parseTargetConfig({ ...base, pgdata: "data/pgdata" })).toThrow(/absolute/);
+    expect(() => parseTargetConfig({ ...base, pgdata: "data/pgdata" }, source)).toThrow(/absolute/);
   });
 
   it("refuses a staging path that could inject into restore_command or auto.conf", () => {
@@ -54,21 +55,21 @@ describe("target config", () => {
       "/var/lib/postgresql/../../etc",
       "/var/lib/postgresql/st\nage",
     ]) {
-      expect(() => parseTargetConfig({ ...base, stagingDir })).toThrow(TargetConfigError);
+      expect(() => parseTargetConfig({ ...base, stagingDir }, source)).toThrow(TargetConfigError);
     }
     expect(() => restoreCommandLine("/var/lib/postgresql/st; touch /x")).toThrow(/plain absolute path/);
   });
 
   it("refuses a pgdata that nests the staging directory", () => {
     expect(() =>
-      parseTargetConfig({ ...base, pgdata: "/var/lib/postgresql/staging/pgdata" }),
+      parseTargetConfig({ ...base, pgdata: "/var/lib/postgresql/staging/pgdata" }, source),
     ).toThrow(/pgdata must be outside stagingDir/);
   });
 
-  it("refuses the source itself, by container or by pod", () => {
-    const same = { transport: "docker" as const, container: "pg-primary", namespace: undefined, pod: undefined };
-    expect(() => parseTargetConfig(base, same)).not.toThrow();
-    expect(() => parseTargetConfig({ ...base, container: "pg-primary" }, same)).toThrow(
+  it("refuses the source itself, by container or by pod, and requires source to be supplied", () => {
+    expect(() => parseTargetConfig(base, undefined as unknown as typeof source)).toThrow(/source is required/);
+    expect(() => parseTargetConfig(base, source)).not.toThrow();
+    expect(() => parseTargetConfig({ ...base, container: "pg-primary" }, source)).toThrow(
       /same container as source/,
     );
     const kube = { transport: "kubectl" as const, container: "postgres", namespace: "ns", pod: "pg-primary-0" };
@@ -80,9 +81,13 @@ describe("target config", () => {
     ).toThrow(/same pod as source/);
   });
 
-  it("refuses a postgres option that is not a flag string", () => {
-    expect(() => parseTargetConfig({ ...base, postgresOptions: ["-o -F; rm -rf /"] })).toThrow(/postgresOptions/);
-    expect(parseTargetConfig({ ...base, postgresOptions: ["-o -F"] }).postgresOptions).toEqual(["-o -F"]);
+  it("accepts server option entries without -o and refuses -o wrapping or shell metacharacters", () => {
+    expect(() => parseTargetConfig({ ...base, postgresOptions: ["-o -F; rm -rf /"] }, source)).toThrow(/postgresOptions/);
+    expect(() => parseTargetConfig({ ...base, postgresOptions: ["-o -F"] }, source)).toThrow(/postgresOptions/);
+    expect(
+      parseTargetConfig({ ...base, postgresOptions: ["-F", "-c max_connections=100", "--work_mem=4MB"] }, source)
+        .postgresOptions,
+    ).toEqual(["-F", "-c max_connections=100", "--work_mem=4MB"]);
   });
 });
 
@@ -320,23 +325,30 @@ describe("replay outcome classification", () => {
 
   it("classifies end-of-wal as a pass only when the archive reaches the target", () => {
     expect(
-      endOfWalPasses({ targetTime: "2026-12-05T10:00:00Z", newestSegmentAt: "2026-12-05T10:05:00Z", heartbeat: null }),
+      endOfWalPasses({
+        targetTime: "2026-12-05T10:00:00Z",
+        newestSegmentAt: "2026-12-05T10:05:00Z",
+        heartbeat: null,
+        timeline: 1,
+      }),
     ).toBe(true);
     expect(
-      endOfWalPasses({ targetTime: "2026-12-05T10:00:00Z", newestSegmentAt: null, heartbeat: null }),
+      endOfWalPasses({ targetTime: "2026-12-05T10:00:00Z", newestSegmentAt: null, heartbeat: null, timeline: 1 }),
     ).toBe(false);
     expect(
       endOfWalPasses({
         targetTime: "2026-12-05T10:00:00Z",
         newestSegmentAt: "2026-12-05T09:00:00Z",
-        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0 },
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, timeline: 1 },
+        timeline: 1,
       }),
     ).toBe(true);
     expect(
       endOfWalPasses({
         targetTime: "2026-12-05T10:00:00Z",
         newestSegmentAt: "2026-12-05T09:00:00Z",
-        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 4096 },
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 4096, timeline: 1 },
+        timeline: 1,
       }),
     ).toBe(false);
   });
@@ -346,7 +358,8 @@ describe("replay outcome classification", () => {
       endOfWalPasses({
         targetTime: "2026-12-05T10:00:00Z",
         newestSegmentAt: "2026-12-05T09:00:00Z",
-        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, spoolDepth: 3 },
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, spoolDepth: 3, timeline: 1 },
+        timeline: 1,
       }),
     ).toBe(false);
   });
@@ -356,7 +369,13 @@ describe("replay outcome classification", () => {
       endOfWalPasses({
         targetTime: "2026-12-05T10:00:00Z",
         newestSegmentAt: null,
-        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, degradedTargets: ["offsite"] },
+        heartbeat: {
+          checkedAt: "2026-12-05T10:01:00Z",
+          unarchivedBytes: 0,
+          degradedTargets: ["offsite"],
+          timeline: 1,
+        },
+        timeline: 1,
       }),
     ).toBe(false);
     expect(
@@ -367,11 +386,24 @@ describe("replay outcome classification", () => {
         timeline: 2,
       }),
     ).toBe(false);
+    // Missing timeline at runtime must fail closed.
+    expect(
+      endOfWalPasses({
+        targetTime: "2026-12-05T10:00:00Z",
+        newestSegmentAt: null,
+        heartbeat: {
+          checkedAt: "2026-12-05T10:01:00Z",
+          unarchivedBytes: 0,
+          timeline: undefined as unknown as number,
+        },
+        timeline: 1,
+      }),
+    ).toBe(false);
   });
 
   it("refuses to judge an end-of-wal pass against an unparsable target", () => {
     expect(() =>
-      endOfWalPasses({ targetTime: "not-a-time", newestSegmentAt: null, heartbeat: null }),
+      endOfWalPasses({ targetTime: "not-a-time", newestSegmentAt: null, heartbeat: null, timeline: 1 }),
     ).toThrow(/invalid recovery target time/);
   });
 });

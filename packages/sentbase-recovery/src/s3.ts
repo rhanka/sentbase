@@ -57,7 +57,7 @@ export class S3Client {
   private readonly env: NodeJS.ProcessEnv;
   private readonly execFile: S5Exec;
   private readonly binary: string;
-  readonly prefix: string | undefined;
+  readonly prefix: string;
   readonly timeoutMs: number;
 
   constructor(options: {
@@ -65,7 +65,7 @@ export class S3Client {
     role: CredentialRole;
     env: NodeJS.ProcessEnv;
     execFile: S5Exec;
-    prefix?: string;
+    prefix: string;
     binary?: string;
     timeoutMs?: number;
   }) {
@@ -73,10 +73,11 @@ export class S3Client {
     this.role = options.role;
     this.env = options.env;
     this.execFile = options.execFile;
-    if (options.prefix !== undefined) {
-      assertInsideBucket(options.prefix);
-      if (/[*?[\]]/.test(options.prefix)) throw new Error("client prefix must not contain glob characters");
+    if (typeof options.prefix !== "string" || options.prefix.length === 0 || !options.prefix.endsWith("/")) {
+      throw new Error("S3Client requires a non-empty tenant prefix ending with /");
     }
+    assertInsideBucket(options.prefix);
+    if (/[*?[\]]/.test(options.prefix)) throw new Error("client prefix must not contain glob characters");
     this.prefix = options.prefix;
     this.binary = options.binary ?? "s5cmd";
     this.timeoutMs = options.timeoutMs ?? 15 * 60_000;
@@ -87,7 +88,7 @@ export class S3Client {
   }
 
   private assertPrefix(key: string): void {
-    if (this.prefix !== undefined && !key.startsWith(this.prefix)) {
+    if (!key.startsWith(this.prefix)) {
       throw new Error(`key ${key} lies outside the configured prefix ${this.prefix}`);
     }
   }
