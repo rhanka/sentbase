@@ -109,6 +109,7 @@ export function checkIdsOf(definition: CaseDefinition): string[] {
 /** Case result from its checks: a case passes only when every check passes. */
 export function caseResult(checks: CheckReceiptV1[]): CheckResult {
   if (checks.length === 0) return "not-covered";
+  if (checks.every((check) => check.result === "not-covered")) return "not-covered";
   return checks.every((check) => check.result === "pass") ? "pass" : "fail";
 }
 
@@ -128,7 +129,11 @@ export async function runCheck(
     return { receipt: { id: check.id, result: "pass" }, durationMs: Date.now() - started };
   } catch (error) {
     if (error instanceof CheckFailure) {
-      const receipt: CheckReceiptV1 = { id: check.id, result: "fail", code: error.code };
+      const receipt: CheckReceiptV1 = {
+        id: check.id,
+        result: error.code === "not-covered" ? "not-covered" : "fail",
+        code: error.code,
+      };
       if (error.ref !== undefined) receipt.ref = error.ref;
       return { receipt, durationMs: Date.now() - started };
     }

@@ -149,8 +149,9 @@ function reasons(draft: ReceiptDraftV1, facts: ReceiptFactsV1): InadmissibleReas
   if (draft.host.dirty) found.push("dirty-tree");
   if (facts.partialRun) found.push("partial-run");
   const cases = draft.cases.map((entry) => entry.result);
+  const caseChecks = draft.cases.flatMap((entry) => entry.checks.map((c) => c.result));
   const probes = draft.routeProbes.status === "covered" ? draft.routeProbes.checks.map((c) => c.result) : [];
-  if ([...cases, ...probes].includes("not-covered")) found.push("not-covered-check");
+  if ([...cases, ...caseChecks, ...probes].includes("not-covered")) found.push("not-covered-check");
   if (facts.redacted) found.push("receipt-redacted");
   return found;
 }
