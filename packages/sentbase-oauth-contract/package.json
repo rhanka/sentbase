@@ -1,0 +1,46 @@
+{
+  "name": "@sentropic/sentbase-oauth-contract",
+  "version": "0.1.0-pre.1",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist",
+    "fixtures"
+  ],
+  "publishConfig": {
+    "access": "restricted"
+  },
+  "exports": {
+    "./ports": {
+      "types": {
+        "@sentropic/source": "./src/ports/index.ts",
+        "default": "./dist/ports/index.d.ts"
+      },
+      "@sentropic/source": "./src/ports/index.ts",
+      "import": "./dist/ports/index.js"
+    },
+    "./conformance": {
+      "types": {
+        "@sentropic/source": "./src/conformance/index.ts",
+        "default": "./dist/conformance/index.d.ts"
+      },
+      "@sentropic/source": "./src/conformance/index.ts",
+      "import": "./dist/conformance/index.js"
+    },
+    "./receipt": {
+      "types": {
+        "@sentropic/source": "./src/receipt/index.ts",
+        "default": "./dist/receipt/index.d.ts"
+      },
+      "@sentropic/source": "./src/receipt/index.ts",
+      "import": "./dist/receipt/index.js"
+    }
+  },
+  "scripts": {
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build && node pack.mjs prepare",
+    "postpack": "node pack.mjs restore"
+  }
+}
