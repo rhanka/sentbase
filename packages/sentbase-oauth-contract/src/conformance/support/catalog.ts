@@ -59,12 +59,29 @@ const TRIGGERS = `
 
 const ROUTINES = `
   SELECT p.proname AS name, pg_get_function_identity_arguments(p.oid) AS identity_arguments,
-         pg_get_function_result(p.oid) AS result, l.lanname AS language
+         pg_get_function_result(p.oid) AS result, l.lanname AS language,
+         CASE WHEN p.prokind IN ('f', 'p') THEN pg_get_functiondef(p.oid) ELSE p.prosrc END AS definition
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     JOIN pg_catalog.pg_language l ON l.oid = p.prolang
    WHERE n.nspname = $1
    ORDER BY p.proname, identity_arguments`;
+
+const SEQUENCES = `
+  SELECT c.relname AS name,
+         pg_catalog.format_type(s.seqtypid, NULL) AS data_type,
+         s.seqstart::text AS start_value,
+         s.seqincrement::text AS increment_by,
+         s.seqmax::text AS max_value,
+         s.seqmin::text AS min_value,
+         s.seqcache::text AS cache_size,
+         s.seqcycle AS cycle,
+         pg_catalog.pg_get_userbyid(c.relowner) AS owner
+    FROM pg_catalog.pg_sequence s
+    JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1
+   ORDER BY c.relname`;
 
 const ENUMS = `
   SELECT t.typname AS name, string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) AS labels
@@ -82,6 +99,7 @@ interface CatalogueSnapshot {
   constraints: Record<string, unknown>[];
   triggers: Record<string, unknown>[];
   routines: Record<string, unknown>[];
+  sequences: Record<string, unknown>[];
   enums: Record<string, unknown>[];
 }
 
@@ -94,6 +112,7 @@ async function snapshot(sql: SqlPort, schema: string): Promise<CatalogueSnapshot
     constraints: await read(CONSTRAINTS),
     triggers: await read(TRIGGERS),
     routines: await read(ROUTINES),
+    sequences: await read(SEQUENCES),
     enums: await read(ENUMS),
   };
 }

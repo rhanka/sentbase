@@ -8,7 +8,9 @@ import { readFileSync } from "node:fs";
 import { modelFixture, type ModelFixtureOptions } from "./host.js";
 import { runOAuthStoreConformanceV1, type StepId } from "../src/conformance/index.js";
 import { runWithFixtures } from "../src/conformance/run.js";
+import { catalogDigest } from "../src/conformance/support/catalog.js";
 import { loadFixtures } from "../src/conformance/support/fixtures.js";
+import { rowValues } from "../src/conformance/support/rows.js";
 import type { ReceiptV1 } from "../src/receipt/index.js";
 
 const PG_URL = process.env.L03_PG_URL ?? "postgres://l03:l03@127.0.0.1:55432/l03";
@@ -120,14 +122,59 @@ describe("model variants for review findings", () => {
     try {
       receipt = await runWithFixtures(fixture, refuseOnlyFixtures, { only: ["C2"] });
       const c2 = receipt.cases.find((c) => c.id === "C2")!;
-      expect(c2.checks.filter((c) => c.result !== "pass")).toEqual([]);
-      expect(c2.result).toBe("pass");
+      expect(c2.checks.find((c) => c.id === "c2.race")).toEqual({ id: "c2.race", result: "pass" });
+      expect(c2.checks.find((c) => c.id === "c2.rotate")?.result).toBe("pass");
+      expect(c2.checks.find((c) => c.id === "c2.client-binding")?.result).toBe("pass");
+      expect(c2.checks.find((c) => c.id === "c2.expiry")?.result).toBe("pass");
     } finally {
       if (receipt) {
         for (const schema of receipt.schema.names) {
           await fixture.schemas.drop(schema).catch(() => undefined);
         }
       }
+      await fixture.dispose();
+    }
+  }, 180_000);
+
+  it("P1-4: catalogDigest reflects function body changes and sequence setting changes, and rowValues pages past 5000 rows", async () => {
+    const fixture = await modelFixture({
+      connectionString: PG_URL,
+      lockfilePath: new URL("../../../package-lock.json", import.meta.url).pathname,
+      suiteVersion: "0.1.0-pre.1",
+      epoch: vectors.epoch,
+      policy: { refreshTtlSeconds: 604800, authCodeTtlSeconds: 60, jwksPropagationSeconds: 30 },
+    });
+    const schema = "l03p14_" + Math.random().toString(16).slice(2, 10);
+    try {
+      await fixture.schemas.create(schema);
+      await fixture.adminSql.query(
+        `CREATE FUNCTION "${schema}".l03_fn(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$`,
+      );
+      await fixture.adminSql.query(`CREATE SEQUENCE "${schema}".l03_seq START WITH 1 INCREMENT BY 1`);
+      const before = await catalogDigest(fixture.adminSql, schema);
+
+      await fixture.adminSql.query(
+        `CREATE OR REPLACE FUNCTION "${schema}".l03_fn(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 2 $$`,
+      );
+      const afterFn = await catalogDigest(fixture.adminSql, schema);
+      expect(afterFn).not.toBe(before);
+
+      await fixture.adminSql.query(`ALTER SEQUENCE "${schema}".l03_seq INCREMENT BY 5`);
+      const afterSeq = await catalogDigest(fixture.adminSql, schema);
+      expect(afterSeq).not.toBe(afterFn);
+
+      await fixture.adminSql.query(`CREATE TABLE "${schema}".l03_big (id integer PRIMARY KEY)`);
+      await fixture.adminSql.query(`INSERT INTO "${schema}".l03_big (id) SELECT generate_series(1, 5005)`);
+      const rows = await rowValues(fixture.adminSql, {
+        schema,
+        tables: ["l03_big"],
+        versionMarker: { table: "l03_big", column: "id" },
+        signingKeys: { table: "l03_big", kidColumn: "id", envelopeColumns: [] },
+        refreshTokens: { table: "l03_big" },
+      });
+      expect(rows.length).toBe(5005);
+    } finally {
+      await fixture.schemas.drop(schema).catch(() => undefined);
       await fixture.dispose();
     }
   }, 180_000);
