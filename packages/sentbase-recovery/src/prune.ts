@@ -1,3 +1,4 @@
+import { parseSegment } from "./analysis.js";
 import type { BaseBackupRecord, ListEntry } from "./verify.js";
 
 /**
@@ -107,19 +108,29 @@ export function planPrune(input: PruneInput): PrunePlan {
   }
 
   const floor = retained.reduce<bigint | null>((min, record) => {
-    const value = BigInt(record.startSeg);
+    if (!/^[0-9A-Fa-f]{24}$/.test(record.startSeg)) return min;
+    const value = BigInt(`0x${record.startSeg}`);
     if (min === null || value < min) return value;
     return min;
   }, null);
+  // The global segment index depends on the cluster's WAL segment size: reading the file name with a fixed
+  // 4096 segments per log file is only right for 1 MiB segments, and the standard 16 MiB size has 256. A
+  // `.history` file carries no numeric position at all, so it is never proved unreachable and stays.
+  const walSegmentSize = retained.find((record) => Number.isInteger(record.walSegmentSize))?.walSegmentSize ?? null;
   for (const entry of candidates.wal) {
     const name = entry.name.slice(entry.name.lastIndexOf("/") + 1).replace(/\.zst\.sbenc$/, "");
-    const index = Number.parseInt(name.slice(8, 16), 16) * 4096 + Number.parseInt(name.slice(16, 24), 16);
+    const parsed = walSegmentSize === null ? null : parseSegment(name, walSegmentSize);
+    if (parsed === null) {
+      kept.push(entry.name);
+      reasons[entry.name] = "non-segment WAL file carries no position to compare: kept";
+      continue;
+    }
     if (floor === null) {
       kept.push(entry.name);
       reasons[entry.name] = "no retained base backup yet: nothing is provably unreachable";
       continue;
     }
-    if (BigInt(index) < floor) {
+    if (parsed.index < floor) {
       removals.push(entry.name);
       reasons[entry.name] = `segment lies before the oldest retained base's startSeg ${floor}`;
     } else {

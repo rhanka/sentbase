@@ -167,6 +167,39 @@ describe("prune", () => {
     expect(candidate.bases.map((entry) => entry.backupId).sort()).toEqual(["a", "b"]);
     expect(candidate.probes).toHaveLength(1);
   });
+
+  it("reads the log-file rollover with the cluster's own segment size", () => {
+    // 16 MiB segments put 256 per 4 GiB log file, so `000000020000000000000001` is index 513, not the 8193 a
+    // fixed 4096-per-log would compute. The retained base starts at 256, so that segment is inside the window.
+    const rollover: ListEntry[] = [
+      { name: "acme/prod/v1/wal/00000002/000000020000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/wal/00000002/0000000200000000000000ff.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+    ];
+    const plan = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: rollover,
+      records: [base],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(plan.removals).toEqual([]);
+    expect(plan.kept).toHaveLength(2);
+  });
+
+  it("keeps a .history file instead of throwing on its non-numeric name", () => {
+    const history: ListEntry[] = [
+      { name: "acme/prod/v1/wal/00000002/00000002.history.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+    ];
+    const plan = planPrune({
+      prefix: "acme/prod/v1/",
+      objects: history,
+      records: [base],
+      retention: 1,
+      now: Date.parse("2026-12-05T12:00:00Z"),
+    });
+    expect(plan.kept).toEqual(["acme/prod/v1/wal/00000002/00000002.history.zst.sbenc"]);
+    expect(plan.reasons["acme/prod/v1/wal/00000002/00000002.history.zst.sbenc"]).toMatch(/no position/);
+  });
 });
 
 describe("replicate", () => {
