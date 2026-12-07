@@ -96,7 +96,7 @@ describe("dispatch", () => {
     expect(result.stderr).toMatch(/unknown command/);
   });
 
-  it("maps a thrown command error to exit 3 and keeps the message", async () => {
+  it("maps a thrown command error to exit 3 and terminates stderr with a newline", async () => {
     const { main } = await import("../src/cli.js");
     const result = await main(["verify"], {
       async run() {
@@ -104,6 +104,6 @@ describe("dispatch", () => {
       },
     });
     expect(result.exitCode).toBe(3);
-    expect(result.stderr).toMatch(/no target is reachable/);
+    expect(result.stderr).toBe("no target is reachable\n");
   });
 });

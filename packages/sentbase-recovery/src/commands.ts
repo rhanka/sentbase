@@ -1,19 +1,64 @@
-import { readFileSync } from "node:fs";
-import { parseConfig, type RecoveryConfig } from "./config.js";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants, readFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { heartbeatKey, probeKey } from "./archive.js";
+import { parseRecord } from "./backup.js";
+import {
+  isInside,
+  parseConfig,
+  PROFILES,
+  type CredentialRole,
+  type RecoveryConfig,
+  type TargetConfig,
+} from "./config.js";
+import { deepBlockedReason, deepVerify, kidOf } from "./deep.js";
+import { doctor, type DoctorFinding } from "./doctor.js";
+import {
+  defaultExecFile,
+  defaultExecFileBytes,
+  type ExecFileImpl,
+  type ExecFileImplBytes,
+} from "./exec.js";
+import { assertFenceEmpty, fenceEntryName, fenceKeyFor, parseFence } from "./fence.js";
 import { keygen } from "./keygen.js";
-import { renderAll } from "./render.js";
+import { dataChecksums, probeExecUser, readLiveDatabase, tablespaceCount } from "./live.js";
+import { planPrune, pruneCandidates } from "./prune.js";
 import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
+import { renderAll } from "./render.js";
+import { planReplicate } from "./replicate.js";
+import { S3Client, type ListEntryS3 } from "./s3.js";
+import { ExecTransport } from "./transport.js";
+import {
+  fenceKey,
+  objectPrefix,
+  verifyTarget,
+  worstLevel,
+  type BaseBackupRecord,
+  type BasePrefix,
+  type Heartbeat,
+  type ListEntry,
+  type TargetReport,
+  type VerifyLevel,
+} from "./verify.js";
 import type { Cli, CliResult, Invocation } from "./cli.js";
 
 /**
- * The commands of design §8, wired for the real world: they read a configuration file and print JSON or text
- * the operator (or a lab scenario) consumes. The transport- and bucket-backed commands are supplied by the
- * caller, so this module stays free of docker, kubectl and s5cmd.
+ * The commands of design §8, wired for the real world: they read a configuration file, construct scoped
+ * `S3Client` and `ExecTransport` instances with one credential role per command, and print JSON or text
+ * the operator (or a lab scenario) consumes. Callers may override `execFile`, `env`, or individual commands
+ * in tests so every command is exercised without a container or bucket.
  */
 
 export interface Sources {
   /** One credential role per call; the role a command may read is fixed by the command itself. */
-  objectSources?: Record<string, { get(key: string): Promise<Buffer>; ls(prefix: string): Promise<{ key: string; size: number; lastModified: string }[]> }>;
+  objectSources?: Record<string, { get(key: string): Promise<Buffer>; ls(prefix: string): Promise<ListEntryS3[]> }>;
+  execFile?: ExecFileImpl;
+  execFileBytes?: ExecFileImplBytes;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  nodeVersion?: string;
+  hasBinary?: (name: string) => boolean;
   doctor?: (config: RecoveryConfig) => Promise<CliResult>;
   verify?: (invocation: Invocation, config: RecoveryConfig) => Promise<CliResult>;
   init?: (config: RecoveryConfig) => Promise<CliResult>;
@@ -30,8 +75,8 @@ function loadConfig(path: string | undefined): RecoveryConfig {
   return parseConfig(raw);
 }
 
-function json(value: unknown): CliResult {
-  return { exitCode: 0, stdout: JSON.stringify(value, null, 2) + "\n", stderr: "" };
+function json(value: unknown, exitCode = 0): CliResult {
+  return { exitCode, stdout: JSON.stringify(value, null, 2) + "\n", stderr: "" };
 }
 
 function needed(value: string | undefined, name: string): string {
@@ -39,30 +84,346 @@ function needed(value: string | undefined, name: string): string {
   return value;
 }
 
+function binaryOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
+  const pathValue = env.PATH ?? "";
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir) continue;
+    try {
+      accessSync(join(dir, name), constants.X_OK);
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+function parseDfAvailableBytes(stdout: string): number {
+  const lines = stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length < 2) return 0;
+  const columns = lines[lines.length - 1]!.split(/\s+/);
+  const availKb = Number.parseInt(columns[3] ?? "", 10);
+  if (!Number.isFinite(availKb) || availKb < 0) return 0;
+  return availKb * 1024;
+}
+
+function toListEntry(entry: ListEntryS3): ListEntry {
+  return { name: entry.key, bytes: entry.size, lastModified: entry.lastModified };
+}
+
 export function makeRunCommand(sources: Sources = {}): Cli["run"] {
+  const execFile = sources.execFile ?? defaultExecFile;
+  const execFileBytes = sources.execFileBytes ?? defaultExecFileBytes;
+  const env = sources.env ?? process.env;
+  const now = sources.now ?? (() => Date.now());
+  const nodeVersion = sources.nodeVersion ?? process.versions.node;
+  const hasBinary = sources.hasBinary ?? ((name: string) => binaryOnPath(name, env));
+
+  const makeS3 = (target: TargetConfig, role: CredentialRole): S3Client =>
+    new S3Client({ target, role, env, execFile });
+
+  const makeTransport = (config: RecoveryConfig, privilegePrefix?: string[]): ExecTransport =>
+    new ExecTransport({ execFile, execFileBytes, source: config.source, privilegePrefix });
+
+  const defaultDoctor = async (config: RecoveryConfig): Promise<CliResult> => {
+    const probeTransport = makeTransport(config, []);
+    const probe = await probeExecUser(probeTransport);
+    const transport = makeTransport(config);
+    let walSegmentSize = 16 * 1024 ** 2;
+    let tablespaces = 0;
+    let checksums = false;
+    let spoolFreeBytes = 0;
+    const canDrop =
+      config.source.transport === "docker" ||
+      probe.uid === (probe.postgresUid ?? 70) ||
+      (probe.uid === 0 && probe.available.length > 0);
+    if (canDrop) {
+      transport.setPrivilegePrefix(probe);
+      const live = await readLiveDatabase(transport, config.source.role);
+      walSegmentSize = live.walSegmentSize;
+      tablespaces = await tablespaceCount(transport, config.source.role);
+      checksums = await dataChecksums(transport, config.source.role);
+      const df = await transport.run(["df", "-Pk", config.source.spool]);
+      spoolFreeBytes = df.code === 0 ? parseDfAvailableBytes(df.stdout) : 0;
+    }
+    const baseReport = doctor({
+      nodeVersion,
+      hasZstd: typeof zstdCompressSync === "function" && typeof zstdDecompressSync === "function",
+      binaries: {
+        s5cmd: hasBinary("s5cmd"),
+        [config.source.transport]: hasBinary(config.source.transport),
+      },
+      execUid: probe.uid,
+      postgresUid: probe.postgresUid,
+      privilegeHelpers: probe.available,
+      walSegmentSize,
+      tablespaces,
+      spoolInsidePgdata: isInside(config.source.spool, config.source.pgdata),
+      spoolFreeBytes,
+      dataChecksums: checksums,
+      failureDomainOk: config.targets.some(
+        (target) => target.required && target.failureDomain !== config.source.failureDomain,
+      ),
+    });
+
+    const findings: DoctorFinding[] = [...baseReport.findings];
+    const prefix = objectPrefix(config.tenant, config.cluster);
+    const payload = Buffer.from("sentbase-recovery-probe\n", "utf8");
+    for (const target of config.targets) {
+      const level: VerifyLevel = target.required ? 3 : 2;
+      try {
+        const writer = makeS3(target, "writer");
+        const key = probeKey(prefix, randomBytes(4).toString("hex"), now());
+        await writer.put(key, payload);
+        const entries = await writer.ls(`${prefix}probes/`);
+        const found = entries.find((entry) => entry.key === key);
+        if (!found || found.size !== payload.length) {
+          findings.push({
+            check: "writer-probe",
+            level,
+            detail: `target ${target.name}: probe ${key} did not list back with ${payload.length} bytes`,
+          });
+        }
+      } catch (error) {
+        findings.push({
+          check: "writer-probe",
+          level,
+          detail: `target ${target.name}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+    const worst = Math.max(0, ...findings.map((finding) => finding.level));
+    const exitCode = (worst >= 3 ? 3 : worst === 2 ? 2 : 0) as 0 | 2 | 3;
+    return json({ findings, exitCode }, exitCode);
+  };
+
+  const defaultInit = async (config: RecoveryConfig): Promise<CliResult> => {
+    const probeTransport = makeTransport(config, []);
+    const probe = await probeExecUser(probeTransport);
+    const transport = makeTransport(config);
+    transport.setPrivilegePrefix(probe);
+    const live = await readLiveDatabase(transport, config.source.role);
+    const prefix = objectPrefix(config.tenant, config.cluster);
+    const fenceDir = fenceKeyFor(prefix);
+    const entryKey = `${fenceDir}${fenceEntryName(live.systemIdentifier, live.timeline)}`;
+    const writers = config.targets.map((target) => ({ target, client: makeS3(target, "writer") }));
+    for (const { client } of writers) {
+      const existing = (await client.ls(fenceDir)).map((entry) => entry.key);
+      assertFenceEmpty(existing);
+    }
+    const body = Buffer.from(`${live.systemIdentifier}-${live.timeline}\n`, "utf8");
+    for (const { client } of writers) {
+      await client.put(entryKey, body);
+    }
+    return json({
+      fence: entryKey,
+      systemIdentifier: live.systemIdentifier,
+      timeline: live.timeline,
+      targets: config.targets.map((target) => target.name),
+    });
+  };
+
+  const defaultVerify = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const prefix = objectPrefix(config.tenant, config.cluster);
+    const deep = invocation.options.deep === true;
+    const privateKeys: string[] = [];
+    if (deep) {
+      for (const name of invocation.options.keyEnv ?? []) {
+        const value = env[name];
+        if (!value) throw new Error(`private key environment variable ${name} is not set`);
+        privateKeys.push(value.trim());
+      }
+      const blocked = deepBlockedReason({ mode: config.encryption.mode, keyCount: privateKeys.length });
+      if (blocked !== null) throw new Error(blocked);
+    }
+
+    const expectedKid = config.encryption.publicKey ? kidOf(config.encryption.publicKey) : "";
+    const profile = PROFILES[config.profile];
+    const reports: TargetReport[] = [];
+
+    for (const target of config.targets) {
+      const reader = makeS3(target, "reader");
+      const s3Entries = await reader.ls(prefix);
+      const objects = s3Entries.map(toListEntry);
+
+      let heartbeat: Heartbeat | null = null;
+      const beatKey = heartbeatKey(prefix);
+      if (objects.some((entry) => entry.name === beatKey)) {
+        try {
+          heartbeat = JSON.parse((await reader.get(beatKey)).toString("utf8")) as Heartbeat;
+        } catch {
+          heartbeat = null;
+        }
+      }
+
+      const basePrefix = `${prefix}base/`;
+      const baseGroups = new Map<string, ListEntry[]>();
+      for (const entry of objects) {
+        if (!entry.name.startsWith(basePrefix)) continue;
+        const rest = entry.name.slice(basePrefix.length);
+        const slash = rest.indexOf("/");
+        if (slash <= 0) continue;
+        const backupId = rest.slice(0, slash);
+        const group = baseGroups.get(backupId) ?? [];
+        group.push(entry);
+        baseGroups.set(backupId, group);
+      }
+      const bases: BasePrefix[] = [];
+      for (const [backupId, entries] of baseGroups) {
+        const jsonKey = `${basePrefix}${backupId}/backup.json`;
+        const sealedKey = `${jsonKey}.sbenc`;
+        const hasCompletionMarker = entries.some((entry) => entry.name === sealedKey);
+        const oldestLastModified =
+          entries.map((entry) => entry.lastModified).filter(Boolean).sort()[0] ?? null;
+        let record: BaseBackupRecord | null = null;
+        if (entries.some((entry) => entry.name === jsonKey)) {
+          try {
+            record = parseRecord(await reader.get(jsonKey));
+          } catch {
+            record = null;
+          }
+        }
+        bases.push({ backupId, record, hasCompletionMarker, oldestLastModified });
+      }
+
+      const fenceEntries = objects.filter((entry) => entry.name.startsWith(fenceKey(prefix)));
+      const parsedFence = fenceEntries.length === 1 ? parseFence(fenceEntries[0]!.name) : null;
+      const systemIdentifier = parsedFence?.systemIdentifier ?? "<missing>";
+
+      const report = verifyTarget({
+        target: { name: target.name, required: target.required, objects, heartbeat },
+        tenant: config.tenant,
+        cluster: config.cluster,
+        systemIdentifier,
+        profileBaseIntervalMs: profile.baseIntervalMinutes * 60_000,
+        rpoMinutes: profile.rpoMinutes,
+        now: now(),
+        bases,
+      });
+
+      if (deep) {
+        const sealedKeys = s3Entries
+          .filter((entry) => entry.key.endsWith(".sbenc"))
+          .map((entry) => entry.key);
+        const deepObjects = [];
+        for (const key of sealedKeys) {
+          deepObjects.push({ name: key, sealed: await reader.get(key) });
+        }
+        const deepReport = deepVerify({
+          objects: deepObjects,
+          mode: config.encryption.mode,
+          privateKeys,
+          expectedKid,
+        });
+        const cap = (level: VerifyLevel): VerifyLevel =>
+          target.required ? level : (Math.min(level, 2) as VerifyLevel);
+        for (const finding of deepReport.findings) {
+          report.findings.push({ ...finding, level: cap(finding.level) });
+        }
+        report.level = cap(Math.max(report.level, ...report.findings.map((f) => f.level)) as VerifyLevel);
+      }
+
+      reports.push(report);
+    }
+
+    const exitCode = worstLevel(reports);
+    return json({ exitCode, targets: reports }, exitCode);
+  };
+
+  const defaultPrune = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const prefix = objectPrefix(config.tenant, config.cluster);
+    const apply = invocation.options.apply === true;
+    const plans = [];
+
+    for (const target of config.targets) {
+      const pruner = makeS3(target, "pruner");
+      const objects = (await pruner.ls(prefix)).map(toListEntry);
+      const completeBases = pruneCandidates(prefix, objects).bases.filter((base) => base.complete);
+      const records: BaseBackupRecord[] = [];
+      if (completeBases.length > 0) {
+        const reader = makeS3(target, "reader");
+        for (const base of completeBases) {
+          const jsonKey = `${prefix}base/${base.backupId}/backup.json`;
+          records.push(parseRecord(await reader.get(jsonKey)));
+        }
+      }
+      const plan = planPrune({
+        prefix,
+        objects,
+        records,
+        retention: config.retention.baseBackups,
+        now: now(),
+      });
+      if (apply) {
+        for (const key of plan.removals) {
+          await pruner.remove(key);
+        }
+        plan.apply = true;
+      }
+      plans.push({ target: target.name, ...plan });
+    }
+
+    return json({ apply, targets: plans });
+  };
+
+  const defaultReplicate = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const fromName = needed(invocation.options.from, "--from");
+    const toName = needed(invocation.options.to, "--to");
+    if (fromName === toName) throw new Error("--from and --to must name different targets");
+    const fromTarget = config.targets.find((target) => target.name === fromName);
+    if (!fromTarget) throw new Error(`unknown --from target: ${fromName}`);
+    const toTarget = config.targets.find((target) => target.name === toName);
+    if (!toTarget) throw new Error(`unknown --to target: ${toName}`);
+
+    const prefix = objectPrefix(config.tenant, config.cluster);
+    const reader = makeS3(fromTarget, "reader");
+    const writer = makeS3(toTarget, "writer");
+    const source = (await reader.ls(prefix)).map(toListEntry);
+    const destination = (await writer.ls(prefix)).map(toListEntry);
+    const plan = planReplicate({ source, destination, prefix });
+    if (plan.conflicts.length > 0) {
+      return json({ from: fromName, to: toName, copied: [], ...plan }, 3);
+    }
+    for (const key of plan.copies) {
+      const bytes = await reader.get(key);
+      await writer.put(key, bytes);
+    }
+    return json({
+      from: fromName,
+      to: toName,
+      copied: plan.copies,
+      skips: plan.skips,
+      conflicts: [],
+    });
+  };
+
   return async (invocation: Invocation): Promise<{ exitCode: number; stdout: string }> => {
     const command = invocation.command.join(" ");
     switch (command) {
       case "keygen": {
         const out = needed(invocation.options.out, "--out");
-        const result = keygen({ out, now: new Date().toISOString() });
+        const result = keygen({ out, now: new Date(now()).toISOString() });
         return { exitCode: 0, stdout: JSON.stringify(result, null, 2) + "\n" };
       }
       case "receipt check": {
         const file = needed(invocation.options.file, "--file");
         // Parsed as `unknown` on purpose: the receipt is the thing under test, so its own `thresholds` may
         // never supply the threshold it is checked against, and a missing field must be a finding, not a crash.
-        const receipt = JSON.parse(readFileSync(file, "utf8")) as Receipt;
-        const profile = (receipt as { profile?: unknown }).profile;
+        const receipt = JSON.parse(readFileSync(file, "utf8")) as unknown;
+        const obj = typeof receipt === "object" && receipt !== null ? (receipt as Partial<Receipt>) : {};
+        const profile = obj.profile;
         const expectedRto =
           profile === "geo" || profile === "standard" ? rtoMinutes(profile) : 0;
-        const result = checkReceipt(receipt, {
+        const result = checkReceipt(receipt as Receipt, {
           rtoMinutes: expectedRto,
-          requireInstant: (receipt as { targetTime?: unknown }).targetTime !== "latest",
+          requireInstant: obj.targetTime !== "latest",
         });
         return {
           exitCode: result.pass ? 0 : 3,
-          stdout: JSON.stringify({ ...result, schema: receipt.schema }, null, 2) + "\n",
+          stdout: JSON.stringify({ ...result, schema: obj.schema }, null, 2) + "\n",
         };
       }
       case "config render": {
@@ -71,13 +432,11 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       }
       case "doctor": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.doctor) throw new Error("doctor needs a live source; none was configured");
-        return sources.doctor(config);
+        return (sources.doctor ?? defaultDoctor)(config);
       }
       case "init": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.init) throw new Error("init needs a live source; none was configured");
-        return sources.init(config);
+        return (sources.init ?? defaultInit)(config);
       }
       case "archive once":
       case "archive run": {
@@ -92,8 +451,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       }
       case "verify": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.verify) throw new Error("verify needs a live source; none was configured");
-        return sources.verify(invocation, config);
+        return (sources.verify ?? defaultVerify)(invocation, config);
       }
       case "restore": {
         const config = loadConfig(invocation.options.config);
@@ -103,13 +461,11 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       }
       case "replicate": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.replicate) throw new Error("replicate needs a live source; none was configured");
-        return sources.replicate(invocation, config);
+        return (sources.replicate ?? defaultReplicate)(invocation, config);
       }
       case "prune": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.prune) throw new Error("prune needs a live source; none was configured");
-        return sources.prune(invocation, config);
+        return (sources.prune ?? defaultPrune)(invocation, config);
       }
       default:
         throw new Error(`unknown command: ${command}`);
@@ -117,5 +473,5 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 }
 
-/** The default command set: the commands that need no container, a bucket or a key. */
+/** The default command set wired to `ExecTransport` and role-scoped `S3Client` factories. */
 export const runCommand = makeRunCommand();
