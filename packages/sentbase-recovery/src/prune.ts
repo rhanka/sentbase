@@ -108,8 +108,8 @@ export function planPrune(input: PruneInput): PrunePlan {
   }
 
   const floor = retained.reduce<bigint | null>((min, record) => {
-    if (!/^[0-9A-Fa-f]{24}$/.test(record.startSeg)) return min;
-    const value = BigInt(`0x${record.startSeg}`);
+    if (!/^\d{1,20}$/.test(record.startSeg)) return min;
+    const value = BigInt(record.startSeg);
     if (min === null || value < min) return value;
     return min;
   }, null);

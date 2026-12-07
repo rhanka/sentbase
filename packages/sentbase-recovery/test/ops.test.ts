@@ -115,12 +115,13 @@ describe("prune", () => {
     const plan = planPrune({
       prefix: "acme/prod/v1/",
       objects,
-      records: [base],
+      records: [{ ...base, startSeg: "5" }],
       retention: 1,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
     const wal = plan.removals.filter((name) => name.includes("/wal/"));
-    expect(wal.every((name) => name.endsWith("0000000000000001.zst.sbenc"))).toBe(true);
+    expect(wal).toEqual(["acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc"]);
+    expect(plan.kept).toContain("acme/prod/v1/wal/00000001/000000010000000000000009.zst.sbenc");
     expect(plan.removals).not.toContain("acme/prod/v1/status/archiver.json");
   });
 
@@ -169,21 +170,25 @@ describe("prune", () => {
   });
 
   it("reads the log-file rollover with the cluster's own segment size", () => {
-    // 16 MiB segments put 256 per 4 GiB log file, so `000000020000000000000001` is index 513, not the 8193 a
-    // fixed 4096-per-log would compute. The retained base starts at 256, so that segment is inside the window.
+    // 16 MiB segments put 256 per 4 GiB log file, so log 0 seg 0xff is index 255 (below startSeg 256)
+    // and log 1 seg 0x00 / 0x01 are indices 256 / 257 (inside the recovery window).
     const rollover: ListEntry[] = [
-      { name: "acme/prod/v1/wal/00000002/000000020000000000000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
-      { name: "acme/prod/v1/wal/00000002/0000000200000000000000ff.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/0000000100000000000000FF.zst.sbenc", bytes: 1, lastModified: "2026-11-01T00:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000100000000.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/wal/00000001/000000010000000100000001.zst.sbenc", bytes: 1, lastModified: "2026-12-05T00:00:00Z" },
     ];
     const plan = planPrune({
       prefix: "acme/prod/v1/",
       objects: rollover,
-      records: [base],
+      records: [{ ...base, startSeg: "256" }],
       retention: 1,
       now: Date.parse("2026-12-05T12:00:00Z"),
     });
-    expect(plan.removals).toEqual([]);
-    expect(plan.kept).toHaveLength(2);
+    expect(plan.removals).toEqual(["acme/prod/v1/wal/00000001/0000000100000000000000FF.zst.sbenc"]);
+    expect(plan.kept).toEqual([
+      "acme/prod/v1/wal/00000001/000000010000000100000000.zst.sbenc",
+      "acme/prod/v1/wal/00000001/000000010000000100000001.zst.sbenc",
+    ]);
   });
 
   it("keeps a .history file instead of throwing on its non-numeric name", () => {
