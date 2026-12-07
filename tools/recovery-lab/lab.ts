@@ -3,32 +3,22 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   binDir,
-  dir,
   docker,
-  images,
   network,
   pins,
-  preflight,
   primary,
   primaryVolume,
   restore,
   restoreVolume,
   s3Offsite,
   s3Second,
-  PGDATA_SIBLING,
-  SPOOL_SIBLING,
   hash,
-  root,
 } from "./common.js";
 
 /**
- * Start or destroy the disposable lab of design §9. Two PostgreSQL containers (source and restore target) and
- * two VersityGW instances standing for two failure domains, all on one local network. Nothing here touches a
- * cluster, and `down` removes every container, network and volume it created.
+ * Disposable lab entry points of design §9. In stage A, `up` refuses fail-closed (deferred to stage B:
+ * no lab start, no R1/R2 receipts); `down` removes any leftover containers, network, and volumes.
  */
-
-const PG_USER = "postgres";
-const S3_ROOT = { access: "sentbase-lab-root", secret: "sentbase-lab-root-secret-not-a-real-credential" };
 
 async function exists(name: string): Promise<boolean> {
   try {
@@ -76,97 +66,10 @@ async function extract(archive: string, into: string): Promise<void> {
   await promisify(execFile)("tar", ["-xzf", archive, "-C", into], { timeout: 120_000 });
 }
 
-async function startS3(name: string, port: number, image: string): Promise<void> {
-  await docker([
-    "run",
-    "-d",
-    "--name",
-    name,
-    "--network",
-    network,
-    "--network-alias",
-    name,
-    "-p",
-    `127.0.0.1:${port}:7070`,
-    "-e",
-    `ROOT_ACCESS_KEY=${S3_ROOT.access}`,
-    "-e",
-    `ROOT_SECRET_KEY=${S3_ROOT.secret}`,
-    image,
-    "--port",
-    ":7070",
-    "--iam-dir",
-    "/data/iam",
-    "--iam-cache-disable",
-    "posix",
-    "/data/vgw",
-  ], 600_000);
-}
-
-async function waitForPostgres(container: string): Promise<void> {
-  for (let attempt = 0; attempt < 60; attempt++) {
-    try {
-      await docker(["exec", "-u", PG_USER, container, "pg_isready", "-q"], 30_000);
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-    }
-  }
-  throw new Error(`${container} did not accept connections`);
-}
-
 export async function up(): Promise<void> {
-  await preflight();
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const pinned = await images();
-  if (!(await networkExists(network))) await docker(["network", "create", network], 60_000);
-  for (const name of [primary, restore]) if (await exists(name)) await down();
-
-  // The data volume is mounted one level above PGDATA so the spool is a sibling (design §3.2).
-  await docker(["volume", "create", primaryVolume], 30_000);
-  await docker(["volume", "create", restoreVolume], 30_000);
-
-  await docker([
-    "run",
-    "-d",
-    "--name",
-    primary,
-    "--network",
-    network,
-    "--network-alias",
-    primary,
-    "-v",
-    `${primaryVolume}:/var/lib/postgresql/data`,
-    "-e",
-    `PGDATA=${PGDATA_SIBLING}`,
-    pinned.postgres,
-  ], 600_000);
-  await waitForPostgres(primary);
-  await docker(["exec", "-u", PG_USER, primary, "mkdir", "-p", SPOOL_SIBLING], 30_000);
-
-  // The restore target runs a dormant entrypoint: `docker exec` needs a running container (design §7).
-  await docker([
-    "run",
-    "-d",
-    "--name",
-    restore,
-    "--network",
-    network,
-    "--network-alias",
-    restore,
-    "-v",
-    `${restoreVolume}:/var/lib/postgresql/data`,
-    "-e",
-    `PGDATA=${PGDATA_SIBLING}`,
-    "--entrypoint",
-    "sleep",
-    pinned.postgres,
-    "infinity",
-  ], 600_000);
-
-  await startS3(s3Offsite, 9070, pinned.versitygw);
-  await startS3(s3Second, 9071, pinned.versitygw);
-  console.log(`recovery lab is up at ${root} (network ${network})`);
+  throw new Error(
+    "lab-recovery-up is deferred to stage B (stage A is the library and CLI increment only; no lab start, no R1/R2 receipts)",
+  );
 }
 
 export async function down(): Promise<void> {

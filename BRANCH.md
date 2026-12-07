@@ -1,10 +1,19 @@
 # Feature: Lot 1.0 — recovery tooling for plain PostgreSQL
 
 ## Objective
-Ship `@sentropic/sentbase-recovery`: continuous WAL archiving, base backups, WAL-gap detection and
-point-in-time restore for a tenant that runs a plain `postgres:16-alpine` StatefulSet, with archives
-stored off-domain and encrypted under a key the service never holds (design
-`DESIGN-LOT-1.0.r2.md`, stage A acceptance).
+Ship the stage-A library and CLI increment of `@sentropic/sentbase-recovery`: pure/unit-tested modules for
+continuous WAL archiving, base backups, WAL-gap detection, `sbenc1` encryption and point-in-time restore,
+plus wired offline/control-plane CLI commands (`config render`, `keygen`, `doctor`, `init`, `verify`,
+`replicate`, `prune`, `receipt check`) and operator docs (design `DESIGN-LOT-1.0.r2.md`).
+
+Stage-A / Stage-B boundary (explicit):
+- **Stage A (this PR)**: library modules, unit tests, wired control-plane/verification CLI commands,
+  fail-closed refusals on unwired live loops and lab runners, runbook and register template. No cluster,
+  no lab start, no R1/R2 receipts.
+- **Deferred to Stage B (P0-2)**: streaming child-process channel on `ExecTransport`, live wiring for
+  `archive once`, `archive run`, `backup run`, and `restore`, `lab-recovery-up` primary/IAM initialization,
+  scenarios S1–S15 (`lab-recovery-prove`), measured S10 drill (`lab-recovery-drill`), and receipts R1/R2
+  (followed by R4/R3 in operational reception).
 
 ## Scope / Guardrails
 - Scope limited to one Node/TS package, its unit tests, a disposable local docker lab, the package's
@@ -86,18 +95,17 @@ stored off-domain and encrypted under a key the service never holds (design
   - [x] `verify` (shallow) over a fake listing, exit 0/2/3.
 - [x] **Lot 3 — Cryptography**
   - [x] `sbenc1` to the byte layout of §6 with fixed vectors; `keygen`.
-- [x] **Lot 4 — S3 port, fence, archiving**
+- [x] **Lot 4 — S3 port, fence, archiving (library + `init` wired; live `archive` loop deferred to stage B)**
   - [x] `s5cmd` port (`pipe`, `cat`, `ls`, `rm`) with one credential role per call.
-  - [x] `init` and the fence; `archive once` / `archive run` (session lock, no-overwrite guard,
-        heartbeat).
-- [x] **Lot 5 — Base backups**
-  - [x] Streaming tar reader, `backup run`, `backup.json` + `backup.json.sbenc` completion rule.
-- [x] **Lot 6 — Restore**
-  - [x] `restore` (target.json, disk pre-flight, pause/resume, end-of-WAL path), receipt writer,
-        `receipt check`.
-- [x] **Lot 7 — Lab**
-  - [x] `lab-recovery-pin`, `-up`, `-down`, `-drill` (S10) declared; the S1–S9, S11–S15 bodies
-        are declared but refuse until implemented, so no scenario reports a pass it did not observe.
+  - [x] `init` and the fence; `archive` planning/heartbeat/size-guard library modules (`archive once`/`archive run` live CLI wiring deferred to stage B, fail-closed in stage A).
+- [x] **Lot 5 — Base backups (library; live `backup run` deferred to stage B)**
+  - [x] Streaming tar reader, record builder/validator (`backup.json` + `backup.json.sbenc` completion rule); live `backup run` CLI wiring deferred to stage B, fail-closed in stage A.
+- [x] **Lot 6 — Restore (library + `receipt check` wired; live `restore` deferred to stage B)**
+  - [x] `restore` planners (`target.json`, disk pre-flight, pause/resume, end-of-WAL, `loadBase`/`stageWal`), receipt writer, `receipt check`; live `restore` CLI wiring deferred to stage B, fail-closed in stage A.
+- [ ] **Lot 7 — Lab execution & receipts R1/R2 (deferred to stage B)**
+  - [x] Lab skeleton (`lab-recovery-pin`, `-down`, scenario registry, drill planner) with fail-closed refusals on `lab-recovery-up`, S1–S9/S11–S15, and unmeasured S10.
+  - [ ] Streaming `ExecTransport` channel + live `archive`/`backup`/`restore` CLI wiring (deferred to stage B, P0-2).
+  - [ ] `lab-recovery-up` primary auth/IAM provisioning, S1–S15 execution, measured S10 drill, R1/R2 receipts (deferred to stage B, P0-2).
 - [x] **Lot 8 — Operator surface and docs**
   - [x] `config render`, `doctor`, `replicate`, `prune`, `verify --deep`.
   - [x] `docs/recovery/RUNBOOK.md`, key and credential register template.

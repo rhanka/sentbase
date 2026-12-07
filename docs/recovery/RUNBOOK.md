@@ -1,8 +1,16 @@
 # sentbase-recovery runbook
 
-Plain PostgreSQL backup and recovery, operated by the tenant. This runbook is what lets a tenant produce
-receipt R3 without help from sentbase. Design: `DESIGN-LOT-1.0` §3–§11; measured assumptions:
-`docs/recovery/ASSUMPTIONS.md`.
+Plain PostgreSQL backup and recovery, operated by the tenant. Design: `DESIGN-LOT-1.0.r2` §3–§11; unverified
+and measured assumptions: `docs/recovery/ASSUMPTIONS.md`.
+
+> **Stage A scope (current build — library + offline/control-plane CLI increment):**
+> - **Wired and available in stage A:** `config render`, `keygen`, `doctor`, `init`, `verify` (shallow and
+>   `--deep`), `replicate`, `prune`, `receipt check`, and the `@sentropic/sentbase-recovery` TypeScript library.
+> - **Deferred to stage B (fail closed in stage A):** live streaming execution of `archive run`, `archive once`,
+>   `backup run`, and `restore`; disposable lab startup (`lab-recovery-up`), scenario suite S1–S15
+>   (`lab-recovery-prove`), timed drill S10 (`lab-recovery-drill`), and receipts R1/R2/R3/R4.
+> - Do not attempt live archiving, base backups, or restores with this stage-A binary: the unwired commands
+>   refuse with exit 3 until stage B lands the streaming transport and lab proofs.
 
 Nothing here is run by sentbase, and the tool never touches a cluster on its own: every command below is run
 by the tenant on its own host, against its own primary and its own buckets.
@@ -60,19 +68,19 @@ every object they protect has expired; `restore` accepts several keys through re
 4. `sentbase-recovery doctor --config config.json`. Fix everything it reports before continuing; it also
    prints the spool free space as a number of segments.
 5. `sentbase-recovery init --config config.json`, once, to write the prefix fence.
-6. Take the first base backup immediately: `sentbase-recovery backup run --config config.json`.
-7. Start exactly one archiver, `sentbase-recovery archive run`, or install the rendered `CronJob`/`Deployment`.
+6. *(Stage B — unwired in stage A)* Take the first base backup immediately: `sentbase-recovery backup run --config config.json`.
+7. *(Stage B — unwired in stage A)* Start exactly one archiver, `sentbase-recovery archive run`, or install the rendered `CronJob`/`Deployment`.
 
 ## 5. Daily operation
 
-| Command | Frequency | Exit 0 / 2 / 3 |
-|---|---|---|
-| `verify` | every 15 min (scheduled) | clean / warning / not recoverable |
-| `verify --deep --key-env NAME ...` | weekly, operator host only | clean / — / any authentication failure |
-| `backup run` | daily | success / — / refused |
-| `prune` then `prune --apply` | weekly | plan / conflict / — |
-| `replicate --from offsite --to second` | when a target is behind | copied / conflict |
-| `restore` (drill) | quarterly, and before every release of this tool | receipt / — / refused |
+| Command | Stage | Frequency | Exit 0 / 2 / 3 |
+|---|---|---|---|
+| `verify` | A | every 15 min (scheduled) | clean / warning / not recoverable |
+| `verify --deep --key-env NAME ...` | A | weekly, operator host only | clean / — / any authentication failure |
+| `backup run` | B (refuses in A) | daily | success / — / refused |
+| `prune` then `prune --apply` | A | weekly | plan / — / validation error |
+| `replicate --from offsite --to second` | A | when a target is behind | copied / — / conflict |
+| `restore` (drill) | B (refuses in A) | quarterly, and before every release of this tool | receipt / — / refused |
 
 Read `verify` in this order: `fence`, `contiguity`, `base-age`, `freshness`. A level 3 on `contiguity` names
 the segment: the gap starts there, and every instant after it is gone.
@@ -80,7 +88,7 @@ the segment: the gap starts there, and every instant after it is gone.
 `verify` without a key proves names, sizes and continuity only. Only the restore drill proves the archive
 replays.
 
-## 6. Restore
+## 6. Restore *(deferred to stage B — refuses live execution in stage A)*
 
 Prepare a **new** running container or pod from the same pinned image with a dormant entrypoint
 (`sleep infinity`) and an empty data volume. Write `target.json`:
@@ -144,12 +152,14 @@ Put permission alone can overwrite any key in a bucket without versioning. Archi
 requires receipt R4 from lot 0.2, showing your provider protects earlier versions from the writer key.
 Until R4 exists, only synthetic data may be archived.
 
-## 9. Drill
+## 9. Drill *(deferred to stage B — unmeasured in stage A)*
 
-`make lab-recovery-drill SIZE_GB=n` runs a timed restore on a synthetic database in the disposable lab and
-writes one timing receipt: per-phase timings, plaintext and ciphertext bytes, per-phase MiB/s, and the
-minimum link rate that would meet your profile RTO at this size. A drill on real data is receipt R3 and is
-run by you, with the key read from its custody location rather than from the machine that generated it.
+`make lab-recovery-drill SIZE_GB=n` is deferred to stage B and exits 1 with an unmeasured receipt in stage A.
+Once stage B lands the streaming transport and lab harness, it will run a timed restore on a synthetic
+database in the disposable lab and write receipt R2 (per-phase timings, plaintext and ciphertext bytes,
+per-phase MiB/s, and the minimum link rate for the profile RTO). A drill on real data is receipt R3 and is
+run by you in stage B, with the key read from its custody location rather than from the machine that
+generated it.
 
 ## 10. What this runbook does not cover
 

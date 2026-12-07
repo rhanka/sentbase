@@ -78,4 +78,9 @@ describe("lab entry point", () => {
     expect(typeof lab.downloadS5cmd).toBe("function");
     expect(process.exitCode).toBe(before);
   });
+
+  it("refuses lab-recovery-up fail-closed in stage A without touching docker", async () => {
+    const lab = await import("../../tools/recovery-lab/lab.js");
+    await expect(lab.up()).rejects.toThrow(/deferred to stage B/i);
+  });
 });

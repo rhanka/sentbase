@@ -78,6 +78,8 @@ describe("argument parsing", () => {
     ]) {
       expect(text).toContain(command);
     }
+    expect(text).toMatch(/stage A/i);
+    expect(text).toMatch(/deferred to stage B/i);
   });
 });
 
