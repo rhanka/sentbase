@@ -1,0 +1,661 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:75f1d9657d880da5f75298e8f40e9928bb6e260c50d26f97af196845307e3064",
+      "sha256:49e89b68f3e96515abbb5a0c6f9dfb7d07d460aeb66332f49cd055981843bf5e",
+      "sha256:3ff9db87daca41e8e9e348632ab512bdf2b4cba49db6e1d36b056d4fd58c2757",
+      "sha256:286cd51193e58cdf34c624d3406595111589ed58083805cda02b0116c274e10b",
+      "sha256:32c03b3f67c306c869729cbcc4a787b6813d1402fce00c4ff41d52c614d58158",
+      "sha256:b36c870d5b584f85abeebd9d24ca834a7665f58028ab87d619923a525e37e319",
+      "sha256:8100beda58affcb5d8e978e651db12ec5b17af5b0077811baf644d25220bdf65",
+      "sha256:1cd791314a258a328da9e9772be0bed9a32a55216a42bd3683ba681477d08aaf",
+      "sha256:15d547b5af36b5ef53d2888da9e2a37a4dbf08f96e50819317ce2c68d09b95ae"
+    ],
+    "env": {
+      "DOCKER_PG_LLVM_DEPS": "llvm21-dev \t\tclang21",
+      "GOSU_VERSION": "1.20",
+      "LANG": "en_US.utf8",
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "PGDATA": "/var/lib/postgresql/data",
+      "PG_MAJOR": "17",
+      "PG_SHA256": "9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55",
+      "PG_VERSION": "17.12"
+    },
+    "labels": {}
+  },
+  "fileBytes": 297163267,
+  "inventoryBinaries": {
+    "pg_dump": [
+      "/usr/local/bin/pg_dump"
+    ],
+    "pg_restore": [
+      "/usr/local/bin/pg_restore"
+    ]
+  },
+  "osRelease": {
+    "id": "alpine",
+    "versionId": "3.24.4"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "none",
+      "licences": [],
+      "name": ".postgresql-rundeps",
+      "origin": "apk",
+      "version": "20261118.213219"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout",
+      "origin": "apk",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout-data",
+      "origin": "apk",
+      "version": "3.7.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-keys",
+      "origin": "apk",
+      "version": "2.6-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-release",
+      "origin": "apk",
+      "version": "3.24.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "apk-tools",
+      "origin": "apk",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later"
+      ],
+      "name": "bash",
+      "origin": "apk",
+      "version": "5.3.9-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox-binsh",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MPL-2.0 AND MIT"
+      ],
+      "name": "ca-certificates-bundle",
+      "origin": "apk",
+      "version": "20261020-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later"
+      ],
+      "name": "gdbm",
+      "origin": "apk",
+      "version": "1.26-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "ICU"
+      ],
+      "name": "icu-data-full",
+      "origin": "apk",
+      "version": "78.1-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "ICU"
+      ],
+      "name": "icu-libs",
+      "origin": "apk",
+      "version": "78.1-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.0-or-later"
+      ],
+      "name": "keyutils-libs",
+      "origin": "apk",
+      "version": "1.6.3-r4"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "krb5-conf",
+      "origin": "apk",
+      "version": "1.0-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "krb5-libs",
+      "origin": "apk",
+      "version": "1.22.3-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "libapk",
+      "origin": "apk",
+      "version": "3.0.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.0-or-later AND BSD-3-Clause AND MIT"
+      ],
+      "name": "libcom_err",
+      "origin": "apk",
+      "version": "1.47.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libcrypto3",
+      "origin": "apk",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause"
+      ],
+      "name": "libedit",
+      "origin": "apk",
+      "version": "20260508.3.1-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "libffi",
+      "origin": "apk",
+      "version": "3.5.2-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libgcc",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "OLDAP-2.8"
+      ],
+      "name": "libldap",
+      "origin": "apk",
+      "version": "2.6.15-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "X11"
+      ],
+      "name": "libncursesw",
+      "origin": "apk",
+      "version": "6.6_p20260516-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause-Attribution AND BSD-4-Clause"
+      ],
+      "name": "libsasl",
+      "origin": "apk",
+      "version": "2.1.28-r9"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libssl3",
+      "origin": "apk",
+      "version": "3.5.9-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND LGPL-2.1-or-later"
+      ],
+      "name": "libstdc++",
+      "origin": "apk",
+      "version": "15.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause"
+      ],
+      "name": "libuuid",
+      "origin": "apk",
+      "version": "2.42.3-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "libverto",
+      "origin": "apk",
+      "version": "0.3.2-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "libxml2",
+      "origin": "apk",
+      "version": "2.13.9-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "X11"
+      ],
+      "name": "libxslt",
+      "origin": "apk",
+      "version": "1.1.43-r4"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "llvm21-libs",
+      "origin": "apk",
+      "version": "21.1.8-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-2-Clause AND GPL-2.0-or-later"
+      ],
+      "name": "lz4-libs",
+      "origin": "apk",
+      "version": "1.10.0-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl",
+      "origin": "apk",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT AND BSD-2-Clause AND GPL-2.0-or-later"
+      ],
+      "name": "musl-utils",
+      "origin": "apk",
+      "version": "1.2.6-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "X11"
+      ],
+      "name": "ncurses-terminfo-base",
+      "origin": "apk",
+      "version": "6.6_p20260516-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause"
+      ],
+      "name": "nss_wrapper",
+      "origin": "apk",
+      "version": "1.1.12-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later"
+      ],
+      "name": "readline",
+      "origin": "apk",
+      "version": "8.3.3-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "scanelf",
+      "origin": "apk",
+      "version": "1.3.9-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "ssl_client",
+      "origin": "apk",
+      "version": "1.37.0-r31"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Public-Domain"
+      ],
+      "name": "tzdata",
+      "origin": "apk",
+      "version": "2026f-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later"
+      ],
+      "name": "xz-libs",
+      "origin": "apk",
+      "version": "5.8.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Zlib"
+      ],
+      "name": "zlib",
+      "origin": "apk",
+      "version": "1.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later"
+      ],
+      "name": "zstd",
+      "origin": "apk",
+      "version": "1.5.7-r2"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "BSD-3-Clause OR GPL-2.0-or-later"
+      ],
+      "name": "zstd-libs",
+      "origin": "apk",
+      "version": "1.5.7-r2"
+    }
+  ],
+  "pinnedDigest": "sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [
+    "/bin/bash",
+    "/bin/busybox"
+  ],
+  "unpackagedExecutables": [
+    "/usr/local/bin/clusterdb",
+    "/usr/local/bin/createdb",
+    "/usr/local/bin/createuser",
+    "/usr/local/bin/docker-ensure-initdb.sh",
+    "/usr/local/bin/docker-entrypoint.sh",
+    "/usr/local/bin/dropdb",
+    "/usr/local/bin/dropuser",
+    "/usr/local/bin/ecpg",
+    "/usr/local/bin/gosu",
+    "/usr/local/bin/initdb",
+    "/usr/local/bin/oid2name",
+    "/usr/local/bin/pg_amcheck",
+    "/usr/local/bin/pg_archivecleanup",
+    "/usr/local/bin/pg_basebackup",
+    "/usr/local/bin/pg_checksums",
+    "/usr/local/bin/pg_combinebackup",
+    "/usr/local/bin/pg_config",
+    "/usr/local/bin/pg_controldata",
+    "/usr/local/bin/pg_createsubscriber",
+    "/usr/local/bin/pg_ctl",
+    "/usr/local/bin/pg_dump",
+    "/usr/local/bin/pg_dumpall",
+    "/usr/local/bin/pg_isready",
+    "/usr/local/bin/pg_receivewal",
+    "/usr/local/bin/pg_recvlogical",
+    "/usr/local/bin/pg_resetwal",
+    "/usr/local/bin/pg_restore",
+    "/usr/local/bin/pg_rewind",
+    "/usr/local/bin/pg_test_fsync",
+    "/usr/local/bin/pg_test_timing",
+    "/usr/local/bin/pg_upgrade",
+    "/usr/local/bin/pg_verifybackup",
+    "/usr/local/bin/pg_waldump",
+    "/usr/local/bin/pg_walsummary",
+    "/usr/local/bin/pgbench",
+    "/usr/local/bin/postgres",
+    "/usr/local/bin/psql",
+    "/usr/local/bin/reindexdb",
+    "/usr/local/bin/vacuumdb",
+    "/usr/local/bin/vacuumlo",
+    "/usr/local/lib/libecpg.so.6.17",
+    "/usr/local/lib/libecpg_compat.so.3.17",
+    "/usr/local/lib/libpgtypes.so.3.17",
+    "/usr/local/lib/libpq.so.5.17",
+    "/usr/local/lib/postgresql/_int.so",
+    "/usr/local/lib/postgresql/amcheck.so",
+    "/usr/local/lib/postgresql/auth_delay.so",
+    "/usr/local/lib/postgresql/auto_explain.so",
+    "/usr/local/lib/postgresql/autoinc.so",
+    "/usr/local/lib/postgresql/basebackup_to_shell.so",
+    "/usr/local/lib/postgresql/basic_archive.so",
+    "/usr/local/lib/postgresql/bloom.so",
+    "/usr/local/lib/postgresql/bool_plperl.so",
+    "/usr/local/lib/postgresql/btree_gin.so",
+    "/usr/local/lib/postgresql/btree_gist.so",
+    "/usr/local/lib/postgresql/citext.so",
+    "/usr/local/lib/postgresql/cube.so",
+    "/usr/local/lib/postgresql/cyrillic_and_mic.so",
+    "/usr/local/lib/postgresql/dblink.so",
+    "/usr/local/lib/postgresql/dict_int.so",
+    "/usr/local/lib/postgresql/dict_snowball.so",
+    "/usr/local/lib/postgresql/dict_xsyn.so",
+    "/usr/local/lib/postgresql/earthdistance.so",
+    "/usr/local/lib/postgresql/euc2004_sjis2004.so",
+    "/usr/local/lib/postgresql/euc_cn_and_mic.so",
+    "/usr/local/lib/postgresql/euc_jp_and_sjis.so",
+    "/usr/local/lib/postgresql/euc_kr_and_mic.so",
+    "/usr/local/lib/postgresql/euc_tw_and_big5.so",
+    "/usr/local/lib/postgresql/file_fdw.so",
+    "/usr/local/lib/postgresql/fuzzystrmatch.so",
+    "/usr/local/lib/postgresql/hstore.so",
+    "/usr/local/lib/postgresql/hstore_plperl.so",
+    "/usr/local/lib/postgresql/hstore_plpython3.so",
+    "/usr/local/lib/postgresql/insert_username.so",
+    "/usr/local/lib/postgresql/isn.so",
+    "/usr/local/lib/postgresql/jsonb_plperl.so",
+    "/usr/local/lib/postgresql/jsonb_plpython3.so",
+    "/usr/local/lib/postgresql/latin2_and_win1250.so",
+    "/usr/local/lib/postgresql/latin_and_mic.so",
+    "/usr/local/lib/postgresql/libpqwalreceiver.so",
+    "/usr/local/lib/postgresql/llvmjit.so",
+    "/usr/local/lib/postgresql/lo.so",
+    "/usr/local/lib/postgresql/ltree.so",
+    "/usr/local/lib/postgresql/ltree_plpython3.so",
+    "/usr/local/lib/postgresql/moddatetime.so",
+    "/usr/local/lib/postgresql/pageinspect.so",
+    "/usr/local/lib/postgresql/passwordcheck.so",
+    "/usr/local/lib/postgresql/pg_buffercache.so",
+    "/usr/local/lib/postgresql/pg_freespacemap.so",
+    "/usr/local/lib/postgresql/pg_prewarm.so",
+    "/usr/local/lib/postgresql/pg_stat_statements.so",
+    "/usr/local/lib/postgresql/pg_surgery.so",
+    "/usr/local/lib/postgresql/pg_trgm.so",
+    "/usr/local/lib/postgresql/pg_visibility.so",
+    "/usr/local/lib/postgresql/pg_walinspect.so",
+    "/usr/local/lib/postgresql/pgcrypto.so",
+    "/usr/local/lib/postgresql/pgoutput.so",
+    "/usr/local/lib/postgresql/pgrowlocks.so",
+    "/usr/local/lib/postgresql/pgstattuple.so",
+    "/usr/local/lib/postgresql/pgxml.so",
+    "/usr/local/lib/postgresql/pgxs/config/install-sh",
+    "/usr/local/lib/postgresql/pgxs/config/missing",
+    "/usr/local/lib/postgresql/pgxs/src/test/isolation/isolationtester",
+    "/usr/local/lib/postgresql/pgxs/src/test/isolation/pg_isolation_regress",
+    "/usr/local/lib/postgresql/pgxs/src/test/regress/pg_regress",
+    "/usr/local/lib/postgresql/plperl.so",
+    "/usr/local/lib/postgresql/plpgsql.so",
+    "/usr/local/lib/postgresql/plpython3.so",
+    "/usr/local/lib/postgresql/pltcl.so",
+    "/usr/local/lib/postgresql/postgres_fdw.so",
+    "/usr/local/lib/postgresql/refint.so",
+    "/usr/local/lib/postgresql/seg.so",
+    "/usr/local/lib/postgresql/sslinfo.so",
+    "/usr/local/lib/postgresql/tablefunc.so",
+    "/usr/local/lib/postgresql/tcn.so",
+    "/usr/local/lib/postgresql/test_decoding.so",
+    "/usr/local/lib/postgresql/tsm_system_rows.so",
+    "/usr/local/lib/postgresql/tsm_system_time.so",
+    "/usr/local/lib/postgresql/unaccent.so",
+    "/usr/local/lib/postgresql/utf8_and_big5.so",
+    "/usr/local/lib/postgresql/utf8_and_cyrillic.so",
+    "/usr/local/lib/postgresql/utf8_and_euc2004.so",
+    "/usr/local/lib/postgresql/utf8_and_euc_cn.so",
+    "/usr/local/lib/postgresql/utf8_and_euc_jp.so",
+    "/usr/local/lib/postgresql/utf8_and_euc_kr.so",
+    "/usr/local/lib/postgresql/utf8_and_euc_tw.so",
+    "/usr/local/lib/postgresql/utf8_and_gb18030.so",
+    "/usr/local/lib/postgresql/utf8_and_gbk.so",
+    "/usr/local/lib/postgresql/utf8_and_iso8859.so",
+    "/usr/local/lib/postgresql/utf8_and_iso8859_1.so",
+    "/usr/local/lib/postgresql/utf8_and_johab.so",
+    "/usr/local/lib/postgresql/utf8_and_sjis.so",
+    "/usr/local/lib/postgresql/utf8_and_sjis2004.so",
+    "/usr/local/lib/postgresql/utf8_and_uhc.so",
+    "/usr/local/lib/postgresql/utf8_and_win.so",
+    "/usr/local/lib/postgresql/uuid-ossp.so"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}

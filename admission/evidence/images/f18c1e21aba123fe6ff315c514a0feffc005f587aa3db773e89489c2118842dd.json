@@ -1,0 +1,271 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:0854555d70acaa318b38ee50bc667cb51ff6bf0757624624c7ff3b6fe17459a0",
+      "sha256:dc0fd78b0e88a67cb4482378f639bea0003aba270a8df448fa748f6e9f3a3248",
+      "sha256:f1408ed3a1243efc201d7556d3b39c73b30262cf13742074426da5c6b312f718",
+      "sha256:8f8e8ad681ea2fff3e4c8268b0cb676f25e5bde3b3b06aae2280bc5f298aae1e"
+    ],
+    "env": {
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "labels": {
+      "org.opencontainers.image.created": "2026-06-02T14:31:27.976Z",
+      "org.opencontainers.image.description": "Little helper to run CNCF's k3s in Docker",
+      "org.opencontainers.image.licenses": "MIT",
+      "org.opencontainers.image.revision": "15dd1e2dbd62c53ed990fce9b7332335e8cb053c",
+      "org.opencontainers.image.source": "https://github.com/k3d-io/k3d",
+      "org.opencontainers.image.title": "k3d",
+      "org.opencontainers.image.url": "https://github.com/k3d-io/k3d",
+      "org.opencontainers.image.version": "5"
+    }
+  },
+  "fileBytes": 22757718,
+  "inventoryBinaries": {
+    "pg_dump": [],
+    "pg_restore": []
+  },
+  "osRelease": {
+    "id": "alpine",
+    "versionId": "3.22.4"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout",
+      "origin": "apk",
+      "version": "3.7.0-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "alpine-baselayout-data",
+      "origin": "apk",
+      "version": "3.7.0-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-keys",
+      "origin": "apk",
+      "version": "2.5-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "alpine-release",
+      "origin": "apk",
+      "version": "3.22.4-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "apk-tools",
+      "origin": "apk",
+      "version": "2.14.9-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later"
+      ],
+      "name": "bash",
+      "origin": "apk",
+      "version": "5.2.37-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox",
+      "origin": "apk",
+      "version": "1.37.0-r20"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "busybox-binsh",
+      "origin": "apk",
+      "version": "1.37.0-r20"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MPL-2.0 AND MIT"
+      ],
+      "name": "ca-certificates-bundle",
+      "origin": "apk",
+      "version": "20260413-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "libapk2",
+      "origin": "apk",
+      "version": "2.14.9-r3"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libcrypto3",
+      "origin": "apk",
+      "version": "3.5.6-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "X11"
+      ],
+      "name": "libncursesw",
+      "origin": "apk",
+      "version": "6.5_p20250503-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Apache-2.0"
+      ],
+      "name": "libssl3",
+      "origin": "apk",
+      "version": "3.5.6-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "musl",
+      "origin": "apk",
+      "version": "1.2.5-r12"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT AND BSD-2-Clause AND GPL-2.0-or-later"
+      ],
+      "name": "musl-utils",
+      "origin": "apk",
+      "version": "1.2.5-r12"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "X11"
+      ],
+      "name": "ncurses-terminfo-base",
+      "origin": "apk",
+      "version": "6.5_p20250503-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later"
+      ],
+      "name": "readline",
+      "origin": "apk",
+      "version": "8.2.13-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "scanelf",
+      "origin": "apk",
+      "version": "1.3.8-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-2.0-only"
+      ],
+      "name": "ssl_client",
+      "origin": "apk",
+      "version": "1.37.0-r20"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "Zlib"
+      ],
+      "name": "zlib",
+      "origin": "apk",
+      "version": "1.3.2-r0"
+    }
+  ],
+  "pinnedDigest": "sha256:f18c1e21aba123fe6ff315c514a0feffc005f587aa3db773e89489c2118842dd",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:f18c1e21aba123fe6ff315c514a0feffc005f587aa3db773e89489c2118842dd",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [
+    "/bin/bash",
+    "/bin/busybox"
+  ],
+  "unpackagedExecutables": [
+    "/app/k3d-tools"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}

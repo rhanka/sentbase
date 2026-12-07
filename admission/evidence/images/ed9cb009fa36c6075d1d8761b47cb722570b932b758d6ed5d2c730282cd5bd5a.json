@@ -1,0 +1,94 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:20a76563e8397fbe9809e0335a73f870a28ca06940b8bf8a6e9cf0b866a98b67"
+    ],
+    "env": {
+      "CRI_CONFIG_FILE": "/var/lib/rancher/k3s/agent/etc/crictl.yaml",
+      "PATH": "/var/lib/rancher/k3s/data/cni:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/bin/aux"
+    },
+    "labels": {
+      "org.opencontainers.image.created": "2026-11-03T17:29:12.270Z",
+      "org.opencontainers.image.description": "Lightweight Kubernetes",
+      "org.opencontainers.image.licenses": "Apache-2.0",
+      "org.opencontainers.image.revision": "b3bd2818fe9d5bee0f257143af6cf41337f21b7b",
+      "org.opencontainers.image.source": "https://github.com/k3s-io/k3s",
+      "org.opencontainers.image.title": "k3s",
+      "org.opencontainers.image.url": "https://github.com/k3s-io/k3s",
+      "org.opencontainers.image.version": "v1.34.13-k3s1"
+    }
+  },
+  "fileBytes": 262538118,
+  "inventoryBinaries": {
+    "pg_dump": [],
+    "pg_restore": []
+  },
+  "osRelease": {
+    "id": null,
+    "versionId": null
+  },
+  "oversizedEntries": [],
+  "packages": [],
+  "pinnedDigest": "sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:ed9cb009fa36c6075d1d8761b47cb722570b932b758d6ed5d2c730282cd5bd5a",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [
+    "/bin/busybox"
+  ],
+  "unpackagedExecutables": [
+    "/bin/aux/ebtables-legacy",
+    "/bin/aux/ebtablesd",
+    "/bin/aux/ebtablesu",
+    "/bin/aux/iptables-apply",
+    "/bin/aux/iptables-detect.sh",
+    "/bin/aux/nft",
+    "/bin/aux/xtables-legacy-multi",
+    "/bin/aux/xtables-nft-multi",
+    "/bin/aux/xtables-set-mode.sh",
+    "/bin/blkid",
+    "/bin/busybox",
+    "/bin/check-config",
+    "/bin/cni",
+    "/bin/conntrack",
+    "/bin/containerd-shim-runc-v2",
+    "/bin/coreutils",
+    "/bin/ethtool",
+    "/bin/find",
+    "/bin/fuse-overlayfs",
+    "/bin/ip",
+    "/bin/ipset",
+    "/bin/k3s",
+    "/bin/losetup",
+    "/bin/nsenter",
+    "/bin/pigz",
+    "/bin/runc",
+    "/bin/slirp4netns",
+    "/bin/xargs"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}
