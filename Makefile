@@ -173,7 +173,7 @@ check-manifests: npm-ci ## Validate Kubernetes manifests
 
 .PHONY: vitest
 vitest: npm-ci build ## Run all vitest suites (npm test), including SQL parity's Cargo subprocess
-	$(TOOLCHAIN_RUN) $(NPM) test
+	$(TOOLCHAIN_RUN) $(NPM) test $(if $(MAXWORKERS),-- --maxWorkers=$(MAXWORKERS),)
 
 # ----- Admission register (DESIGN-LOT-0.2.r2 §5) -----------------------------
 
@@ -227,7 +227,7 @@ test-image-receipt: toolchain ## Test image receipts against failed checks, stal
 
 .PHONY: test-recovery
 test-recovery: npm-ci ## Run the sentbase-recovery vitest suites (no docker, no cluster)
-	$(TOOLCHAIN_RUN) $(NPM) run test:recovery
+	$(TOOLCHAIN_RUN) $(NPM) run test:recovery $(if $(MAXWORKERS),-- --maxWorkers=$(MAXWORKERS),)
 
 .PHONY: lab-recovery-pin
 lab-recovery-pin: npm-ci ## Record the s5cmd release URL and SHA-256 used by the recovery lab
@@ -235,19 +235,19 @@ lab-recovery-pin: npm-ci ## Record the s5cmd release URL and SHA-256 used by the
 
 .PHONY: lab-recovery-up
 lab-recovery-up: npm-ci ## Start the disposable recovery lab (local docker only)
-	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/lab.ts up
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/lab.ts up
 
 .PHONY: lab-recovery-down
 lab-recovery-down: npm-ci ## Destroy the disposable recovery lab (containers, network, volumes)
-	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/lab.ts down
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/lab.ts down
 
 .PHONY: lab-recovery-prove
 lab-recovery-prove: npm-ci ## Run the recovery scenario suite and write one receipt per scenario
-	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/prove.ts
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/prove.ts
 
 .PHONY: lab-recovery-drill
 lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_GB=n (default 1)
-	$(TOOLCHAIN_RUN) node --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
 .PHONY: check
 check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-ci scope-check ## Full check pipeline
