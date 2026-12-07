@@ -188,6 +188,7 @@ export {
   rtoMinutes,
   type Receipt,
   type ReceiptInput,
+  type EndOfWalEvidence,
   type CheckResult,
   type PhaseName,
   type TargetReached,

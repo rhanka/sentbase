@@ -554,7 +554,6 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
           profile === "geo" || profile === "standard" ? rtoMinutes(profile) : 0;
         const result = checkReceipt(receipt as Receipt, {
           rtoMinutes: expectedRto,
-          requireInstant: obj.targetTime !== "latest",
         });
         return {
           exitCode: result.pass ? 0 : 3,

@@ -1,3 +1,4 @@
+import { instantNanos } from "./backup.js";
 import type { Profile } from "./config.js";
 import { PROFILES } from "./config.js";
 
@@ -28,6 +29,17 @@ export function emptyTimings(): Timings {
   return { resolve: 0, baseDownload: 0, extract: 0, walFetch: 0, replay: 0, promote: 0, checks: 0 };
 }
 
+export interface EndOfWalEvidence {
+  baseTimeline: number;
+  newestSegmentAt?: string | null;
+  heartbeat?: {
+    checkedAt: string;
+    timeline: number;
+    unarchivedBytes: number;
+    spoolDepth: number;
+  } | null;
+}
+
 export interface Receipt {
   schema: string;
   tenant: string;
@@ -41,6 +53,8 @@ export interface Receipt {
   wal: { segments: number; bytes: number };
   targetTime: string | "latest";
   targetReached: TargetReached;
+  /** Required when `targetReached === "end-of-wal"` (S11 idle-period proof). */
+  endOfWalEvidence?: EndOfWalEvidence;
   kid: string | "none";
   bucket: string;
   failureDomain: string;
@@ -101,6 +115,7 @@ export interface ReceiptInput {
   wal: { segments: number; bytes: number };
   targetTime: string | "latest";
   targetReached: TargetReached;
+  endOfWalEvidence?: EndOfWalEvidence;
   kid: string | "none";
   bucket: string;
   failureDomain: string;
@@ -131,6 +146,7 @@ export function buildReceipt(input: ReceiptInput): Receipt {
     wal: input.wal,
     targetTime: input.targetTime,
     targetReached: input.targetReached,
+    ...(input.endOfWalEvidence !== undefined ? { endOfWalEvidence: input.endOfWalEvidence } : {}),
     kid: input.kid,
     bucket: input.bucket,
     failureDomain: input.failureDomain,
@@ -151,12 +167,42 @@ export function buildReceipt(input: ReceiptInput): Receipt {
 
 export interface CheckOptions {
   rtoMinutes: number;
-  requireInstant?: boolean;
 }
 
 export interface CheckResult {
   pass: boolean;
   findings: string[];
+}
+
+function validEndOfWalEvidence(evidence: unknown, targetNanos: bigint): boolean {
+  if (typeof evidence !== "object" || evidence === null || Array.isArray(evidence)) return false;
+  const ev = evidence as Record<string, unknown>;
+  if (
+    typeof ev.baseTimeline !== "number" ||
+    !Number.isInteger(ev.baseTimeline) ||
+    ev.baseTimeline < 1 ||
+    ev.baseTimeline > 0xffff_ffff
+  ) {
+    return false;
+  }
+  if (typeof ev.newestSegmentAt === "string") {
+    const segNanos = instantNanos(ev.newestSegmentAt);
+    if (segNanos !== null && segNanos >= targetNanos) return true;
+  }
+  if (typeof ev.heartbeat === "object" && ev.heartbeat !== null && !Array.isArray(ev.heartbeat)) {
+    const hb = ev.heartbeat as Record<string, unknown>;
+    const checkedNanos = typeof hb.checkedAt === "string" ? instantNanos(hb.checkedAt) : null;
+    if (
+      checkedNanos !== null &&
+      checkedNanos >= targetNanos &&
+      hb.timeline === ev.baseTimeline &&
+      hb.unarchivedBytes === 0 &&
+      hb.spoolDepth === 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** `receipt check`: a receipt passes only on a pass verdict, a met RTO and a reached target. */
@@ -217,8 +263,27 @@ export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResu
   if (!(elapsed <= options.rtoMinutes * 60_000)) {
     findings.push(`RTO ${Math.round(computedPhaseMs / 1000)} s exceeds ${options.rtoMinutes} min or no phase was timed`);
   }
-  if (options.requireInstant === true && receipt.targetReached !== "instant") {
-    findings.push(`target reached is ${receipt.targetReached}, not the requested instant`);
+  if (receipt.targetTime === "latest") {
+    if (receipt.targetReached !== "latest") {
+      findings.push(`targetTime is "latest" but targetReached is ${String(receipt.targetReached)}`);
+    }
+  } else if (typeof receipt.targetTime === "string") {
+    const targetNanos = instantNanos(receipt.targetTime);
+    if (targetNanos === null) {
+      findings.push(`targetTime ${receipt.targetTime} is neither "latest" nor an RFC 3339 instant`);
+    } else if (receipt.targetReached === "instant") {
+      // Exact instant reached.
+    } else if (receipt.targetReached === "end-of-wal") {
+      if (!validEndOfWalEvidence(receipt.endOfWalEvidence, targetNanos)) {
+        findings.push(
+          `targetReached is "end-of-wal" without valid archive-extent evidence covering ${receipt.targetTime}`,
+        );
+      }
+    } else {
+      findings.push(`targetTime ${receipt.targetTime} is incompatible with targetReached ${String(receipt.targetReached)}`);
+    }
+  } else {
+    findings.push(`targetTime ${String(receipt.targetTime)} is neither "latest" nor an RFC 3339 instant`);
   }
   if (timings.checks === undefined || typeof timings.checks !== "number" || timings.checks <= 0) {
     findings.push("the check phase was not timed: the restore did not complete");

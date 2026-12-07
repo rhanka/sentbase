@@ -210,6 +210,23 @@ describe("command dispatch", () => {
       const result = await runCommand({ command: ["receipt", "check"], options: { file: join(dir, name) } });
       expect(result.exitCode).toBe(3);
     }
+
+    // S11 end-of-wal with valid evidence passes CLI receipt check; latest+instant mismatch fails.
+    const s11 = {
+      ...base,
+      targetTime: "2026-12-05T10:00:00Z",
+      targetReached: "end-of-wal",
+      endOfWalEvidence: {
+        baseTimeline: 1,
+        heartbeat: { checkedAt: "2026-12-05T10:05:00Z", timeline: 1, unarchivedBytes: 0, spoolDepth: 0 },
+      },
+    };
+    writeFileSync(join(dir, "s11.json"), JSON.stringify(s11));
+    expect((await runCommand({ command: ["receipt", "check"], options: { file: join(dir, "s11.json") } })).exitCode).toBe(0);
+
+    const mismatch = { ...base, targetTime: "latest", targetReached: "instant" };
+    writeFileSync(join(dir, "mismatch.json"), JSON.stringify(mismatch));
+    expect((await runCommand({ command: ["receipt", "check"], options: { file: join(dir, "mismatch.json") } })).exitCode).toBe(3);
   });
 });
 
