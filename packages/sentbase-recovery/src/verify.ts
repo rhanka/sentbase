@@ -1,4 +1,4 @@
-import { contiguity, lastRestorableInstant, parseSegment } from "./analysis.js";
+import { contiguity, lastRestorableInstant } from "./analysis.js";
 
 /** Exit codes of `verify` (design §5, §8). */
 export type VerifyLevel = 0 | 1 | 2 | 3;
@@ -144,8 +144,19 @@ export interface TargetReport {
   newestBase: { backupId: string; ageMinutes: number } | null;
 }
 
+/** DNS-label shape of a tenant or cluster slug: lower case, no `/`, no `..`, never empty. */
+const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/** A WAL object that can live in the archive: segment, timeline history, or `.backup` label. */
+const WAL_OBJECT_RE = /^[0-9A-F]{24}$|^[0-9A-F]{8}\.history$|^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$/;
+
 /** Object keys of the archive layout (design §3.3), bucket-relative under `<tenant>/<cluster>/v1/`. */
 export function objectPrefix(tenant: string, cluster: string): string {
+  for (const [label, value] of [["tenant", tenant], ["cluster", cluster]] as const) {
+    if (!SLUG_RE.test(value)) {
+      // A `/` or `..` here would build a key outside this tenant's prefix, so it is refused at the source.
+      throw new Error(`invalid ${label} slug ${JSON.stringify(value)}`);
+    }
+  }
   return `${tenant}/${cluster}/v1/`;
 }
 
@@ -154,10 +165,9 @@ export function fenceKey(prefix: string): string {
 }
 
 export function walKey(prefix: string, name: string): string {
-  const parsed = parseSegment(name, 16 * 1024 * 1024) ?? null;
-  const timeline = parsed ? parsed.timeline : Number.parseInt(name.slice(0, 8), 16);
-  const hex = timeline.toString(16).toUpperCase().padStart(8, "0");
-  return `${prefix}wal/${hex}/${name}.zst.sbenc`;
+  // The timeline of a WAL object is its high 8 hex digits, for every shape the archive stores.
+  if (!WAL_OBJECT_RE.test(name)) throw new Error(`invalid WAL object name ${JSON.stringify(name)}`);
+  return `${prefix}wal/${name.slice(0, 8)}/${name}.zst.sbenc`;
 }
 
 /**
