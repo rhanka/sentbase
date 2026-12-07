@@ -274,17 +274,36 @@ export function operandReasons(
 
 // --- dockerfile rules (rule 6) ----------------------------------------------------------
 
-const LIVE_RESOLUTION =
-  /\b(apk\s+(?:add|upgrade|update|fetch)|apt(?:-get)?|dnf|yum|pip3?|npm|cargo|curl|wget)\b/;
-const PINNED_FROM = /^FROM\s+(\S+)/i;
+// Mutating or network-resolving commands. `apk` is matched on its subcommand, never on the bare
+// word, because `apk info -v` is a read-only assertion: the options between `apk` and the
+// subcommand (`--no-cache`, `-U`, `--update`, …) are skipped.
+const APK_MUTATION = /^apk(?:\s+-{1,2}[A-Za-z0-9][A-Za-z0-9=-]*)*\s+(?:add|del|upgrade|update|fetch)\b/;
+const LIVE_RESOLUTION = /\b(apt(?:-get)?|dnf|yum|pip3?|npm|cargo|curl|wget)\b/;
+// A pinned base is a reference whose digest is a full lower-case sha256, anchored at the end of the
+// word so a truncated digest, another algorithm or an upper-case hex cannot pass.
+const PINNED_DIGEST = /@sha256:[a-f0-9]{64}$/;
+const VARIABLE = /\$\{?[A-Za-z_]/;
 
+/**
+ * Dockerfile instructions, one per entry. A line ending with `\\` continues the previous
+ * instruction, so a command split over two lines is scanned as the single command it is. A comment
+ * ends an instruction: nothing after it belongs to the command above.
+ */
 function instructions(text: string): string[] {
   const lines: string[] = [];
+  let pending: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    if (/^[A-Za-z]/.test(line)) lines.push(line);
-    else if (lines.length > 0) lines[lines.length - 1] += ` ${line}`;
+    if (!line || line.startsWith("#")) {
+      pending = null;
+      continue;
+    }
+    if (pending !== null) {
+      lines[lines.length - 1] = `${pending} ${line.replace(/\\$/, "").trim()}`;
+    } else {
+      lines.push(line);
+    }
+    pending = line.endsWith("\\") ? lines[lines.length - 1]! : null;
   }
   return lines;
 }
@@ -305,7 +324,10 @@ export function dockerfileReasons(text: string, options: { buildOutputs: string[
     if (upper === "FROM") {
       const words = shellWords(line).filter((word) => !word.startsWith("--"));
       const reference = words[1] ?? "";
-      if (!/@sha256:[a-f0-9]{64}/.test(reference) || /\$\{?[A-Za-z_]/.test(reference)) reasons.push("unpinned-base");
+      // A stage alias (`AS build`) is not a base image: it has no digest, so it never passes.
+      const stage = words.slice(2).map((word) => word.toUpperCase());
+      const alias = stage[0] === "AS";
+      if (alias || !PINNED_DIGEST.test(reference) || VARIABLE.test(reference)) reasons.push("unpinned-base");
       continue;
     }
     const body = line.slice(verb!.length);
@@ -315,7 +337,10 @@ export function dockerfileReasons(text: string, options: { buildOutputs: string[
     }
     if (upper === "RUN") {
       // `apk info -v` is a read-only assertion and passes.
-      if (LIVE_RESOLUTION.test(body)) reasons.push("dockerfile-live-resolution");
+      const words = shellWords(body);
+      if (LIVE_RESOLUTION.test(body) || words.some((word) => APK_MUTATION.test(word))) {
+        reasons.push("dockerfile-live-resolution");
+      }
       continue;
     }
     if (upper === "COPY") {
