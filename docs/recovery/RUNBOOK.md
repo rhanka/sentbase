@@ -66,7 +66,10 @@ every object they protect has expired; `restore` accepts several keys through re
    - `PGDATA` is a subdirectory of the mount → the spool is a sibling directory on the same volume;
    - the mount point is `PGDATA` itself → add a small dedicated PVC mounted at the spool path. A `subPath`
      of the same volume stays visible under `PGDATA` and would enter every base backup.
-3. Create the credentials (writer: put+list; reader: get+list; pruner: list+delete) and export them.
+3. Create the credentials (writer: put+list; reader: get+list; pruner: list+delete) and export them. For
+   Kubernetes runner pods, create the tenant-owned ConfigMap `sentbase-recovery-<cluster>-config` (holding
+   `config.json`, mounted read-only at `/etc/sentbase-recovery`) and one writer Secret
+   `<cluster>-<target>-writer` per target with keys `accessKey`, `secretKey` (and `sessionToken` if configured).
 4. `sentbase-recovery doctor --config config.json`. Fix everything it reports before continuing; it also
    prints the spool free space as a number of segments.
 5. `sentbase-recovery init --config config.json`, once, to write the prefix fence.

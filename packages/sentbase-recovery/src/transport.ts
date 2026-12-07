@@ -32,18 +32,26 @@ export class ExecTransport {
   private readonly source: SourceConfig;
   /** null means "not probed yet": a kubectl exec must be probed once, a docker exec already drops. */
   private prefix: string[] | null;
+  readonly defaultTimeoutMs: number;
+  readonly transferTimeoutMs: number;
 
   constructor(options: {
     execFile: ExecFileImpl;
     execFileBytes?: ExecFileImplBytes;
     source: SourceConfig;
     privilegePrefix?: string[];
+    /** Short default deadline for probes and control queries (default: 30 s). */
+    defaultTimeoutMs?: number;
+    /** Longer budget for WAL/backup transfers (default: 15 min). */
+    transferTimeoutMs?: number;
   }) {
     this.execFile = options.execFile;
     this.execFileBytes = options.execFileBytes ?? (options.execFile as unknown as ExecFileImplBytes);
     this.source = options.source;
     this.prefix =
       options.privilegePrefix ?? (options.source.transport === "docker" ? [] : null);
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
+    this.transferTimeoutMs = options.transferTimeoutMs ?? 15 * 60_000;
   }
 
   get pgdata(): string {
@@ -96,7 +104,7 @@ export class ExecTransport {
   }
 
   /** Run one argv inside the database container; never builds a shell string. */
-  async run(argv: readonly string[], options: { input?: string } = {}): Promise<ExecResult> {
+  async run(argv: readonly string[], options: { input?: string; timeoutMs?: number } = {}): Promise<ExecResult> {
     if (argv.length === 0) throw new Error("empty argv");
     if (this.prefix === null) {
       throw new Error("transport has no privilege decision yet: probe the container user first");
@@ -104,9 +112,11 @@ export class ExecTransport {
     for (let index = 0; index < argv.length; index++) this.assertArgument(argv, index);
     const source = this.source;
     const inner = [...this.prefix, ...argv];
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     if (source.transport === "docker") {
       return this.execFile("docker", ["exec", "-i", "-u", "postgres", "--", source.container, ...inner], {
         input: options.input,
+        timeoutMs,
       });
     }
     return this.execFile(
@@ -122,7 +132,7 @@ export class ExecTransport {
         "--",
         ...inner,
       ],
-      { input: options.input },
+      { input: options.input, timeoutMs },
     );
   }
 
@@ -146,7 +156,7 @@ export class ExecTransport {
   }
 
   /** Read a spool file as bytes through the exec, capped so a hostile listing cannot exhaust memory. */
-  async cat(name: string, cap: number): Promise<Buffer> {
+  async cat(name: string, cap: number, options: { timeoutMs?: number } = {}): Promise<Buffer> {
     if (!SPOOL_NAME.test(name)) throw new Error(`refusing to cat ${name}: not a spool file name`);
     if (!Number.isInteger(cap) || cap <= 0) throw new Error(`cat needs a positive byte cap, got ${cap}`);
     if (this.prefix === null) {
@@ -154,7 +164,10 @@ export class ExecTransport {
     }
     const binary = this.source.transport === "docker" ? "docker" : "kubectl";
     const inside = this.reserve([...this.prefix, "cat", `${this.source.spool}/${name}`]);
-    const result = await this.execFileBytes(binary, inside, { maxBuffer: cap });
+    const result = await this.execFileBytes(binary, inside, {
+      maxBuffer: cap,
+      timeoutMs: options.timeoutMs ?? this.transferTimeoutMs,
+    });
     if (result.code !== 0) throw new Error(`cat ${name} exited ${result.code}: ${result.stderr.trim()}`);
     // The child is killed at `cap`, so a bigger buffer means the cap was exceeded, not silently truncated.
     if (result.stdout.length > cap) {
@@ -167,7 +180,7 @@ export class ExecTransport {
    * Constrained privileged read for a direct `pg_wal/<8-hex>.history` file (design §3.6). The name is
    * formatted strictly from a validated 32-bit timeline integer and capped at 1 MiB.
    */
-  async catHistory(timeline: number, cap = 1024 * 1024): Promise<Buffer> {
+  async catHistory(timeline: number, cap = 1024 * 1024, options: { timeoutMs?: number } = {}): Promise<Buffer> {
     if (!Number.isInteger(timeline) || timeline < 2 || timeline > 0xffff_ffff) {
       throw new Error(`refusing to read history for invalid timeline ${timeline}`);
     }
@@ -180,7 +193,10 @@ export class ExecTransport {
     const name = `${timeline.toString(16).toUpperCase().padStart(8, "0")}.history`;
     const binary = this.source.transport === "docker" ? "docker" : "kubectl";
     const inside = this.reserve([...this.prefix, "cat", `${this.source.pgdata}/pg_wal/${name}`]);
-    const result = await this.execFileBytes(binary, inside, { maxBuffer: cap });
+    const result = await this.execFileBytes(binary, inside, {
+      maxBuffer: cap,
+      timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+    });
     if (result.code !== 0) {
       throw new Error(`cat pg_wal/${name} exited ${result.code}: ${result.stderr.trim()}`);
     }

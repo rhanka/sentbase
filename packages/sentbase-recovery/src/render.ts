@@ -111,11 +111,57 @@ export function renderServiceAccount(config: RecoveryConfig): Namespaced {
   };
 }
 
+interface VolumeMount {
+  name: string;
+  mountPath: string;
+  readOnly: boolean;
+}
+
+interface Volume {
+  name: string;
+  configMap: { name: string };
+}
+
+interface ContainerSecurityContext {
+  allowPrivilegeEscalation: boolean;
+  readOnlyRootFilesystem: boolean;
+  capabilities: { drop: string[] };
+}
+
+interface PodSecurityContext {
+  runAsNonRoot: boolean;
+  seccompProfile: { type: string };
+}
+
 interface Container {
   name: string;
   image: string;
+  command: string[];
   args: string[];
   env: { name: string; valueFrom?: unknown; value?: string }[];
+  volumeMounts: VolumeMount[];
+  securityContext: ContainerSecurityContext;
+}
+
+const POD_SECURITY_CONTEXT: PodSecurityContext = {
+  runAsNonRoot: true,
+  seccompProfile: { type: "RuntimeDefault" },
+};
+
+const CONTAINER_SECURITY_CONTEXT: ContainerSecurityContext = {
+  allowPrivilegeEscalation: false,
+  readOnlyRootFilesystem: true,
+  capabilities: { drop: ["ALL"] },
+};
+
+const CONFIG_MOUNT_PATH = "/etc/sentbase-recovery";
+
+function configVolume(config: RecoveryConfig): Volume[] {
+  return [{ name: "config", configMap: { name: objectName(config, "-config") } }];
+}
+
+function configVolumeMount(): VolumeMount[] {
+  return [{ name: "config", mountPath: CONFIG_MOUNT_PATH, readOnly: true }];
 }
 
 export interface DeploymentDocument extends Namespaced {
@@ -128,6 +174,8 @@ export interface DeploymentDocument extends Namespaced {
       spec: {
         serviceAccountName: string;
         automountServiceAccountToken: boolean;
+        securityContext: PodSecurityContext;
+        volumes: Volume[];
         containers: Container[];
         restartPolicy: string;
       };
@@ -181,13 +229,18 @@ export function renderDeployment(config: RecoveryConfig): DeploymentDocument {
         spec: {
           serviceAccountName: objectName(config, ""),
           automountServiceAccountToken: true,
+          securityContext: POD_SECURITY_CONTEXT,
           restartPolicy: "Always",
+          volumes: configVolume(config),
           containers: [
             {
               name: RUNNER_NAME,
               image: TENANT_IMAGE,
-              args: ["archive", "run", "--config", "/etc/sentbase-recovery/config.json"],
+              command: ["sentbase-recovery"],
+              args: ["archive", "run", "--config", `${CONFIG_MOUNT_PATH}/config.json`],
               env: credentialEnv(config),
+              volumeMounts: configVolumeMount(),
+              securityContext: CONTAINER_SECURITY_CONTEXT,
             },
           ],
         },
@@ -202,7 +255,16 @@ export interface CronJobDocument extends Namespaced {
     concurrencyPolicy: string;
     jobTemplate: {
       spec: {
-        template: { spec: { serviceAccountName: string; restartPolicy: string; containers: Container[] } };
+        template: {
+          spec: {
+            serviceAccountName: string;
+            automountServiceAccountToken: boolean;
+            securityContext: PodSecurityContext;
+            restartPolicy: string;
+            volumes: Volume[];
+            containers: Container[];
+          };
+        };
       };
     };
   };
@@ -222,14 +284,20 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
           template: {
             spec: {
               serviceAccountName: objectName(config, ""),
+              automountServiceAccountToken: true,
+              securityContext: POD_SECURITY_CONTEXT,
               // `batch/v1` refuses `Always`: a job pod has to terminate.
               restartPolicy: "OnFailure",
+              volumes: configVolume(config),
               containers: [
                 {
                   name: `${RUNNER_NAME}-base`,
                   image: TENANT_IMAGE,
-                  args: ["backup", "run", "--config", "/etc/sentbase-recovery/config.json"],
+                  command: ["sentbase-recovery"],
+                  args: ["backup", "run", "--config", `${CONFIG_MOUNT_PATH}/config.json`],
                   env: credentialEnv(config),
+                  volumeMounts: configVolumeMount(),
+                  securityContext: CONTAINER_SECURITY_CONTEXT,
                 },
               ],
             },

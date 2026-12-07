@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// Entry point of `sentbase-recovery`. Registered as the `@sentropic/source` export, so `tsx` runs this file
-// directly in the repo and a built `dist/` takes over for a packaged install.
-import { main } from "../src/cli.js";
-import { runCommand } from "../src/commands.js";
+// Entry point of `sentbase-recovery` for packaged installs (`files: ["dist", "bin"]`).
+import { main } from "../dist/cli.js";
+import { runCommand } from "../dist/commands.js";
 
 const result = await main(process.argv.slice(2), { run: runCommand });
 if (result.stdout) process.stdout.write(result.stdout);

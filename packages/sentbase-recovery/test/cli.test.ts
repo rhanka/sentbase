@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseArgs, usage, type Cli } from "../src/cli.js";
 
@@ -107,5 +112,32 @@ describe("dispatch", () => {
     });
     expect(result.exitCode).toBe(3);
     expect(result.stderr).toBe("no target is reachable\n");
+  });
+
+  it("runs the packaged bin/sentbase-recovery.mjs under plain Node with only dist and bin present", () => {
+    const pkgRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+    const repoRoot = resolve(pkgRoot, "../..");
+    const stage = mkdtempSync(join(tmpdir(), "sentbase-recovery-dist-"));
+    try {
+      mkdirSync(join(stage, "bin"), { recursive: true });
+      copyFileSync(join(pkgRoot, "bin/sentbase-recovery.mjs"), join(stage, "bin/sentbase-recovery.mjs"));
+      writeFileSync(join(stage, "package.json"), JSON.stringify({ type: "module" }));
+      execFileSync(
+        join(repoRoot, "node_modules/.bin/tsc"),
+        ["-p", join(pkgRoot, "tsconfig.json"), "--outDir", join(stage, "dist")],
+        { stdio: "pipe" },
+      );
+      const outKey = join(stage, "key.txt");
+      const stdout = execFileSync(
+        process.execPath,
+        [join(stage, "bin/sentbase-recovery.mjs"), "keygen", "--out", outKey],
+        { encoding: "utf8" },
+      );
+      const parsed = JSON.parse(stdout) as { kid: string; publicKey: string };
+      expect(parsed.kid).toMatch(/^[0-9a-f]{16}$/);
+      expect(parsed.publicKey).toHaveLength(43);
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+    }
   });
 });

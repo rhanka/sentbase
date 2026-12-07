@@ -127,6 +127,31 @@ describe("RBAC", () => {
     expect(job.spec.jobTemplate.spec.template.spec.restartPolicy).toBe("OnFailure");
   });
 
+  it("renders command, read-only config volume mount, CronJob SA token mount, and restrictive securityContext", () => {
+    const deploySpec = renderDeployment(config).spec.template.spec;
+    const cronSpec = renderCronJob(config).spec.jobTemplate.spec.template.spec;
+    for (const spec of [deploySpec, cronSpec]) {
+      expect(spec.automountServiceAccountToken).toBe(true);
+      expect(spec.securityContext).toEqual({
+        runAsNonRoot: true,
+        seccompProfile: { type: "RuntimeDefault" },
+      });
+      expect(spec.volumes).toEqual([
+        { name: "config", configMap: { name: `${RUNNER_NAME}-prod-config` } },
+      ]);
+      const container = spec.containers[0]!;
+      expect(container.command).toEqual(["sentbase-recovery"]);
+      expect(container.volumeMounts).toEqual([
+        { name: "config", mountPath: "/etc/sentbase-recovery", readOnly: true },
+      ]);
+      expect(container.securityContext).toEqual({
+        allowPrivilegeEscalation: false,
+        readOnlyRootFilesystem: true,
+        capabilities: { drop: ["ALL"] },
+      });
+    }
+  });
+
   it("gives runner pods the writer credential only", () => {
     const env = renderDeployment(config).spec.template.spec.containers[0]!.env;
     const names = env.map((entry) => entry.name);
