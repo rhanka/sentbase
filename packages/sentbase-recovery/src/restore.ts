@@ -190,12 +190,14 @@ export function managedBlock(input: BlockInput): string {
 
 function targetInstant(targetTime: string): string {
   // PostgreSQL compares `recovery_target_time` against microsecond commit stamps, so the fraction the
-  // caller gave must survive verbatim: `Date` only keeps milliseconds and would move the target earlier.
+  // caller gave must survive verbatim. At postmaster startup PostgreSQL's GUC hook rejects trailing `Z`
+  // before timezone abbreviations are loaded, so UTC `Z` is normalized to the equivalent RFC 3339 `+00:00`.
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/.exec(targetTime);
   if (!match || Number.isNaN(Date.parse(targetTime))) {
     throw new Error(`invalid recovery target time ${targetTime}`);
   }
-  return `${match[1]}${match[2] ?? ""}${match[3]}`;
+  const zone = match[3] === "Z" ? "+00:00" : match[3]!;
+  return `${match[1]}${match[2] ?? ""}${zone}`;
 }
 
 /**

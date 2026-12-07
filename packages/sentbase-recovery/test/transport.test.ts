@@ -266,11 +266,13 @@ describe("privilege prefix wiring", () => {
 });
 
 describe("commandArgv", () => {
-  it("always passes the role to psql and connects on the local socket", () => {
+  it("always passes the role and maintenance database to psql and connects on the local socket", () => {
     expect(commandArgv.psql("sentbase_archive", "SELECT 1")).toEqual([
       "psql",
       "-U",
       "sentbase_archive",
+      "-d",
+      "postgres",
       "-X",
       "-A",
       "-t",

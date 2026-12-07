@@ -336,10 +336,12 @@ export function privilegeDropPrefix(probe: PrivilegeProbe): string[] {
 
 /** Argv shapes the runner uses; kept here so both transports render the same command. */
 export const commandArgv = {
-  psql: (role: string, sql: string): string[] => [
+  psql: (role: string, sql: string, database = "postgres"): string[] => [
     "psql",
     "-U",
     role,
+    "-d",
+    database,
     "-X",
     "-A",
     "-t",
@@ -348,7 +350,18 @@ export const commandArgv = {
     "-c",
     sql,
   ],
-  psqlSession: (role: string): string[] => ["psql", "-U", role, "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1"],
+  psqlSession: (role: string, database = "postgres"): string[] => [
+    "psql",
+    "-U",
+    role,
+    "-d",
+    database,
+    "-X",
+    "-A",
+    "-t",
+    "-v",
+    "ON_ERROR_STOP=1",
+  ],
   pgBasebackup: (role: string, backupId: string): string[] => [
     "pg_basebackup",
     "-U",

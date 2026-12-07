@@ -123,7 +123,7 @@ export class S3Client {
   private async run(args: string[], input?: string): Promise<ExecResult> {
     return this.execFile(
       this.binary,
-      ["--endpoint-url", this.target.endpoint, "--region", this.target.region, ...args],
+      ["--endpoint-url", this.target.endpoint, ...args],
       { input, env: this.childEnv(), timeoutMs: this.timeoutMs },
     );
   }
@@ -157,7 +157,7 @@ export class S3Client {
     this.assertPrefix(prefixOrKey);
     const lsArgs = prefixOrKey.endsWith("/")
       ? ["--json", "ls", prefixUrl(this.target, prefixOrKey)]
-      : ["--json", "ls", "--raw", toUrl(this.target, prefixOrKey)];
+      : ["--json", "ls", toUrl(this.target, prefixOrKey)];
     const result = await this.run(lsArgs);
     if (result.code !== 0) {
       const output = `${result.stderr}\n${result.stdout}`;

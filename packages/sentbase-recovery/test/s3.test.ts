@@ -121,17 +121,16 @@ describe("credential roles", () => {
 });
 
 describe("argv rendering", () => {
-  it("streams a put through pipe with the endpoint and region", async () => {
+  it("streams a put through pipe with the endpoint and region in env", async () => {
     const { calls, execFile } = fake();
     await client(execFile).put("geo/v1/x.zst.sbenc", Buffer.from("ciphertext"));
     expect(calls[0]!.args).toEqual([
       "--endpoint-url",
       "https://s3.gra.example.test",
-      "--region",
-      "gra",
       "pipe",
       "s3://geo-recovery/geo/v1/x.zst.sbenc",
     ]);
+    expect(calls[0]!.env.AWS_REGION).toBe("gra");
     expect(calls[0]!.input).toBe("ciphertext");
   });
 
@@ -192,8 +191,6 @@ describe("argv rendering", () => {
     expect(calls[0]!.args).toEqual([
       "--endpoint-url",
       "https://s3.gra.example.test",
-      "--region",
-      "gra",
       "cat",
       "--raw",
       "s3://geo-recovery/geo/v1/b",
@@ -239,12 +236,12 @@ describe("argv rendering", () => {
     );
   });
 
-  it("queries a single object via head using --raw without a trailing wildcard", async () => {
+  it("queries a single object via head without a trailing wildcard", async () => {
     const { calls, execFile } = fake({
       stdout: '{"key":"geo/v1/wal/a","size":42,"last_modified":"2026-12-06T10:00:00Z"}\n',
     });
     const found = await client(execFile, "reader").head("geo/v1/wal/a");
-    expect(calls[0]!.args.slice(-4)).toEqual(["--json", "ls", "--raw", "s3://geo-recovery/geo/v1/wal/a"]);
+    expect(calls[0]!.args.slice(-3)).toEqual(["--json", "ls", "s3://geo-recovery/geo/v1/wal/a"]);
     expect(found).toEqual({ key: "geo/v1/wal/a", size: 42, lastModified: "2026-12-06T10:00:00Z" });
   });
 

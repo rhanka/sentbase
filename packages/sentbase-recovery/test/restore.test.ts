@@ -123,7 +123,7 @@ describe("recovery configuration", () => {
       stagingDir: "/s",
       targetTime: "2026-12-05T10:00:00Z",
     });
-    expect(block).toContain("recovery_target_time = '2026-12-05T10:00:00Z'");
+    expect(block).toContain("recovery_target_time = '2026-12-05T10:00:00+00:00'");
     expect(block).toContain("recovery_target_action = 'pause'");
   });
 
@@ -134,7 +134,7 @@ describe("recovery configuration", () => {
       // Two commits inside the same millisecond: the microsecond digits are what separates them.
       targetTime: "2026-12-05T10:00:00.123456Z",
     });
-    expect(block).toContain("recovery_target_time = '2026-12-05T10:00:00.123456Z'");
+    expect(block).toContain("recovery_target_time = '2026-12-05T10:00:00.123456+00:00'");
     const offset = managedBlock({ timeline: 1, stagingDir: "/s", targetTime: "2026-12-05T11:00:00.5+01:00" });
     expect(offset).toContain("recovery_target_time = '2026-12-05T11:00:00.5+01:00'");
   });
