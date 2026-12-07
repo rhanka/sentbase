@@ -12,24 +12,29 @@ export interface PrivilegeProbe {
  * Every argument the transport will accept: a fixed binary name, a path under a declared root, a spool
  * file name, or a plain flag/value. Anything else is refused before the child process exists, so a file
  * name read from a listing can never become a shell fragment (design §2).
+ *
+ * `SAFE_ARG` carries no `/`, so an absolute path always goes through the root checks below: a path-shaped
+ * argument is never accepted on its shape alone.
  */
 const SPOOL_NAME = /^(?:[0-9A-F]{24}|[0-9A-F]{8}\.history|[0-9A-F]{24}\.[0-9A-F]{8}\.backup)$/;
-const SAFE_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/;
-const SQL_FIRST_WORDS = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT|WITH)\b/i;
-
-function isSqlText(arg: string): boolean {
-  return /[\s'"()*=<>;]/.test(arg) && SQL_FIRST_WORDS.test(arg.trim());
-}
+const TEMP_NAME = /^\.?[0-9A-F]{24}\.tmp$/;
+const SAFE_ARG = /^(?!.*\.\.)[A-Za-z0-9_@%+=:.-]+$/;
+/** One `psql -c` statement: a single SELECT/SHOW/SET/BEGIN/COMMIT, never a second statement. */
+const SQL_TEXT = /^(?:SELECT|SHOW|SET|BEGIN|COMMIT)\b[^;]*$/i;
+/** `postgresOptions` entries reach `pg_ctl -o`, which hands them to the server as one argument. */
+const OPTION = /^-[A-Za-z] [A-Za-z0-9_=.,:/-]+$/;
 
 export class ExecTransport {
   private readonly execFile: ExecFileImpl;
   private readonly source: SourceConfig;
-  private prefix: string[];
+  /** null means "not probed yet": a kubectl exec must be probed once, a docker exec already drops. */
+  private prefix: string[] | null;
 
   constructor(options: { execFile: ExecFileImpl; source: SourceConfig; privilegePrefix?: string[] }) {
     this.execFile = options.execFile;
     this.source = options.source;
-    this.prefix = options.privilegePrefix ?? [];
+    this.prefix =
+      options.privilegePrefix ?? (options.source.transport === "docker" ? [] : null);
   }
 
   get pgdata(): string {
@@ -40,21 +45,52 @@ export class ExecTransport {
     return this.source.spool;
   }
 
+  /** True once the transport knows which user it will run as inside the container. */
+  get probed(): boolean {
+    return this.prefix !== null;
+  }
+
   /** Set once `doctor` has read the container's uid (design §2). */
   setPrivilegePrefix(probe: PrivilegeProbe): void {
+    const source = this.source;
+    if (source.transport === "docker") {
+      // `docker exec -u postgres` already runs unprivileged: stacking su-exec/gosu on top fails.
+      this.prefix = [];
+      return;
+    }
     this.prefix = privilegeDropPrefix(probe);
+  }
+
+  /**
+   * True when the argv may carry a statement in its `-c` slot: only `psql`, and only the argument that
+   * follows the `-c` flag. Any other slot is a value of a fixed shape.
+   */
+  private isSqlSlot(argv: readonly string[], index: number): boolean {
+    if (argv[0] !== "psql") return false;
+    const flag = argv[index - 1];
+    return flag === "-c" && SQL_TEXT.test(argv[index]!.trim());
+  }
+
+  private isOptionSlot(argv: readonly string[], index: number): boolean {
+    // `pg_ctl -o "<server options>"`: the `-o` value is handed to postgres, not to a shell.
+    return argv[0] === "pg_ctl" && argv[index - 1] === "-o" && OPTION.test(argv[index]!);
   }
 
   /** Run one argv inside the database container; never builds a shell string. */
   async run(argv: readonly string[], options: { input?: string } = {}): Promise<ExecResult> {
     if (argv.length === 0) throw new Error("empty argv");
-    for (const arg of argv) this.assertArgument(arg);
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    for (let index = 0; index < argv.length; index++) this.assertArgument(argv, index);
     const inner = [...this.prefix, ...argv];
     const source = this.source;
     if (source.transport === "docker") {
-      return this.execFile("docker", ["exec", "-i", "-u", "postgres", source.container, ...inner], {
-        input: options.input,
-      });
+      return this.execFile(
+        "docker",
+        ["exec", "-i", "-u", "postgres", "--", source.container, ...inner],
+        { input: options.input },
+      );
     }
     return this.execFile(
       "kubectl",
@@ -83,19 +119,28 @@ export class ExecTransport {
     return bytes;
   }
 
-  private assertArgument(arg: string): void {
+  /** Path-shaped arguments are checked against their declared root before any other rule applies. */
+  private assertArgument(argv: readonly string[], index: number): void {
+    const arg = argv[index]!;
+    if (this.isSqlSlot(argv, index) || this.isOptionSlot(argv, index)) return;
+    if (arg.includes("/") || arg === "..") {
+      // `-C <pgdata>` / `pg_verifybackup -n <pgdata>` address the root itself; both roots are declared.
+      if (arg === this.source.spool || arg === this.source.pgdata) return;
+      if (this.underRoot(arg, this.source.spool, (name) => SPOOL_NAME.test(name) || TEMP_NAME.test(name))) return;
+      if (this.underRoot(arg, this.source.pgdata, (rest) => /^[A-Za-z0-9_.-]+$/.test(rest))) return;
+      throw new Error(`refusing path argument at position ${index}: outside the declared roots`);
+    }
     if (SAFE_ARG.test(arg)) return;
-    if (isSqlText(arg)) return;
-    if (arg.startsWith(this.source.spool + "/")) {
-      const name = arg.slice(this.source.spool.length + 1);
-      if (SPOOL_NAME.test(name) || /^\.?[0-9A-F]{24}\.tmp$/.test(name)) return;
-      throw new Error(`refusing argument outside the allowed shapes: ${arg}`);
-    }
-    if (arg.startsWith(this.source.pgdata + "/")) {
-      const rest = arg.slice(this.source.pgdata.length + 1);
-      if (/^[A-Za-z0-9_.-]+$/.test(rest)) return;
-    }
-    throw new Error(`refusing argument outside the allowed shapes: ${arg}`);
+    // The value is never echoed: a SQL statement or a credential-like token must not reach a log.
+    throw new Error(`refusing argument at position ${index}: outside the allowed shapes`);
+  }
+
+  private underRoot(arg: string, root: string, accept: (rest: string) => boolean): boolean {
+    const prefix = `${root}/`;
+    if (!arg.startsWith(prefix)) return false;
+    const rest = arg.slice(prefix.length);
+    if (rest === "" || rest.split("/").some((segment) => segment === ".." || segment === ".")) return false;
+    return accept(rest);
   }
 }
 

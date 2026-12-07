@@ -32,7 +32,7 @@ describe("ExecTransport argv rendering", () => {
       execFile,
       source: { transport: "docker", container: "pg-primary", ...base },
     });
-    await transport.run(["psql", "-U", "sentbase_archive", "-Atc", "SELECT 1"]);
+    await transport.run(["psql", "-U", "sentbase_archive", "-X", "-A", "-t", "-c", "SELECT 1"]);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.file).toBe("docker");
     expect(calls[0]!.args).toEqual([
@@ -40,11 +40,15 @@ describe("ExecTransport argv rendering", () => {
       "-i",
       "-u",
       "postgres",
+      "--",
       "pg-primary",
       "psql",
       "-U",
       "sentbase_archive",
-      "-Atc",
+      "-X",
+      "-A",
+      "-t",
+      "-c",
       "SELECT 1",
     ]);
   });
@@ -62,7 +66,7 @@ describe("ExecTransport argv rendering", () => {
       },
       privilegePrefix: ["su-exec", "postgres"],
     });
-    await transport.run(["pg_verifybackup", "-n", "/var/lib/postgresql/data/pgdata"]);
+    await transport.run(["pg_verifybackup", "-n", "/var/lib/postgresql/data/pgdata/staging"]);
     expect(calls[0]!.file).toBe("kubectl");
     expect(calls[0]!.args).toEqual([
       "exec",
@@ -77,7 +81,7 @@ describe("ExecTransport argv rendering", () => {
       "postgres",
       "pg_verifybackup",
       "-n",
-      "/var/lib/postgresql/data/pgdata",
+      "/var/lib/postgresql/data/pgdata/staging",
     ]);
   });
 
@@ -89,7 +93,7 @@ describe("ExecTransport argv rendering", () => {
     });
     await transport.run(["cat", "/var/lib/postgresql/data/sentbase-spool/000000010000000000000001"]);
     expect(calls[0]!.args).not.toContain("-c");
-    expect(calls[0]!.args.slice(5)).toEqual([
+    expect(calls[0]!.args.slice(6)).toEqual([
       "cat",
       "/var/lib/postgresql/data/sentbase-spool/000000010000000000000001",
     ]);
@@ -101,7 +105,7 @@ describe("ExecTransport argv rendering", () => {
       execFile,
       source: { transport: "docker", container: "pg-primary", ...base },
     });
-    const result = await transport.run(["tar", "-xf", "-", "-C", base.pgdata], { input: "stream" });
+    const result = await transport.run(commandArgv.tarExtract(base.pgdata), { input: "stream" });
     expect(calls[0]!.input).toBe("stream");
     expect(result.stdout).toBe("ok");
   });
@@ -112,7 +116,7 @@ describe("ExecTransport argv rendering", () => {
       execFile,
       source: { transport: "docker", container: "pg-primary", ...base },
     });
-    const result = await transport.run(["cat", "/missing"]);
+    const result = await transport.run(["cat", "/var/lib/postgresql/data/pgdata/missing"]);
     expect(result.code).toBe(1);
     expect(result.stderr).toBe("no such file");
   });
@@ -124,9 +128,62 @@ describe("ExecTransport argv rendering", () => {
       source: { transport: "docker", container: "pg-primary", ...base },
     });
     await expect(transport.run(["cat", "; rm -rf /"])).rejects.toThrow(
-      "refusing argument outside the allowed shapes",
+      "refusing path argument at position 1",
     );
     expect(calls).toHaveLength(0);
+  });
+
+  it("refuses an absolute path outside the declared roots", async () => {
+    const { calls, execFile } = recorder();
+    const transport = new ExecTransport({
+      execFile,
+      source: { transport: "docker", container: "pg-primary", ...base },
+    });
+    await expect(transport.run(["cat", "/etc/passwd"])).rejects.toThrow(/outside the declared roots/);
+    await expect(
+      transport.run(["cat", "/var/lib/postgresql/data/sentbase-spool/../../../../etc/shadow"]),
+    ).rejects.toThrow(/outside the declared roots/);
+    await expect(transport.run(["rm", "-f", "/var/lib/postgresql/data/pgdata/postgresql.conf"])).resolves.toBeTruthy();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("never echoes the refused value, which may be SQL or a credential", async () => {
+    const { execFile } = recorder();
+    const transport = new ExecTransport({
+      execFile,
+      source: { transport: "docker", container: "pg-primary", ...base },
+    });
+    await expect(transport.run(["sh", "-c", "SELECT password FROM x$"])).rejects.toThrow(
+      /outside the allowed shapes/,
+    );
+    await expect(transport.run(["sh", "-c", "SELECT password FROM x$"])).rejects.not.toThrow(/password/);
+  });
+
+  it("accepts a single statement only in the psql -c slot", async () => {
+    const { execFile } = recorder();
+    const transport = new ExecTransport({
+      execFile,
+      source: { transport: "docker", container: "pg-primary", ...base },
+    });
+    await expect(transport.run(commandArgv.psql("sentbase_archive", "SELECT 1"))).resolves.toBeTruthy();
+    // The same text in another binary's argument slot is refused.
+    await expect(transport.run(["sh", "-c", "SELECT 1"])).rejects.toThrow(/outside the allowed shapes/);
+    // A second statement is refused even in the psql slot.
+    await expect(
+      transport.run(commandArgv.psql("sentbase_archive", "SELECT 1; COPY pg_authid TO PROGRAM 'id'")),
+    ).rejects.toThrow(/outside the allowed shapes/);
+  });
+
+  it("accepts a postgres option only as the pg_ctl -o value", async () => {
+    const { execFile } = recorder();
+    const transport = new ExecTransport({
+      execFile,
+      source: { transport: "docker", container: "pg-primary", ...base },
+    });
+    await expect(
+      transport.run(commandArgv.pgCtl("/nonexistent-data", "-o", "-c port=5433", "-w", "start")),
+    ).rejects.toThrow(/outside the declared roots/);
+    await expect(transport.run(["tar", "x", "-c port=5433"])).rejects.toThrow(/outside the allowed shapes/);
   });
 });
 
