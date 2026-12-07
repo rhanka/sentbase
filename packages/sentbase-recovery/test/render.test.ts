@@ -4,10 +4,10 @@ import {
   postgresqlConf,
   renderRole,
   renderRoleBinding,
+  renderServiceAccount,
   renderDeployment,
   renderCronJob,
   renderAll,
-  SA_NAME,
   RUNNER_NAME,
 } from "../src/render.js";
 import type { RecoveryConfig } from "../src/config.js";
@@ -67,7 +67,7 @@ describe("postgresql settings", () => {
 
 describe("RBAC", () => {
   it("grants get on pods and create on pods/exec restricted by resourceNames", () => {
-    const role = renderRole(config.source);
+    const role = renderRole(config);
     expect(role.kind).toBe("Role");
     expect(role.metadata.namespace).toBe("acme-prod");
     const rules = role.rules;
@@ -84,40 +84,73 @@ describe("RBAC", () => {
   });
 
   it("binds the role to a dedicated service account", () => {
-    const binding = renderRoleBinding(config.source);
-    expect(binding.subjects).toEqual([{ kind: "ServiceAccount", name: SA_NAME, namespace: "acme-prod" }]);
-    expect(binding.roleRef.name).toBe("acme-prod-sentbase-recovery");
+    const binding = renderRoleBinding(config);
+    expect(binding.subjects).toEqual([
+      { kind: "ServiceAccount", name: `${RUNNER_NAME}-prod`, namespace: "acme-prod" },
+    ]);
+    expect(binding.roleRef.name).toBe(`${RUNNER_NAME}-prod`);
   });
 
-  it("renders a lone replica with the Recreate strategy", () => {
+  it("names every object after the cluster so two clusters never overwrite each other", () => {
+    const other = { ...config, cluster: "staging" };
+    expect(renderServiceAccount(config).metadata.name).not.toBe(renderServiceAccount(other).metadata.name);
+    expect(renderRole(config).metadata.name).not.toBe(renderRole(other).metadata.name);
+    expect(renderRoleBinding(config).metadata.name).not.toBe(renderRoleBinding(other).metadata.name);
+    expect(renderDeployment(config).metadata.name).not.toBe(renderDeployment(other).metadata.name);
+    expect(renderCronJob(config).metadata.name).not.toBe(renderCronJob(other).metadata.name);
+    const deployment = renderDeployment(config);
+    expect(deployment.spec.template.spec.serviceAccountName).toBe(renderServiceAccount(config).metadata.name);
+  });
+
+  it("renders a lone replica with the Recreate strategy and a pod selector", () => {
     const deployment = renderDeployment(config);
     expect(deployment.spec.replicas).toBe(1);
     expect(deployment.spec.strategy.type).toBe("Recreate");
-    expect(deployment.spec.template.spec.serviceAccountName).toBe(SA_NAME);
-    expect(deployment.metadata.name).toBe(RUNNER_NAME);
+    expect(deployment.metadata.name).toBe(`${RUNNER_NAME}-prod`);
+    // `apps/v1` requires selector.matchLabels to equal the pod template labels.
+    expect(deployment.spec.selector.matchLabels).toEqual(deployment.spec.template.metadata.labels);
   });
 
-  it("renders a Forbid CronJob for the base backup", () => {
+  it("renders a Forbid CronJob with a terminating restart policy", () => {
     const job = renderCronJob(config);
     expect(job.spec.concurrencyPolicy).toBe("Forbid");
     expect(job.spec.schedule).toBe("0 3 * * *");
     expect(job.spec.jobTemplate.spec.template.spec.containers[0]!.args).toContain("backup");
+    // `batch/v1` rejects `Always` on a job pod spec.
+    expect(job.spec.jobTemplate.spec.template.spec.restartPolicy).toBe("OnFailure");
+  });
+
+  it("gives runner pods the writer credential only", () => {
+    const env = renderDeployment(config).spec.template.spec.containers[0]!.env;
+    const names = env.map((entry) => entry.name);
+    expect(names).toEqual(["WRITER_KEY", "WRITER_SECRET"]);
+    // The reader and pruner roles never enter the cluster.
+    expect(names).not.toContain("PRUNER_KEY");
+    expect(names).not.toContain("READER_KEY");
+    for (const entry of env) {
+      const ref = (entry.valueFrom as { secretKeyRef: { name: string; key: string } }).secretKeyRef;
+      expect(ref.name).toBe("prod-offsite-writer");
+      expect(["accessKey", "secretKey"]).toContain(ref.key);
+    }
   });
 
   it("renders every object as one text document and applies nothing", () => {
     const text = renderAll(config);
-    expect(text).toContain("kind: ServiceAccount");
-    expect(text).toContain("kind: Role");
-    expect(text).toContain("kind: RoleBinding");
-    expect(text).toContain("kind: Deployment");
-    expect(text).toContain("kind: CronJob");
+    expect(text).toContain('kind: "ServiceAccount"');
+    expect(text).toContain('kind: "Role"');
+    expect(text).toContain('kind: "RoleBinding"');
+    expect(text).toContain('kind: "Deployment"');
+    expect(text).toContain('kind: "CronJob"');
     expect(text).toContain("archive_timeout = 300");
     expect(text).not.toMatch(/kubectl apply|--apply/);
   });
 
-  it("renders the empty API group as a quoted empty string, not an empty list entry", () => {
+  it("quotes every string so a value carrying a colon stays one scalar", () => {
     const text = renderAll(config);
     expect(text).toContain('apiGroups:\n      - ""');
+    // The image placeholder itself carries `: `, which unquoted YAML reads as a mapping.
+    expect(text).toContain('image: "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>"');
+    expect(text).not.toMatch(/^\s*image: </m);
   });
 
   it("renders only the settings for a docker source, which has no cluster to grant in", () => {
@@ -131,7 +164,7 @@ describe("RBAC", () => {
 
   it("refuses to render RBAC for a docker source", () => {
     expect(() =>
-      renderRole({ ...config.source, transport: "docker", namespace: undefined, pod: undefined }),
+      renderRole({ ...config, source: { ...config.source, transport: "docker", namespace: undefined, pod: undefined } }),
     ).toThrow(/namespace/);
   });
 });
