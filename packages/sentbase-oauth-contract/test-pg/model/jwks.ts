@@ -12,9 +12,12 @@
  */
 
 import {
+  createCipheriv,
+  createDecipheriv,
   createPrivateKey,
   generateKeyPairSync,
   createPublicKey,
+  randomBytes,
   sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
@@ -57,6 +60,7 @@ interface KeyRow {
   kek_version: string;
   published_at: Date;
   activated_at: Date | null;
+  superseded_at: Date | null;
   pruned_at: Date | null;
 }
 
@@ -90,6 +94,27 @@ export function envelopeAad(kid: string, alg: string, jwk: Record<string, string
   return new TextEncoder().encode(`l03-envelope\u0000${kid}\u0000${alg}\u0000{${canonical}}`);
 }
 
+/** Encrypts a PKCS#8 private key under a random 32-byte DEK with AES-256-GCM and AAD. */
+export function sealPrivateKey(pkcs8: Uint8Array, dataKey: Uint8Array, aad: Uint8Array): Uint8Array {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(dataKey), nonce);
+  cipher.setAAD(Buffer.from(aad));
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(pkcs8)), cipher.final()]);
+  return new Uint8Array(Buffer.concat([nonce, cipher.getAuthTag(), encrypted]));
+}
+
+/** Decrypts a sealed PKCS#8 private key using the unwrapped DEK and AAD. */
+export function openPrivateKey(sealed: Uint8Array, dataKey: Uint8Array, aad: Uint8Array): Uint8Array {
+  const buf = Buffer.from(sealed);
+  const nonce = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const body = buf.subarray(28);
+  const decipher = createDecipheriv("aes-256-gcm", Buffer.from(dataKey), nonce);
+  decipher.setAAD(Buffer.from(aad));
+  decipher.setAuthTag(tag);
+  return new Uint8Array(Buffer.concat([decipher.update(body), decipher.final()]));
+}
+
 function keyRef(row: KeyRow): KekRef {
   return { providerId: row.kek_provider, keyId: row.kek_id, version: row.kek_version };
 }
@@ -100,19 +125,12 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
   const rows = async (sql: string, values: readonly unknown[] = []): Promise<KeyRow[]> =>
     (await options.session.withTransaction(async (tx) => query(tx).query(sql, values))) as unknown as KeyRow[];
 
-  /**
-   * The private key leaves the KEK only in memory: the row holds the ciphertext `wrap` produced, so
-   * the row alone is useless without the KEK (`c5.at-rest`), and a row whose AAD no longer matches
-   * its `kid` fails here rather than signing (`c5.aad`).
-   *
-   * An unwrap failure is reported to the caller as a refusal code and is not logged: the reader of
-   * `c10.logs` gains nothing from "an envelope did not open", and the line would otherwise have to
-   * be explained away every time a check provokes the failure on purpose.
-   */
-  const unwrapPrivate = async (row: KeyRow): Promise<KeyObject | null> => {
+  const unwrapPrivate = async (row: KeyRow): Promise<{ key: KeyObject; der: Uint8Array; dataKey: Uint8Array } | null> => {
     try {
-      const der = await kek.unwrap(keyRef(row), new Uint8Array(row.wrapped_key), envelopeAad(row.kid, row.alg, row.public_jwk));
-      return createPrivateKey({ key: Buffer.from(der), format: "der", type: "pkcs8" });
+      const aad = envelopeAad(row.kid, row.alg, row.public_jwk);
+      const dataKey = await kek.unwrap(keyRef(row), new Uint8Array(row.wrapped_dek), aad);
+      const der = openPrivateKey(new Uint8Array(row.wrapped_key), dataKey, aad);
+      return { key: createPrivateKey({ key: Buffer.from(der), format: "der", type: "pkcs8" }), der, dataKey };
     } catch {
       return null;
     }
@@ -138,8 +156,8 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
         const der = new Uint8Array(privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
         const ref = await kek.activeKeyRef();
         const aad = envelopeAad(kid, ALG, document);
-        const wrappedKey = await kek.wrap(ref, der, aad);
-        const dataKey = new Uint8Array(32);
+        const dataKey = new Uint8Array(randomBytes(32));
+        const wrappedKey = sealPrivateKey(der, dataKey, aad);
         const wrappedDek = await kek.wrap(ref, dataKey, aad);
         const publishedAt = now();
         await client.query(
@@ -169,9 +187,18 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
       if (row === undefined) return refuse("unknown_key");
       const propagated = row.published_at.getTime() + options.jwksPropagationSeconds * 1000;
       if (now().getTime() < propagated) return refuse("key_not_propagated");
-      await options.session.withTransaction(async (tx) =>
-        query(tx).query(`UPDATE "${SIGNING_KEYS}" SET activated_at = $2 WHERE kid = $1`, [kid, now()]),
-      );
+      const activatedAt = now();
+      await options.session.withTransaction(async (tx) => {
+        await query(tx).query(
+          `UPDATE "${SIGNING_KEYS}" SET superseded_at = $2
+            WHERE activated_at IS NOT NULL AND superseded_at IS NULL AND pruned_at IS NULL AND kid <> $1`,
+          [kid, activatedAt],
+        );
+        await query(tx).query(
+          `UPDATE "${SIGNING_KEYS}" SET activated_at = $2, superseded_at = NULL WHERE kid = $1`,
+          [kid, activatedAt],
+        );
+      });
       return ok({ kid });
     },
 
@@ -193,24 +220,15 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
       const found = await rows(`SELECT * FROM "${SIGNING_KEYS}" WHERE kid = $1`, [active]);
       const row = found[0];
       if (row === undefined) return refuse("no_active_key");
-      const privateKey = await unwrapPrivate(row);
-      if (privateKey === null) return refuse(await unwrapFailure(row));
-      const signature = new Uint8Array(cryptoSign(null, data, { key: privateKey, dsaEncoding: "ieee-p1363" }));
+      const opened = await unwrapPrivate(row);
+      if (opened === null) return refuse(await unwrapFailure(row));
+      const signature = new Uint8Array(cryptoSign("sha256", data, { key: opened.key, dsaEncoding: "ieee-p1363" }));
       return ok({ kid: row.kid, alg: row.alg, signature });
     },
 
     async prune() {
       return options.session.withTransaction(async (tx) => {
         const client = query(tx);
-        // A key that stopped signing seconds ago still has to verify the tokens it signed: it is
-        // held for one access-token lifetime plus the accepted skew, counted from its activation
-        // (`c5.keep-old`). A key that never activated is only held for the publication window.
-        //
-        // The bound is the clock the suite drives, never SQL `now()`: §3 makes expiry clock-driven,
-        // and a statement written against `now()` keeps running on the server's wall clock while
-        // `advance()` moves the suite's. The interval is built with `make_interval`, whose `secs`
-        // argument takes whole seconds; `bigint * interval '1 millisecond'` is not usable here
-        // because the product is cast through a lossy numeric path.
         const holdSeconds = options.accessTokenTtlSeconds + options.verificationSkewSeconds;
         const stale = (await client.query(
           `SELECT kid FROM "${SIGNING_KEYS}"
@@ -219,12 +237,10 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
                     (SELECT k2.kid FROM "${SIGNING_KEYS}" k2
                       WHERE k2.activated_at IS NOT NULL AND k2.pruned_at IS NULL
                       ORDER BY k2.activated_at DESC, k2.kid DESC LIMIT 1), '')
-              AND CASE
-                    WHEN activated_at IS NOT NULL THEN activated_at + make_interval(secs => $1::int) <= $2::timestamptz
-                    ELSE published_at + make_interval(secs => $3::int) <= $2::timestamptz
-                  END
+              AND superseded_at IS NOT NULL
+              AND superseded_at + make_interval(secs => $1::int) <= $2::timestamptz
             ORDER BY kid`,
-          [holdSeconds, now(), options.jwksPropagationSeconds],
+          [holdSeconds, now()],
         )) as unknown as Array<{ kid: string }>;
         const removed = stale.map((row) => row.kid);
         for (const kid of removed) {
@@ -247,18 +263,15 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
         )) as unknown as KeyRow[];
         let rewrapped = 0;
         for (const row of pending) {
-          const privateKey = await unwrapPrivate(row);
-          if (privateKey === null) continue;
+          const opened = await unwrapPrivate(row);
+          if (opened === null) continue;
           const aad = envelopeAad(row.kid, row.alg, row.public_jwk);
-          const der = new Uint8Array(privateKey.export({ format: "der", type: "pkcs8" }) as Buffer);
-          const wrappedKey = await kek.wrap(ref, der, aad);
-          const dataKey = new Uint8Array(32);
-          const wrappedDek = await kek.wrap(ref, dataKey, aad);
+          const wrappedDek = await kek.wrap(ref, opened.dataKey, aad);
           await client.query(
             `UPDATE "${SIGNING_KEYS}"
-                SET wrapped_key = $2, wrapped_dek = $3, kek_provider = $4, kek_id = $5, kek_version = $6
+                SET wrapped_dek = $2, kek_provider = $3, kek_id = $4, kek_version = $5
               WHERE kid = $1`,
-            [row.kid, Buffer.from(wrappedKey), Buffer.from(wrappedDek), ref.providerId, ref.keyId, ref.version],
+            [row.kid, Buffer.from(wrappedDek), ref.providerId, ref.keyId, ref.version],
           );
           rewrapped += 1;
         }

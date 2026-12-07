@@ -31,8 +31,9 @@ import { fileURLToPath } from "node:url";
 import { createHostSchema, dropHostSchema, modelMembership, modelWorld, readMembership } from "./model/host.js";
 import { modelKek, type ModelKek } from "./model/kek.js";
 import { manifest as schemaManifest, migrate } from "./model/schema.js";
+import { modelRoutes } from "./model/routes.js";
 import { modelSubject, type ModelSubject } from "./model/subject.js";
-import { envelopeAad } from "./model/jwks.js";
+import { envelopeAad, openPrivateKey } from "./model/jwks.js";
 
 export const v = 1 as const;
 
@@ -45,12 +46,16 @@ export interface ModelFixtureOptions {
   epoch: string;
   policy: { refreshTtlSeconds: number; authCodeTtlSeconds: number; jwksPropagationSeconds: number };
   logs?: string[];
+  /** Mount the in-process model token function (default: true). */
+  mountRoutes?: boolean;
   /**
    * The kill matrix's seam (§8): a mutant decorates every subject this fixture boots, so a
    * deliberately wrong library can be run through the real suite. Omitted by every other caller,
    * which is what keeps the model itself unmutated.
    */
   mutate?: (subject: OAuthStoresSubjectV1) => OAuthStoresSubjectV1;
+  /** Optional fixture-level hook for mutants that alter boot, migrate, or routes (§8). */
+  mutateFixture?: (fixture: ModelFixture) => void;
 }
 
 export interface ModelFixture extends HostFixtureV1 {
@@ -120,6 +125,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
   const clock = testClock(options.epoch);
   const kek = modelKek();
   const open: ModelSubject[] = [];
+  let mainSchema = "";
 
   await createHostSchema(adminSql);
 
@@ -188,14 +194,10 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
         if (!kek.serves(ref)) return { ok: false as const, error: { v: 1 as const, code: "kek_unavailable" as const } };
         try {
           const aad = envelopeAad(String(row.kid), String(row.alg), row.public_jwk as Record<string, string>);
-          // The data key is unwrapped first because it authenticates the envelope: a row whose
-          // `aad` was swapped opens under neither member (`c5.aad`). What `recover` returns is the
-          // *unwrapped* private key — a caller with the key ref recovers the same bytes the signer
-          // used, which is the whole point of `c6.independent-recovery` and of the drill's `d3`.
-          await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_dek as Buffer), aad);
+          const dataKey = await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_dek as Buffer), aad);
           recovered.push({
             kid: String(row.kid),
-            privateKeyPkcs8: await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_key as Buffer), aad),
+            privateKeyPkcs8: openPrivateKey(new Uint8Array(row.wrapped_key as Buffer), dataKey, aad),
           });
         } catch {
           return { ok: false as const, error: { v: 1 as const, code: "envelope_invalid" as const } };
@@ -215,7 +217,22 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
     query: async (text, values) => (await adminSql.query(text, values)).rows,
   });
 
-  return {
+  const routes: HostRoutes | undefined =
+    options.mountRoutes === false
+      ? undefined
+      : modelRoutes({
+          async bootMain() {
+            const booted = await boot({ schema: mainSchema, kek: "active" });
+            if (!booted.ok) throw new Error("routes:boot:" + booted.error.code);
+            return booted.value;
+          },
+          adminSql,
+          now: clock.now,
+          authCodeTtlSeconds: options.policy.authCodeTtlSeconds,
+          accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
+        });
+
+  const fixture: ModelFixture = {
     v: 1,
     host: { id: "l03-model", repo: "rhanka/sentbase", sha: treeSha(), dirty: treeIsDirty() },
     packages: {
@@ -228,7 +245,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
     provenance: {
       licenceVerdictRef: "l0-2:model",
       upstream: [],
-      routesUnavailableReason: "model: no HTTP issuer is mounted",
+      ...(routes === undefined ? { routesUnavailableReason: "model: no HTTP issuer is mounted" } : {}),
     },
     sql: instrumented,
     adminSql,
@@ -255,6 +272,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
     },
     boot,
     async migrate(opts: { schema: string }) {
+      if (mainSchema === "") mainSchema = opts.schema;
       return migrate(pool, opts.schema);
     },
     manifest(opts: { schema: string }): SchemaManifestV1 {
@@ -266,7 +284,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
         return logs.splice(0, logs.length);
       },
     },
-    routes: undefined as HostRoutes | undefined,
+    routes,
     dispose: async (): Promise<void> => {
       for (const subject of open.splice(0, open.length)) await subject.close().catch(() => undefined);
       await dropHostSchema(adminSql).catch(() => undefined);
@@ -274,13 +292,15 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
       await adminPool.end().catch(() => undefined);
     },
   };
+  options.mutateFixture?.(fixture);
+  return fixture;
 }
 
 const MIGRATION_HEAD_VERSION = 5;
 
 /** The access-token lifetime and accepted skew the model declares to the suite (C4, C5). */
 const ACCESS_TOKEN_TTL_SECONDS = 900;
-const VERIFICATION_SKEW_SECONDS = 0;
+const VERIFICATION_SKEW_SECONDS = 60;
 
 async function invalidateThrough(
   subject: ModelSubject | null,
