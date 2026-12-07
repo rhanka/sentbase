@@ -156,10 +156,27 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
   let index = 0;
   while (true) {
     const header = await consume(512, true);
+    archiveBytes += 512;
+    if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
     if (header.every((b) => b === 0)) {
-      if (!(await consume(512, true)).every((b) => b === 0)) throw new Error("Invalid tar terminator");
+      const secondZero = await consume(512, true);
+      archiveBytes += 512;
+      if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+      if (!secondZero.every((b) => b === 0)) throw new Error("Invalid tar terminator");
+      // Accept only zero padding blocks after the two-block terminator, bounded by maxArchiveBytes.
+      const checkZeros = (buf: Buffer) => {
+        archiveBytes += buf.length;
+        if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+        if (!buf.every((b) => b === 0)) throw new Error("Invalid tar terminator");
+      };
+      if (chunk.length > 0) {
+        checkZeros(chunk);
+        chunk = Buffer.alloc(0);
+      }
       for (;;) {
-        if ((await source.next()).done) break;
+        const next = await source.next();
+        if (next.done) break;
+        checkZeros(next.value);
       }
       return result;
     }
@@ -179,6 +196,11 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     const database =
       regular && (dpkg || path === "/lib/apk/db/installed" || path === "/usr/lib/apk/db/installed");
     if (meta && size > MAX_DATABASE) throw new Error("Oversized tar metadata");
+    if (database && size > MAX_DATABASE) throw new Error("Oversized tar database");
+    if (size > maxEntryBytes) throw new Error("Oversized tar entry for the visitor");
+    const pad = (512 - (size % 512)) % 512;
+    archiveBytes += size + pad;
+    if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
     const entry: TarEntry = {
       path,
       type,
@@ -194,9 +216,6 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     const buffer = Boolean(wanted?.buffer && regular);
     const hash = Boolean(wanted?.hash && regular);
     if (buffer && size > (database ? MAX_DATABASE : MAX_BUFFER)) throw new Error("Oversized tar entry for the visitor");
-    if ((buffer || hash) && size > maxEntryBytes) throw new Error("Oversized tar entry for the visitor");
-    archiveBytes += size;
-    if ((buffer || hash) && archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
     // Metadata headers, a requested buffer and a package database keep the whole body; `head` keeps
     // only its first bytes.
     const save = meta || buffer || database;
@@ -211,7 +230,7 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
       headBytes += slice.length;
     };
     const bytes = await consume(size, save, sink);
-    await consume((512 - (size % 512)) % 512, false);
+    await consume(pad, false);
     if (meta) {
       if (type === "L") longPath = field(bytes, 0, size);
       else if (type === "K") longLink = field(bytes, 0, size);
