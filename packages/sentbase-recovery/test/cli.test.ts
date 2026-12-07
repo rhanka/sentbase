@@ -48,6 +48,11 @@ describe("argument parsing", () => {
     expect(parsed.options.allowEarlier).toBe(true);
   });
 
+  it("parses the replay budget override", () => {
+    const parsed = parseArgs(["restore", "--replay-timeout-minutes", "180"]);
+    expect(String(parsed.options.replayTimeoutMinutes)).toBe("180");
+  });
+
   it("parses replicate endpoints and a prune apply", () => {
     const replicate = parseArgs(["replicate", "--from", "offsite", "--to", "second"]);
     expect(replicate.options.from).toBe("offsite");

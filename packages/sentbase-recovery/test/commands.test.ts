@@ -99,6 +99,32 @@ describe("command dispatch", () => {
     ).rejects.toThrow(/same container as source/);
   });
 
+  it("refuses restore with a non-positive --replay-timeout-minutes before touching the target (P0-2)", async () => {
+    const dir = workspace({
+      "config.json": config,
+      "target.json": {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+    });
+    const cfgPath = join(dir, "config.json");
+    const targetPath = join(dir, "target.json");
+    await expect(
+      runCommand({
+        command: ["restore"],
+        options: { config: cfgPath, intoConfig: targetPath, targetTime: "latest", replayTimeoutMinutes: "bogus" as unknown as number },
+      }),
+    ).rejects.toThrow(/--replay-timeout-minutes must be a positive number/);
+    await expect(
+      runCommand({
+        command: ["restore"],
+        options: { config: cfgPath, intoConfig: targetPath, targetTime: "latest", replayTimeoutMinutes: 0 },
+      }),
+    ).rejects.toThrow(/--replay-timeout-minutes must be a positive number/);
+  });
+
   it("writes a key pair and prints the public key and kid", async () => {
     const dir = workspace({});
     const out = join(dir, "key.txt");

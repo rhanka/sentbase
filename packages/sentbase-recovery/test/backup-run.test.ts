@@ -297,4 +297,102 @@ describe("live backup run", () => {
     expect(res.error).toMatch(/timed out waiting for WAL segments/i);
     expect([...h.bucket.keys()].some((k) => k.endsWith("backup.json.sbenc"))).toBe(false);
   });
+
+  it("refuses with exit 3 and zero puts when an sbenc1 config reaches runBackup without a usable public key (P1-3)", async () => {
+    const keys = generateKeyPair();
+    const valid = makeConfig(keys.publicKey);
+    const tarBytes = makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]);
+    for (const encryption of [{ mode: "sbenc1" }, { mode: "sbenc1", publicKey: "not-a-key" }] as const) {
+      const config: RecoveryConfig = { ...valid, encryption };
+      const h = makeHarness({ tarBytes });
+      let puts = 0;
+      const countingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+        if (file === "s5cmd" && args.includes("pipe")) puts += 1;
+        return h.execFile(file, args, options);
+      };
+      const transport = new ExecTransport({ execFile: countingExecFile, spawn: h.spawn, source: config.source });
+      const res = await runBackup({
+        config,
+        transport,
+        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile }),
+      });
+      expect(res.exitCode).toBe(3);
+      expect(res.error).toMatch(/public key/i);
+      expect(puts).toBe(0);
+      expect([...h.bucket.keys()].some((k) => k.includes("/base/"))).toBe(false);
+    }
+  });
+
+  it("refuses with exit 1 when the backup id prefix already holds objects, without spawning the backup (P1-2)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const h = makeHarness({
+      tarBytes: makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]),
+    });
+    // Every id candidate collides: the guard must regenerate and then refuse, before pg_basebackup runs.
+    const collidingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "s5cmd") {
+        const url = args[args.length - 1]!;
+        if (typeof url === "string" && /\/base\/[^/]+\/\*$/.test(url)) {
+          return {
+            stdout: `${JSON.stringify({ key: "acme/prod/v1/base/20261207T100000Z-ffff/part-00000.zst.sbenc", size: 10, last_modified: "2026-12-07T10:00:00Z" })}\n`,
+            stderr: "",
+            code: 0,
+          };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({ execFile: collidingExecFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: collidingExecFile }),
+      walWaitTimeoutMs: 50,
+      walWaitPollMs: 10,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.error).toMatch(/already holds|refusing to overwrite/);
+    expect([...h.bucket.keys()].some((k) => k.includes("/base/"))).toBe(false);
+  });
+
+  it("aborts without overwriting a pre-seeded part of another size and writes no completion marker (P1-2)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const id = "20261207T100000Z-1a2b";
+    const tarBytes = makeTar([
+      { name: "PG_VERSION", body: Buffer.from("16\n") },
+      { name: "base/1/1259", body: Buffer.alloc(4096, 0xab) },
+      { name: "backup_manifest", body: Buffer.from(manifestJson, "utf8") },
+    ]);
+    const h = makeHarness({ tarBytes });
+    const stale = Buffer.from("stale-bytes");
+    const partKey = `acme/prod/v1/base/${id}/part-00000.zst.sbenc`;
+    h.bucket.set(partKey, { body: stale, lastModified: "2026-12-07T09:00:00Z" });
+    // The prefix guard is blind to the stale part (race simulation); the per-part head check must stop.
+    const guardedExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "s5cmd") {
+        const url = args[args.length - 1]!;
+        if (typeof url === "string" && url.endsWith(`/base/${id}/*`)) {
+          return { stdout: "", stderr: "ERROR no object found", code: 1 };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({ execFile: guardedExecFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: guardedExecFile }),
+      partBytes: 2048,
+      backupId: id,
+      now: () => Date.parse("2026-12-07T10:00:00Z"),
+      walWaitTimeoutMs: 50,
+      walWaitPollMs: 10,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.error).toMatch(/refusing to overwrite|present with/);
+    expect(h.bucket.get(partKey)?.body.equals(stale)).toBe(true);
+    expect([...h.bucket.keys()].some((k) => k.endsWith("backup.json.sbenc"))).toBe(false);
+  });
 });

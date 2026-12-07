@@ -10,6 +10,7 @@ export interface Invocation {
     intoConfig?: string;
     targetTime?: string;
     allowEarlier?: boolean;
+    replayTimeoutMinutes?: number;
     keyEnv?: string[];
     deep?: boolean;
     apply?: boolean;
@@ -44,6 +45,7 @@ const VALUE_OPTIONS: Record<string, keyof Invocation["options"]> = {
   "--file": "file",
   "--from": "from",
   "--to": "to",
+  "--replay-timeout-minutes": "replayTimeoutMinutes",
 };
 
 const FLAGS: Record<string, keyof Invocation["options"]> = {
@@ -110,7 +112,7 @@ export function usage(): string {
     "  backup run        --config <file>                       base backup and its record",
     "  verify            --config <file> [--deep] [--key-env NAME ...]",
     "  restore           --config <file> --into-config <file> --target-time <RFC3339|latest>",
-    "                    [--key-env NAME ...] [--allow-earlier]",
+    "                    [--key-env NAME ...] [--allow-earlier] [--replay-timeout-minutes N]",
     "  replicate         --config <file> --from <target> --to <target>",
     "  prune             --config <file> [--apply]",
     "  receipt check     --file <receipt.json>",

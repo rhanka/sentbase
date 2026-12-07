@@ -12,6 +12,7 @@ import type { CredentialRole, RecoveryConfig, TargetConfig } from "./config.js";
 import { fenceKeyFor, verifyFence } from "./fence.js";
 import { readLiveDatabase } from "./live.js";
 import { acquireAdvisoryLock, AdvisoryLockError, ARCHIVE_LOCK_KEY } from "./lock.js";
+import { kidOf } from "./sbenc.js";
 import type { S3Client } from "./s3.js";
 import { encrypt } from "./sbenc.js";
 import { commandArgv, type ExecTransport } from "./transport.js";
@@ -129,6 +130,33 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
     lines.push(line);
     options.onLine?.(line);
   };
+
+  // Fail closed before the lock: an sbenc1 config without a usable public key must never archive
+  // plaintext under `.sbenc` names. The CLI validates this too, but `runArchive` is a library
+  // entry point and every other check here fails closed.
+  if (config.encryption.mode === "sbenc1") {
+    const key = config.encryption.publicKey ?? null;
+    let keyError: string | null = key === null ? "encryption mode sbenc1 requires a public key" : null;
+    if (key !== null) {
+      try {
+        kidOf(key);
+      } catch (error) {
+        keyError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (keyError !== null) {
+      const message = `refusing archive: ${keyError}`;
+      emit({ event: "error", detail: message });
+      return {
+        exitCode: 3,
+        lines,
+        archived,
+        degradedTargets: [],
+        heartbeat: null,
+        error: message,
+      };
+    }
+  }
 
   let lock;
   try {
