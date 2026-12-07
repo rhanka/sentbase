@@ -210,7 +210,7 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
         [familyId],
       )) as unknown as Array<{ live: number }>;
       const status = rows[0]?.status === "active" ? "active" : "revoked";
-      return { status, liveLeaves: status === "active" ? Number(live[0]?.live ?? 0) : 0 };
+      return { status, liveLeaves: Number(live[0]?.live ?? 0) };
     },
   };
 }
