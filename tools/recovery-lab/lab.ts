@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   binDir,
   dir,
@@ -183,10 +184,15 @@ export async function down(): Promise<void> {
   console.log("recovery lab is down");
 }
 
-const command = process.argv[2];
-if (command === "up") await up();
-else if (command === "down") await down();
-else {
-  console.error("usage: lab.ts <up|down>");
-  process.exitCode = 64;
+// Only dispatch when this file is the entry point: `pin.ts` and the scenario tools import `downloadS5cmd`
+// from here, and an import must never run a command, report usage, or set an exit code.
+const entry = process.argv[1] === undefined ? null : resolve(process.argv[1]);
+if (entry !== null && entry === fileURLToPath(import.meta.url)) {
+  const command = process.argv[2];
+  if (command === "up") await up();
+  else if (command === "down") await down();
+  else {
+    console.error("usage: lab.ts <up|down>");
+    process.exitCode = 64;
+  }
 }
