@@ -39,8 +39,12 @@ import { caseC2 } from "./cases/c02-refresh.js";
 import { caseC3 } from "./cases/c03-consent.js";
 import { caseC4 } from "./cases/c04-membership.js";
 import { caseC5 } from "./cases/c05-jwks.js";
+import { caseC6 } from "./cases/c06-kek.js";
 import { caseC7 } from "./cases/c07-state.js";
 import { caseC8 } from "./cases/c08-transactions.js";
+import { caseC9 } from "./cases/c09-migrations.js";
+import { caseC10 } from "./cases/c10-secrets.js";
+import { ROUTE_PROBE_IDS, runRouteProbes } from "./route-probes.js";
 
 export type { StepId } from "./support/case-run.js";
 
@@ -60,9 +64,14 @@ export interface ConformanceOptionsV1 {
 export const SUITE_VERSION = "0.1.0-pre.1";
 export const SUITE_NAME = "@sentropic/sentbase-oauth-contract";
 
+/** Every case before route probes, in the order of §5.1 (C1 → C9). */
+export function preRouteCases(): CaseDefinition[] {
+  return [caseC1, caseC2, caseC3, caseC4, caseC5, caseC6, caseC7, caseC8, caseC9];
+}
+
 /** Every case the suite owns, in the order of §5.1. */
 export function allCases(): CaseDefinition[] {
-  return [caseC1, caseC2, caseC3, caseC4, caseC5, caseC7, caseC8];
+  return [...preRouteCases(), caseC10];
 }
 
 const ALL_STEPS: StepId[] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "R", "C10"];
@@ -70,21 +79,6 @@ const CASE_STEP_IDS: Array<CaseReceiptV1["id"]> = ["C1", "C2", "C3", "C4", "C5",
 
 /** Matches `BEGIN` or `START TRANSACTION` after stripping leading whitespace and SQL comments (§3). */
 const TX_OPEN = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(BEGIN|START\s+TRANSACTION)\b/i;
-
-/** Check ids of the steps this build has not authored yet, so they are reported `not-covered`. */
-const PENDING: Partial<Record<StepId, string[]>> = {
-  C6: [
-    "c6.refuse-startup",
-    "c6.rewrap-online",
-    "c6.rewrap-resume",
-    "c6.retire-old",
-    "c6.independent-recovery",
-    "c6.no-recovery-without-kek",
-  ],
-  C9: ["c9.ordered", "c9.replay-noop", "c9.concurrent", "c9.own-schema", "c9.downgrade", "c9.two-schemas"],
-  R: ["r1.code-uniform", "r1.offline-gate", "r2.refresh-race", "r3.ttl", "r4.no-secret"],
-  C10: ["c10.logs", "c10.errors", "c10.sql", "c10.rows", "c10.receipt"],
-};
 
 interface Prepared {
   run: CaseRun;
@@ -521,12 +515,9 @@ export async function runOAuthStoreConformanceV1(
     }
   }
 
-  for (const definition of allCases()) {
-    if (!state.ok) {
-      cases.push(notCovered(definition.id, definition.checks.map((check) => check.id)));
-      continue;
-    }
-    if (!selected.has(definition.id)) {
+  // §5.1 step 2 & 3: C1 → C8 on main schema, then C9 on scratch schemas.
+  for (const definition of preRouteCases()) {
+    if (!state.ok || !selected.has(definition.id)) {
       cases.push(notCovered(definition.id, definition.checks.map((check) => check.id)));
       continue;
     }
@@ -535,10 +526,35 @@ export async function runOAuthStoreConformanceV1(
     opts.onStep?.({ id: definition.id, result: entry.result, checks: entry.checks, durationMs: entry.durationMs });
     for (const line of fixture.logs.drain()) run.capturedLogs.push(line);
   }
-  for (const [id, ids] of Object.entries(PENDING) as Array<[StepId, string[]]>) {
-    if (id === "R") continue;
-    if (cases.some((entry) => entry.id === (id as CaseReceiptV1["id"]))) continue;
-    cases.push(notCovered(id, ids));
+
+  // §5.1 step 4: R (route probes) when `routes` is present; otherwise `N-A`.
+  let routeProbes: ReceiptDraftV1["routeProbes"];
+  if (!fixture.routes) {
+    routeProbes = { status: "N-A", reason: fixture.provenance.routesUnavailableReason ?? "routes" };
+  } else if (!state.ok || !selected.has("R")) {
+    routeProbes = {
+      status: "covered",
+      checks: ROUTE_PROBE_IDS.map((id) => ({ id, result: "not-covered" as const })),
+    };
+  } else {
+    const probed = await runRouteProbes(run, fixture.routes, fixtures.policy.checkTimeoutMs);
+    routeProbes = { status: "covered", checks: probed.checks };
+    opts.onStep?.({
+      id: "R",
+      result: caseResult(probed.checks),
+      checks: probed.checks,
+      durationMs: probed.durationMs,
+    });
+    for (const line of fixture.logs.drain()) run.capturedLogs.push(line);
+  }
+
+  // §5.1 step 5: C10 runs last over everything captured since preflight (including R).
+  if (!state.ok || !selected.has("C10")) {
+    cases.push(notCovered("C10", caseC10.checks.map((check) => check.id)));
+  } else {
+    const entry = await runCase(caseC10, run, fixtures.policy.checkTimeoutMs, note);
+    cases.push(entry);
+    opts.onStep?.({ id: "C10", result: entry.result, checks: entry.checks, durationMs: entry.durationMs });
   }
   cases.sort((left, right) => CASE_STEP_IDS.indexOf(left.id) - CASE_STEP_IDS.indexOf(right.id));
 
@@ -589,9 +605,7 @@ export async function runOAuthStoreConformanceV1(
       recoverySource: "live-schema",
     },
     cases,
-    routeProbes: fixture.routes
-      ? { status: "covered", checks: PENDING.R!.map((id) => ({ id, result: "not-covered" as const })) }
-      : { status: "N-A", reason: fixture.provenance.routesUnavailableReason ?? "routes" },
+    routeProbes,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
   };
