@@ -3,8 +3,8 @@
 // and no timestamp anywhere.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export const ROOT = process.cwd();
 export const ADMISSION = join(ROOT, "admission");
@@ -36,6 +36,7 @@ function sortKeys(value: unknown): unknown {
 }
 
 export function writeStable(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, stableJson(value));
 }
 

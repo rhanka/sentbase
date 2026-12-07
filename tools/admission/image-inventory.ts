@@ -508,6 +508,23 @@ function packageFacts(
 }
 
 /**
+ * Executables matching `predicate` on basename, resolved through links to an executable regular
+ * file (never counting a dangling symlink or a non-executable target).
+ */
+function resolvedExecutables(index: Record<string, IndexEntry>, predicate: (name: string) => boolean): string[] {
+  const found = new Set<string>();
+  for (const path of Object.keys(index)) {
+    const name = posix.basename(path);
+    const target = resolvePath(index, path);
+    if (target === null) continue;
+    const entry = index[target]!;
+    if ((parseInt(entry.mode, 8) & 0o111) === 0 || entry.size === 0) continue;
+    if (predicate(name) || predicate(posix.basename(target))) found.add(target);
+  }
+  return [...found].sort();
+}
+
+/**
  * The shells of the image, resolved through their links: `/bin/sh -> busybox` is the Alpine case and
  * a hardlinked `dash` the Debian one, so a link that resolves to a real shell counts.
  */
@@ -541,9 +558,9 @@ export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
     config: { diffIds: input.diffIds, labels: input.labels, env: input.env },
     osRelease: inventory.osRelease,
     python: inventory.python,
-    barman: [] as string[],
-    barmanCloud: [] as string[],
-    walG: [] as string[],
+    barman: resolvedExecutables(inventory.index, (name) => name === "barman"),
+    barmanCloud: resolvedExecutables(inventory.index, (name) => name.startsWith("barman-cloud-")),
+    walG: resolvedExecutables(inventory.index, (name) => name === "wal-g"),
     shell: shells(inventory.index),
     binaries: inventory.binaries,
     inventoryBinaries: inventory.inventoryBinaries,
