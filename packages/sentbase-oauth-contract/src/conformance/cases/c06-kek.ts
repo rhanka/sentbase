@@ -10,10 +10,25 @@
 
 import type { KekRef } from "../../ports/index.js";
 import { assert, equal, type CaseDefinition, type CaseRun } from "../support/case-run.js";
+import { CheckFailure } from "../support/check-context.js";
 import { captureKeys } from "../support/keys.js";
 import { isSupportedAlg, probePayload, signJws, verifyJws } from "../support/verify.js";
 
 const T = (seconds: number) => seconds * 1000;
+
+async function raceTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new CheckFailure("timeout", "sign-blocked-by-rewrap")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 async function ensureActiveAndMultiple(run: CaseRun): Promise<void> {
   const subject = await run.boot();
@@ -77,16 +92,21 @@ export const caseC6: CaseDefinition = {
         const held = run.fixture.kek.provider.hold("wrap");
         const rewrapPromise = subjectB.jwks.rewrap();
         try {
-          await held.reached;
+          await raceTimeout(held.reached, 5_000);
           // While rewrap is suspended mid-flight: 20 sign() on A and 1 on freshly booted C succeed.
           const probe = probePayload("c6-rewrap-held");
-          for (let i = 0; i < 20; i++) {
-            const signed = await subjectA.jwks.sign(probe);
-            assert(signed.ok, "sign on A while rewrap held #" + i, signed.ok ? "" : signed.error.code, "refused");
-          }
           const subjectC = await run.boot();
-          const signedC = await subjectC.jwks.sign(probe);
-          assert(signedC.ok, "sign on fresh C while rewrap held", signedC.ok ? "" : signedC.error.code, "refused");
+          await raceTimeout(
+            (async () => {
+              for (let i = 0; i < 20; i++) {
+                const signed = await subjectA.jwks.sign(probe);
+                assert(signed.ok, "sign on A while rewrap held #" + i, signed.ok ? "" : signed.error.code, "refused");
+              }
+              const signedC = await subjectC.jwks.sign(probe);
+              assert(signedC.ok, "sign on fresh C while rewrap held", signedC.ok ? "" : signedC.error.code, "refused");
+            })(),
+            5_000,
+          );
           await run.close(subjectC);
         } finally {
           held.release();

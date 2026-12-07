@@ -216,6 +216,20 @@ describe("verifyRestoredCopyRecoveryV1", () => {
     }
     expect(text).not.toContain("PRIVATE KEY-----");
   }, 60_000);
+
+  it("fails d1 when recover issues a non-read-only statement on the traced pool", async () => {
+    const sql = await readOnlySql({ readOnly: true });
+    const receipt = await verifyRestoredCopyRecoveryV1(
+      drillOver(sql, {
+        recover: async () => {
+          // Even if the database rejects the write, the trace records the attempted statement.
+          await sql.query(`DELETE FROM "${SCHEMA}".l03_signing_keys WHERE false`).catch(() => undefined);
+          return { ok: true, value: saveable } as Result<typeof saveable, "kek_unavailable" | "envelope_invalid">;
+        },
+      }),
+    );
+    expect(receipt.checks.find((check) => check.id === "d1.read-only")?.result).toBe("fail");
+  }, 60_000);
 });
 
 /** The statements §5.4 d1 allows after the read-only refusal: reads and transaction control. */

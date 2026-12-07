@@ -53,13 +53,17 @@ function digestOf(receipt: Omit<RecoveryDrillReceiptV1, "sha256"> | RecoveryDril
  * rule for the run's `kek` block.
  */
 async function countEnvelopeRefs(drill: RestoredCopyDrillV1): Promise<number> {
-  const rows = (
-    await drill.sql.query(
-      `SELECT count(DISTINCT (kek_provider, kek_id, kek_version))::int AS count
-         FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`,
-    )
-  ).rows;
-  return Number(rows[0]?.count ?? 0);
+  try {
+    const rows = (
+      await drill.sql.query(
+        `SELECT count(DISTINCT (kek_provider, kek_id, kek_version))::int AS count
+           FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`,
+      )
+    ).rows;
+    return Number(rows[0]?.count ?? 0);
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -83,12 +87,12 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
   let recovered: Array<{ kid: string; privateKeyPkcs8: Uint8Array }> = [];
   let readOnly = false;
   let kekRefs = 0;
+  const traceStart = drill.sql.trace().length;
   await record("d1.read-only", async () => {
-    const before = drill.sql.trace().length;
     const rows = (await drill.sql.query("SHOW transaction_read_only")).rows;
     readOnly = String(rows[0]?.transaction_read_only ?? "") === "on";
     if (!readOnly) return "fail";
-    const added = drill.sql.trace().slice(before);
+    const added = drill.sql.trace().slice(traceStart);
     return added.every((entry) => READ_ONLY_STATEMENT.test(entry.text)) ? "pass" : "fail";
   });
 
@@ -100,11 +104,18 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
       const rows = (
         await drill.sql.query(`SELECT count(*)::int AS count FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`)
       ).rows;
-      // The receipt names how many envelope references the copy holds; the refs themselves stay
-      // out of it, as §6 requires of the run receipt's `kek` block.
       kekRefs = await countEnvelopeRefs(drill);
       return recovered.length === Number(rows[0]?.count ?? -1) ? "pass" : "fail";
     });
+    // §5.4 d1.read-only: afterwards the trace holds only SELECT, SHOW, and transaction-control statements.
+    const postTrace = drill.sql.trace().slice(traceStart);
+    if (!postTrace.every((entry) => READ_ONLY_STATEMENT.test(entry.text))) {
+      const d1 = checks.find((check) => check.id === "d1.read-only");
+      if (d1) {
+        d1.result = "fail";
+        d1.code = "state-change";
+      }
+    }
     await record("d3.match", async () => {
       for (const key of recovered) {
         const published = drill.expectedJwks.find((entry) => entry.kid === key.kid);
@@ -116,8 +127,6 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
       return recovered.length > 0 ? "pass" : "fail";
     });
     await record("d4.no-secret", async () => {
-      // Register every recovered key before draining: `logs.drain()` consumes the buffer, so a
-      // second pass over it is not available to a later check.
       for (const key of recovered) registry.addPrivateKey(keyForms(key.privateKeyPkcs8));
       const lines = drill.logs.drain();
       const hit = lines.some(
@@ -139,6 +148,14 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
   };
+  // §5.4 d4.no-secret: scan the drill receipt itself as well as the logs before sealing.
+  if (registry.scanText(JSON.stringify(body)).length > 0) {
+    const d4 = body.checks.find((check) => check.id === "d4.no-secret");
+    if (d4) {
+      d4.result = "fail";
+      d4.code = "secret-found";
+    }
+  }
   const receipt: RecoveryDrillReceiptV1 = { ...body, sha256: digestOf(body) };
   if (drill.writeReceiptPath) {
     mkdirSync(dirname(drill.writeReceiptPath), { recursive: true });
