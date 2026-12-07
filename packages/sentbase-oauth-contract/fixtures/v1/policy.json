@@ -1,0 +1,10 @@
+{
+  "format": "sentbase.l0-3.policy/1",
+  "maxAccessTokenTtlSeconds": 3600,
+  "raceRounds": 50,
+  "racers": 8,
+  "checkTimeoutMs": 30000,
+  "c2RaceLoserPolicy": "revoke-family",
+  "c3PartialWithdrawal": "revoke-key",
+  "rawScanBudgetMs": 60000
+}
