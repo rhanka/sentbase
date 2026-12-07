@@ -2,9 +2,19 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkRegister, surfaceMatcher, ruleReasons } from "../../tools/admission/check.js";
+import { checkRegister, referencedFiles, ruleReasons, surfaceMatcher } from "../../tools/admission/check.js";
 import { cargoInputSha256, npmInputSha256 } from "../../tools/admission/sbom.js";
-import { evaluateSubjects, renderReport, renderVerdicts, type Decision, type Policy, type Row, type Subject } from "../../tools/admission/verdicts.js";
+import {
+  decisionCovers,
+  evaluateSubjects,
+  reasonsSha256,
+  renderReport,
+  renderVerdicts,
+  type Decision,
+  type Policy,
+  type Row,
+  type Subject,
+} from "../../tools/admission/verdicts.js";
 
 // A cross review found four drift gaps: the cargo input hash ignored every crate manifest, the npm
 // SBOM was never recomputed offline, the glob translator dropped zero-directory matches, and rule RS
@@ -60,6 +70,14 @@ describe("cargo input hash", () => {
     rmSync(root, { recursive: true, force: true });
     rmSync(other, { recursive: true, force: true });
   });
+
+  it("covers the root Cargo.toml workspace manifest", () => {
+    const before = tree({ "Cargo.toml": "[workspace]\nmembers = [\"crates/a\"]\n", "crates/a/Cargo.toml": "[package]\nname = \"a\"\n" });
+    const after = tree({ "Cargo.toml": "[workspace]\nmembers = [\"crates/a\"]\n[workspace.dependencies]\nfoo = \"1\"\n", "crates/a/Cargo.toml": "[package]\nname = \"a\"\n" });
+    expect(cargoInputSha256(before)).not.toBe(cargoInputSha256(after));
+    rmSync(before, { recursive: true, force: true });
+    rmSync(after, { recursive: true, force: true });
+  });
 });
 
 describe("release surface globs", () => {
@@ -75,6 +93,28 @@ describe("release surface globs", () => {
     expect(inSurface("deploy/k8s/base/Makefile")).toBe(true);
     expect(inSurface("deploy/x.rs")).toBe(true);
     expect(inSurface("deploy/x.toml")).toBe(true);
+  });
+
+  it("walks directories for wildcard-leading globs and reads non-binary files regardless of extension", () => {
+    const root = mkdtempSync(join(tmpdir(), "sentbase-surface-"));
+    mkdirSync(join(root, "nested/sub"), { recursive: true });
+    mkdirSync(join(root, "deploy/scripts"), { recursive: true });
+    writeFileSync(join(root, "nested/sub/app.yaml"), "image: x\n");
+    writeFileSync(join(root, "deploy/Makefile"), "all:\n");
+    writeFileSync(join(root, "deploy/lib.rs"), "fn main() {}\n");
+    writeFileSync(join(root, "deploy/Cargo.toml"), "[package]\n");
+    writeFileSync(join(root, "deploy/init.sql"), "SELECT 1;\n");
+    writeFileSync(join(root, "deploy/scripts/run"), "#!/bin/sh\n");
+    writeFileSync(join(root, "deploy/blob.bin"), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
+    const files = referencedFiles(root, { ...POLICY, releaseSurface: ["**/*.yaml", "deploy/**"] });
+    expect(files.has("nested/sub/app.yaml")).toBe(true);
+    expect(files.has("deploy/Makefile")).toBe(true);
+    expect(files.has("deploy/lib.rs")).toBe(true);
+    expect(files.has("deploy/Cargo.toml")).toBe(true);
+    expect(files.has("deploy/init.sql")).toBe(true);
+    expect(files.has("deploy/scripts/run")).toBe(true);
+    expect(files.has("deploy/blob.bin")).toBe(false);
+    rmSync(root, { recursive: true, force: true });
   });
 });
 
@@ -141,6 +181,102 @@ describe("decision validation", () => {
   it("names the decision it could not read", () => {
     const report = checkRegister(fixtures({ trace: "EX-20260101-01" }) as never);
     expect(report.failures.length).toBeGreaterThan(0);
+  });
+
+  it("reports non-EX filenames and filename/id mismatches as drift without throwing", () => {
+    const nonEx = checkRegister({ ...fixtures(), decisions: [{ __invalid: "DA-20261201-01.json" }] } as never);
+    expect(nonEx.exitCode).toBe(2);
+    expect(nonEx.drift.join(" ")).toContain("DA-20261201-01");
+
+    const mismatch = checkRegister({
+      ...fixtures(),
+      decisions: [
+        {
+          __filename: "EX-20261201-02.json",
+          id: "EX-20261201-01",
+          decidedBy: "owner",
+          decidedAt: "2026-12-01T10:00:00Z",
+          via: "review",
+          verbatim: "ok",
+          subjects: [],
+          covers: ["closure-unverified"],
+          restrictScope: null,
+          expires: "2027-02-01",
+          trackEvent: "evt-1",
+        },
+      ],
+    } as never);
+    expect(mismatch.exitCode).toBe(2);
+    expect(mismatch.drift.join(" ")).toContain("EX-20261201-02.json");
+  });
+
+  it("accepts closure-unverified in covers and emits warnings inside exceptionWarnDays", () => {
+    const blocked: Subject = {
+      kind: "image",
+      ref: "ghcr.io/x/go:1",
+      digest: `sha256:${"e".repeat(64)}`,
+      scope: "release",
+      reasons: ["closure-unverified"],
+      evidence: { packages: [] },
+    };
+    const expiring: Decision = {
+      id: "EX-20261201-01",
+      decidedBy: "owner",
+      decidedAt: "2026-12-01T10:00:00Z",
+      via: "review",
+      verbatim: "ok",
+      subjects: [{ ref: blocked.ref, digest: blocked.digest!, reasonsSha256: reasonsSha256(["closure-unverified"]) }],
+      covers: ["closure-unverified"],
+      restrictScope: null,
+      expires: "2026-12-15",
+      trackEvent: "evt-1",
+    };
+    const evaluated = evaluateSubjects([blocked], POLICY, [expiring], nowDay);
+    const report = checkRegister({
+      policy: POLICY,
+      subjects: [blocked],
+      verdictsText: renderVerdicts(POLICY, evaluated),
+      reportText: renderReport(evaluated),
+      evidence: new Map([["e".repeat(64), blocked.evidence]]),
+      artifacts: new Map(),
+      decisions: [expiring],
+      nowDay,
+      inputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      committedInputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      files: new Map(),
+      referenceBlocked: [],
+      candidates: [],
+    });
+    expect(report.exitCode).toBe(0);
+    expect(report.warnings.join(" ")).toContain("EX-20261201-01");
+  });
+
+  it("returns false from decisionCovers on invalid id, empty provenance or bad dates without throwing", () => {
+    const blocked: Subject = {
+      kind: "image",
+      ref: "ghcr.io/x/go:1",
+      digest: `sha256:${"e".repeat(64)}`,
+      scope: "release",
+      reasons: ["closure-unverified"],
+    };
+    const valid: Decision = {
+      id: "EX-20261201-01",
+      decidedBy: "owner",
+      decidedAt: "2026-12-01T10:00:00Z",
+      via: "review",
+      verbatim: "ok",
+      subjects: [{ ref: blocked.ref, digest: blocked.digest!, reasonsSha256: reasonsSha256(["closure-unverified"]) }],
+      covers: ["closure-unverified"],
+      restrictScope: null,
+      expires: "2027-02-01",
+      trackEvent: "evt-1",
+    };
+    expect(decisionCovers({ ...valid, id: "BAD-1" }, blocked, nowDay, POLICY)).toBe(false);
+    expect(decisionCovers({ ...valid, decidedBy: " " }, blocked, nowDay, POLICY)).toBe(false);
+    expect(decisionCovers({ ...valid, via: "" }, blocked, nowDay, POLICY)).toBe(false);
+    expect(decisionCovers({ ...valid, verbatim: "" }, blocked, nowDay, POLICY)).toBe(false);
+    expect(decisionCovers({ ...valid, decidedAt: "not-a-date" }, blocked, nowDay, POLICY)).toBe(false);
+    expect(decisionCovers({ ...valid, expires: "not-a-date" }, blocked, nowDay, POLICY)).toBe(false);
   });
 });
 

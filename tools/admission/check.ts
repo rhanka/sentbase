@@ -9,12 +9,14 @@ import { ADMISSION, ROOT, listDir, readJson, sha256, stableJson, writeStable } f
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
 import { buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
+  decisionWarning,
   evaluateSubjects,
   utcDay,
   ledgerPins,
   renderReport,
   renderVerdicts,
   todayUtcDay,
+  type Decision,
   type Evidence,
   type Policy,
   type Row,
@@ -132,6 +134,7 @@ function jsonEquals(left: unknown, right: unknown): boolean {
 
 const DECISION_ID = /^EX-\d{8}-\d{2}$/;
 const COVERABLE_CLASSES = new Set([
+  "closure-unverified",
   "copyleft",
   "licence-unknown",
   "licence-not-allowed",
@@ -142,6 +145,7 @@ const COVERABLE_CLASSES = new Set([
 
 /** Schema problems of one decision; empty when it is well formed. */
 function decisionProblems(decision: unknown): string[] {
+  if (!decision || typeof decision !== "object") return ["object"];
   const value = decision as Record<string, unknown>;
   const problems: string[] = [];
   if (typeof value.id !== "string" || !DECISION_ID.test(value.id)) problems.push("id");
@@ -166,8 +170,31 @@ export function checkRegister(input: CheckInput): CheckReport {
   const failures: string[] = [];
   const warnings: string[] = [];
 
+  // 1. Validate decisions before evaluating subjects so malformed files never throw.
+  const validDecisions: Decision[] = [];
+  for (const raw of input.decisions as (Record<string, unknown> & { __invalid?: string; __filename?: string })[]) {
+    if (raw && typeof raw === "object" && raw.__invalid !== undefined) {
+      drift.push(`invalid-decision:${raw.__invalid.replace(/\.json$/, "")}`);
+      continue;
+    }
+    const problems = decisionProblems(raw);
+    if (raw && typeof raw === "object" && typeof raw.__filename === "string" && raw.__filename !== `${String(raw.id ?? "")}.json`) {
+      drift.push(`invalid-decision-filename:${raw.__filename}:${String(raw.id ?? "unknown")}`);
+      continue;
+    }
+    if (problems.length > 0) {
+      failures.push(`invalid-decision:${(raw as { id?: string })?.id ?? "unknown"}:${problems.join(",")}`);
+      continue;
+    }
+    const decision = raw as unknown as Decision;
+    validDecisions.push(decision);
+    if (utcDay(decision.expires) > input.nowDay && decisionWarning(decision, input.nowDay, input.policy)) {
+      warnings.push(`decision-expiring:${decision.id}:${decision.expires}`);
+    }
+  }
+
   // 4. verdicts.json and REPORT.md recomputed in memory and byte-compared.
-  const rows = evaluateSubjects(input.subjects, input.policy, input.decisions as never, input.nowDay);
+  const rows = evaluateSubjects(input.subjects, input.policy, validDecisions, input.nowDay);
   const expectedVerdicts = renderVerdicts(input.policy, rows);
   if (!jsonEquals(JSON.parse(expectedVerdicts), JSON.parse(input.verdictsText))) drift.push("verdicts.json is stale or hand-edited");
   const expectedReport = renderReport(rows);
@@ -197,16 +224,6 @@ export function checkRegister(input: CheckInput): CheckReport {
     // A missing row is as wrong as a passing one: the ledger names a pin the register never read.
     if (!row) drift.push(`reference-blocked:${reference}:missing`);
     else if (row.verdict !== "blocked") drift.push(`reference-blocked:${reference}:${row.verdict}`);
-  }
-
-  // 8. decisions: schema, filename binding and warnings, reported instead of thrown.
-  for (const decision of input.decisions as { __invalid?: string }[]) {
-    if (decision.__invalid !== undefined) {
-      failures.push(`invalid-decision:${decision.__invalid.replace(/\.json$/, "")}`);
-      continue;
-    }
-    const problems = decisionProblems(decision);
-    if (problems.length > 0) failures.push(`invalid-decision:${(decision as { id?: string }).id ?? "unknown"}:${problems.join(",")}`);
   }
 
   // 7. gate.
@@ -242,26 +259,23 @@ export function checkRegister(input: CheckInput): CheckReport {
   return { exitCode, drift, failures, warnings };
 }
 
-function referencedFiles(root: string, policy: Policy): Map<string, string> {
+const IGNORED_DIRS = new Set([".git", "node_modules", "tmp", "target"]);
+
+export function referencedFiles(root: string, policy: Policy): Map<string, string> {
   const inSurface = surfaceMatcher(policy);
   const files = new Map<string, string>();
   const walk = (directory: string) => {
     for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "tmp") continue;
+      if (IGNORED_DIRS.has(entry.name)) continue;
       const path = directory === "" ? entry.name : `${directory}/${entry.name}`;
       if (entry.isDirectory()) {
-        if (inSurface(`${path}/`) || policy.releaseSurface.some((pattern) => pattern.startsWith(`${path}/`) || pattern.startsWith(path.split("/")[0]!))) {
-          // Descend only where a pattern could match something below.
-          if (policy.releaseSurface.some((pattern) => globToRegExp(pattern).test(path) || pattern.startsWith(path) || pattern.split("/")[0] === path.split("/")[0])) {
-            walk(path);
-          }
-        }
+        walk(path);
         continue;
       }
-      if (!inSurface(path)) continue;
-      if (/\.(ts|tsx|js|mjs|cjs|json|ya?ml|alpine|md|sh)$/.test(path) || path.startsWith(".github/workflows/") || path === "Dockerfile.alpine") {
-        files.set(path, readFileSync(join(root, path), "utf8"));
-      }
+      if (!entry.isFile() || !inSurface(path)) continue;
+      const bytes = readFileSync(join(root, path));
+      if (bytes.includes(0)) continue; // skip binary files
+      files.set(path, bytes.toString("utf8"));
     }
   };
   walk("");
@@ -274,7 +288,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   rows: Row[];
   status: Record<string, unknown> | null;
 } {
-  const admission = join(ADMISSION);
+  const admission = join(root, "admission");
   const policyText = readFileSync(join(admission, "policy.json"), "utf8");
   const policy = JSON.parse(policyText) as Policy;
   const nowDay = options.nowDay ?? todayUtcDay();
@@ -298,7 +312,12 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
         decisions.push({ __invalid: file });
         continue;
       }
-      decisions.push(readJson(join(decisionsDir, file)));
+      try {
+        const parsed = readJson<Record<string, unknown>>(join(decisionsDir, file));
+        decisions.push({ ...parsed, __filename: file });
+      } catch {
+        decisions.push({ __invalid: file });
+      }
     }
   }
 

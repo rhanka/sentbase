@@ -364,10 +364,18 @@ export function dockerfileReasons(text: string, options: { buildOutputs: string[
 
 // --- decisions (§4) ---------------------------------------------------------------------
 
+const DECISION_ID = /^EX-\d{8}-\d{2}$/;
 const TRACK_EVENT = /^[A-Za-z0-9._:-]+$/;
 
 /** Rule 6 of §4: `decidedDay <= nowDay < expiresDay` and a lifetime within `exceptionMaxDays`. */
 export function decisionCovers(decision: Decision, subject: Subject, nowDay: number, policy: Policy): boolean {
+  if (!decision || typeof decision !== "object") return false;
+  if (typeof decision.id !== "string" || !DECISION_ID.test(decision.id)) return false;
+  if (typeof decision.decidedBy !== "string" || decision.decidedBy.trim() === "") return false;
+  if (typeof decision.via !== "string" || decision.via.trim() === "") return false;
+  if (typeof decision.verbatim !== "string" || decision.verbatim.trim() === "") return false;
+  if (!Array.isArray(decision.subjects) || !Array.isArray(decision.covers)) return false;
+
   const digest = subject.digest;
   if (digest === null) return false;
   const entry = decision.subjects.find((item) => item.ref === subject.ref && item.digest === digest);
@@ -384,10 +392,16 @@ export function decisionCovers(decision: Decision, subject: Subject, nowDay: num
     if (cls === "python-present" && decision.restrictScope !== "operator-only") return false;
   }
   if (decision.restrictScope !== null && decision.restrictScope !== subject.scope) return false;
-  if (!TRACK_EVENT.test(decision.trackEvent)) return false;
+  if (typeof decision.trackEvent !== "string" || !TRACK_EVENT.test(decision.trackEvent)) return false;
 
-  const decidedDay = utcDay(decision.decidedAt);
-  const expiresDay = utcDay(decision.expires);
+  let decidedDay: number;
+  let expiresDay: number;
+  try {
+    decidedDay = utcDay(decision.decidedAt);
+    expiresDay = utcDay(decision.expires);
+  } catch {
+    return false;
+  }
   if (expiresDay - decidedDay > policy.exceptionMaxDays) return false;
   return decidedDay <= nowDay && nowDay < expiresDay;
 }
