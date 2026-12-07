@@ -31,6 +31,10 @@ export interface DoctorInput {
   spoolFreeBytes: number;
   dataChecksums: boolean;
   failureDomainOk: boolean;
+  /** True when `pg_is_in_recovery()` is true (standby, not primary). */
+  inRecovery?: boolean;
+  /** False when `replicationRole` lacks the PostgreSQL `REPLICATION` attribute. */
+  replicationRoleOk?: boolean;
 }
 
 /** First 22.x with zstd in `node:zlib` (design §2). */
@@ -110,6 +114,22 @@ export function doctor(input: DoctorInput): DoctorReport {
       check: "failure-domain",
       level: 3,
       detail: "no required target leaves the source failure domain",
+    });
+  }
+
+  if (input.inRecovery === true) {
+    findings.push({
+      check: "recovery-state",
+      level: 3,
+      detail: "database is in recovery (standby): archive and init must target the primary",
+    });
+  }
+
+  if (input.replicationRoleOk === false) {
+    findings.push({
+      check: "replication-role",
+      level: 3,
+      detail: "configured replicationRole lacks the REPLICATION attribute required by pg_basebackup",
     });
   }
 

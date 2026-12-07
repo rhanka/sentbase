@@ -48,6 +48,7 @@ export {
 export {
   freshnessLevel,
   baseAgeLevel,
+  parseHeartbeat,
   verifyTarget,
   worstLevel,
   objectPrefix,

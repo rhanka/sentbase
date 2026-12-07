@@ -1,4 +1,5 @@
-import { contiguity, formatMissingRanges, formatSegment, parseSegment } from "./analysis.js";
+import { contiguity, formatMissingRanges, formatSegment, parseLsn, parseSegment } from "./analysis.js";
+import { instantNanos } from "./backup.js";
 import { parseFence } from "./fence.js";
 
 /** Exit codes of `verify` (design §5, §8). */
@@ -15,6 +16,67 @@ export interface Heartbeat {
   oldestSpoolFileAgeSeconds: number;
   spoolFreeBytes: number;
   degradedTargets: string[];
+}
+
+const SEGMENT_NAME_RE = /^[0-9A-F]{24}$/;
+
+/** Strict validator for `status/archiver.json` so a malformed heartbeat becomes a level-3 finding, never a crash. */
+export function parseHeartbeat(raw: unknown): Heartbeat {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("heartbeat is not a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.checkedAt !== "string" || instantNanos(obj.checkedAt) === null) {
+    throw new Error("heartbeat.checkedAt is not an RFC 3339 instant");
+  }
+  if (
+    typeof obj.timeline !== "number" ||
+    !Number.isInteger(obj.timeline) ||
+    obj.timeline < 1 ||
+    obj.timeline > 0xffff_ffff
+  ) {
+    throw new Error("heartbeat.timeline is not a valid 32-bit timeline integer");
+  }
+  if (typeof obj.currentInsertLsn !== "string") {
+    throw new Error("heartbeat.currentInsertLsn is missing");
+  }
+  parseLsn(obj.currentInsertLsn);
+  if (obj.lastArchivedSeg !== null) {
+    if (typeof obj.lastArchivedSeg !== "string" || !SEGMENT_NAME_RE.test(obj.lastArchivedSeg)) {
+      throw new Error("heartbeat.lastArchivedSeg is not a 24-hex segment name or null");
+    }
+  }
+  if (obj.lastArchivedAt !== null) {
+    if (typeof obj.lastArchivedAt !== "string" || instantNanos(obj.lastArchivedAt) === null) {
+      throw new Error("heartbeat.lastArchivedAt is not an RFC 3339 instant or null");
+    }
+  }
+  for (const field of [
+    "unarchivedBytes",
+    "spoolDepth",
+    "oldestSpoolFileAgeSeconds",
+    "spoolFreeBytes",
+  ] as const) {
+    const val = obj[field];
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+      throw new Error(`heartbeat.${field} is not a finite non-negative number`);
+    }
+  }
+  if (!Array.isArray(obj.degradedTargets) || !obj.degradedTargets.every((item) => typeof item === "string")) {
+    throw new Error("heartbeat.degradedTargets is not a string array");
+  }
+  return {
+    checkedAt: obj.checkedAt,
+    timeline: obj.timeline,
+    currentInsertLsn: obj.currentInsertLsn,
+    lastArchivedSeg: obj.lastArchivedSeg as string | null,
+    lastArchivedAt: obj.lastArchivedAt as string | null,
+    unarchivedBytes: obj.unarchivedBytes as number,
+    spoolDepth: obj.spoolDepth as number,
+    oldestSpoolFileAgeSeconds: obj.oldestSpoolFileAgeSeconds as number,
+    spoolFreeBytes: obj.spoolFreeBytes as number,
+    degradedTargets: obj.degradedTargets as string[],
+  };
 }
 
 export interface PartRecord {
@@ -120,6 +182,8 @@ export interface TargetListing {
   /** Every object of the prefix, bucket-relative. */
   objects: ListEntry[];
   heartbeat: Heartbeat | null;
+  /** Non-null when `status/archiver.json` was present but failed strict validation. */
+  heartbeatError?: string | null;
 }
 
 export interface BasePrefix {
@@ -486,6 +550,13 @@ export function verifyTarget(input: {
       .map((entry) => entry.lastModified)
       .sort()
       .pop() ?? null;
+  if (input.target.heartbeatError) {
+    findings.push({
+      check: "heartbeat",
+      level: 3,
+      detail: `malformed status/archiver.json heartbeat: ${input.target.heartbeatError}`,
+    });
+  }
   if (input.target.heartbeat?.degradedTargets.includes(input.target.name)) {
     // The archiver itself said this target is not receiving WAL: a replica nobody proves is level 3.
     findings.push({

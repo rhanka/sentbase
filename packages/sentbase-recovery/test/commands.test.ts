@@ -311,8 +311,10 @@ describe("default wired commands", () => {
           if (sql.includes("wal_segment_size")) return { stdout: "16MB\n", stderr: "", code: 0 };
           if (sql.includes("pg_is_in_recovery")) return { stdout: "f\n", stderr: "", code: 0 };
           if (sql.includes("pg_current_wal_insert_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
+          if (sql.includes("pg_last_wal_replay_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
           if (sql.includes("pg_tablespace")) return { stdout: "0\n", stderr: "", code: 0 };
           if (sql.includes("data_checksums")) return { stdout: "on\n", stderr: "", code: 0 };
+          if (sql.includes("rolreplication")) return { stdout: "t\n", stderr: "", code: 0 };
         }
       }
       return { stdout: "", stderr: `unexpected call ${file} ${args.join(" ")}`, code: 1 };
@@ -339,6 +341,40 @@ describe("default wired commands", () => {
       expect(call.env.AWS_ACCESS_KEY_ID).toBe("w-ak");
     }
     expect([...buckets["acme-offsite"]!.keys()][0]).toMatch(/^acme\/prod\/v1\/probes\//);
+
+    // Doctor reports level 3 when the source is in recovery or replicationRole lacks REPLICATION.
+    const standbyExec: ExecFileImpl = async (file, args, options) => {
+      if ((file === "docker" || file === "kubectl") && args.some((a) => a.includes("pg_is_in_recovery"))) {
+        return { stdout: "t\n", stderr: "", code: 0 };
+      }
+      if ((file === "docker" || file === "kubectl") && args.some((a) => a.includes("rolreplication"))) {
+        return { stdout: "f\n", stderr: "", code: 0 };
+      }
+      return execFile(file, args, options);
+    };
+    const standbyDoctor = await makeRunCommand({
+      execFile: standbyExec,
+      env,
+      now: () => Date.parse("2026-12-06T12:00:00Z"),
+      nodeVersion: "22.15.0",
+      hasBinary: () => true,
+    })({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    expect(standbyDoctor.exitCode).toBe(3);
+    expect(standbyDoctor.stdout).toContain("recovery-state");
+    expect(standbyDoctor.stdout).toContain("replication-role");
+
+    // init also refuses when the database is in recovery.
+    const freshBuckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { execFile: baseInitExec } = makeFakeS3(freshBuckets);
+    const standbyInitExec: ExecFileImpl = async (file, args, options) => {
+      if ((file === "docker" || file === "kubectl") && args.some((a) => a.includes("pg_is_in_recovery"))) {
+        return { stdout: "t\n", stderr: "", code: 0 };
+      }
+      return baseInitExec(file, args, options);
+    };
+    await expect(
+      makeRunCommand({ execFile: standbyInitExec, env })({ command: ["init"], options: { config: join(dir, "config.json") } }),
+    ).rejects.toThrow(/in recovery/);
   });
 
   it("wires init to read the live database and write the fence with writer credentials only", async () => {
@@ -525,6 +561,29 @@ describe("default wired commands", () => {
     });
     expect(swappedDeep.exitCode).toBe(3);
     expect(swappedDeep.stdout).toMatch(/part sha256/);
+
+    // A syntactically valid `{}` heartbeat must produce a level-3 JSON report instead of crashing.
+    const badBeatBuckets = {
+      "acme-offsite": new Map(buckets["acme-offsite"]),
+    };
+    badBeatBuckets["acme-offsite"]!.set("acme/prod/v1/status/archiver.json", {
+      body: Buffer.from("{}"),
+      lastModified: "2026-12-06T11:59:00Z",
+    });
+    const runBadBeat = makeRunCommand({
+      execFile: makeFakeS3(badBeatBuckets).execFile,
+      env,
+      now: () => nowMs,
+    });
+    const badBeatRes = await runBadBeat({
+      command: ["verify"],
+      options: { config: join(dir, "config.json"), deep: false },
+    });
+    expect(badBeatRes.exitCode).toBe(3);
+    const parsedBeatReport = JSON.parse(badBeatRes.stdout) as {
+      targets: { findings: { check: string; level: number }[] }[];
+    };
+    expect(parsedBeatReport.targets[0]!.findings.some((f) => f.check === "heartbeat" && f.level === 3)).toBe(true);
   });
 
   it("wires prune dry-run and --apply with pruner credentials for list/delete", async () => {
