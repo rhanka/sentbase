@@ -70,3 +70,12 @@ describe("scenario suite", () => {
     expect(receiptsDir()).toMatch(/^tmp\/recovery-lab\/receipts$/);
   });
 });
+
+describe("lab entry point", () => {
+  it("does not dispatch, report usage or set an exit code when imported", async () => {
+    const before = process.exitCode;
+    const lab = await import("../../tools/recovery-lab/lab.js");
+    expect(typeof lab.downloadS5cmd).toBe("function");
+    expect(process.exitCode).toBe(before);
+  });
+});
