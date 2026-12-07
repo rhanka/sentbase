@@ -14,8 +14,7 @@ import type { InstrumentedSqlPort, Result, SchemaManifestV1 } from "../ports/ind
 import { canonicalize } from "../support/jcs.js";
 import { SecretRegistry, bytesToUtf8 } from "./support/scan.js";
 import { keyForms } from "./support/keyforms.js";
-import { probePayload, verifyJws } from "./support/verify.js";
-import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import { probePayload, signJws, verifyJws } from "./support/verify.js";
 
 export const DRILL_FORMAT = "sentbase.l0-3.recovery-drill/1";
 
@@ -40,11 +39,6 @@ export interface RecoveryDrillReceiptV1 {
 }
 
 const READ_ONLY_STATEMENT = /^\s*(SELECT|SHOW|BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SET\s+TRANSACTION|RESET)\b/i;
-
-function signJws(alg: string, privateKeyPkcs8: Uint8Array, data: Uint8Array): Uint8Array {
-  const key = createPrivateKey({ key: Buffer.from(privateKeyPkcs8), format: "der", type: "pkcs8" });
-  return new Uint8Array(cryptoSign(null, data, { key, ...(alg === "ES256" || alg === "ES384" ? { dsaEncoding: "ieee-p1363" as const } : {}) }));
-}
 
 function digestOf(receipt: Omit<RecoveryDrillReceiptV1, "sha256"> | RecoveryDrillReceiptV1): string {
   const { sha256: _ignored, ...rest } = receipt as RecoveryDrillReceiptV1;

@@ -6,6 +6,7 @@
  * passes would prove nothing.
  */
 
+import { inspect } from "node:util";
 import type { CheckReceiptV1, CheckResult, FailureCode } from "../../receipt/index.js";
 import type { CaseRun, StepId } from "./case-run.js";
 
@@ -26,14 +27,10 @@ export function renderError(error: unknown): string {
     } catch {
       parts.push("<unserialisable>");
     }
-    for (const member of Object.getOwnPropertyNames(error)) {
-      if (member === "stack") continue;
-      const value = (error as Record<string, unknown>)[member];
-      try {
-        parts.push(member + "=" + (typeof value === "string" ? value : JSON.stringify(value)));
-      } catch {
-        parts.push(member + "=<unserialisable>");
-      }
+    try {
+      parts.push(inspect(error, { depth: 6 }));
+    } catch {
+      parts.push("<uninspectable>");
     }
   }
   return parts.join("\n");

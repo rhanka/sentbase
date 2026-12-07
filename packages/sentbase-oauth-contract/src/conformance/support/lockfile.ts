@@ -33,8 +33,6 @@ interface RawLockfile {
   packages?: Record<string, Record<string, unknown>>;
 }
 
-const DEBUG_ENTRY = /\/node_modules\/[^/]+\/node_modules\//;
-
 /**
  * Reads `lockfilePath` and reports what the receipt needs to know about the two packages that
  * matter: the library under test and the suite itself.
@@ -69,11 +67,15 @@ export function readLockfile(lockfilePath: string, names: { library: string; sui
   const ambiguousResolution: string[] = [];
   const pick = (name: string): LockfileEntry | null => {
     const entry = entries.get(name) ?? null;
-    if (entry && (entry.link === true || entry.integrity === undefined)) {
-      (entry.link === true ? workspaceLinks : missingIntegrity).push(name);
+    if (entry === null) {
+      missingIntegrity.push(name);
+    } else if (entry.link === true) {
+      workspaceLinks.push(name);
+    } else if (entry.integrity === undefined) {
+      missingIntegrity.push(name);
     }
     const copies = [...entries.keys()].filter((key) => key === name || key.endsWith("/node_modules/" + name));
-    if (copies.length > 1 && copies.some((key) => DEBUG_ENTRY.test(key))) ambiguousResolution.push(name);
+    if (copies.length > 1) ambiguousResolution.push(name);
     return entry;
   };
   return {

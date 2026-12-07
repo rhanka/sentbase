@@ -59,17 +59,19 @@ export function encodings(secret: Uint8Array): Uint8Array[] {
   forms.push(Buffer.from(hex, "latin1"), Buffer.from(hex.toUpperCase(), "latin1"));
   const canonical = Buffer.from(secret).toString("base64");
   forms.push(Buffer.from(canonical, "latin1"));
-  for (let filler = 1; filler < 3; filler++) {
-    const wrapped = Buffer.concat([Buffer.alloc(filler, 0), Buffer.from(secret), Buffer.alloc(2, 0)]);
-    const encoded = wrapped.toString("base64");
-    // The filler adds leading characters; the trailing padding encodes bytes past the secret.
-    const start = Math.ceil((filler * 8) / 6);
-    const end = Math.floor(((filler + secret.byteLength) * 8) / 6);
-    const slice = encoded.slice(start, Math.max(start, end));
-    if (slice.length > 0) forms.push(Buffer.from(slice, "latin1"));
-  }
   const url = Buffer.from(secret).toString("base64url");
   forms.push(Buffer.from(url, "latin1"));
+  for (let filler = 1; filler < 3; filler++) {
+    const wrapped = Buffer.concat([Buffer.alloc(filler, 0), Buffer.from(secret), Buffer.alloc(2, 0)]);
+    const start = Math.ceil((filler * 8) / 6);
+    const end = Math.floor(((filler + secret.byteLength) * 8) / 6);
+    for (const encoding of ["base64", "base64url"] as const) {
+      const encoded = wrapped.toString(encoding);
+      // The filler adds leading characters; the trailing padding encodes bytes past the secret.
+      const slice = encoded.slice(start, Math.max(start, end));
+      if (slice.length > 0) forms.push(Buffer.from(slice, "latin1"));
+    }
+  }
   // A text secret can reappear percent-encoded; keep the escapes above the matcher's alphabet.
   const escaped = Array.from(secret, (byte) =>
     /[A-Za-z0-9\-._~]/.test(String.fromCharCode(byte))
@@ -218,8 +220,10 @@ export class SecretRegistry {
    */
   scanValue(value: unknown): ScanHit[] {
     const found = new Map<ScanLabel, ScanHit>();
-    for (const hit of this.scanBytes(bytesToUtf8(value))) found.set(hit.label, hit);
-    for (const hit of this.scanText(bytesToUtf8(value).toString())) found.set(hit.label, hit);
+    const raw = bytesToUtf8(value);
+    for (const hit of this.scanBytes(raw)) found.set(hit.label, hit);
+    const text = typeof value === "string" ? value : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+    for (const hit of this.scanText(text)) found.set(hit.label, hit);
     return [...found.values()];
   }
 

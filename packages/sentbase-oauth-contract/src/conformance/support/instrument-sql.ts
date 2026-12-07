@@ -38,18 +38,22 @@ function copyValues(values: readonly unknown[]): readonly unknown[] {
 }
 
 /** Normalises `(text, values)` and `{ text, values, … }`; anything else is opaque. */
-function normalise(input: SqlQueryInput | unknown, values: readonly unknown[] | undefined): Normalised {
+function normalise(input: SqlQueryInput | unknown, values: readonly unknown[] | undefined, extraArg?: unknown): Normalised {
+  if (typeof extraArg === "function" || typeof values === "function") {
+    const text = typeof input === "string" ? input : typeof (input as { text?: unknown } | null)?.text === "string" ? (input as { text: string }).text : "";
+    return { text, values: [], opaque: true };
+  }
   if (typeof input === "string") {
     return { text: input, values: copyValues(values ?? []), opaque: false };
   }
   if (input !== null && typeof input === "object") {
-    const shape = input as { text?: unknown; values?: unknown };
+    const shape = input as { text?: unknown; values?: unknown; callback?: unknown; submit?: unknown };
+    if (typeof shape.submit === "function" || typeof shape.callback === "function") {
+      return { text: typeof shape.text === "string" ? shape.text : "", values: [], opaque: true };
+    }
     if (typeof shape.text === "string") {
-      const extra = Object.keys(shape as Record<string, unknown>).filter(
-        (key) => key !== "text" && key !== "values" && key !== "name",
-      );
       const given = values ?? (Array.isArray(shape.values) ? shape.values : []);
-      return { text: shape.text, values: copyValues(given as readonly unknown[]), opaque: extra.length > 0 };
+      return { text: shape.text, values: copyValues(given as readonly unknown[]), opaque: false };
     }
   }
   return { text: "", values: [], opaque: true };
@@ -87,41 +91,55 @@ export function instrumentSql(pool: SqlPort): InstrumentedSqlPort {
     return id;
   }
 
-  const instrumented: InstrumentedSqlPort & Record<PropertyKey, unknown> = {
-    async query(queryTextOrConfig: SqlQueryInput, values?: readonly unknown[]): Promise<SqlQueryResult> {
-      trace(0, normalise(queryTextOrConfig, values));
-      return pool.query(queryTextOrConfig, values);
+  const wrapClient = (client: SqlClientPort, connectionId: number): SqlClientPort =>
+    new Proxy(client, {
+      get(target, property, receiver) {
+        if (property === "query") {
+          return (queryTextOrConfig: SqlQueryInput, values?: readonly unknown[], callback?: unknown) => {
+            trace(connectionId, normalise(queryTextOrConfig, values, callback));
+            return (target.query as (...args: unknown[]) => Promise<SqlQueryResult>)(
+              ...(callback !== undefined ? [queryTextOrConfig, values, callback] : values !== undefined ? [queryTextOrConfig, values] : [queryTextOrConfig]),
+            );
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+  // Only `query` and `connect` are intercepted; all other members of the pool pass through unchanged.
+  const instrumented = new Proxy(pool as SqlPort & Record<PropertyKey, unknown>, {
+    get(target, property, receiver) {
+      if (property === SQL_INSTRUMENT_BRAND) return true;
+      if (property === "trace") return () => entries.slice();
+      if (property === "onQuery") {
+        return (listener: (entry: SqlTraceEntry) => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        };
+      }
+      if (property === "query") {
+        return (queryTextOrConfig: SqlQueryInput, values?: readonly unknown[], callback?: unknown) => {
+          trace(0, normalise(queryTextOrConfig, values, callback));
+          return (target.query as (...args: unknown[]) => Promise<SqlQueryResult>)(
+            ...(callback !== undefined ? [queryTextOrConfig, values, callback] : values !== undefined ? [queryTextOrConfig, values] : [queryTextOrConfig]),
+          );
+        };
+      }
+      if (property === "connect") {
+        return async () => {
+          const client = await target.connect();
+          const connectionId = await clientConnectionId(client as SqlClientPort & object);
+          return wrapClient(client, connectionId);
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
     },
-    async connect(): Promise<SqlClientPort> {
-      const client = await pool.connect();
-      const connectionId = await clientConnectionId(client as SqlClientPort & object);
-      // Only `query` is replaced; `release` and every future member pass through untouched.
-      const proxy = new Proxy(client as SqlClientPort, {
-        get(target, property, receiver) {
-          if (property === "query") {
-            return async (queryTextOrConfig: SqlQueryInput, values?: readonly unknown[]) => {
-              const normalised = normalise(queryTextOrConfig, values);
-              trace(connectionId, normalised);
-              return target.query(queryTextOrConfig, values);
-            };
-          }
-          return Reflect.get(target, property, receiver);
-        },
-      });
-      return proxy;
-    },
-    trace(): SqlTraceEntry[] {
-      return entries.slice();
-    },
-    onQuery(listener: (entry: SqlTraceEntry) => void): () => void {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-  };
-  instrumented[SQL_INSTRUMENT_BRAND] = true;
-  return instrumented as InstrumentedSqlPort;
+  });
+  return instrumented as unknown as InstrumentedSqlPort;
 }
 
 /** True when this object came out of `instrumentSql`. */
