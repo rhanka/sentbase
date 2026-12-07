@@ -138,7 +138,7 @@ describe("register subjects", () => {
   });
 
   it("blocks the Dockerfile on a live resolution rule", () => {
-    const root = tree({ dockerfile: DOCKERFILE.replace("RUN test", "RUN apk add curl && test") });
+    const root = tree({ dockerfile: DOCKERFILE.replace("RUN test", "RUN apk add openssl && test") });
     const subjects = buildRegisterSubjects(root, POLICY);
     expect(subjects.find((subject) => subject.kind === "dockerfile")!.reasons).toContain("dockerfile-live-resolution");
     archived(root);

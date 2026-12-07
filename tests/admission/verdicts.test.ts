@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   decisionCovers,
@@ -246,11 +248,18 @@ describe("dockerfile rules", () => {
     ).toEqual([]);
   });
 
+  it("accepts the committed Dockerfile.alpine from disk", () => {
+    const committed = readFileSync(resolve(process.cwd(), "Dockerfile.alpine"), "utf8");
+    expect(
+      dockerfileReasons(committed, { buildOutputs: ["target/x86_64-unknown-linux-musl/release/opendb-node"] }),
+    ).toEqual([]);
+  });
+
   it.each([
-    ["apk add", real.replace("USER opendb", "RUN apk add --no-cache curl")],
+    ["apk add", real.replace("USER opendb", "RUN apk add --no-cache openssl")],
     ["ADD", real.replace("COPY target", "ADD target")],
     ["curl", real.replace("USER opendb", "RUN curl -fsSL https://example.org/x -o /x")],
-    ["apt-get", real.replace("USER opendb", "RUN apt-get install -y curl")],
+    ["apt-get", real.replace("USER opendb", "RUN apt-get install -y openssl")],
     ["npm", real.replace("USER opendb", "RUN npm install x")],
     ["pip", real.replace("USER opendb", "RUN pip3 install x")],
     ["COPY of a non-build-output", real.replace("COPY target/x86_64-unknown-linux-musl/release/opendb-node", "COPY secrets/x")],
@@ -280,25 +289,28 @@ describe("dockerfile rule 6 boundaries", () => {
   const base = `FROM alpine:3.24@sha256:${"f".repeat(64)}`;
 
   it("joins a backslash continuation before scanning the instruction", () => {
-    expect(rules([base, "RUN test -f /x && \\", "    apk add --no-cache curl"].join("\n"))).toContain(
+    expect(rules([base, "RUN test -f /x && \\", "    apk add --no-cache openssl"].join("\n"))).toContain(
       "dockerfile-live-resolution",
     );
-    expect(rules([base, "RUN apk add \\", "    --no-cache curl"].join("\n"))).toContain("dockerfile-live-resolution");
+    expect(rules([base, "RUN apk add \\", "    --no-cache python3"].join("\n"))).toContain("dockerfile-live-resolution");
   });
 
   it("keeps a continuation as one instruction, so the install cannot hide behind ENV", () => {
     // Joined, ENV carries no command; appended as a separate line, the ENV prefix masks the apk.
-    expect(rules([base, "ENV FOO=1 \\", "  BAR=2 apk add curl"].join("\n"))).not.toContain(
+    expect(rules([base, "ENV FOO=1 \\", "  BAR=2 apk add openssl"].join("\n"))).not.toContain(
       "dockerfile-live-resolution",
     );
-    expect(rules([base, "RUN echo hi \\", "  && apk add curl"].join("\n"))).toContain("dockerfile-live-resolution");
+    expect(rules([base, "RUN echo hi \\", "  && apk add busybox-extras"].join("\n"))).toContain("dockerfile-live-resolution");
   });
 
   it.each([
-    "RUN apk --no-cache add curl",
-    "RUN apk -U --no-cache add curl",
-    "RUN apk --update add curl",
-    "RUN apk --no-cache del curl",
+    "RUN apk --no-cache add openssl",
+    "RUN apk -U --no-cache add busybox-extras",
+    "RUN apk --update add python3",
+    "RUN apk --no-cache del openssl",
+    "RUN apk update",
+    "RUN apk upgrade",
+    "RUN apk fetch openssl",
   ])("flags every mutating apk subcommand in any option order: %s", (line) => {
     expect(rules([base, line].join("\n"))).toContain("dockerfile-live-resolution");
   });
