@@ -357,6 +357,52 @@ describe("default wired commands", () => {
     await expect(run({ command: ["init"], options: { config: join(dir, "config.json") } })).rejects.toThrow(/fence\//);
   });
 
+  it("uploads pg_wal/<timeline>.history during init when timeline > 1 and fails if history is unavailable", async () => {
+    const keys = generateKeyPair();
+    const encConfig = { ...config, encryption: { mode: "sbenc1" as const, publicKey: keys.publicKey } };
+    const dir = workspace({ "config.json": encConfig });
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { execFile: baseExec } = makeFakeS3(buckets);
+    const execFile: ExecFileImpl = async (file, args, options) => {
+      if ((file === "docker" || file === "kubectl") && args.some((a) => a.includes("pg_control_checkpoint"))) {
+        return { stdout: "2\n", stderr: "", code: 0 };
+      }
+      return baseExec(file, args, options);
+    };
+    const histBody = Buffer.from("1\t0/3000000\tno recovery target specified\n");
+    const execFileBytes = async (_file: string, args: readonly string[]) => {
+      if (args.includes(`${config.source.pgdata}/pg_wal/00000002.history`)) {
+        return { stdout: histBody, stderr: "", code: 0 };
+      }
+      return { stdout: Buffer.alloc(0), stderr: "No such file", code: 1 };
+    };
+    const run = makeRunCommand({ execFile, execFileBytes, env });
+    const res = await run({ command: ["init"], options: { config: join(dir, "config.json") } });
+    expect(res.exitCode).toBe(0);
+    const histKey = "acme/prod/v1/wal/00000002/00000002.history.zst.sbenc";
+    expect(buckets["acme-offsite"]!.has(histKey)).toBe(true);
+    expect(buckets["acme-offsite"]!.has("acme/prod/v1/fence/7716262232635494419-00000002")).toBe(true);
+
+    // When history is missing on primary AND absent in archive, init fails BEFORE writing the fence.
+    const emptyBuckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { execFile: baseExec2 } = makeFakeS3(emptyBuckets);
+    const execFile2: ExecFileImpl = async (file, args, options) => {
+      if ((file === "docker" || file === "kubectl") && args.some((a) => a.includes("pg_control_checkpoint"))) {
+        return { stdout: "2\n", stderr: "", code: 0 };
+      }
+      return baseExec2(file, args, options);
+    };
+    const missingHist = makeRunCommand({
+      execFile: execFile2,
+      execFileBytes: async () => ({ stdout: Buffer.alloc(0), stderr: "No such file", code: 1 }),
+      env,
+    });
+    await expect(missingHist({ command: ["init"], options: { config: join(dir, "config.json") } })).rejects.toThrow(
+      /00000002\.history/,
+    );
+    expect(emptyBuckets["acme-offsite"]!.size).toBe(0);
+  });
+
   it("wires verify (shallow and --deep) with reader credentials only", async () => {
     const keys = generateKeyPair();
     const encConfig = { ...config, encryption: { mode: "sbenc1" as const, publicKey: keys.publicKey } };

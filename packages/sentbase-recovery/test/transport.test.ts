@@ -386,4 +386,27 @@ describe("ExecTransport cat", () => {
       `${base.spool}/000000010000000000000001`,
     ]);
   });
+
+  it("reads pg_wal/<8-hex>.history through a constrained privileged catHistory", async () => {
+    const raw = Buffer.from("1\t0/3000000\tno recovery target specified\n");
+    const { calls, execFileBytes } = bytesRecorder({ stdout: raw });
+    const transport = new ExecTransport({
+      execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
+      execFileBytes,
+      source,
+    });
+    expect(await transport.catHistory(2)).toEqual(raw);
+    expect(calls[0]!.args).toEqual([
+      "exec",
+      "-i",
+      "-u",
+      "postgres",
+      "--",
+      "pg-primary",
+      "cat",
+      `${base.pgdata}/pg_wal/00000002.history`,
+    ]);
+    await expect(transport.catHistory(1)).rejects.toThrow(/invalid timeline/);
+    await expect(transport.catHistory(2, 4)).rejects.toThrow(/above the 4 cap/);
+  });
 });

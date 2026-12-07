@@ -126,6 +126,10 @@ describe("stageWal", () => {
     const walPrefix = `${prefix}wal/00000002/`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("hist"),
+      ),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
       [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
@@ -147,6 +151,10 @@ describe("stageWal", () => {
     const walPrefix = `${prefix}wal/00000002/`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("1\t0/3000000\tno recovery target specified\n"),
+      ),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
@@ -172,7 +180,13 @@ describe("stageWal", () => {
     const foreign = `${prefix}wal/00000001/000000010000000000000001.zst.sbenc`;
     await expect(
       stageWal({
-        source: sourceOf({ [foreign]: sealed(foreign, Buffer.alloc(16)) }),
+        source: sourceOf({
+          [`${prefix}wal/00000002/00000002.history.zst.sbenc`]: sealed(
+            `${prefix}wal/00000002/00000002.history.zst.sbenc`,
+            Buffer.from("hist"),
+          ),
+          [foreign]: sealed(foreign, Buffer.alloc(16)),
+        }),
         prefix,
         record,
         targetTime: null,
@@ -188,6 +202,10 @@ describe("stageWal", () => {
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const nested = `${walPrefix}sub/000000020000000000000009.zst.sbenc`;
     const objects: Record<string, Buffer> = {
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("hist"),
+      ),
       [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
       [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
       [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
@@ -206,11 +224,99 @@ describe("stageWal", () => {
     expect(staged.segments.map((s) => s.name)).not.toContain("sub/000000020000000000000009");
   });
 
+  it("throws for a timeline > 1 base when the history object is absent", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
+      [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+    };
+    await expect(
+      stageWal({
+        source: sourceOf(objects),
+        prefix,
+        record,
+        targetTime: null,
+        latest: true,
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/00000002\.history/);
+  });
+
+  it("refuses a gap after stopSeg (stopSeg + 1 missing while stopSeg + 2 exists) before fetching bodies", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("hist"),
+      ),
+      [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
+      [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+      // index 4 (stopSeg + 1) is missing, index 5 (stopSeg + 2) exists!
+      [segment(5)]: sealed(segment(5), Buffer.alloc(16)),
+    };
+    let fetchedSegments = 0;
+    const baseSource = sourceOf(objects);
+    const trackingSource = {
+      ls: baseSource.ls,
+      get: async (key: string) => {
+        if (!key.endsWith(".history.zst.sbenc")) fetchedSegments++;
+        return baseSource.get(key);
+      },
+    };
+    await expect(
+      stageWal({
+        source: trackingSource,
+        prefix,
+        record,
+        targetTime: null,
+        latest: true,
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/index 4/);
+    expect(fetchedSegments).toBe(0);
+  });
+
+  it("refuses a decrypted WAL segment whose length does not equal walSegmentSize", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("hist"),
+      ),
+      [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
+      [segment(1)]: sealed(segment(1), Buffer.alloc(12)), // wrong length!
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+    };
+    await expect(
+      stageWal({
+        source: sourceOf(objects),
+        prefix,
+        record,
+        targetTime: null,
+        latest: true,
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/walSegmentSize/);
+  });
+
   it("skips the history file for timeline 1", async () => {
+    const walPrefix = `${prefix}wal/00000001/`;
+    const seg0 = `${walPrefix}000000010000000000000000.zst.sbenc`;
     const staged = await stageWal({
-      source: sourceOf({}),
+      source: sourceOf({ [seg0]: sealed(seg0, Buffer.alloc(16)) }),
       prefix,
-      record: { ...record, timeline: 1, startSeg: "1", stopSeg: "0" },
+      record: { ...record, timeline: 1, startSeg: "0", stopSeg: "0" },
       targetTime: null,
       latest: true,
       privateKeys: [keys.privateKey],

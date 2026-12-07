@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { heartbeatKey, probeKey } from "./archive.js";
+import { heartbeatKey, probeKey, sealObject } from "./archive.js";
 import { parseRecord } from "./backup.js";
 import {
   isInside,
@@ -32,12 +32,15 @@ import { planPrune, pruneCandidates, type PruneRecordEntry } from "./prune.js";
 import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
 import { renderAll } from "./render.js";
 import { planReplicate } from "./replicate.js";
+import { historyFileFor } from "./restore.js";
 import { S3Client, type ListEntryS3 } from "./s3.js";
+import { encrypt } from "./sbenc.js";
 import { ExecTransport } from "./transport.js";
 import {
   fenceKey,
   objectPrefix,
   verifyTarget,
+  walKey,
   worstLevel,
   type BaseBackupRecord,
   type BasePrefix,
@@ -219,12 +222,59 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       const existing = (await client.ls(fenceDir)).map((entry) => entry.key);
       assertFenceEmpty(existing);
     }
+    let uploadedHistoryKey: string | null = null;
+    const historyName = historyFileFor(live.timeline);
+    if (historyName !== null) {
+      const historyObjectKey = walKey(prefix, historyName);
+      let historyBytes: Buffer | null = null;
+      let readError: unknown = null;
+      try {
+        historyBytes = await transport.catHistory(live.timeline);
+      } catch (error) {
+        readError = error;
+      }
+      if (historyBytes !== null) {
+        const publicKey =
+          config.encryption.mode === "sbenc1" ? (config.encryption.publicKey ?? null) : null;
+        const sealed = sealObject({
+          plaintext: historyBytes,
+          objectKey: historyObjectKey,
+          publicKey,
+          encrypt: (plaintext, objectKey) => encrypt({ plaintext, objectKey, publicKey: publicKey! }),
+        });
+        for (const { target, client } of writers) {
+          const existing = (await client.ls(historyObjectKey)).find((e) => e.key === historyObjectKey);
+          if (existing && existing.size !== sealed.ciphertextBytes) {
+            throw new Error(
+              `target ${target.name}: ${historyObjectKey} exists with ${existing.size} bytes, expected ${sealed.ciphertextBytes}`,
+            );
+          }
+          if (!existing) {
+            await client.put(historyObjectKey, sealed.sealed);
+          }
+        }
+        uploadedHistoryKey = historyObjectKey;
+      } else {
+        // Primary history read failed: proceed only if every target already holds a non-empty history object.
+        for (const { target, client } of writers) {
+          const existing = (await client.ls(historyObjectKey)).find((e) => e.key === historyObjectKey);
+          if (!existing || existing.size <= 0) {
+            const detail = readError instanceof Error ? readError.message : String(readError);
+            throw new Error(
+              `timeline ${live.timeline} requires ${historyName}: could not read pg_wal/${historyName} (${detail}) and target ${target.name} does not hold ${historyObjectKey}`,
+            );
+          }
+        }
+        uploadedHistoryKey = historyObjectKey;
+      }
+    }
     const body = Buffer.from(`${live.systemIdentifier}-${live.timeline}\n`, "utf8");
     for (const { client } of writers) {
       await client.put(entryKey, body);
     }
     return json({
       fence: entryKey,
+      history: uploadedHistoryKey,
       systemIdentifier: live.systemIdentifier,
       timeline: live.timeline,
       targets: config.targets.map((target) => target.name),

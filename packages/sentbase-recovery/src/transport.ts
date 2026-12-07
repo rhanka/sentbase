@@ -164,6 +164,33 @@ export class ExecTransport {
     return result.stdout;
   }
 
+  /**
+   * Constrained privileged read for a direct `pg_wal/<8-hex>.history` file (design §3.6). The name is
+   * formatted strictly from a validated 32-bit timeline integer and capped at 1 MiB.
+   */
+  async catHistory(timeline: number, cap = 1024 * 1024): Promise<Buffer> {
+    if (!Number.isInteger(timeline) || timeline < 2 || timeline > 0xffff_ffff) {
+      throw new Error(`refusing to read history for invalid timeline ${timeline}`);
+    }
+    if (!Number.isInteger(cap) || cap <= 0 || cap > 1024 * 1024) {
+      throw new Error(`catHistory needs a byte cap in 1..1048576, got ${cap}`);
+    }
+    if (this.prefix === null) {
+      throw new Error("transport has no privilege decision yet: probe the container user first");
+    }
+    const name = `${timeline.toString(16).toUpperCase().padStart(8, "0")}.history`;
+    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const inside = this.reserve([...this.prefix, "cat", `${this.source.pgdata}/pg_wal/${name}`]);
+    const result = await this.execFileBytes(binary, inside, { maxBuffer: cap });
+    if (result.code !== 0) {
+      throw new Error(`cat pg_wal/${name} exited ${result.code}: ${result.stderr.trim()}`);
+    }
+    if (result.stdout.length > cap) {
+      throw new Error(`cat pg_wal/${name} produced ${result.stdout.length} bytes, above the ${cap} cap`);
+    }
+    return result.stdout;
+  }
+
   /** Path-shaped arguments are checked against their declared root before any other rule applies. */
   private assertArgument(argv: readonly string[], index: number): void {
     const arg = argv[index]!;
