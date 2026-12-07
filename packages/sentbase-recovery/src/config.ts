@@ -20,6 +20,7 @@ export interface SourceConfig {
 export interface CredentialEnv {
   accessKey: string;
   secretKey: string;
+  sessionToken?: string;
 }
 
 export interface CredentialsEnv {
@@ -180,7 +181,15 @@ function credentialEnv(errors: string[], path: string, value: unknown): Credenti
       errors.push(`${path}.${field} must be an environment variable name`);
     }
   }
-  return { accessKey, secretKey };
+  let sessionToken: string | undefined;
+  if (value.sessionToken !== undefined) {
+    if (typeof value.sessionToken !== "string" || !ENV_NAME.test(value.sessionToken)) {
+      errors.push(`${path}.sessionToken must be an environment variable name`);
+    } else {
+      sessionToken = value.sessionToken;
+    }
+  }
+  return sessionToken !== undefined ? { accessKey, secretKey, sessionToken } : { accessKey, secretKey };
 }
 
 /**
@@ -375,6 +384,15 @@ export function credentialsFor(
       `target ${target.name}: environment variables ${names.accessKey} and ${names.secretKey} are required for the ${role} role`,
     );
   }
-  const tokenName = (env[`${names.secretKey}_SESSION_TOKEN`] ?? "") || undefined;
-  return { accessKeyId, secretAccessKey, sessionToken: tokenName };
+  let sessionToken: string | undefined;
+  if (names.sessionToken !== undefined) {
+    const value = env[names.sessionToken];
+    if (!value) {
+      throw new Error(
+        `target ${target.name}: environment variable ${names.sessionToken} is required for the ${role} role`,
+      );
+    }
+    sessionToken = value;
+  }
+  return { accessKeyId, secretAccessKey, sessionToken };
 }

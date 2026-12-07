@@ -34,8 +34,10 @@ One JSON file per tenant and cluster. `tenant`, `cluster`, `profile`, `source`, 
   outside `pgdata`; `doctor` refuses otherwise.
 - `targets[]`: one dedicated bucket per target per tenant. Each target declares a `failureDomain`, and at
   least one **required** target must differ from `source.failureDomain`; `doctor` refuses otherwise.
-- `targets[].credentialsEnv`: the names of the three credential variables per target (`writer`, `reader`,
-  `pruner`). A session token, when used, is read from `<secretKey>_SESSION_TOKEN`.
+- `targets[].credentialsEnv`: the names of the three credential roles per target (`writer`, `reader`,
+  `pruner`). Each role declares `accessKey`, `secretKey`, and an optional `sessionToken` environment-variable
+  name (no implicit suffix is read; when `writer.sessionToken` is configured, `config render` mounts key
+  `sessionToken` from the `<cluster>-<target>-writer` Secret).
 - `checks[]`: your own SQL queries, one row each; `restore` runs them after the write probe.
 
 Validate before anything else: `sentbase-recovery config render --config config.json`. It prints the

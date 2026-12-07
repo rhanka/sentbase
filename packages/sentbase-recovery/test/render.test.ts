@@ -141,6 +141,30 @@ describe("RBAC", () => {
     }
   });
 
+  it("mounts the writer sessionToken secretKeyRef when configured", () => {
+    const withSts: RecoveryConfig = {
+      ...config,
+      targets: [
+        {
+          ...config.targets[0]!,
+          credentialsEnv: {
+            ...config.targets[0]!.credentialsEnv,
+            writer: { accessKey: "WRITER_KEY", secretKey: "WRITER_SECRET", sessionToken: "CUSTOM_STS_TOK" },
+          },
+        },
+      ],
+    };
+    const deployEnv = renderDeployment(withSts).spec.template.spec.containers[0]!.env;
+    const cronEnv = renderCronJob(withSts).spec.jobTemplate.spec.template.spec.containers[0]!.env;
+    for (const env of [deployEnv, cronEnv]) {
+      expect(env.map((e) => e.name)).toEqual(["WRITER_KEY", "WRITER_SECRET", "CUSTOM_STS_TOK"]);
+      const tokenEntry = env.find((e) => e.name === "CUSTOM_STS_TOK");
+      expect(tokenEntry?.valueFrom).toEqual({
+        secretKeyRef: { name: "prod-offsite-writer", key: "sessionToken" },
+      });
+    }
+  });
+
   it("renders every object as one text document and applies nothing", () => {
     const text = renderAll(config);
     expect(text).toContain('kind: "ServiceAccount"');

@@ -245,4 +245,40 @@ describe("config validation", () => {
       true,
     );
   });
+
+  it("accepts an explicit optional sessionToken env var name and refuses invalid values", () => {
+    const base = minimalConfig() as Record<string, unknown>;
+    const first = (base.targets as Record<string, unknown>[])[0]!;
+    const creds = first.credentialsEnv as Record<string, Record<string, unknown>>;
+    const withValid = {
+      ...base,
+      targets: [
+        {
+          ...first,
+          credentialsEnv: {
+            ...creds,
+            writer: { ...creds.writer, sessionToken: "CUSTOM_STS_TOKEN" },
+          },
+        },
+      ],
+    };
+    const parsed = parseConfig(withValid);
+    expect(parsed.targets[0]!.credentialsEnv.writer.sessionToken).toBe("CUSTOM_STS_TOKEN");
+
+    const withInvalid = {
+      ...base,
+      targets: [
+        {
+          ...first,
+          credentialsEnv: {
+            ...creds,
+            writer: { ...creds.writer, sessionToken: "not-an-env-var" },
+          },
+        },
+      ],
+    };
+    expect(errorsOf(withInvalid)).toContain(
+      "targets[0].credentialsEnv.writer.sessionToken must be an environment variable name",
+    );
+  });
 });
