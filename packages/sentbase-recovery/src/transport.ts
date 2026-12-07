@@ -1,7 +1,7 @@
 import type { SourceConfig } from "./config.js";
 
-export type { ExecFileImpl, ExecResult } from "./exec.js";
-import type { ExecFileImpl, ExecResult } from "./exec.js";
+export type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
+import type { ExecFileImpl, ExecFileImplBytes, ExecResult } from "./exec.js";
 
 export interface PrivilegeProbe {
   uid: number;
@@ -28,12 +28,20 @@ const OPTION = /^-[A-Za-z] [A-Za-z0-9_=.,:/-]+$/;
 
 export class ExecTransport {
   private readonly execFile: ExecFileImpl;
+  /** Binary channel for `cat`: never decoded, bounded by the caller's cap while it streams. */
+  private readonly execFileBytes: ExecFileImplBytes;
   private readonly source: SourceConfig;
   /** null means "not probed yet": a kubectl exec must be probed once, a docker exec already drops. */
   private prefix: string[] | null;
 
-  constructor(options: { execFile: ExecFileImpl; source: SourceConfig; privilegePrefix?: string[] }) {
+  constructor(options: {
+    execFile: ExecFileImpl;
+    execFileBytes?: ExecFileImplBytes;
+    source: SourceConfig;
+    privilegePrefix?: string[];
+  }) {
     this.execFile = options.execFile;
+    this.execFileBytes = options.execFileBytes ?? (options.execFile as unknown as ExecFileImplBytes);
     this.source = options.source;
     this.prefix =
       options.privilegePrefix ?? (options.source.transport === "docker" ? [] : null);
@@ -95,14 +103,12 @@ export class ExecTransport {
       throw new Error("transport has no privilege decision yet: probe the container user first");
     }
     for (let index = 0; index < argv.length; index++) this.assertArgument(argv, index);
-    const inner = [...this.prefix, ...argv];
     const source = this.source;
+    const inner = [...this.prefix, ...argv];
     if (source.transport === "docker") {
-      return this.execFile(
-        "docker",
-        ["exec", "-i", "-u", "postgres", "--", source.container, ...inner],
-        { input: options.input },
-      );
+      return this.execFile("docker", ["exec", "-i", "-u", "postgres", "--", source.container, ...inner], {
+        input: options.input,
+      });
     }
     return this.execFile(
       "kubectl",
@@ -121,14 +127,37 @@ export class ExecTransport {
     );
   }
 
+  /** Wrap an already validated argv in the container transport for the binary channel. */
+  private reserve(argv: readonly string[]): string[] {
+    const source = this.source;
+    if (source.transport === "docker") {
+      return ["exec", "-i", "-u", "postgres", "--", source.container, ...argv];
+    }
+    return [
+      "exec",
+      "-i",
+      "-n",
+      source.namespace ?? "",
+      source.pod ?? "",
+      "-c",
+      source.container,
+      "--",
+      ...argv,
+    ];
+  }
+
   /** Read a spool file as bytes through the exec, capped so a hostile listing cannot exhaust memory. */
   async cat(name: string, cap: number): Promise<Buffer> {
     if (!SPOOL_NAME.test(name)) throw new Error(`refusing to cat ${name}: not a spool file name`);
-    const result = await this.run(["cat", `${this.source.spool}/${name}`]);
+    if (!Number.isInteger(cap) || cap <= 0) throw new Error(`cat needs a positive byte cap, got ${cap}`);
+    const inside = this.reserve([...this.prefix!, "cat", `${this.source.spool}/${name}`]);
+    const result = await this.execFileBytes("docker", inside, { maxBuffer: cap });
     if (result.code !== 0) throw new Error(`cat ${name} exited ${result.code}: ${result.stderr.trim()}`);
-    const bytes = Buffer.from(result.stdout, "binary");
-    if (bytes.length > cap) throw new Error(`cat ${name} produced ${bytes.length} bytes, above the ${cap} cap`);
-    return bytes;
+    // The child is killed at `cap`, so a bigger buffer means the cap was exceeded, not silently truncated.
+    if (result.stdout.length > cap) {
+      throw new Error(`cat ${name} produced ${result.stdout.length} bytes, above the ${cap} cap`);
+    }
+    return result.stdout;
   }
 
   /** Path-shaped arguments are checked against their declared root before any other rule applies. */

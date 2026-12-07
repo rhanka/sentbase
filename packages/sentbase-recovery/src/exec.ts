@@ -6,10 +6,24 @@ export interface ExecResult {
   code: number;
 }
 
+/** Bytes straight from the child, so binary payloads never pass through a text decoding. */
+export interface ExecBytesResult {
+  stdout: Buffer;
+  stderr: string;
+  code: number;
+}
+
 export type ExecFileImpl = (
   file: string,
   args: readonly string[],
-  options?: { input?: string; env?: NodeJS.ProcessEnv; encoding?: "utf8"; timeoutMs?: number },
+  options?: {
+    input?: string;
+    env?: NodeJS.ProcessEnv;
+    encoding?: "utf8";
+    timeoutMs?: number;
+    /** Bound the child's stdout while it is being read, not after it is buffered. */
+    maxBuffer?: number;
+  },
 ) => Promise<ExecResult>;
 
 /** The production implementation: `execFile` with an explicit argv, never a shell. */
@@ -20,7 +34,7 @@ export const defaultExecFile: ExecFileImpl = (file, args, options = {}) =>
       [...args],
       {
         encoding: "buffer",
-        maxBuffer: 512 * 1024 * 1024,
+        maxBuffer: options.maxBuffer ?? 512 * 1024 * 1024,
         env: options.env ?? process.env,
         // Without a deadline a hung socket stalls the archiver while it holds the advisory lock.
         ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
@@ -42,3 +56,43 @@ export const defaultExecFile: ExecFileImpl = (file, args, options = {}) =>
     if (options.input !== undefined) child.stdin?.end(Buffer.from(options.input, "binary"));
     else child.stdin?.end();
   });
+
+/**
+ * Same spawn, but stdout stays a `Buffer`. A text decoding would turn every non-UTF-8 byte into U+FFFD,
+ * which silently corrupts a compressed segment read back through `cat`.
+ */
+export const defaultExecFileBytes: ExecFileImplBytes = (file, args, options = {}) =>
+  new Promise((resolve, reject) => {
+    const child = execFileCallback(
+      file,
+      [...args],
+      {
+        encoding: "buffer",
+        // `maxBuffer` is the streaming bound: the child is killed once it has written more than this.
+        maxBuffer: options.maxBuffer ?? 512 * 1024 * 1024,
+        env: options.env ?? process.env,
+        ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+      },
+      (error, stdout, stderr) => {
+        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
+        if (error && typeof error.code !== "number") {
+          reject(error);
+          return;
+        }
+        resolve({
+          stdout: Buffer.from(stdout as Buffer),
+          stderr: Buffer.from(stderr as Buffer).toString("utf8"),
+          code,
+        });
+      },
+    );
+    child.stdin?.on("error", () => {});
+    if (options.input !== undefined) child.stdin?.end(Buffer.from(options.input, "binary"));
+    else child.stdin?.end();
+  });
+
+export type ExecFileImplBytes = (
+  file: string,
+  args: readonly string[],
+  options?: { input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; maxBuffer?: number },
+) => Promise<ExecBytesResult>;
