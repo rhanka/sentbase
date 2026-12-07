@@ -26,7 +26,7 @@ function record(overrides: Record<string, unknown> = {}) {
     startTime: "2026-12-06T00:00:00Z",
     stopTime: "2026-12-06T00:05:00Z",
     uncompressedBytes: 24_204_800,
-    parts: [{ name: partName(1), plaintextBytes: 24_204_800, ciphertextBytes: 24_210_000, sha256: "a".repeat(64) }],
+    parts: [{ name: partName(0), plaintextBytes: 24_204_800, ciphertextBytes: 24_210_000, sha256: "a".repeat(64) }],
     kid: "0123456789abcdef",
     toolVersion: "0.1.0",
     ...overrides,
@@ -73,13 +73,53 @@ describe("record from the manifest", () => {
   it("refuses a record whose parts, timestamps or sizes are malformed", () => {
     const good = record();
     const broken = (overrides: Record<string, unknown>) => () => parseRecord(JSON.stringify({ ...good, ...overrides }));
-    expect(broken({ parts: [{ name: "part-00001.zst.sbenc" }] })).toThrow(/parts\[0\]\.plaintextBytes/);
+    expect(broken({ parts: [{ name: "part-00000.zst.sbenc" }] })).toThrow(/parts\[0\]\.plaintextBytes/);
     expect(broken({ parts: [{ ...good.parts[0]!, name: "../../escape" }] })).toThrow(/parts\[0\]\.name/);
     expect(broken({ parts: [{ ...good.parts[0]!, sha256: "not-hex" }] })).toThrow(/parts\[0\]\.sha256/);
     expect(broken({ parts: [{ ...good.parts[0]!, ciphertextBytes: -1 }] })).toThrow(/parts\[0\]\.ciphertextBytes/);
     expect(broken({ startTime: "yesterday" })).toThrow(/startTime/);
     expect(broken({ stopTime: "2026-12-06 00:05:00" })).toThrow(/stopTime/);
     expect(() => parseRecord("[]")).toThrow(/not a JSON object/);
+  });
+
+  it("enforces every backup.json record invariant (segment size, LSNs, timeline, backupId, part sequence and sums)", () => {
+    const good = record();
+    const broken = (overrides: Record<string, unknown>) => () => parseRecord(JSON.stringify({ ...good, ...overrides }));
+    // Non-power-of-two or out-of-range walSegmentSize
+    expect(broken({ walSegmentSize: 3 })).toThrow(/walSegmentSize/);
+    expect(broken({ walSegmentSize: 512 * 1024 })).toThrow(/walSegmentSize/);
+    expect(broken({ walSegmentSize: 2 * 1024 ** 3 })).toThrow(/walSegmentSize/);
+    // Invalid LSNs and derived startSeg/stopSeg mismatch
+    expect(broken({ startLsn: "not-an-lsn" })).toThrow(/LSN/i);
+    expect(broken({ stopLsn: "not-an-lsn" })).toThrow(/LSN/i);
+    expect(broken({ startSeg: "2" })).toThrow(/startSeg/);
+    expect(broken({ stopSeg: "4" })).toThrow(/stopSeg/);
+    // startSeg > stopSeg (e.g. startLsn > stopLsn)
+    expect(broken({ startLsn: "0/4000028", stopLsn: "0/3000100", startSeg: "4", stopSeg: "3" })).toThrow(/startSeg|LSN/i);
+    // Timeline out of 32-bit range
+    expect(broken({ timeline: 0x1_0000_0000 })).toThrow(/timeline/);
+    // backupId does not match generated pattern
+    expect(broken({ backupId: "not-a-backup-id" })).toThrow(/backupId/);
+    // Non-sequential or duplicate part names
+    expect(broken({ parts: [{ ...good.parts[0]!, name: "part-00001.zst.sbenc" }] })).toThrow(/parts\[0\]\.name/);
+    expect(
+      broken({
+        uncompressedBytes: 20,
+        parts: [
+          { ...good.parts[0]!, name: "part-00000.zst.sbenc", plaintextBytes: 10 },
+          { ...good.parts[0]!, name: "part-00000.zst.sbenc", plaintextBytes: 10 },
+        ],
+      }),
+    ).toThrow(/parts\[1\]\.name/);
+    // Part plaintextBytes > PART_BYTES (64 MiB)
+    expect(
+      broken({
+        uncompressedBytes: 64 * 1024 * 1024 + 1,
+        parts: [{ ...good.parts[0]!, plaintextBytes: 64 * 1024 * 1024 + 1 }],
+      }),
+    ).toThrow(/PART_BYTES|exceeds/);
+    // Plaintext sum !== uncompressedBytes
+    expect(broken({ uncompressedBytes: good.uncompressedBytes + 1 })).toThrow(/uncompressedBytes/);
   });
 });
 
