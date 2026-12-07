@@ -307,7 +307,7 @@ describe("ExecTransport cat", () => {
 
   function bytesRecorder(result: { stdout?: Buffer; stderr?: string; code?: number }) {
     const calls: { file: string; args: string[]; maxBuffer?: number }[] = [];
-    const execFileBytes: ExecFileBytesImpl = async (file, args, options) => {
+    const execFileBytes: ExecFileImplBytes = async (file, args, options) => {
       calls.push({ file, args: [...args], maxBuffer: options?.maxBuffer });
       return { stdout: result.stdout ?? Buffer.alloc(0), stderr: result.stderr ?? "", code: result.code ?? 0 };
     };
