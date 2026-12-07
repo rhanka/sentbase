@@ -1,0 +1,140 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:9486261b5a13f63ca6904b36721527ac8f19df53d300560138d69ae9b4c203de",
+      "sha256:621c35e751a51a9a9dc3e80aa0b7fe8be2a93402ea6ccd307d30852cd7776cda",
+      "sha256:763a77745f27b86cf26b97887b6842d83720e63b1c48848c0ba9ee54e351d63a",
+      "sha256:f0d0eff4c2312a7bd6e21797bdfea5eb35f60e76b555ce2b22794424af2cad36",
+      "sha256:275a30dd8ce958b21daa9ad962c6fbc09f98306ee2f486b65c9075dc257b1412",
+      "sha256:4d049f83d9cf21d1f5cc0e11deaf36df02790d0e60c1a3829538fb4b61685368",
+      "sha256:af5aa97ebe6ce1604747ec1e21af7136ded391bcabe4acef882e718a87c86bcc",
+      "sha256:6f1cdceb6a3146f0ccb986521156bef8a422cdbb0863396f7f751f575ba308f4",
+      "sha256:bd3cdfae1d3fdd83a2231d608969b38b82349777c2fff9a7c12d54f8ac5c9b38",
+      "sha256:4cde6b0bb6f50a5f255eef7b2a42162c661cf776b803225dcac9a659e396bb6b",
+      "sha256:ad51d0769d16ba578106a177987dfe3d2e02c1668c852b795b2f6b024068242a",
+      "sha256:187cfc6d1e3e8a40a5e64653bcd3239c140807dcf1c09e48021178705a5a6139",
+      "sha256:0762a1f6557d1e88a761ab05aa7f65a10dc0e559913ea13befb873d907e1a396",
+      "sha256:b67067caa5c24fc2037c551b201936a19db97b28e6a73d7bc1a142a71518dd99",
+      "sha256:577f9c517203ae269d24c7e733351f611cec1e192e6508f75f275b0435a8ef3c",
+      "sha256:23576ff02168f2407bf2e743515b68ccb9b55741add53df2d396959e4c179f56"
+    ],
+    "env": {
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"
+    },
+    "labels": {
+      "org.opencontainers.image.source": "https://github.com/cert-manager/cert-manager"
+    }
+  },
+  "fileBytes": 18115232,
+  "inventoryBinaries": {
+    "pg_dump": [],
+    "pg_restore": []
+  },
+  "osRelease": {
+    "id": "debian",
+    "versionId": "13"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "verbatim"
+      ],
+      "name": "base-files",
+      "origin": "dpkg",
+      "version": "13.8+deb13u7"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2+",
+        "MPL-2.0"
+      ],
+      "name": "ca-certificates",
+      "origin": "dpkg",
+      "version": "20250419+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "ad-hoc"
+      ],
+      "name": "media-types",
+      "origin": "dpkg",
+      "version": "13.0.0"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "GPL-2"
+      ],
+      "name": "netbase",
+      "origin": "dpkg",
+      "version": "6.5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "public-domain"
+      ],
+      "name": "tzdata",
+      "origin": "dpkg",
+      "version": "2026c-0+deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "public-domain"
+      ],
+      "name": "tzdata-legacy",
+      "origin": "dpkg",
+      "version": "2026c-0+deb13u1"
+    }
+  ],
+  "pinnedDigest": "sha256:5d9c98380d108c34fba252ce675857a9b63e00271ecb64ecfa7f58626723dac0",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:5d9c98380d108c34fba252ce675857a9b63e00271ecb64ecfa7f58626723dac0",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [],
+  "unpackagedExecutables": [
+    "/app/cmd/acmesolver/acmesolver",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/update-motd.d/10-uname",
+    "/usr/lib/os-release",
+    "/usr/share/doc/ca-certificates/copyright"
+  ],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}
