@@ -144,4 +144,61 @@ describe("cargo sbom", () => {
     expect(npmComponents(LOCK, OVERLAY)).toHaveLength(6);
     expect(npmComponents(LOCK, OVERLAY).filter((component) => component.scope === "toolchain")).toHaveLength(1);
   });
+
+  it("decodes SRI prefixes (sha512, sha256, sha1, multi-token) to CycloneDX lowercase hex hashes", () => {
+    const b64 = (hex: string) => Buffer.from(hex, "hex").toString("base64");
+    const h512 = "ab".repeat(64);
+    const h256 = "cd".repeat(32);
+    const h1 = "ef".repeat(20);
+    const bom = JSON.parse(
+      renderSbom(
+        [
+          { name: "a", version: "1.0.0", purl: "pkg:npm/a@1.0.0", expression: "MIT", scope: "release", integrity: `sha512-${b64(h512)}` },
+          { name: "b", version: "1.0.0", purl: "pkg:npm/b@1.0.0", expression: "MIT", scope: "release", integrity: `sha256-${b64(h256)} sha512-${b64(h512)}` },
+          { name: "c", version: "1.0.0", purl: "pkg:npm/c@1.0.0", expression: "MIT", scope: "release", integrity: `sha1-${b64(h1)}` },
+        ],
+        { generator: "npm", inputSha256: "a".repeat(64) },
+      ),
+    ) as { components: { name: string; hashes: { alg: string; content: string }[] }[] };
+    const byName = new Map(bom.components.map((c) => [c.name, c.hashes]));
+    expect(byName.get("a")).toEqual([{ alg: "SHA-512", content: h512 }]);
+    expect(byName.get("b")).toEqual([{ alg: "SHA-256", content: h256 }]);
+    expect(byName.get("c")).toEqual([{ alg: "SHA-1", content: h1 }]);
+  });
+
+  it("ignores non-string and blank npm license fields", () => {
+    const weird = lockfile({
+      "node_modules/obj-lic": { version: "1.0.0", license: { type: "MIT" }, integrity: "sha512-AA==" },
+      "node_modules/blank-lic": { version: "1.0.0", license: "   ", integrity: "sha512-AA==" },
+    });
+    const byName = new Map(npmComponents(weird, {}).map((c) => [c.name, c]));
+    expect(byName.get("obj-lic")?.expression).toBeNull();
+    expect(byName.get("blank-lic")?.expression).toBeNull();
+  });
+
+  it("defaults missing or empty cargo dep_kinds to release fail-closed", () => {
+    const assignment = cargoScopeAssignment({
+      packages: [
+        { id: "app 0.1.0", name: "app", version: "0.1.0", license: "MIT" },
+        { id: "missing-kinds 1.0.0", name: "missing-kinds", version: "1.0.0", license: "MIT" },
+        { id: "empty-kinds 1.0.0", name: "empty-kinds", version: "1.0.0", license: "MIT" },
+      ],
+      resolve: {
+        nodes: [
+          {
+            id: "app 0.1.0",
+            deps: [
+              { name: "missing-kinds", pkg: "missing-kinds 1.0.0" },
+              { name: "empty-kinds", pkg: "empty-kinds 1.0.0", dep_kinds: [] },
+            ],
+          },
+          { id: "missing-kinds 1.0.0", deps: [] },
+          { id: "empty-kinds 1.0.0", deps: [] },
+        ],
+      },
+      workspace_members: ["app 0.1.0"],
+    });
+    expect(assignment.get("missing-kinds 1.0.0")).toBe("release");
+    expect(assignment.get("empty-kinds 1.0.0")).toBe("release");
+  });
 });
