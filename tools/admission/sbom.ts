@@ -188,9 +188,11 @@ export function cargoComponents(metadata: CargoMetadata): Component[] {
 
 export function cargoInputSha256(root = ROOT): string {
   const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+  const rootManifestPath = join(root, "Cargo.toml");
+  const rootManifest = existsSync(rootManifestPath) ? [readFileSync(rootManifestPath, "utf8")] : [];
   // Every workspace manifest is an input: promoting a dev-dependency to a dependency leaves
   // Cargo.lock unchanged, so only the manifests can show it.
-  return sha256([lock, ...cargoManifests(join(root, "crates"))].join("\n"));
+  return sha256([lock, ...rootManifest, ...cargoManifests(join(root, "crates"))].join("\n"));
 }
 
 /** Every `Cargo.toml` under a directory, sorted so the hash does not depend on the walk order. */
