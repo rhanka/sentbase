@@ -48,8 +48,18 @@ function sealed(objectKey: string, plaintext: Buffer): Buffer {
 }
 
 describe("loadBase", () => {
-  const clear = serializeRecord(record);
-  const jsonKey = `${prefix}base/${record.backupId}/backup.json`;
+  const validRecord: BaseBackupRecord = {
+    ...record,
+    walSegmentSize: 16 * 1024 ** 2,
+    startLsn: "0/1000028",
+    stopLsn: "0/1000100",
+    startSeg: "1",
+    stopSeg: "1",
+    uncompressedBytes: 4,
+    parts: [{ name: "part-00000.zst.sbenc", plaintextBytes: 4, ciphertextBytes: 0, sha256: "0".repeat(64) }],
+  };
+  const clear = serializeRecord(validRecord);
+  const jsonKey = `${prefix}base/${validRecord.backupId}/backup.json`;
   const sealedKey = `${jsonKey}.sbenc`;
 
   it("accepts a base whose authenticated copy equals the cleartext one", async () => {
@@ -57,25 +67,25 @@ describe("loadBase", () => {
     const loaded = await loadBase({
       source,
       prefix,
-      backupId: record.backupId,
+      backupId: validRecord.backupId,
       privateKeys: [keys.privateKey],
       mode: "sbenc1",
     });
-    expect(loaded.backupId).toBe(record.backupId);
+    expect(loaded.backupId).toBe(validRecord.backupId);
   });
 
   it("refuses when the two copies differ", async () => {
-    const other = serializeRecord({ ...record, walSegmentSize: 32 });
+    const other = serializeRecord({ ...validRecord, walSegmentSize: 32 * 1024 ** 2 });
     const source = sourceOf({ [jsonKey]: clear, [sealedKey]: sealed(sealedKey, other) });
     await expect(
-      loadBase({ source, prefix, backupId: record.backupId, privateKeys: [keys.privateKey], mode: "sbenc1" }),
+      loadBase({ source, prefix, backupId: validRecord.backupId, privateKeys: [keys.privateKey], mode: "sbenc1" }),
     ).rejects.toThrow(RestoreError);
   });
 
   it("refuses without a key, before trusting anything", async () => {
     const source = sourceOf({ [jsonKey]: clear, [sealedKey]: sealed(sealedKey, clear) });
     await expect(
-      loadBase({ source, prefix, backupId: record.backupId, privateKeys: [], mode: "sbenc1" }),
+      loadBase({ source, prefix, backupId: validRecord.backupId, privateKeys: [], mode: "sbenc1" }),
     ).rejects.toThrow(/no private key/);
   });
 
