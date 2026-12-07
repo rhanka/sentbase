@@ -779,6 +779,58 @@ describe("live restore end-to-end", () => {
     expect(checked).toEqual({ pass: true, findings: [] });
   });
 
+  it("widens and retries once when the first window stops short of the target (S3)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    // Post-outage drain skew: both segments land after T, so the zero-slack window
+    // stages only the first segment and the retry must stage the second.
+    bucket.get("acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc")!.lastModified =
+      "2026-12-07T10:10:00Z";
+    bucket.get("acme/prod/v1/wal/00000001/000000010000000000000002.zst.sbenc")!.lastModified =
+      "2026-12-07T10:11:00Z";
+    const h = makeTargetHarness(bucket, { shortOfTargetFirst: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:05:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      walWindowSlackMs: 0,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.widenedRetry).toBe(true);
+    expect(h.pgCtlStarts).toBe(2);
+    expect(res.receipt!.targetReached).toBe("instant");
+    expect(res.receipt!.targetTime).toBe("2026-12-07T10:05:00Z");
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
   it("continues into pause/promotion when pg_ctl -w times out but the postmaster is up (P0-2)", async () => {
     const keys = generateKeyPair();
     const config = makeConfig(keys.publicKey);
