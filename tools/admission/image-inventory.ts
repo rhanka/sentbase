@@ -89,24 +89,32 @@ function resolvePath(index: Record<string, IndexEntry>, path: string): string | 
     const entry = index[current];
     if (!entry) return null;
     if (entry.type === "file") return current;
+    if (entry.linkname.includes("\0")) return null;
     if (entry.type === "hardlink") {
-      current = entry.linkname.startsWith("/")
-        ? posix.normalize(entry.linkname)
-        : posix.normalize(posix.join(posix.dirname(current), entry.linkname));
+      // A tar hardlink names its target from the archive root, with or without a leading slash.
+      current = posix.normalize(`/${entry.linkname.replace(/^\/+/, "")}`);
       continue;
     }
     if (entry.type === "symlink") {
-      const joined = entry.linkname.startsWith("/")
-        ? posix.normalize(entry.linkname)
-        : posix.normalize(posix.join(posix.dirname(current), entry.linkname));
-      if (!joined.startsWith("/") || joined.includes("\0")) return null;
-      if (joined === "/.." || joined.startsWith("/../")) return null;
+      const joined = linkTarget(current, entry.linkname);
+      if (joined === null) return null;
       current = joined;
       continue;
     }
     return null;
   }
   return null;
+}
+
+/**
+ * Absolute image path a link points at, or null when it leaves the image root. `posix.normalize`
+ * clamps `..` above the root instead of reporting it, so the escape is detected on the relative
+ * path before the leading slash is added.
+ */
+function linkTarget(current: string, linkname: string): string | null {
+  if (linkname.startsWith("/")) return posix.normalize(linkname);
+  const joined = posix.normalize(posix.join(posix.dirname(current).slice(1), linkname));
+  return joined === ".." || joined.startsWith("../") ? null : `/${joined.replace(/^\.\/?/, "")}`;
 }
 
 function parseOsRelease(text: string): { id: string | null; versionId: string | null } {
@@ -193,6 +201,10 @@ const DPKG_STATUS = "/var/lib/dpkg/status";
 const DPKG_STATUS_D = /^\/var\/lib\/dpkg\/status\.d\/([^/]+)$/;
 const APK_DATABASES = ["/lib/apk/db/installed", "/usr/lib/apk/db/installed"];
 const COPYRIGHT = /^\/usr\/share\/doc\/([^/]+)\/copyright$/;
+// The licence texts a copyright may be, or point at.
+const LICENCE_FILES = /^(?:\/usr\/share\/common-licenses\/[^/]+|\/usr\/share\/licenses\/.+)$/;
+// Directories a required or inventory binary can live in.
+const BINARY_DIR = /^\/(?:usr\/)?(?:local\/)?s?bin\//;
 
 /**
  * Reads a flattened image export once and returns the facts of §3.3.
@@ -239,11 +251,15 @@ export async function buildImageInventory(
           APK_DATABASES.includes(entry.path) ||
           DPKG_STATUS_D.test(entry.path) ||
           /^\/var\/lib\/dpkg\/info\/postgresql-.*\.list$/.test(entry.path) ||
-          COPYRIGHT.test(entry.path));
+          COPYRIGHT.test(entry.path) ||
+          LICENCE_FILES.test(entry.path));
       const needsHead = isRegular && (entry.mode & 0o111) !== 0 && entry.size > 0;
-      // Every regular file that could stand for a required or inventory binary is hashed.
+      // Every regular executable file under a binary directory is hashed: a required path may be a
+      // link to a differently named target, and an empty hash would silently pass every later check.
       const name = posix.basename(entry.path);
-      const needsHash = isRegular && (wantedNames.has(name) || entry.path === serverDeclared);
+      const executable = (entry.mode & 0o111) !== 0 && entry.size > 0;
+      const needsHash =
+        isRegular && (wantedNames.has(name) || entry.path === serverDeclared || (executable && BINARY_DIR.test(entry.path)));
       return { head: needsHead, buffer: wantsBuffer, hash: needsHash };
     },
     data(chunk: { kind: "head" | "buffer" | "hash"; bytes?: Buffer; text?: string; hex?: string }) {
@@ -309,11 +325,18 @@ export async function buildImageInventory(
 
   // Python evidence: each category is kept separately so the report says why.
   const python = { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] } as Inventory["python"];
-  for (const [path, entry] of Object.entries(index)) {
+  for (const path of Object.keys(index)) {
     const name = posix.basename(path);
-    const executable = entry.type === "file" && (parseInt(entry.mode, 8) & 0o111) !== 0;
-    if (executable && PYTHON_INTERPRETER.test(name)) python.interpreters.push(path);
-    if (entry.type === "file" && LIBPYTHON.test(name)) python.libraries.push(path);
+    // Interpreters and shared libraries may be links (Alpine links `python3`, Debian links
+    // `/usr/libexec/platform-python`): resolve first, then read the mode of the real file.
+    const target = resolvePath(index, path);
+    const resolvedName = target === null ? name : posix.basename(target);
+    const executable =
+      target !== null && (parseInt(index[target]!.mode, 8) & 0o111) !== 0 && index[target]!.size > 0;
+    if (executable && (PYTHON_INTERPRETER.test(name) || PYTHON_INTERPRETER.test(resolvedName))) {
+      python.interpreters.push(target!);
+    }
+    if (target !== null && (LIBPYTHON.test(name) || LIBPYTHON.test(resolvedName))) python.libraries.push(target);
     if (PYTHON_MARKER.test(path)) python.markers.push(path);
   }
   for (const pkg of dpkgPackages) if (PYTHON_PACKAGE.test(pkg.name)) python.packages.push(`dpkg:${pkg.name}`);
@@ -370,8 +393,10 @@ function packageFacts(
         ? posix.normalize(dirEntry.linkname.startsWith("/") ? dirEntry.linkname : posix.join("/usr/share/doc", dirEntry.linkname))
         : docDir;
     const copyrightPath = `${resolvedDir}/copyright`;
+    // A copyright may itself be a symlink (Debian points some packages at a licence text), so the
+    // body is read from the resolved file, falling back to the link path.
     const target = resolvePath(index, copyrightPath) ?? (bodies.has(copyrightPath) ? copyrightPath : null);
-    const body = target ? bodies.get(target) : undefined;
+    const body = (target ? bodies.get(target) : undefined) ?? bodies.get(copyrightPath);
     if (!body) {
       facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: [], licenceSource: "none", families: [] });
     } else if (isDep5(body)) {
@@ -411,6 +436,20 @@ function packageFacts(
   return facts.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
+/**
+ * The shells of the image, resolved through their links: `/bin/sh -> busybox` is the Alpine case and
+ * a hardlinked `dash` the Debian one, so a link that resolves to a real shell counts.
+ */
+function shells(index: Record<string, IndexEntry>): string[] {
+  const found = new Set<string>();
+  for (const path of Object.keys(index)) {
+    if (!/^(sh|ash|bash|dash|zsh|ksh)$/.test(posix.basename(path))) continue;
+    const target = resolvePath(index, path);
+    if (target !== null) found.add(target);
+  }
+  return [...found].sort();
+}
+
 export interface EvidenceInput {
   pinnedDigest: string;
   platformManifestDigest: string;
@@ -434,9 +473,7 @@ export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
     barman: [] as string[],
     barmanCloud: [] as string[],
     walG: [] as string[],
-    shell: Object.keys(inventory.index)
-      .filter((path) => inventory.index[path]!.type === "file" && /^(sh|ash|bash|dash|zsh|ksh)$/.test(posix.basename(path)))
-      .sort(),
+    shell: shells(inventory.index),
     binaries: inventory.binaries,
     inventoryBinaries: inventory.inventoryBinaries,
     postgres: inventory.postgres,
