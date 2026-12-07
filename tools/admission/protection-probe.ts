@@ -58,6 +58,19 @@ function sha256Hex(value: Buffer | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/** RFC 3986 URI encoding required by AWS SigV4 (encodes `[!'()*]` in addition to `encodeURIComponent`). */
+function rfc3986Encode(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function encodeCanonicalPath(path: string): string {
+  const raw = path === "" ? "/" : path;
+  return raw
+    .split("/")
+    .map((segment) => rfc3986Encode(segment))
+    .join("/");
+}
+
 interface SignatureInput {
   method: string;
   endpoint: string;
@@ -90,8 +103,9 @@ export function sign(input: SignatureInput): Record<string, string> {
   // Canonical query: sorted, RFC 3986 encoded, no raw values leak into the receipt.
   const canonicalQuery = Object.keys(input.query)
     .sort()
-    .map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(input.query[key]!)}`)
+    .map((key) => `${rfc3986Encode(key)}=${rfc3986Encode(input.query[key]!)}`)
     .join("&");
+  const canonicalPath = encodeCanonicalPath(input.path);
   const canonicalHeaders = Object.keys(headers)
     .map((key) => key.toLowerCase())
     .sort()
@@ -103,7 +117,7 @@ export function sign(input: SignatureInput): Record<string, string> {
     .join(";");
   const canonicalRequest = [
     input.method,
-    input.path === "" ? "/" : input.path,
+    canonicalPath,
     canonicalQuery,
     canonicalHeaders,
     signedHeaders,
@@ -231,6 +245,10 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   const refusal = refuseOut(options.out);
   if (refusal) return { exitCode: 3, receipt: empty, out: options.out, error: refusal };
 
+  if (options.role !== "writer" && options.role !== "admin") {
+    return { exitCode: 3, receipt: empty, out: options.out, error: `role-invalid:${String(options.role)}` };
+  }
+
   const resolved = resolveEndpoint(options.providers, {
     provider: options.provider,
     region: options.region,
@@ -260,9 +278,12 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   ): Promise<{ response: Response; step: Step }> => {
     const headers = sign({ method, endpoint: base, path, query, headers: extra, body, region, accessKeyId, secretAccessKey, sessionToken, now });
     const url = new URL(base);
-    url.pathname = path;
-    url.search = "";
-    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    url.pathname = encodeCanonicalPath(path);
+    const encodedQuery = Object.keys(query)
+      .sort()
+      .map((key) => `${rfc3986Encode(key)}=${rfc3986Encode(query[key]!)}`)
+      .join("&");
+    url.search = encodedQuery ? `?${encodedQuery}` : "";
     const response = await fetch(url, {
       method,
       headers,
@@ -380,7 +401,9 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
       });
     }
 
-    receipt.r4 = readable && deleteDenied ? "pass" : readable ? "fail" : "unverified";
+    // Any writer key that can delete an earlier version fails R4 immediately, even if it could not
+    // read that version first.
+    receipt.r4 = firstVersion && !deleteDenied ? "fail" : readable && deleteDenied ? "pass" : "unverified";
 
     // 6. Cleanup: delete what this role may delete; list what is left.
     for (const [key, version] of [
@@ -402,13 +425,20 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   }
 
   const integrityFailed = receipt.steps.some((step) => step.integrity === "mismatch");
+  const writeStepFailed = receipt.steps.some(
+    (step) =>
+      (step.method === "PUT" || step.method === "HEAD" || step.method === "GET") &&
+      (step.status === null || step.status >= 300),
+  );
   const requireSse = options.env.REQUIRE_SSE === "1";
-  const exitCode =
-    integrityFailed || !versioningEnabled || receipt.r4 === "fail" || (requireSse && !receipt.sseObserved) ? 1 : 0;
   if (receipt.writePhase === "skipped-retention-guard") {
     writeReceipt(options.out, receipt);
     return { exitCode: 0, receipt, out: options.out };
   }
+  const exitCode =
+    integrityFailed || !versioningEnabled || receipt.r4 !== "pass" || writeStepFailed || (requireSse && !receipt.sseObserved)
+      ? 1
+      : 0;
   writeReceipt(options.out, receipt);
   return { exitCode, receipt, out: options.out };
 }
@@ -435,13 +465,18 @@ function main(): number {
       return 3;
     }
   }
+  const role = process.env.ROLE;
+  if (role !== "writer" && role !== "admin") {
+    process.stderr.write(`protection-probe: ROLE must be writer or admin, got ${String(role)}\n`);
+    return 3;
+  }
   const providers = readJson<ProvidersFile>(join(process.cwd(), "admission/protection/providers.json"));
   void runProbe({
     provider: process.env.PROVIDER!,
     region: process.env.REGION,
     endpoint: process.env.ENDPOINT,
     bucket: process.env.BUCKET!,
-    role: (process.env.ROLE as "writer" | "admin") ?? "writer",
+    role,
     out: process.env.OUT!,
     env,
     providers,
@@ -461,5 +496,6 @@ function main(): number {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main();
+  const code = main();
+  if (code !== 0) process.exitCode = code;
 }

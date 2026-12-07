@@ -170,16 +170,22 @@ check-admission: npm-ci ## Admission: verify the register and its SBOM inputs (c
 test-admission: npm-ci ## Admission: run the register unit tests only (tests/admission)
 	$(TOOLCHAIN_RUN) node_modules/.bin/vitest run tests/admission $(if $(MAXWORKERS),--maxWorkers=$(MAXWORKERS),)
 
-protection-probe: ## Admission: probe a bucket for server-side protection (PROVIDER= REGION= BUCKET= ROLE= OUT=)
+protection-probe: npm-ci ## Admission: probe a bucket for server-side protection (PROVIDER= REGION= BUCKET= ROLE= OUT=)
 	@test -n "$$PROVIDER" -a -n "$$BUCKET" -a -n "$$ROLE" -a -n "$$OUT" || \
 	  { echo 'protection-probe requires PROVIDER, BUCKET, ROLE and OUT' >&2; exit 3; }
 	@case "$$OUT" in /*) ;; *) echo 'OUT must be an absolute path outside the checkout' >&2; exit 3 ;; esac
-	@repo="$$($(GIT) rev-parse --path-format=absolute --git-common-dir)"; \
-	  case "$$OUT" in "$$repo"/*) echo "OUT must be outside $$repo" >&2; exit 3 ;; esac
-	$(DOCKER_RUN) -e PROVIDER -e REGION -e ENDPOINT -e BUCKET -e ROLE -e OUT -e REQUIRE_SSE \
-	  -e ALLOW_RETAINED_WRITE -e SENTBASE_PROBE_ACCESS_KEY_ID -e SENTBASE_PROBE_SECRET_ACCESS_KEY \
-	  -e SENTBASE_PROBE_SESSION_TOKEN -v "$$(dirname "$$OUT"):$$(dirname "$$OUT")" \
-	  $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/protection-probe.ts
+	@out_real="$$(realpath -m "$$OUT")"; \
+	  toplevel="$$($(GIT) rev-parse --show-toplevel)"; \
+	  common_root="$$(dirname "$$($(GIT) rev-parse --path-format=absolute --git-common-dir)")"; \
+	  case "$$out_real" in \
+	    "$$toplevel"|"$$toplevel"/*|"$$common_root"|"$$common_root"/*) \
+	      echo "OUT must be outside $$toplevel and $$common_root" >&2; exit 3 ;; \
+	  esac; \
+	  $(DOCKER_RUN) -e PROVIDER -e REGION -e ENDPOINT -e BUCKET -e ROLE -e OUT="$$out_real" -e REQUIRE_SSE \
+	    -e ALLOW_RETAINED_WRITE -e SENTBASE_COMMIT="$$($(GIT) rev-parse HEAD)" \
+	    -e SENTBASE_PROBE_ACCESS_KEY_ID -e SENTBASE_PROBE_SECRET_ACCESS_KEY \
+	    -e SENTBASE_PROBE_SESSION_TOKEN -v "$$(dirname "$$out_real"):$$(dirname "$$out_real")" \
+	    $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/protection-probe.ts
 
 .PHONY: test-image-receipt
 test-image-receipt: toolchain ## Test image receipts against failed checks, stale SHAs and image substitution
