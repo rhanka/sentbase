@@ -18,6 +18,17 @@ export interface ReplicatePlan {
   conflicts: ReplicateConflict[];
 }
 
+/**
+ * Completion markers go last: `backup.json.sbenc` makes a base look complete to `verify` and to `prune`, so
+ * a replication interrupted after it would publish a base whose parts are missing and let `prune` delete the
+ * older, genuinely complete ones.
+ */
+function copyRank(name: string): number {
+  if (name.endsWith("/backup.json.sbenc")) return 2;
+  if (name.endsWith(".backup.zst.sbenc")) return 1;
+  return 0;
+}
+
 export function planReplicate(input: {
   source: readonly ListEntry[];
   destination: readonly ListEntry[];
@@ -40,5 +51,6 @@ export function planReplicate(input: {
     }
     conflicts.push({ name: entry.name, sourceBytes: entry.bytes, destinationBytes: existing.bytes });
   }
+  copies.sort((a, b) => copyRank(a) - copyRank(b) || (a < b ? -1 : a > b ? 1 : 0));
   return { copies, skips, conflicts };
 }

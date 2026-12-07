@@ -183,4 +183,26 @@ describe("replicate", () => {
     expect(plan.conflicts[0]).toMatchObject({ name: source[0]!.name, sourceBytes: 10, destinationBytes: 11 });
     expect(plan.copies).not.toContain(source[0]!.name);
   });
+
+  it("copies the completion marker last so a partial replication never looks complete", () => {
+    const ordered: ListEntry[] = [
+      { name: "acme/prod/v1/base/a/backup.json.sbenc", bytes: 5, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/base/a/backup.json", bytes: 5, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/base/a/part-00001.zst.sbenc", bytes: 11, lastModified: "2026-12-05T00:00:00Z" },
+      { name: "acme/prod/v1/base/a/part-00000.zst.sbenc", bytes: 10, lastModified: "2026-12-05T00:00:00Z" },
+      {
+        name: "acme/prod/v1/wal/00000001/000000010000000000000001.00000028.backup.zst.sbenc",
+        bytes: 7,
+        lastModified: "2026-12-05T00:00:00Z",
+      },
+    ];
+    const plan = planReplicate({ source: ordered, destination: [], prefix: "acme/prod/v1/" });
+    expect(plan.copies).toEqual([
+      "acme/prod/v1/base/a/backup.json",
+      "acme/prod/v1/base/a/part-00000.zst.sbenc",
+      "acme/prod/v1/base/a/part-00001.zst.sbenc",
+      "acme/prod/v1/wal/00000001/000000010000000000000001.00000028.backup.zst.sbenc",
+      "acme/prod/v1/base/a/backup.json.sbenc",
+    ]);
+  });
 });
