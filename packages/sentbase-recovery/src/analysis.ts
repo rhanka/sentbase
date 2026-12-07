@@ -101,6 +101,8 @@ export interface ContiguityResult {
   missing: bigint[];
   missingTruncated: boolean;
   lastSegment: bigint | null;
+  /** Last segment reachable continuously from `from` without hitting a gap, or null if `from` is missing. */
+  lastContiguous: bigint | null;
   /** Names that parse as segments of another timeline: one timeline per prefix is the fence rule. */
   foreignTimeline: string[];
 }
@@ -126,7 +128,14 @@ export function contiguity(input: ContiguityInput): ContiguityResult {
   let lastSegment: bigint | null = null;
   for (const index of present) if (index >= from && (lastSegment === null || index > lastSegment)) lastSegment = index;
   if (lastSegment === null) {
-    return { complete: false, missing: [], missingTruncated: false, lastSegment: null, foreignTimeline };
+    return {
+      complete: false,
+      missing: [],
+      missingTruncated: false,
+      lastSegment: null,
+      lastContiguous: null,
+      foreignTimeline,
+    };
   }
   const requiredEnd = input.through !== undefined && input.through > from ? input.through : from;
   const targetEnd = lastSegment > requiredEnd ? lastSegment : requiredEnd;
@@ -140,13 +149,48 @@ export function contiguity(input: ContiguityInput): ContiguityResult {
     }
     missing.push(index);
   }
+  const lastContiguous =
+    missing.length === 0 ? lastSegment : missing[0]! > from ? missing[0]! - 1n : null;
   return {
     complete: missing.length === 0,
     missing,
     missingTruncated,
     lastSegment,
+    lastContiguous,
     foreignTimeline,
   };
+}
+
+/** Formats sorted missing segment indices as compact 24-hex names or `start..end` ranges. */
+export function formatMissingRanges(
+  missing: readonly bigint[],
+  timeline: number,
+  walSegmentSize: number,
+): string {
+  if (missing.length === 0) return "";
+  const ranges: string[] = [];
+  let rangeStart = missing[0]!;
+  let rangeEnd = rangeStart;
+  for (let i = 1; i < missing.length; i++) {
+    const current = missing[i]!;
+    if (current === rangeEnd + 1n) {
+      rangeEnd = current;
+      continue;
+    }
+    ranges.push(
+      rangeStart === rangeEnd
+        ? formatSegment(timeline, rangeStart, walSegmentSize)
+        : `${formatSegment(timeline, rangeStart, walSegmentSize)}..${formatSegment(timeline, rangeEnd, walSegmentSize)}`,
+    );
+    rangeStart = current;
+    rangeEnd = current;
+  }
+  ranges.push(
+    rangeStart === rangeEnd
+      ? formatSegment(timeline, rangeStart, walSegmentSize)
+      : `${formatSegment(timeline, rangeStart, walSegmentSize)}..${formatSegment(timeline, rangeEnd, walSegmentSize)}`,
+  );
+  return ranges.join(", ");
 }
 
 export function lastRestorableInstant(
@@ -154,6 +198,6 @@ export function lastRestorableInstant(
   timeline: number,
   walSegmentSize: number,
 ): string | null {
-  if (result.lastSegment === null || !result.complete) return null;
-  return formatSegment(timeline, result.lastSegment, walSegmentSize);
+  if (result.lastContiguous === null) return null;
+  return formatSegment(timeline, result.lastContiguous, walSegmentSize);
 }

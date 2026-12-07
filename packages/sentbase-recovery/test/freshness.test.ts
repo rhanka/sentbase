@@ -226,19 +226,119 @@ describe("report aggregation", () => {
     };
   }
 
-  it("reports a clean target with its last restorable instant", () => {
+  it("reports a clean target with its last contiguous segment and last restorable instant", () => {
     const result = report(listing(), [completeBase("b1", minutesAgo(120))]);
     expect(result.level).toBe(0);
-    expect(result.lastRestorableInstant).toBe(index(3));
+    expect(result.lastContiguousSegment).toBe(index(3));
+    expect(result.lastRestorableInstant).toBe(minutesAgo(20));
     expect(worstLevel([result])).toBe(0);
   });
 
-  it("names a missing segment and refuses the last instant", () => {
+  it("names a missing segment and refuses the last instant when the base cannot reach stopSeg", () => {
     const objects = listing().objects.filter((entry) => !entry.name.includes(index(2)));
     const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
     expect(result.level).toBe(3);
-    expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("2");
+    expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain(index(2));
+    expect(result.lastContiguousSegment).toBeNull();
     expect(result.lastRestorableInstant).toBeNull();
+  });
+
+  it("validates every complete base, detects gaps and missing parts in an older base, and reports ranges", () => {
+    const olderBase: BasePrefix = {
+      backupId: "b0",
+      record: record({ backupId: "b0", stopTime: minutesAgo(1440), startSeg: "10", stopSeg: "11" }),
+      hasCompletionMarker: true,
+      oldestLastModified: minutesAgo(1440),
+    };
+    const newerBase: BasePrefix = {
+      backupId: "b1",
+      record: record({ backupId: "b1", stopTime: minutesAgo(120), startSeg: "15", stopSeg: "16" }),
+      hasCompletionMarker: true,
+      oldestLastModified: minutesAgo(120),
+    };
+    const allSegs = [10, 11, 12, 13, 14, 15, 16].map((n) => object(n, 30 - n));
+    const baseListing = listing({
+      objects: [
+        { name: `${prefix}fence/7716262232635494419-00000001`, bytes: 0, lastModified: minutesAgo(2000) },
+        ...partsOf("b0", 1440),
+        ...partsOf("b1", 120),
+        ...allSegs,
+      ],
+      heartbeat: heartbeat({ checkedAt: minutesAgo(1), lastArchivedSeg: index(16) }),
+    });
+    expect(report(baseListing, [olderBase, newerBase]).level).toBe(0);
+
+    // Gap in segments 13..14 (between older base stopSeg=11 and newer base startSeg=15):
+    // must fail at level 3 with a formatted range and report segment 12 as last contiguous.
+    const withGap = {
+      ...baseListing,
+      objects: baseListing.objects.filter((e) => !e.name.includes(index(13)) && !e.name.includes(index(14))),
+    };
+    const gapReport = report(withGap, [olderBase, newerBase]);
+    expect(gapReport.level).toBe(3);
+    expect(gapReport.findings.find((f) => f.check === "contiguity")?.detail).toContain(`${index(13)}..${index(14)}`);
+    expect(gapReport.lastContiguousSegment).toBe(index(12));
+    expect(gapReport.lastRestorableInstant).toBe(minutesAgo(30 - 12));
+
+    // Missing part belonging only to the older base must not return level 0.
+    const olderPartMissing = {
+      ...baseListing,
+      objects: baseListing.objects.filter((e) => e.name !== `${prefix}base/b0/part-00001.zst.sbenc`),
+    };
+    const olderPartReport = report(olderPartMissing, [olderBase, newerBase]);
+    expect(olderPartReport.level).toBeGreaterThanOrEqual(2);
+    expect(olderPartReport.findings.find((f) => f.check === "base-parts")?.detail).toContain("b0");
+
+    // Directory / record backupId mismatch fails closed at level 3.
+    const mismatchedId: BasePrefix = {
+      backupId: "b0",
+      record: record({ backupId: "other-id", stopTime: minutesAgo(1440), startSeg: "10", stopSeg: "11" }),
+      hasCompletionMarker: true,
+      oldestLastModified: minutesAgo(1440),
+    };
+    expect(report(baseListing, [mismatchedId, newerBase]).level).toBe(3);
+  });
+
+  it("rejects trailing-garbage fences, nested fences, wrong-directory WAL segments, and nested WAL paths", () => {
+    // Trailing garbage in fence name
+    const garbageFence = listing({
+      objects: listing().objects.map((entry) =>
+        entry.name.includes("fence/") ? { ...entry, name: `${entry.name}-extra` } : entry,
+      ),
+    });
+    expect(report(garbageFence, [completeBase("b1", minutesAgo(120))]).findings.find((f) => f.check === "fence")?.level).toBe(3);
+
+    // Nested fence object
+    const nestedFence = listing({
+      objects: listing().objects.map((entry) =>
+        entry.name.includes("fence/")
+          ? { ...entry, name: `${prefix}fence/nested/7716262232635494419-00000001` }
+          : entry,
+      ),
+    });
+    expect(report(nestedFence, [completeBase("b1", minutesAgo(120))]).findings.find((f) => f.check === "fence")?.level).toBe(3);
+
+    // Segment of timeline 1 placed under timeline 2 directory must NOT count for contiguity and must flag timeline.
+    const wrongDir = listing({
+      objects: listing().objects.map((entry) =>
+        entry.name.includes(index(2))
+          ? { ...entry, name: `${prefix}wal/00000002/${index(2)}.zst.sbenc` }
+          : entry,
+      ),
+    });
+    const wrongDirReport = report(wrongDir, [completeBase("b1", minutesAgo(120))]);
+    expect(wrongDirReport.level).toBe(3);
+    expect(wrongDirReport.findings.find((f) => f.check === "timeline")?.level).toBe(3);
+    expect(wrongDirReport.findings.find((f) => f.check === "contiguity")?.detail).toContain(index(2));
+
+    // Nested object under wal/<tli>/sub/ must be reported instead of silently ignored.
+    const nestedWal = listing({
+      objects: [
+        ...listing().objects,
+        { name: `${prefix}wal/00000001/sub/${index(4)}.zst.sbenc`, bytes: 100, lastModified: minutesAgo(10) },
+      ],
+    });
+    expect(report(nestedWal, [completeBase("b1", minutesAgo(120))]).level).toBe(3);
   });
 
   it("refuses a target with no fence, or a fence for another system identifier", () => {
