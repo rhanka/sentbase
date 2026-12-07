@@ -42,7 +42,8 @@ import { planPrune, pruneCandidates, type PruneRecordEntry } from "./prune.js";
 import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
 import { renderAll } from "./render.js";
 import { planReplicate } from "./replicate.js";
-import { historyFileFor } from "./restore.js";
+import { historyFileFor, parseTargetConfig } from "./restore.js";
+import { runRestore } from "./restore-live.js";
 import { S3Client, type ListEntryS3 } from "./s3.js";
 import { encrypt } from "./sbenc.js";
 import { ExecTransport } from "./transport.js";
@@ -624,6 +625,81 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     );
   };
 
+  const defaultRestore = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const intoPath = needed(invocation.options.intoConfig, "--into-config");
+    const targetTime = needed(invocation.options.targetTime, "--target-time");
+    const rawTarget = JSON.parse(readFileSync(intoPath, "utf8")) as unknown;
+    const targetConfig = parseTargetConfig(rawTarget, config.source);
+
+    const privateKeys: string[] = [];
+    for (const name of invocation.options.keyEnv ?? []) {
+      const value = env[name];
+      if (!value) throw new Error(`private key environment variable ${name} is not set`);
+      privateKeys.push(value.trim());
+    }
+
+    const targetSource = {
+      ...config.source,
+      transport: targetConfig.transport,
+      namespace: targetConfig.namespace,
+      pod: targetConfig.pod,
+      container: targetConfig.container,
+      pgdata: targetConfig.pgdata,
+      spool: targetConfig.stagingDir,
+    };
+    const probeTransport = new ExecTransport({
+      execFile,
+      execFileBytes,
+      spawn,
+      source: targetSource,
+      privilegePrefix: [],
+    });
+    const probe = await probeExecUser(probeTransport);
+    const targetTransport = new ExecTransport({
+      execFile,
+      execFileBytes,
+      spawn,
+      source: targetSource,
+    });
+    targetTransport.setPrivilegePrefix(probe);
+
+    const result = await runRestore({
+      config,
+      targetConfig,
+      targetTime,
+      allowEarlier: invocation.options.allowEarlier === true,
+      privateKeys,
+      targetTransport,
+      makeS3,
+      now,
+      toolGitSha: env.SENTBASE_GIT_SHA ?? "unknown",
+    });
+
+    if (result.exitCode === 0 && result.receipt) {
+      return json(
+        {
+          ...result.receipt,
+          replayTimestamp: result.replayTimestamp,
+          checkResults: result.checkResults,
+          widenedRetry: result.widenedRetry,
+        },
+        0,
+      );
+    }
+    return json(
+      {
+        verdict: "fail",
+        error: result.error ?? "restore failed",
+        ...(result.lastRestorableInstant !== undefined
+          ? { lastRestorableInstant: result.lastRestorableInstant }
+          : {}),
+        ...(result.diskPreflight ? { diskPreflight: result.diskPreflight } : {}),
+        ...(result.logTail ? { logTail: result.logTail } : {}),
+      },
+      3,
+    );
+  };
+
   return async (invocation: Invocation): Promise<{ exitCode: number; stdout: string }> => {
     const command = invocation.command.join(" ");
     switch (command) {
@@ -677,12 +753,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       case "restore": {
         const config = loadConfig(invocation.options.config);
         needed(invocation.options.intoConfig, "--into-config");
-        if (!sources.restore) {
-          throw new Error(
-            "restore is not wired for live execution in stage A (library/CLI increment; deferred to stage B)",
-          );
-        }
-        return sources.restore(invocation, config);
+        return (sources.restore ?? defaultRestore)(invocation, config);
       }
       case "replicate": {
         const config = loadConfig(invocation.options.config);

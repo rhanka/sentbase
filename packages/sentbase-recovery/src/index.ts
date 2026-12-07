@@ -191,6 +191,12 @@ export {
 } from "./restore.js";
 
 export {
+  runRestore,
+  type RestoreLiveOptions,
+  type RestoreLiveResult,
+} from "./restore-live.js";
+
+export {
   loadBase,
   stageWal,
   diskPreflight,
