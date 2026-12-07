@@ -15,6 +15,8 @@ const POLICY: Policy = {
   gatedScopes: ["release", "operator-only"],
   allowedNodeMajors: [24],
   releaseSurface: ["Dockerfile.alpine"],
+  exceptionMaxDays: 90,
+  exceptionWarnDays: 14,
   operands: [
     {
       repository: "ghcr.io/x/postgresql",
