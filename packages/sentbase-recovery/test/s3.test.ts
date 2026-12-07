@@ -214,4 +214,21 @@ describe("argv rendering", () => {
       /may not write/,
     );
   });
+
+  it("queries a single object via head using --raw without a trailing wildcard", async () => {
+    const { calls, execFile } = fake({
+      stdout: '{"key":"geo/v1/wal/a","size":42,"last_modified":"2026-12-06T10:00:00Z"}\n',
+    });
+    const found = await client(execFile, "reader").head("geo/v1/wal/a");
+    expect(calls[0]!.args.slice(-4)).toEqual(["--json", "ls", "--raw", "s3://geo-recovery/geo/v1/wal/a"]);
+    expect(found).toEqual({ key: "geo/v1/wal/a", size: 42, lastModified: "2026-12-06T10:00:00Z" });
+  });
+
+  it("enforces tenant prefix confinement when constructed with a prefix", async () => {
+    const { execFile } = fake();
+    const scoped = new S3Client({ target, role: "writer", prefix: "geo/geo-prod/v1/", env, execFile });
+    await expect(scoped.put("other/prod/v1/x", Buffer.from("a"))).rejects.toThrow(/outside the configured prefix/);
+    await expect(scoped.ls("other/prod/v1/")).rejects.toThrow(/outside the configured prefix/);
+    await expect(scoped.put("geo/geo-prod/v1/x", Buffer.from("a"))).resolves.toBeUndefined();
+  });
 });

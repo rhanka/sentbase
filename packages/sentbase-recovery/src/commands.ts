@@ -122,8 +122,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   const nodeVersion = sources.nodeVersion ?? process.versions.node;
   const hasBinary = sources.hasBinary ?? ((name: string) => binaryOnPath(name, env));
 
-  const makeS3 = (target: TargetConfig, role: CredentialRole): S3Client =>
-    new S3Client({ target, role, env, execFile });
+  const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string): S3Client =>
+    new S3Client({ target, role, prefix, env, execFile });
 
   const makeTransport = (config: RecoveryConfig, privilegePrefix?: string[]): ExecTransport =>
     new ExecTransport({ execFile, execFileBytes, source: config.source, privilegePrefix });
@@ -175,7 +175,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     for (const target of config.targets) {
       const level: VerifyLevel = target.required ? 3 : 2;
       try {
-        const writer = makeS3(target, "writer");
+        const writer = makeS3(target, "writer", prefix);
         const key = probeKey(prefix, randomBytes(4).toString("hex"), now());
         await writer.put(key, payload);
         const entries = await writer.ls(`${prefix}probes/`);
@@ -209,7 +209,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const prefix = objectPrefix(config.tenant, config.cluster);
     const fenceDir = fenceKeyFor(prefix);
     const entryKey = `${fenceDir}${fenceEntryName(live.systemIdentifier, live.timeline)}`;
-    const writers = config.targets.map((target) => ({ target, client: makeS3(target, "writer") }));
+    const writers = config.targets.map((target) => ({ target, client: makeS3(target, "writer", prefix) }));
     for (const { client } of writers) {
       const existing = (await client.ls(fenceDir)).map((entry) => entry.key);
       assertFenceEmpty(existing);
@@ -245,7 +245,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const reports: TargetReport[] = [];
 
     for (const target of config.targets) {
-      const reader = makeS3(target, "reader");
+      const reader = makeS3(target, "reader", prefix);
       const s3Entries = await reader.ls(prefix);
       const objects = s3Entries.map(toListEntry);
 
@@ -339,12 +339,12 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const plans = [];
 
     for (const target of config.targets) {
-      const pruner = makeS3(target, "pruner");
+      const pruner = makeS3(target, "pruner", prefix);
       const objects = (await pruner.ls(prefix)).map(toListEntry);
       const completeBases = pruneCandidates(prefix, objects).bases.filter((base) => base.complete);
       const records: BaseBackupRecord[] = [];
       if (completeBases.length > 0) {
-        const reader = makeS3(target, "reader");
+        const reader = makeS3(target, "reader", prefix);
         for (const base of completeBases) {
           const jsonKey = `${prefix}base/${base.backupId}/backup.json`;
           records.push(parseRecord(await reader.get(jsonKey)));
@@ -379,8 +379,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     if (!toTarget) throw new Error(`unknown --to target: ${toName}`);
 
     const prefix = objectPrefix(config.tenant, config.cluster);
-    const reader = makeS3(fromTarget, "reader");
-    const writer = makeS3(toTarget, "writer");
+    const reader = makeS3(fromTarget, "reader", prefix);
+    const writer = makeS3(toTarget, "writer", prefix);
     const source = (await reader.ls(prefix)).map(toListEntry);
     const destination = (await writer.ls(prefix)).map(toListEntry);
     const plan = planReplicate({ source, destination, prefix });
