@@ -198,4 +198,24 @@ describe("model variants for review findings", () => {
       result: "pass",
     });
   }, 180_000);
+
+  it("P1-8: fails c10.errors with secret-found when a host boot refusal carries a registered canary in ref", async () => {
+    const receipt = await runVariant(["C6", "C10"], {
+      mutateFixture: (fixture) => {
+        const origBoot = fixture.boot;
+        fixture.boot = async (opts) => {
+          const res = await origBoot(opts);
+          if (!res.ok && opts.kek === "empty") {
+            const leaked = Buffer.from(fixture.kek.testMaterial()[0]!).toString("hex");
+            return { ok: false, error: { v: 1, code: res.error.code, ref: "boot-ref:" + leaked } };
+          }
+          return res;
+        };
+      },
+    });
+    const c10 = receipt.cases.find((c) => c.id === "C10")!;
+    const errCheck = c10.checks.find((c) => c.id === "c10.errors");
+    expect(errCheck?.result).toBe("fail");
+    expect(errCheck?.code).toBe("secret-found");
+  }, 180_000);
 });

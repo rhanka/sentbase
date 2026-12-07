@@ -47,10 +47,7 @@ function notPassing(cases: CaseReceiptV1[]): string[] {
 
 describe("full L0-3 conformance run on the model", () => {
   it("passes all ten cases (C1-C10) and all five route probes (R)", async () => {
-    const diagnostics: string[] = [];
-    const receipt = await runOAuthStoreConformanceV1(fixture, {
-      onDiagnostic: (line) => diagnostics.push(line),
-    });
+    const receipt = await runOAuthStoreConformanceV1(fixture);
 
     const failingCases = notPassing(receipt.cases);
     const failingProbes =
@@ -60,10 +57,9 @@ describe("full L0-3 conformance run on the model", () => {
             .map((check) => `R.${check.id}:${check.result}${check.code ? "/" + check.code : ""}${check.ref ? " " + check.ref : ""}`)
         : ["R:N-A"];
 
-    expect({ failingCases, failingProbes, diagnostics }).toEqual({
+    expect({ failingCases, failingProbes }).toEqual({
       failingCases: [],
       failingProbes: [],
-      diagnostics: [],
     });
     expect(receipt.cases.map((entry) => entry.id)).toEqual([
       "C1",

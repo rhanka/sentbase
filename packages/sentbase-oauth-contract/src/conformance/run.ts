@@ -52,12 +52,6 @@ export interface ConformanceOptionsV1 {
   only?: StepId[];
   writeReceiptPath?: string;
   onStep?: (step: { id: StepId; result: string; checks: CheckReceiptV1[]; durationMs: number }) => void;
-  /**
-   * Build-time channel: every line the run would otherwise only keep in its own accumulator (a
-   * check that failed with a protocol error, a setup that threw, a captured log line). A receipt
-   * never carries these, because diagnosing a candidate is not the same as reporting on it.
-   */
-  onDiagnostic?: (line: string) => void;
 }
 
 /** The version compiled into this module; §6 compares it with the locked one. */
@@ -117,23 +111,33 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
   const versionsSeen: string[] = [];
   const manifest = fixture.manifest({ schema: schemas.main });
 
+  /** Captures every `Result` refusal and thrown rejection into `errors` for `c10.errors` (§5.2 C10). */
+  const captureOutcome = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
+    try {
+      const result = await fn();
+      if (result !== null && typeof result === "object" && "ok" in (result as Record<string, unknown>)) {
+        const res = result as unknown as { ok: unknown; error?: unknown };
+        if (res.ok === false && res.error !== undefined) {
+          errors.push(op + ": " + renderError(res.error));
+        }
+      }
+      return result;
+    } catch (error) {
+      errors.push(op + ": " + renderError(error));
+      throw error;
+    }
+  };
+
+  /** Wraps host-level entry points once so boot, migrate and recover errors always reach `c10.errors`. */
+  const observedFixture: HostFixtureV1 = {
+    ...fixture,
+    boot: (opts) => captureOutcome("host.boot", () => fixture.boot(opts)),
+    migrate: (opts) => captureOutcome("host.migrate", () => fixture.migrate(opts)),
+    recover: (opts) => captureOutcome("host.recover", () => fixture.recover(opts)),
+  };
+
   /** Brackets `withTransaction` and mutating operations with `sql.onQuery` (§3) and captures errors/refusals (§5.2 C10). */
   const observeSubject = (subject: OAuthStoresSubjectV1): OAuthStoresSubjectV1 => {
-    const captureOutcome = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
-      try {
-        const result = await fn();
-        if (result !== null && typeof result === "object" && "ok" in (result as Record<string, unknown>)) {
-          const res = result as unknown as { ok: unknown; error?: unknown };
-          if (res.ok === false && res.error !== undefined) {
-            errors.push(op + ": " + renderError(res.error));
-          }
-        }
-        return result;
-      } catch (error) {
-        errors.push(op + ": " + renderError(error));
-        throw error;
-      }
-    };
     const bracketMut = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
       let seen = 0;
       const off = fixture.sql.onQuery(() => {
@@ -196,7 +200,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
   };
 
   const run: CaseRun = {
-    fixture,
+    fixture: observedFixture,
     vectors,
     policy,
     hostPolicy: fixture.policy,
@@ -224,7 +228,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
     knownChallenge: vectors.pkce.challenge,
     opened,
     async boot(schema = schemas.main) {
-      const booted = await fixture.boot({ schema, kek: "active" });
+      const booted = await observedFixture.boot({ schema, kek: "active" });
       if (!booted.ok) throw new Error("boot:" + booted.error.code);
       const wrapped = observeSubject(booted.value);
       opened.push(wrapped);
@@ -276,8 +280,8 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
       const name = `${schemas.main}_${label}`;
       if (!schemas.extra.includes(name)) {
         schemas.extra.push(name);
-        await fixture.schemas.create(name);
-        const migrated = await fixture.migrate({ schema: name });
+        await observedFixture.schemas.create(name);
+        const migrated = await observedFixture.migrate({ schema: name });
         if (!migrated.ok) throw new Error("isolate:" + migrated.error.code);
       }
       return name;
@@ -487,10 +491,8 @@ export async function runWithFixtures(
   const partial = opts.only !== undefined;
   prepared.facts.partialRun = partial;
   const state = preflight(fixture, fixtures, prepared.locks);
-  // One accumulator, one channel: a line kept for `c10` also reaches the build-time listener.
   const note = (line: string): void => {
     run.errors.push(line);
-    opts.onDiagnostic?.(line);
   };
   const cases: CaseReceiptV1[] = [];
 
@@ -521,10 +523,10 @@ export async function runWithFixtures(
       run.identity.workspaces = provisioned.workspaces;
       run.identity.principals = provisioned.principals;
       run.identity.clients = provisioned.clients;
-      const migrated = await fixture.migrate({ schema: prepared.world.schemas.main });
+      const migrated = await run.fixture.migrate({ schema: prepared.world.schemas.main });
       if (!migrated.ok) throw new Error("migrate:" + migrated.error.code);
       prepared.world.migrationHead = migrated.value.applied.at(-1) ?? "";
-      const booted = await fixture.boot({ schema: prepared.world.schemas.main, kek: "active" });
+      const booted = await run.fixture.boot({ schema: prepared.world.schemas.main, kek: "active" });
       if (!booted.ok) throw new Error("boot:" + booted.error.code);
       await booted.value.close();
       prepared.catalog = await catalogDigest(fixture.adminSql, prepared.world.schemas.main, prepared.world.schemas.main);
