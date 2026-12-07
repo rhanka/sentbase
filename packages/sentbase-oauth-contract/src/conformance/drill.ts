@@ -52,6 +52,23 @@ function digestOf(receipt: Omit<RecoveryDrillReceiptV1, "sha256"> | RecoveryDril
 }
 
 /**
+ * How many envelope references the copy holds, counted on the signing-key rows.
+ *
+ * The drill receipt reports the number and never the refs: a KEK version is not a secret, but a
+ * receipt that leaves the tenant's schema carries nothing it does not need, and §6 keeps the same
+ * rule for the run's `kek` block.
+ */
+async function countEnvelopeRefs(drill: RestoredCopyDrillV1): Promise<number> {
+  const rows = (
+    await drill.sql.query(
+      `SELECT count(DISTINCT (kek_provider, kek_id, kek_version))::int AS count
+         FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`,
+    )
+  ).rows;
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
  * Runs the four checks of §5.4 and writes the drill receipt. `d1.read-only` runs before anything
  * else and, when it fails, `recover()` is never called.
  */
@@ -71,6 +88,7 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
 
   let recovered: Array<{ kid: string; privateKeyPkcs8: Uint8Array }> = [];
   let readOnly = false;
+  let kekRefs = 0;
   await record("d1.read-only", async () => {
     const before = drill.sql.trace().length;
     const rows = (await drill.sql.query("SHOW transaction_read_only")).rows;
@@ -88,6 +106,9 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
       const rows = (
         await drill.sql.query(`SELECT count(*)::int AS count FROM "${drill.manifest.schema}"."${drill.manifest.signingKeys.table}"`)
       ).rows;
+      // The receipt names how many envelope references the copy holds; the refs themselves stay
+      // out of it, as §6 requires of the run receipt's `kek` block.
+      kekRefs = await countEnvelopeRefs(drill);
       return recovered.length === Number(rows[0]?.count ?? -1) ? "pass" : "fail";
     });
     await record("d3.match", async () => {
@@ -101,12 +122,14 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
       return recovered.length > 0 ? "pass" : "fail";
     });
     await record("d4.no-secret", async () => {
+      // Register every recovered key before draining: `logs.drain()` consumes the buffer, so a
+      // second pass over it is not available to a later check.
       for (const key of recovered) registry.addPrivateKey(keyForms(key.privateKeyPkcs8));
-      registry.addPrivateKey(keyForms(recovered[0]?.privateKeyPkcs8 ?? new Uint8Array()));
-      const haystack = drill.logs.drain().join("\n");
-      return registry.scanText(haystack).length === 0 && registry.scanBytes(bytesToUtf8(haystack)).length === 0
-        ? "pass"
-        : "fail";
+      const lines = drill.logs.drain();
+      const hit = lines.some(
+        (line) => registry.scanText(line).length > 0 || registry.scanBytes(bytesToUtf8(line)).length > 0,
+      );
+      return hit ? "fail" : "pass";
     });
   } else {
     for (const id of ["d2.recover", "d3.match", "d4.no-secret"]) {
@@ -116,8 +139,8 @@ export async function verifyRestoredCopyRecoveryV1(drill: RestoredCopyDrillV1): 
 
   const body: Omit<RecoveryDrillReceiptV1, "sha256"> = {
     format: DRILL_FORMAT,
-    kids: recovered.map((key) => key.kid),
-    kekRefs: 0,
+    kids: recovered.map((key) => key.kid).sort(),
+    kekRefs,
     checks,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
