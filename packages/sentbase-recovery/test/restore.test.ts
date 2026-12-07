@@ -224,6 +224,29 @@ describe("replay outcome classification", () => {
     expect(outcome.action).toBe("widen-and-retry");
   });
 
+  it("still widens once when a backlog made the window look complete", () => {
+    // An offline archiver flushes old segments whose LastModified lands after T + 30 min.
+    const outcome = classifyReplayOutcome({
+      paused: false,
+      fatal: "recovery ended before configured recovery target was reached",
+      stagedThroughTarget: true,
+      hasNewerSegments: true,
+      alreadyWidened: false,
+    });
+    expect(outcome.action).toBe("widen-and-retry");
+  });
+
+  it("refuses to widen twice", () => {
+    const outcome = classifyReplayOutcome({
+      paused: false,
+      fatal: "recovery ended before configured recovery target was reached",
+      stagedThroughTarget: true,
+      hasNewerSegments: true,
+      alreadyWidened: true,
+    });
+    expect(outcome.action).toBe("end-of-wal");
+  });
+
   it("replays without the target when everything was already staged", () => {
     const outcome = classifyReplayOutcome({
       paused: false,
@@ -266,5 +289,39 @@ describe("replay outcome classification", () => {
         heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 4096 },
       }),
     ).toBe(false);
+  });
+
+  it("refuses an end-of-wal pass while segments wait in the spool", () => {
+    expect(
+      endOfWalPasses({
+        targetTime: "2026-12-05T10:00:00Z",
+        newestSegmentAt: "2026-12-05T09:00:00Z",
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, spoolDepth: 3 },
+      }),
+    ).toBe(false);
+  });
+
+  it("refuses an end-of-wal pass on a degraded target or another timeline", () => {
+    expect(
+      endOfWalPasses({
+        targetTime: "2026-12-05T10:00:00Z",
+        newestSegmentAt: null,
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, degradedTargets: ["offsite"] },
+      }),
+    ).toBe(false);
+    expect(
+      endOfWalPasses({
+        targetTime: "2026-12-05T10:00:00Z",
+        newestSegmentAt: null,
+        heartbeat: { checkedAt: "2026-12-05T10:01:00Z", unarchivedBytes: 0, timeline: 1 },
+        timeline: 2,
+      }),
+    ).toBe(false);
+  });
+
+  it("refuses to judge an end-of-wal pass against an unparsable target", () => {
+    expect(() =>
+      endOfWalPasses({ targetTime: "not-a-time", newestSegmentAt: null, heartbeat: null }),
+    ).toThrow(/invalid recovery target time/);
   });
 });
