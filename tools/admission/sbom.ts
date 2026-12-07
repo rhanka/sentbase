@@ -170,7 +170,19 @@ export function loadCargoMetadata(root = ROOT): CargoMetadata {
   return readCargoMetadata(output);
 }
 
-export function cargoComponents(metadata: CargoMetadata): Component[] {
+/** Parses `[[package]]` checksums from `Cargo.lock`, keyed by `<name>@<version>`. */
+export function parseCargoLockChecksums(lockText: string): Map<string, string> {
+  const checksums = new Map<string, string>();
+  for (const block of lockText.split(/^\[\[package\]\]\s*$/m).slice(1)) {
+    const name = /^name\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+    const version = /^version\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+    const checksum = /^checksum\s*=\s*"([a-fA-F0-9]{64})"/m.exec(block)?.[1];
+    if (name && version && checksum) checksums.set(`${name}@${version}`, checksum.toLowerCase());
+  }
+  return checksums;
+}
+
+export function cargoComponents(metadata: CargoMetadata, checksums?: ReadonlyMap<string, string>): Component[] {
   const assignment = cargoScopeAssignment(metadata);
   const packages = new Map((metadata.packages ?? []).map((item) => [item.id, item]));
   const components: Component[] = [];
@@ -191,13 +203,14 @@ export function cargoComponents(metadata: CargoMetadata): Component[] {
   for (const [id, scope] of assignment) {
     const item = packages.get(id);
     if (!item) continue;
+    const checksum = checksums?.get(`${item.name}@${item.version}`);
     components.push({
       name: item.name,
       version: item.version,
       purl: `pkg:cargo/${item.name}@${item.version}`,
       expression: typeof item.license === "string" && item.license.trim().length > 0 ? item.license.trim() : null,
       scope,
-      integrity: null,
+      integrity: checksum ? `sha256:${checksum}` : null,
     });
   }
   return components.sort((a, b) => (a.purl < b.purl ? -1 : a.purl > b.purl ? 1 : 0));
@@ -235,12 +248,16 @@ const SRI_ALGORITHMS: Record<string, string> = {
 };
 
 /**
- * CycloneDX 1.6 hashes require lowercase hex and the matching algorithm name; npm lockfiles store
- * base64 SRI strings (sometimes space-separated). Parse the first token and decode to hex.
+ * CycloneDX 1.6 hashes require lowercase hex and the matching algorithm name; accepts both npm
+ * base64 SRI strings (sometimes space-separated) and `sha256:<hex>` Cargo.lock checksums.
  */
 function sriHashes(integrity: string | null): { alg: string; content: string }[] {
   if (!integrity) return [];
   const first = integrity.trim().split(/\s+/)[0] ?? "";
+  const hexMatch = /^(sha512|sha256|sha1):([a-fA-F0-9]+)$/.exec(first);
+  if (hexMatch) {
+    return [{ alg: SRI_ALGORITHMS[hexMatch[1]!]!, content: hexMatch[2]!.toLowerCase() }];
+  }
   const match = /^(sha512|sha256|sha1)-([A-Za-z0-9+/=]+)$/.exec(first);
   if (!match) return [];
   const alg = SRI_ALGORITHMS[match[1]!]!;
@@ -290,7 +307,9 @@ export function renderNpmSbom(root = ROOT): string {
 }
 
 export function renderCargoSbom(root = ROOT): string {
-  return renderSbom(cargoComponents(loadCargoMetadata(root)), {
+  const lockText = readFileSync(join(root, "Cargo.lock"), "utf8");
+  const checksums = parseCargoLockChecksums(lockText);
+  return renderSbom(cargoComponents(loadCargoMetadata(root), checksums), {
     generator: "cargo",
     inputSha256: cargoInputSha256(root),
   });

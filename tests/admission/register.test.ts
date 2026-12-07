@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildRegisterSubjects, nearestCoveringDecision } from "../../tools/admission/register.js";
 import { allArtifactPins, allImagePins } from "../../tools/admission/pins.js";
-import { reasonsSha256 } from "../../tools/admission/verdicts.js";
+import { evaluateSubjects, reasonsSha256 } from "../../tools/admission/verdicts.js";
 import { stableJson } from "../../tools/admission/common.js";
 import type { Decision, Policy } from "../../tools/admission/verdicts.js";
 
@@ -389,6 +389,59 @@ describe("register subjects", () => {
     const cargoFp = subjects.find((s) => s.ref === "pkg:cargo/opendb-node@0.1.0");
     expect(cargoFp).toMatchObject({ kind: "crate", scope: "release", firstParty: true });
     expect(cargoFp!.reasons).toEqual(["first-party-not-mit:pkg:cargo/opendb-node@0.1.0"]);
+    archived(root);
+  });
+
+  it("carries SBOM hashes as subject digests so a decision covers a crate by checksum and rejects a bumped checksum", () => {
+    const checksum = "c".repeat(64);
+    const bumped = "d".repeat(64);
+    const root = tree();
+    writeFileSync(
+      join(root, "admission/sbom/cargo.cdx.json"),
+      stableJson({
+        bomFormat: "CycloneDX",
+        metadata: {
+          component: { name: "sentbase-cargo-closure", type: "application" },
+          properties: [{ name: "sentbase:generator", value: "cargo" }],
+        },
+        specVersion: "1.6",
+        version: 1,
+        components: [
+          {
+            hashes: [{ alg: "SHA-256", content: checksum }],
+            licenses: [{ expression: "(MIT OR Apache-2.0) AND Unicode-3.0" }],
+            name: "unicode-ident",
+            properties: [{ name: "sentbase:scope", value: "release" }],
+            purl: "pkg:cargo/unicode-ident@1.0.22",
+            type: "library",
+            version: "1.0.22",
+          },
+        ],
+      }),
+    );
+    const subjects = buildRegisterSubjects(root, POLICY);
+    const crate = subjects.find((s) => s.ref === "pkg:cargo/unicode-ident@1.0.22");
+    expect(crate).toBeDefined();
+    expect(crate!.digest).toBe(`sha256:${checksum}`);
+    expect(crate!.reasons).toEqual([
+      "licence-not-allowed:cargo:pkg:cargo/unicode-ident@1.0.22((MIT OR Apache-2.0) AND Unicode-3.0)",
+    ]);
+    const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
+    const dec: Decision = {
+      id: "EX-20261207-01",
+      decidedBy: "owner",
+      decidedAt: "2026-12-07T10:00:00Z",
+      via: "review",
+      verbatim: "allow unicode-ident",
+      subjects: [{ ref: crate!.ref, digest: `sha256:${checksum}`, reasonsSha256: reasonsSha256(crate!.reasons!) }],
+      covers: ["licence-not-allowed"],
+      restrictScope: null,
+      expires: "2027-03-01",
+      trackEvent: "evt-1",
+    };
+    expect(evaluateSubjects([crate!], POLICY, [dec], nowDay)[0]!.verdict).toBe("exception-received");
+    const bumpedCrate = { ...crate!, digest: `sha256:${bumped}` };
+    expect(evaluateSubjects([bumpedCrate], POLICY, [dec], nowDay)[0]!.verdict).toBe("blocked");
     archived(root);
   });
 

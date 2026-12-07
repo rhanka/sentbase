@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { cargoComponents, cargoScopeAssignment, npmComponents, readCargoMetadata, renderSbom } from "../../tools/admission/sbom.js";
+import {
+  cargoComponents,
+  cargoScopeAssignment,
+  npmComponents,
+  parseCargoLockChecksums,
+  readCargoMetadata,
+  renderSbom,
+} from "../../tools/admission/sbom.js";
 
 // Fixtures are built in memory (or in an OS temporary directory): no lockfile is copied into the repo.
 const lockfile = (packages: Record<string, unknown>) => JSON.stringify({ lockfileVersion: 3, packages });
@@ -139,6 +146,28 @@ describe("cargo sbom", () => {
     };
     const appBom = bom.components.find((c) => c.name === "app");
     expect(appBom?.properties).toContainEqual({ name: "sentbase:firstParty", value: "true" });
+  });
+
+  it("reads Cargo.lock checksums and writes CycloneDX SHA-256 hashes for cargo crates", () => {
+    const checksum = "a".repeat(64);
+    const lockText = [
+      'version = 4',
+      '',
+      '[[package]]',
+      'name = "normal"',
+      'version = "1.0.0"',
+      `checksum = "${checksum}"`,
+      '',
+    ].join("\n");
+    const checksums = parseCargoLockChecksums(lockText);
+    expect(checksums.get("normal@1.0.0")).toBe(checksum);
+    const components = cargoComponents(METADATA, checksums);
+    const normal = components.find((c) => c.name === "normal");
+    expect(normal?.integrity).toBe(`sha256:${checksum}`);
+    const bom = JSON.parse(renderSbom(components, { generator: "cargo", inputSha256: "b".repeat(64) })) as {
+      components: { name: string; hashes: { alg: string; content: string }[] }[];
+    };
+    expect(bom.components.find((c) => c.name === "normal")?.hashes).toEqual([{ alg: "SHA-256", content: checksum }]);
   });
 
   it("drops first-party crates from the component list and keeps the rest", () => {
