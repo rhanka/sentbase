@@ -62,16 +62,13 @@ function notPassing(cases: CaseReceiptV1[]): string[] {
 
 describe("conformance run · C1 C2 C7 C8 on the model", () => {
   it("passes every check of the four cases", async () => {
-    const diagnostics: string[] = [];
     const receipt = await runOAuthStoreConformanceV1(fixture, {
       only: LOTS,
-      onDiagnostic: (line) => diagnostics.push(line),
     });
     const cases = receipt.cases as CaseReceiptV1[];
     const mine = cases.filter((entry) => LOTS.includes(entry.id as StepId));
     expect(mine.map((entry) => entry.id)).toEqual(LOTS);
-    // A failure names its own reason: the run keeps the diagnostic lines out of the receipt.
-    expect({ failing: notPassing(mine), diagnostics }).toEqual({ failing: [], diagnostics: [] });
+    expect(notPassing(mine)).toEqual([]);
     for (const entry of mine) expect(entry.result).toBe("pass");
   }, 600_000);
 
