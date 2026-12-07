@@ -10,6 +10,7 @@ import {
   type BaseBackupRecord,
   type BasePrefix,
   type Heartbeat,
+  type ListEntry,
   type TargetListing,
 } from "../src/verify.js";
 
@@ -186,7 +187,7 @@ describe("report aggregation", () => {
   }
 
   /** The part objects a complete base must ship: `verify` refuses a base whose parts are absent. */
-  function partsOf(id: string, minutesOld = 120): ListingEntry[] {
+  function partsOf(id: string, minutesOld = 120): ListEntry[] {
     return [
       {
         name: `${prefix}base/${id}/part-00001.zst.sbenc`,
