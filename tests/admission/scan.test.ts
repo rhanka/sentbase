@@ -188,11 +188,39 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
     expect(failed.calls.some((line) => line === "rm -v stub-cid")).toBe(true);
   });
 
-  it("runs scan.sh on the host from the Makefile admission-scan target with TOOLCHAIN_IMAGE", () => {
+  it("runs scan.sh on the host from the Makefile admission-scan target with TOOLCHAIN_IMAGE and exports documented Make variables", () => {
     const makefile = readFileSync(join(process.cwd(), "Makefile"), "utf8");
     const block = /^admission-scan:[\s\S]*?(?=\n[a-zA-Z0-9_.-]+:)/m.exec(makefile)?.[0] ?? "";
     expect(block).toContain("tools/admission/scan.sh");
     expect(block).toContain("TOOLCHAIN_IMAGE");
     expect(block).not.toContain("$(DOCKER_RUN)");
+
+    const exported = new Set(
+      [...makefile.matchAll(/^export\s+(.+)$/gm)]
+        .flatMap((m) => m[1]!.split(/\s+/))
+        .filter((tok) => /^[A-Z_][A-Z0-9_]*$/.test(tok)),
+    );
+    for (const v of [
+      "IMAGES",
+      "RESCAN",
+      "KEEP",
+      "PROVIDER",
+      "REGION",
+      "ENDPOINT",
+      "BUCKET",
+      "ROLE",
+      "OUT",
+      "REQUIRE_SSE",
+      "ALLOW_RETAINED_WRITE",
+    ]) {
+      expect(exported.has(v), `Makefile must export ${v}`).toBe(true);
+    }
+    for (const secret of [
+      "SENTBASE_PROBE_ACCESS_KEY_ID",
+      "SENTBASE_PROBE_SECRET_ACCESS_KEY",
+      "SENTBASE_PROBE_SESSION_TOKEN",
+    ]) {
+      expect(exported.has(secret), `Makefile must NOT export secret ${secret}`).toBe(false);
+    }
   });
 });
