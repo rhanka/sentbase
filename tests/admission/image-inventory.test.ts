@@ -427,10 +427,12 @@ describe("image inventory: DEP-5 and dpkg boundaries", () => {
   it.each([
     ["deinstall ok config-files", false],
     ["install ok not-installed", false],
-    ["unknown ok installed", false],
-    ["hold ok installed", false],
+    ["install ok half-installed", false],
+    ["install ok unpacked", false],
+    ["unknown ok installed", true],
+    ["hold ok installed", true],
     ["install ok installed", true],
-  ])("admits a dpkg package only when Status is install ok installed: %s", (status, admitted) => {
+  ])("admits a dpkg package when the third Status word is installed: %s", (status, admitted) => {
     const body = ["Package: postgresql-16", `Status: ${status}`, "Version: 16.6-1", "", "Package: busybox", "Status: install ok installed", "Version: 1.36.1", ""].join("\n");
     return scan(operand([{ name: "var/lib/dpkg/status", contents: body }])).then((inventory) => {
       const names = inventory.packages.map((pkg) => pkg.name);
@@ -439,10 +441,17 @@ describe("image inventory: DEP-5 and dpkg boundaries", () => {
     });
   });
 
-  it("admits no dpkg package from a stanza without a Status field", async () => {
+  it("admits a dpkg stanza and a status.d fragment without a Status field so evaluation fails closed", async () => {
     const body = ["Package: postgresql-16", "Version: 16.6-1", "", "Package: busybox", "Status: install ok installed", "Version: 1.36.1", ""].join("\n");
     const inventory = await scan(operand([{ name: "var/lib/dpkg/status", contents: body }]));
-    expect(inventory.packages.map((pkg) => pkg.name)).not.toContain("postgresql-16");
+    expect(inventory.packages.map((pkg) => pkg.name)).toContain("postgresql-16");
+
+    const statusD = await scan([
+      { name: "var/lib/dpkg/status.d/distroless-base", contents: "Package: distroless-base\nVersion: 12.0\n" },
+    ]);
+    expect(statusD.packages).toContainEqual(
+      expect.objectContaining({ origin: "dpkg", name: "distroless-base", licenceSource: "none" }),
+    );
   });
 });
 

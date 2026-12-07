@@ -196,15 +196,21 @@ interface DbPackage {
   apkLicence: string | null;
 }
 
-// The only dpkg status word that means the package is part of the image. `not-installed`,
-// `config-files`, `unpacked`, `half-configured` and an absent Status are all refused.
-const DPKG_INSTALLED = "install ok installed";
+// A dpkg Status line carries three words: `<desired> <error> <state>`. Any package whose third
+// word is `installed` (including `hold ok installed`, `unknown ok installed`) is physically on
+// disk; stanzas with no Status (e.g. distroless `status.d` fragments) are enumerated too so licence
+// evaluation fails closed on them rather than silently omitting them.
+function dpkgStanzaInstalled(status: string | undefined): boolean {
+  if (!status) return true;
+  const words = status.trim().split(/\s+/);
+  return words[2] === "installed";
+}
 
 function parseStatus(body: string, origin: "dpkg" | "apk"): DbPackage[] {
   const packages: DbPackage[] = [];
   for (const stanza of body.split(/\r?\n\r?\n/)) {
     const fields = Object.fromEntries([...stanza.matchAll(/^([\w-]+):[ \t]*(.*)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
-    if (origin === "dpkg" && fields.Status !== DPKG_INSTALLED) continue;
+    if (origin === "dpkg" && !dpkgStanzaInstalled(fields.Status)) continue;
     const name = origin === "dpkg" ? fields.Package : fields.P;
     const version = origin === "dpkg" ? fields.Version : fields.V;
     if (name && version) packages.push({ name, version, apkLicence: origin === "apk" ? fields.L ?? null : null });
