@@ -254,37 +254,44 @@ export const caseC8: CaseDefinition = {
         const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
-        // The revoke goes first. Its transaction is opened before the rotate is even booted, so by
-        // the time the rotate asks for the row, the revoke already holds the row lock: the rotate
-        // waits on it, and the wait is what `c8.revoke-then-refresh` describes.
+        // Wait for `revokeFamily` to finish and signal `gate.enter()` before starting the
+        // competing rotate, so scheduling can never invert the start order.
         const revoker = await run.boot();
+        const t1TraceStart = run.fixture.sql.trace().length;
         const t1 = track(
           revoker.withTransaction(async (tx: Tx) => {
             await revoker.refresh.revokeFamily(tx, family.value.familyId);
+            gate.enter();
             await gate.opened;
           }),
         );
-        const rotateSubject = await run.boot();
-        const t2 = track(
-          guarded(() =>
-            rotateSubject.withTransaction(async (tx: Tx) =>
-              rotateSubject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") }),
+        try {
+          await Promise.race([gate.entered, t1.promise]);
+          const t1Pids = new Set(backendPidsSince(run, t1TraceStart));
+          const rotateSubject = await run.boot();
+          const t2TraceStart = run.fixture.sql.trace().length;
+          const t2 = track(
+            guarded(() =>
+              rotateSubject.withTransaction(async (tx: Tx) =>
+                rotateSubject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") }),
+              ),
             ),
-          ),
-        );
-        const pids = backendPidsOf(run);
-        await awaitLockWait({
-          adminSql: run.fixture.adminSql,
-          pids,
-          peerSettled: () => t2.state().settled,
-          timeoutMs: T(5),
-        });
-        gate.open();
-        await t1.promise;
-        const result = await t2.promise;
-        assert(result.kind === "refused" && result.code === "invalid_grant", "rotate racing a revoke", result.kind);
-        const after = await rotateSubject.withTransaction(async (tx: Tx) => rotateSubject.refresh.familyStatus(tx, family.value.familyId));
-        equal(after.liveLeaves, 0, "liveLeaves after a racing revoke");
+          );
+          await awaitLockWait({
+            adminSql: run.fixture.adminSql,
+            pids: () => backendPidsSince(run, t2TraceStart, t1Pids),
+            peerSettled: () => t2.state().settled,
+            timeoutMs: T(5),
+          });
+          gate.open();
+          await t1.promise;
+          const result = await t2.promise;
+          assert(result.kind === "refused" && result.code === "invalid_grant", "rotate racing a revoke", result.kind);
+          const after = await rotateSubject.withTransaction(async (tx: Tx) => rotateSubject.refresh.familyStatus(tx, family.value.familyId));
+          equal(after.liveLeaves, 0, "liveLeaves after a racing revoke");
+        } finally {
+          gate.open();
+        }
       },
     },
     {
@@ -294,48 +301,56 @@ export const caseC8: CaseDefinition = {
         const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
-        // T1 rotates and then waits on the gate; T2 revokes. Which of the two gets the family row
-        // first is the library's business: §5.2 says the verdict rests on the final state, and a
-        // library that makes T1 refuse at once instead of waiting passes. So the rotate's outcome
-        // is recorded, not required, and the assertions below are about the family afterwards.
+        // T1 rotates, signals `gate.enter()` and then waits on the gate; T2 revokes. Which of the
+        // two gets the family row first is the library's business: §5.2 says the verdict rests on
+        // the final state, and a library that makes T1 refuse at once instead of waiting passes.
         const rotator = await run.boot();
+        const t1TraceStart = run.fixture.sql.trace().length;
         const t1 = track(
           guarded(() =>
             rotator.withTransaction(async (tx: Tx) => {
               const rotated = await rotator.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") });
+              gate.enter();
               await gate.opened;
               return rotated;
             }),
           ),
         );
-        const revoker = await run.boot();
-        const t2 = track(revoker.withTransaction(async (tx: Tx) => revoker.refresh.revokeFamily(tx, family.value.familyId)));
-        await awaitLockWait({
-          adminSql: run.fixture.adminSql,
-          pids: backendPidsOf(run),
-          peerSettled: () => t2.state().settled,
-          timeoutMs: T(5),
-        });
-        gate.open();
-        // `withTransaction` returns the callback's own `Result`, so the outcome the check sees has
-        // two layers; `settle` is what unwraps both, exactly as C1 and C2 read a rotate.
-        const rotated = await settle(await t1.promise);
-        await t2.promise;
-        const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
-        equal(after.status, "revoked", "family after rotate-then-revoke");
-        equal(after.liveLeaves, 0, "liveLeaves after rotate-then-revoke");
-        // A rotate that succeeded handed back a leaf which the revoke then killed: presenting it
-        // must be refused. A rotate that was itself refused leaves nothing to present, and the
-        // family is already revoked, which is the same verdict for the caller.
-        if (rotated.kind === "value") {
-          const nextToken = rotatedToken(rotated);
-          run.registry.add("refresh-token", nextToken);
-          const reuse = await call(() =>
-            subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: nextToken, clientId: clientOf(run, "c-web") })),
-          );
-          assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
-        } else {
-          assert(rotated.kind === "refused", "rotate racing a revoke", rotated.kind);
+        try {
+          await Promise.race([gate.entered, t1.promise]);
+          const t1Pids = new Set(backendPidsSince(run, t1TraceStart));
+          const revoker = await run.boot();
+          const t2TraceStart = run.fixture.sql.trace().length;
+          const t2 = track(revoker.withTransaction(async (tx: Tx) => revoker.refresh.revokeFamily(tx, family.value.familyId)));
+          await awaitLockWait({
+            adminSql: run.fixture.adminSql,
+            pids: () => backendPidsSince(run, t2TraceStart, t1Pids),
+            peerSettled: () => t2.state().settled,
+            timeoutMs: T(5),
+          });
+          gate.open();
+          // `withTransaction` returns the callback's own `Result`, so the outcome the check sees has
+          // two layers; `settle` is what unwraps both, exactly as C1 and C2 read a rotate.
+          const rotated = await settle(await t1.promise);
+          await t2.promise;
+          const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
+          equal(after.status, "revoked", "family after rotate-then-revoke");
+          equal(after.liveLeaves, 0, "liveLeaves after rotate-then-revoke");
+          // A rotate that succeeded handed back a leaf which the revoke then killed: presenting it
+          // must be refused. A rotate that was itself refused leaves nothing to present, and the
+          // family is already revoked, which is the same verdict for the caller.
+          if (rotated.kind === "value") {
+            const nextToken = rotatedToken(rotated);
+            run.registry.add("refresh-token", nextToken);
+            const reuse = await call(() =>
+              subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: nextToken, clientId: clientOf(run, "c-web") })),
+            );
+            assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
+          } else {
+            assert(rotated.kind === "refused", "rotate racing a revoke", rotated.kind);
+          }
+        } finally {
+          gate.open();
         }
       },
     },
@@ -409,8 +424,8 @@ function rotatedToken(outcome: unknown): string {
   return (outcome as { value: { token: string } }).value.token;
 }
 
-/** Backend pids the barrier may watch: whatever the trace recorded on a real connection. */
-function backendPidsOf(run: CaseRun): number[] {
-  const trace = run.fixture.sql.trace();
-  return [...new Set(trace.map((entry) => entry.connectionId).filter((id) => id > 0))];
+/** Backend pids first traced at or after `fromIndex`, excluding any `exclude` pids (e.g. T1). */
+function backendPidsSince(run: CaseRun, fromIndex: number, exclude: ReadonlySet<number> = new Set()): number[] {
+  const trace = run.fixture.sql.trace().slice(fromIndex);
+  return [...new Set(trace.map((entry) => entry.connectionId).filter((id) => id > 0 && !exclude.has(id)))];
 }

@@ -91,4 +91,31 @@ describe("barrier", () => {
     await expect(tracked.promise).rejects.toThrow("boom");
     expect(tracked.state().settled).toBe(true);
   });
+
+  it("signals gate entry idempotently and supports dynamic pid getters in awaitLockWait", async () => {
+    const gate = createGate();
+    let entered = 0;
+    const waitEnter = gate.entered.then(() => {
+      entered++;
+    });
+    expect(entered).toBe(0);
+    gate.enter();
+    gate.enter();
+    await waitEnter;
+    expect(entered).toBe(1);
+
+    let polls = 0;
+    const outcome = await awaitLockWait({
+      adminSql: statActivity([{ pid: 99, wait_event_type: "Lock" }]),
+      pids: () => {
+        polls++;
+        return polls >= 2 ? [99] : [];
+      },
+      peerSettled: () => false,
+      timeoutMs: 100,
+      pollMs: 5,
+    });
+    expect(outcome).toBe("lock-wait");
+    expect(polls).toBeGreaterThanOrEqual(2);
+  });
 });
