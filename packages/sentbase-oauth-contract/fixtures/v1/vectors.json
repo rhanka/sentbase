@@ -1,0 +1,41 @@
+{
+  "format": "sentbase.l0-3.vectors/1",
+  "epoch": "2027-01-01T00:00:00.000Z",
+  "world": {
+    "tenants": ["t-alpha", "t-beta"],
+    "workspaces": [{ "alias": "w-a1", "tenant": "t-alpha" }],
+    "principals": ["u-ada", "u-bob"],
+    "clients": [
+      {
+        "alias": "c-web",
+        "auth": "client_secret_basic",
+        "confidential": true,
+        "redirectUri": "https://client.example.invalid/cb",
+        "secretPrefix": "sbcanary-"
+      },
+      {
+        "alias": "c-cli",
+        "auth": "none",
+        "confidential": false,
+        "redirectUri": "https://cli.example.invalid/cb"
+      },
+      {
+        "alias": "c-alt",
+        "auth": "none",
+        "confidential": false,
+        "redirectUri": "https://cli.example.invalid/cb"
+      }
+    ],
+    "scopes": ["openid", "tasks.read", "tasks.write", "offline_access"]
+  },
+  "pkce": {
+    "method": "S256",
+    "verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "usedBy": "c1.redeem-once"
+  },
+  "knownFallbackKekBase64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "canaryPrefix": "sbcanary-",
+  "secretBytes": 32,
+  "runIdBytes": 4
+}

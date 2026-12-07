@@ -1,0 +1,269 @@
+/**
+ * Receipt (§6): one JSON document per host run, sealed with a SHA-256 over its RFC 8785
+ * canonical form. The receipt holds references, integers and closed vocabularies only; a
+ * value never appears in it, and the seal step of §5.1 redacts any member that does.
+ */
+
+import { createHash } from "node:crypto";
+import { canonicalize } from "../support/jcs.js";
+
+export const RECEIPT_FORMAT = "sentbase.l0-3.receipt/1";
+
+export const CASE_IDS = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"] as const;
+export type CaseId = (typeof CASE_IDS)[number];
+
+export const CHECK_RESULTS = ["pass", "fail", "not-covered"] as const;
+export type CheckResult = (typeof CHECK_RESULTS)[number];
+
+/** Closed list (§6). Any one reason makes the receipt inadmissible. */
+export const INADMISSIBLE_REASONS = [
+  "workspace-link",
+  "missing-integrity",
+  "ambiguous-resolution",
+  "suite-mismatch",
+  "prerelease-suite",
+  "unsupported-lockfile",
+  "dirty-tree",
+  "partial-run",
+  "not-covered-check",
+  "receipt-redacted",
+] as const;
+export type InadmissibleReason = (typeof INADMISSIBLE_REASONS)[number];
+
+export const FAILURE_CODES = [
+  "assertion",
+  "timeout",
+  "refused",
+  "accepted",
+  "wrong-code",
+  "state-change",
+  "secret-found",
+  "not-covered",
+  "storage-failure",
+  "protocol-error",
+] as const;
+export type FailureCode = (typeof FAILURE_CODES)[number];
+
+export interface CheckReceiptV1 {
+  id: string;
+  result: CheckResult;
+  code?: FailureCode;
+  /** Opaque record reference, never a value. */
+  ref?: string;
+}
+
+export interface CaseReceiptV1 {
+  id: CaseId;
+  result: CheckResult;
+  checks: CheckReceiptV1[];
+  durationMs: number;
+}
+
+export interface PolicyReceiptV1 {
+  accessTokenTtlSeconds: number;
+  maxAccessTokenTtlSeconds: number;
+  refreshTtlSeconds: number;
+  authCodeTtlSeconds: number;
+  jwksPropagationSeconds: number;
+  verificationSkewSeconds: number;
+  c2RaceLoserPolicy: string;
+  c3PartialWithdrawal: string;
+}
+
+export interface PackageIdentityV1 {
+  name: string;
+  version: string;
+  integrity: string;
+}
+
+export interface UpstreamReceiptV1 {
+  name: string;
+  repository: string;
+  sourceSha: string;
+  workflow: string;
+  runId: string;
+}
+
+export interface ReceiptDraftV1 {
+  suite: PackageIdentityV1 & { fixtureDigest: string };
+  library: PackageIdentityV1;
+  upstream: UpstreamReceiptV1[];
+  host: { id: string; repository: string; sha: string; dirty: boolean };
+  peers: { node: string; pg: { version: string; integrity: string }; postgresServer: string };
+  closure: { lockfileSha256: string; lockfileVersion: number; licenceVerdictRef: string };
+  schema: { names: string[]; migrationHead: string; catalogDigest: string };
+  policy: PolicyReceiptV1;
+  kek: { providerId: string; versionsSeen: string[]; recoverySource: "live-schema" };
+  cases: CaseReceiptV1[];
+  routeProbes:
+    | { status: "covered"; checks: CheckReceiptV1[] }
+    | { status: "N-A"; reason: string };
+  startedAt: string;
+  finishedAt: string;
+}
+
+export interface ReceiptV1 extends ReceiptDraftV1 {
+  format: typeof RECEIPT_FORMAT;
+  admissible: boolean;
+  inadmissibleReasons: InadmissibleReason[];
+  sha256: string;
+}
+
+/** Facts the host supplies about how the run was materialised (§6 lockfile rules). */
+export interface ReceiptFactsV1 {
+  workspaceLinks?: string[];
+  missingIntegrity?: string[];
+  ambiguousResolution?: string[];
+  suiteMismatch?: boolean;
+  unsupportedLockfile?: boolean;
+  partialRun?: boolean;
+  redacted?: boolean;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  issues: string[];
+}
+
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** The seal: SHA-256 over the JCS of the receipt without its `sha256` member. */
+export function receiptDigest(receipt: Omit<ReceiptV1, "sha256"> | ReceiptV1): string {
+  const { sha256: _ignored, ...rest } = receipt as ReceiptV1;
+  return sha256Hex(canonicalize(rest as unknown));
+}
+
+function reasons(draft: ReceiptDraftV1, facts: ReceiptFactsV1): InadmissibleReason[] {
+  const found: InadmissibleReason[] = [];
+  const library = draft.library.name;
+  const suite = draft.suite.name;
+  if (facts.workspaceLinks?.some((name) => name === library || name === suite)) found.push("workspace-link");
+  if (facts.missingIntegrity?.some((name) => name === library || name === suite)) found.push("missing-integrity");
+  if (facts.ambiguousResolution?.some((name) => name === library || name === suite))
+    found.push("ambiguous-resolution");
+  if (facts.suiteMismatch) found.push("suite-mismatch");
+  if (draft.suite.version.includes("-")) found.push("prerelease-suite");
+  if (facts.unsupportedLockfile) found.push("unsupported-lockfile");
+  if (draft.host.dirty) found.push("dirty-tree");
+  if (facts.partialRun) found.push("partial-run");
+  const cases = draft.cases.map((entry) => entry.result);
+  const probes = draft.routeProbes.status === "covered" ? draft.routeProbes.checks.map((c) => c.result) : [];
+  if ([...cases, ...probes].includes("not-covered")) found.push("not-covered-check");
+  if (facts.redacted) found.push("receipt-redacted");
+  return found;
+}
+
+/** Assembles a sealed receipt. The digest is computed last, over the settled document. */
+export function buildReceipt(draft: ReceiptDraftV1, facts: ReceiptFactsV1 = {}): ReceiptV1 {
+  const inadmissibleReasons = reasons(draft, facts);
+  const body = {
+    format: RECEIPT_FORMAT,
+    admissible: inadmissibleReasons.length === 0,
+    inadmissibleReasons,
+    ...draft,
+  } as Omit<ReceiptV1, "sha256">;
+  return { ...body, sha256: receiptDigest(body) };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function integersOnly(value: unknown): boolean {
+  if (typeof value === "number") return Number.isInteger(value);
+  if (Array.isArray(value)) return value.every(integersOnly);
+  if (isPlainObject(value)) return Object.values(value).every(integersOnly);
+  return true;
+}
+
+function shapeIssues(receipt: Record<string, unknown>): string[] {
+  const issues: string[] = [];
+  if (receipt.format !== RECEIPT_FORMAT) issues.push("format");
+  if (typeof receipt.admissible !== "boolean") issues.push("admissible");
+  if (!Array.isArray(receipt.inadmissibleReasons) || !receipt.inadmissibleReasons.every((r) => (INADMISSIBLE_REASONS as readonly unknown[]).includes(r)))
+    issues.push("vocabulary");
+  if (!integersOnly(receipt)) issues.push("integer");
+  const cases = Array.isArray(receipt.cases) ? (receipt.cases as Record<string, unknown>[]) : null;
+  if (!cases) {
+    issues.push("cases");
+    return issues;
+  }
+  const declared = new Set(cases.map((entry) => entry.id));
+  if (cases.length !== CASE_IDS.length || CASE_IDS.some((id) => !declared.has(id))) issues.push("cases");
+  for (const entry of cases) {
+    if (!(CASE_IDS as readonly unknown[]).includes(entry.id)) issues.push("vocabulary");
+    if (!(CHECK_RESULTS as readonly unknown[]).includes(entry.result)) issues.push("vocabulary");
+    const checks = Array.isArray(entry.checks) ? (entry.checks as Record<string, unknown>[]) : [];
+    for (const check of checks) {
+      if (!(CHECK_RESULTS as readonly unknown[]).includes(check.result)) issues.push("vocabulary");
+      if (check.code !== undefined && !(FAILURE_CODES as readonly unknown[]).includes(check.code))
+        issues.push("vocabulary");
+    }
+    const expected = checks.every((check) => check.result === "pass") ? "pass" : "fail";
+    if (entry.result !== "not-covered" && entry.result !== expected) issues.push("cases");
+  }
+  const probes = receipt.routeProbes as Record<string, unknown> | undefined;
+  if (!probes || !["covered", "N-A"].includes(String(probes.status))) issues.push("routes");
+  return issues;
+}
+
+function digestIssue(receipt: Record<string, unknown>): string[] {
+  if (typeof receipt.sha256 !== "string") return ["digest"];
+  return receiptDigest(receipt as unknown as ReceiptV1) === receipt.sha256 ? [] : ["digest"];
+}
+
+/** Checks shape, closed vocabularies and the digest. */
+export function verifyReceiptV1(receipt: unknown): VerifyResult {
+  if (!isPlainObject(receipt)) return { ok: false, issues: ["format"] };
+  const issues = [...shapeIssues(receipt), ...digestIssue(receipt)];
+  return { ok: issues.length === 0, issues: [...new Set(issues)] };
+}
+
+export interface PairOptionsV1 {
+  sentbaseRoutes: "covered" | "N-A";
+}
+
+const FROZEN_POLICY = ["c2RaceLoserPolicy", "c3PartialWithdrawal", "maxAccessTokenTtlSeconds"] as const;
+
+function routesPass(probes: ReceiptV1["routeProbes"]): boolean {
+  return probes.status === "covered" && probes.checks.every((check) => check.result === "pass");
+}
+
+/** The L0-3 verdict over the sentropic and sentbase receipts (§6). */
+export function verifyReceiptPairV1(a: unknown, b: unknown, options: PairOptionsV1): VerifyResult {
+  const issues: string[] = [];
+  for (const [side, receipt] of [["a", a], ["b", b]] as const) {
+    const verdict = verifyReceiptV1(receipt);
+    if (!verdict.ok) issues.push(...verdict.issues.map((issue) => `${side}:${issue}`));
+    if (verdict.issues.includes("digest")) issues.push("digest");
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return { ok: false, issues: [...new Set(issues)] };
+  const left = a as unknown as ReceiptV1;
+  const right = b as unknown as ReceiptV1;
+
+  const ids = new Set([left.host?.id, right.host?.id]);
+  if (ids.size !== 2 || !ids.has("sentropic-api") || !ids.has("sentbase-gateway")) issues.push("hosts");
+  if (left.host?.repository === right.host?.repository) issues.push("repository");
+  if (!left.admissible || !right.admissible) issues.push("admissible");
+  if (left.suite?.version !== right.suite?.version) issues.push("suite");
+  if (left.suite?.integrity !== right.suite?.integrity) issues.push("suite");
+  if (left.suite?.fixtureDigest !== right.suite?.fixtureDigest) issues.push("suite");
+  if (left.library?.version !== right.library?.version) issues.push("library");
+  if (left.library?.integrity !== right.library?.integrity) issues.push("library");
+  for (const key of FROZEN_POLICY) {
+    if (left.policy?.[key] !== right.policy?.[key]) issues.push("frozen");
+  }
+  for (const receipt of [left, right]) {
+    if (!Array.isArray(receipt.cases) || receipt.cases.length !== CASE_IDS.length) issues.push("cases");
+    else if (receipt.cases.some((entry) => entry.result !== "pass")) issues.push("cases");
+    if (receipt.policy.accessTokenTtlSeconds > receipt.policy.maxAccessTokenTtlSeconds) issues.push("frozen");
+  }
+  const sentropic = left.host.id === "sentropic-api" ? left : right;
+  const sentbase = left.host.id === "sentropic-api" ? right : left;
+  if (!routesPass(sentropic.routeProbes)) issues.push("routes");
+  if (sentbase.routeProbes.status !== options.sentbaseRoutes) issues.push("routes");
+  else if (options.sentbaseRoutes === "covered" && !routesPass(sentbase.routeProbes)) issues.push("routes");
+  return { ok: issues.length === 0, issues: [...new Set(issues)] };
+}
