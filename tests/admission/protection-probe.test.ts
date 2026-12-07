@@ -1,11 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { resolveEndpoint, runProbe, type ProbeOptions } from "../../tools/admission/protection-probe.js";
+import { resolveEndpoint, runProbe, sign, type ProbeOptions } from "../../tools/admission/protection-probe.js";
 
 const PROVIDERS = {
   providers: [
@@ -59,6 +59,8 @@ interface Mode {
   defaultRetention: boolean;
   denyVersionDelete: boolean;
   denyVersionRead: boolean;
+  denyPut: boolean;
+  denyHead: boolean;
   rejectSse: boolean;
   echoSecretInError: boolean;
 }
@@ -71,6 +73,8 @@ const BASE_MODE: Mode = {
   defaultRetention: false,
   denyVersionDelete: false,
   denyVersionRead: false,
+  denyPut: false,
+  denyHead: false,
   rejectSse: false,
   echoSecretInError: false,
 };
@@ -121,6 +125,9 @@ function startStub(): Promise<Stub> {
       }
 
       if (request.method === "PUT") {
+        if (mode.denyPut) {
+          return send(403, "<Error><Code>AccessDenied</Code></Error>");
+        }
         if (request.headers["x-amz-server-side-encryption"] && mode.rejectSse) {
           return send(400, "<Error><Code>InvalidRequest</Code></Error>");
         }
@@ -136,6 +143,10 @@ function startStub(): Promise<Stub> {
         });
       }
       if (request.method === "HEAD") {
+        if (mode.denyHead) {
+          response.writeHead(403, { "content-type": "application/xml", "content-length": "0" });
+          return response.end();
+        }
         const current = versionOf.get(key)?.at(-1);
         if (!current) {
           response.writeHead(404, { "content-type": "application/xml", "content-length": "0" });
@@ -246,10 +257,40 @@ describe("probe against a stub", () => {
     expect(result.receipt.steps.some((step) => step.name === "guarded-read-of-first-version")).toBe(true);
   });
 
-  it("reports r4 unverified when the earlier version cannot be read", async () => {
+  it("reports r4 unverified and fails closed when the earlier version cannot be read", async () => {
     stub.setMode({ denyVersionDelete: true, denyVersionRead: true, lockConfiguration: 200 });
     const result = await runProbe(options());
     expect(result.receipt.r4).toBe("unverified");
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("reports r4 fail and exits 1 when a write-only writer cannot read yet succeeds in deleting an earlier version", async () => {
+    stub.setMode({ denyVersionDelete: false, denyVersionRead: true, lockConfiguration: 200 });
+    const result = await runProbe(options());
+    expect(result.receipt.r4).toBe("fail");
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("exits 1 fail-closed when PUT fails during the write phase", async () => {
+    stub.setMode({ denyPut: true, lockConfiguration: 200 });
+    const result = await runProbe(options());
+    expect(result.receipt.writePhase).toBe("ran");
+    expect(result.receipt.r4).toBe("unverified");
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("exits 1 fail-closed when a write-phase PUT/HEAD/GET returns HTTP >= 300 even without REQUIRE_SSE", async () => {
+    stub.setMode({ versioning: 200, lockConfiguration: 200, denyVersionDelete: true, denyHead: true });
+    const result = await runProbe(options());
+    expect(result.receipt.writePhase).toBe("ran");
+    expect(result.receipt.r4).toBe("pass");
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("rejects an invalid ROLE with exit code 3", async () => {
+    const result = await runProbe(options({ role: "viewer" as never }));
+    expect(result.exitCode).toBe(3);
+    expect(result.error).toContain("role-invalid");
   });
 
   it("skips the write phase under a default retention unless ALLOW_RETAINED_WRITE=1", async () => {
@@ -342,5 +383,40 @@ describe("receipt shape", () => {
     );
     const written = JSON.parse(readFileSync(result.out, "utf8")) as Record<string, unknown>;
     expect(written.r4).toBe(result.receipt.r4);
+  });
+});
+
+describe("SigV4 RFC 3986 encoding", () => {
+  it("encodes path segments and RFC 3986 sub-delims [!'()*] in canonical path and query", () => {
+    const now = new Date("2026-12-06T10:00:00Z");
+    const body = Buffer.alloc(0);
+    const headers = sign({
+      method: "GET",
+      endpoint: "https://s3.gra.io.cloud.ovh.net",
+      path: "/my-bucket/dir/a!b'c(d)e*f g",
+      query: { versionId: "v!1'2(3)4*5" },
+      headers: {},
+      body,
+      region: "gra",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret-value",
+      now,
+    });
+    const sha = (v: string | Buffer) => createHash("sha256").update(v).digest("hex");
+    const hmac = (k: string | Buffer, v: string) => createHmac("sha256", k).update(v).digest();
+    const payloadHash = sha(body);
+    const canonicalRequest = [
+      "GET",
+      "/my-bucket/dir/a%21b%27c%28d%29e%2Af%20g",
+      "versionId=v%211%272%283%294%2A5",
+      `host:s3.gra.io.cloud.ovh.net\nx-amz-content-sha256:${payloadHash}\nx-amz-date:20261206T100000Z\n`,
+      "host;x-amz-content-sha256;x-amz-date",
+      payloadHash,
+    ].join("\n");
+    const scope = "20261206/gra/s3/aws4_request";
+    const stringToSign = ["AWS4-HMAC-SHA256", "20261206T100000Z", scope, sha(canonicalRequest)].join("\n");
+    const key = hmac(hmac(hmac(hmac("AWS4secret-value", "20261206"), "gra"), "s3"), "aws4_request");
+    const expectedSig = createHmac("sha256", key).update(stringToSign).digest("hex");
+    expect(headers.authorization).toContain(`Signature=${expectedSig}`);
   });
 });
