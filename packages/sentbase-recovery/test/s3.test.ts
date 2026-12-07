@@ -55,6 +55,12 @@ describe("url rendering", () => {
     expect(() => toUrl(target, "geo/../../etc/passwd")).toThrow(/must not contain/);
     expect(() => toUrl(target, "/leading")).toThrow(/must not start/);
   });
+
+  it("refuses a key carrying a glob character", () => {
+    expect(() => toUrl(target, "geo/v1/*")).toThrow(/glob/);
+    expect(() => toUrl(target, "geo/v1/a?b")).toThrow(/glob/);
+    expect(() => toUrl(target, "geo/v1/a[0]")).toThrow(/glob/);
+  });
 });
 
 describe("credential roles", () => {
@@ -120,12 +126,43 @@ describe("argv rendering", () => {
     expect(await client(execFile, "reader").ls("geo/v1/none/")).toEqual([]);
   });
 
+  it("treats the s5cmd empty-listing message as an empty listing", async () => {
+    const { execFile } = fake({ code: 1, stderr: "ERROR no object found" });
+    expect(await client(execFile, "reader").ls("geo/v1/none/")).toEqual([]);
+  });
+
+  it("fails closed when the bucket itself does not exist", async () => {
+    const { execFile } = fake({
+      code: 1,
+      stderr: "ERROR NoSuchBucket: the specified bucket does not exist",
+    });
+    await expect(client(execFile, "reader").ls("geo/v1/")).rejects.toThrow(/bucket geo-recovery does not exist/);
+  });
+
+  it("lists a prefix recursively with a trailing wildcard", async () => {
+    const { calls, execFile } = fake();
+    await client(execFile, "reader").ls("geo/v1/wal/");
+    expect(calls[0]!.args.slice(-2)).toEqual(["ls", "s3://geo-recovery/geo/v1/wal/*"]);
+  });
+
+  it("skips directory entries in the listing", async () => {
+    const { execFile } = fake({
+      stdout: [
+        '{"key":"geo/v1/wal/","type":"directory","size":0,"last_modified":""}',
+        '{"key":"geo/v1/wal/a","size":12,"last_modified":"2026-12-06T10:00:00Z"}',
+      ].join("\n"),
+    });
+    expect(await client(execFile, "reader").ls("geo/v1/wal/")).toEqual([
+      { key: "geo/v1/wal/a", size: 12, lastModified: "2026-12-06T10:00:00Z" },
+    ]);
+  });
+
   it("refuses another error during listing", async () => {
     const { execFile } = fake({ code: 1, stderr: "ERROR AccessDenied: denied" });
     await expect(client(execFile, "reader").ls("geo/v1/")).rejects.toThrow(/AccessDenied/);
   });
 
-  it("reads an object through cat", async () => {
+  it("reads an object through cat in raw mode", async () => {
     const { calls, execFile } = fake({ stdout: "bytes" });
     const out = await client(execFile, "reader").get("geo/v1/b");
     expect(calls[0]!.args).toEqual([
@@ -134,15 +171,36 @@ describe("argv rendering", () => {
       "--region",
       "gra",
       "cat",
+      "--raw",
       "s3://geo-recovery/geo/v1/b",
     ]);
     expect(out.length).toBe(5);
   });
 
-  it("deletes through rm and never through cat or pipe", async () => {
+  it("passes the client timeout to the child process", async () => {
+    const calls: { timeoutMs?: number }[] = [];
+    const execFile: S5Exec = async (_file, _args, options = {}) => {
+      calls.push({ timeoutMs: options.timeoutMs });
+      return { stdout: "", stderr: "", code: 0 };
+    };
+    const c = new S3Client({ target, role: "reader", env, execFile, timeoutMs: 1234 });
+    await c.ls("geo/v1/");
+    expect(calls[0]!.timeoutMs).toBe(1234);
+  });
+
+  it("keeps the host AWS profile out of the child environment", async () => {
+    const { calls, execFile } = fake();
+    await client(execFile, "reader").ls("geo/v1/");
+    const passed = calls[0]!.env;
+    expect(passed.AWS_CONFIG_FILE).toBe("/dev/null");
+    expect(passed.AWS_SHARED_CREDENTIALS_FILE).toBe("/dev/null");
+    expect(passed.AWS_EC2_METADATA_DISABLED).toBe("true");
+  });
+
+  it("deletes through rm in raw mode and never through cat or pipe", async () => {
     const { calls, execFile } = fake();
     await client(execFile, "pruner").remove("geo/v1/c");
-    expect(calls[0]!.args.slice(-2)).toEqual(["rm", "s3://geo-recovery/geo/v1/c"]);
+    expect(calls[0]!.args.slice(-3)).toEqual(["rm", "--raw", "s3://geo-recovery/geo/v1/c"]);
   });
 
   it("refuses a write with the pruner role and a delete with the writer role", async () => {

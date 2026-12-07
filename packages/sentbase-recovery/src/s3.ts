@@ -29,13 +29,26 @@ const VERB_FOR: Record<"put" | "get" | "list" | "delete", string> = {
   delete: "delete",
 };
 
-/** Bucket-relative key to `s3://` url; refuses anything that could escape the bucket. */
+/** Bucket-relative key to `s3://` url; refuses anything that could escape the bucket or be read as a glob. */
 export function toUrl(target: TargetConfig, key: string): string {
+  assertInsideBucket(key);
+  // `s5cmd` reads `*`, `?` and `[...]` as globs; single-object operations must address one literal key.
+  if (/[*?[\]]/.test(key)) throw new Error("object key must not contain glob characters");
+  return `s3://${target.bucket}/${key}`;
+}
+
+/** Prefix listing url: same confinement, with the one recursive wildcard `s5cmd ls` needs. */
+export function prefixUrl(target: TargetConfig, prefix: string): string {
+  assertInsideBucket(prefix);
+  if (/[*?[\]]/.test(prefix)) throw new Error("listing prefix must not contain glob characters");
+  return `s3://${target.bucket}/${prefix.endsWith("/") ? `${prefix}*` : `${prefix}/*`}`;
+}
+
+function assertInsideBucket(key: string): void {
   if (key.startsWith("/")) throw new Error("object key must not start with a slash");
   if (key.split("/").some((segment) => segment === ".." || segment === ".")) {
     throw new Error("object key must not contain . or .. segments");
   }
-  return `s3://${target.bucket}/${key}`;
 }
 
 export class S3Client {
@@ -72,12 +85,18 @@ export class S3Client {
     }
   }
 
-  /** Only the active role's variables reach the child environment (design §3.5). */
+  /**
+   * Only the active role's variables reach the child environment (design §3.5). The shared config and
+   * credential files are neutralised so a host `~/.aws` profile cannot silently override the role.
+   */
   private childEnv(): NodeJS.ProcessEnv {
     const credentials = credentialsFor(this.target, this.role, this.env);
     const env: NodeJS.ProcessEnv = {
       PATH: this.env.PATH,
       HOME: this.env.HOME,
+      AWS_CONFIG_FILE: "/dev/null",
+      AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+      AWS_EC2_METADATA_DISABLED: "true",
       AWS_ACCESS_KEY_ID: credentials.accessKeyId,
       AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
       AWS_REGION: this.target.region,
@@ -91,7 +110,7 @@ export class S3Client {
     return this.execFile(
       this.binary,
       ["--endpoint-url", this.target.endpoint, "--region", this.target.region, ...args],
-      { input, env: this.childEnv() },
+      { input, env: this.childEnv(), timeoutMs: this.timeoutMs },
     );
   }
 
@@ -105,19 +124,28 @@ export class S3Client {
 
   async get(key: string): Promise<Buffer> {
     this.assertAllowed("get");
-    const result = await this.run(["cat", toUrl(this.target, key)]);
+    const result = await this.run(["cat", "--raw", toUrl(this.target, key)]);
     if (result.code !== 0) {
       throw new Error(`get ${key} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
     }
     return Buffer.from(result.stdout, "binary");
   }
 
-  /** `ls` of a prefix or one object; a missing key is an empty listing, any other error is raised. */
+  /**
+   * `ls` of a prefix or one object; a missing key is an empty listing, any other error is raised. A prefix
+   * gets a trailing `*` because `s5cmd ls` without it lists one delimiter level and returns directories
+   * rather than the objects below them.
+   */
   async ls(prefixOrKey: string): Promise<ListEntryS3[]> {
     this.assertAllowed("list");
-    const result = await this.run(["--json", "ls", toUrl(this.target, prefixOrKey)]);
+    const result = await this.run(["--json", "ls", prefixUrl(this.target, prefixOrKey)]);
     if (result.code !== 0) {
-      if (/NoSuchKey|NoSuchBucket|not exist/i.test(result.stderr)) return [];
+      const output = `${result.stderr}\n${result.stdout}`;
+      // A missing bucket is a configuration error, never an empty archive: it must fail closed.
+      if (/NoSuchBucket/i.test(output)) {
+        throw new Error(`bucket ${this.target.bucket} does not exist on ${this.target.name}`);
+      }
+      if (/NoSuchKey|no object found|not exist/i.test(output)) return [];
       throw new Error(`ls ${prefixOrKey} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
     }
     return parseLsJson(result.stdout, this.target.bucket);
@@ -131,12 +159,11 @@ export class S3Client {
 
   async remove(key: string): Promise<void> {
     this.assertAllowed("delete");
-    const result = await this.run(["rm", toUrl(this.target, key)]);
+    const result = await this.run(["rm", "--raw", toUrl(this.target, key)]);
     if (result.code !== 0) {
       throw new Error(`rm ${key} on ${this.target.name} failed (${result.code}): ${result.stderr.trim()}`);
     }
   }
-
 }
 
 /** `s5cmd --json ls` emits one JSON object per line, without the bucket in `key`. */
@@ -151,6 +178,8 @@ export function parseLsJson(stdout: string, bucket: string): ListEntryS3[] {
     } catch {
       continue;
     }
+    // A non-recursive listing reports directories; they are not objects and must not become entries.
+    if (parsed.type === "directory") continue;
     const rawKey = typeof parsed.key === "string" ? parsed.key : typeof parsed.name === "string" ? parsed.name : "";
     if (!rawKey) continue;
     const key = rawKey.startsWith(`s3://${bucket}/`) ? rawKey.slice(`s3://${bucket}/`.length) : rawKey;
