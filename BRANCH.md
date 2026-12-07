@@ -70,9 +70,9 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
 - [x] **Lot 1 — Streaming `ExecTransport` channel**
   - [x] Add `SpawnImpl` / `defaultSpawn` in `src/exec.ts` and `ExecTransport.spawn()` / `ExecTransport.openSession()` in `src/transport.ts`, tests first.
   - [x] Verify unit tests with `make test-recovery MAXWORKERS=2`.
-- [ ] **Lot 2 — Live `archive once` and `archive run`**
-  - [ ] Implement live archiver (`src/archive-run.ts`) with long-lived `psql` advisory lock session, fence check on start and every pass, spool listing/ordering/size check/zstd+sbenc1/s5cmd upload/confirmation/`rm`, and heartbeat emission, tests first.
-  - [ ] Wire `archive once` and `archive run` in `src/commands.ts`.
+- [x] **Lot 2 — Live `archive once` and `archive run`**
+  - [x] Implement live archiver (`src/archive-run.ts`) with long-lived `psql` advisory lock session, fence check on start and every pass, spool listing/ordering/size check/zstd+sbenc1/s5cmd upload/confirmation/`rm`, and heartbeat emission, tests first.
+  - [x] Wire `archive once` and `archive run` in `src/commands.ts`.
 - [ ] **Lot 3 — Live `backup run`**
   - [ ] Implement live base backup (`src/backup-run.ts`) with advisory lock session, fence check, streaming `pg_basebackup` through `TarReader`, 64 MiB part slicing/compression/encryption/upload, WAL-range wait on required targets, and `backup.json` + `backup.json.sbenc` completion pair, tests first.
   - [ ] Wire `backup run` in `src/commands.ts`.
