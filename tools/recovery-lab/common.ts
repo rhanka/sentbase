@@ -14,6 +14,7 @@ export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const dir = join(root, "tmp/recovery-lab");
 export const binDir = join(dir, "bin");
 export const receiptsPath = join(dir, "receipts");
+export const stateFile = join(dir, "state.json");
 export const PINS_FILE = "tools/recovery-lab/versions.json";
 export const cnpgVersionsFile = "tools/cnpg-lab/versions.json";
 
@@ -26,10 +27,22 @@ export const s3Second = `${labPrefix}-s3-second`;
 
 export const primaryVolume = `${labPrefix}-primary-data`;
 export const restoreVolume = `${labPrefix}-restore-data`;
+export const s3OffsiteVolume = `${labPrefix}-s3-offsite-data`;
+export const s3SecondVolume = `${labPrefix}-s3-second-data`;
+
+export const S3_OFFSITE_PORT = 19100;
+export const S3_OFFSITE_ADMIN_PORT = 19101;
+export const S3_SECOND_PORT = 19200;
+export const S3_SECOND_ADMIN_PORT = 19201;
+
+export const OFFSITE_BUCKET = "lab-offsite";
+export const SECOND_BUCKET = "lab-second";
 
 /** The two data layouts of design §3.2, so both spool placements are exercised. */
 export const PGDATA_SIBLING = "/var/lib/postgresql/data/pgdata";
 export const SPOOL_SIBLING = "/var/lib/postgresql/data/sentbase-spool";
+export const RESTORE_PGDATA = "/var/lib/postgresql/data/pgdata";
+export const RESTORE_STAGING = "/var/lib/postgresql/data/staging";
 
 export interface RecoveryPins {
   platform: string;

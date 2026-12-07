@@ -241,6 +241,8 @@ export function walWindowsToStage(input: {
   latest: boolean;
   /** First segment the base backup covers; anything older belongs to another base and is not staged. */
   startSeg?: string;
+  /** Window slack past targetTime (design §7 step 3 default: 30 min). */
+  slackMs?: number;
 }): string[] {
   if (!input.latest && input.targetTime === null) {
     // With neither a target nor `latest` there is no window to compute: staging everything would hide it.
@@ -260,10 +262,11 @@ export function walWindowsToStage(input: {
   const from = input.startSeg ?? null;
   const window = from === null ? ordered : ordered.filter((segment) => segment.name >= from);
   if (limit === null) return window.map((segment) => segment.name);
+  const slackMs = input.slackMs ?? 30 * 60_000;
   const staged: string[] = [];
   for (const segment of window) {
     staged.push(segment.name);
-    if (Date.parse(segment.lastModified) > limit + 30 * 60_000) break;
+    if (Date.parse(segment.lastModified) > limit + slackMs) break;
   }
   return staged;
 }

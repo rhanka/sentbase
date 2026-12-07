@@ -62,6 +62,7 @@ export interface RestoreLiveOptions {
   synthetic?: boolean;
   pollIntervalMs?: number;
   replayTimeoutMs?: number;
+  walWindowSlackMs?: number;
   now?: () => number;
 }
 
@@ -334,6 +335,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         targetTime: isLatest ? null : targetTime,
         latest: isLatest,
         startSeg: startSegName,
+        slackMs: options.walWindowSlackMs,
       }),
     );
     // Always include [startSeg..stopSeg] for base consistency (-X none).

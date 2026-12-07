@@ -1,8 +1,42 @@
-import { writeReceipt } from "./common.js";
+import { execFile as execFileCb } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  checkReceipt,
+  defaultExecFile,
+  defaultExecFileBytes,
+  defaultSpawn,
+  ExecTransport,
+  generateKeyPair,
+  makeRunCommand,
+  parseConfig,
+  parseTargetConfig,
+  rtoMinutes,
+  runArchive,
+  runBackup,
+  runRestore,
+  S3Client,
+  type CredentialRole,
+  type TargetConfig,
+} from "../../packages/sentbase-recovery/src/index.js";
+import { dir, docker, preflight, primary, SPOOL_SIBLING, writeReceipt } from "./common.js";
+import {
+  buildLabConfig,
+  buildLabEnv,
+  buildRestoreTargetConfig,
+  execPgSql,
+  readLabState,
+  recreatePrimary,
+  recreateRestore,
+} from "./lab.js";
 
 /**
- * `lab-recovery-drill` (scenario S10): a timed restore of a synthetic database of the requested size, on the
- * disposable lab only. It reports the numbers the receipt needs and refuses a size it cannot stage.
+ * `lab-recovery-drill` (scenario S10 / receipt R2): timed restore of a synthetic database of the requested
+ * size (`SIZE_GB`, default 1) on the disposable local Docker lab. Measures per-phase timings, plaintext and
+ * ciphertext bytes, sustained MiB/s per phase, and the minimum link rate for the profile RTO.
  */
 
 export interface DrillPlan {
@@ -47,25 +81,154 @@ export function drillReceipt(input: {
     plaintextBytes: input.plaintextBytes,
     ciphertextBytes: input.ciphertextBytes,
     // The link rate that would move the base inside the RTO budget, at 70 % usable throughput.
-    minimumLinkMbps:
-      Math.ceil(((plan.bytes * 8) / (rtoSeconds * 0.7) / 1_000_000) * 10) / 10,
+    minimumLinkMbps: Math.ceil(((plan.bytes * 8) / (rtoSeconds * 0.7) / 1_000_000) * 10) / 10,
   };
 }
 
-if (process.argv[1] && process.argv[1].endsWith("drill.ts")) {
+async function gitSha(): Promise<string> {
+  try {
+    const { stdout } = await promisify(execFileCb)("git", ["rev-parse", "--short", "HEAD"], { timeout: 10_000 });
+    return stdout.trim() || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+async function runDrill(sizeGb: number): Promise<void> {
+  await preflight();
+  const plan = planDrill(sizeGb);
+  const state = await readLabState();
+  const sha = await gitSha();
+  const env = buildLabEnv(state);
+  const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string) =>
+    new S3Client({ target, role, prefix, env, execFile: defaultExecFile });
+
+  // Design §9: timed runs use archive_timeout = 300.
+  await recreatePrimary(300);
+  await recreateRestore();
+
+  const keys = generateKeyPair();
+  const rawCfg = buildLabConfig(state, {
+    cluster: "s10-drill",
+    publicKey: keys.publicKey,
+    pollSeconds: 1,
+    checks: [{ name: "drill-rows", sql: "SELECT count(*) FROM drill_data" }],
+  });
+  const config = parseConfig(rawCfg);
+  const cfgDir = join(dir, "configs");
+  await mkdir(cfgDir, { recursive: true, mode: 0o700 });
+  const cfgPath = join(cfgDir, "s10.json");
+  await writeFile(cfgPath, JSON.stringify(rawCfg, null, 2) + "\n", { mode: 0o600 });
+
+  const cli = makeRunCommand({ env });
+  const initRes = await cli({ command: ["init"], options: { config: cfgPath } });
+  if (initRes.exitCode !== 0) throw new Error(`S10 init failed: ${initRes.stdout}`);
+
+  // Generate synthetic database of ~sizeGb using ~1 KiB rows (800-byte payload + tuple overhead ≈ 1 KiB).
+  await execPgSql(
+    primary,
+    [
+      "CREATE TABLE drill_data (id bigint primary key, payload text not null);",
+      `INSERT INTO drill_data SELECT g, repeat(md5(g::text), 26) FROM generate_series(1, ${plan.rows}) AS g;`,
+      "CHECKPOINT;",
+    ].join(" "),
+  );
+  const dbSizeBytes = Number((await execPgSql(primary, "SELECT pg_database_size(current_database())")).trim());
+
+  const transport = new ExecTransport({
+    execFile: defaultExecFile,
+    execFileBytes: defaultExecFileBytes,
+    spawn: defaultSpawn,
+    source: config.source,
+  });
+
+  const ac = new AbortController();
+  const archiver = runArchive({ config, once: false, transport, makeS3, signal: ac.signal });
+  let backupRes;
+  try {
+    backupRes = await runBackup({ config, transport, makeS3 });
+    if (backupRes.exitCode !== 0 || !backupRes.record) {
+      throw new Error(`S10 backup failed (${backupRes.exitCode}): ${backupRes.error}`);
+    }
+    const seg = (await execPgSql(primary, "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")).trim();
+    await execPgSql(primary, "SELECT pg_switch_wal()");
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const last = (await execPgSql(primary, "SELECT COALESCE(last_archived_wal, '') FROM pg_stat_archiver")).trim();
+      if (last >= seg) break;
+      await sleep(250);
+    }
+    const drainDeadline = Date.now() + 60_000;
+    while (Date.now() < drainDeadline) {
+      const out = await docker(["exec", "-u", "postgres", primary, "ls", "-1A", SPOOL_SIBLING], 30_000);
+      const left = out
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== "." && s !== ".." && !s.endsWith(".tmp"));
+      if (left.length === 0) break;
+      await sleep(300);
+    }
+  } finally {
+    ac.abort();
+    await archiver.catch(() => {});
+  }
+
+  const targetConfig = parseTargetConfig(buildRestoreTargetConfig(), config.source);
+  const targetTransport = new ExecTransport({
+    execFile: defaultExecFile,
+    execFileBytes: defaultExecFileBytes,
+    spawn: defaultSpawn,
+    source: {
+      ...config.source,
+      transport: targetConfig.transport,
+      container: targetConfig.container,
+      pgdata: targetConfig.pgdata,
+      spool: targetConfig.stagingDir,
+    },
+  });
+
+  const restoreRes = await runRestore({
+    config,
+    targetConfig,
+    targetTime: "latest",
+    allowEarlier: false,
+    privateKeys: [keys.privateKey],
+    targetTransport,
+    makeS3,
+    toolGitSha: sha,
+    imageDigests: { postgres: state.images.postgres, versitygw: state.images.versitygw },
+    synthetic: true,
+  });
+  if (restoreRes.exitCode !== 0 || !restoreRes.receipt) {
+    throw new Error(`S10 restore failed (${restoreRes.exitCode}): ${restoreRes.error} | ${restoreRes.logTail ?? ""}`);
+  }
+  const rc = checkReceipt(restoreRes.receipt, { rtoMinutes: rtoMinutes(config.profile) });
+  if (!rc.pass) throw new Error(`S10 receipt check failed: ${rc.findings.join("; ")}`);
+
+  const summary = {
+    ...drillReceipt({
+      plan,
+      timings: restoreRes.receipt.timings,
+      plaintextBytes: restoreRes.receipt.totals.plaintextBytes,
+      ciphertextBytes: restoreRes.receipt.totals.ciphertextBytes,
+      at: new Date().toISOString(),
+    }),
+    measured: true,
+    archiveTimeoutSeconds: 300,
+    databaseSizeBytes: dbSizeBytes,
+    backupDurationMs: backupRes.durationMs,
+    backupParts: backupRes.record.parts.length,
+    restoredRows: Number(restoreRes.checkResults[0]?.row ?? "0"),
+    receipt: restoreRes.receipt,
+  };
+  await writeReceipt("S10", summary);
+  await writeReceipt("R2-drill", restoreRes.receipt);
+  console.log(JSON.stringify(summary, null, 2));
+}
+
+const entry = process.argv[1] === undefined ? null : resolve(process.argv[1]);
+if (entry !== null && entry === fileURLToPath(import.meta.url)) {
   const index = process.argv.indexOf("--size-gb");
   const sizeGb = index === -1 ? 1 : Number(process.argv[index + 1]);
-  const plan = planDrill(sizeGb);
-  // A drill needs the lab up; it refuses rather than reporting a timing it did not measure.
-  const receipt = {
-    scenario: "S10",
-    synthetic: true,
-    at: new Date().toISOString(),
-    plan,
-    measured: false,
-    reason: "lab-recovery-drill requires the lab and the full restore path; not measured in this build",
-  };
-  console.log(JSON.stringify(receipt, null, 2));
-  await writeReceipt("S10-unmeasured", receipt);
-  process.exitCode = 1;
+  await runDrill(sizeGb);
 }

@@ -18,8 +18,10 @@ export {
 
 export {
   defaultExecFile,
+  defaultExecFileBytes,
   defaultSpawn,
   type ExecFileImpl,
+  type ExecFileImplBytes,
   type ExecResult,
   type SpawnImpl,
   type SpawnedProcess,
@@ -256,3 +258,4 @@ export {
 } from "./deep.js";
 
 export { parseArgs, usage, main, UsageError, type Cli, type CliResult, type Invocation } from "./cli.js";
+export { makeRunCommand, runCommand, type Sources } from "./commands.js";

@@ -79,8 +79,36 @@ describe("lab entry point", () => {
     expect(process.exitCode).toBe(before);
   });
 
-  it("refuses lab-recovery-up fail-closed in stage A without touching docker", async () => {
-    const lab = await import("../../tools/recovery-lab/lab.js");
-    await expect(lab.up()).rejects.toThrow(/deferred to stage B/i);
+  it("guards against KUBECONFIG and non-docker transport before touching docker", async () => {
+    const { guardEnvironment } = await import("../../tools/recovery-lab/common.js");
+    expect(() => guardEnvironment({ KUBECONFIG: "/some/kubeconfig" })).toThrow(/KUBECONFIG/);
+    expect(() => guardEnvironment({ SENTBASE_RECOVERY_TRANSPORT: "kubectl" })).toThrow(/not docker/);
+    expect(() => guardEnvironment({ SENTBASE_RECOVERY_TRANSPORT: "docker" })).not.toThrow();
+  });
+
+  it("renders least-privilege writer/reader/pruner bucket policy for VersityGW", async () => {
+    const { buildRecoveryBucketPolicy, signS3Request } = await import("../../tools/recovery-lab/s3-admin.js");
+    const policy = buildRecoveryBucketPolicy("lab-offsite", {
+      writer: { accessKeyId: "w-ak", secretAccessKey: "w-sk" },
+      reader: { accessKeyId: "r-ak", secretAccessKey: "r-sk" },
+      pruner: { accessKeyId: "p-ak", secretAccessKey: "p-sk" },
+    });
+    const writerObj = policy.Statement.find((s) => s.Principal.AWS === "w-ak" && s.Resource.endsWith("/*"));
+    const readerObj = policy.Statement.find((s) => s.Principal.AWS === "r-ak" && s.Resource.endsWith("/*"));
+    const prunerObj = policy.Statement.find((s) => s.Principal.AWS === "p-ak" && s.Resource.endsWith("/*"));
+    expect(writerObj?.Action).toContain("s3:PutObject");
+    expect(writerObj?.Action).not.toContain("s3:GetObject");
+    expect(writerObj?.Action).not.toContain("s3:DeleteObject");
+    expect(readerObj?.Action).toEqual(["s3:GetObject"]);
+    expect(prunerObj?.Action).toEqual(["s3:DeleteObject"]);
+
+    const signed = signS3Request({
+      method: "GET",
+      host: "127.0.0.1:19100",
+      path: "/lab-offsite?list-type=2",
+      credentials: { accessKeyId: "r-ak", secretAccessKey: "r-sk" },
+      now: new Date("2026-12-07T12:00:00Z"),
+    });
+    expect(signed.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=r-ak\/20261207\/us-east-1\/s3\/aws4_request/);
   });
 });
