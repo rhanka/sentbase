@@ -403,6 +403,66 @@ describe("report aggregation", () => {
     expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("4");
   });
 
+  it("parses heartbeat lastArchivedSeg across the 4 GiB log-file rollover and detects gaps at 256", () => {
+    // 16 MiB segments: 256 per 4 GiB log file. Indexes 255 (log 0 seg FF), 256 (log 1 seg 00), 257 (log 1 seg 01).
+    const rolloverBase: BasePrefix = {
+      backupId: "b1",
+      record: record({ backupId: "b1", stopTime: minutesAgo(120), startSeg: "255", stopSeg: "255" }),
+      hasCompletionMarker: true,
+      oldestLastModified: minutesAgo(120),
+    };
+    const rolloverObjects = [
+      { name: `${prefix}fence/7716262232635494419-00000001`, bytes: 0, lastModified: minutesAgo(600) },
+      ...partsOf("b1"),
+      object(255, 30),
+      object(256, 25),
+      object(257, 20),
+    ];
+    const clean = report(
+      listing({
+        objects: rolloverObjects,
+        heartbeat: heartbeat({ checkedAt: minutesAgo(1), lastArchivedSeg: index(257) }),
+      }),
+      [rolloverBase],
+    );
+    expect(clean.level).toBe(0);
+    expect(clean.lastContiguousSegment).toBe(index(257));
+    expect(clean.lastRestorableInstant).toBe(minutesAgo(20));
+
+    // Delete 256 with heartbeat at 257: must report 256 missing and last contiguous 255.
+    const deleted256 = report(
+      listing({
+        objects: rolloverObjects.filter((e) => !e.name.includes(index(256))),
+        heartbeat: heartbeat({ checkedAt: minutesAgo(1), lastArchivedSeg: index(257) }),
+      }),
+      [rolloverBase],
+    );
+    expect(deleted256.level).toBe(3);
+    expect(deleted256.findings.find((f) => f.check === "contiguity")?.detail).toContain(index(256));
+    expect(deleted256.lastContiguousSegment).toBe(index(255));
+
+    // Malformed or wrong-timeline heartbeat lastArchivedSeg must fail closed at level 3.
+    const badSeg = report(
+      listing({
+        objects: rolloverObjects,
+        heartbeat: heartbeat({ checkedAt: minutesAgo(1), lastArchivedSeg: "not-a-segment" }),
+      }),
+      [rolloverBase],
+    );
+    expect(badSeg.level).toBe(3);
+    expect(badSeg.findings.find((f) => f.check === "heartbeat-segment")?.level).toBe(3);
+
+    const wrongTliSeg = report(
+      listing({
+        objects: rolloverObjects,
+        heartbeat: heartbeat({ checkedAt: minutesAgo(1), lastArchivedSeg: formatSegment(2, 257n, size) }),
+      }),
+      [rolloverBase],
+    );
+    expect(wrongTliSeg.level).toBe(3);
+    expect(wrongTliSeg.findings.find((f) => f.check === "heartbeat-segment")?.level).toBe(3);
+  });
+
   it("refuses a target with no WAL object at all", () => {
     const objects = listing().objects.filter((entry) => !entry.name.includes("/wal/"));
     const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
