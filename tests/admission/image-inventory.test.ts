@@ -316,15 +316,15 @@ describe("image inventory: licences", () => {
 // words, a copyright without any `License:` stanza came back as "no licences" instead of a package
 // whose licence is unknown, and deactivated packages were admitted.
 describe("image inventory: DEP-5 and dpkg boundaries", () => {
-  const dep5 = (...stanzas: string[]) =>
-    ["Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/", ...stanzas].join("\n");
+  const dep5 = (...paragraphs: string[]) =>
+    ["Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/", ...paragraphs].join("\n\n");
 
   it("keeps the lowercase \"or\" of a DEP-5 licence field inside one expression", async () => {
     const inventory = await scan(
       operand([
         {
           name: "usr/share/doc/postgresql-16/copyright",
-          contents: dep5("License: GPL-2.0-only or PostgreSQL", " text"),
+          contents: dep5("Files: *\nLicense: GPL-2.0-only or PostgreSQL\n text"),
         },
       ]),
     );
@@ -338,7 +338,7 @@ describe("image inventory: DEP-5 and dpkg boundaries", () => {
       operand([
         {
           name: "usr/share/doc/postgresql-16/copyright",
-          contents: dep5("License: Apache-2.0 with LLVM-exception", " text"),
+          contents: dep5("Files: *\nLicense: Apache-2.0 with LLVM-exception\n text"),
         },
       ]),
     );
@@ -352,7 +352,7 @@ describe("image inventory: DEP-5 and dpkg boundaries", () => {
       operand([
         {
           name: "usr/share/doc/postgresql-16/copyright",
-          contents: dep5("License: Expat", " text", "License: PostgreSQL", " text"),
+          contents: dep5("Files: *\nLicense: Expat\n text", "Files: debian/*\nLicense: PostgreSQL\n text"),
         },
       ]),
     );
@@ -367,20 +367,60 @@ describe("image inventory: DEP-5 and dpkg boundaries", () => {
       operand([
         {
           name: "usr/share/doc/postgresql-16/copyright",
-          contents: dep5("Files: *", "Copyright: someone", "License: ISC", " #License: GPL-3.0-only", " text"),
+          contents: dep5("Files: *\nCopyright: someone\nLicense: ISC\n #License: GPL-3.0-only\n text"),
         },
       ]),
     );
     expect(inventory.packages).toContainEqual(expect.objectContaining({ name: "postgresql-16", licences: ["ISC"] }));
   });
 
+  it("emits NOASSERTION when a Files paragraph has an inline-only or missing License", async () => {
+    const inlineOnly = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5(
+            "Files: *\nCopyright: someone\nLicense:\n Inline custom terms only",
+            "Files: debian/*\nCopyright: packager\nLicense: MIT",
+          ),
+        },
+      ]),
+    );
+    expect(inlineOnly.packages).toContainEqual(
+      expect.objectContaining({
+        name: "postgresql-16",
+        licenceSource: "dep5",
+        licences: ["NOASSERTION", "MIT"],
+      }),
+    );
+
+    const missingLicense = await scan(
+      operand([
+        {
+          name: "usr/share/doc/postgresql-16/copyright",
+          contents: dep5(
+            "Files: *\nCopyright: someone",
+            "Files: debian/*\nCopyright: packager\nLicense: MIT",
+          ),
+        },
+      ]),
+    );
+    expect(missingLicense.packages).toContainEqual(
+      expect.objectContaining({
+        name: "postgresql-16",
+        licenceSource: "dep5",
+        licences: ["NOASSERTION", "MIT"],
+      }),
+    );
+  });
+
   it("fails closed on a DEP-5 file that states no licence at all", async () => {
     const inventory = await scan(
-      operand([{ name: "usr/share/doc/postgresql-16/copyright", contents: dep5("Files: *", " text") }]),
+      operand([{ name: "usr/share/doc/postgresql-16/copyright", contents: dep5("Files: *\n text") }]),
     );
-    // An empty licence list is a package we could not read: `none`, never an allowed expression.
+    // A Files paragraph without License emits NOASSERTION so the package fails closed.
     expect(inventory.packages).toContainEqual(
-      expect.objectContaining({ name: "postgresql-16", licenceSource: "none", licences: [] }),
+      expect.objectContaining({ name: "postgresql-16", licenceSource: "dep5", licences: ["NOASSERTION"] }),
     );
   });
 

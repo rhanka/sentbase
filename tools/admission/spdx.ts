@@ -227,6 +227,37 @@ function familyOf(id: string, policy: Partial<LicencePolicy>): LicenceReasonClas
 }
 
 /**
+ * Reason classes for an expression that fails evaluation: the most severe recognised refusal (if
+ * any) plus `licence-unknown` when any unasserted/unknown leaf is present, or `[]` when valid and
+ * satisfied. Ordered most severe first.
+ */
+export function reasonClassesFor(
+  expression: string,
+  policy: Partial<LicencePolicy> & { allow: string[] },
+): LicenceReasonClass[] {
+  let tree: LicenceNode;
+  try {
+    tree = parseExpression(expression);
+  } catch {
+    return ["licence-unknown"];
+  }
+  const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
+  const invalid = leaves(tree).filter((leaf) => isInvalidLeaf(leaf, policy));
+  const satisfied = evaluateNode(tree, allowed);
+  if (invalid.length === 0 && satisfied) return [];
+  const toClassify = [...failingLeaves(tree, allowed), ...invalid];
+  const classes = new Set<LicenceReasonClass>();
+  for (const leaf of toClassify) {
+    classes.add(isInvalidLeaf(leaf, policy) ? "licence-unknown" : familyOf(leaf.id, policy));
+  }
+  const result: LicenceReasonClass[] = [];
+  const recognised = SEVERITY.filter((reason) => reason !== "licence-unknown").find((reason) => classes.has(reason));
+  if (recognised) result.push(recognised);
+  if (classes.has("licence-unknown")) result.push("licence-unknown");
+  return result.length > 0 ? result : ["licence-unknown"];
+}
+
+/**
  * Class of the most severe leaf that makes the expression false, or null when it is valid and
  * satisfied. Only leaves of minimal failing subtrees (plus any invalid/unasserted leaves) are
  * classified: an `OR` satisfied by an allowed branch returns null, and an optional branch never
@@ -237,22 +268,7 @@ export function reasonClassFor(
   expression: string,
   policy: Partial<LicencePolicy> & { allow: string[] },
 ): LicenceReasonClass | null {
-  let tree: LicenceNode;
-  try {
-    tree = parseExpression(expression);
-  } catch {
-    return "licence-unknown";
-  }
-  const allowed = new Set(policy.allow.map((id) => id.toUpperCase()));
-  const invalid = leaves(tree).filter((leaf) => isInvalidLeaf(leaf, policy));
-  const satisfied = evaluateNode(tree, allowed);
-  if (invalid.length === 0 && satisfied) return null;
-  const toClassify = [...failingLeaves(tree, allowed), ...invalid];
-  const classes = new Set<LicenceReasonClass>();
-  for (const leaf of toClassify) {
-    classes.add(isInvalidLeaf(leaf, policy) ? "licence-unknown" : familyOf(leaf.id, policy));
-  }
-  return SEVERITY.find((reason) => classes.has(reason)) ?? "licence-unknown";
+  return reasonClassesFor(expression, policy)[0] ?? null;
 }
 
 // A leaf is known when it is an allow-listed SPDX id, a policy family, or any other id of the SPDX

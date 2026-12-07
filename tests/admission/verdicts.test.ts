@@ -189,6 +189,26 @@ describe("licence reasons for a DEP-5 package", () => {
   it("refuses a short name the alias table does not know", () => {
     expect(licenceReasons([pkg(["Artistic-9"])], POLICY)).toEqual(["licence-unknown:dpkg:libfoo"]);
   });
+
+  it("normalizes compound DEP-5 expressions token-wise (aliases and and/or/with operators)", () => {
+    expect(licenceReasons([pkg(["GPL-2+ or Expat"])], POLICY)).toEqual([]);
+    expect(licenceReasons([pkg(["GPL-2+ and Expat"])], POLICY)).toEqual([
+      "copyleft:dpkg:libfoo(GPL-2.0-or-later AND MIT)",
+    ]);
+    expect(licenceReasons([pkg(["(GPL-2+ or Expat) and PostgreSQL"])], POLICY)).toEqual([]);
+  });
+
+  it("emits licence-unknown alongside any recognised refusal when a DEP-5 stanza is NOASSERTION or unmapped", () => {
+    expect(licenceReasons([pkg(["NOASSERTION", "MIT"])], POLICY)).toEqual(["licence-unknown:dpkg:libfoo"]);
+    expect(licenceReasons([pkg(["NOASSERTION", "GPL-2+"])], POLICY)).toEqual([
+      "copyleft:dpkg:libfoo((NOASSERTION) AND (GPL-2.0-or-later))",
+      "licence-unknown:dpkg:libfoo",
+    ]);
+    expect(licenceReasons([pkg(["GPL-2+ or CustomFoo"])], POLICY)).toEqual([
+      "copyleft:dpkg:libfoo(GPL-2.0-or-later OR CustomFoo)",
+      "licence-unknown:dpkg:libfoo",
+    ]);
+  });
 });
 
 describe("SPDX tree evaluation in verdict path", () => {

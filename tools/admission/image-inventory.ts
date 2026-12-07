@@ -134,17 +134,24 @@ function isDep5(text: string): boolean {
 }
 
 /**
- * The licence expressions a DEP-5 copyright states, one per `License:` field, deduplicated in
- * first-seen order. A field is kept whole: `GPL-2.0-only or PostgreSQL` and
- * `Apache-2.0 with LLVM-exception` are single DEP-5 expressions, never a list of words. A clause
- * indented under a field or starting with `#` is prose or a comment and is not read.
+ * The licence expressions a DEP-5 copyright states, parsed paragraph by paragraph and deduplicated
+ * in first-seen order. Every `Files:` paragraph must carry a `License:` field with a non-empty
+ * first line; a missing or inline-only `License:` emits `NOASSERTION` so the package fails closed
+ * as `licence-unknown` in addition to any recognised refusal.
  */
 function dep5Licences(text: string): string[] {
   const expressions: string[] = [];
-  for (const stanza of text.split(/\r?\n\r?\n/)) {
-    for (const match of stanza.matchAll(/^License:[ \t]*(.*)$/gm)) {
+  for (const stanza of text.split(/\r?\n[ \t]*\r?\n/)) {
+    if (!stanza.trim()) continue;
+    const hasFiles = /^Files:[ \t]*\S/m.test(stanza);
+    const matches = [...stanza.matchAll(/^License:[ \t]*(.*)$/gm)];
+    if (hasFiles && matches.length === 0) {
+      expressions.push("NOASSERTION");
+      continue;
+    }
+    for (const match of matches) {
       const expression = match[1]!.trim().replace(/\s+/g, " ");
-      if (expression) expressions.push(expression);
+      expressions.push(expression || "NOASSERTION");
     }
   }
   // The caller joins the entries with AND: several stanzas of one copyright are the licences of
