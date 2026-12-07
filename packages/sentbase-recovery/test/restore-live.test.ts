@@ -207,6 +207,12 @@ function makeTargetHarness(
     shortOfTargetFirst?: boolean;
     shortOfTargetAlways?: boolean;
     dieDuringReplayFirst?: boolean;
+    /** First `pg_ctl -w start` times out while the postmaster keeps recovering (P0-2). */
+    startTimeoutOnceThenRun?: boolean;
+    /** Second `pg_ctl start` dies with an unrelated FATAL (P1-7 log isolation). */
+    fatalSecondStart?: boolean;
+    /** `pg_ctl stop` exits non-zero, so the shutdown can never be confirmed (P1-6). */
+    stopFails?: boolean;
     pgdataEntries?: string[];
   } = {},
 ) {
@@ -249,6 +255,10 @@ function makeTargetHarness(
       const sep = args.indexOf("--");
       const cmd = args.slice(sep + 2);
       if (cmd[0] === "mkdir" || cmd[0] === "chmod" || cmd[0] === "rm") {
+        // The runner truncates postgres.log before every startPg: model per-attempt log isolation.
+        if (cmd[0] === "rm" && typeof cmd[cmd.length - 1] === "string" && cmd[cmd.length - 1]!.endsWith("/postgres.log")) {
+          logText = "";
+        }
         return { stdout: "", stderr: "", code: 0 };
       }
       if (cmd[0] === "ls") {
@@ -274,8 +284,26 @@ function makeTargetHarness(
         return { stdout: buf.toString("utf8"), stderr: "", code: 0 };
       }
       if (cmd[0] === "pg_ctl") {
+        if (cmd.includes("status")) {
+          return pgRunning
+            ? { stdout: "pg_ctl: server is running\n", stderr: "", code: 0 }
+            : { stdout: "pg_ctl: no server running\n", stderr: "", code: 3 };
+        }
         if (cmd.includes("start")) {
           pgCtlStarts += 1;
+          if (opts.startTimeoutOnceThenRun && pgCtlStarts === 1) {
+            // `pg_ctl -w` timed out, but the postmaster keeps recovering: unknown state, not a refusal.
+            pgRunning = true;
+            crashed = false;
+            logText = "LOG:  starting PostgreSQL 16.9, waiting for server to start\n";
+            return { stdout: "", stderr: "pg_ctl: server did not start in time", code: 1 };
+          }
+          if (opts.fatalSecondStart && pgCtlStarts === 2) {
+            pgRunning = false;
+            crashed = true;
+            logText = "FATAL:  password authentication failed for user \"sentbase_archive\"\n";
+            return { stdout: "", stderr: "pg_ctl: could not start server", code: 1 };
+          }
           const autoConf = writtenFiles.get("/var/lib/postgresql/restore/pgdata/postgresql.auto.conf")?.toString("utf8") ?? "";
           const hasTarget = autoConf.includes("recovery_target_time =");
           if (hasTarget && (opts.shortOfTargetAlways || (opts.shortOfTargetFirst && pgCtlStarts === 1))) {
@@ -295,6 +323,9 @@ function makeTargetHarness(
           return { stdout: "server started\n", stderr: "", code: 0 };
         }
         if (cmd.includes("stop")) {
+          if (opts.stopFails) {
+            return { stdout: "", stderr: "pg_ctl: server did not stop in time", code: 1 };
+          }
           pgRunning = false;
           return { stdout: "server stopped\n", stderr: "", code: 0 };
         }
@@ -608,7 +639,7 @@ describe("live restore end-to-end", () => {
     expect(res.error).not.toContain("did not pause");
   });
 
-  it("starts directly without target settings when the chain is truncated at a gap under --allow-earlier (S2)", async () => {
+  it("records targetReached earlier with the requested targetTime and the missing segment for a gap-truncated instant restore under --allow-earlier (S2, P0-1)", async () => {
     const keys = generateKeyPair();
     const config = makeConfig(keys.publicKey);
     const targetConfig = parseTargetConfig(
@@ -646,10 +677,234 @@ describe("live restore end-to-end", () => {
     expect(res.error).toBeUndefined();
     expect(res.exitCode).toBe(0);
     expect(h.pgCtlStarts).toBe(1);
-    expect(res.receipt!.targetReached).toBe("latest");
-    expect(res.receipt!.targetTime).toBe("latest");
+    // The requested instant is preserved: a gap-truncated restore never borrows `latest`.
+    expect(res.receipt!.targetTime).toBe("2026-12-07T10:25:00Z");
+    expect(res.receipt!.targetReached).toBe("earlier");
+    expect(res.receipt!.allowEarlier).toBe(true);
+    expect(res.receipt!.gapSegment).toBe("000000010000000000000003");
+    expect(res.receipt!.endOfWalEvidence).toBeUndefined();
     const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
     expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("records targetReached earlier for a latest request truncated at a gap under --allow-earlier (P0-1)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedGapArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "latest",
+      allowEarlier: true,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.receipt!.targetTime).toBe("latest");
+    expect(res.receipt!.targetReached).toBe("earlier");
+    expect(res.receipt!.allowEarlier).toBe(true);
+    expect(res.receipt!.gapSegment).toBe("000000010000000000000003");
+    expect(h.pgRunning).toBe(false);
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("pauses at the target without --allow-earlier when the gap is entirely after the target window (P1-1)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedGapArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:04:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      walWindowSlackMs: 0,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.receipt!.targetReached).toBe("instant");
+    expect(res.receipt!.targetTime).toBe("2026-12-07T10:04:00Z");
+    expect(res.receipt!.allowEarlier).toBeUndefined();
+    expect(res.receipt!.gapSegment).toBeUndefined();
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("continues into pause/promotion when pg_ctl -w times out but the postmaster is up (P0-2)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket, { startTimeoutOnceThenRun: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:03:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      replayTimeoutMs: 5_000,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.receipt!.targetReached).toBe("instant");
+    // No orphaned postmaster: the confirmed stop ran on the only exit path.
+    expect(h.pgRunning).toBe(false);
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("refuses with exit 3 and no receipt when the postmaster cannot be confirmed stopped (P1-6)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket, { stopFails: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:03:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      replayTimeoutMs: 5_000,
+      synthetic: true,
+    });
+    // Replay, probe and checks all passed, but the volume may still run the postmaster.
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/could not be confirmed stopped/);
+    expect(res.receipt).toBeNull();
+  });
+
+  it("classifies only the current attempt's log: a first-attempt short-of-target line cannot route a second attempt that dies with FATAL (P1-7)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket, { shortOfTargetFirst: true, fatalSecondStart: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      replayTimeoutMs: 5_000,
+      synthetic: true,
+    });
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toContain("password authentication failed");
+    expect(res.receipt).toBeNull();
   });
 
   it("refuses before replay naming the missing segment when the chain has a gap without --allow-earlier (S2)", async () => {
