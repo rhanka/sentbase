@@ -8,6 +8,7 @@ import {
   orderSpool,
   planArchive,
   probeKey,
+  removableAfter,
   sealObject,
   unarchivedBytes,
 } from "../src/archive.js";
@@ -72,7 +73,7 @@ describe("archive plan", () => {
   const prefix = "geo/geo-prod/v1/";
   const files = [{ name: seg(1), bytes: size }, { name: seg(2), bytes: size }];
 
-  it("uploads to every target, required or not", () => {
+  it("uploads to every target and keeps removable false until required uploads complete", () => {
     const steps = planArchive({
       prefix,
       timeline: 1,
@@ -85,7 +86,53 @@ describe("archive plan", () => {
     });
     expect(steps[0]!.objectKey).toBe(`${prefix}wal/00000001/${seg(1)}.zst.sbenc`);
     expect(steps[0]!.uploads.map((u) => u.action)).toEqual(["upload", "upload"]);
+    expect(steps[0]!.alreadyComplete).toBe(false);
+    expect(steps[0]!.removable).toBe(false);
+    expect(removableAfter(steps[0]!, new Set())).toBe(false);
+    expect(removableAfter(steps[0]!, new Set(["second"]))).toBe(false);
+    expect(removableAfter(steps[0]!, new Set(["offsite"]))).toBe(true);
+  });
+
+  it("marks alreadyComplete and removable true when every required target already holds the sealed size", () => {
+    const steps = planArchive({
+      prefix,
+      timeline: 1,
+      files: [files[0]!],
+      expectedSizes: { [seg(1)]: 500 },
+      targets: [
+        { name: "offsite", required: true, present: { [seg(1)]: { size: 500 } } },
+        { name: "second", required: false, present: { [seg(1)]: null } },
+      ],
+    });
+    expect(steps[0]!.uploads.map((u) => u.action)).toEqual(["skip", "upload"]);
+    expect(steps[0]!.alreadyComplete).toBe(true);
     expect(steps[0]!.removable).toBe(true);
+    expect(removableAfter(steps[0]!, new Set())).toBe(true);
+  });
+
+  it("refuses to fall back to uncompressed spool bytes when expectedSizes omits a file", () => {
+    expect(() =>
+      planArchive({
+        prefix,
+        timeline: 1,
+        files: [files[0]!],
+        expectedSizes: {},
+        targets: [{ name: "offsite", required: true, present: { [seg(1)]: null } }],
+      }),
+    ).toThrow(/expected sealed size/);
+  });
+
+  it("fails closed on removable when no required target is configured", () => {
+    const steps = planArchive({
+      prefix,
+      timeline: 1,
+      files: [files[0]!],
+      expectedSizes: { [seg(1)]: 500 },
+      targets: [{ name: "second", required: false, present: { [seg(1)]: { size: 500 } } }],
+    });
+    expect(steps[0]!.alreadyComplete).toBe(false);
+    expect(steps[0]!.removable).toBe(false);
+    expect(removableAfter(steps[0]!, new Set(["second"]))).toBe(false);
   });
 
   it("stops the whole file when any target holds another size", () => {
@@ -100,7 +147,9 @@ describe("archive plan", () => {
       ],
     });
     expect(steps[0]!.stop).toBe(true);
+    expect(steps[0]!.alreadyComplete).toBe(false);
     expect(steps[0]!.removable).toBe(false);
+    expect(removableAfter(steps[0]!, new Set(["offsite", "second"]))).toBe(false);
   });
 
   it("keeps the spool file when a required target fails but an optional one succeeds", () => {
@@ -111,6 +160,7 @@ describe("archive plan", () => {
       expectedSizes: { [seg(1)]: 500 },
       targets: [{ name: "offsite", required: true, present: { [seg(1)]: { size: 12 } } }],
     });
+    expect(steps[0]!.alreadyComplete).toBe(false);
     expect(steps[0]!.removable).toBe(false);
   });
 });

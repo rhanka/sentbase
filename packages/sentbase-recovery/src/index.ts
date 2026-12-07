@@ -104,6 +104,7 @@ export {
   decideUpload,
   sealObject,
   planArchive,
+  removableAfter,
   buildHeartbeat,
   unarchivedBytes,
   heartbeatKey,
