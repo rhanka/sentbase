@@ -179,6 +179,9 @@ async function clearSpool(container = primary): Promise<void> {
 }
 
 async function switchAndWaitSpool(container = primary): Promise<string> {
+  // pg_switch_wal() is a no-op when nothing was written since the last switch, so the segment would never
+  // be archived; commit one row first so the current segment is never empty.
+  await execPgSql(container, "CREATE TABLE IF NOT EXISTS lab_wal_tick(at timestamptz); INSERT INTO lab_wal_tick VALUES (now())");
   const seg = (await execPgSql(container, "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")).trim();
   await execPgSql(container, "SELECT pg_switch_wal()");
   const deadline = Date.now() + 60_000;
