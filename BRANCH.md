@@ -82,11 +82,11 @@ one conformance entry point and seal a receipt. The package never imports the li
 - [x] **Lot C — Remaining cases and route probes**
   - [x] C3, C4, C5, C6, C9, C10; `route-probes.ts`; model subject completed; model token function
   - [x] Lot gate: full run all-pass on the model
-- [ ] **Lot D — Kill matrix, drill, pack, CI**
-  - [ ] `test-pg/mutants.ts` + kill-matrix harness with declared `coupled`
-  - [ ] `verifyRestoredCopyRecoveryV1` against a read-only model session
-  - [ ] `make pack-oauth-contract`, CI jobs, PostgreSQL test image licence entry
-  - [ ] Lot gate: kill matrix holds; tarball checks green; `make check`
+- [x] **Lot D — Kill matrix, drill, pack, CI**
+  - [x] `test-pg/mutants.ts` + kill-matrix harness with declared `coupled`
+  - [x] `verifyRestoredCopyRecoveryV1` against a read-only model session
+  - [x] `make pack-oauth-contract`, CI jobs, PostgreSQL test image licence entry
+  - [x] Lot gate: kill matrix holds; tarball checks green; `make check`
 - [ ] **Lot N — Final validation**
   - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`,
         `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
