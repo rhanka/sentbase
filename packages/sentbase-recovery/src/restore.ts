@@ -35,6 +35,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
 const OPTION = /^-[A-Za-z] [A-Za-z0-9_=.,:/-]+$/;
 
 /**
+ * `stagingDir` and `pgdata` reach `restore_command = 'cp <stagingDir>/%f %p'`, which PostgreSQL hands to
+ * `/bin/sh -c`, and they are parsed out of a single-quoted `postgresql.auto.conf` value. Only a plain
+ * absolute path can be interpolated there: no quote, no `%`, no shell metacharacter, no `..` segment.
+ */
+const SHELL_PATH = /^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9/_.-]+$/;
+
+/**
  * Validates `target.json` (design §7). The target must not designate the source: restoring onto the live
  * container would overwrite the database it is reading its archive from.
  */
@@ -63,9 +70,13 @@ export function parseTargetConfig(
   for (const [field, value] of [["pgdata", pgdata], ["stagingDir", stagingDir]] as const) {
     if (!value) errors.push(`target ${field} is required`);
     else if (!isAbsolute(value)) errors.push(`target ${field} must be an absolute path`);
+    else if (!SHELL_PATH.test(value)) errors.push(`target ${field} must be a plain absolute path`);
   }
   if (pgdata && stagingDir && isInside(stagingDir, pgdata)) {
     errors.push("target stagingDir must be outside pgdata");
+  }
+  if (pgdata && stagingDir && isInside(pgdata, stagingDir)) {
+    errors.push("target pgdata must be outside stagingDir");
   }
 
   const postgresOptions: string[] = [];
@@ -111,6 +122,7 @@ export const MANAGED_END = "# end sentbase-recovery (restore)";
 
 export function restoreCommandLine(stagingDir: string): string {
   if (!isAbsolute(stagingDir)) throw new Error("stagingDir must be an absolute path");
+  if (!SHELL_PATH.test(stagingDir)) throw new Error("stagingDir must be a plain absolute path");
   return `restore_command = 'cp ${stagingDir}/%f %p'`;
 }
 
@@ -164,14 +176,16 @@ export function renderAutoConf(existing: string, block: string): string {
   return (trimmed ? trimmed + "\n" : "") + block + "\n";
 }
 
-/** After the write probe, only the permanent part stays: the volume is cut over with archiving off. */
-export function permanentAutoConf(block: string): string {
-  return [
-    MANAGED_BEGIN,
-    "archive_mode = off",
-    "archive_command = '/bin/false'",
-    MANAGED_END,
-  ].join("\n");
+/**
+ * After the write probe, only the permanent part stays: the volume is cut over with archiving off. Every
+ * other line of the restored `postgresql.auto.conf` (`shared_preload_libraries`, TLS, `max_connections`…)
+ * was set by `ALTER SYSTEM` on the source and must survive, so the argument is the file to rewrite.
+ */
+export function permanentAutoConf(existing: string): string {
+  return renderAutoConf(
+    existing,
+    [MANAGED_BEGIN, "archive_mode = off", "archive_command = '/bin/false'", MANAGED_END].join("\n"),
+  );
 }
 
 export interface SegmentObject {

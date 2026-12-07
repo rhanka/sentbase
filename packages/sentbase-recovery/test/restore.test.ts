@@ -45,6 +45,26 @@ describe("target config", () => {
     expect(() => parseTargetConfig({ ...base, pgdata: "data/pgdata" })).toThrow(/absolute/);
   });
 
+  it("refuses a staging path that could inject into restore_command or auto.conf", () => {
+    for (const stagingDir of [
+      "/var/lib/postgresql/st; rm -rf /",
+      "/var/lib/postgresql/st'$()",
+      "/var/lib/postgresql/st age",
+      "/var/lib/postgresql/%f/st",
+      "/var/lib/postgresql/../../etc",
+      "/var/lib/postgresql/st\nage",
+    ]) {
+      expect(() => parseTargetConfig({ ...base, stagingDir })).toThrow(TargetConfigError);
+    }
+    expect(() => restoreCommandLine("/var/lib/postgresql/st; touch /x")).toThrow(/plain absolute path/);
+  });
+
+  it("refuses a pgdata that nests the staging directory", () => {
+    expect(() =>
+      parseTargetConfig({ ...base, pgdata: "/var/lib/postgresql/staging/pgdata" }),
+    ).toThrow(/pgdata must be outside stagingDir/);
+  });
+
   it("refuses the source itself, by container or by pod", () => {
     const same = { transport: "docker" as const, container: "pg-primary", namespace: undefined, pod: undefined };
     expect(() => parseTargetConfig(base, same)).not.toThrow();
@@ -125,6 +145,21 @@ describe("recovery configuration", () => {
     expect(permanent).not.toContain("recovery_target_timeline");
     expect(permanent).toContain("archive_mode = off");
     expect(permanent).toContain("archive_command = '/bin/false'");
+  });
+
+  it("keeps the settings ALTER SYSTEM had written around the managed block", () => {
+    const existing = [
+      "shared_preload_libraries = 'pg_stat_statements'",
+      "max_connections = '200'",
+      managedBlock({ timeline: 2, stagingDir: "/s", targetTime: null }),
+      "ssl = 'on'",
+    ].join("\n");
+    const permanent = permanentAutoConf(existing);
+    expect(permanent).toContain("shared_preload_libraries = 'pg_stat_statements'");
+    expect(permanent).toContain("max_connections = '200'");
+    expect(permanent).toContain("ssl = 'on'");
+    expect(permanent.match(/archive_mode = off/g)).toHaveLength(1);
+    expect(permanent.trimEnd().endsWith("# end sentbase-recovery (restore)")).toBe(true);
   });
 });
 
