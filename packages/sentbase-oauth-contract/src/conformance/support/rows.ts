@@ -8,6 +8,7 @@
 
 import { createHash } from "node:crypto";
 import type { SchemaManifestV1, SqlPort } from "../../ports/index.js";
+import { CheckFailure } from "./check-context.js";
 
 export interface RowValue {
   table: string;
@@ -15,28 +16,70 @@ export interface RowValue {
   value: unknown;
 }
 
-const MAX_ROWS = 5_000;
+const PAGE_SIZE = 5_000;
+const CTID_COL = "__l03_ctid";
 
-/** Every column of every manifest table, as `RowValue`s, for one schema. */
+/**
+ * Every column of every manifest table, as `RowValue`s, for one schema.
+ * Pages through heap tables in `ctid` order until exhausted so tables past `PAGE_SIZE` rows are
+ * never silently truncated. For views or partitioned tables without `ctid`, fails closed with
+ * `not-covered` if the row count exceeds `PAGE_SIZE`.
+ */
 export async function rowValues(adminSql: SqlPort, manifest: SchemaManifestV1): Promise<RowValue[]> {
   const out: RowValue[] = [];
   for (const table of manifest.tables) {
-    let rows: Record<string, unknown>[];
-    try {
-      rows = (
-        await adminSql.query(`SELECT * FROM "${manifest.schema}"."${table}" LIMIT ${MAX_ROWS}`)
-      ).rows;
-    } catch {
-      // A view or a sequence has no rows to read; the manifest may list it.
-      continue;
-    }
+    const qualified = `"${manifest.schema}"."${table}"`;
+    const rows = await readAllRows(adminSql, qualified, table);
     for (const row of rows) {
       // Ordered by column name, so two snapshots of the same rows render identically whatever
       // order the server returned the columns in.
-      for (const column of Object.keys(row).sort()) out.push({ table, column, value: row[column] });
+      for (const column of Object.keys(row).sort()) {
+        if (column === CTID_COL) continue;
+        out.push({ table, column, value: row[column] });
+      }
     }
   }
   return out;
+}
+
+async function readAllRows(adminSql: SqlPort, qualified: string, table: string): Promise<Record<string, unknown>[]> {
+  let cursor: string | null = null;
+  const all: Record<string, unknown>[] = [];
+  try {
+    for (;;) {
+      const page: Record<string, unknown>[] =
+        cursor === null
+          ? (
+              await adminSql.query(
+                `SELECT ctid::text AS "${CTID_COL}", * FROM ${qualified} ORDER BY ctid LIMIT $1`,
+                [PAGE_SIZE],
+              )
+            ).rows
+          : (
+              await adminSql.query(
+                `SELECT ctid::text AS "${CTID_COL}", * FROM ${qualified} WHERE ctid > $1::tid ORDER BY ctid LIMIT $2`,
+                [cursor, PAGE_SIZE],
+              )
+            ).rows;
+      for (const row of page) all.push(row);
+      if (page.length < PAGE_SIZE) return all;
+      const last: unknown = page.at(-1)?.[CTID_COL];
+      if (typeof last !== "string") throw new CheckFailure("not-covered", "row-cursor:" + table);
+      cursor = last;
+    }
+  } catch (error) {
+    if (error instanceof CheckFailure) throw error;
+    let count: number;
+    try {
+      const counted = (await adminSql.query(`SELECT count(*)::int AS count FROM ${qualified}`)).rows;
+      count = Number(counted[0]?.count ?? 0);
+    } catch {
+      // A sequence has no rows to read; the manifest may list it.
+      return [];
+    }
+    if (count > PAGE_SIZE) throw new CheckFailure("not-covered", "row-limit:" + table);
+    return (await adminSql.query(`SELECT * FROM ${qualified}`)).rows;
+  }
 }
 
 function render(value: unknown): string {
