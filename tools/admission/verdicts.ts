@@ -278,12 +278,10 @@ export function operandReasons(
 
 // --- dockerfile rules (rule 6) ----------------------------------------------------------
 
-// Mutating or network-resolving commands. `apk` is matched on its subcommand, never on the bare
-// word, because `apk info -v` is a read-only assertion: the options between `apk` and the
-// subcommand (`--no-cache`, `-U`, `--update`, …) are skipped.
-const APK_MUTATION = /^apk(?:\s+-{1,2}[A-Za-z0-9][A-Za-z0-9=-]*)*\s+(?:add|del|upgrade|update|fetch)\b/;
-// busybox applets that change the image during the build.
-const BUILTIN_MUTATION = /^(?:addgroup|adduser|delgroup|deluser)$/;
+// Mutating or network-resolving commands. `apk` is matched on its subcommand against the full RUN
+// body, never on bare words, because `apk info -v` is a read-only assertion: any options between
+// `apk` and the subcommand (`--no-cache`, `-U`, `--update`, …) are skipped.
+const APK_MUTATION = /\bapk(?:\s+-{1,2}[A-Za-z0-9][A-Za-z0-9=.-]*)*\s+(?:add|del|upgrade|update|fetch)\b/;
 const LIVE_RESOLUTION = /\b(apt(?:-get)?|dnf|yum|pip3?|npm|cargo|curl|wget)\b/;
 // A pinned base is a reference whose digest is a full lower-case sha256, anchored at the end of the
 // word so a truncated digest, another algorithm or an upper-case hex cannot pass.
@@ -304,18 +302,35 @@ function instructions(text: string): string[] {
       pending = null;
       continue;
     }
+    const continued = line.endsWith("\\");
+    const stripped = continued ? line.slice(0, -1).trimEnd() : line;
     if (pending !== null) {
-      lines[lines.length - 1] = `${pending} ${line.replace(/\\$/, "").trim()}`;
+      lines[lines.length - 1] = `${pending} ${stripped}`.trim();
     } else {
-      lines.push(line);
+      lines.push(stripped);
     }
-    pending = line.endsWith("\\") ? lines[lines.length - 1]! : null;
+    pending = continued ? lines[lines.length - 1]! : null;
   }
   return lines;
 }
 
 function shellWords(value: string): string[] {
   return value.split(/\s+/).filter((word) => word.length > 0);
+}
+
+function runCommandText(body: string): string {
+  const trimmed = body.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+        return parsed.join(" ");
+      }
+    } catch {
+      // Fall through to raw shell text when not valid JSON exec form.
+    }
+  }
+  return body;
 }
 
 /**
@@ -342,12 +357,10 @@ export function dockerfileReasons(text: string, options: { buildOutputs: string[
       continue;
     }
     if (upper === "RUN") {
-      // `apk info -v` is a read-only assertion and passes.
-      const words = shellWords(body);
-      // A read-only `apk info -v` assertion resolves nothing and passes. Anything else runs through
-      // LIVE_RESOLUTION or one of the applets below, which change the image the base digest describes.
-      const mutation = words.some((word) => APK_MUTATION.test(word) || BUILTIN_MUTATION.test(word));
-      if (LIVE_RESOLUTION.test(body) || mutation) reasons.push("dockerfile-live-resolution");
+      // A read-only `apk info -v` assertion resolves nothing and passes. Mutating `apk`
+      // subcommands and live-resolution tools are checked across the full joined RUN body.
+      const command = runCommandText(body);
+      if (LIVE_RESOLUTION.test(command) || APK_MUTATION.test(command)) reasons.push("dockerfile-live-resolution");
       continue;
     }
     if (upper === "COPY") {
