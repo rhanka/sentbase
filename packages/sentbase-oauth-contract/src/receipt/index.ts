@@ -12,6 +12,29 @@ export const RECEIPT_FORMAT = "sentbase.l0-3.receipt/1";
 export const CASE_IDS = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"] as const;
 export type CaseId = (typeof CASE_IDS)[number];
 
+/** Frozen check-id set per case (§5.2), single source of truth for receipt verification. */
+export const CASE_CHECK_IDS: Readonly<Record<CaseId, readonly string[]>> = Object.freeze({
+  C1: Object.freeze(["c1.redeem-once", "c1.repeat", "c1.race", "c1.expired", "c1.wrong-binding", "c1.uniform", "c1.rollback"]),
+  C2: Object.freeze(["c2.rotate", "c2.race", "c2.reuse-revokes", "c2.client-binding", "c2.expiry"]),
+  C3: Object.freeze(["c3.revoke-affected", "c3.tenant-isolation", "c3.refuse-new", "c3.return"]),
+  C4: Object.freeze(["c4.remove", "c4.fact-only", "c4.tenant-isolation", "c4.workspace", "c4.re-enrol", "c4.account", "c4.ttl-bound"]),
+  C5: Object.freeze(["c5.publish-before-use", "c5.activate", "c5.keep-old", "c5.at-rest", "c5.aad"]),
+  C6: Object.freeze(["c6.refuse-startup", "c6.rewrap-online", "c6.rewrap-resume", "c6.retire-old", "c6.independent-recovery", "c6.no-recovery-without-kek"]),
+  C7: Object.freeze(["c7.state-once", "c7.state-race", "c7.state-expiry", "c7.state-rollback", "c7.consent-key", "c7.cross-tenant-grant", "c7.tenantless"]),
+  C8: Object.freeze(["c8.atomic-each", "c8.storage-failure", "c8.jwks-atomic", "c8.revoke-then-refresh", "c8.refresh-then-revoke", "c8.race-mix"]),
+  C9: Object.freeze(["c9.ordered", "c9.replay-noop", "c9.concurrent", "c9.own-schema", "c9.downgrade", "c9.two-schemas"]),
+  C10: Object.freeze(["c10.logs", "c10.errors", "c10.sql", "c10.rows", "c10.receipt"]),
+});
+
+/** Frozen check-id set for route probes (§5.3). */
+export const ROUTE_PROBE_IDS: readonly string[] = Object.freeze([
+  "r1.code-uniform",
+  "r1.offline-gate",
+  "r2.refresh-race",
+  "r3.ttl",
+  "r4.no-secret",
+]);
+
 export const CHECK_RESULTS = ["pass", "fail", "not-covered"] as const;
 export type CheckResult = (typeof CHECK_RESULTS)[number];
 
@@ -179,40 +202,171 @@ function integersOnly(value: unknown): boolean {
   return true;
 }
 
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isString);
+}
+
+function hasExactSet(actual: readonly string[], expected: readonly string[]): boolean {
+  if (actual.length !== expected.length) return false;
+  const seen = new Set(actual);
+  if (seen.size !== expected.length) return false;
+  return expected.every((id) => seen.has(id));
+}
+
+function expectedCaseResult(checks: readonly Record<string, unknown>[]): CheckResult {
+  if (checks.every((check) => check.result === "not-covered")) return "not-covered";
+  return checks.every((check) => check.result === "pass") ? "pass" : "fail";
+}
+
+function validateChecks(
+  raw: unknown,
+  expectedIds: readonly string[],
+  issueBucket: "cases" | "routes",
+  issues: string[],
+): Record<string, unknown>[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    issues.push(issueBucket);
+    return [];
+  }
+  const list: Record<string, unknown>[] = [];
+  const ids: string[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item) || !isString(item.id)) {
+      issues.push(issueBucket);
+      continue;
+    }
+    list.push(item);
+    ids.push(item.id);
+    if (!(CHECK_RESULTS as readonly unknown[]).includes(item.result)) issues.push("vocabulary");
+    if (item.code !== undefined && !(FAILURE_CODES as readonly unknown[]).includes(item.code)) issues.push("vocabulary");
+    if (item.ref !== undefined && !isString(item.ref)) issues.push("format");
+  }
+  if (!hasExactSet(ids, expectedIds)) issues.push(issueBucket);
+  return list;
+}
+
+function validateMetadata(receipt: Record<string, unknown>, issues: string[]): void {
+  const { suite, library, upstream, host, peers, closure, schema, policy, kek } = receipt;
+  if (!isPlainObject(suite) || !isString(suite.name) || !isString(suite.version) || !isString(suite.integrity) || !isString(suite.fixtureDigest))
+    issues.push("format");
+  if (!isPlainObject(library) || !isString(library.name) || !isString(library.version) || !isString(library.integrity))
+    issues.push("format");
+  if (
+    !Array.isArray(upstream) ||
+    !upstream.every(
+      (u) => isPlainObject(u) && isString(u.name) && isString(u.repository) && isString(u.sourceSha) && isString(u.workflow) && isString(u.runId),
+    )
+  )
+    issues.push("format");
+  if (!isPlainObject(host) || !isString(host.id) || !isString(host.repository) || !isString(host.sha) || typeof host.dirty !== "boolean")
+    issues.push("format");
+  if (
+    !isPlainObject(peers) ||
+    !isString(peers.node) ||
+    !isString(peers.postgresServer) ||
+    !isPlainObject(peers.pg) ||
+    !isString(peers.pg.version) ||
+    !isString(peers.pg.integrity)
+  )
+    issues.push("format");
+  if (!isPlainObject(closure) || !isString(closure.lockfileSha256) || !isInt(closure.lockfileVersion) || !isString(closure.licenceVerdictRef))
+    issues.push("format");
+  if (!isPlainObject(schema) || !isStringArray(schema.names) || !isString(schema.migrationHead) || !isString(schema.catalogDigest))
+    issues.push("format");
+  if (
+    !isPlainObject(policy) ||
+    !isInt(policy.accessTokenTtlSeconds) ||
+    !isInt(policy.maxAccessTokenTtlSeconds) ||
+    !isInt(policy.refreshTtlSeconds) ||
+    !isInt(policy.authCodeTtlSeconds) ||
+    !isInt(policy.jwksPropagationSeconds) ||
+    !isInt(policy.verificationSkewSeconds) ||
+    !isString(policy.c2RaceLoserPolicy) ||
+    !isString(policy.c3PartialWithdrawal)
+  )
+    issues.push("format");
+  if (!isPlainObject(kek) || !isString(kek.providerId) || !isStringArray(kek.versionsSeen) || kek.recoverySource !== "live-schema")
+    issues.push("format");
+  if (!isString(receipt.startedAt) || !isString(receipt.finishedAt)) issues.push("format");
+}
+
 function shapeIssues(receipt: Record<string, unknown>): string[] {
   const issues: string[] = [];
   if (receipt.format !== RECEIPT_FORMAT) issues.push("format");
   if (typeof receipt.admissible !== "boolean") issues.push("admissible");
-  if (!Array.isArray(receipt.inadmissibleReasons) || !receipt.inadmissibleReasons.every((r) => (INADMISSIBLE_REASONS as readonly unknown[]).includes(r)))
-    issues.push("vocabulary");
+  const validReasons =
+    Array.isArray(receipt.inadmissibleReasons) &&
+    receipt.inadmissibleReasons.every((r) => (INADMISSIBLE_REASONS as readonly unknown[]).includes(r));
+  if (!validReasons) issues.push("vocabulary");
   if (!integersOnly(receipt)) issues.push("integer");
-  const cases = Array.isArray(receipt.cases) ? (receipt.cases as Record<string, unknown>[]) : null;
-  if (!cases) {
+  validateMetadata(receipt, issues);
+
+  let hasNotCovered = false;
+  const cases = Array.isArray(receipt.cases) ? receipt.cases : null;
+  if (!cases || cases.length !== CASE_IDS.length) {
     issues.push("cases");
-    return issues;
-  }
-  const declared = new Set(cases.map((entry) => entry.id));
-  if (cases.length !== CASE_IDS.length || CASE_IDS.some((id) => !declared.has(id))) issues.push("cases");
-  for (const entry of cases) {
-    if (!(CASE_IDS as readonly unknown[]).includes(entry.id)) issues.push("vocabulary");
-    if (!(CHECK_RESULTS as readonly unknown[]).includes(entry.result)) issues.push("vocabulary");
-    const checks = Array.isArray(entry.checks) ? (entry.checks as Record<string, unknown>[]) : [];
-    for (const check of checks) {
-      if (!(CHECK_RESULTS as readonly unknown[]).includes(check.result)) issues.push("vocabulary");
-      if (check.code !== undefined && !(FAILURE_CODES as readonly unknown[]).includes(check.code))
+  } else {
+    const declared = new Set<unknown>();
+    for (const entry of cases) {
+      if (!isPlainObject(entry)) {
+        issues.push("cases");
+        continue;
+      }
+      declared.add(entry.id);
+      if (!(CASE_IDS as readonly unknown[]).includes(entry.id)) {
         issues.push("vocabulary");
+        continue;
+      }
+      if (!(CHECK_RESULTS as readonly unknown[]).includes(entry.result)) issues.push("vocabulary");
+      if (!isInt(entry.durationMs) || entry.durationMs < 0) issues.push("format");
+      const expectedIds = CASE_CHECK_IDS[entry.id as CaseId];
+      const checks = validateChecks(entry.checks, expectedIds, "cases", issues);
+      if (checks.length > 0 && entry.result !== expectedCaseResult(checks)) issues.push("cases");
+      if (entry.result === "not-covered" || checks.some((c) => c.result === "not-covered")) hasNotCovered = true;
     }
-    const expected = checks.every((check) => check.result === "pass") ? "pass" : "fail";
-    if (entry.result !== "not-covered" && entry.result !== expected) issues.push("cases");
+    if (CASE_IDS.some((id) => !declared.has(id))) issues.push("cases");
   }
-  const probes = receipt.routeProbes as Record<string, unknown> | undefined;
-  if (!probes || !["covered", "N-A"].includes(String(probes.status))) issues.push("routes");
+
+  const probes = receipt.routeProbes;
+  if (!isPlainObject(probes) || (probes.status !== "covered" && probes.status !== "N-A")) {
+    issues.push("routes");
+  } else if (probes.status === "N-A") {
+    if (!isString(probes.reason) || probes.reason.length === 0) issues.push("routes");
+  } else {
+    const probeChecks = validateChecks(probes.checks, ROUTE_PROBE_IDS, "routes", issues);
+    if (probeChecks.some((c) => c.result === "not-covered")) hasNotCovered = true;
+  }
+
+  // Derivable admissibility consistency rules (§6).
+  if (typeof receipt.admissible === "boolean" && validReasons) {
+    const reasonList = receipt.inadmissibleReasons as InadmissibleReason[];
+    if (receipt.admissible !== (reasonList.length === 0)) issues.push("admissible");
+    if (isPlainObject(receipt.host) && receipt.host.dirty === true && !reasonList.includes("dirty-tree")) {
+      issues.push("admissible");
+    }
+    if (isPlainObject(receipt.suite) && isString(receipt.suite.version) && receipt.suite.version.includes("-") && !reasonList.includes("prerelease-suite")) {
+      issues.push("admissible");
+    }
+    if (hasNotCovered && !reasonList.includes("not-covered-check")) issues.push("admissible");
+  }
   return issues;
 }
 
 function digestIssue(receipt: Record<string, unknown>): string[] {
   if (typeof receipt.sha256 !== "string") return ["digest"];
-  return receiptDigest(receipt as unknown as ReceiptV1) === receipt.sha256 ? [] : ["digest"];
+  try {
+    return receiptDigest(receipt as unknown as ReceiptV1) === receipt.sha256 ? [] : ["digest"];
+  } catch {
+    return ["format", "digest"];
+  }
 }
 
 /** Checks shape, closed vocabularies and the digest. */
@@ -229,7 +383,7 @@ export interface PairOptionsV1 {
 const FROZEN_POLICY = ["c2RaceLoserPolicy", "c3PartialWithdrawal", "maxAccessTokenTtlSeconds"] as const;
 
 function routesPass(probes: ReceiptV1["routeProbes"]): boolean {
-  return probes.status === "covered" && probes.checks.every((check) => check.result === "pass");
+  return probes.status === "covered" && probes.checks.length > 0 && probes.checks.every((check) => check.result === "pass");
 }
 
 /** The L0-3 verdict over the sentropic and sentbase receipts (§6). */
@@ -240,25 +394,29 @@ export function verifyReceiptPairV1(a: unknown, b: unknown, options: PairOptions
     if (!verdict.ok) issues.push(...verdict.issues.map((issue) => `${side}:${issue}`));
     if (verdict.issues.includes("digest")) issues.push("digest");
   }
-  if (!isPlainObject(a) || !isPlainObject(b)) return { ok: false, issues: [...new Set(issues)] };
+  if (issues.length > 0 || !isPlainObject(a) || !isPlainObject(b)) {
+    return { ok: false, issues: [...new Set(issues)] };
+  }
+  if (!options || (options.sentbaseRoutes !== "covered" && options.sentbaseRoutes !== "N-A")) {
+    return { ok: false, issues: ["routes"] };
+  }
   const left = a as unknown as ReceiptV1;
   const right = b as unknown as ReceiptV1;
 
-  const ids = new Set([left.host?.id, right.host?.id]);
+  const ids = new Set([left.host.id, right.host.id]);
   if (ids.size !== 2 || !ids.has("sentropic-api") || !ids.has("sentbase-gateway")) issues.push("hosts");
-  if (left.host?.repository === right.host?.repository) issues.push("repository");
+  if (left.host.repository === right.host.repository) issues.push("repository");
   if (!left.admissible || !right.admissible) issues.push("admissible");
-  if (left.suite?.version !== right.suite?.version) issues.push("suite");
-  if (left.suite?.integrity !== right.suite?.integrity) issues.push("suite");
-  if (left.suite?.fixtureDigest !== right.suite?.fixtureDigest) issues.push("suite");
-  if (left.library?.version !== right.library?.version) issues.push("library");
-  if (left.library?.integrity !== right.library?.integrity) issues.push("library");
+  if (left.suite.version !== right.suite.version) issues.push("suite");
+  if (left.suite.integrity !== right.suite.integrity) issues.push("suite");
+  if (left.suite.fixtureDigest !== right.suite.fixtureDigest) issues.push("suite");
+  if (left.library.version !== right.library.version) issues.push("library");
+  if (left.library.integrity !== right.library.integrity) issues.push("library");
   for (const key of FROZEN_POLICY) {
-    if (left.policy?.[key] !== right.policy?.[key]) issues.push("frozen");
+    if (left.policy[key] !== right.policy[key]) issues.push("frozen");
   }
   for (const receipt of [left, right]) {
-    if (!Array.isArray(receipt.cases) || receipt.cases.length !== CASE_IDS.length) issues.push("cases");
-    else if (receipt.cases.some((entry) => entry.result !== "pass")) issues.push("cases");
+    if (receipt.cases.some((entry) => entry.result !== "pass")) issues.push("cases");
     if (receipt.policy.accessTokenTtlSeconds > receipt.policy.maxAccessTokenTtlSeconds) issues.push("frozen");
   }
   const sentropic = left.host.id === "sentropic-api" ? left : right;

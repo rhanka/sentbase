@@ -6,7 +6,7 @@
  * verifier, client secret and issued token.
  */
 
-import type { CheckReceiptV1 } from "../receipt/index.js";
+import { ROUTE_PROBE_IDS, type CheckReceiptV1 } from "../receipt/index.js";
 import type { HostRoutes, Tx } from "../ports/index.js";
 import {
   assert,
@@ -109,13 +109,7 @@ async function issueRegisteredCode(
   return code;
 }
 
-export const ROUTE_PROBE_IDS = [
-  "r1.code-uniform",
-  "r1.offline-gate",
-  "r2.refresh-race",
-  "r3.ttl",
-  "r4.no-secret",
-] as const;
+export { ROUTE_PROBE_IDS };
 
 function routeChecks(routes: HostRoutes): CheckDefinition[] {
   return [
