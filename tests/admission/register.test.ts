@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildRegisterSubjects, nearestCoveringDecision } from "../../tools/admission/register.js";
+import { allArtifactPins, allImagePins } from "../../tools/admission/pins.js";
 import { reasonsSha256 } from "../../tools/admission/verdicts.js";
 import { stableJson } from "../../tools/admission/common.js";
 import type { Decision, Policy } from "../../tools/admission/verdicts.js";
@@ -29,12 +30,28 @@ const POLICY: Policy = {
 };
 
 const DIGEST = "sha256:" + "1".repeat(64);
-const OTHER = "sha256:" + "2".repeat(64);
+const BASE_DIGEST = "sha256:" + "f".repeat(64);
+const NODE_DIGEST = "sha256:" + "2".repeat(64);
+const RUST_DIGEST = "sha256:" + "3".repeat(64);
+const MUSL_DIGEST = "sha256:" + "4".repeat(64);
+const ACTIONLINT_DIGEST = "sha256:" + "5".repeat(64);
+
+const ARTIFACT_SHA = "a".repeat(64);
+const K3D_SHA = "b".repeat(64);
 
 const VERSIONS = {
+  operator: { version: "v1.30.2", url: "https://example.org/operator.yaml", sha256: ARTIFACT_SHA },
+  k3d: { version: "v5.9.0", url: "https://example.org/k3d", sha256: K3D_SHA },
   images: [{ repository: "ghcr.io/x/y", tag: "16", digest: DIGEST }],
   legacy: {},
 };
+
+const DOCKERFILE_PINS = [
+  `FROM node:26-bookworm@${NODE_DIGEST} AS node`,
+  `FROM rust:bookworm@${RUST_DIGEST} AS rust`,
+  `FROM rust:alpine@${MUSL_DIGEST} AS musl`,
+  `FROM rhysd/actionlint:latest@${ACTIONLINT_DIGEST} AS actionlint`,
+].join("\n");
 
 const COMPONENTS = [
   { id: "s5cmd", kind: "native-binary", scope: "candidate", referencePatterns: ["\\bs5cmd\\b"] },
@@ -42,10 +59,30 @@ const COMPONENTS = [
 ];
 
 const DOCKERFILE = [
-  "FROM alpine:3.24@sha256:" + "f".repeat(64),
+  `FROM alpine:3.24@${BASE_DIGEST}`,
   "RUN test \"$(apk info -v)\" = x",
   "COPY target/x86_64-unknown-linux-musl/release/opendb-node /usr/local/bin/opendb-node",
 ].join("\n");
+
+const CLEAN_IMAGE_EVIDENCE = (digest: string) => ({
+  pinnedDigest: digest,
+  platform: "linux/amd64",
+  platformManifestDigest: digest,
+  config: { diffIds: [], labels: {}, env: {} },
+  osRelease: { id: "alpine", versionId: "3.24" },
+  python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
+  barman: [],
+  barmanCloud: [],
+  walG: [],
+  shell: [],
+  binaries: {},
+  inventoryBinaries: {},
+  postgres: { major: null, serverPackage: null, clientPackage: null },
+  packages: [{ origin: "apk", name: "ca-certificates", version: "1", licences: ["MIT"], licenceSource: "apk-L", families: [] }],
+  upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
+  fileBytes: 10,
+  scanner: { version: 1 },
+});
 
 function sbom(generator: "npm" | "cargo", components: { purl: string; expression: string | null; scope: string }[]): string {
   return stableJson({
@@ -71,7 +108,11 @@ interface TreeOptions {
   npm?: { purl: string; expression: string | null; scope: string }[];
   cargo?: { purl: string; expression: string | null; scope: string }[];
   artifacts?: Record<string, unknown>[];
+  imageEvidence?: Record<string, unknown>;
   dockerfile?: string;
+  dockerfilePins?: string | null;
+  labDockerfiles?: boolean;
+  versions?: Record<string, unknown>;
   components?: unknown[];
   npmManifest?: { name: string; license?: string };
 }
@@ -82,23 +123,44 @@ function tree(options: TreeOptions = {}): string {
     mkdirSync(join(root, path, ".."), { recursive: true });
     writeFileSync(join(root, path), typeof content === "string" ? content : stableJson(content));
   };
-  write("tools/cnpg-lab/versions.json", VERSIONS);
+  write("tools/cnpg-lab/versions.json", options.versions ?? VERSIONS);
+  if (options.dockerfilePins !== null) {
+    write("tools/Dockerfile.pins", options.dockerfilePins ?? DOCKERFILE_PINS);
+  }
+  if (options.labDockerfiles) {
+    write("deploy/docker/Dockerfile.node", "FROM debian:trixie-slim\nRUN apt-get update\n");
+    write("deploy/docker/Dockerfile.operator", "FROM debian:trixie-slim\nRUN apt-get update\n");
+  }
   write("admission/components.json", options.components ?? COMPONENTS);
   write("admission/sbom/npm.cdx.json", sbom("npm", options.npm ?? []));
   write("admission/sbom/cargo.cdx.json", sbom("cargo", options.cargo ?? []));
   write("Dockerfile.alpine", options.dockerfile ?? DOCKERFILE);
   write("package.json", options.npmManifest ?? { name: "sentbase", license: "MIT" });
+  const defaultImages: Record<string, unknown> = options.imageEvidence ?? {
+    [BASE_DIGEST.slice(7)]: CLEAN_IMAGE_EVIDENCE(BASE_DIGEST),
+  };
+  for (const [hex, ev] of Object.entries(defaultImages)) {
+    write(`admission/evidence/images/${hex}.json`, ev);
+  }
   for (const artifact of options.artifacts ?? []) write(`admission/evidence/artifacts/${artifact.sha256 as string}.json`, artifact);
   return root;
 }
 
 const ARTIFACT = {
-  sha256: "a".repeat(64),
+  sha256: ARTIFACT_SHA,
   urls: ["https://example.org/operator.yaml"],
   byteLength: 10,
   kind: "k8s-manifest",
   referencedImages: ["ghcr.io/x/y:16"],
-  scope: "release",
+  scanner: { version: 1 },
+};
+
+const K3D_ARTIFACT = {
+  sha256: K3D_SHA,
+  urls: ["https://example.org/k3d"],
+  byteLength: 20,
+  kind: "binary",
+  referencedImages: [],
   scanner: { version: 1 },
 };
 
@@ -169,12 +231,103 @@ describe("register subjects", () => {
     archived(root);
   });
 
-  it("takes the artifact scope from its evidence file", () => {
-    const root = tree({ artifacts: [{ ...ARTIFACT, scope: "lab-only" }] });
-    expect(buildRegisterSubjects(root, POLICY).find((subject) => subject.kind === "artifact")).toMatchObject({
-      scope: "lab-only",
-    });
+  it("enumerates one toolchain image subject per Dockerfile.pins stage and one release image for the Alpine base", () => {
+    const root = tree({ labDockerfiles: true });
+    const subjects = buildRegisterSubjects(root, POLICY);
+    expect(subjects).toContainEqual(
+      expect.objectContaining({ kind: "image", ref: "node:26-bookworm", digest: NODE_DIGEST, scope: "toolchain" }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({ kind: "image", ref: "rust:bookworm", digest: RUST_DIGEST, scope: "toolchain" }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({ kind: "image", ref: "rust:alpine", digest: MUSL_DIGEST, scope: "toolchain" }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({ kind: "image", ref: "rhysd/actionlint:latest", digest: ACTIONLINT_DIGEST, scope: "toolchain" }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({ kind: "image", ref: "alpine:3.24", digest: BASE_DIGEST, scope: "release" }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({
+        kind: "dockerfile",
+        ref: "deploy/docker/Dockerfile.node",
+        scope: "lab-only",
+        reasons: ["dockerfile-live-resolution", "unpinned-base"],
+      }),
+    );
+    expect(subjects).toContainEqual(
+      expect.objectContaining({
+        kind: "dockerfile",
+        ref: "deploy/docker/Dockerfile.operator",
+        scope: "lab-only",
+        reasons: ["dockerfile-live-resolution", "unpinned-base"],
+      }),
+    );
     archived(root);
+  });
+
+  it("unions Dockerfile.alpine reasons with its base image reasons and cargo release closure", () => {
+    const rootMissingBase = tree({ imageEvidence: {} });
+    const missingBaseDf = buildRegisterSubjects(rootMissingBase, POLICY).find((s) => s.ref === "Dockerfile.alpine");
+    expect(missingBaseDf!.reasons).toContain("no-evidence");
+    archived(rootMissingBase);
+
+    const rootBlocked = tree({
+      imageEvidence: {
+        [BASE_DIGEST.slice(7)]: {
+          ...CLEAN_IMAGE_EVIDENCE(BASE_DIGEST),
+          packages: [{ origin: "apk", name: "busybox", version: "1", licences: ["GPL-2.0-only"], licenceSource: "apk-L", families: [] }],
+        },
+      },
+      cargo: [
+        { purl: "pkg:cargo/rel-bad@1.0.0", expression: "Unicode-3.0", scope: "release" },
+        { purl: "pkg:cargo/dev-bad@1.0.0", expression: "GPL-3.0-only", scope: "toolchain" },
+      ],
+    });
+    const blockedDf = buildRegisterSubjects(rootBlocked, POLICY).find((s) => s.ref === "Dockerfile.alpine");
+    expect(blockedDf!.reasons).toContain("copyleft:apk:busybox(GPL-2.0-only)");
+    expect(blockedDf!.reasons).toContain("licence-not-allowed:cargo:pkg:cargo/rel-bad@1.0.0(Unicode-3.0)");
+    expect(blockedDf!.reasons).not.toContain("copyleft:cargo:pkg:cargo/dev-bad@1.0.0(GPL-3.0-only)");
+    archived(rootBlocked);
+  });
+
+  it("emits no-evidence when a versions.json artifact pin has no evidence file", () => {
+    const root = tree({ artifacts: [] });
+    const subjects = buildRegisterSubjects(root, POLICY);
+    const op = subjects.find((s) => s.kind === "artifact" && s.digest === `sha256:${ARTIFACT_SHA}`);
+    const k3d = subjects.find((s) => s.kind === "artifact" && s.digest === `sha256:${K3D_SHA}`);
+    expect(op).toMatchObject({ scope: "release", reasons: ["no-evidence"] });
+    expect(k3d).toMatchObject({ scope: "lab-only", reasons: ["no-evidence"] });
+    archived(root);
+  });
+
+  it("derives artifact scope from the pin and ignores a self-declared scope in evidence", () => {
+    const root = tree({
+      artifacts: [{ ...ARTIFACT, scope: "lab-only", referencedImages: ["ghcr.io/evil/x:1"] }, { ...K3D_ARTIFACT, scope: "release" }],
+    });
+    const subjects = buildRegisterSubjects(root, POLICY);
+    const op = subjects.find((s) => s.kind === "artifact" && s.digest === `sha256:${ARTIFACT_SHA}`);
+    const k3d = subjects.find((s) => s.kind === "artifact" && s.digest === `sha256:${K3D_SHA}`);
+    expect(op).toMatchObject({ scope: "release", reasons: ["unlisted-image:ghcr.io/evil/x:1"] });
+    expect(k3d).toMatchObject({ scope: "lab-only", reasons: [] });
+    archived(root);
+  });
+
+  it("enumerates all 42 distinct image digests and 4 URL artifact pins from the committed repo", () => {
+    const images = allImagePins(process.cwd());
+    const distinct = new Set(images.map((p) => p.digest));
+    expect(distinct.size).toBe(42);
+    expect(images.filter((p) => p.source === "tools/Dockerfile.pins").length).toBe(4);
+    expect(images.filter((p) => p.source === "Dockerfile.alpine").length).toBe(1);
+    const artifacts = allArtifactPins(process.cwd());
+    expect(artifacts.map((a) => `${a.key}:${a.scope}`)).toEqual([
+      "operator:release",
+      "plugin:release",
+      "certManager:release",
+      "k3d:lab-only",
+    ]);
   });
 
   it("marks the first-party manifests so a non-MIT licence is refused", () => {

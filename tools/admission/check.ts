@@ -6,8 +6,9 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, listDir, readJson, sha256, stableJson, writeStable } from "./common.js";
+import { allArtifactPins, type ArtifactPin } from "./pins.js";
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
-import { buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
+import { artifactEvidenceMatchesPin, buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
   decisionWarning,
   evaluateSubjects,
@@ -47,6 +48,7 @@ export interface CheckInput {
   reportText: string;
   evidence: Map<string, unknown>;
   artifacts: Map<string, unknown>;
+  artifactPins?: ArtifactPin[];
   decisions: unknown[];
   nowDay: number;
   inputSha256: { npm: string; cargo: string };
@@ -201,16 +203,31 @@ export function checkRegister(input: CheckInput): CheckReport {
   // The report is part of the register: absent is as wrong as stale, never silently exempt.
   if (input.reportText !== expectedReport) drift.push("REPORT.md is stale, hand-edited or missing");
 
-  // 3. every pin has evidence, every evidence file has a pin.
+  // 3. every pin has evidence, every evidence file has a pin (images and URL artifacts).
   const pinned = new Set<string>();
+  const pinnedArtifacts = new Set<string>();
+  const artifactPinByHex = new Map((input.artifactPins ?? []).map((pin) => [pin.sha256, pin]));
   for (const subject of input.subjects) {
-    if (subject.kind !== "image" || subject.digest === null) continue;
-    const hex = subject.digest.replace(/^sha256:/, "");
-    pinned.add(hex);
-    if (!input.evidence.has(hex)) drift.push(`no-evidence:${subject.ref}`);
+    if (subject.kind === "image" && subject.digest !== null) {
+      const hex = subject.digest.replace(/^sha256:/, "");
+      pinned.add(hex);
+      if (!input.evidence.has(hex)) drift.push(`no-evidence:${subject.ref}`);
+    } else if (subject.kind === "artifact" && subject.digest !== null) {
+      const hex = subject.digest.replace(/^sha256:/, "");
+      pinnedArtifacts.add(hex);
+      const art = input.artifacts.get(hex);
+      if (!art) drift.push(`no-evidence:${subject.ref}`);
+      else {
+        const pin = artifactPinByHex.get(hex);
+        if (pin && !artifactEvidenceMatchesPin(art, pin)) drift.push(`invalid-artifact-evidence:${hex}`);
+      }
+    }
   }
   for (const hex of input.evidence.keys()) {
     if (!pinned.has(hex)) drift.push(`orphan-evidence:${hex}`);
+  }
+  for (const hex of input.artifacts.keys()) {
+    if (!pinnedArtifacts.has(hex)) drift.push(`orphan-artifact-evidence:${hex}`);
   }
 
   // 2. SBOM input hashes, and the npm document itself: it reads only committed files.
@@ -298,8 +315,14 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     if (!file.endsWith(".json")) continue;
     evidence.set(file.slice(0, -5), readJson<Evidence>(join(admission, "evidence/images", file)));
   }
+  const artifacts = new Map<string, unknown>();
+  for (const file of listDir(join(admission, "evidence/artifacts"))) {
+    if (!file.endsWith(".json")) continue;
+    artifacts.set(file.slice(0, -5), readJson(join(admission, "evidence/artifacts", file)));
+  }
   const versions = readJson<Parameters<typeof ledgerPins>[0]>(join(root, "tools/cnpg-lab/versions.json"));
   const pins = ledgerPins(versions);
+  const artifactPins = allArtifactPins(root);
   // The same subject list `make admission-verdicts` writes: one builder for both halves.
   const subjects = buildRegisterSubjects(root, policy);
   const candidates = readJson<Candidate[]>(join(admission, "components.json"));
@@ -340,7 +363,8 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     verdictsText: readFileSync(join(admission, "verdicts.json"), "utf8"),
     reportText: existsSync(join(admission, "REPORT.md")) ? readFileSync(join(admission, "REPORT.md"), "utf8") : "",
     evidence: evidence as Map<string, unknown>,
-    artifacts: new Map(),
+    artifacts,
+    artifactPins,
     decisions,
     nowDay,
     inputSha256: { npm: npmInput, cargo: cargoInputSha256(root) },

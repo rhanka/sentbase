@@ -79,7 +79,17 @@ describe("scan.sh: KEEP=1 and Makefile env forwarding", () => {
     writeFileSync(stubCurl, '#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--output" ]; then : > "$2"; shift 2; else shift; fi; done\n');
     chmodSync(stubCurl, 0o755);
     const stubTsx = join(work, "node_modules/.bin/tsx");
-    writeFileSync(stubTsx, "#!/bin/sh\ncat >/dev/null\n");
+    writeFileSync(
+      stubTsx,
+      [
+        "#!/bin/sh",
+        'case "$2" in',
+        `  --list-images) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\n' ;;`,
+        `  --list-artifacts) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\n' ;;`,
+        "  *) cat >/dev/null ;;",
+        "esac",
+      ].join("\n"),
+    );
     chmodSync(stubTsx, 0o755);
     try {
       const env: NodeJS.ProcessEnv = {

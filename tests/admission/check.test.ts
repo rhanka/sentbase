@@ -143,6 +143,30 @@ describe("drift and gate", () => {
     expect(report.drift.join(" ")).toContain("orphan");
   });
 
+  it("exits 2 on missing or orphan artifact evidence", () => {
+    const missing = fixture();
+    const artifactSubject: Subject = {
+      kind: "artifact",
+      ref: `sha256:${"a".repeat(64)}`,
+      digest: `sha256:${"a".repeat(64)}`,
+      scope: "release",
+      reasons: ["no-evidence"],
+    };
+    missing.subjects = [...missing.subjects, artifactSubject];
+    const missingRows = evaluateSubjects(missing.subjects, POLICY, [], nowDay);
+    missing.verdictsText = renderVerdicts(POLICY, missingRows);
+    missing.reportText = renderReport(missingRows);
+    const missingReport = checkRegister(missing);
+    expect(missingReport.exitCode).toBe(2);
+    expect(missingReport.drift.join(" ")).toContain("no-evidence");
+
+    const orphan = fixture();
+    orphan.artifacts.set("b".repeat(64), { sha256: "b".repeat(64), urls: ["https://example.org/x"], byteLength: 1, kind: "binary", referencedImages: [], scanner: { version: 1 } });
+    const orphanReport = checkRegister(orphan);
+    expect(orphanReport.exitCode).toBe(2);
+    expect(orphanReport.drift.join(" ")).toContain("orphan");
+  });
+
   it("exits 2 on a stale SBOM input hash", () => {
     const input = fixture();
     input.committedInputSha256 = { npm: "c".repeat(64), cargo: "b".repeat(64) };
