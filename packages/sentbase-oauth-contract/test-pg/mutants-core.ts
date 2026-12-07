@@ -165,10 +165,12 @@ export function coreMutants(): Mutant[] {
             )) as Array<{ family_id: string; consumed_at: Date | null; expires_at: Date }>;
             const leaf = leaves[0];
             if (!leaf) return refuse("invalid_grant");
-            // Read without `FOR UPDATE` on `l03_refresh_families`.
+            // Take only `FOR SHARE` on `l03_refresh_families`: serialises with `revokeFamily`'s
+            // UPDATE (C8 lock order stays intact) while allowing concurrent rotates to race the
+            // leaf without locking it (`c2.race`, `c8.race-mix`, `r2.refresh-race`).
             const families = (await client.query(
               `SELECT family_id, client_id, principal_id, tenant_id, workspace_id, scope, status, expires_at, consent_generation
-                 FROM "l03_refresh_families" WHERE family_id = $1`,
+                 FROM "l03_refresh_families" WHERE family_id = $1 FOR SHARE`,
               [leaf.family_id],
             )) as Array<Record<string, unknown>>;
             const family = families[0];
