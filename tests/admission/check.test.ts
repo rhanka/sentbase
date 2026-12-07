@@ -42,6 +42,7 @@ const subject = (overrides: Partial<Subject> = {}): Subject => ({
   evidence: {
     pinnedDigest: "sha256:" + "2".repeat(64),
     packages: [PACKAGE],
+    unpackagedExecutables: [],
     python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
     binaries: {
       "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },

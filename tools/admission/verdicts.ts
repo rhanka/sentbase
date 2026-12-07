@@ -140,6 +140,7 @@ export interface Evidence {
   shell?: string[];
   binaries?: Record<string, BinaryFact | undefined>;
   inventoryBinaries?: Record<string, string[]>;
+  unpackagedExecutables?: string[];
   postgres?: {
     major: number | null;
     serverPackage: { name: string; version: string; ownsServer: boolean } | null;
@@ -552,11 +553,22 @@ export function subjectReasons(subject: Subject, policy: Policy, options: Evalua
   // Rule 3: Python in every scope. The scope only decides whether `blocked` gates.
   if (pythonPresent(evidence)) reasons.push("python-present");
 
-  // Rule 2: the closure is the package database. `evidence.binaries` only lists the operand paths,
-  // so it says nothing about the rest of the image: what lifts the reason is a package database that
-  // enumerates the packages, or a verified upstream SBOM (§3.6 rule 2).
+  // Rule 2: closure is verified only when either (a) a package database is present AND every
+  // regular executable in the image is owned by a package (`unpackagedExecutables` is empty), or
+  // (b) a verified upstream SPDX SBOM with application packages is present AND those `spdx`
+  // packages are actually recorded in `evidence.packages` for evaluation (§3.6 rule 2, §5.2).
   const sbom = evidence.upstreamSbom;
-  const closureVerified = ((sbom?.present ?? false) && (sbom?.applicationPackageCount ?? 0) > 0) || (evidence.packages?.length ?? 0) > 0;
+  const osPackages = (evidence.packages ?? []).filter((pkg) => pkg.origin === "dpkg" || pkg.origin === "apk");
+  const spdxPackages = (evidence.packages ?? []).filter((pkg) => pkg.origin === "spdx");
+  const sbomVerified =
+    Boolean(sbom?.present) &&
+    (sbom?.applicationPackageCount ?? 0) > 0 &&
+    spdxPackages.length >= (sbom?.applicationPackageCount ?? 0);
+  const dbCoversAll =
+    osPackages.length > 0 &&
+    Array.isArray(evidence.unpackagedExecutables) &&
+    evidence.unpackagedExecutables.length === 0;
+  const closureVerified = sbomVerified || dbCoversAll;
   if (!closureVerified && subject.kind === "image") reasons.push("closure-unverified");
 
   // Rule 4: ledger.

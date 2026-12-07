@@ -47,13 +47,14 @@ while read -r repository digest; do
   docker pull --platform linux/amd64 --quiet "$repository@$digest" >/dev/null
   docker image inspect "$repository@$digest" >"$inspect_dir/inspect.json"
   docker buildx imagetools inspect --raw "$repository@$digest" >"$inspect_dir/index.json" 2>/dev/null || : >"$inspect_dir/index.json"
+  docker buildx imagetools inspect --format '{{json .SBOM}}' "$repository@$digest" >"$inspect_dir/sbom.json" 2>/dev/null || : >"$inspect_dir/sbom.json"
   current_container=$(docker create --platform linux/amd64 --pull=never --network none "$repository@$digest" /__inventory_only)
   export_status_file="$inspect_dir/export.status"
   rm -f "$export_status_file"
   (
     docker export "$current_container"
     printf '%s' "$?" >"$export_status_file"
-  ) | run_tool tools/admission/scan.ts --image-stdin "$digest" "$inspect_rel/inspect.json" --index "$inspect_rel/index.json" >/dev/null
+  ) | run_tool tools/admission/scan.ts --image-stdin "$digest" "$inspect_rel/inspect.json" --index "$inspect_rel/index.json" --attestation "$inspect_rel/sbom.json" >/dev/null
   export_status=$(cat "$export_status_file" 2>/dev/null || printf '1')
   if [ "$export_status" != "0" ]; then
     exit "$export_status"

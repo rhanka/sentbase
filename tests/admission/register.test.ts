@@ -77,11 +77,12 @@ const CLEAN_IMAGE_EVIDENCE = (digest: string) => ({
   shell: [],
   binaries: {},
   inventoryBinaries: {},
+  unpackagedExecutables: [],
   postgres: { major: null, serverPackage: null, clientPackage: null },
   packages: [{ origin: "apk", name: "ca-certificates", version: "1", licences: ["MIT"], licenceSource: "apk-L", families: [] }],
   upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },
   fileBytes: 10,
-  scanner: { version: 1 },
+  scanner: { version: 2 },
 });
 
 function sbom(generator: "npm" | "cargo", components: { purl: string; expression: string | null; scope: string }[]): string {
