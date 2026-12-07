@@ -18,9 +18,20 @@ export {
 
 export {
   defaultExecFile,
+  defaultSpawn,
   type ExecFileImpl,
   type ExecResult,
+  type SpawnImpl,
+  type SpawnedProcess,
 } from "./exec.js";
+
+export {
+  acquireAdvisoryLock,
+  AdvisoryLockError,
+  ARCHIVE_LOCK_KEY,
+  BACKUP_LOCK_KEY,
+  type AdvisoryLock,
+} from "./lock.js";
 
 export {
   ExecTransport,
