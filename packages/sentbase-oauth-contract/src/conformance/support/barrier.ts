@@ -11,6 +11,10 @@
 import type { Result, SqlPort } from "../../ports/index.js";
 
 export interface Gate {
+  /** Resolves when the gated callback signals that it has reached the gate. */
+  readonly entered: Promise<void>;
+  /** Signals that the gated callback has reached the gate; idempotent. */
+  enter(): void;
   /** Resolves when the suite opens the gate. */
   readonly opened: Promise<void>;
   /** Opens the gate once; idempotent. */
@@ -18,12 +22,23 @@ export interface Gate {
 }
 
 export function createGate(): Gate {
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  let isEntered = false;
   let release!: () => void;
   const opened = new Promise<void>((resolve) => {
     release = resolve;
   });
   let isOpen = false;
   return {
+    entered,
+    enter(): void {
+      if (isEntered) return;
+      isEntered = true;
+      markEntered();
+    },
     opened,
     open(): void {
       if (isOpen) return;
@@ -53,8 +68,8 @@ export function track<T>(promise: Promise<T>): { promise: Promise<T>; state: () 
 
 export interface LockWaitOptions {
   adminSql: SqlPort;
-  /** Backend pids to watch. */
-  pids: readonly number[];
+  /** Backend pids to watch (either a fixed list or a getter evaluated on each poll). */
+  pids: readonly number[] | (() => readonly number[]);
   /** The peer's promise; once it settles there is nothing left to wait for. */
   peerSettled: () => boolean;
   timeoutMs: number;
@@ -88,7 +103,8 @@ export async function awaitLockWait(options: LockWaitOptions): Promise<"lock-wai
   const pollMs = options.pollMs ?? 5;
   for (;;) {
     if (options.peerSettled()) return "peer-settled";
-    if (await isWaitingOnLock(options.adminSql, options.pids)) return "lock-wait";
+    const watched = typeof options.pids === "function" ? options.pids() : options.pids;
+    if (await isWaitingOnLock(options.adminSql, watched)) return "lock-wait";
     if (Date.now() >= deadline) return "timeout";
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }

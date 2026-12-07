@@ -178,4 +178,24 @@ describe("model variants for review findings", () => {
       await fixture.dispose();
     }
   }, 180_000);
+
+  it("P1-7: c8.revoke-then-refresh stays green when revokeFamily is delayed by an extra round trip", async () => {
+    const receipt = await runVariant(["C8"], {
+      mutate: (subject) => ({
+        ...subject,
+        refresh: {
+          ...subject.refresh,
+          async revokeFamily(tx, familyId) {
+            await subject.session.clientOf(tx).query("SELECT pg_sleep(0.15)");
+            return subject.refresh.revokeFamily(tx, familyId);
+          },
+        },
+      }),
+    });
+    const c8 = receipt.cases.find((c) => c.id === "C8")!;
+    expect(c8.checks.find((c) => c.id === "c8.revoke-then-refresh")).toEqual({
+      id: "c8.revoke-then-refresh",
+      result: "pass",
+    });
+  }, 180_000);
 });
