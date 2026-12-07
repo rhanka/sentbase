@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { parseConfig, type RecoveryConfig } from "./config.js";
 import { keygen } from "./keygen.js";
 import { renderAll } from "./render.js";
-import { checkReceipt, type Receipt } from "./receipt.js";
+import { rtoMinutes, checkReceipt, type Receipt } from "./receipt.js";
 import type { Cli, CliResult, Invocation } from "./cli.js";
 
 /**
@@ -50,8 +50,16 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       }
       case "receipt check": {
         const file = needed(invocation.options.file, "--file");
+        // Parsed as `unknown` on purpose: the receipt is the thing under test, so its own `thresholds` may
+        // never supply the threshold it is checked against, and a missing field must be a finding, not a crash.
         const receipt = JSON.parse(readFileSync(file, "utf8")) as Receipt;
-        const result = checkReceipt(receipt, { rtoMinutes: receipt.thresholds.rtoMinutes });
+        const profile = (receipt as { profile?: unknown }).profile;
+        const expectedRto =
+          profile === "geo" || profile === "standard" ? rtoMinutes(profile) : 0;
+        const result = checkReceipt(receipt, {
+          rtoMinutes: expectedRto,
+          requireInstant: (receipt as { targetTime?: unknown }).targetTime !== "latest",
+        });
         return {
           exitCode: result.pass ? 0 : 3,
           stdout: JSON.stringify({ ...result, schema: receipt.schema }, null, 2) + "\n",

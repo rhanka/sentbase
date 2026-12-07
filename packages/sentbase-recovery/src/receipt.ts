@@ -162,6 +162,7 @@ export interface CheckResult {
 /** `receipt check`: a receipt passes only on a pass verdict, a met RTO and a reached target. */
 export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResult {
   const findings: string[] = [];
+  if (receipt === null || typeof receipt !== "object") return { pass: false, findings: ["receipt is not an object"] };
   if (receipt.schema !== RECEIPT_SCHEMA) {
     findings.push(`schema ${receipt.schema} is not ${RECEIPT_SCHEMA}`);
   }
@@ -169,15 +170,58 @@ export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResu
     if (!(field in receipt)) findings.push(`field ${field} is missing`);
   }
   if (receipt.verdict !== "pass") findings.push(`verdict is ${receipt.verdict}`);
-  const elapsed = receipt.timings.checks > 0 ? receipt.totals.phaseMs : Infinity;
+
+  // A receipt is written by the run it describes, so nothing it asserts about itself may be believed. The
+  // profile is looked up rather than trusted, the phase total is recomputed from the timings, and the
+  // thresholds must be the ones the profile implies: an inflated `thresholds.rtoMinutes` cannot buy a pass.
+  const profile = receipt.profile;
+  const knownProfile = typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, profile);
+  if (!knownProfile) {
+    findings.push(`profile ${String(profile)} is not a known profile`);
+  } else {
+    const declared = receipt.thresholds?.rtoMinutes;
+    const expected = rtoMinutes(profile);
+    if (declared !== expected) {
+      findings.push(`thresholds.rtoMinutes is ${String(declared)}, the ${profile} profile allows ${expected}`);
+    }
+    if (receipt.thresholds?.rpoMinutes !== PROFILES[profile].rpoMinutes) {
+      findings.push(`thresholds.rpoMinutes is ${String(receipt.thresholds?.rpoMinutes)}, the ${profile} profile promises ${PROFILES[profile].rpoMinutes}`);
+    }
+  }
+
+  const timings = receipt.timings ?? ({} as Timings);
+  let computedPhaseMs = 0;
+  let timedPhases = 0;
+  for (const phase of PHASES) {
+    const value = timings[phase];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      findings.push(`phase ${phase} is ${String(value)}: a phase must be a finite, non-negative number of ms`);
+      continue;
+    }
+    computedPhaseMs += value;
+  }
+  for (const phase of PHASES) {
+    if (typeof timings[phase] === "number" && timings[phase] > 0) timedPhases += 1;
+  }
+  if (receipt.totals?.phaseMs !== computedPhaseMs) {
+    findings.push(`totals.phaseMs is ${String(receipt.totals?.phaseMs)}, the timings add up to ${computedPhaseMs}`);
+  }
+
+  const findingsList = receipt.findings;
+  if (!Array.isArray(findingsList)) findings.push("findings is not an array");
+  else if (findingsList.length > 0) {
+    findings.push(`the run recorded ${findingsList.length} finding(s): ${findingsList.slice(0, 3).join("; ")}`);
+  }
+
+  const elapsed = timedPhases > 0 ? computedPhaseMs : Infinity;
   if (!(elapsed <= options.rtoMinutes * 60_000)) {
-    findings.push(
-      `RTO ${Math.round(receipt.totals.phaseMs / 1000)} s exceeds ${options.rtoMinutes} min or no phase was timed`,
-    );
+    findings.push(`RTO ${Math.round(computedPhaseMs / 1000)} s exceeds ${options.rtoMinutes} min or no phase was timed`);
   }
   if (options.requireInstant === true && receipt.targetReached !== "instant") {
     findings.push(`target reached is ${receipt.targetReached}, not the requested instant`);
   }
-  if (receipt.timings.checks <= 0) findings.push("the check phase was not timed: the restore did not complete");
+  if (timings.checks === undefined || typeof timings.checks !== "number" || timings.checks <= 0) {
+    findings.push("the check phase was not timed: the restore did not complete");
+  }
   return { pass: findings.length === 0, findings };
 }
