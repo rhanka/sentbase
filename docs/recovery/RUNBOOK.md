@@ -74,9 +74,14 @@ every object they protect has expired; `restore` accepts several keys through re
 4. `sentbase-recovery doctor --config config.json`. Fix everything it reports before continuing; it also
    prints the spool free space as a number of segments.
 5. `sentbase-recovery init --config config.json`, once, to write the prefix fence.
-6. Take the first base backup immediately: `sentbase-recovery backup run --config config.json`.
-7. Start exactly one archiver, `sentbase-recovery archive run`, or install the rendered `CronJob`/`Deployment`.
-   `archive once` performs a single archiver pass (same checks, lock, and spool handling; exit 0 when clean).
+6. Start exactly one archiver first, `sentbase-recovery archive run`, or install the rendered
+   `CronJob`/`Deployment`. `archive once` performs a single archiver pass (same checks, lock, and
+   spool handling; exit 0 when clean).
+7. Take the first base backup: `sentbase-recovery backup run --config config.json`. `backup run`
+   finishes only after every segment in the base's WAL range is confirmed on every required target,
+   and those segments arrive through the archiver, so the archiver from step 6 must already be
+   running concurrently; otherwise the first backup polls for 15 minutes and exits 1 leaving an
+   incomplete prefix.
 
 ## 5. Daily operation
 
@@ -178,9 +183,18 @@ Receipts land in `tmp/recovery-lab/receipts/`: one file per scenario (`S1.json`�
 `R1-summary.json` (suite pass/fail) and `R2-drill.json` (the drill receipt: per-phase timings, plaintext
 and ciphertext bytes, per-phase MiB/s, and the profile RTO thresholds).
 
+Per-phase MiB/s measure bytes where they move: base download and WAL fetch in ciphertext bytes,
+extract in plaintext tar bytes, and 0 for every other phase (resolve, replay, promote, checks move
+no bulk data). The minimum link rate (`S10.json`, `minimumLinkMbps`) is sized from total ciphertext
+bytes — the bytes the operator-host link actually carries — inside the profile RTO at 70 % usable
+throughput. Lab parameters are part of every figure: timed runs use `archive_timeout = 300`, the
+functional scenarios a short value (10 s) with a 1 s poll.
+
 Measured drill (`SIZE_GB=1`, `R2-drill.json`, `verdict: pass`): phase total `totals.phaseMs` 141821 ms,
 of which replay `timings.replay` 47412 ms and checks `timings.checks` 90265 ms — far under the
-`thresholds.rtoMinutes` 120 min RTO. 1048576 rows restored; minimum link 1.8 Mbps (`S10.json`).
+`thresholds.rtoMinutes` 120 min RTO. 1048576 rows restored. The per-phase rates and minimum link rate
+in `S10.json`/`R2-drill.json` are refreshed by every `lab-recovery-drill` run; figures quoted from an
+older run are superseded by the newest receipts.
 
 A drill on real data is receipt R3 and is run by you, with the key read from its custody location rather
 than from the machine that generated it.
