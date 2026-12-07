@@ -289,8 +289,10 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         bases.push({ backupId, record, hasCompletionMarker, oldestLastModified });
       }
 
-      const fenceEntries = objects.filter((entry) => entry.name.startsWith(fenceKey(prefix)));
-      const parsedFence = fenceEntries.length === 1 ? parseFence(fenceEntries[0]!.name) : null;
+      const fencePrefix = fenceKey(prefix);
+      const fenceEntries = objects.filter((entry) => entry.name.startsWith(fencePrefix));
+      const fenceRel = fenceEntries.length === 1 ? fenceEntries[0]!.name.slice(fencePrefix.length) : "";
+      const parsedFence = fenceEntries.length === 1 && !fenceRel.includes("/") ? parseFence(fenceRel) : null;
       const systemIdentifier = parsedFence?.systemIdentifier ?? "<missing>";
 
       const report = verifyTarget({

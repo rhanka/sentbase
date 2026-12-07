@@ -1,4 +1,5 @@
-import { contiguity, lastRestorableInstant } from "./analysis.js";
+import { contiguity, formatMissingRanges, formatSegment, parseSegment } from "./analysis.js";
+import { parseFence } from "./fence.js";
 
 /** Exit codes of `verify` (design §5, §8). */
 export type VerifyLevel = 0 | 1 | 2 | 3;
@@ -140,6 +141,7 @@ export interface TargetReport {
   required: boolean;
   level: VerifyLevel;
   findings: Finding[];
+  lastContiguousSegment: string | null;
   lastRestorableInstant: string | null;
   newestBase: { backupId: string; ageMinutes: number } | null;
 }
@@ -189,47 +191,117 @@ export function verifyTarget(input: {
   const findings: Finding[] = [];
   const cap = (level: VerifyLevel): VerifyLevel => (input.target.required ? level : (Math.min(level, 2) as VerifyLevel));
 
-  const fenceEntries = input.target.objects.filter((entry) => entry.name.startsWith(fenceKey(prefix)));
-  const expectedFence = `${fenceKey(prefix)}${input.systemIdentifier}-`;
-  const fence = fenceEntries.length === 1 ? fenceEntries[0]!.name : null;
-  if (!fence || !fence.startsWith(expectedFence)) {
+  const identity = input.expectedSystemIdentifier ?? input.systemIdentifier;
+  const fencePrefix = fenceKey(prefix);
+  const fenceEntries = input.target.objects.filter((entry) => entry.name.startsWith(fencePrefix));
+  let parsedFence: ReturnType<typeof parseFence> = null;
+  if (fenceEntries.length !== 1) {
     findings.push({
       check: "fence",
       level: 3,
       detail:
         fenceEntries.length === 0
           ? "no fence object: run init"
-          : fenceEntries.length > 1
-            ? `${fenceEntries.length} fence objects: one timeline per prefix`
-            : `fence ${fence} does not match ${expectedFence}<timeline>`,
+          : `${fenceEntries.length} fence objects: one timeline per prefix`,
     });
+  } else {
+    const rel = fenceEntries[0]!.name.slice(fencePrefix.length);
+    if (!rel || rel.includes("/")) {
+      findings.push({
+        check: "fence",
+        level: 3,
+        detail: `fence entry ${fenceEntries[0]!.name} is not a direct child of fence/`,
+      });
+    } else {
+      parsedFence = parseFence(rel);
+      if (!parsedFence) {
+        findings.push({
+          check: "fence",
+          level: 3,
+          detail: `fence ${fenceEntries[0]!.name} is malformed`,
+        });
+      } else if (parsedFence.systemIdentifier !== identity) {
+        findings.push({
+          check: "fence",
+          level: 3,
+          detail: `fence ${fenceEntries[0]!.name} names system identifier ${parsedFence.systemIdentifier}, expected ${identity}`,
+        });
+      }
+    }
   }
 
   const basePrefixes = input.bases;
-  const complete = basePrefixes.filter((base) => base.record !== null && base.hasCompletionMarker);
-  const newest = complete
+  const completeOrdered = basePrefixes
+    .filter((base) => base.record !== null && base.hasCompletionMarker)
     .map((base) => ({ base, stopTime: Date.parse(base.record!.stopTime) }))
-    .sort((a, b) => b.stopTime - a.stopTime)[0];
-
-  const identity = input.expectedSystemIdentifier ?? input.systemIdentifier;
-  const baseRecord = newest?.base.record ?? null;
-  if (baseRecord && baseRecord.systemIdentifier !== identity) {
-    findings.push({
-      check: "system-identifier",
-      level: 3,
-      detail: `${baseRecord.backupId} was taken from system identifier ${baseRecord.systemIdentifier}, expected ${identity}`,
+    .sort((a, b) => {
+      if (Number.isNaN(a.stopTime) && Number.isNaN(b.stopTime)) return 0;
+      if (Number.isNaN(a.stopTime)) return 1;
+      if (Number.isNaN(b.stopTime)) return -1;
+      return b.stopTime - a.stopTime;
     });
-  }
-  if (baseRecord && fence !== null && fenceEntries.length === 1) {
-    const fenceTimeline = Number.parseInt(fence.slice(expectedFence.length), 16);
-    if (fenceTimeline !== baseRecord.timeline) {
+  const newest = completeOrdered[0];
+  const baseRecord = newest?.base.record ?? null;
+
+  const present = new Map(input.target.objects.map((entry) => [entry.name, entry] as const));
+  for (let i = 0; i < completeOrdered.length; i++) {
+    const entry = completeOrdered[i]!;
+    const rec = entry.base.record!;
+    const isNewest = i === 0;
+    if (rec.backupId !== entry.base.backupId) {
+      findings.push({
+        check: "base-id",
+        level: 3,
+        detail: `base/${entry.base.backupId}/backup.json declares backupId ${rec.backupId}`,
+      });
+    }
+    if (rec.systemIdentifier !== identity) {
+      findings.push({
+        check: "system-identifier",
+        level: 3,
+        detail: `${entry.base.backupId} was taken from system identifier ${rec.systemIdentifier}, expected ${identity}`,
+      });
+    }
+    if (parsedFence !== null && parsedFence.timeline !== rec.timeline) {
       findings.push({
         check: "fence-timeline",
         level: 3,
-        detail: `fence ${fence} names timeline ${fenceTimeline}, newest base is ${baseRecord.timeline}`,
+        detail: `fence names timeline ${parsedFence.timeline}, base ${entry.base.backupId} is ${rec.timeline}`,
+      });
+    }
+    if (baseRecord && rec.walSegmentSize !== baseRecord.walSegmentSize) {
+      findings.push({
+        check: "base",
+        level: 3,
+        detail: `base ${entry.base.backupId} walSegmentSize ${rec.walSegmentSize} disagrees with newest base ${baseRecord.walSegmentSize}`,
+      });
+    }
+
+    const missingParts: string[] = [];
+    const wrongSizes: string[] = [];
+    for (const part of rec.parts) {
+      const name = `${prefix}base/${entry.base.backupId}/${part.name}`;
+      const listed = present.get(name);
+      if (!listed) {
+        missingParts.push(part.name);
+        continue;
+      }
+      if (listed.bytes !== part.ciphertextBytes) {
+        wrongSizes.push(`${part.name} (${listed.bytes} != ${part.ciphertextBytes})`);
+      }
+    }
+    if (missingParts.length || wrongSizes.length) {
+      findings.push({
+        check: "base-parts",
+        level: isNewest ? 3 : 2,
+        detail:
+          missingParts.length > 0
+            ? `base ${entry.base.backupId}: ${missingParts.length} part(s) missing from the target: ${missingParts.slice(0, 5).join(",")}`
+            : `base ${entry.base.backupId}: part size mismatch: ${wrongSizes.slice(0, 5).join(",")}`,
       });
     }
   }
+
   if (baseRecord && input.target.heartbeat && input.target.heartbeat.timeline !== baseRecord.timeline) {
     findings.push({
       check: "heartbeat-timeline",
@@ -269,78 +341,96 @@ export function verifyTarget(input: {
     }
   }
 
-  if (baseRecord) {
-    const present = new Map(input.target.objects.map((entry) => [entry.name, entry] as const));
-    const missingParts: string[] = [];
-    const wrongSizes: string[] = [];
-    for (const part of baseRecord.parts) {
-      const name = `${prefix}base/${baseRecord.backupId}/${part.name}`;
-      const entry = present.get(name);
-      if (!entry) {
-        missingParts.push(part.name);
-        continue;
-      }
-      if (entry.bytes !== part.ciphertextBytes) {
-        wrongSizes.push(`${part.name} (${entry.bytes} != ${part.ciphertextBytes})`);
-      }
-    }
-    if (missingParts.length || wrongSizes.length) {
-      findings.push({
-        check: "base-parts",
-        level: 3,
-        detail:
-          missingParts.length > 0
-            ? `${missingParts.length} base part(s) missing from the target: ${missingParts.slice(0, 5).join(",")}`
-            : `base part size mismatch: ${wrongSizes.slice(0, 5).join(",")}`,
-      });
-    }
-  }
-
+  let lastContiguousSeg: string | null = null;
   let lastInstant: string | null = null;
   if (baseRecord) {
-    const timeline = baseRecord.timeline;
+    const timeline = parsedFence ? parsedFence.timeline : baseRecord.timeline;
     const walPrefix = `${prefix}wal/`;
     const walObjects: string[] = [];
+    const foreignWal: string[] = [];
+    const malformedWal: string[] = [];
     const emptyWal: string[] = [];
+    const segmentLastModified = new Map<bigint, string>();
+    const TIMELINE_DIR_RE = /^[0-9a-fA-F]{8}$/;
+
     for (const entry of input.target.objects) {
       if (!entry.name.startsWith(walPrefix)) continue;
       const relative = entry.name.slice(walPrefix.length);
-      const slash = relative.indexOf("/");
-      if (slash <= 0) continue;
-      const name = relative.slice(slash + 1).replace(/\.zst\.sbenc$/, "");
-      walObjects.push(name);
-      if (entry.bytes === 0 && /^[0-9A-F]{24}$/.test(name)) emptyWal.push(name);
+      const parts = relative.split("/");
+      if (parts.length !== 2 || !TIMELINE_DIR_RE.test(parts[0]!) || !parts[1]!.endsWith(".zst.sbenc")) {
+        malformedWal.push(relative);
+        continue;
+      }
+      const dirTimeline = Number.parseInt(parts[0]!, 16);
+      const name = parts[1]!.slice(0, -".zst.sbenc".length);
+      if (!WAL_OBJECT_RE.test(name)) {
+        malformedWal.push(relative);
+        continue;
+      }
+      const nameTimeline = Number.parseInt(name.slice(0, 8), 16);
+      if (dirTimeline !== timeline || nameTimeline !== dirTimeline) {
+        foreignWal.push(relative);
+        continue;
+      }
+      const parsed = parseSegment(name, baseRecord.walSegmentSize);
+      if (parsed !== null) {
+        walObjects.push(name);
+        segmentLastModified.set(parsed.index, entry.lastModified);
+        if (entry.bytes === 0) emptyWal.push(name);
+      }
     }
+
+    const minStartSeg = completeOrdered.reduce((min, item) => {
+      const start = BigInt(item.base.record!.startSeg);
+      return start < min ? start : min;
+    }, BigInt(baseRecord.startSeg));
+    let oldestConsistentStop: bigint | null = null;
+    for (const item of completeOrdered) {
+      const start = BigInt(item.base.record!.startSeg);
+      const stop = BigInt(item.base.record!.stopSeg);
+      if (start === minStartSeg && (oldestConsistentStop === null || stop < oldestConsistentStop)) {
+        oldestConsistentStop = stop;
+      }
+    }
+    const maxStopSeg = completeOrdered.reduce((max, item) => {
+      const stop = BigInt(item.base.record!.stopSeg);
+      return stop > max ? stop : max;
+    }, BigInt(baseRecord.stopSeg));
+
     // `pg_basebackup -X none`: the base cannot reach consistency without the WAL through `stopSeg`, and
     // the tail is only restorable through the last segment the archiver reported (`heartbeat.lastArchivedSeg`).
     const lastArchived = input.target.heartbeat?.lastArchivedSeg ?? null;
     const archivedSeg =
       lastArchived !== null && /^[0-9A-F]{24}$/.test(lastArchived) ? BigInt("0x" + lastArchived.slice(8)) : null;
-    const stopSeg = BigInt(baseRecord.stopSeg);
-    const through = archivedSeg !== null && archivedSeg > stopSeg ? archivedSeg : stopSeg;
+    const through = archivedSeg !== null && archivedSeg > maxStopSeg ? archivedSeg : maxStopSeg;
     const result = contiguity({
       names: walObjects,
       timeline,
       walSegmentSize: baseRecord.walSegmentSize,
-      from: BigInt(baseRecord.startSeg),
+      from: minStartSeg,
       through,
     });
-    if (result.foreignTimeline.length) {
+    const totalForeign = foreignWal.length + result.foreignTimeline.length;
+    if (totalForeign > 0) {
       findings.push({
         check: "timeline",
         level: 3,
-        detail: `${result.foreignTimeline.length} object(s) under another timeline directory`,
+        detail: `${totalForeign} object(s) under another or mismatched timeline directory`,
+      });
+    }
+    if (malformedWal.length > 0) {
+      findings.push({
+        check: "wal-layout",
+        level: 3,
+        detail: `${malformedWal.length} malformed or nested object(s) under wal/: ${malformedWal.slice(0, 5).join(",")}`,
       });
     }
     if (result.missing.length) {
-      const missing = result.missing
-        .map((index) => index.toString())
-        .slice(0, 10)
-        .join(",");
+      const ranges = formatMissingRanges(result.missing, timeline, baseRecord.walSegmentSize);
       findings.push({
         check: "contiguity",
         level: 3,
-        detail: `missing segment index(es) ${missing}${result.missingTruncated ? "…" : ""}`,
+        detail: `missing segment(s) ${ranges}${result.missingTruncated ? "…" : ""}`,
       });
     } else if (result.lastSegment === null) {
       // No WAL object at all: the base alone cannot be replayed, so this is never a clean target.
@@ -349,11 +439,11 @@ export function verifyTarget(input: {
         level: 3,
         detail: "no WAL segment of this timeline is present",
       });
-    } else if (result.lastSegment < stopSeg) {
+    } else if (result.lastSegment < maxStopSeg) {
       findings.push({
         check: "contiguity",
         level: 3,
-        detail: `WAL ends at index ${result.lastSegment} but the base needs ${stopSeg} (-X none)`,
+        detail: `WAL ends at index ${result.lastSegment} but the base needs ${maxStopSeg} (-X none)`,
       });
     }
     if (emptyWal.length) {
@@ -363,7 +453,14 @@ export function verifyTarget(input: {
         detail: `${emptyWal.length} WAL object(s) of zero bytes: ${emptyWal.slice(0, 5).join(",")}`,
       });
     }
-    lastInstant = lastRestorableInstant(result, timeline, baseRecord.walSegmentSize);
+    if (
+      result.lastContiguous !== null &&
+      oldestConsistentStop !== null &&
+      result.lastContiguous >= oldestConsistentStop
+    ) {
+      lastContiguousSeg = formatSegment(timeline, result.lastContiguous, baseRecord.walSegmentSize);
+      lastInstant = segmentLastModified.get(result.lastContiguous) ?? null;
+    }
   }
 
   const newestSegmentAt =
@@ -403,6 +500,7 @@ export function verifyTarget(input: {
     required: input.target.required,
     level,
     findings: input.target.required ? findings : findings.map((f) => ({ ...f, level: cap(f.level) })),
+    lastContiguousSegment: lastContiguousSeg,
     lastRestorableInstant: lastInstant,
     newestBase:
       newest && newestAge !== null

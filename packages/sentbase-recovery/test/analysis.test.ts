@@ -199,7 +199,19 @@ describe("contiguity", () => {
 
   it("reports the last restorable instant as the end of the last contiguous segment", () => {
     const result = contiguity({ names: names(1, 2, 3), timeline: 1, walSegmentSize: size, from: 1n });
+    expect(result.lastContiguous).toBe(3n);
     expect(lastRestorableInstant(result, 1, size)).toBe(formatSegment(1, 3n, size));
+
+    // When a gap follows a contiguous prefix, lastContiguous names the last usable segment before the gap.
+    const gapped = contiguity({ names: names(1, 2, 3, 5), timeline: 1, walSegmentSize: size, from: 1n });
+    expect(gapped.complete).toBe(false);
+    expect(gapped.lastContiguous).toBe(3n);
+    expect(lastRestorableInstant(gapped, 1, size)).toBe(formatSegment(1, 3n, size));
+
+    // When `from` itself is missing, there is no contiguous prefix.
+    const missingStart = contiguity({ names: names(2, 3), timeline: 1, walSegmentSize: size, from: 1n });
+    expect(missingStart.lastContiguous).toBeNull();
+    expect(lastRestorableInstant(missingStart, 1, size)).toBeNull();
   });
 
   it("is incomplete when only segments below `from` are present", () => {
