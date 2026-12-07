@@ -168,16 +168,16 @@ describe("decision validation", () => {
     trackEvent: "",
   });
 
-  it("reports a malformed decision as a failure instead of throwing", () => {
+  it("reports a malformed decision as drift (exit 2) instead of throwing", () => {
     const report = checkRegister(fixtures() as never);
-    // A bad decision is a policy failure (exit 1) or drift (2), never a usage crash (3).
-    expect(report.exitCode).toBe(1);
-    expect(report.failures.join(" ")).toContain("invalid-decision:EX-20260101-01");
+    // Invalid register schema is drift (exit 2), never a policy failure (1) or usage crash (3).
+    expect(report.exitCode).toBe(2);
+    expect(report.drift.join(" ")).toContain("invalid-decision:EX-20260101-01");
   });
 
   it("names the decision it could not read", () => {
     const report = checkRegister(fixtures({ trace: "EX-20260101-01" }) as never);
-    expect(report.failures.length).toBeGreaterThan(0);
+    expect(report.drift.length).toBeGreaterThan(0);
   });
 
   it("reports non-EX filenames and filename/id mismatches as drift without throwing", () => {

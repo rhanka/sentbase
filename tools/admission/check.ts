@@ -149,10 +149,6 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
   return [...new Set(reasons)].sort();
 }
 
-function jsonEquals(left: unknown, right: unknown): boolean {
-  return stableJson(left) === stableJson(right);
-}
-
 /** Every rule of §5.3 over the in-memory register. Pure: the caller loads the files. */
 export function checkRegister(input: CheckInput): CheckReport {
   const drift: string[] = [...(input.schemaDrift ?? [])];
@@ -174,7 +170,7 @@ export function checkRegister(input: CheckInput): CheckReport {
       continue;
     }
     if (problems.length > 0) {
-      failures.push(`invalid-decision:${(raw as { id?: string })?.id ?? "unknown"}:${problems.join(",")}`);
+      drift.push(`invalid-decision:${(raw as { id?: string })?.id ?? "unknown"}:${problems.join(",")}`);
       continue;
     }
     const decision = raw as unknown as Decision;
@@ -191,14 +187,8 @@ export function checkRegister(input: CheckInput): CheckReport {
   const expectedVerdicts = renderVerdicts(input.policy, rows);
   if (!input.verdictsText) {
     drift.push("verdicts.json is missing");
-  } else {
-    try {
-      if (!jsonEquals(JSON.parse(expectedVerdicts), JSON.parse(input.verdictsText))) {
-        drift.push("verdicts.json is stale or hand-edited");
-      }
-    } catch {
-      drift.push("verdicts.json is invalid JSON");
-    }
+  } else if (input.verdictsText !== expectedVerdicts) {
+    drift.push("verdicts.json is stale or hand-edited");
   }
   const expectedReport = renderReport(rows);
   // The report is part of the register: absent is as wrong as stale, never silently exempt.
@@ -390,9 +380,9 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     return document?.metadata?.properties?.find((property) => property.name === "sentbase:inputSha256")?.value ?? "";
   };
   const npmInput = npmInputSha256(root);
-  // The npm SBOM reads only committed files, so it is recomputed even offline: a hand-edited
-  // licence cannot hide behind an intact `sentbase:inputSha256`.
-  const npmDrift = npmLoaded.ok ? jsonEquals(JSON.parse(renderNpmSbom(root)), npmLoaded.value) : false;
+  // The npm SBOM reads only committed files, so it is recomputed even offline and compared byte
+  // for byte: a hand-reformatted or edited SBOM cannot hide behind an intact `sentbase:inputSha256`.
+  const npmDrift = npmLoaded.ok && renderNpmSbom(root) === npmLoaded.text;
   const verdictsPath = join(admission, "verdicts.json");
   const verdictsText = existsSync(verdictsPath) ? readFileSync(verdictsPath, "utf8") : "";
 
@@ -468,18 +458,21 @@ function main(): number {
   }
   if (full) {
     // Full mode only adds the SBOM byte comparison, which needs `cargo metadata`.
+    const npmPath = join(ADMISSION, "sbom/npm.cdx.json");
     const fresh = renderNpmSbom(ROOT);
-    const committedNpm = readFileSync(join(ADMISSION, "sbom/npm.cdx.json"), "utf8");
-    if (!jsonEquals(JSON.parse(fresh), JSON.parse(committedNpm))) {
+    const committedNpm = existsSync(npmPath) ? readFileSync(npmPath, "utf8") : "";
+    if (fresh !== committedNpm) {
       process.stderr.write("check-admission: sbom/npm.cdx.json differs from a fresh generation\n");
       return EXIT_DRIFT;
     }
+    const cargoPath = join(ADMISSION, "sbom/cargo.cdx.json");
     const cargo = renderCargoSbom(ROOT);
-    const committedCargo = readFileSync(join(ADMISSION, "sbom/cargo.cdx.json"), "utf8");
-    if (!jsonEquals(JSON.parse(cargo), JSON.parse(committedCargo))) {
+    const committedCargo = existsSync(cargoPath) ? readFileSync(cargoPath, "utf8") : "";
+    if (cargo !== committedCargo) {
       process.stderr.write("check-admission: sbom/cargo.cdx.json differs from a fresh generation\n");
       return EXIT_DRIFT;
-    }  }
+    }
+  }
 
   let result: ReturnType<typeof runCheck>;
   try {
