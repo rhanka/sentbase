@@ -430,4 +430,28 @@ describe("ExecTransport cat", () => {
     await expect(transport.catHistory(1)).rejects.toThrow(/invalid timeline/);
     await expect(transport.catHistory(2, 4)).rejects.toThrow(/above the 4 cap/);
   });
+
+  it("passes default and per-call timeoutMs deadlines to child processes", async () => {
+    const runTimeouts: (number | undefined)[] = [];
+    const catTimeouts: (number | undefined)[] = [];
+    const transport = new ExecTransport({
+      execFile: async (_file, _args, opts) => {
+        runTimeouts.push(opts?.timeoutMs);
+        return { stdout: "", stderr: "", code: 0 };
+      },
+      execFileBytes: async (_file, _args, opts) => {
+        catTimeouts.push(opts?.timeoutMs);
+        return { stdout: Buffer.from("ok"), stderr: "", code: 0 };
+      },
+      source,
+    });
+    await transport.run(["id", "-u"]);
+    await transport.run(["id", "-u"], { timeoutMs: 4321 });
+    await transport.cat("000000010000000000000001", 1024);
+    await transport.cat("000000010000000000000001", 1024, { timeoutMs: 9876 });
+    expect(runTimeouts[0]).toBeGreaterThan(0);
+    expect(runTimeouts[1]).toBe(4321);
+    expect(catTimeouts[0]).toBeGreaterThan(runTimeouts[0]!);
+    expect(catTimeouts[1]).toBe(9876);
+  });
 });
