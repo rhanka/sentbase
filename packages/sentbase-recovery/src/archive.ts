@@ -116,7 +116,9 @@ export interface ArchiveStep {
   file: string;
   objectKey: string;
   uploads: { target: string; required: boolean; action: "upload" | "skip" | "stop"; reason: string }[];
-  /** True only when every required target is confirmed, which is when the spool file may be removed. */
+  /** True only when every required target already holds the sealed object with the expected size. */
+  alreadyComplete: boolean;
+  /** True only when the spool file may already be removed before any pending upload executes. */
   removable: boolean;
   stop: boolean;
 }
@@ -125,21 +127,40 @@ export function planArchive(input: ArchivePlanInput): ArchiveStep[] {
   const hex = input.timeline.toString(16).toUpperCase().padStart(8, "0");
   return input.files.map((file) => {
     const objectKey = `${input.prefix}wal/${hex}/${file.name}.zst.sbenc`;
-    const expected = input.expectedSizes[file.name] ?? file.bytes;
+    const expected = input.expectedSizes[file.name];
+    if (expected === undefined || !Number.isInteger(expected) || expected < 0) {
+      throw new Error(`missing expected sealed size for ${file.name}`);
+    }
     const uploads = input.targets.map((target) => {
       const decision = decideUpload(target.present[file.name] ?? null, expected);
       return { target: target.name, required: target.required, ...decision };
     });
     const stop = uploads.some((upload) => upload.action === "stop");
-    const requiredOk = uploads.filter((u) => u.required).every((u) => u.action !== "stop");
+    const required = uploads.filter((u) => u.required);
+    const alreadyComplete =
+      !stop && required.length > 0 && required.every((u) => u.action === "skip");
     return {
       file: file.name,
       objectKey,
       uploads,
-      removable: !stop && requiredOk,
+      alreadyComplete,
+      removable: alreadyComplete,
       stop,
     };
   });
+}
+
+/**
+ * Post-upload removability: a spool file may be unlinked only after every required target either already
+ * held the sealed bytes (`skip`) or succeeded in the upload pass (`uploaded` contains the target name).
+ */
+export function removableAfter(step: ArchiveStep, uploaded: ReadonlySet<string>): boolean {
+  if (step.stop) return false;
+  const required = step.uploads.filter((u) => u.required);
+  if (required.length === 0) return false;
+  return required.every(
+    (u) => u.action === "skip" || (u.action === "upload" && uploaded.has(u.target)),
+  );
 }
 
 export interface HeartbeatInput {
