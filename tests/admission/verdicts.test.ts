@@ -6,6 +6,7 @@ import {
   licenceReasons,
   operandReasons,
   reasonClass,
+  subjectReasons,
   utcDay,
   type Decision,
   type Evidence,
@@ -185,6 +186,49 @@ describe("licence reasons for a DEP-5 package", () => {
 
   it("refuses a short name the alias table does not know", () => {
     expect(licenceReasons([pkg(["Artistic-9"])], POLICY)).toEqual(["licence-unknown:dpkg:libfoo"]);
+  });
+});
+
+describe("SPDX tree evaluation in verdict path", () => {
+  const spdxPkg = (expression: string) => ({
+    origin: "spdx" as const,
+    name: "crate-x",
+    version: "1.0.0",
+    licences: [expression],
+    licenceSource: "spdx" as const,
+    families: [],
+  });
+  const crateSubject = (expression: string): Subject => ({
+    kind: "crate",
+    ref: "pkg:cargo/crate-x@1.0.0",
+    digest: null,
+    scope: "release",
+    evidence: { packages: [], ledger: expression },
+  });
+
+  it.each([
+    "MIT OR GPL-3.0-only",
+    "Unlicense OR MIT",
+    "Apache-2.0 WITH LLVM-exception OR MIT",
+    "Apache-2.0 OR BSL-1.0",
+  ])("passes satisfied OR expression %s through licenceReasons and subjectReasons", (expression) => {
+    expect(licenceReasons([spdxPkg(expression)], POLICY)).toEqual([]);
+    expect(subjectReasons(crateSubject(expression), POLICY)).toEqual([]);
+  });
+
+  it("classifies only minimal failing subtrees for unsatisfied compound expressions", () => {
+    expect(licenceReasons([spdxPkg("(MIT OR SSPL-1.0) AND GPL-3.0-only")], POLICY)).toEqual([
+      "copyleft:spdx:crate-x((MIT OR SSPL-1.0) AND GPL-3.0-only)",
+    ]);
+    expect(subjectReasons(crateSubject("(MIT OR SSPL-1.0) AND GPL-3.0-only"), POLICY)).toEqual([
+      "copyleft:cargo:pkg:cargo/crate-x@1.0.0((MIT OR SSPL-1.0) AND GPL-3.0-only)",
+    ]);
+    expect(licenceReasons([spdxPkg("(MIT OR Apache-2.0) AND Unicode-3.0")], POLICY)).toEqual([
+      "licence-not-allowed:spdx:crate-x((MIT OR Apache-2.0) AND Unicode-3.0)",
+    ]);
+    expect(subjectReasons(crateSubject("(MIT OR Apache-2.0) AND Unicode-3.0"), POLICY)).toEqual([
+      "licence-not-allowed:cargo:pkg:cargo/crate-x@1.0.0((MIT OR Apache-2.0) AND Unicode-3.0)",
+    ]);
   });
 });
 
