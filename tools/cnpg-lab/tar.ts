@@ -81,7 +81,16 @@ export interface TarVisitorResult {
   hash?: boolean;
 }
 
+/** Per-entry and total byte caps for what the visitor asks to read; an untrusted header cannot exceed them. */
+export interface TarOptions {
+  limits?: { maxEntryBytes?: number; maxArchiveBytes?: number };
+}
+
 const MAX_BUFFER = 1024 * 1024;
+const MAX_DATABASE = 32 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 2 * 1024 ** 3;
+const MAX_ARCHIVE_BYTES = 8 * 1024 ** 3;
+const HEAD_BYTES = 128;
 
 const field = (b: Buffer, start: number, length: number) =>
   b.toString("utf8", start, start + length).replace(/\0.*$/s, "");
@@ -112,11 +121,16 @@ function paxRecords(data: Buffer) {
   return records;
 }
 // Docker exports an uncompressed tar. Buffer only headers, path metadata and package databases.
-export async function scanTar(input: Readable, visitor?: TarVisitor) {
+// Offsets and sizes come from the untrusted header: every saved buffer grows from the chunks actually
+// read, so a size bomb costs no more than the bytes present in the stream.
+export async function scanTar(input: Readable, visitor?: TarVisitor, options: TarOptions = {}) {
   const source = input[Symbol.asyncIterator]();
   let chunk: Buffer = Buffer.alloc(0);
+  const maxEntryBytes = options.limits?.maxEntryBytes ?? MAX_ENTRY_BYTES;
+  const maxArchiveBytes = options.limits?.maxArchiveBytes ?? MAX_ARCHIVE_BYTES;
+  let archiveBytes = 0;
   async function consume(length: number, save: boolean, sink?: (part: Buffer) => void) {
-    const bytes = save ? Buffer.allocUnsafe(length) : Buffer.alloc(0);
+    const parts: Buffer[] = [];
     let offset = 0;
     while (offset < length) {
       if (!chunk.length) {
@@ -125,16 +139,20 @@ export async function scanTar(input: Readable, visitor?: TarVisitor) {
         chunk = next.value;
       }
       const n = Math.min(length - offset, chunk.length);
-      if (save) chunk.copy(bytes, offset, 0, n);
-      sink?.(chunk.subarray(0, n));
+      const part = chunk.subarray(0, n);
+      if (save) parts.push(part);
+      sink?.(part);
       chunk = chunk.subarray(n);
       offset += n;
     }
-    return bytes;
+    return save ? Buffer.concat(parts, length) : Buffer.alloc(0);
   }
   const result = emptyInventory();
   let longPath: string | undefined;
   let longLink: string | undefined;
+  // A PAX `size=` record overrides the USTAR size of the next entry; reading the USTAR 0 would
+  // desynchronise the framing and hand payload bytes to the next header.
+  let paxSize: number | undefined;
   let index = 0;
   while (true) {
     const header = await consume(512, true);
@@ -147,22 +165,20 @@ export async function scanTar(input: Readable, visitor?: TarVisitor) {
     }
     const sum = header.reduce((v, b, i) => v + (i >= 148 && i < 156 ? 32 : b), 0);
     if (sum !== octal(header, 148, 8)) throw new Error("Damaged tar header");
-    const size = octal(header, 124, 12);
     const type = String.fromCharCode(header[156]!);
+    // `x` (PAX), `L` (GNU long path) and `K` (GNU long link) describe the entry that follows.
+    const meta = type === "x" || type === "L" || type === "K";
+    const size = meta ? octal(header, 124, 12) : (paxSize ?? octal(header, 124, 12));
     const prefix = field(header, 345, 155);
     const path =
       "/" + (longPath ?? (prefix ? prefix + "/" : "") + field(header, 0, 100)).replace(/^(?:\.\/|\/)+/, "");
-    const meta = type === "L" || type === "x";
     const regular = ["0", "\0", "7"].includes(type);
     const dpkg =
       path === "/var/lib/dpkg/status" ||
       (/^\/var\/lib\/dpkg\/status\.d\/[^/]+$/.test(path) && !path.endsWith(".md5sums"));
     const database =
       regular && (dpkg || path === "/lib/apk/db/installed" || path === "/usr/lib/apk/db/installed");
-    if (database || meta || (visitor && regular)) {
-      if (size > MAX_BUFFER && !database && !meta) throw new Error("Oversized tar entry for the visitor");
-      if ((database || meta) && size > 32 * 1024 ** 2) throw new Error("Oversized tar metadata");
-    }
+    if (meta && size > MAX_DATABASE) throw new Error("Oversized tar metadata");
     const entry: TarEntry = {
       path,
       type,
@@ -177,19 +193,39 @@ export async function scanTar(input: Readable, visitor?: TarVisitor) {
     const head = Boolean(wanted?.head && regular);
     const buffer = Boolean(wanted?.buffer && regular);
     const hash = Boolean(wanted?.hash && regular);
-    if ((buffer || hash) && size > MAX_BUFFER) throw new Error("Oversized tar entry for the visitor");
-    // `head` reads the first 128 bytes; `buffer` and `database` keep the whole body.
-    const save = meta || database || buffer || head;
+    if (buffer && size > (database ? MAX_DATABASE : MAX_BUFFER)) throw new Error("Oversized tar entry for the visitor");
+    if ((buffer || hash) && size > maxEntryBytes) throw new Error("Oversized tar entry for the visitor");
+    archiveBytes += size;
+    if ((buffer || hash) && archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+    // Metadata headers, a requested buffer and a package database keep the whole body; `head` keeps
+    // only its first bytes.
+    const save = meta || buffer || database;
     const hasher = hash ? createHash("sha256") : undefined;
-    const bytes = await consume(size, save, hasher ? (part) => hasher.update(part) : undefined);
+    const headChunks: Buffer[] = [];
+    let headBytes = 0;
+    const sink = (part: Buffer) => {
+      hasher?.update(part);
+      if (!head || headBytes >= HEAD_BYTES) return;
+      const slice = part.subarray(0, HEAD_BYTES - headBytes);
+      headChunks.push(Buffer.from(slice));
+      headBytes += slice.length;
+    };
+    const bytes = await consume(size, save, sink);
     await consume((512 - (size % 512)) % 512, false);
     if (meta) {
-      longPath = type === "L" ? field(bytes, 0, size) : paxRecords(bytes).path;
-      longLink = type === "L" ? undefined : paxRecords(bytes).linkpath;
+      if (type === "L") longPath = field(bytes, 0, size);
+      else if (type === "K") longLink = field(bytes, 0, size);
+      else {
+        const records = paxRecords(bytes);
+        if (records.path !== undefined) longPath = records.path;
+        if (records.linkpath !== undefined) longLink = records.linkpath;
+        paxSize = records.size !== undefined && /^\d+$/.test(records.size) ? Number(records.size) : undefined;
+      }
       continue;
     }
     longPath = undefined;
     longLink = undefined;
+    paxSize = undefined;
     if (regular) result.fileBytes += size;
     if (regular || type === "1" || type === "2")
       recordPath(result, path, type === "2" || (octal(header, 100, 8) & 0o111) !== 0);
@@ -198,7 +234,7 @@ export async function scanTar(input: Readable, visitor?: TarVisitor) {
       result.packages.push(...parsePackages(bytes.toString(), dpkg ? "dpkg" : "apk"));
     }
     if (visitor?.data && !meta) {
-      if (head) visitor.data({ kind: "head", bytes: bytes.subarray(0, 128) });
+      if (head) visitor.data({ kind: "head", bytes: Buffer.concat(headChunks) });
       if (buffer) visitor.data({ kind: "buffer", text: bytes.toString("utf8") });
       if (hasher) visitor.data({ kind: "hash", hex: hasher.digest("hex") });
     }
