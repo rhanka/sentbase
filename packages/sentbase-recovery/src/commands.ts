@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { runArchive } from "./archive-run.js";
 import { heartbeatKey, probeKey, sealObject } from "./archive.js";
+import { runBackup } from "./backup-run.js";
 import { parseRecord } from "./backup.js";
 import {
   isInside,
@@ -600,6 +601,29 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     }
   };
 
+  const defaultBackup = async (config: RecoveryConfig): Promise<CliResult> => {
+    const probeTransport = makeTransport(config, []);
+    const probe = await probeExecUser(probeTransport);
+    const transport = makeTransport(config);
+    transport.setPrivilegePrefix(probe);
+    const result = await runBackup({ config, transport, makeS3, now });
+    return json(
+      {
+        backupId: result.backupId,
+        uncompressedBytes: result.record?.uncompressedBytes ?? 0,
+        ciphertextBytes: result.ciphertextBytes,
+        parts: result.record?.parts.length ?? 0,
+        startSeg: result.record?.startSeg ?? null,
+        stopSeg: result.record?.stopSeg ?? null,
+        durationMs: result.durationMs,
+        degradedTargets: result.degradedTargets,
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.record ? { record: result.record } : {}),
+      },
+      result.exitCode,
+    );
+  };
+
   return async (invocation: Invocation): Promise<{ exitCode: number; stdout: string }> => {
     const command = invocation.command.join(" ");
     switch (command) {
@@ -644,12 +668,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       }
       case "backup run": {
         const config = loadConfig(invocation.options.config);
-        if (!sources.backup) {
-          throw new Error(
-            "backup run is not wired for live execution in stage A (library/CLI increment; deferred to stage B)",
-          );
-        }
-        return sources.backup(config);
+        return (sources.backup ?? defaultBackup)(config);
       }
       case "verify": {
         const config = loadConfig(invocation.options.config);
