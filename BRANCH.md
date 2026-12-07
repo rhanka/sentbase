@@ -64,6 +64,12 @@ stored off-domain and encrypted under a key the service never holds (design
     states (no `docker.sock` is mounted anywhere).
 - subagent/agent: `attention` — the `Makefile` diff is bounded to the targets above.
 - conductor/owner: `acknowledge` — sign-off on `BR10-EX1` and on the stage A / stage B split on PR.
+- `BR10-EX2` — conditional path `Makefile`, one-line fix inside the `BR10-EX1` target.
+  - Reason: `lab-recovery-drill` passed `--size-gb ${SIZE_GB:-1}`, which GNU Make expands as a Make
+    variable named `SIZE_GB:-1` (empty), so the drill ran with no argument.
+  - Impact: the recipe now uses `$(or $(strip $(SIZE_GB)),1)`; default and `SIZE_GB=` both render `1`,
+    `SIZE_GB=3` renders `3`. No other target changes.
+  - Rollback: restore the previous recipe line; the drill's `--size-gb` default is unaffected.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
