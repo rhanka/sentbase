@@ -1,0 +1,12 @@
+{
+  "byteLength": 24887458,
+  "kind": "binary",
+  "referencedImages": [],
+  "scanner": {
+    "version": 2
+  },
+  "sha256": "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0",
+  "urls": [
+    "https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64"
+  ]
+}

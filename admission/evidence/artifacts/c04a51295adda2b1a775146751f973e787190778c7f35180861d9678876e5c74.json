@@ -1,0 +1,16 @@
+{
+  "byteLength": 1034826,
+  "kind": "k8s-manifest",
+  "referencedImages": [
+    "quay.io/jetstack/cert-manager-cainjector:v1.21.3",
+    "quay.io/jetstack/cert-manager-controller:v1.21.3",
+    "quay.io/jetstack/cert-manager-webhook:v1.21.3"
+  ],
+  "scanner": {
+    "version": 2
+  },
+  "sha256": "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74",
+  "urls": [
+    "https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml"
+  ]
+}
