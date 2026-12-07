@@ -63,6 +63,9 @@ interface Mode {
   denyHead: boolean;
   rejectSse: boolean;
   echoSecretInError: boolean;
+  ignoreVersionId: boolean;
+  omitVersionId: boolean;
+  dropOnSecondPut: boolean;
 }
 
 const BASE_MODE: Mode = {
@@ -77,6 +80,9 @@ const BASE_MODE: Mode = {
   denyHead: false,
   rejectSse: false,
   echoSecretInError: false,
+  ignoreVersionId: false,
+  omitVersionId: false,
+  dropOnSecondPut: false,
 };
 
 function startStub(): Promise<Stub> {
@@ -128,6 +134,10 @@ function startStub(): Promise<Stub> {
         if (mode.denyPut) {
           return send(403, "<Error><Code>AccessDenied</Code></Error>");
         }
+        if (mode.dropOnSecondPut && (versionOf.get(key)?.length ?? 0) >= 1) {
+          request.socket.destroy();
+          return;
+        }
         if (request.headers["x-amz-server-side-encryption"] && mode.rejectSse) {
           return send(400, "<Error><Code>InvalidRequest</Code></Error>");
         }
@@ -136,7 +146,7 @@ function startStub(): Promise<Stub> {
         current.set(versionOf.get(key)!.at(-1)!, body);
         bodies.set(key, current);
         return send(200, "", {
-          "x-amz-version-id": versionOf.get(key)!.at(-1)!,
+          ...(mode.omitVersionId ? {} : { "x-amz-version-id": versionOf.get(key)!.at(-1)! }),
           ...(request.headers["x-amz-server-side-encryption"]
             ? { "x-amz-server-side-encryption": String(request.headers["x-amz-server-side-encryption"]) }
             : {}),
@@ -155,14 +165,23 @@ function startStub(): Promise<Stub> {
         response.writeHead(200, {
           "content-type": "application/xml",
           "content-length": "0",
-          "x-amz-version-id": current,
+          ...(mode.omitVersionId ? {} : { "x-amz-version-id": current }),
           ...(mode.rejectSse ? {} : { "x-amz-server-side-encryption": "AES256" }),
         });
         return response.end();
       }
       if (request.method === "GET" && parsed.searchParams.has("versionId")) {
         if (mode.denyVersionRead) return send(403, "<Error><Code>AccessDenied</Code></Error>");
-        return send(200, versionOf.get(key)?.length ? "stub-body" : "");
+        const requested = parsed.searchParams.get("versionId")!;
+        const targetVersion = mode.ignoreVersionId ? versionOf.get(key)?.at(-1) : requested;
+        const stored = targetVersion ? bodies.get(key)?.get(targetVersion) : undefined;
+        if (!stored) return send(404, "<Error><Code>NoSuchVersion</Code></Error>");
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-length": String(stored.length),
+          "x-amz-version-id": targetVersion!,
+        });
+        return response.end(stored);
       }
       if (request.method === "GET") {
         const current = versionOf.get(key)?.at(-1);
@@ -359,6 +378,53 @@ describe("probe against a stub", () => {
     const discovery = stub.requests.find((request) => request.url.includes("versioning"))!;
     expect(String(discovery.headers["x-amz-security-token"])).toBe("token-value");
     expect(String(discovery.headers.authorization)).toContain("Credential=AKIAEXAMPLE/");
+  });
+
+  it("uses distinct payloads for the two PUTs of a and rejects an endpoint that ignores versionId", async () => {
+    stub.setMode({ versioning: 200, lockConfiguration: 200, denyVersionDelete: true, ignoreVersionId: true });
+    const result = await runProbe(options());
+    expect(result.receipt.r4).toBe("unverified");
+    expect(result.exitCode).toBe(1);
+    expect(result.receipt.steps.find((s) => s.name === "guarded-read-of-first-version")?.integrity).toBe("mismatch");
+  });
+
+  it("cleans up keyB by explicit versionId and reports leftovers when versionId is omitted in a versioned bucket", async () => {
+    stub.requests.length = 0;
+    stub.setMode({ versioning: 200, lockConfiguration: 200, denyVersionDelete: true });
+    const ok = await runProbe(options());
+    const cleanupB = ok.receipt.steps.find((s) => s.name === "cleanup-b");
+    expect(cleanupB?.versionId).toBe("v1");
+    expect(stub.requests.some((r) => r.method === "DELETE" && r.url.includes("/b?versionId=v1"))).toBe(true);
+
+    stub.setMode({ versioning: 200, lockConfiguration: 200, omitVersionId: true });
+    const omitted = await runProbe(options());
+    expect(omitted.receipt.leftovers.keys.length).toBeGreaterThan(0);
+    expect(omitted.receipt.leftovers.note).not.toBe("nothing left behind");
+  });
+
+  it("applies versioning and REQUIRE_SSE exit criteria even when retention guard skips writes", async () => {
+    stub.setMode({ versioning: 403, lockConfiguration: 200, defaultRetention: true });
+    const noVer = await runProbe(options());
+    expect(noVer.receipt.writePhase).toBe("skipped-retention-guard");
+    expect(noVer.exitCode).toBe(1);
+
+    stub.setMode({ versioning: 200, lockConfiguration: 200, defaultRetention: true });
+    const reqSse = await runProbe(options({ env: { ...options().env, REQUIRE_SSE: "1" } }));
+    expect(reqSse.receipt.writePhase).toBe("skipped-retention-guard");
+    expect(reqSse.exitCode).toBe(1);
+  });
+
+  it("writes the receipt with probe prefix and r4 unverified (exit 3) on a write-phase transport error", async () => {
+    stub.setMode({ versioning: 200, lockConfiguration: 200, dropOnSecondPut: true });
+    const out = join(outDir, `transport-err-${randomBytes(4).toString("hex")}.json`);
+    const result = await runProbe(options({ out }));
+    expect(result.exitCode).toBe(3);
+    expect(result.receipt.r4).toBe("unverified");
+    expect(result.receipt.steps.length).toBeGreaterThan(0);
+    expect(result.receipt.leftovers.keys.some((k) => k.startsWith("sentbase-probe/"))).toBe(true);
+    const written = JSON.parse(readFileSync(out, "utf8")) as { r4: string; leftovers: { keys: string[] } };
+    expect(written.r4).toBe("unverified");
+    expect(written.leftovers.keys.some((k) => k.startsWith("sentbase-probe/"))).toBe(true);
   });
 });
 
