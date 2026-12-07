@@ -18,6 +18,7 @@ import {
   type CaseRun,
 } from "../support/case-run.js";
 import { awaitLockWait, track } from "../support/barrier.js";
+import { at, runRace } from "../support/race.js";
 import { call, guarded, settle } from "../support/guard.js";
 import { renderError } from "../support/check-context.js";
 import { rowDigest } from "../support/rows.js";
@@ -212,6 +213,9 @@ export const caseC8: CaseDefinition = {
         const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
+        // The revoke goes first. Its transaction is opened before the rotate is even booted, so by
+        // the time the rotate asks for the row, the revoke already holds the row lock: the rotate
+        // waits on it, and the wait is what `c8.revoke-then-refresh` describes.
         const revoker = await run.boot();
         const t1 = track(
           revoker.withTransaction(async (tx: Tx) => {
@@ -249,6 +253,10 @@ export const caseC8: CaseDefinition = {
         const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
+        // T1 rotates and then waits on the gate; T2 revokes. Which of the two gets the family row
+        // first is the library's business: §5.2 says the verdict rests on the final state, and a
+        // library that makes T1 refuse at once instead of waiting passes. So the rotate's outcome
+        // is recorded, not required, and the assertions below are about the family afterwards.
         const rotator = await run.boot();
         const t1 = track(
           guarded(() =>
@@ -269,65 +277,79 @@ export const caseC8: CaseDefinition = {
         });
         gate.open();
         // `withTransaction` returns the callback's own `Result`, so the outcome the check sees has
-        // two layers; `call` is what unwraps both, exactly as C1 and C2 read a rotate.
+        // two layers; `settle` is what unwraps both, exactly as C1 and C2 read a rotate.
         const rotated = await settle(await t1.promise);
         await t2.promise;
-        assert(rotated.kind === "value", "rotate before a racing revoke", rotated.kind);
         const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
         equal(after.status, "revoked", "family after rotate-then-revoke");
         equal(after.liveLeaves, 0, "liveLeaves after rotate-then-revoke");
-        const reuse = await call(() =>
-          subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: rotatedToken(rotated), clientId: clientOf(run, "c-web") })),
-        );
-        assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
+        // A rotate that succeeded handed back a leaf which the revoke then killed: presenting it
+        // must be refused. A rotate that was itself refused leaves nothing to present, and the
+        // family is already revoked, which is the same verdict for the caller.
+        if (rotated.kind === "value") {
+          const reuse = await call(() =>
+            subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: rotatedToken(rotated), clientId: clientOf(run, "c-web") })),
+          );
+          assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
+        } else {
+          assert(rotated.kind === "refused", "rotate racing a revoke", rotated.kind);
+        }
       },
     },
     {
       id: "c8.race-mix",
       async run(run) {
-        for (let round = 0; round < run.policy.raceRounds; round++) {
-          const subject = await run.boot();
-          const family = await subject.withTransaction(async (tx: Tx) =>
-            subject.refresh.createFamily(tx, {
-              clientId: clientOf(run, "c-web"),
-              principalId: principalOf(run, "u-ada"),
-              tenantId: tenantOf(run, "t-alpha"),
-              scope: "tasks.read offline_access",
-            }),
-          );
-          assert(family.ok, "createFamily", undefined, "refused");
-          const key = {
-            clientId: clientOf(run, "c-web"),
-            principalId: principalOf(run, "u-ada"),
-            tenantId: tenantOf(run, "t-alpha"),
-          };
-          const seen: string[] = [];
-          const outcomes = await Promise.all(
-            Array.from({ length: 4 }, async (_, index) => {
-              const racer = await run.boot();
-              const outcome = await guarded(() =>
-                racer.withTransaction(async (tx: Tx) => {
-                  if (index === 0) return racer.refresh.rotate(tx, { token: family.value.token, clientId: key.clientId });
-                  if (index === 1) return racer.consent.withdraw(tx, key, ["tasks.write"]);
-                  if (index === 2) return racer.membership.invalidate(tx, key);
-                  return racer.refresh.revokeFamily(tx, family.value.familyId);
-                }),
-              );
-              if (outcome.kind === "error" || outcome.kind === "storage") seen.push(renderError(outcome.kind === "error" ? outcome.error : outcome.failure));
-              if (outcome.kind === "refused") seen.push(outcome.code);
-              return outcome;
-            }),
-          );
+        // The four racers are the same four operations every round; only the family changes. One
+        // subject per racer for the whole check, with the family kept in `prepared`.
+        const key = {
+          clientId: clientOf(run, "c-web"),
+          principalId: principalOf(run, "u-ada"),
+          tenantId: tenantOf(run, "t-alpha"),
+        };
+        const racers = await Promise.all(Array.from({ length: 4 }, () => run.boot()));
+        const subjects = await Promise.all(Array.from({ length: run.policy.raceRounds }, () => run.boot()));
+        const prepared: Array<{ familyId: string; token: string; subject: Awaited<ReturnType<CaseRun["boot"]>> }> = [];
+        const seen: string[] = [];
+        const rounds = await runRace({
+          racers: racers.length,
+          rounds: run.policy.raceRounds,
+          async prepare(round) {
+            const subject = at(subjects, round);
+            const family = await subject.withTransaction(async (tx: Tx) =>
+              subject.refresh.createFamily(tx, { ...key, scope: "tasks.read offline_access" }),
+            );
+            assert(family.ok, "createFamily", undefined, "refused");
+            prepared.push({ familyId: family.value.familyId, token: family.value.token, subject });
+          },
+          racer: async (index, round) => {
+            const racer = at(racers, index);
+            const { token, familyId } = at(prepared, round);
+            const outcome = await guarded(() =>
+              racer.withTransaction(async (tx: Tx) => {
+                if (index === 0) return racer.refresh.rotate(tx, { token, clientId: key.clientId });
+                if (index === 1) return racer.consent.withdraw(tx, key, ["tasks.write"]);
+                if (index === 2) return racer.membership.invalidate(tx, key);
+                return racer.refresh.revokeFamily(tx, familyId);
+              }),
+            );
+            if (outcome.kind === "error" || outcome.kind === "storage") seen.push(renderError(outcome.kind === "error" ? outcome.error : outcome.failure));
+            if (outcome.kind === "refused") seen.push(outcome.code);
+            return outcome;
+          },
+        });
+        for (const [round, outcomes] of rounds.entries()) {
           for (const outcome of outcomes) {
             assert(outcome.kind === "value" || outcome.kind === "refused", "race-mix round " + round, outcome.kind);
             if (outcome.kind === "refused") assert(["invalid_grant", "consent_required"].includes(outcome.code), "race-mix refusal", outcome.code);
           }
-          const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
+          const { familyId, subject } = at(prepared, round);
+          const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, familyId));
           if (after.status === "revoked") equal(after.liveLeaves, 0, "revoked family with live leaves in round " + round);
-          for (const line of seen.filter((line) => line.includes("40P01") || line.includes("40001") || line.includes("storage_failure"))) {
-            run.errors.push("race-mix: " + line);
-          }
         }
+        for (const line of seen.filter((line) => line.includes("40P01") || line.includes("40001") || line.includes("storage_failure"))) {
+          run.errors.push("race-mix: " + line);
+        }
+        for (const subject of [...racers, ...subjects]) await run.close(subject);
       },
     },
   ],
