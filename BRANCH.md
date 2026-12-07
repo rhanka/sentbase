@@ -61,13 +61,13 @@ one conformance entry point and seal a receipt. The package never imports the li
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/l03-build` on branch `feat/l0-3-oauth-conformance`.
   - [x] Declare `BR13-EX1` (Makefile) and `BR13-EX2` (CI).
-- [ ] **Lot A — Package skeleton, ports, JCS, receipt**
-  - [ ] `package.json`, `tsconfig.json`, `pack.mjs`, `src/ports/*` (per domain), `src/support/jcs.ts`
-  - [ ] `src/receipt/index.ts` (`buildReceipt`, `verifyReceiptV1`, `verifyReceiptPairV1`)
-  - [ ] `fixtures/v1/{vectors,policy}.json` + provisional `DIGEST`
-  - [ ] Unit tests: JCS vectors, fixture digest, receipt verifiers (self-pair refused), pack boundary
-  - [ ] `pg.Pool` → `SqlPort` compile-only assignability assertion
-  - [ ] Lot gate: `make check-ts` + `make vitest`
+- [x] **Lot A — Package skeleton, ports, JCS, receipt**
+  - [x] `package.json`, `tsconfig.json`, `pack.mjs`, `src/ports/*` (per domain), `src/support/jcs.ts`
+  - [x] `src/receipt/index.ts` (`buildReceipt`, `verifyReceiptV1`, `verifyReceiptPairV1`)
+  - [x] `fixtures/v1/{vectors,policy}.json` + provisional `DIGEST`
+  - [x] Unit tests: JCS vectors, fixture digest, receipt verifiers (self-pair refused), pack boundary
+  - [x] `pg.Pool` → `SqlPort` compile-only assignability assertion
+  - [x] Lot gate: `make check-ts` + `make vitest`
 - [ ] **Lot B — Instruments, run(), cases C1/C2/C7/C8**
   - [ ] `instrumentSql`, `instrumentKek`, `scan.ts`, `keyforms.ts`, `catalog.ts`, `barrier.ts`
   - [ ] `run.ts` preflight, ordering, per-check timeout, seal
