@@ -18,7 +18,42 @@ import {
 export const SUPPORTED_ALGS = ["ES256", "ES384", "EdDSA", "RS256", "PS256"] as const;
 export type SupportedAlg = (typeof SUPPORTED_ALGS)[number];
 
+interface AlgBinding {
+  readonly kty: "EC" | "OKP" | "RSA";
+  readonly crv?: "P-256" | "P-384" | "Ed25519";
+  readonly keyType: "ec" | "ed25519" | "rsa";
+  readonly namedCurve?: "prime256v1" | "secp384r1";
+}
+
+/**
+ * Strict RFC 7518 algorithm-to-key binding table.
+ * EdDSA is bound to OKP/Ed25519 only; Ed448 is refused until the design names it.
+ */
+const ALG_BINDING: Record<SupportedAlg, AlgBinding> = {
+  ES256: { kty: "EC", crv: "P-256", keyType: "ec", namedCurve: "prime256v1" },
+  ES384: { kty: "EC", crv: "P-384", keyType: "ec", namedCurve: "secp384r1" },
+  EdDSA: { kty: "OKP", crv: "Ed25519", keyType: "ed25519" },
+  RS256: { kty: "RSA", keyType: "rsa" },
+  PS256: { kty: "RSA", keyType: "rsa" },
+};
+
 const CURVE_OF: Record<string, string> = { ES256: "P-256", ES384: "P-384", EdDSA: "Ed25519" };
+
+function jwkMatchesAlg(alg: SupportedAlg, jwk: Record<string, string>): boolean {
+  const binding = ALG_BINDING[alg];
+  if (jwk.kty !== binding.kty) return false;
+  if (binding.crv !== undefined) return jwk.crv === binding.crv;
+  return jwk.crv === undefined;
+}
+
+function keyMatchesAlg(alg: SupportedAlg, key: KeyObject): boolean {
+  const binding = ALG_BINDING[alg];
+  if (key.asymmetricKeyType !== binding.keyType) return false;
+  if (binding.namedCurve !== undefined) {
+    return key.asymmetricKeyDetails?.namedCurve === binding.namedCurve;
+  }
+  return true;
+}
 
 function digestAlg(alg: SupportedAlg): string | null {
   if (alg === "EdDSA") return null;
@@ -49,6 +84,7 @@ export function publicKeyOf(jwk: Record<string, string>): KeyObject | null {
 export function signJws(alg: string, privateKeyPkcs8: Uint8Array, data: Uint8Array): Uint8Array {
   if (!isSupportedAlg(alg)) throw new Error("unsupported-alg:" + alg);
   const key = createPrivateKey({ key: Buffer.from(privateKeyPkcs8), format: "der", type: "pkcs8" });
+  if (!keyMatchesAlg(alg, key)) throw new Error("alg-key-mismatch:" + alg);
   return new Uint8Array(cryptoSign(digestAlg(alg), data, { key, ...cryptoOptions(alg) } as never));
 }
 
@@ -56,11 +92,12 @@ export function signJws(alg: string, privateKeyPkcs8: Uint8Array, data: Uint8Arr
  * Verifies a JWS signature (RFC 7518 §3) over `data`.
  *
  * `signature` is the JOSE form: the raw R||S concatenation for ECDSA, the raw signature for
- * EdDSA, the PKCS#1 v1.5 or PSS block for RSA.
+ * EdDSA, the PKCS#1 v1.5 or PSS block for RSA. Enforces strict `alg` ↔ `kty`/`crv` binding.
  */
 export function verifyJws(alg: string, jwk: Record<string, string>, data: Uint8Array, signature: Uint8Array): boolean {
+  if (!isSupportedAlg(alg) || !jwkMatchesAlg(alg, jwk)) return false;
   const key = publicKeyOf(jwk);
-  if (!key || !isSupportedAlg(alg)) return false;
+  if (!key || !keyMatchesAlg(alg, key)) return false;
   try {
     return cryptoVerify(digestAlg(alg), data, { key, ...cryptoOptions(alg) } as never, signature);
   } catch {
