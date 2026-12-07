@@ -15,8 +15,11 @@ const SQL = {
   checkpoint: "SELECT timeline_id FROM pg_control_checkpoint()",
   segmentSize: "SHOW wal_segment_size",
   insertLsn: "SELECT pg_current_wal_insert_lsn()",
+  replayLsn: "SELECT COALESCE(pg_last_wal_replay_lsn()::text, '0/00000000')",
   inRecovery: "SELECT pg_is_in_recovery()",
-  oneTablespace: "SELECT count(*) FROM pg_tablespace",
+  // `pg_default` and `pg_global` always exist; only a user tablespace breaks `pg_basebackup -Ft`.
+  userTablespaces:
+    "SELECT count(*) FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')",
   replicationAttribute:
     "SELECT rolreplication FROM pg_roles WHERE rolname = current_user",
   dataChecksums: "SHOW data_checksums",
@@ -48,14 +51,17 @@ export async function readLiveDatabase(
   const systemIdentifier = await query(SQL.system, "pg_control_system");
   const timeline = Number(await query(SQL.checkpoint, "pg_control_checkpoint"));
   const walSegmentSize = parseSegmentSize(await query(SQL.segmentSize, "SHOW wal_segment_size"));
-  const currentInsertLsn = await query(SQL.insertLsn, "pg_current_wal_insert_lsn");
+  // `pg_current_wal_insert_lsn()` raises on a standby, so recovery decides which LSN the run may read.
   const inRecovery = (await query(SQL.inRecovery, "pg_is_in_recovery")) === "t";
+  const currentInsertLsn = inRecovery
+    ? await query(SQL.replayLsn, "pg_last_wal_replay_lsn")
+    : await query(SQL.insertLsn, "pg_current_wal_insert_lsn");
   return { systemIdentifier, timeline, walSegmentSize, currentInsertLsn, inRecovery };
 }
 
 export async function tablespaceCount(transport: ExecTransport, role: string): Promise<number> {
   const text = single(
-    await transport.run(commandArgv.psql(role, SQL.oneTablespace)),
+    await transport.run(commandArgv.psql(role, SQL.userTablespaces)),
     "pg_tablespace count",
   );
   return Number(text);

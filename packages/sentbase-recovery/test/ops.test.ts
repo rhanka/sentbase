@@ -29,7 +29,7 @@ function doctorInput(overrides: Partial<DoctorInput> = {}): DoctorInput {
     execUid: 0,
     privilegeHelpers: ["su-exec", "gosu"],
     walSegmentSize: 16 * 1024 ** 2,
-    tablespaces: 1,
+    tablespaces: 0,
     spoolInsidePgdata: false,
     spoolFreeBytes: 40 * 16 * 1024 ** 2,
     dataChecksums: true,
@@ -85,6 +85,19 @@ describe("doctor", () => {
     const report = doctor(doctorInput({ spoolFreeBytes: 40 * 16 * 1024 ** 2 }));
     const finding = report.findings.find((f) => f.check === "spool-space");
     expect(finding?.detail).toMatch(/40 segments/);
+  });
+
+  it("accepts the postgres uid of a Debian or CloudNativePG image", () => {
+    for (const postgresUid of [999, 26]) {
+      const report = doctor(doctorInput({ execUid: postgresUid, postgresUid, privilegeHelpers: [] }));
+      expect(report.findings.map((f) => f.check)).not.toContain("privilege");
+    }
+  });
+
+  it("reads user tablespaces only, so a default cluster passes", () => {
+    // The query already counts user tablespaces; a default cluster reports 0 and passes.
+    const report = doctor(doctorInput({ tablespaces: 0 }));
+    expect(report.findings.map((f) => f.check)).not.toContain("tablespaces");
   });
 });
 

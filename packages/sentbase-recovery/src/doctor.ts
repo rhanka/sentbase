@@ -22,6 +22,8 @@ export interface DoctorInput {
   binaries: Record<string, boolean>;
   /** `id -u` inside the database container. */
   execUid: number;
+  /** `id -u postgres` inside the container: Alpine 70, Debian 999, CloudNativePG 26. */
+  postgresUid?: number | null;
   privilegeHelpers: readonly string[];
   walSegmentSize: number;
   tablespaces: number;
@@ -64,21 +66,23 @@ export function doctor(input: DoctorInput): DoctorReport {
     findings.push({ check: "binaries", level: 3, detail: `missing on PATH: ${missing.join(", ")}` });
   }
 
-  if (input.execUid !== 70 && input.execUid !== 0) {
+  const postgresUid = input.postgresUid === undefined || input.postgresUid === null ? 70 : input.postgresUid;
+  if (input.execUid !== postgresUid && input.execUid !== 0) {
     findings.push({
       check: "privilege",
       level: 3,
-      detail: `exec runs as uid ${input.execUid}; only the postgres uid or root can be used`,
+      detail: `exec runs as uid ${input.execUid}; only the postgres uid (${postgresUid}) or root can be used`,
     });
   } else if (input.execUid === 0 && input.privilegeHelpers.length === 0) {
     findings.push({ check: "privilege", level: 3, detail: "exec runs as root and no su-exec or gosu exists" });
   }
 
-  if (input.tablespaces !== 1) {
+  // `tablespaces` counts user tablespaces only, so a default cluster reports 0.
+  if (input.tablespaces !== 0) {
     findings.push({
       check: "tablespaces",
       level: 3,
-      detail: `${input.tablespaces} tablespaces: pg_basebackup -Ft needs a single tablespace`,
+      detail: `${input.tablespaces} user tablespaces: pg_basebackup -Ft needs a single tablespace`,
     });
   }
 
