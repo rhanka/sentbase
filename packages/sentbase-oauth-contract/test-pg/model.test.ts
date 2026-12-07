@@ -27,7 +27,7 @@ const schemas = { main: `l03smoke_${RUN}`, second: `l03smoke_${RUN}_b` };
 beforeAll(async () => {
   fixture = await modelFixture({
     connectionString: PG_URL,
-    lockfilePath: new URL("../package-lock.json", import.meta.url).pathname,
+    lockfilePath: new URL("../../../package-lock.json", import.meta.url).pathname,
     suiteVersion: "0.1.0-pre.1",
     epoch: fixtures.epoch,
     policy: { refreshTtlSeconds: 604800, authCodeTtlSeconds: 60, jwksPropagationSeconds: 30 },

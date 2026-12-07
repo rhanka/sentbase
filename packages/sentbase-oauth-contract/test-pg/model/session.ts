@@ -1,9 +1,13 @@
 /**
- * The model connection: one pool, one transaction per `withTransaction`, one worker at a time.
+ * The model connection: one pool, one transaction per `withTransaction`, concurrent on the server.
  *
- * `sentbase` is single-writer and single-worker, so the model admits one transaction at a time and
- * queues the rest, exactly like the host it stands in for. A `Tx` handed to a store method is the
- * checked-out client; the store methods never commit or roll back on their own.
+ * `sentbase` allows one writer but many readers, and the C8 checks depend on two transactions
+ * *overlapping* — one suspended on a gate while the other waits on a row lock. The model therefore
+ * opens a real connection per transaction and lets PostgreSQL arbitrate, exactly as a host would.
+ *
+ * A store method that needs another operation's help (a rotate reading its consent) calls back into
+ * the session while a transaction is already open: that call is *joined* to the open transaction,
+ * because opening another would deadlock against the first.
  *
  * The pool is the *instrumented* port the fixture also gives the suite, so every statement the
  * model issues is in the trace and its backend pid is the `connectionId` the C8 barrier watches.
@@ -12,7 +16,7 @@
 import type { SqlClientPort, SqlPort, StoreFailureV1, Tx } from "../../src/ports/index.js";
 
 export interface ModelSession {
-  /** Runs `fn` inside a transaction; rolls back when it rejects. */
+  /** Runs `fn` inside a transaction, joining the open one when there is one. */
   withTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
   /** The checked-out client behind a `Tx`. */
   clientOf(tx: Tx): ModelClient;
@@ -28,8 +32,6 @@ export interface ModelSessionOptions {
   sql: SqlPort;
   /** The run's schema, pinned first on the `search_path` of every checked-out client. */
   schema: string;
-  /** Error log lines the fixture drains into `c10.errors`. */
-  logs?: string[];
 }
 
 /** A storage failure, shaped exactly as §1.7 requires and carrying no driver text. */
@@ -48,22 +50,46 @@ export function isStorageFailure(error: unknown): error is StoreFailureV1 {
 
 export function modelSession(options: ModelSessionOptions): ModelSession {
   const clients = new WeakMap<object, ModelClient>();
-  let queue: Promise<unknown> = Promise.resolve();
+  /**
+   * Transactions this session has open, innermost last, each with the callback that opened it. A
+   * store method that calls another one — `rotate` reading its consent — must join the transaction
+   * it is already in, not open a second one on a second connection, which would lock itself out;
+   * two calls from the same callback are two top-level transactions and must stay separate.
+   */
+  const stack: Array<{ handle: ModelClient; owner: object }> = [];
 
   const wrap = (client: SqlClientPort): ModelClient => {
     const wrapper: ModelClient = {
       async query(text, values) {
-        try {
-          const result = await client.query(text, values);
-          return result.rows;
-        } catch (error) {
-          options.logs?.push("model.query: " + describe(error));
-          throw error;
-        }
+        // A failing statement is reported to the caller as a `StoreFailureV1` and nowhere else: a
+        // driver message in the host log is exactly what `c10.logs` exists to catch.
+        return (await client.query(text, values)).rows;
       },
     };
     clients.set(wrapper as unknown as object, wrapper);
     return wrapper;
+  };
+
+  const open = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
+    const client = await options.sql.connect();
+    const handle = wrap(client);
+    stack.push({ handle, owner: fn });
+    try {
+      await client.query("BEGIN");
+      // Pin the run's schema, then defer to the default chain. `SET LOCAL` keeps it to this
+      // transaction, so a pooled client never carries one run's schema into another's.
+      await client.query(`SET LOCAL search_path TO "${options.schema}", public`);
+      const value = await fn(handle as unknown as Tx);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (isStorageFailure(error)) throw error;
+      throw storageFailure(codeOf(error));
+    } finally {
+      stack.pop();
+      client.release();
+    }
   };
 
   return {
@@ -73,31 +99,10 @@ export function modelSession(options: ModelSessionOptions): ModelSession {
       return client;
     },
     async withTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-      const run = async (): Promise<T> => {
-        const client = await options.sql.connect();
-        const handle = wrap(client);
-        try {
-          await client.query("BEGIN");
-          // Pin the run's schema, then defer to the default chain. `SET LOCAL` keeps it to this
-          // transaction, so a pooled client never carries one run's schema into another's.
-          await client.query(`SET LOCAL search_path TO "${options.schema}", public`);
-          const value = await fn(handle as unknown as Tx);
-          await client.query("COMMIT");
-          return value;
-        } catch (error) {
-          await client.query("ROLLBACK").catch(() => undefined);
-          if (isStorageFailure(error)) throw error;
-          throw storageFailure(codeOf(error));
-        } finally {
-          client.release();
-        }
-      };
-      const result = queue.then(run, run);
-      queue = result.then(
-        () => undefined,
-        () => undefined,
-      );
-      return result;
+      // Two helper calls inside one transaction must share it; two top-level calls must not.
+      const current = stack.at(-1);
+      if (current !== undefined && current.owner !== fn) return fn(current.handle as unknown as Tx);
+      return open(fn);
     },
     async close(): Promise<void> {
       // The pool belongs to the fixture; a subject only releases its own transactions.
@@ -109,11 +114,6 @@ export function modelSession(options: ModelSessionOptions): ModelSession {
 export function codeOf(error: unknown): string {
   const code = (error as { code?: unknown }).code;
   return typeof code === "string" ? code : "driver_error";
-}
-
-function describe(error: unknown): string {
-  if (isStorageFailure(error)) return "storage_failure";
-  return "pg:" + codeOf(error);
 }
 
 /** The `Result` constructors the model uses; the library states the same two shapes. */

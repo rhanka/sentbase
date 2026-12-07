@@ -48,7 +48,7 @@ export function modelConsent(options: ConsentStoreOptions): ConsentStore {
       await options.query(tx).query(
         `INSERT INTO "${CONSENT}" (client_id, principal_id, tenant_id, scopes, generation)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (client_id, principal_id, tenant_id)
+         ON CONFLICT (client_id, principal_id, COALESCE(tenant_id, ''))
          DO UPDATE SET scopes = EXCLUDED.scopes, generation = EXCLUDED.generation`,
         [key.clientId, key.principalId, key.tenantId, scopes, next],
       );

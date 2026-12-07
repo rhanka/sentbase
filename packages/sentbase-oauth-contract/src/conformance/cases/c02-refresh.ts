@@ -96,10 +96,17 @@ export const caseC2: CaseDefinition = {
     {
       id: "c2.race",
       async run(run) {
-        const { outcome } = await createFamily(run);
-        const family = issued(outcome);
+        // Under `revoke-family` a losing racer revokes the family it lost in, so every round needs
+        // a family of its own: reusing one would race a dead leaf and win nothing.
+        const fresh = run.policy.c2RaceLoserPolicy === "revoke-family";
+        let family = issued((await createFamily(run)).outcome);
         let leaf = family.token;
         for (let round = 0; round < run.policy.raceRounds; round++) {
+          if (round > 0 && fresh) {
+            const next = issued((await createFamily(run)).outcome);
+            family = next;
+            leaf = next.token;
+          }
           const results = await Promise.all(
             Array.from({ length: run.policy.racers }, () => rotate(run, leaf, "c-web")),
           );
@@ -108,7 +115,7 @@ export const caseC2: CaseDefinition = {
           leaf = (wins[0] as { kind: "value"; value: { token: string } }).value.token;
         }
         const after = await status(run, family.familyId);
-        if (run.policy.c2RaceLoserPolicy === "revoke-family") {
+        if (fresh) {
           equal(after.status, "revoked", "family after a losing race");
           equal(after.liveLeaves, 0, "liveLeaves after a losing race");
         } else {

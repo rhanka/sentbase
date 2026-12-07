@@ -45,6 +45,12 @@ export interface ConformanceOptionsV1 {
   only?: StepId[];
   writeReceiptPath?: string;
   onStep?: (step: { id: StepId; result: string; checks: CheckReceiptV1[]; durationMs: number }) => void;
+  /**
+   * Build-time channel: every line the run would otherwise only keep in its own accumulator (a
+   * check that failed with a protocol error, a setup that threw, a captured log line). A receipt
+   * never carries these, because diagnosing a candidate is not the same as reporting on it.
+   */
+  onDiagnostic?: (line: string) => void;
 }
 
 /** The version compiled into this module; §6 compares it with the locked one. */
@@ -235,14 +241,19 @@ function safeLockfile(fixture: HostFixtureV1): LockfileReportV1 {
 }
 
 /** Runs one case: setup, each check under the policy timeout, then teardown, closing leftovers. */
-async function runCase(definition: CaseDefinition, run: CaseRun, timeoutMs: number): Promise<CaseReceiptV1> {
+async function runCase(
+  definition: CaseDefinition,
+  run: CaseRun,
+  timeoutMs: number,
+  note: (line: string) => void,
+): Promise<CaseReceiptV1> {
   const started = Date.now();
   const checks: CheckReceiptV1[] = [];
   const guard = async <T>(label: string, work: () => Promise<T>): Promise<T> => {
     try {
       return await withTimeout(work(), timeoutMs);
     } catch (error) {
-      run.errors.push(definition.id + "." + label + ": " + renderError(error));
+      note(definition.id + "." + label + ": " + renderError(error));
       throw error;
     }
   };
@@ -327,6 +338,11 @@ export async function runOAuthStoreConformanceV1(
   const partial = opts.only !== undefined;
   prepared.facts.partialRun = partial;
   const state = preflight(fixture, fixtures, prepared.locks);
+  // One accumulator, one channel: a line kept for `c10` also reaches the build-time listener.
+  const note = (line: string): void => {
+    run.errors.push(line);
+    opts.onDiagnostic?.(line);
+  };
   const cases: CaseReceiptV1[] = [];
 
   if (state.ok) {
@@ -361,7 +377,7 @@ export async function runOAuthStoreConformanceV1(
     } catch (error) {
       state.ok = false;
       state.detail = "setup";
-      run.errors.push("preflight: " + renderError(error));
+      note("preflight: " + renderError(error));
     }
   }
 
@@ -374,10 +390,10 @@ export async function runOAuthStoreConformanceV1(
       cases.push(notCovered(definition.id, definition.checks.map((check) => check.id)));
       continue;
     }
-    const entry = await runCase(definition, run, fixtures.policy.checkTimeoutMs);
+    const entry = await runCase(definition, run, fixtures.policy.checkTimeoutMs, note);
     cases.push(entry);
     opts.onStep?.({ id: definition.id, result: entry.result, checks: entry.checks, durationMs: entry.durationMs });
-    for (const line of fixture.logs.drain()) run.errors.push("log: " + line);
+    for (const line of fixture.logs.drain()) note("log: " + line);
   }
   for (const [id, ids] of Object.entries(PENDING) as Array<[StepId, string[]]>) {
     if (cases.some((entry) => entry.id === (id as CaseReceiptV1["id"]))) continue;

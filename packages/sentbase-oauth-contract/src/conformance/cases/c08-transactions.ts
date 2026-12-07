@@ -8,13 +8,42 @@
  */
 
 import type { Tx } from "../../ports/index.js";
-import { assert, clientOf, equal, principalOf, tenantOf, type CaseDefinition, type CaseRun } from "../support/case-run.js";
+import {
+  assert,
+  clientOf,
+  equal,
+  principalOf,
+  tenantOf,
+  type CaseDefinition,
+  type CaseRun,
+} from "../support/case-run.js";
 import { awaitLockWait, track } from "../support/barrier.js";
 import { call, guarded } from "../support/guard.js";
 import { renderError } from "../support/check-context.js";
 import { rowDigest } from "../support/rows.js";
 
 const T = (seconds: number) => seconds * 1000;
+
+/**
+ * A family for this check, with the consent it depends on re-granted first.
+ *
+ * C8's checks share one schema, and one of them withdraws a scope, which bumps the consent
+ * generation and so revokes every family bound to the previous one. Re-granting here makes each
+ * check own the state it asserts on, instead of inheriting a neighbour's withdrawal.
+ */
+async function ownFamily(run: CaseRun, subject: Awaited<ReturnType<CaseRun["boot"]>>) {
+  const key = {
+    clientId: clientOf(run, "c-web"),
+    principalId: principalOf(run, "u-ada"),
+    tenantId: tenantOf(run, "t-alpha"),
+  };
+  await subject.withTransaction(async (tx: Tx) =>
+    subject.consent.grant(tx, key, ["tasks.read", "tasks.write", "offline_access"]),
+  );
+  return subject.withTransaction(async (tx: Tx) =>
+    subject.refresh.createFamily(tx, { ...key, scope: "tasks.read offline_access" }),
+  );
+}
 
 export const caseC8: CaseDefinition = {
   id: "C8",
@@ -41,17 +70,12 @@ export const caseC8: CaseDefinition = {
     {
       id: "c8.atomic-each",
       async run(run) {
-        const before = await rowDigest(run.fixture.adminSql, run.manifest);
         const subject = await run.boot();
-        const family = await subject.withTransaction(async (tx: Tx) =>
-          subject.refresh.createFamily(tx, {
-            clientId: clientOf(run, "c-web"),
-            principalId: principalOf(run, "u-ada"),
-            tenantId: tenantOf(run, "t-alpha"),
-            scope: "tasks.read offline_access",
-          }),
-        );
+        const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily for the mutation set", undefined, "refused");
+        // The baseline is taken *after* every committed fixture step: it exists to catch a mutation
+        // that survived its rollback, not the setup that preceded it.
+        const before = await rowDigest(run.fixture.adminSql, run.manifest);
         const code = run.secret("authorization-code");
         const payload = run.code({ codeChallenge: run.knownChallenge });
         const stateKey = run.secret("state-key");
@@ -120,14 +144,7 @@ export const caseC8: CaseDefinition = {
       id: "c8.storage-failure",
       async run(run) {
         const subject = await run.boot();
-        const family = await subject.withTransaction(async (tx: Tx) =>
-          subject.refresh.createFamily(tx, {
-            clientId: clientOf(run, "c-web"),
-            principalId: principalOf(run, "u-ada"),
-            tenantId: tenantOf(run, "t-alpha"),
-            scope: "tasks.read offline_access",
-          }),
-        );
+        const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const before = await rowDigest(run.fixture.adminSql, run.manifest);
         const trigger = `l03_c8_${run.identity.runId}`;
@@ -192,14 +209,7 @@ export const caseC8: CaseDefinition = {
       id: "c8.revoke-then-refresh",
       async run(run) {
         const subject = await run.boot();
-        const family = await subject.withTransaction(async (tx: Tx) =>
-          subject.refresh.createFamily(tx, {
-            clientId: clientOf(run, "c-web"),
-            principalId: principalOf(run, "u-ada"),
-            tenantId: tenantOf(run, "t-alpha"),
-            scope: "tasks.read offline_access",
-          }),
-        );
+        const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
         const revoker = await run.boot();
@@ -236,14 +246,7 @@ export const caseC8: CaseDefinition = {
       id: "c8.refresh-then-revoke",
       async run(run) {
         const subject = await run.boot();
-        const family = await subject.withTransaction(async (tx: Tx) =>
-          subject.refresh.createFamily(tx, {
-            clientId: clientOf(run, "c-web"),
-            principalId: principalOf(run, "u-ada"),
-            tenantId: tenantOf(run, "t-alpha"),
-            scope: "tasks.read offline_access",
-          }),
-        );
+        const family = await ownFamily(run, subject);
         assert(family.ok, "createFamily", undefined, "refused");
         const gate = run.gate();
         const rotator = await run.boot();

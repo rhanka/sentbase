@@ -31,7 +31,9 @@ export async function rowValues(adminSql: SqlPort, manifest: SchemaManifestV1): 
       continue;
     }
     for (const row of rows) {
-      for (const [column, value] of Object.entries(row)) out.push({ table, column, value });
+      // Ordered by column name, so two snapshots of the same rows render identically whatever
+      // order the server returned the columns in.
+      for (const column of Object.keys(row).sort()) out.push({ table, column, value: row[column] });
     }
   }
   return out;
@@ -51,10 +53,18 @@ function render(value: unknown): string {
   return typeof value + ":" + String(value);
 }
 
-/** SHA-256 over the ordered rendering of every column of every manifest table. */
+/**
+ * SHA-256 over the rendering of every column of every manifest table.
+ *
+ * The lines are sorted before hashing: the digest answers "does this schema hold the same set of
+ * values as before", so the order the server happened to return rows in cannot change it.
+ */
 export async function rowDigest(adminSql: SqlPort, manifest: SchemaManifestV1): Promise<string> {
   const values = await rowValues(adminSql, manifest);
+  const lines = values
+    .map((entry) => entry.table + "\u0000" + entry.column + "\u0000" + render(entry.value))
+    .sort();
   const hash = createHash("sha256");
-  for (const entry of values) hash.update(entry.table + "\u0000" + entry.column + "\u0000" + render(entry.value) + "\n");
+  for (const line of lines) hash.update(line + "\n");
   return hash.digest("hex");
 }

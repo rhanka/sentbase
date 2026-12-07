@@ -128,8 +128,10 @@ export const caseC1: CaseDefinition = {
         });
         assert(ok.kind === "value", "expired at E-1", undefined, "refused");
 
+        // The code is issued now, so its own expiry is a full TTL away: the second instance must be
+        // advanced to its own boundary, not to the first one's.
         const late = await issue(run, { codeChallenge: run.knownChallenge });
-        run.advance(1);
+        run.advance(ttl);
         const refused = await redeem(run, {
           code: late.code,
           clientId: late.payload.clientId,

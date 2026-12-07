@@ -50,9 +50,12 @@ const HOST_DDL = [
      tenant_id text NOT NULL,
      workspace_id text,
      state text NOT NULL,
-     generation text NOT NULL,
-     PRIMARY KEY (principal_id, tenant_id, workspace_id)
+     generation text NOT NULL
    )`,
+  // A membership keyed without a workspace is tenant-wide; a primary key over `workspace_id` would
+  // make that column NOT NULL by implication, so the key is a null-safe unique index instead.
+  `CREATE UNIQUE INDEX IF NOT EXISTS l03_memberships_key
+     ON "${HOST_SCHEMA}".l03_memberships (principal_id, tenant_id, COALESCE(workspace_id, ''))`,
   `CREATE TABLE IF NOT EXISTS "${HOST_SCHEMA}".l03_apps (
      client_id text PRIMARY KEY,
      redirect_uri text NOT NULL,
@@ -175,7 +178,7 @@ export function modelMembership(wiring: MembershipWiring): MembershipHarness {
     await wiring.query(
       `INSERT INTO "${HOST_SCHEMA}".l03_memberships (principal_id, tenant_id, workspace_id, state, generation)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (principal_id, tenant_id, workspace_id)
+         ON CONFLICT (principal_id, tenant_id, COALESCE(workspace_id, ''))
          DO UPDATE SET state = EXCLUDED.state, generation = EXCLUDED.generation`,
       [columns.principalId, columns.tenantId, columns.workspaceId, state, generation],
     );

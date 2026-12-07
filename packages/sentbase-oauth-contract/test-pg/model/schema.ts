@@ -86,11 +86,14 @@ const MIGRATIONS: Array<{ id: string; statements: (schema: string) => string[] }
       `CREATE TABLE IF NOT EXISTS "${schema}".l03_consent (
          client_id text NOT NULL,
          principal_id text NOT NULL,
-         tenant_id text NOT NULL,
+         tenant_id text,
          scopes text[] NOT NULL,
-         generation text NOT NULL,
-         PRIMARY KEY (client_id, principal_id, tenant_id)
+         generation text NOT NULL
        )`,
+      // A tenant-less consent is a distinct key, not a wildcard, so the key is a null-safe unique
+      // index: a primary key over `tenant_id` would make it NOT NULL by implication.
+      `CREATE UNIQUE INDEX IF NOT EXISTS l03_consent_key
+         ON "${schema}".l03_consent (client_id, principal_id, COALESCE(tenant_id, ''))`,
     ],
   },
   {
