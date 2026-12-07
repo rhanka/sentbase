@@ -334,10 +334,13 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   const guard = (defaultRetention || !lockReadable) && !allowRetainedWrite;
 
   const payloadA = randomBytes(256);
+  let payloadA2 = randomBytes(256);
+  while (payloadA2.equals(payloadA)) payloadA2 = randomBytes(256);
   const payloadB = randomBytes(256);
   const digestA = sha256Hex(payloadA);
   let firstVersion: string | null = null;
   let secondVersion: string | null = null;
+  let versionB: string | null = null;
 
   if (guard) {
     receipt.writePhase = "skipped-retention-guard";
@@ -346,82 +349,117 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
       : "the Object Lock configuration could not be read; the write phase is skipped fail-closed";
   } else {
     receipt.writePhase = "ran";
+    try {
+      // 1. PUT a without an SSE header, HEAD it: the default encryption actually applied.
+      const putA = await call("PUT", `/${options.bucket}/${keyA}`, {}, payloadA);
+      firstVersion = putA.step.headers?.["x-amz-version-id"] ?? null;
+      receipt.steps.push({ ...putA.step, name: "put-default-sse", versionId: firstVersion });
+      const headA = await call("HEAD", `/${options.bucket}/${keyA}`, {});
+      receipt.steps.push({ ...headA.step, name: "head-default-sse" });
 
-    // 1. PUT a without an SSE header, HEAD it: the default encryption actually applied.
-    const putA = await call("PUT", `/${options.bucket}/${keyA}`, {}, payloadA);
-    receipt.steps.push({ ...putA.step, name: "put-default-sse", versionId: putA.step.headers?.["x-amz-version-id"] ?? null });
-    firstVersion = putA.step.headers?.["x-amz-version-id"] ?? null;
-    const headA = await call("HEAD", `/${options.bucket}/${keyA}`, {});
-    receipt.steps.push({ ...headA.step, name: "head-default-sse" });
-
-    // 2. PUT b with AES256, HEAD and GET it, comparing the sha256 of the body.
-    const putB = await call("PUT", `/${options.bucket}/${keyB}`, {}, payloadB, {
-      "x-amz-server-side-encryption": "AES256",
-    });
-    receipt.steps.push({ ...putB.step, name: "put-sse-aes256" });
-    const headB = await call("HEAD", `/${options.bucket}/${keyB}`, {});
-    receipt.steps.push({ ...headB.step, name: "head-sse-aes256" });
-    const getB = await call("GET", `/${options.bucket}/${keyB}`, {});
-    const bodyB = Buffer.from(await getB.response.arrayBuffer());
-    const expected = options.tamperDigest ? sha256Hex(Buffer.concat([payloadB, Buffer.from("x")])) : sha256Hex(payloadB);
-    receipt.steps.push({
-      ...getB.step,
-      name: "sse-put-get",
-      integrity: sha256Hex(bodyB) === expected ? "match" : "mismatch",
-    });
-    receipt.sseObserved = Boolean(
-      putA.step.headers?.["x-amz-server-side-encryption"] || headA.step.headers?.["x-amz-server-side-encryption"],
-    );
-
-    // 3. PUT a again: the second version id.
-    const putA2 = await call("PUT", `/${options.bucket}/${keyA}`, {}, payloadA);
-    secondVersion = putA2.step.headers?.["x-amz-version-id"] ?? null;
-    receipt.steps.push({ ...putA2.step, name: "put-second-version", versionId: secondVersion });
-
-    // 4. GET a?versionId=<first>: is the earlier version still readable?
-    let readable = false;
-    if (firstVersion) {
-      const getFirst = await call("GET", `/${options.bucket}/${keyA}`, { versionId: firstVersion });
-      readable = getFirst.response.status === 200;
-      receipt.steps.push({ ...getFirst.step, name: "guarded-read-of-first-version", versionId: firstVersion });
-    } else {
-      receipt.steps.push({ name: "guarded-read-of-first-version", method: "GET", outcome: "no-version-id", status: null, versionId: null });
-    }
-
-    // 5. DELETE a?versionId=<first>: `denied` means earlier versions are protected from this key.
-    let deleteDenied = false;
-    if (firstVersion) {
-      const deleted = await call("DELETE", `/${options.bucket}/${keyA}`, { versionId: firstVersion });
-      deleteDenied = deleted.response.status === 403;
-      receipt.steps.push({
-        ...deleted.step,
-        name: "delete-first-version",
-        versionId: firstVersion,
-        code: deleted.response.status === 403 ? await errorCode(deleted.response) : null,
+      // 2. PUT b with AES256, HEAD and GET it, comparing the sha256 of the body.
+      const putB = await call("PUT", `/${options.bucket}/${keyB}`, {}, payloadB, {
+        "x-amz-server-side-encryption": "AES256",
       });
-    }
+      versionB = putB.step.headers?.["x-amz-version-id"] ?? null;
+      receipt.steps.push({ ...putB.step, name: "put-sse-aes256", versionId: versionB });
+      const headB = await call("HEAD", `/${options.bucket}/${keyB}`, {});
+      receipt.steps.push({ ...headB.step, name: "head-sse-aes256" });
+      const getB = await call("GET", `/${options.bucket}/${keyB}`, {});
+      const bodyB = Buffer.from(await getB.response.arrayBuffer());
+      const expected = options.tamperDigest ? sha256Hex(Buffer.concat([payloadB, Buffer.from("x")])) : sha256Hex(payloadB);
+      receipt.steps.push({
+        ...getB.step,
+        name: "sse-put-get",
+        integrity: sha256Hex(bodyB) === expected ? "match" : "mismatch",
+      });
+      receipt.sseObserved = Boolean(
+        putA.step.headers?.["x-amz-server-side-encryption"] || headA.step.headers?.["x-amz-server-side-encryption"],
+      );
 
-    // Any writer key that can delete an earlier version fails R4 immediately, even if it could not
-    // read that version first.
-    receipt.r4 = firstVersion && !deleteDenied ? "fail" : readable && deleteDenied ? "pass" : "unverified";
+      // 3. PUT a again with a distinct random payload: the second version id.
+      const putA2 = await call("PUT", `/${options.bucket}/${keyA}`, {}, payloadA2);
+      secondVersion = putA2.step.headers?.["x-amz-version-id"] ?? null;
+      receipt.steps.push({ ...putA2.step, name: "put-second-version", versionId: secondVersion });
 
-    // 6. Cleanup: delete what this role may delete; list what is left.
-    for (const [key, version] of [
-      [keyA, firstVersion],
-      [keyA, secondVersion],
-      [keyB, null],
-    ] as [string, string | null][]) {
-      const cleaned = await call("DELETE", `/${options.bucket}/${key}`, version ? { versionId: version } : {});
-      const leftover = cleaned.response.status >= 400;
-      receipt.steps.push({ ...cleaned.step, name: `cleanup-${key === keyA ? "a" : "b"}`, versionId: version });
-      if (leftover) {
-        receipt.leftovers.keys.push(key);
-        if (version) receipt.leftovers.versionIds.push(version);
+      // 4. GET a?versionId=<first>: verify both status and exact sha256 of the first payload.
+      let readable = false;
+      if (firstVersion) {
+        const getFirst = await call("GET", `/${options.bucket}/${keyA}`, { versionId: firstVersion });
+        const bodyFirst = Buffer.from(await getFirst.response.arrayBuffer());
+        const matchesFirst = getFirst.response.status === 200 && sha256Hex(bodyFirst) === digestA;
+        readable = matchesFirst;
+        receipt.steps.push({
+          ...getFirst.step,
+          name: "guarded-read-of-first-version",
+          versionId: firstVersion,
+          integrity: getFirst.response.status === 200 ? (matchesFirst ? "match" : "mismatch") : "not-checked",
+        });
+      } else {
+        receipt.steps.push({ name: "guarded-read-of-first-version", method: "GET", outcome: "no-version-id", status: null, versionId: null });
       }
+
+      // 5. DELETE a?versionId=<first>: `denied` means earlier versions are protected from this key.
+      let deleteDenied = false;
+      if (firstVersion) {
+        const deleted = await call("DELETE", `/${options.bucket}/${keyA}`, { versionId: firstVersion });
+        deleteDenied = deleted.response.status === 403;
+        receipt.steps.push({
+          ...deleted.step,
+          name: "delete-first-version",
+          versionId: firstVersion,
+          code: deleted.response.status === 403 ? await errorCode(deleted.response) : null,
+        });
+      }
+
+      // Any writer key that can delete an earlier version fails R4 immediately, even if it could not
+      // read that version first.
+      receipt.r4 = firstVersion && !deleteDenied ? "fail" : readable && deleteDenied ? "pass" : "unverified";
+
+      // 6. Cleanup: delete every written version by explicit versionId. In a versioning-enabled
+      // bucket, deleting without a versionId only leaves a delete marker behind, so any written
+      // object whose versionId is unknown must be recorded as a leftover.
+      for (const [key, version, written] of [
+        [keyA, firstVersion, putA.response.status < 300],
+        [keyA, secondVersion, putA2.response.status < 300],
+        [keyB, versionB, putB.response.status < 300],
+      ] as [string, string | null, boolean][]) {
+        if (version) {
+          const cleaned = await call("DELETE", `/${options.bucket}/${key}`, { versionId: version });
+          const leftover = cleaned.response.status >= 400;
+          receipt.steps.push({ ...cleaned.step, name: `cleanup-${key === keyA ? "a" : "b"}`, versionId: version });
+          if (leftover) {
+            receipt.leftovers.keys.push(key);
+            receipt.leftovers.versionIds.push(version);
+          }
+        } else if (written && versioningEnabled) {
+          receipt.steps.push({
+            name: `cleanup-${key === keyA ? "a" : "b"}`,
+            method: "DELETE",
+            outcome: "skipped-no-version-id",
+            status: null,
+            versionId: null,
+          });
+          receipt.leftovers.keys.push(key);
+        } else {
+          const cleaned = await call("DELETE", `/${options.bucket}/${key}`, {});
+          const leftover = cleaned.response.status >= 400;
+          receipt.steps.push({ ...cleaned.step, name: `cleanup-${key === keyA ? "a" : "b"}`, versionId: null });
+          if (leftover) receipt.leftovers.keys.push(key);
+        }
+      }
+      receipt.leftovers.keys = [...new Set(receipt.leftovers.keys)].sort();
+      receipt.leftovers.versionIds = [...new Set(receipt.leftovers.versionIds)].sort();
+      receipt.leftovers.note = receipt.leftovers.keys.length
+        ? "the role could not delete these objects or their version ids were unknown; the bucket administrator or a lifecycle rule must clean them"
+        : "nothing left behind";
+    } catch (error) {
+      receipt.r4 = "unverified";
+      receipt.leftovers.keys = [...new Set([...receipt.leftovers.keys, prefix])].sort();
+      receipt.leftovers.note = `transport error during write phase; inspect and clean leftovers under ${prefix}`;
+      writeReceipt(options.out, receipt);
+      return { exitCode: 3, receipt, out: options.out, error: (error as Error).message };
     }
-    receipt.leftovers.note = receipt.leftovers.keys.length
-      ? "the role could not delete these objects; the bucket administrator or a lifecycle rule must"
-      : "nothing left behind";
   }
 
   const integrityFailed = receipt.steps.some((step) => step.integrity === "mismatch");
@@ -432,8 +470,9 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   );
   const requireSse = options.env.REQUIRE_SSE === "1";
   if (receipt.writePhase === "skipped-retention-guard") {
+    const guardExit = !versioningEnabled || (requireSse && !receipt.sseObserved) ? 1 : 0;
     writeReceipt(options.out, receipt);
-    return { exitCode: 0, receipt, out: options.out };
+    return { exitCode: guardExit, receipt, out: options.out };
   }
   const exitCode =
     integrityFailed || !versioningEnabled || receipt.r4 !== "pass" || writeStepFailed || (requireSse && !receipt.sseObserved)
