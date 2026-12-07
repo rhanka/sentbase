@@ -293,6 +293,37 @@ describe("live archive once / archive run", () => {
     expect(res.error).toMatch(/advisory lock/i);
   });
 
+  it("refuses with exit 3 and zero puts when an sbenc1 config reaches runArchive without a usable public key (P1-3)", async () => {
+    const base = makeConfig();
+    for (const encryption of [{ mode: "sbenc1" }, { mode: "sbenc1", publicKey: "not-a-key" }] as const) {
+      const config: RecoveryConfig = { ...base, encryption };
+      const h = makeHarness();
+      h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x66));
+      let puts = 0;
+      const countingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+        if (file === "s5cmd" && args.includes("pipe")) puts += 1;
+        return h.execFile(file, args, options);
+      };
+      const transport = new ExecTransport({
+        execFile: countingExecFile,
+        execFileBytes: h.execFileBytes,
+        spawn: h.spawn,
+        source: config.source,
+      });
+      const res = await runArchive({
+        config,
+        once: true,
+        transport,
+        makeS3: (target, role, prefix) =>
+          new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile }),
+      });
+      expect(res.exitCode).toBe(3);
+      expect(res.error).toMatch(/public key/i);
+      expect(puts).toBe(0);
+      expect(h.spool.has("000000010000000000000001")).toBe(true);
+    }
+  });
+
   it("exits 3 on fence mismatch and neither uploads nor deletes from the spool (S12)", async () => {
     const config = makeConfig();
     const h = makeHarness({ timeline: 2 });

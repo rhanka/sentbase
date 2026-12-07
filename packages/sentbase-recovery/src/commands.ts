@@ -231,6 +231,17 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 
   const defaultInit = async (config: RecoveryConfig): Promise<CliResult> => {
+    // Fail closed before touching the database or the bucket: an sbenc1 config without a usable
+    // public key must never write a fence that later archives cannot match.
+    if (config.encryption.mode === "sbenc1") {
+      const key = config.encryption.publicKey ?? null;
+      if (key === null) throw new Error("refusing init: encryption mode sbenc1 requires a public key");
+      try {
+        kidOf(key);
+      } catch (error) {
+        throw new Error(`refusing init: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     const probeTransport = makeTransport(config, []);
     const probe = await probeExecUser(probeTransport);
     const transport = makeTransport(config);
@@ -628,6 +639,15 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   const defaultRestore = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
     const intoPath = needed(invocation.options.intoConfig, "--into-config");
     const targetTime = needed(invocation.options.targetTime, "--target-time");
+    const rawReplayMinutes = invocation.options.replayTimeoutMinutes;
+    let replayTimeoutMinutes: number | undefined;
+    if (rawReplayMinutes !== undefined) {
+      const parsed = typeof rawReplayMinutes === "string" ? Number(rawReplayMinutes) : rawReplayMinutes;
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`--replay-timeout-minutes must be a positive number of minutes, got ${rawReplayMinutes}`);
+      }
+      replayTimeoutMinutes = parsed;
+    }
     const rawTarget = JSON.parse(readFileSync(intoPath, "utf8")) as unknown;
     const targetConfig = parseTargetConfig(rawTarget, config.source);
 
@@ -668,6 +688,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       targetConfig,
       targetTime,
       allowEarlier: invocation.options.allowEarlier === true,
+      ...(replayTimeoutMinutes !== undefined ? { replayTimeoutMinutes } : {}),
       privateKeys,
       targetTransport,
       makeS3,

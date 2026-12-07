@@ -1,5 +1,5 @@
 import { formatSegment } from "./analysis.js";
-import { sealObject } from "./archive.js";
+import { decideUpload, sealObject } from "./archive.js";
 import {
   baseKey,
   buildBackupRecord,
@@ -39,6 +39,8 @@ export interface BackupRunOptions {
   walWaitPollMs?: number;
   lockTimeoutMs?: number;
   toolVersion?: string;
+  /** Explicit id (tests only: lets a test pre-seed a colliding prefix); otherwise a fresh id. */
+  backupId?: string;
 }
 
 export interface BackupRunResult {
@@ -73,6 +75,36 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
   const walWaitTimeoutMs = options.walWaitTimeoutMs ?? 15 * 60_000;
   const walWaitPollMs = options.walWaitPollMs ?? 1000;
   const startedWall = now();
+
+  const refused = (
+    error: string,
+    extra: Partial<Pick<BackupRunResult, "backupId" | "record" | "ciphertextBytes" | "degradedTargets">> = {},
+  ): BackupRunResult => ({
+    exitCode: 3,
+    backupId: null,
+    record: null,
+    durationMs: Math.max(0, now() - startedWall),
+    ciphertextBytes: 0,
+    degradedTargets: [],
+    error,
+    ...extra,
+  });
+
+  // Fail closed before the lock: an sbenc1 config without a usable public key must never back up
+  // plaintext under `.sbenc` names. The CLI validates this too, but `runBackup` is a library
+  // entry point and every other check here fails closed.
+  if (config.encryption.mode === "sbenc1") {
+    const key = config.encryption.publicKey ?? null;
+    let keyError: string | null = key === null ? "encryption mode sbenc1 requires a public key" : null;
+    if (key !== null) {
+      try {
+        kidOf(key);
+      } catch (error) {
+        keyError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (keyError !== null) return refused(`refusing backup: ${keyError}`);
+  }
 
   let lock;
   try {
@@ -151,7 +183,61 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       }
     }
 
-    const backupId = newBackupId(now());
+    // No-overwrite guard: `backupId` is only a one-second stamp plus 2 random bytes, so a
+    // collision with an existing complete base would overwrite its parts in place under the writer
+    // key (design §3.5 allows the heartbeat only). Refuse when the prefix already holds anything,
+    // regenerating the id with fresh randomness a bounded number of times.
+    let backupId: string;
+    if (options.backupId !== undefined) {
+      backupId = options.backupId;
+      let collision: string | null = null;
+      for (const { target, writer } of targets) {
+        if (degraded.has(target.name)) continue;
+        const existing = await writer.ls(`${prefix}base/${backupId}/`);
+        if (existing.length > 0) {
+          collision = `base/${backupId}/ already holds ${existing.length} object(s) on target ${target.name}`;
+          break;
+        }
+      }
+      if (collision !== null) {
+        return {
+          exitCode: 1,
+          backupId,
+          record: null,
+          durationMs: Math.max(0, now() - startedWall),
+          ciphertextBytes: 0,
+          degradedTargets: [...degraded].sort(),
+          error: `refusing backup: ${collision}: regenerating the id did not help (explicit id)`,
+        };
+      }
+    } else {
+      backupId = newBackupId(now());
+      let collision: string | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        collision = null;
+        for (const { target, writer } of targets) {
+          if (degraded.has(target.name)) continue;
+          const existing = await writer.ls(`${prefix}base/${backupId}/`);
+          if (existing.length > 0) {
+            collision = `base/${backupId}/ already holds ${existing.length} object(s) on target ${target.name}`;
+            break;
+          }
+        }
+        if (collision === null) break;
+        backupId = newBackupId(now());
+      }
+      if (collision !== null) {
+        return {
+          exitCode: 1,
+          backupId,
+          record: null,
+          durationMs: Math.max(0, now() - startedWall),
+          ciphertextBytes: 0,
+          degradedTargets: [...degraded].sort(),
+          error: `refusing backup: ${collision} after regenerating the id: refusing to overwrite`,
+        };
+      }
+    }
     const startTime = await readClockTimestamp(transport, config.source.role);
 
     const proc = transport.spawn(commandArgv.pgBasebackup(config.source.replicationRole, backupId));
@@ -189,12 +275,20 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       for (const { target, writer } of targets) {
         if (degraded.has(target.name)) continue;
         try {
-          await writer.put(objectKey, sealed.sealed);
-          const confirmed = await writer.head(objectKey);
-          if (!confirmed || confirmed.size !== sealed.ciphertextBytes) {
-            throw new Error(
-              `post-upload verification failed for ${objectKey}: observed ${confirmed?.size ?? "absent"}, expected ${sealed.ciphertextBytes}`,
-            );
+          // Same `ls`-before-put accident guard as the archiver: a present object with another
+          // size aborts the backup instead of overwriting it.
+          const decision = decideUpload(await writer.head(objectKey), sealed.ciphertextBytes);
+          if (decision.action === "stop") {
+            throw new Error(`target ${target.name}: ${objectKey} ${decision.reason}`);
+          }
+          if (decision.action === "upload") {
+            await writer.put(objectKey, sealed.sealed);
+            const confirmed = await writer.head(objectKey);
+            if (!confirmed || confirmed.size !== sealed.ciphertextBytes) {
+              throw new Error(
+                `post-upload verification failed for ${objectKey}: observed ${confirmed?.size ?? "absent"}, expected ${sealed.ciphertextBytes}`,
+              );
+            }
           }
         } catch (error) {
           if (target.required) throw error;
@@ -372,8 +466,18 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     for (const { target, writer } of targets) {
       if (degraded.has(target.name)) continue;
       try {
-        await writer.put(jsonKey, recBytes);
-        await writer.put(sealedKey, sealedRec.sealed);
+        for (const [recordKey, recordBytes] of [
+          [jsonKey, recBytes],
+          [sealedKey, sealedRec.sealed],
+        ] as const) {
+          const recordDecision = decideUpload(await writer.head(recordKey), recordBytes.length);
+          if (recordDecision.action === "stop") {
+            throw new Error(`target ${target.name}: ${recordKey} ${recordDecision.reason}`);
+          }
+          if (recordDecision.action === "upload") {
+            await writer.put(recordKey, recordBytes);
+          }
+        }
       } catch (error) {
         if (target.required) {
           return {
