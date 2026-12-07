@@ -210,6 +210,14 @@ export { planPrune, pruneCandidates, type PrunePlan } from "./prune.js";
 
 export { planReplicate, type ReplicatePlan } from "./replicate.js";
 
-export { deepVerify, deepBlockedReason, type DeepReport } from "./deep.js";
+export {
+  crossCheckBase,
+  deepVerify,
+  deepBlockedReason,
+  type DeepBaseCrossCheck,
+  type DeepFinding,
+  type DeepObject,
+  type DeepReport,
+} from "./deep.js";
 
 export { parseArgs, usage, main, UsageError, type Cli, type CliResult, type Invocation } from "./cli.js";
