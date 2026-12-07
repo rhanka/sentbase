@@ -27,7 +27,10 @@ async function createFamily(run: CaseRun, overrides: { tenant?: string; principa
     tenantId: tenantOf(run, overrides.tenant ?? "t-alpha"),
     scope: overrides.scope ?? scopes("tasks.read", "offline_access"),
   };
-  const outcome = await call(() => subject.withTransaction(async (tx: Tx) => subject.refresh.createFamily(tx, grant)));
+  const outcome = (await call(() =>
+    subject.withTransaction(async (tx: Tx) => subject.refresh.createFamily(tx, grant)),
+  )) as Outcome<RefreshIssue>;
+  if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
   if (outcome.kind === "refused") run.refusals.push("refresh.createFamily:" + outcome.code);
   return { subject, outcome, grant };
 }
@@ -41,6 +44,7 @@ async function rotate(
   const outcome = (await call(() =>
     subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token, clientId: clientOf(run, client) })),
   )) as Outcome<RefreshIssue>;
+  if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
   if (outcome.kind === "refused") run.refusals.push("refresh.rotate:" + outcome.code);
   if (outcome.kind === "error") run.errors.push("refresh.rotate: " + String(outcome.error));
   return outcome;
@@ -106,7 +110,7 @@ export const caseC2: CaseDefinition = {
         // `timeout` without the contention having been slow at all.
         const seeder = await run.boot();
         const mint = async (overrides: { scope?: string } = {}) => {
-          const outcome = await call(() =>
+          const outcome = (await call(() =>
             seeder.withTransaction(async (tx: Tx) =>
               seeder.refresh.createFamily(tx, {
                 clientId: clientOf(run, "c-web"),
@@ -115,7 +119,8 @@ export const caseC2: CaseDefinition = {
                 scope: overrides.scope ?? scopes("tasks.read", "offline_access"),
               }),
             ),
-          );
+          )) as Outcome<RefreshIssue>;
+          if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
           if (outcome.kind === "refused") run.refusals.push("refresh.createFamily:" + outcome.code);
           return issued(outcome);
         };
@@ -144,6 +149,7 @@ export const caseC2: CaseDefinition = {
                 subject.refresh.rotate(tx, { token, clientId: clientOf(run, "c-web") }),
               ),
             )) as Outcome<RefreshIssue>;
+            if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
             if (outcome.kind === "refused") run.refusals.push("refresh.rotate:" + outcome.code);
             return outcome;
           },

@@ -140,7 +140,11 @@ export const caseC7: CaseDefinition = {
     {
       id: "c7.consent-key",
       async run(run) {
-        const subject = await run.boot();
+        // Consent is keyed, not schema-local to this check, and C3 has already granted consent
+        // under some of these keys on the main schema. The substitutions have to be read where no
+        // earlier case wrote, so the check owns a schema of its own.
+        const schema = await run.isolate("c7key");
+        const subject = await run.boot(schema);
         const key = consentKey(run, "c-web", "u-ada", "t-alpha");
         const granted = await subject.withTransaction(async (tx: Tx) => subject.consent.grant(tx, key, ["tasks.read"]));
         assert(granted.generation.length > 0, "consent generation");
@@ -160,7 +164,10 @@ export const caseC7: CaseDefinition = {
     {
       id: "c7.cross-tenant-grant",
       async run(run) {
-        const subject = await run.boot();
+        // Only the `t-alpha` consent may exist, or a `t-beta` grant would succeed on a consent an
+        // earlier case left behind: the isolation is the check's own schema.
+        const schema = await run.isolate("c7cross");
+        const subject = await run.boot(schema);
         const alpha = consentKey(run, "c-web", "u-ada", "t-alpha");
         await subject.withTransaction(async (tx: Tx) => subject.consent.grant(tx, alpha, ["tasks.read", "offline_access"]));
         const grant = {
