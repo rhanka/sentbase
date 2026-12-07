@@ -17,6 +17,7 @@ import {
   type CaseRun,
 } from "../support/case-run.js";
 import { guarded } from "../support/guard.js";
+import { at, runRace, winnersPerRound } from "../support/race.js";
 
 const T = (seconds: number) => seconds * 1000;
 
@@ -91,27 +92,35 @@ export const caseC1: CaseDefinition = {
     {
       id: "c1.race",
       async run(run) {
-        const racers = run.policy.racers;
-        for (let round = 0; round < run.policy.raceRounds; round++) {
-          const code = run.secret("authorization-code");
-          const payload = run.code({ codeChallenge: run.knownChallenge });
-          const query = {
-            code,
-            clientId: payload.clientId,
-            redirectUri: payload.redirectUri,
-            codeVerifier: run.knownVerifier,
-          };
-          const seeder = await run.boot();
-          await seeder.withTransaction(async (tx: Tx) => seeder.codes.save(tx, code, payload));
-          const results = await Promise.all(
-            Array.from({ length: racers }, async () => {
-              const subject = await run.boot();
-              return subject.withTransaction(async (tx: Tx) => subject.codes.redeem(tx, query));
-            }),
-          );
-          const wins = results.filter((result: { ok: boolean }) => result.ok).length;
+        // One subject per racer for the whole check, and one fresh code per round: the contention
+        // is over the code row, so booting and seeding belong outside the raced section.
+        const racers = await Promise.all(Array.from({ length: run.policy.racers }, () => run.boot()));
+        const queries: Array<{ code: string; clientId: string; redirectUri: string; codeVerifier: string }> = [];
+        const rounds = await runRace({
+          racers: racers.length,
+          rounds: run.policy.raceRounds,
+          async prepare() {
+            const code = run.secret("authorization-code");
+            const payload = run.code({ codeChallenge: run.knownChallenge });
+            const seeder = await run.boot();
+            await seeder.withTransaction(async (tx: Tx) => seeder.codes.save(tx, code, payload));
+            queries.push({
+              code,
+              clientId: payload.clientId,
+              redirectUri: payload.redirectUri,
+              codeVerifier: run.knownVerifier,
+            });
+          },
+          racer: async (index, round) => {
+            const subject = at(racers, index);
+            const query = at(queries, round);
+            return subject.withTransaction(async (tx: Tx) => subject.codes.redeem(tx, query));
+          },
+        });
+        for (const [round, wins] of winnersPerRound(rounds, (result) => result.ok).entries()) {
           assert(wins === 1, "race round " + round, String(wins));
         }
+        for (const subject of racers) await run.close(subject);
       },
     },
     {

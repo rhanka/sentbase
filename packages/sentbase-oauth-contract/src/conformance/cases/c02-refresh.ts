@@ -10,6 +10,7 @@
 import { assert, clientOf, equal, tenantOf, principalOf, type CaseDefinition, type CaseRun } from "../support/case-run.js";
 import { call, type Outcome } from "../support/guard.js";
 import { CheckFailure } from "../support/check-context.js";
+import { at, runRace } from "../support/race.js";
 import type { RefreshIssue, Tx } from "../../ports/index.js";
 
 const T = (seconds: number) => seconds * 1000;
@@ -99,21 +100,60 @@ export const caseC2: CaseDefinition = {
         // Under `revoke-family` a losing racer revokes the family it lost in, so every round needs
         // a family of its own: reusing one would race a dead leaf and win nothing.
         const fresh = run.policy.c2RaceLoserPolicy === "revoke-family";
-        let family = issued((await createFamily(run)).outcome);
-        let leaf = family.token;
-        for (let round = 0; round < run.policy.raceRounds; round++) {
-          if (round > 0 && fresh) {
-            const next = issued((await createFamily(run)).outcome);
-            family = next;
-            leaf = next.token;
-          }
-          const results = await Promise.all(
-            Array.from({ length: run.policy.racers }, () => rotate(run, leaf, "c-web")),
+        // The seeder is opened once, before any racer holds a connection: `createFamily` through
+        // `run.boot()` would boot a subject into the same fixed pool the racers are saturating, so
+        // the round's setup would queue behind the race it is preparing and the check would report
+        // `timeout` without the contention having been slow at all.
+        const seeder = await run.boot();
+        const mint = async (overrides: { scope?: string } = {}) => {
+          const outcome = await call(() =>
+            seeder.withTransaction(async (tx: Tx) =>
+              seeder.refresh.createFamily(tx, {
+                clientId: clientOf(run, "c-web"),
+                principalId: principalOf(run, "u-ada"),
+                tenantId: tenantOf(run, "t-alpha"),
+                scope: overrides.scope ?? scopes("tasks.read", "offline_access"),
+              }),
+            ),
           );
+          if (outcome.kind === "refused") run.refusals.push("refresh.createFamily:" + outcome.code);
+          return issued(outcome);
+        };
+        let family = await mint();
+        let leaf = family.token;
+        // One subject per racer for the whole check. A subject is stateless here — `rotate` reads
+        // the family row — so reusing them costs a boot per racer instead of one per racer per
+        // round. Under `revoke-family` a round needs a family of its own, so `prepare` mints one.
+        const racers = await Promise.all(Array.from({ length: run.policy.racers }, () => run.boot()));
+        const leaves: string[] = [];
+        const rounds = await runRace({
+          racers: racers.length,
+          rounds: run.policy.raceRounds,
+          async prepare(round) {
+            if (round > 0 && fresh) {
+              family = await mint();
+              leaf = family.token;
+            }
+            leaves.push(leaf);
+          },
+          racer: async (index, round) => {
+            const subject = at(racers, index);
+            const token = at(leaves, round);
+            const outcome = (await call(() =>
+              subject.withTransaction(async (tx: Tx) =>
+                subject.refresh.rotate(tx, { token, clientId: clientOf(run, "c-web") }),
+              ),
+            )) as Outcome<RefreshIssue>;
+            if (outcome.kind === "refused") run.refusals.push("refresh.rotate:" + outcome.code);
+            return outcome;
+          },
+        });
+        for (const [round, results] of rounds.entries()) {
           const wins = results.filter((result) => result.kind === "value");
           assert(wins.length === 1, "race round " + round + " winners", String(wins.length));
           leaf = (wins[0] as { kind: "value"; value: { token: string } }).value.token;
         }
+        for (const subject of racers) await run.close(subject);
         const after = await status(run, family.familyId);
         if (fresh) {
           equal(after.status, "revoked", "family after a losing race");

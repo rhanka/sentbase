@@ -18,6 +18,7 @@ import {
   type CaseRun,
 } from "../support/case-run.js";
 import { call } from "../support/guard.js";
+import { at, runRace } from "../support/race.js";
 
 const T = (seconds: number) => seconds * 1000;
 
@@ -68,20 +69,26 @@ export const caseC7: CaseDefinition = {
     {
       id: "c7.state-race",
       async run(run) {
-        for (let round = 0; round < run.policy.raceRounds; round++) {
-          const key = run.secret("state-key");
-          const saver = await run.boot();
-          const saved = await save(run, saver, key, 300, { round });
-          assert(saved.kind === "value", "state.save", saved.kind);
-          const results = await Promise.all(
-            Array.from({ length: run.policy.racers }, async () => {
-              const subject = await run.boot();
-              return consume(run, subject, key);
-            }),
-          );
+        // One subject per racer, one fresh key per round: the row is the contested thing, so a boot
+        // inside the raced section would measure the fixture rather than the consume.
+        const racers = await Promise.all(Array.from({ length: run.policy.racers }, () => run.boot()));
+        const keys: string[] = [];
+        const rounds = await runRace({
+          racers: racers.length,
+          rounds: run.policy.raceRounds,
+          async prepare(round) {
+            const key = run.secret("state-key");
+            const saved = await save(run, at(racers, 0), key, 300, { round });
+            assert(saved.kind === "value", "state.save", saved.kind);
+            keys.push(key);
+          },
+          racer: async (index, round) => consume(run, at(racers, index), at(keys, round)),
+        });
+        for (const [round, results] of rounds.entries()) {
           const wins = results.filter((outcome) => outcome.kind === "value" && outcome.value !== null);
           assert(wins.length === 1, "state race round " + round, String(wins.length));
         }
+        for (const subject of racers) await run.close(subject);
       },
     },
     {
