@@ -70,11 +70,13 @@ export async function scanImage(
       return equals < 0 ? [entry, ""] : [entry.slice(0, equals), entry.slice(equals + 1)];
     }),
   );
-  const operand = (options.policy.operands ?? [])[0];
+  // The inventory covers every operand, not just the first: one register, one scan, all the paths a
+  // verdict may look for.
+  const operands = options.policy.operands ?? [];
   const inventory = await buildImageInventory(exportStream, {
-    requiredBinaries: operand?.requiredBinaries ?? [],
-    serverBinary: operand?.serverBinary ?? "/usr/lib/postgresql/$1/bin/postgres",
-    inventoryBinaries: operand?.inventoryBinaries ?? [],
+    requiredBinaries: union(operands.flatMap((operand) => operand.requiredBinaries ?? [])),
+    serverBinary: operands[0]?.serverBinary ?? "/usr/lib/postgresql/$1/bin/postgres",
+    inventoryBinaries: union(operands.flatMap((operand) => operand.inventoryBinaries ?? [])),
     commonLicenceFamilies: options.policy.commonLicenceFamilies ?? {},
   });
   return inventoryEvidence(inventory, {
@@ -84,6 +86,11 @@ export async function scanImage(
     labels,
     env,
   });
+}
+
+/** Sorted, de-duplicated union, so an added operand never changes the order of an existing list. */
+function union(values: string[]): string[] {
+  return [...new Set(values)].sort();
 }
 
 async function main(): Promise<number> {
