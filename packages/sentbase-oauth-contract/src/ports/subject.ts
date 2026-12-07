@@ -118,7 +118,7 @@ export interface SchemaManifestV1 {
    * boot. Independent of the host chain's own bookkeeping (a drizzle journal, …).
    */
   versionMarker: { table: string; column: string };
-  signingKeys: { table: string; kidColumn: string; envelopeColumns: string[] };
+  signingKeys: { table: string; kidColumn: string; envelopeColumns: string[]; kekRefColumns: string[] };
   refreshTokens: { table: string };
 }
 

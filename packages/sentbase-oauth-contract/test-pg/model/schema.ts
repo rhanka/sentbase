@@ -201,6 +201,7 @@ export function manifest(schema: string): SchemaManifestV1 {
       table: SIGNING_KEYS,
       kidColumn: "kid",
       envelopeColumns: ["wrapped_key", "wrapped_dek", "aad"],
+      kekRefColumns: ["kek_provider", "kek_id", "kek_version"],
     },
     refreshTokens: { table: REFRESH_TOKENS },
   };

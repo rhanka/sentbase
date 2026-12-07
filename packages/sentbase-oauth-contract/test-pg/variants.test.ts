@@ -169,7 +169,7 @@ describe("model variants for review findings", () => {
         schema,
         tables: ["l03_big"],
         versionMarker: { table: "l03_big", column: "id" },
-        signingKeys: { table: "l03_big", kidColumn: "id", envelopeColumns: [] },
+        signingKeys: { table: "l03_big", kidColumn: "id", envelopeColumns: [], kekRefColumns: ["id"] },
         refreshTokens: { table: "l03_big" },
       });
       expect(rows.length).toBe(5005);

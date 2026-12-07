@@ -230,6 +230,41 @@ describe("verifyRestoredCopyRecoveryV1", () => {
     );
     expect(receipt.checks.find((check) => check.id === "d1.read-only")?.result).toBe("fail");
   }, 60_000);
+
+  it("P1-5: counts kekRefs using renamed manifest kekRefColumns and fails closed on missing columns", async () => {
+    await fixture.adminSql.query(
+      `CREATE TABLE "${SCHEMA}".renamed_keys AS
+         SELECT kid,
+                kek_provider AS kms_provider,
+                kek_id AS kms_key_id,
+                kek_version AS kms_version
+           FROM "${SCHEMA}".l03_signing_keys`,
+    );
+    const sql = await readOnlySql({ readOnly: true });
+    const baseManifest = schemaManifest(SCHEMA);
+    const renamedManifest: SchemaManifestV1 = {
+      ...baseManifest,
+      signingKeys: {
+        ...baseManifest.signingKeys,
+        table: "renamed_keys",
+        kekRefColumns: ["kms_provider", "kms_key_id", "kms_version"],
+      },
+    };
+    const okReceipt = await verifyRestoredCopyRecoveryV1(drillOver(sql, { manifest: renamedManifest }));
+    expect(okReceipt.checks.map((c) => c.result)).toEqual(["pass", "pass", "pass", "pass"]);
+    expect(okReceipt.kekRefs).toBe(1);
+
+    const brokenManifest: SchemaManifestV1 = {
+      ...baseManifest,
+      signingKeys: {
+        ...baseManifest.signingKeys,
+        table: "renamed_keys",
+        kekRefColumns: ["nonexistent_col"],
+      },
+    };
+    const failReceipt = await verifyRestoredCopyRecoveryV1(drillOver(sql, { manifest: brokenManifest }));
+    expect(failReceipt.checks.find((c) => c.id === "d2.recover")?.result).toBe("fail");
+  }, 60_000);
 });
 
 /** The statements §5.4 d1 allows after the read-only refusal: reads and transaction control. */
