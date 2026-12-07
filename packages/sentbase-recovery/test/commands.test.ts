@@ -3,8 +3,13 @@ import { readFileSync } from "node:fs";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCommand } from "../src/commands.js";
+import { zstdCompressSync } from "node:zlib";
+import { makeRunCommand, runCommand } from "../src/commands.js";
+import type { ExecFileImpl } from "../src/exec.js";
 import { RECEIPT_SCHEMA } from "../src/receipt.js";
+import { encrypt, generateKeyPair } from "../src/sbenc.js";
+import { serializeRecord, sha256 } from "../src/backup.js";
+import type { BaseBackupRecord } from "../src/verify.js";
 
 function workspace(files: Record<string, unknown>): string {
   const dir = mkdtempSync(join(tmpdir(), "sentbase-recovery-"));
@@ -187,5 +192,282 @@ describe("command dispatch", () => {
       const result = await runCommand({ command: ["receipt", "check"], options: { file: join(dir, name) } });
       expect(result.exitCode).toBe(3);
     }
+  });
+});
+
+describe("default wired commands", () => {
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    W_KEY: "w-ak",
+    W_SECRET: "w-sk",
+    R_KEY: "r-ak",
+    R_SECRET: "r-sk",
+    P_KEY: "p-ak",
+    P_SECRET: "p-sk",
+    W2_KEY: "w2-ak",
+    W2_SECRET: "w2-sk",
+    R2_KEY: "r2-ak",
+    R2_SECRET: "r2-sk",
+    P2_KEY: "p2-ak",
+    P2_SECRET: "p2-sk",
+  };
+
+  const twoTargetConfig = {
+    ...config,
+    targets: [
+      config.targets[0]!,
+      {
+        name: "second",
+        bucket: "acme-second",
+        endpoint: "https://s3-2.example.invalid",
+        region: "eu-central-1",
+        failureDomain: "eu-central",
+        required: false,
+        credentialsEnv: {
+          writer: { accessKey: "W2_KEY", secretKey: "W2_SECRET" },
+          reader: { accessKey: "R2_KEY", secretKey: "R2_SECRET" },
+          pruner: { accessKey: "P2_KEY", secretKey: "P2_SECRET" },
+        },
+      },
+    ],
+  };
+
+  function makeFakeS3(buckets: Record<string, Map<string, { body: Buffer; lastModified: string }>>) {
+    const calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+    const execFile: ExecFileImpl = async (file, args, options = {}) => {
+      calls.push({ file, args: [...args], env: options.env ?? {} });
+      if (file === "s5cmd") {
+        const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[4];
+        const url = args[args.length - 1]!;
+        const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
+        if (!match) return { stdout: "", stderr: `bad url ${url}`, code: 1 };
+        const [, bucketName, rest] = match;
+        const bucket = buckets[bucketName!];
+        if (!bucket) return { stdout: "", stderr: "ERROR NoSuchBucket", code: 1 };
+        if (sub === "ls") {
+          const prefix = rest!.endsWith("*") ? rest!.slice(0, -1) : rest!;
+          const lines: string[] = [];
+          for (const [key, item] of bucket.entries()) {
+            if (key.startsWith(prefix)) {
+              lines.push(JSON.stringify({ key, size: item.body.length, last_modified: item.lastModified }));
+            }
+          }
+          if (lines.length === 0) return { stdout: "", stderr: "ERROR no object found", code: 1 };
+          return { stdout: lines.join("\n") + "\n", stderr: "", code: 0 };
+        }
+        if (sub === "cat") {
+          const item = bucket.get(rest!);
+          if (!item) return { stdout: "", stderr: "ERROR NoSuchKey", code: 1 };
+          return { stdout: item.body.toString("binary"), stderr: "", code: 0 };
+        }
+        if (sub === "pipe") {
+          bucket.set(rest!, {
+            body: Buffer.from(options.input ?? "", "binary"),
+            lastModified: "2026-12-06T12:00:00Z",
+          });
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        if (sub === "rm") {
+          bucket.delete(rest!);
+          return { stdout: "", stderr: "", code: 0 };
+        }
+      }
+      if (file === "docker" || file === "kubectl") {
+        const sep = args.indexOf("--");
+        const inner = sep === -1 ? [] : args.slice(sep + 1);
+        const cmd = file === "docker" ? inner.slice(1) : inner;
+        if (cmd[0] === "id" && cmd[1] === "-u" && cmd.length === 2) return { stdout: "70\n", stderr: "", code: 0 };
+        if (cmd[0] === "id" && cmd[1] === "-u" && cmd[2] === "postgres") return { stdout: "70\n", stderr: "", code: 0 };
+        if (cmd[0] === "sh" && cmd[1] === "-c") return { stdout: "/usr/local/bin/gosu\n", stderr: "", code: 0 };
+        if (cmd[0] === "df") {
+          return {
+            stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 1048576 1024 1047552 1% /spool\n",
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (cmd[0] === "psql") {
+          const sql = cmd[cmd.indexOf("-c") + 1]!;
+          if (sql.includes("pg_control_system")) return { stdout: "7716262232635494419\n", stderr: "", code: 0 };
+          if (sql.includes("pg_control_checkpoint")) return { stdout: "1\n", stderr: "", code: 0 };
+          if (sql.includes("wal_segment_size")) return { stdout: "16MB\n", stderr: "", code: 0 };
+          if (sql.includes("pg_is_in_recovery")) return { stdout: "f\n", stderr: "", code: 0 };
+          if (sql.includes("pg_current_wal_insert_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
+          if (sql.includes("pg_tablespace")) return { stdout: "0\n", stderr: "", code: 0 };
+          if (sql.includes("data_checksums")) return { stdout: "on\n", stderr: "", code: 0 };
+        }
+      }
+      return { stdout: "", stderr: `unexpected call ${file} ${args.join(" ")}`, code: 1 };
+    };
+    return { calls, execFile };
+  }
+
+  it("wires doctor to ExecTransport and writer-only S3 probe", async () => {
+    const dir = workspace({ "config.json": config });
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({
+      execFile,
+      env,
+      now: () => Date.parse("2026-12-06T12:00:00Z"),
+      nodeVersion: "22.15.0",
+      hasBinary: () => true,
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    expect(result.exitCode).toBe(0);
+    const s3Calls = calls.filter((c) => c.file === "s5cmd");
+    expect(s3Calls.length).toBe(2);
+    for (const call of s3Calls) {
+      expect(call.env.AWS_ACCESS_KEY_ID).toBe("w-ak");
+    }
+    expect([...buckets["acme-offsite"]!.keys()][0]).toMatch(/^acme\/prod\/v1\/probes\//);
+  });
+
+  it("wires init to read the live database and write the fence with writer credentials only", async () => {
+    const dir = workspace({ "config.json": config });
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({ execFile, env });
+    const result = await run({ command: ["init"], options: { config: join(dir, "config.json") } });
+    expect(result.exitCode).toBe(0);
+    const key = "acme/prod/v1/fence/7716262232635494419-00000001";
+    expect(buckets["acme-offsite"]!.has(key)).toBe(true);
+    for (const call of calls.filter((c) => c.file === "s5cmd")) {
+      expect(call.env.AWS_ACCESS_KEY_ID).toBe("w-ak");
+    }
+    // Second init refuses because fence/ is no longer empty.
+    await expect(run({ command: ["init"], options: { config: join(dir, "config.json") } })).rejects.toThrow(/fence\//);
+  });
+
+  it("wires verify (shallow and --deep) with reader credentials only", async () => {
+    const keys = generateKeyPair();
+    const encConfig = { ...config, encryption: { mode: "sbenc1" as const, publicKey: keys.publicKey } };
+    const dir = workspace({ "config.json": encConfig });
+    const nowMs = Date.parse("2026-12-06T12:00:00Z");
+    const partKey = "acme/prod/v1/base/20261206T100000Z-1a2b/part-00000.zst.sbenc";
+    const partSealed = encrypt({ plaintext: zstdCompressSync(Buffer.from("tar")), objectKey: partKey, publicKey: keys.publicKey });
+    const walKey = "acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc";
+    const walSealed = encrypt({ plaintext: zstdCompressSync(Buffer.from("wal")), objectKey: walKey, publicKey: keys.publicKey });
+    const rec: BaseBackupRecord = {
+      backupId: "20261206T100000Z-1a2b",
+      systemIdentifier: "7716262232635494419",
+      timeline: 1,
+      walSegmentSize: 16 * 1024 ** 2,
+      startLsn: "0/1000028",
+      stopLsn: "0/1000100",
+      startSeg: "1",
+      stopSeg: "1",
+      startTime: "2026-12-06T10:00:00Z",
+      stopTime: "2026-12-06T10:05:00Z",
+      uncompressedBytes: 3,
+      parts: [{ name: "part-00000.zst.sbenc", plaintextBytes: 3, ciphertextBytes: partSealed.length, sha256: sha256(partSealed) }],
+      kid: null,
+      toolVersion: "0.1.0",
+    };
+    const recBytes = serializeRecord(rec);
+    const sealedRecKey = "acme/prod/v1/base/20261206T100000Z-1a2b/backup.json.sbenc";
+    const sealedRec = encrypt({ plaintext: zstdCompressSync(recBytes), objectKey: sealedRecKey, publicKey: keys.publicKey });
+    const beat = Buffer.from(
+      JSON.stringify({
+        checkedAt: "2026-12-06T11:59:00Z",
+        timeline: 1,
+        currentInsertLsn: "0/1000100",
+        lastArchivedSeg: "000000010000000000000001",
+        lastArchivedAt: "2026-12-06T11:58:00Z",
+        unarchivedBytes: 0,
+        spoolDepth: 0,
+        oldestSpoolFileAgeSeconds: 0,
+        spoolFreeBytes: 1000,
+        degradedTargets: [],
+      }),
+    );
+    const buckets = {
+      "acme-offsite": new Map([
+        ["acme/prod/v1/fence/7716262232635494419-00000001", { body: Buffer.from("ok"), lastModified: "2026-12-06T09:00:00Z" }],
+        ["acme/prod/v1/status/archiver.json", { body: beat, lastModified: "2026-12-06T11:59:00Z" }],
+        ["acme/prod/v1/base/20261206T100000Z-1a2b/backup.json", { body: recBytes, lastModified: "2026-12-06T10:05:00Z" }],
+        [sealedRecKey, { body: sealedRec, lastModified: "2026-12-06T10:05:01Z" }],
+        [partKey, { body: partSealed, lastModified: "2026-12-06T10:04:00Z" }],
+        [walKey, { body: walSealed, lastModified: "2026-12-06T11:58:00Z" }],
+      ]),
+    };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({ execFile, env: { ...env, RECOVERY_KEY: keys.privateKey }, now: () => nowMs });
+    const shallow = await run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } });
+    expect(shallow.exitCode).toBe(0);
+    const deep = await run({
+      command: ["verify"],
+      options: { config: join(dir, "config.json"), deep: true, keyEnv: ["RECOVERY_KEY"] },
+    });
+    expect(deep.exitCode).toBe(0);
+    for (const call of calls.filter((c) => c.file === "s5cmd")) {
+      expect(call.env.AWS_ACCESS_KEY_ID).toBe("r-ak");
+    }
+    // Deep without --key-env refuses instead of reporting pass.
+    await expect(
+      run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: true } }),
+    ).rejects.toThrow(/--key-env/);
+  });
+
+  it("wires prune dry-run and --apply with pruner credentials for list/delete", async () => {
+    const dir = workspace({ "config.json": config });
+    const oldProbe = "acme/prod/v1/probes/2026-11-01-old";
+    const freshProbe = "acme/prod/v1/probes/2026-12-06-fresh";
+    const buckets = {
+      "acme-offsite": new Map([
+        [oldProbe, { body: Buffer.from("p"), lastModified: "2026-11-01T00:00:00Z" }],
+        [freshProbe, { body: Buffer.from("p"), lastModified: "2026-12-06T11:00:00Z" }],
+      ]),
+    };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({ execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
+    const dry = await run({ command: ["prune"], options: { config: join(dir, "config.json"), apply: false } });
+    expect(dry.exitCode).toBe(0);
+    expect(buckets["acme-offsite"]!.has(oldProbe)).toBe(true);
+    const applied = await run({ command: ["prune"], options: { config: join(dir, "config.json"), apply: true } });
+    expect(applied.exitCode).toBe(0);
+    expect(buckets["acme-offsite"]!.has(oldProbe)).toBe(false);
+    expect(buckets["acme-offsite"]!.has(freshProbe)).toBe(true);
+    for (const call of calls.filter((c) => c.file === "s5cmd")) {
+      expect(call.env.AWS_ACCESS_KEY_ID).toBe("p-ak");
+    }
+  });
+
+  it("wires replicate using reader on --from and writer on --to, and refuses size conflicts", async () => {
+    const dir = workspace({ "config.json": twoTargetConfig });
+    const partKey = "acme/prod/v1/base/b1/part-00000.zst.sbenc";
+    const markerKey = "acme/prod/v1/base/b1/backup.json.sbenc";
+    const buckets = {
+      "acme-offsite": new Map([
+        [markerKey, { body: Buffer.from("marker"), lastModified: "2026-12-06T10:05:00Z" }],
+        [partKey, { body: Buffer.from("part-bytes"), lastModified: "2026-12-06T10:04:00Z" }],
+      ]),
+      "acme-second": new Map<string, { body: Buffer; lastModified: string }>(),
+    };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({ execFile, env });
+    const res = await run({
+      command: ["replicate"],
+      options: { config: join(dir, "config.json"), from: "offsite", to: "second" },
+    });
+    expect(res.exitCode).toBe(0);
+    const body = JSON.parse(res.stdout) as { copied: string[] };
+    expect(body.copied).toEqual([partKey, markerKey]);
+    expect(buckets["acme-second"]!.get(partKey)?.body.toString()).toBe("part-bytes");
+    expect(buckets["acme-second"]!.get(markerKey)?.body.toString()).toBe("marker");
+    // Reader credentials on offsite, writer credentials on second.
+    const offsiteCalls = calls.filter((c) => c.args.some((a) => a.includes("acme-offsite")));
+    const secondCalls = calls.filter((c) => c.args.some((a) => a.includes("acme-second")));
+    for (const call of offsiteCalls) expect(call.env.AWS_ACCESS_KEY_ID).toBe("r-ak");
+    for (const call of secondCalls) expect(call.env.AWS_ACCESS_KEY_ID).toBe("w2-ak");
+
+    // Size conflict fails closed with exit 3 without overwriting destination.
+    buckets["acme-second"]!.set(partKey, { body: Buffer.from("diff"), lastModified: "2026-12-06T10:04:00Z" });
+    const conflict = await run({
+      command: ["replicate"],
+      options: { config: join(dir, "config.json"), from: "offsite", to: "second" },
+    });
+    expect(conflict.exitCode).toBe(3);
+    expect(buckets["acme-second"]!.get(partKey)?.body.toString()).toBe("diff");
   });
 });

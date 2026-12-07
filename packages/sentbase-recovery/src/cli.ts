@@ -128,6 +128,7 @@ export async function main(argv: readonly string[], cli: Cli): Promise<CliResult
     if (error instanceof UsageError) {
       return { exitCode: 64, stdout: "", stderr: `${error.message}\n\n${usage()}` };
     }
-    return { exitCode: 3, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+    const message = error instanceof Error ? error.message : String(error);
+    return { exitCode: 3, stdout: "", stderr: message.endsWith("\n") ? message : `${message}\n` };
   }
 }
