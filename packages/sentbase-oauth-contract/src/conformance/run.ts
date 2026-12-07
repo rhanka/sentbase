@@ -117,15 +117,30 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
   const versionsSeen: string[] = [];
   const manifest = fixture.manifest({ schema: schemas.main });
 
-  /** Brackets `withTransaction` and mutating operations with `sql.onQuery` (§3 trace coverage rule). */
+  /** Brackets `withTransaction` and mutating operations with `sql.onQuery` (§3) and captures errors/refusals (§5.2 C10). */
   const observeSubject = (subject: OAuthStoresSubjectV1): OAuthStoresSubjectV1 => {
+    const captureOutcome = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
+      try {
+        const result = await fn();
+        if (result !== null && typeof result === "object" && "ok" in (result as Record<string, unknown>)) {
+          const res = result as unknown as { ok: unknown; error?: unknown };
+          if (res.ok === false && res.error !== undefined) {
+            errors.push(op + ": " + renderError(res.error));
+          }
+        }
+        return result;
+      } catch (error) {
+        errors.push(op + ": " + renderError(error));
+        throw error;
+      }
+    };
     const bracketMut = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
       let seen = 0;
       const off = fixture.sql.onQuery(() => {
         seen++;
       });
       try {
-        const result = await fn();
+        const result = await captureOutcome(op, fn);
         if (seen === 0) sqlCoverageIssues.push("no-sql:" + op);
         return result;
       } finally {
@@ -140,7 +155,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
           if (entry.connectionId > 0 && TX_OPEN.test(entry.text)) sawBegin = true;
         });
         try {
-          const result = await subject.withTransaction(fn);
+          const result = await captureOutcome("withTransaction", () => subject.withTransaction(fn));
           if (!sawBegin) sqlCoverageIssues.push("no-tx-begin");
           return result;
         } finally {
@@ -155,12 +170,12 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
         createFamily: (tx, grant) => bracketMut("refresh.createFamily", () => subject.refresh.createFamily(tx, grant)),
         rotate: (tx, q) => bracketMut("refresh.rotate", () => subject.refresh.rotate(tx, q)),
         revokeFamily: (tx, familyId) => bracketMut("refresh.revokeFamily", () => subject.refresh.revokeFamily(tx, familyId)),
-        familyStatus: (tx, familyId) => subject.refresh.familyStatus(tx, familyId),
+        familyStatus: (tx, familyId) => captureOutcome("refresh.familyStatus", () => subject.refresh.familyStatus(tx, familyId)),
       },
       consent: {
         grant: (tx, key, scopes) => bracketMut("consent.grant", () => subject.consent.grant(tx, key, scopes)),
         withdraw: (tx, key, scopes) => bracketMut("consent.withdraw", () => subject.consent.withdraw(tx, key, scopes)),
-        read: (tx, key) => subject.consent.read(tx, key),
+        read: (tx, key) => captureOutcome("consent.read", () => subject.consent.read(tx, key)),
       },
       membership: {
         invalidate: (tx, key) => bracketMut("membership.invalidate", () => subject.membership.invalidate(tx, key)),
@@ -173,6 +188,7 @@ function prepare(fixture: HostFixtureV1, vectors: VectorsV1, policy: PolicyV1, r
         ...subject.jwks,
         create: () => bracketMut("jwks.create", () => subject.jwks.create()),
         activate: (kid) => bracketMut("jwks.activate", () => subject.jwks.activate(kid)),
+        sign: (data) => captureOutcome("jwks.sign", () => subject.jwks.sign(data)),
         prune: () => bracketMut("jwks.prune", () => subject.jwks.prune()),
         rewrap: (opts) => bracketMut("jwks.rewrap", () => subject.jwks.rewrap(opts)),
       },
