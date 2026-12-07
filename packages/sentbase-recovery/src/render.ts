@@ -14,8 +14,10 @@ export const RUNNER_NAME = "sentbase-recovery";
  * missing, and makes the copy durable before returning 0 so PostgreSQL may recycle the segment.
  */
 export function archiveCommand(spool: string): string {
+  // The spool is interpolated into `archive_command = '…'`, which PostgreSQL hands to `/bin/sh -c`: it is
+  // quoted so a path can never split the assignment or reach the shell as a command.
   return [
-    `d=${spool}`,
+    `d="${spool}"`,
     '[ -d "$d" ] || exit 1',
     'if [ -f "$d/%f" ]; then cmp -s "%p" "$d/%f"',
     'else cp "%p" "$d/.%f.tmp" && sync "$d/.%f.tmp" && mv "$d/.%f.tmp" "$d/%f" && sync "$d"; fi',

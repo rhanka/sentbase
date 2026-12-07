@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parseConfig, type RecoveryConfig } from "../src/config.js";
+import { generateKeyPair } from "../src/sbenc.js";
+
+const { publicKey: VALID_PUBLIC_KEY } = generateKeyPair();
 
 export function minimalConfig(overrides: Record<string, unknown> = {}): unknown {
   const base: Record<string, unknown> = {
@@ -30,7 +33,7 @@ export function minimalConfig(overrides: Record<string, unknown> = {}): unknown 
         },
       },
     ],
-    encryption: { mode: "sbenc1", publicKey: "PUBLIC_KEY_PLACEHOLDER" },
+    encryption: { mode: "sbenc1", publicKey: VALID_PUBLIC_KEY },
     schedule: { pollSeconds: 30, heartbeatSeconds: 60, baseBackup: "daily" },
     retention: { baseBackups: 7 },
     checks: [{ name: "tenants", sql: "SELECT count(*) FROM tenants" }],
@@ -173,5 +176,73 @@ describe("config validation", () => {
   it("reports every violation at once instead of the first", () => {
     const errors = errorsOf(minimalConfig({ tenant: "", cluster: "", profile: "x" }));
     expect(errors.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("refuses a path that would break out of archive_command or pg_ctl", () => {
+    const source = (pgdata: string, spool: string) => ({
+      transport: "docker",
+      container: "pg-primary",
+      pgdata,
+      spool,
+      role: "r",
+      replicationRole: "b",
+      failureDomain: "poc-ca",
+    });
+    // Every one of these reaches `/bin/sh -c` through `archive_command = '…'` or a single-quoted auto.conf.
+    for (const value of [
+      "/var/lib/pg spool",
+      "/var/lib/pg'data",
+      "/var/lib/%f",
+      "/var/lib/$(id)",
+      "/var/lib/../etc",
+    ]) {
+      expect(errorsOf(minimalConfig({ source: source("/var/lib/pgdata", value) }))).toContain(
+        "source.spool must be a plain absolute path",
+      );
+    }
+    expect(errorsOf(minimalConfig({ source: source("/var/lib/pgdata", "relative/spool") }))).toContain(
+      "source.spool must be an absolute path",
+    );
+    expect(errorsOf(minimalConfig({ source: source("/var/lib/pg'data", "/var/lib/spool") }))).toContain(
+      "source.pgdata must be a plain absolute path",
+    );
+  });
+
+  it("refuses container, role and region names that a command would read as a flag", () => {
+    const config = minimalConfig() as Record<string, unknown>;
+    const source = { ...(config.source as Record<string, unknown>), container: "--privileged" };
+    expect(errorsOf({ ...config, source })).toContain("source.container is invalid");
+    const role = { ...(config.source as Record<string, unknown>), role: "-U" };
+    expect(errorsOf({ ...config, source: role })).toContain("source.role is invalid");
+    const targets = [{ ...(config.targets as Record<string, unknown>[])[0]!, region: "--endpoint-url" }];
+    expect(errorsOf({ ...config, targets })).toContain("targets[0].region is invalid");
+    const namespace = {
+      ...(config.source as Record<string, unknown>),
+      transport: "kubectl",
+      namespace: "-n",
+      pod: "pg-0",
+    };
+    expect(errorsOf({ ...config, source: namespace })).toContain("source.namespace is invalid");
+  });
+
+  it("refuses an endpoint that is not an http(s) URL or that carries credentials", () => {
+    const config = minimalConfig() as Record<string, unknown>;
+    const target = (endpoint: string) => [{ ...(config.targets as Record<string, unknown>[])[0]!, endpoint }];
+    expect(errorsOf({ ...config, targets: target("s3.example.test") })).toContain(
+      "targets[0].endpoint must be an http(s) URL",
+    );
+    expect(errorsOf({ ...config, targets: target("ftp://s3.example.test") })).toContain(
+      "targets[0].endpoint must be an http(s) URL",
+    );
+    expect(errorsOf({ ...config, targets: target("https://key:secret@s3.example.test") })).toContain(
+      "targets[0].endpoint must not carry credentials",
+    );
+  });
+
+  it("refuses a public key that names no kid", () => {
+    const errors = errorsOf(minimalConfig({ encryption: { mode: "sbenc1", publicKey: "PUBLIC_KEY_PLACEHOLDER" } }));
+    expect(errors.some((error) => error.startsWith("encryption.publicKey is not a valid sbenc1 public key"))).toBe(
+      true,
+    );
   });
 });

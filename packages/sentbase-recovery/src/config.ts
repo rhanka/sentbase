@@ -1,4 +1,5 @@
 import { isAbsolute, posix } from "node:path";
+import { kidOf } from "./sbenc.js";
 
 export type TransportKind = "kubectl" | "docker";
 export type Profile = "standard" | "geo";
@@ -85,6 +86,16 @@ export class ConfigError extends Error {
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+/** A container, role or region name: no leading `-`, so it can never be read as a flag by docker or kubectl. */
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+/** A Kubernetes object name as the API server accepts it (RFC 1123 label or subdomain). */
+const OBJECT_NAME = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+/**
+ * `source.spool` reaches `archive_command = '…'`, which PostgreSQL hands to `/bin/sh -c`, and
+ * `source.pgdata` reaches `pg_ctl`/`tar`. Both are interpolated into a single-quoted config value, so only a
+ * plain absolute path may appear there: no quote, no `%` placeholder, no shell metacharacter, no `..`.
+ */
+const SHELL_PATH = /^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9/_.-]+$/;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -121,6 +132,36 @@ function requireAbsolute(errors: string[], path: string, values: Record<string, 
   const value = requireString(errors, path, values, key);
   if (value && !isAbsolute(value)) {
     errors.push(`${path}.${key} must be an absolute path`);
+    return "";
+  }
+  // Absolute is not enough: the path is interpolated into a shell command and a config value.
+  if (value && !SHELL_PATH.test(value)) {
+    errors.push(`${path}.${key} must be a plain absolute path`);
+    return "";
+  }
+  return value;
+}
+
+/**
+ * `endpoint` reaches `s5cmd --endpoint-url`, so it must be an https (or http) URL with no credentials in
+ * it: inline userinfo would put a secret in a configuration file and in the process list.
+ */
+function requireEndpoint(errors: string[], path: string, values: Record<string, unknown>, key: string): string {
+  const value = requireString(errors, path, values, key);
+  if (!value) return "";
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    errors.push(`${path}.${key} must be an http(s) URL`);
+    return "";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    errors.push(`${path}.${key} must be an http(s) URL`);
+    return "";
+  }
+  if (url.username !== "" || url.password !== "") {
+    errors.push(`${path}.${key} must not carry credentials`);
     return "";
   }
   return value;
@@ -174,15 +215,15 @@ export function parseConfig(input: unknown): RecoveryConfig {
     } else {
       source.transport = transport;
     }
-    source.container = requireString(errors, "source", rawSource, "container");
+    source.container = requireString(errors, "source", rawSource, "container", IDENTIFIER);
     if (transport === "kubectl") {
-      source.namespace = requireString(errors, "source", rawSource, "namespace");
-      source.pod = requireString(errors, "source", rawSource, "pod");
+      source.namespace = requireString(errors, "source", rawSource, "namespace", OBJECT_NAME);
+      source.pod = requireString(errors, "source", rawSource, "pod", OBJECT_NAME);
     }
     source.pgdata = requireAbsolute(errors, "source", rawSource, "pgdata");
     source.spool = requireAbsolute(errors, "source", rawSource, "spool");
-    source.role = requireString(errors, "source", rawSource, "role");
-    source.replicationRole = requireString(errors, "source", rawSource, "replicationRole");
+    source.role = requireString(errors, "source", rawSource, "role", IDENTIFIER);
+    source.replicationRole = requireString(errors, "source", rawSource, "replicationRole", IDENTIFIER);
     source.failureDomain = requireString(errors, "source", rawSource, "failureDomain");
     if (source.pgdata && source.spool && isInside(source.spool, source.pgdata)) {
       errors.push("source.spool must be outside source.pgdata");
@@ -204,8 +245,8 @@ export function parseConfig(input: unknown): RecoveryConfig {
       const target: TargetConfig = {
         name: requireString(errors, path, raw, "name", NAME),
         bucket: requireString(errors, path, raw, "bucket", BUCKET),
-        endpoint: requireString(errors, path, raw, "endpoint"),
-        region: requireString(errors, path, raw, "region"),
+        endpoint: requireEndpoint(errors, path, raw, "endpoint"),
+        region: requireString(errors, path, raw, "region", IDENTIFIER),
         failureDomain: requireString(errors, path, raw, "failureDomain"),
         required: raw.required === true,
         credentialsEnv: {
@@ -242,7 +283,13 @@ export function parseConfig(input: unknown): RecoveryConfig {
       if (typeof publicKey !== "string" || publicKey.length === 0) {
         errors.push("encryption.publicKey is required when encryption.mode is sbenc1");
       } else {
-        encryption.publicKey = publicKey;
+        // A key that cannot be decoded names no kid, so `init` would write a fence no archive can match.
+        try {
+          kidOf(publicKey);
+          encryption.publicKey = publicKey;
+        } catch (error) {
+          errors.push(`encryption.publicKey is not a valid sbenc1 public key: ${(error as Error).message}`);
+        }
       }
     } else if (publicKey !== undefined) {
       errors.push("encryption.publicKey must be absent when encryption.mode is none");
