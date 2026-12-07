@@ -1,0 +1,340 @@
+/**
+ * C8 · transactions and locks (§5.2).
+ *
+ * Two properties the map states without qualification: every store mutation is transactional,
+ * and a revoked family never hands out a successor. The first is checked by rolling every
+ * `tx`-accepting operation back and comparing the schema's rows; the second by suspending one
+ * transaction while the other runs, synchronised on an observed lock wait rather than a delay.
+ */
+
+import type { Tx } from "../../ports/index.js";
+import { assert, clientOf, equal, principalOf, tenantOf, type CaseDefinition, type CaseRun } from "../support/case-run.js";
+import { awaitLockWait, track } from "../support/barrier.js";
+import { call, guarded } from "../support/guard.js";
+import { renderError } from "../support/check-context.js";
+import { rowDigest } from "../support/rows.js";
+
+const T = (seconds: number) => seconds * 1000;
+
+export const caseC8: CaseDefinition = {
+  id: "C8",
+  setup: async (run) => {
+    for (const tenant of run.vectors.world.tenants) {
+      await run.fixture.membership.enrol({ principalId: principalOf(run, "u-ada"), tenantId: tenantOf(run, tenant) });
+    }
+    const subject = await run.boot();
+    for (const tenant of run.vectors.world.tenants) {
+      await subject.withTransaction(async (tx: Tx) =>
+        subject.consent.grant(
+          tx,
+          {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, tenant),
+          },
+          ["tasks.read", "tasks.write", "offline_access"],
+        ),
+      );
+    }
+  },
+  checks: [
+    {
+      id: "c8.atomic-each",
+      async run(run) {
+        const before = await rowDigest(run.fixture.adminSql, run.manifest);
+        const subject = await run.boot();
+        const family = await subject.withTransaction(async (tx: Tx) =>
+          subject.refresh.createFamily(tx, {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, "t-alpha"),
+            scope: "tasks.read offline_access",
+          }),
+        );
+        assert(family.ok, "createFamily for the mutation set", undefined, "refused");
+        const code = run.secret("authorization-code");
+        const payload = run.code({ codeChallenge: run.knownChallenge });
+        const stateKey = run.secret("state-key");
+        const key = {
+          clientId: clientOf(run, "c-web"),
+          principalId: principalOf(run, "u-ada"),
+          tenantId: tenantOf(run, "t-alpha"),
+        };
+        // Every `tx`-accepting mutating operation of §3.4, each rolled back on its own.
+        const mutations: Array<[string, (tx: unknown) => Promise<unknown>]> = [
+          ["codes.save", (tx) => subject.codes.save(tx as never, code, payload)],
+          [
+            "codes.redeem",
+            async (tx: Tx) => {
+              await subject.codes.save(tx as never, code, payload);
+              return subject.codes.redeem(tx as never, {
+                code,
+                clientId: payload.clientId,
+                redirectUri: payload.redirectUri,
+                codeVerifier: run.knownVerifier,
+              });
+            },
+          ],
+          [
+            "refresh.createFamily",
+            (tx) =>
+              subject.refresh.createFamily(tx as never, {
+                clientId: key.clientId,
+                principalId: key.principalId,
+                tenantId: key.tenantId,
+                scope: "tasks.read offline_access",
+              }),
+          ],
+          ["refresh.rotate", (tx) => subject.refresh.rotate(tx as never, { token: family.value.token, clientId: key.clientId })],
+          ["refresh.revokeFamily", (tx) => subject.refresh.revokeFamily(tx as never, family.value.familyId)],
+          ["consent.grant", (tx) => subject.consent.grant(tx as never, key, ["tasks.read"])],
+          ["consent.withdraw", (tx) => subject.consent.withdraw(tx as never, key, ["tasks.read"])],
+          [
+            "membership.invalidate",
+            (tx) => subject.membership.invalidate(tx as never, { principalId: key.principalId, tenantId: key.tenantId }),
+          ],
+          ["state.save", (tx) => subject.state.save(tx as never, stateKey, run.json({ rolled: true }), 300)],
+          [
+            "state.consume",
+            async (tx: Tx) => {
+              await subject.state.save(tx as never, stateKey, run.json({ rolled: true }), 300);
+              return subject.state.consume(tx as never, stateKey);
+            },
+          ],
+        ];
+        for (const [name, mutate] of mutations) {
+          try {
+            await subject.withTransaction(async (tx: Tx) => {
+              await mutate(tx);
+              throw new Error("c8.atomic-each " + name);
+            });
+          } catch {
+            // The rollback is the point of the check.
+          }
+          const after = await rowDigest(run.fixture.adminSql, run.manifest);
+          equal(after, before, "row digest changed by a rolled-back " + name);
+        }
+      },
+    },
+    {
+      id: "c8.storage-failure",
+      async run(run) {
+        const subject = await run.boot();
+        const family = await subject.withTransaction(async (tx: Tx) =>
+          subject.refresh.createFamily(tx, {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, "t-alpha"),
+            scope: "tasks.read offline_access",
+          }),
+        );
+        assert(family.ok, "createFamily", undefined, "refused");
+        const before = await rowDigest(run.fixture.adminSql, run.manifest);
+        const trigger = `l03_c8_${run.identity.runId}`;
+        const table = `"${run.manifest.schema}"."${run.manifest.refreshTokens.table}"`;
+        await run.fixture.adminSql.query(
+          `CREATE OR REPLACE FUNCTION "${run.manifest.schema}".${trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'l03 injected failure'; END $$`,
+        );
+        await run.fixture.adminSql.query(
+          `CREATE TRIGGER ${trigger} BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION "${run.manifest.schema}".${trigger}_fn()`,
+        );
+        try {
+          const rotated = await guarded(() =>
+            subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") })),
+          );
+          assert(rotated.kind === "storage", "rotate under a failing insert", rotated.kind);
+          equal(rotated.kind === "storage" ? rotated.failure.code : "", "storage_failure", "failure code");
+          equal(renderError(rotated.kind === "storage" ? rotated.failure : null).includes("l03 injected failure"), false, "driver message leaked");
+          const after = await rowDigest(run.fixture.adminSql, run.manifest);
+          equal(after, before, "row digest changed by a failed rotate");
+        } finally {
+          await run.fixture.adminSql.query(`DROP TRIGGER ${trigger} ON ${table}`);
+          await run.fixture.adminSql.query(`DROP FUNCTION "${run.manifest.schema}".${trigger}_fn()`);
+        }
+        const retried = await subject.withTransaction(async (tx: Tx) =>
+          subject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") }),
+        );
+        assert(retried.ok, "rotate after the trigger was dropped", undefined, "refused");
+      },
+    },
+    {
+      id: "c8.jwks-atomic",
+      async run(run) {
+        const trigger = `l03_c8j_${run.identity.runId}`;
+        const schema = run.manifest.schema;
+        const table = `"${schema}"."${run.manifest.signingKeys.table}"`;
+        const before = await rowDigest(run.fixture.adminSql, run.manifest);
+        const subject = await run.boot();
+        const published = await subject.jwks.listPublic();
+        await run.fixture.adminSql.query(
+          `CREATE OR REPLACE FUNCTION "${schema}".${trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'l03 injected failure'; END $$`,
+        );
+        await run.fixture.adminSql.query(
+          `CREATE TRIGGER ${trigger} BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION "${schema}".${trigger}_fn()`,
+        );
+        try {
+          const created = await guarded(() => subject.jwks.create());
+          assert(created.kind === "storage", "jwks.create under a failing insert", created.kind);
+          const after = await rowDigest(run.fixture.adminSql, run.manifest);
+          equal(after, before, "signing key rows changed by a failed create");
+          equal((await subject.jwks.listPublic()).length, published.length, "a failed create published a key");
+        } finally {
+          await run.fixture.adminSql.query(`DROP TRIGGER ${trigger} ON ${table}`);
+          await run.fixture.adminSql.query(`DROP FUNCTION "${schema}".${trigger}_fn()`);
+        }
+        const recovered = await run.fixture.recover({ schema });
+        assert(recovered.ok, "recover after a failed create");
+      },
+    },
+    {
+      id: "c8.revoke-then-refresh",
+      async run(run) {
+        const subject = await run.boot();
+        const family = await subject.withTransaction(async (tx: Tx) =>
+          subject.refresh.createFamily(tx, {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, "t-alpha"),
+            scope: "tasks.read offline_access",
+          }),
+        );
+        assert(family.ok, "createFamily", undefined, "refused");
+        const gate = run.gate();
+        const revoker = await run.boot();
+        const t1 = track(
+          revoker.withTransaction(async (tx: Tx) => {
+            await revoker.refresh.revokeFamily(tx, family.value.familyId);
+            await gate.opened;
+          }),
+        );
+        const rotateSubject = await run.boot();
+        const t2 = track(
+          guarded(() =>
+            rotateSubject.withTransaction(async (tx: Tx) =>
+              rotateSubject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") }),
+            ),
+          ),
+        );
+        const pids = backendPidsOf(run);
+        await awaitLockWait({
+          adminSql: run.fixture.adminSql,
+          pids,
+          peerSettled: () => t2.state().settled,
+          timeoutMs: T(5),
+        });
+        gate.open();
+        await t1.promise;
+        const result = await t2.promise;
+        assert(result.kind === "refused" && result.code === "invalid_grant", "rotate racing a revoke", result.kind);
+        const after = await rotateSubject.withTransaction(async (tx: Tx) => rotateSubject.refresh.familyStatus(tx, family.value.familyId));
+        equal(after.liveLeaves, 0, "liveLeaves after a racing revoke");
+      },
+    },
+    {
+      id: "c8.refresh-then-revoke",
+      async run(run) {
+        const subject = await run.boot();
+        const family = await subject.withTransaction(async (tx: Tx) =>
+          subject.refresh.createFamily(tx, {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, "t-alpha"),
+            scope: "tasks.read offline_access",
+          }),
+        );
+        assert(family.ok, "createFamily", undefined, "refused");
+        const gate = run.gate();
+        const rotator = await run.boot();
+        const t1 = track(
+          guarded(() =>
+            rotator.withTransaction(async (tx: Tx) => {
+              const rotated = await rotator.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") });
+              await gate.opened;
+              return rotated;
+            }),
+          ),
+        );
+        const revoker = await run.boot();
+        const t2 = track(revoker.withTransaction(async (tx: Tx) => revoker.refresh.revokeFamily(tx, family.value.familyId)));
+        await awaitLockWait({
+          adminSql: run.fixture.adminSql,
+          pids: backendPidsOf(run),
+          peerSettled: () => t2.state().settled,
+          timeoutMs: T(5),
+        });
+        gate.open();
+        const rotated = await t1.promise;
+        await t2.promise;
+        assert(rotated.kind === "value", "rotate before a racing revoke");
+        const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
+        equal(after.status, "revoked", "family after rotate-then-revoke");
+        equal(after.liveLeaves, 0, "liveLeaves after rotate-then-revoke");
+        const reuse = await call(() =>
+          subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: rotatedToken(rotated), clientId: clientOf(run, "c-web") })),
+        );
+        assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
+      },
+    },
+    {
+      id: "c8.race-mix",
+      async run(run) {
+        for (let round = 0; round < run.policy.raceRounds; round++) {
+          const subject = await run.boot();
+          const family = await subject.withTransaction(async (tx: Tx) =>
+            subject.refresh.createFamily(tx, {
+              clientId: clientOf(run, "c-web"),
+              principalId: principalOf(run, "u-ada"),
+              tenantId: tenantOf(run, "t-alpha"),
+              scope: "tasks.read offline_access",
+            }),
+          );
+          assert(family.ok, "createFamily", undefined, "refused");
+          const key = {
+            clientId: clientOf(run, "c-web"),
+            principalId: principalOf(run, "u-ada"),
+            tenantId: tenantOf(run, "t-alpha"),
+          };
+          const seen: string[] = [];
+          const outcomes = await Promise.all(
+            Array.from({ length: 4 }, async (_, index) => {
+              const racer = await run.boot();
+              const outcome = await guarded(() =>
+                racer.withTransaction(async (tx: Tx) => {
+                  if (index === 0) return racer.refresh.rotate(tx, { token: family.value.token, clientId: key.clientId });
+                  if (index === 1) return racer.consent.withdraw(tx, key, ["tasks.write"]);
+                  if (index === 2) return racer.membership.invalidate(tx, key);
+                  return racer.refresh.revokeFamily(tx, family.value.familyId);
+                }),
+              );
+              if (outcome.kind === "error" || outcome.kind === "storage") seen.push(renderError(outcome.kind === "error" ? outcome.error : outcome.failure));
+              if (outcome.kind === "refused") seen.push(outcome.code);
+              return outcome;
+            }),
+          );
+          for (const outcome of outcomes) {
+            assert(outcome.kind === "value" || outcome.kind === "refused", "race-mix round " + round, outcome.kind);
+            if (outcome.kind === "refused") assert(["invalid_grant", "consent_required"].includes(outcome.code), "race-mix refusal", outcome.code);
+          }
+          const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, family.value.familyId));
+          if (after.status === "revoked") equal(after.liveLeaves, 0, "revoked family with live leaves in round " + round);
+          for (const line of seen.filter((line) => line.includes("40P01") || line.includes("40001") || line.includes("storage_failure"))) {
+            run.errors.push("race-mix: " + line);
+          }
+        }
+      },
+    },
+  ],
+};
+
+/** The successor token of a rotate outcome that the check has already asserted is a value. */
+function rotatedToken(outcome: unknown): string {
+  return (outcome as { value: { token: string } }).value.token;
+}
+
+/** Backend pids the barrier may watch: whatever the trace recorded on a real connection. */
+function backendPidsOf(run: CaseRun): number[] {
+  const trace = run.fixture.sql.trace();
+  return [...new Set(trace.map((entry) => entry.connectionId).filter((id) => id > 0))];
+}
