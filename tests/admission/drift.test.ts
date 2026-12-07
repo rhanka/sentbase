@@ -121,22 +121,19 @@ describe("release surface globs", () => {
 describe("rule RS digests", () => {
   const context = {
     policy: POLICY,
-    // The register stores bare lower-case hex, whatever case the surface writes.
-    blockedDigests: new Set(["a".repeat(64), "b".repeat(64)]),
-    blockedReferences: [],
+    // Allowlist of bare lower-case hex; anything outside it is refused regardless of casing.
+    allowedDigests: new Set(["c".repeat(64)]),
+    nonAdmittedReferences: [],
     candidates: [],
   };
 
-  it("matches an upper-case digest and a bare hex", () => {
+  it("flags an upper-case or lower-case digest outside allowedDigests and allows a permitted one regardless of case", () => {
     const upper = ruleReasons(new Map([["Dockerfile.alpine", `FROM x@sha256:${"A".repeat(64)}`]]), context);
     expect(upper.join(" ")).toContain("referenced-non-admitted");
-    const bare = ruleReasons(new Map([["Dockerfile.alpine", `FROM x@sha256:${"B".repeat(64)}`]]), context);
-    expect(bare.join(" ")).toContain("referenced-non-admitted");
-  });
-
-  it("does not depend on the case the surface writes the digest in", () => {
     const lower = ruleReasons(new Map([["Dockerfile.alpine", `FROM x@sha256:${"a".repeat(64)}`]]), context);
     expect(lower.join(" ")).toContain("referenced-non-admitted");
+    const allowedUpper = ruleReasons(new Map([["Dockerfile.alpine", `FROM x@sha256:${"C".repeat(64)}`]]), context);
+    expect(allowedUpper).toEqual([]);
   });
 });
 
