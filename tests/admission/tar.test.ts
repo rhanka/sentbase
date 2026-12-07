@@ -128,7 +128,7 @@ describe("scanTar: oversized entries reach the visitor", () => {
     expect(result.packages).toEqual([{ name: "a", version: "1", architecture: "" }]);
   });
 
-  it("enforces a per-entry and a total byte limit on what it visits", async () => {
+  it("enforces per-entry and total byte limits (including headers and padding) regardless of visitor requests", async () => {
     const archive = tar([{ name: "usr/bin/a", mode: 0o755, contents: filler(2000) }]);
     await expect(collect(archive, () => ({ hash: true }), { maxEntryBytes: 1024 })).rejects.toThrow(
       /Oversized tar entry/,
@@ -136,8 +136,24 @@ describe("scanTar: oversized entries reach the visitor", () => {
     await expect(collect(archive, () => ({ hash: true }), { maxArchiveBytes: 1024 })).rejects.toThrow(
       /Oversized tar archive/,
     );
-    // A visitor asking for nothing is never charged against the limits.
-    expect(await collect(archive, () => ({}), { maxArchiveBytes: 1 })).toHaveLength(1);
+    // Even a skip-only visitor is charged header + payload + padding against maxArchiveBytes/maxEntryBytes.
+    await expect(collect(archive, () => ({}), { maxArchiveBytes: 1024 })).rejects.toThrow(
+      /Oversized tar archive/,
+    );
+    await expect(collect(archive, () => ({}), { maxEntryBytes: 1024 })).rejects.toThrow(
+      /Oversized tar entry/,
+    );
+  });
+
+  it("caps legacy no-visitor package database buffering at MAX_DATABASE and rejects non-zero trailing bytes", async () => {
+    const hugeDb = header("var/lib/dpkg/status", 0o644, 33 * 1024 * 1024, "0", "");
+    await expect(scanTar(Readable.from([Buffer.concat([hugeDb, filler(128)])]))).rejects.toThrow(/Oversized tar/);
+
+    const withJunkAfterEnd = Buffer.concat([
+      tar([{ name: "usr/bin/a", contents: "ok" }]),
+      Buffer.from("trailing-junk"),
+    ]);
+    await expect(scanTar(Readable.from([withJunkAfterEnd]))).rejects.toThrow(/terminator/i);
   });
 });
 
