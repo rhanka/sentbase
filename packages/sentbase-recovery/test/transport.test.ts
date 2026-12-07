@@ -351,4 +351,39 @@ describe("ExecTransport cat", () => {
     await expect(transport.cat("../etc/passwd", 1024)).rejects.toThrow(/not a spool file name/);
     await expect(transport.cat("000000010000000000000001", 0)).rejects.toThrow(/positive byte cap/);
   });
+
+  it("uses kubectl and enforces the privilege probe when reading spool bytes on a pod", async () => {
+    const kube = {
+      transport: "kubectl" as const,
+      namespace: "geo-prod",
+      pod: "pg-primary-0",
+      container: "postgres",
+      ...base,
+    };
+    const { calls, execFileBytes } = bytesRecorder({ stdout: Buffer.from([0xde, 0xad]) });
+    const transport = new ExecTransport({
+      execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
+      execFileBytes,
+      source: kube,
+    });
+    await expect(transport.cat("000000010000000000000001", 1024)).rejects.toThrow(/no privilege decision yet/);
+    transport.setPrivilegePrefix({ uid: 0, postgresUid: 999, available: ["su-exec"] });
+    const bytes = await transport.cat("000000010000000000000001", 1024);
+    expect(bytes).toEqual(Buffer.from([0xde, 0xad]));
+    expect(calls[0]!.file).toBe("kubectl");
+    expect(calls[0]!.args).toEqual([
+      "exec",
+      "-i",
+      "-n",
+      "geo-prod",
+      "pg-primary-0",
+      "-c",
+      "postgres",
+      "--",
+      "su-exec",
+      "postgres",
+      "cat",
+      `${base.spool}/000000010000000000000001`,
+    ]);
+  });
 });
