@@ -1,5 +1,9 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { writeStable } from "../../tools/admission/common.js";
 import { buildImageInventory, inventoryEvidence } from "../../tools/admission/image-inventory.js";
 import { scanTar } from "../../tools/cnpg-lab/tar.js";
 
@@ -473,6 +477,33 @@ describe("image inventory: evidence shape", () => {
       scanner: { version: 2 },
     });
     expect(JSON.stringify(evidence)).not.toMatch(/timestamp|scannedAt|now/);
+  });
+
+  it("records barman, barman-cloud-* and wal-g executables in inventoryEvidence and creates parent dirs in writeStable", async () => {
+    const inventory = await scan([
+      { name: "usr/bin/barman", mode: 0o755, contents: "ELF" },
+      { name: "usr/bin/barman-cloud-wal-archive", mode: 0o755, contents: "ELF" },
+      { name: "usr/local/bin/wal-g", mode: 0o755, contents: "ELF" },
+    ]);
+    const evidence = inventoryEvidence(inventory, {
+      pinnedDigest: "sha256:" + "a".repeat(64),
+      platformManifestDigest: "sha256:" + "a".repeat(64),
+      diffIds: [],
+      labels: {},
+      env: {},
+    });
+    expect(evidence.barman).toEqual(["/usr/bin/barman"]);
+    expect(evidence.barmanCloud).toEqual(["/usr/bin/barman-cloud-wal-archive"]);
+    expect(evidence.walG).toEqual(["/usr/local/bin/wal-g"]);
+
+    const dir = mkdtempSync(join(tmpdir(), "sentbase-writestable-"));
+    try {
+      const nested = join(dir, "a/b/status.json");
+      writeStable(nested, { gate: "pass" });
+      expect(existsSync(nested)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("keeps scanTar's result shape when no visitor is given", async () => {
