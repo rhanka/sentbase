@@ -111,7 +111,7 @@ describe("verifyReceiptV1", () => {
         c.id === "C10"
           ? { ...c, checks: [{ id: "c10.receipt", result: "pass" as const }] }
           : c.id === "C2"
-            ? { ...c, checks: [{ id: "c2.rotate", result: "fail" as const, code: "assertion" as const, ref: "leaked " + secret }] }
+            ? { ...c, result: "fail" as const, checks: [{ id: "c2.rotate", result: "fail" as const, code: "assertion" as const, ref: "leaked " + secret }] }
             : c,
       ),
     });
