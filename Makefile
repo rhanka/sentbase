@@ -163,6 +163,10 @@ test-oauth-contract: npm-ci ## Test the oauth contract suite against a digest-pi
 	      sh -ec 'exec npx vitest run --config packages/sentbase-oauth-contract/vitest.pg.config.ts --maxWorkers=2 $(L03_PG_FILTER)'; \
 	  fi
 
+.PHONY: pack-oauth-contract
+pack-oauth-contract: npm-ci ## Pack @sentropic/sentbase-oauth-contract, verify tarball and consumer imports
+	$(TOOLCHAIN_RUN) node packages/sentbase-oauth-contract/tools/pack-check.mjs
+
 .PHONY: check-manifests
 check-manifests: npm-ci ## Validate Kubernetes manifests
 	$(TOOLCHAIN_RUN) $(NPM) run check:manifests

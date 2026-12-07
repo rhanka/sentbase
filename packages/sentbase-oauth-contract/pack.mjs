@@ -15,7 +15,7 @@ if (process.argv[2] === "restore") {
   }
   // The published package contains its build output and can be repacked as-is.
   delete pkg.scripts;
-  pkg.files = ["dist", "!dist/.workspace-package"];
+  pkg.files = ["dist", "fixtures", "!dist/.workspace-package"];
   const next = new URL("./dist/.pack-package", import.meta.url);
   await writeFile(next, JSON.stringify(pkg, null, 2) + "\n");
   await rename(next, manifest);

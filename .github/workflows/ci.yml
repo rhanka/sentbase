@@ -101,6 +101,28 @@ jobs:
       - id: checked
         run: make check-ts vitest test-image-receipt test-attribution test-workflow ci-source
 
+  test-oauth-contract:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checked.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: checked
+        run: make test-oauth-contract ci-source
+
+  pack-oauth-contract:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checked.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: checked
+        run: make pack-oauth-contract ci-source
+
   image:
     runs-on: ubuntu-latest
     needs: [attribution, no-python, lint, test, ts]
