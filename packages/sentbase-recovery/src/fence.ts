@@ -20,7 +20,8 @@ export interface FencePair {
   timeline: number;
 }
 
-const FENCE_ENTRY = /^(\d{1,20})-([0-9a-f]{8})$/;
+/** The timeline is written lowercase, but a listing may carry upper case: both name the same timeline. */
+const FENCE_ENTRY = /^(\d{1,20})-([0-9a-fA-F]{8})$/;
 
 export function parseFence(name: string): FencePair | null {
   // A listing returns full keys; the entry is the last path segment.
@@ -41,9 +42,18 @@ export interface FenceResult {
  * live database's pair. Anything else stops with exit 3 and nothing is uploaded or removed.
  */
 export function verifyFence(input: { keys: readonly string[]; live: FencePair }): FenceResult {
-  const entries = input.keys
-    .map((key) => parseFence(key))
-    .filter((entry): entry is FencePair => entry !== null);
+  // An entry the fence cannot parse is not "no entry": a foreign or malformed object in `fence/` means the
+  // prefix is not provably this database's, so the check refuses instead of ignoring it.
+  const parsed = input.keys.map((key) => parseFence(key));
+  const unexpected = input.keys.filter((_, index) => parsed[index] === null);
+  if (unexpected.length > 0) {
+    return {
+      ok: false,
+      exitCode: 3,
+      reason: `unexpected object in fence/: ${unexpected.length} entry(ies) name no system identifier and timeline`,
+    };
+  }
+  const entries = parsed.filter((entry): entry is FencePair => entry !== null);
   if (entries.length === 0) {
     return { ok: false, exitCode: 3, reason: "no fence object: run init against this database" };
   }

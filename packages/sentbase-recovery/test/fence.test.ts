@@ -70,6 +70,26 @@ describe("fence decision", () => {
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/system identifier/);
   });
+
+  // A listing of `fence/` carrying anything the fence cannot account for is not a one-entry fence.
+  it("refuses an unexpected object next to the fence entry", () => {
+    const result = verifyFence({
+      keys: [fenceEntryName("7716262232635494419", 1), "geo/geo-prod/v1/fence/notes.txt"],
+      live,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.exitCode).toBe(3);
+    expect(result.reason).toMatch(/unexpected object/);
+  });
+
+  it("reads an uppercase-hex timeline and the key path", () => {
+    expect(parseFence("7716262232635494419-000000AB")).toEqual({
+      systemIdentifier: "7716262232635494419",
+      timeline: 0xab,
+    });
+    const result = verifyFence({ keys: ["geo/geo-prod/v1/fence/7716262232635494419-00000001"], live });
+    expect(result.ok).toBe(true);
+  });
 });
 
 describe("init refusal", () => {
