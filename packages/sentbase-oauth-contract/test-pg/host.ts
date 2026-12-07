@@ -141,7 +141,13 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
       schema: opts.schema,
       kek: provider,
       now: clock.now,
-      policy: options.policy,
+      policy: {
+        refreshTtlSeconds: options.policy.refreshTtlSeconds,
+        jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
+        accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
+        verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
+      },
+      kekAvailable: async (ref) => kek.serves(ref),
       logs,
     });
     open.push(subject);
@@ -171,13 +177,11 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
       );
       const recovered: RecoveredKeys = [];
       for (const row of rows.rows) {
+        const ref = { providerId: String(row.kek_provider), keyId: String(row.kek_id), version: String(row.kek_version) };
+        if (!kek.serves(ref)) return { ok: false as const, error: { v: 1 as const, code: "kek_unavailable" as const } };
         try {
           const aad = envelopeAad(String(row.kid), String(row.alg), row.public_jwk as Record<string, string>);
-          await kek.provider.unwrap(
-            { providerId: String(row.kek_provider), keyId: String(row.kek_id), version: String(row.kek_version) },
-            new Uint8Array(row.wrapped_dek as Buffer),
-            aad,
-          );
+          await kek.provider.unwrap(ref, new Uint8Array(row.wrapped_dek as Buffer), aad);
           recovered.push({
             kid: String(row.kid),
             privateKeyPkcs8: new Uint8Array(row.wrapped_key as Buffer),
@@ -232,11 +236,11 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
     world: modelWorld(adminSql),
     membership,
     policy: {
-      accessTokenTtlSeconds: 900,
+      accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
       refreshTtlSeconds: options.policy.refreshTtlSeconds,
       authCodeTtlSeconds: options.policy.authCodeTtlSeconds,
       jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
-      verificationSkewSeconds: 0,
+      verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
     },
     boot,
     async migrate(opts: { schema: string }) {
@@ -262,6 +266,10 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
 }
 
 const MIGRATION_HEAD_VERSION = 4;
+
+/** The access-token lifetime and accepted skew the model declares to the suite (C4, C5). */
+const ACCESS_TOKEN_TTL_SECONDS = 900;
+const VERIFICATION_SKEW_SECONDS = 0;
 
 async function invalidateThrough(
   subject: ModelSubject | null,

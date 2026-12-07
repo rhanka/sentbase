@@ -68,6 +68,15 @@ export interface JwksStoreOptions {
   now: () => Date;
   kek: InstrumentedKekProviderV1;
   jwksPropagationSeconds: number;
+  /** The access-token lifetime a retired key must keep verifying (`c5.keep-old`). */
+  accessTokenTtlSeconds: number;
+  /** The skew the host accepts on a token that has just expired. */
+  verificationSkewSeconds: number;
+  /**
+   * Whether the KEK harness can serve `ref` at all, so a failure is reported as `kek_unavailable`
+   * (the KEK is gone) rather than `envelope_invalid` (the row is corrupt).
+   */
+  kekAvailable?: (ref: KekRef) => Promise<boolean>;
   /** The error log the fixture drains into `c10.errors`. */
   logs?: string[];
 }
@@ -91,18 +100,32 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
   const rows = async (sql: string, values: readonly unknown[] = []): Promise<KeyRow[]> =>
     (await options.session.withTransaction(async (tx) => query(tx).query(sql, values))) as unknown as KeyRow[];
 
+  /**
+   * The private key leaves the KEK only in memory: the row holds the ciphertext `wrap` produced, so
+   * the row alone is useless without the KEK (`c5.at-rest`), and a row whose AAD no longer matches
+   * its `kid` fails here rather than signing (`c5.aad`).
+   *
+   * An unwrap failure is reported to the caller as a refusal code and is not logged: the reader of
+   * `c10.logs` gains nothing from "an envelope did not open", and the line would otherwise have to
+   * be explained away every time a check provokes the failure on purpose.
+   */
   const unwrapPrivate = async (row: KeyRow): Promise<KeyObject | null> => {
     try {
-      const dataKey = await kek.unwrap(keyRef(row), new Uint8Array(row.wrapped_dek), envelopeAad(row.kid, row.alg, row.public_jwk));
-      const privateKey = createPrivateKey({ key: Buffer.from(row.wrapped_key), format: "der", type: "pkcs8" });
-      void dataKey;
-      return privateKey;
-    } catch (error) {
-      options.logs?.push("model.jwks: envelope_invalid");
-      void error;
+      const der = await kek.unwrap(keyRef(row), new Uint8Array(row.wrapped_key), envelopeAad(row.kid, row.alg, row.public_jwk));
+      return createPrivateKey({ key: Buffer.from(der), format: "der", type: "pkcs8" });
+    } catch {
       return null;
     }
   };
+
+  /**
+   * Why an envelope would not open: `kek_unavailable` when the KEK harness itself refuses the
+   * version (retired, or no active version), `envelope_invalid` when the provider opens the version
+   * but the row does not authenticate (`c5.aad`). §3.4 gives `sign` and `recover` both codes, and
+   * `c6.no-recovery-without-kek` asserts the first one.
+   */
+  const unwrapFailure = async (row: KeyRow): Promise<"kek_unavailable" | "envelope_invalid"> =>
+    options.kekAvailable !== undefined && !(await options.kekAvailable(keyRef(row))) ? "kek_unavailable" : "envelope_invalid";
 
   return {
     async create(): Promise<{ kid: string; publishedAt: Date }> {
@@ -170,13 +193,8 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
       const found = await rows(`SELECT * FROM "${SIGNING_KEYS}" WHERE kid = $1`, [active]);
       const row = found[0];
       if (row === undefined) return refuse("no_active_key");
-      let privateKey: KeyObject | null;
-      try {
-        privateKey = await unwrapPrivate(row);
-      } catch {
-        return refuse("kek_unavailable");
-      }
-      if (privateKey === null) return refuse("envelope_invalid");
+      const privateKey = await unwrapPrivate(row);
+      if (privateKey === null) return refuse(await unwrapFailure(row));
       const signature = new Uint8Array(cryptoSign(null, data, { key: privateKey, dsaEncoding: "ieee-p1363" }));
       return ok({ kid: row.kid, alg: row.alg, signature });
     },
@@ -184,11 +202,29 @@ export function modelJwks(options: JwksStoreOptions): JwksStore {
     async prune() {
       return options.session.withTransaction(async (tx) => {
         const client = query(tx);
+        // A key that stopped signing seconds ago still has to verify the tokens it signed: it is
+        // held for one access-token lifetime plus the accepted skew, counted from its activation
+        // (`c5.keep-old`). A key that never activated is only held for the publication window.
+        //
+        // The bound is the clock the suite drives, never SQL `now()`: §3 makes expiry clock-driven,
+        // and a statement written against `now()` keeps running on the server's wall clock while
+        // `advance()` moves the suite's. The interval is built with `make_interval`, whose `secs`
+        // argument takes whole seconds; `bigint * interval '1 millisecond'` is not usable here
+        // because the product is cast through a lossy numeric path.
+        const holdSeconds = options.accessTokenTtlSeconds + options.verificationSkewSeconds;
         const stale = (await client.query(
           `SELECT kid FROM "${SIGNING_KEYS}"
-            WHERE activated_at IS NULL AND pruned_at IS NULL AND published_at < $1
+            WHERE pruned_at IS NULL
+              AND kid <> COALESCE(
+                    (SELECT k2.kid FROM "${SIGNING_KEYS}" k2
+                      WHERE k2.activated_at IS NOT NULL AND k2.pruned_at IS NULL
+                      ORDER BY k2.activated_at DESC, k2.kid DESC LIMIT 1), '')
+              AND CASE
+                    WHEN activated_at IS NOT NULL THEN activated_at + make_interval(secs => $1::int) <= $2::timestamptz
+                    ELSE published_at + make_interval(secs => $3::int) <= $2::timestamptz
+                  END
             ORDER BY kid`,
-          [new Date(now().getTime() - options.jwksPropagationSeconds * 1000)],
+          [holdSeconds, now(), options.jwksPropagationSeconds],
         )) as unknown as Array<{ kid: string }>;
         const removed = stale.map((row) => row.kid);
         for (const kid of removed) {

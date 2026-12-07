@@ -169,7 +169,13 @@ export function manifest(schema: string): SchemaManifestV1 {
     schema,
     tables: [...TABLES],
     versionMarker: { table: VERSION_TABLE, column: VERSION_COLUMN },
-    signingKeys: { table: SIGNING_KEYS, kidColumn: "kid", envelopeColumns: ["wrapped_dek", "aad"] },
+    // The columns a swap must move to poison a row: the wrapped private key and the two envelope
+    // fields that authenticate it (`c5.aad`). The suite swaps exactly these.
+    signingKeys: {
+      table: SIGNING_KEYS,
+      kidColumn: "kid",
+      envelopeColumns: ["wrapped_key", "wrapped_dek", "aad"],
+    },
     refreshTokens: { table: REFRESH_TOKENS },
   };
 }
