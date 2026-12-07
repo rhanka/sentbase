@@ -92,7 +92,9 @@ function resolvePath(index: Record<string, IndexEntry>, path: string): string | 
     if (entry.linkname.includes("\0")) return null;
     if (entry.type === "hardlink") {
       // A tar hardlink names its target from the archive root, with or without a leading slash.
-      current = posix.normalize(`/${entry.linkname.replace(/^\/+/, "")}`);
+      const joined = linkTarget("/", entry.linkname.replace(/^\/+/, ""));
+      if (joined === null) return null;
+      current = joined;
       continue;
     }
     if (entry.type === "symlink") {
@@ -203,8 +205,6 @@ const APK_DATABASES = ["/lib/apk/db/installed", "/usr/lib/apk/db/installed"];
 const COPYRIGHT = /^\/usr\/share\/doc\/([^/]+)\/copyright$/;
 // The licence texts a copyright may be, or point at.
 const LICENCE_FILES = /^(?:\/usr\/share\/common-licenses\/[^/]+|\/usr\/share\/licenses\/.+)$/;
-// Directories a required or inventory binary can live in.
-const BINARY_DIR = /^\/(?:usr\/)?(?:local\/)?s?bin\//;
 
 /**
  * Reads a flattened image export once and returns the facts of §3.3.
@@ -254,12 +254,12 @@ export async function buildImageInventory(
           COPYRIGHT.test(entry.path) ||
           LICENCE_FILES.test(entry.path));
       const needsHead = isRegular && (entry.mode & 0o111) !== 0 && entry.size > 0;
-      // Every regular executable file under a binary directory is hashed: a required path may be a
-      // link to a differently named target, and an empty hash would silently pass every later check.
+      // Every executable regular file is hashed (streaming sha256, O(1) memory): a required binary
+      // may symlink to a target under `/usr/share/...` or `/usr/libexec/...`, and an empty hash
+      // must never slip past operand checks.
       const name = posix.basename(entry.path);
       const executable = (entry.mode & 0o111) !== 0 && entry.size > 0;
-      const needsHash =
-        isRegular && (wantedNames.has(name) || entry.path === serverDeclared || (executable && BINARY_DIR.test(entry.path)));
+      const needsHash = isRegular && (wantedNames.has(name) || entry.path === serverDeclared || executable);
       return { head: needsHead, buffer: wantsBuffer, hash: needsHash };
     },
     data(chunk: { kind: "head" | "buffer" | "hash"; bytes?: Buffer; text?: string; hex?: string }) {
@@ -342,7 +342,9 @@ export async function buildImageInventory(
   for (const pkg of dpkgPackages) if (PYTHON_PACKAGE.test(pkg.name)) python.packages.push(`dpkg:${pkg.name}`);
   for (const pkg of apkPackages) if (PYTHON_PACKAGE.test(pkg.name)) python.packages.push(`apk:${pkg.name}`);
   for (const [path, head] of heads) if (SHEBANG.test(head)) python.shebangs.push(path);
-  for (const key of Object.keys(python) as (keyof Inventory["python"])[]) python[key].sort();
+  for (const key of Object.keys(python) as (keyof Inventory["python"])[]) {
+    python[key] = [...new Set(python[key])].sort();
+  }
 
   const packages = packageFacts(dpkgPackages, apkPackages, bodies, index, options.commonLicenceFamilies ?? {});
 
@@ -388,15 +390,12 @@ function packageFacts(
     // identical copyright files): follow it, then read the copyright file it points at.
     const docDir = `/usr/share/doc/${pkg.name}`;
     const dirEntry = index[docDir];
-    const resolvedDir =
-      dirEntry?.type === "symlink"
-        ? posix.normalize(dirEntry.linkname.startsWith("/") ? dirEntry.linkname : posix.join("/usr/share/doc", dirEntry.linkname))
-        : docDir;
-    const copyrightPath = `${resolvedDir}/copyright`;
+    const resolvedDir = dirEntry?.type === "symlink" ? linkTarget(docDir, dirEntry.linkname) : docDir;
+    const copyrightPath = resolvedDir ? `${resolvedDir}/copyright` : null;
     // A copyright may itself be a symlink (Debian points some packages at a licence text), so the
     // body is read from the resolved file, falling back to the link path.
-    const target = resolvePath(index, copyrightPath) ?? (bodies.has(copyrightPath) ? copyrightPath : null);
-    const body = (target ? bodies.get(target) : undefined) ?? bodies.get(copyrightPath);
+    const target = copyrightPath ? resolvePath(index, copyrightPath) ?? (bodies.has(copyrightPath) ? copyrightPath : null) : null;
+    const body = (target ? bodies.get(target) : undefined) ?? (copyrightPath ? bodies.get(copyrightPath) : undefined);
     if (!body) {
       facts.push({ origin: "dpkg", name: pkg.name, version: pkg.version, licences: [], licenceSource: "none", families: [] });
     } else if (isDep5(body)) {

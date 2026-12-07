@@ -253,7 +253,7 @@ export function operandReasons(
   for (const declared of operand.requiredBinaries) {
     const path = declared.replaceAll("$1", match);
     const fact = evidence.binaries?.[path];
-    if (!fact || fact.size === 0) reasons.push(`missing-binary:${path}`);
+    if (!fact || fact.size === 0 || !/^[a-f0-9]{64}$/.test(fact.sha256)) reasons.push(`missing-binary:${path}`);
     else if (!isExecutable(fact)) reasons.push(`binary-not-executable:${path}`);
   }
 
@@ -270,7 +270,7 @@ export function operandReasons(
     if (!ownsServer || !ownsClients) reasons.push("binary-version-mismatch");
     else if (server.version !== client.version) reasons.push("binary-version-mismatch");
     const serverFact = evidence.binaries?.[serverPath];
-    if (!serverFact || serverFact.size === 0) reasons.push(`missing-binary:${serverPath}`);
+    if (!serverFact || serverFact.size === 0 || !/^[a-f0-9]{64}$/.test(serverFact.sha256)) reasons.push(`missing-binary:${serverPath}`);
     else if (!isExecutable(serverFact)) reasons.push(`binary-not-executable:${serverPath}`);
   }
   return sortedReasons(reasons);
