@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { instrumentSql } from "../src/conformance/support/instrument-sql.js";
-import { instrumentKek } from "../src/conformance/support/instrument-kek.js";
+import { instrumentSql, instrumentSqlBranded } from "../src/conformance/support/instrument-sql.js";
+import { instrumentKek, instrumentKekBranded } from "../src/conformance/support/instrument-kek.js";
 import type { KekProviderV1, KekRef, SqlClientPort, SqlPort, SqlQueryInput } from "../src/ports/index.js";
 
 interface FakeClient extends SqlClientPort {
@@ -90,7 +90,8 @@ describe("instrumentSql", () => {
   it("carries the instrument brand the preflight checks", () => {
     const sql = instrumentSql(fakePool([1]));
     expect(sql.trace()).toEqual([]);
-    expect((sql as unknown as Record<symbol, boolean>)[Symbol.for("sentbase.l0-3.instrument-sql")]).toBe(true);
+    expect(instrumentSqlBranded(sql)).toBe(true);
+    expect(instrumentSqlBranded(fakePool([1]))).toBe(false);
   });
 });
 
@@ -120,7 +121,8 @@ describe("instrumentKek", () => {
     expect(kek.calls()).toEqual({ wrap: 1, unwrap: 1 });
     expect([...kek.observedDataKeys()[0]!]).toEqual([1, 2, 3]);
     expect([...kek.observedDataKeys()[1]!]).toEqual([7, 7]);
-    expect((kek as unknown as Record<symbol, boolean>)[Symbol.for("sentbase.l0-3.instrument-kek")]).toBe(true);
+    expect(instrumentKekBranded(kek)).toBe(true);
+    expect(instrumentKekBranded(fakeProvider())).toBe(false);
   });
 
   it("suspends the next call of a held operation until release", async () => {

@@ -102,7 +102,7 @@ function signalReached(hold: KekHold): void {
 }
 
 /** True when this object came out of `instrumentKek`. */
-export function isInstrumentedKek(provider: unknown): boolean {
+export function instrumentKekBranded(provider: unknown): boolean {
   return (
     typeof provider === "object" && provider !== null && (provider as Record<PropertyKey, unknown>)[KEK_INSTRUMENT_BRAND] === true
   );

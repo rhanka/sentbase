@@ -125,6 +125,6 @@ export function instrumentSql(pool: SqlPort): InstrumentedSqlPort {
 }
 
 /** True when this object came out of `instrumentSql`. */
-export function isInstrumentedSql(port: unknown): boolean {
+export function instrumentSqlBranded(port: unknown): boolean {
   return typeof port === "object" && port !== null && (port as Record<PropertyKey, unknown>)[SQL_INSTRUMENT_BRAND] === true;
 }

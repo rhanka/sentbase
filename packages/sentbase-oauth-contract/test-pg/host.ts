@@ -1,0 +1,243 @@
+/**
+ * The model's host fixture (§3.5, §8).
+ *
+ * A fixture is one run's worth of world: four schemas, one KEK, one clock, one world, one
+ * membership harness. `boot()` hands the suite a subject; `recover()` unwraps the keys with every
+ * subject closed; `logs` holds the lines `c10` scans. It is a double, not a candidate: it exists so
+ * the suite has something to run against before a library is published, and it is never packed.
+ */
+
+import {
+  createPrivateKey,
+} from "node:crypto";
+import { Pool } from "pg";
+import type {
+  GrantV1,
+  HostFixtureV1,
+  HostRoutes,
+  KekProviderOrVariant,
+  KekVariant,
+  OAuthStoresSubjectV1,
+  RecoveredKeys,
+  Result,
+  SchemaManifestV1,
+  SqlPort,
+  TestClockPort,
+  Tx,
+} from "../src/ports/index.js";
+import type { InstrumentedKekProviderV1 } from "../src/ports/index.js";
+import { instrumentSql } from "../src/conformance/support/instrument-sql.js";
+import { createHostSchema, dropHostSchema, modelMembership, modelWorld, readMembership } from "./model/host.js";
+import { modelKek, type ModelKek } from "./model/kek.js";
+import { manifest as schemaManifest, migrate } from "./model/schema.js";
+import { modelSubject, type ModelSubject } from "./model/subject.js";
+import { envelopeAad } from "./model/jwks.js";
+
+export const v = 1 as const;
+
+export interface ModelFixtureOptions {
+  connectionString: string;
+  /** Where the run's `package-lock.json` lives; the suite reads it for §6. */
+  lockfilePath: string;
+  suiteVersion: string;
+  /** The epoch the frozen vectors name. */
+  epoch: string;
+  policy: { refreshTtlSeconds: number; authCodeTtlSeconds: number; jwksPropagationSeconds: number };
+  logs?: string[];
+}
+
+export interface ModelFixture extends HostFixtureV1 {
+  readonly v: 1;
+  /** The model subject currently open, for a test that wants the internals. */
+  readonly kek: ModelKek;
+  dispose(): Promise<void>;
+}
+
+/** A clock that starts at the frozen epoch and only moves when the suite says so. */
+function testClock(epoch: string): TestClockPort {
+  let offset = 0;
+  const base = new Date(epoch).getTime();
+  return {
+    now: () => new Date(base + offset),
+    advance(ms: number): void {
+      if (!Number.isFinite(ms) || ms < 0) return;
+      offset += ms;
+    },
+  };
+}
+
+export async function modelFixture(options: ModelFixtureOptions): Promise<ModelFixture> {
+  const logs = options.logs ?? [];
+  const pool = new Pool({ connectionString: options.connectionString, max: 8 });
+  const adminPool = new Pool({ connectionString: options.connectionString, max: 4 });
+  const instrumented = instrumentSql(pool);
+  const adminSql: SqlPort = adminPool;
+  const clock = testClock(options.epoch);
+  const kek = modelKek();
+  const open: ModelSubject[] = [];
+
+  await createHostSchema(adminSql);
+
+  const providerOf = (value: KekProviderOrVariant | undefined): InstrumentedKekProviderV1 | null => {
+    if (value === undefined) return kek.provider;
+    if (typeof value === "string") return kek.variant(value as KekVariant);
+    return value;
+  };
+
+  const boot = async (opts: {
+    schema: string;
+    kek?: KekProviderOrVariant;
+  }): Promise<Result<OAuthStoresSubjectV1, "kek_unavailable" | "kek_refused" | "schema_ahead">> => {
+    const provider = providerOf(opts.kek);
+    if (provider === null) return { ok: false, error: { v: 1, code: "kek_unavailable" } };
+    try {
+      // A boot reads the version marker first: a database ahead of the library is refused, not
+      // used, and that refusal is what `c9.downgrade` observes.
+      const ahead = await adminSql.query(`SELECT version FROM "${opts.schema}".l03_version LIMIT 1`);
+      const version = Number(ahead.rows[0]?.version ?? 0);
+      if (version > MIGRATION_HEAD_VERSION) return { ok: false, error: { v: 1, code: "schema_ahead" } };
+      await provider.activeKeyRef();
+    } catch {
+      return { ok: false, error: { v: 1, code: "kek_unavailable" } };
+    }
+    const subject = modelSubject({
+      sql: instrumented,
+      schema: opts.schema,
+      kek: provider,
+      now: clock.now,
+      policy: options.policy,
+      logs,
+    });
+    open.push(subject);
+    return { ok: true, value: subject };
+  };
+
+  const withAdmin = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (error) {
+      logs.push("model.fixture: " + String((error as { code?: unknown }).code ?? "error"));
+      throw error;
+    }
+  };
+
+  const recover = async (opts: { schema: string }): Promise<Result<RecoveredKeys, "kek_unavailable" | "envelope_invalid">> => {
+    for (const subject of open.splice(0, open.length)) await subject.close();
+    return withAdmin(async () => {
+      try {
+        await kek.provider.activeKeyRef();
+      } catch {
+        return { ok: false as const, error: { v: 1 as const, code: "kek_unavailable" as const } };
+      }
+      const rows = await adminSql.query(
+        `SELECT kid, alg, public_jwk, wrapped_key, wrapped_dek, aad, kek_provider, kek_id, kek_version
+           FROM "${opts.schema}".l03_signing_keys ORDER BY kid`,
+      );
+      const recovered: RecoveredKeys = [];
+      for (const row of rows.rows) {
+        try {
+          const aad = envelopeAad(String(row.kid), String(row.alg), row.public_jwk as Record<string, string>);
+          await kek.provider.unwrap(
+            { providerId: String(row.kek_provider), keyId: String(row.kek_id), version: String(row.kek_version) },
+            new Uint8Array(row.wrapped_dek as Buffer),
+            aad,
+          );
+          recovered.push({
+            kid: String(row.kid),
+            privateKeyPkcs8: new Uint8Array(row.wrapped_key as Buffer),
+          });
+        } catch {
+          return { ok: false as const, error: { v: 1 as const, code: "envelope_invalid" as const } };
+        }
+      }
+      return { ok: true as const, value: recovered };
+    });
+  };
+
+  const membership = modelMembership({
+    invalidate: (tx, key) => invalidateThrough(open.at(-1) ?? null, tx, key),
+    withTransaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      const subject = open.at(-1);
+      if (subject === undefined) throw new Error("membership: no subject open");
+      return subject.withTransaction(fn);
+    },
+    query: async (text, values) => (await adminSql.query(text, values)).rows,
+  });
+
+  return {
+    v: 1,
+    host: { id: "l03-model", repo: "rhanka/sentbase", sha: process.env.L03_SHA ?? "0".repeat(40), dirty: false },
+    packages: {
+      lockfilePath: options.lockfilePath,
+      lockfileFormat: "npm-package-lock",
+      library: "@sentropic/l0-3-oauth-stores",
+      suite: "@sentropic/sentbase-oauth-contract",
+      driver: "pg",
+    },
+    provenance: {
+      licenceVerdictRef: "l0-2:model",
+      upstream: [],
+      routesUnavailableReason: "model: no HTTP issuer is mounted",
+    },
+    sql: instrumented,
+    adminSql,
+    schemaPrefix: "l03model",
+    schemas: {
+      async create(name: string): Promise<void> {
+        await adminSql.query(`CREATE SCHEMA IF NOT EXISTS "${name}"`);
+      },
+      async drop(name: string): Promise<void> {
+        await adminSql.query(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
+      },
+    },
+    hostSchemas: ["l03_host"],
+    clock,
+    kek,
+    world: modelWorld(adminSql),
+    membership,
+    policy: {
+      accessTokenTtlSeconds: 900,
+      refreshTtlSeconds: options.policy.refreshTtlSeconds,
+      authCodeTtlSeconds: options.policy.authCodeTtlSeconds,
+      jwksPropagationSeconds: options.policy.jwksPropagationSeconds,
+      verificationSkewSeconds: 0,
+    },
+    boot,
+    async migrate(opts: { schema: string }) {
+      return migrate(pool, opts.schema);
+    },
+    manifest(opts: { schema: string }): SchemaManifestV1 {
+      return schemaManifest(opts.schema);
+    },
+    recover,
+    logs: {
+      drain(): string[] {
+        return logs.splice(0, logs.length);
+      },
+    },
+    routes: undefined as HostRoutes | undefined,
+    dispose: async (): Promise<void> => {
+      for (const subject of open.splice(0, open.length)) await subject.close().catch(() => undefined);
+      await dropHostSchema(adminSql).catch(() => undefined);
+      await pool.end().catch(() => undefined);
+      await adminPool.end().catch(() => undefined);
+    },
+  };
+}
+
+const MIGRATION_HEAD_VERSION = 4;
+
+async function invalidateThrough(
+  subject: ModelSubject | null,
+  tx: Tx,
+  key: { principalId: string; tenantId: string; workspaceId?: string },
+): Promise<{ revokedFamilies: number }> {
+  if (subject === null) return { revokedFamilies: 0 };
+  return subject.membership.invalidate(tx, key);
+}
+
+/** Exposed so a test can assert the migration head without importing the model schema. */
+export const MODEL_MIGRATION_HEAD = MIGRATION_HEAD_VERSION;
+
+export { readMembership, modelSubject };
+export type { GrantV1, ModelSubject };

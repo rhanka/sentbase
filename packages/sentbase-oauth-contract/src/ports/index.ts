@@ -50,5 +50,6 @@ export type {
   HostProvenanceV1,
   HostRoutes,
   HostSchemas,
+  KekProviderOrVariant,
   RecoveredKeys,
 } from "./host.js";
