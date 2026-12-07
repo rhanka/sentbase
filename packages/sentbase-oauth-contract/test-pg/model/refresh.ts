@@ -145,9 +145,8 @@ export function modelRefresh(options: RefreshStoreOptions): RefreshStore {
       )) as unknown as Array<{ consumed_at: Date | null }>;
       const consumedAt = consumed[0]?.consumed_at ?? null;
       if (consumedAt !== null) {
-        // Under `refuse-only`, a concurrent racer that observed the leaf live before losing the
-        // lock is only refused; presenting an already-spent leaf still revokes the family.
-        if (options.c2RaceLoserPolicy === "refuse-only" && leaf.consumed_at === null) {
+        // Under `refuse-only`, a spent-leaf presentation is refused without revoking the family.
+        if (options.c2RaceLoserPolicy === "refuse-only") {
           return refuse("invalid_grant");
         }
         await client.query(`UPDATE "${FAMILIES}" SET status = 'revoked' WHERE family_id = $1`, [family.family_id]);
