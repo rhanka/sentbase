@@ -4,6 +4,8 @@ import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { SUITE_NAME, SUITE_VERSION } from "../src/conformance/run.js";
+import * as ports from "../src/ports/index.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const src = join(root, "src");
@@ -58,6 +60,9 @@ describe("package boundary", () => {
     expect(pkg.optionalDependencies).toBeUndefined();
     expect(pkg.files).toEqual(["dist", "fixtures"]);
     expect(pkg.version).toMatch(/^0\.1\.0-pre\.\d+$/);
+    expect(SUITE_VERSION).toBe(pkg.version);
+    expect(SUITE_NAME).toBe(pkg.name);
+    expect(Object.keys(ports)).toEqual([]);
   });
 
   it("declares the @sentropic/source pattern and packs through pack.mjs", () => {
