@@ -406,6 +406,85 @@ describe("live archive once / archive run", () => {
     expect(res.heartbeat?.degradedTargets).toEqual(["second"]);
   });
 
+  it("returns exit 1 with a JSON error line instead of rejecting on a wrong-size segment (P2-6)", async () => {
+    const config = makeConfig();
+    const h = makeHarness();
+    h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE - 1, 0x11));
+    const transport = new ExecTransport({
+      execFile: h.execFile,
+      execFileBytes: h.execFileBytes,
+      spawn: h.spawn,
+      source: config.source,
+    });
+    const res = await runArchive({
+      config,
+      once: true,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.error).toMatch(/bytes/i);
+    expect(res.lines.some((line) => (JSON.parse(line) as { event?: string }).event === "error")).toBe(true);
+    expect(h.spool.has("000000010000000000000001")).toBe(true);
+  });
+
+  it("returns exit 1 with a JSON error line when the spool listing fails because the source is gone (S4, P2-6)", async () => {
+    const config = makeConfig();
+    const h = makeHarness();
+    h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x11));
+    const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
+      if (file === "docker") {
+        const sep = args.indexOf("--");
+        const cmd = args.slice(sep + 2);
+        if (cmd[0] === "ls") {
+          return {
+            stdout: "",
+            stderr: "Error response from daemon: No such container: pg-primary",
+            code: 128,
+          };
+        }
+      }
+      return h.execFile(file, args, options);
+    };
+    const transport = new ExecTransport({
+      execFile: failingExecFile,
+      execFileBytes: h.execFileBytes,
+      spawn: h.spawn,
+      source: config.source,
+    });
+    const res = await runArchive({
+      config,
+      once: true,
+      transport,
+      makeS3: (target, role, prefix) =>
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.error).toMatch(/source container lost.*128/i);
+    expect(res.lines.some((line) => (JSON.parse(line) as { event?: string }).event === "error")).toBe(true);
+  });
+
+  it("returns exit 1 with a JSON error line when the advisory lock session drops (P2-6)", async () => {
+    const config = makeConfig();
+    const h = makeHarness({ dropLockAfterAcquire: true });
+    h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x11));
+    const transport = new ExecTransport({
+      execFile: h.execFile,
+      execFileBytes: h.execFileBytes,
+      spawn: h.spawn,
+      source: config.source,
+    });
+    const res = await runArchive({
+      config,
+      once: true,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.error).toMatch(/advisory lock session/i);
+    expect(res.lines.some((line) => (JSON.parse(line) as { event?: string }).event === "error")).toBe(true);
+  });
+
   it("allows planReplicate to overwrite status/archiver.json while refusing conflicts on archive objects", () => {
     const plan = planReplicate({
       prefix: "acme/prod/v1/",

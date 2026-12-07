@@ -96,7 +96,8 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
   - [x] P1-5 runbook activation order: archiver before the first backup (`RUNBOOK.md`).
   - [x] P1-6 confirmed `pg_ctl -m fast -t <budget> stop` before any receipt or datadir reuse (`restore-live.ts`, `restore-live.test.ts`).
   - [x] P1-7 `postgres.log` truncated before every `startPg` (`restore-live.ts`, `restore-live.test.ts`).
-  - [ ] P2-1..P2-10 deferred (doc/lab follow-ups needing a lab re-run; see FIX-PR56 report).
+  - [x] P2-6 runner failures end with the documented exit code and a JSON error line, releasing lock/child processes with no unhandled rejection; background archiver result recorded in prove (archive-run.ts, backup-run.ts, prove.ts; FIX-PR56-report S4 follow-up).
+  - [ ] P2-1..P2-5, P2-7..P2-10 deferred (doc/lab follow-ups needing a lab re-run; see FIX-PR56 report).
 - [x] **Lot N — Final validation**
   - [x] `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. Evidence: all PASS on 2026-12-07 (vitest 66 files / 1179 tests, attribution 11 commits).
   - [x] Confirm `make lab-recovery-down` ran and free disk ≥ 50 GB. Evidence: down rc=0 after prove and drill; 89 GB free.
