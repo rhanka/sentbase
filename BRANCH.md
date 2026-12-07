@@ -86,6 +86,17 @@ end-to-end, implement the disposable local Docker lab (`lab-recovery-up`, scenar
 - [x] **Lot 6 — Live lab proof, timed drill, and docs**
   - [x] Run `make lab-recovery-pin`, `make lab-recovery-up`, `make lab-recovery-prove`, `make lab-recovery-drill SIZE_GB=1`, fix any failures, and run `make lab-recovery-down`. Evidence: `R1-summary.json` lists all 14 scenarios (S1–S9, S11–S15) passed with none failed; `R2-drill.json` verdict pass at `SIZE_GB=1` (phase 141821 ms vs 120 min RTO).
   - [x] Record observed assumptions U1–U5 in `docs/recovery/ASSUMPTIONS.md` and update `docs/recovery/RUNBOOK.md` for stage B. Evidence: `ASSUMPTIONS.md` has a lab-verified U1–U5 section citing scenario ids and receipt fields (U6–U8 plus session-token/versioning remainders stay unverified); `RUNBOOK.md` documents the wired stage-B commands, lab targets, receipt paths, and the 1 GB drill timings.
+- [x] **Lot 7 — Cross review fixes (REVIEW-MUSE-PR56, design DESIGN-LOT-1.0.r2)**
+  - [x] P0-1 gap-truncated restore receipted as `earlier` with the requested target and the missing segment (`receipt.ts`, `restore-live.ts`, `restore-live.test.ts`, `prove.ts` S2).
+  - [x] P0-2 replay budget from the profile RTO with `--replay-timeout-minutes`, `pg_ctl -t`, unknown-state probe and no orphan postmaster (`restore-live.ts`, `cli.ts`, `commands.ts`, `restore-live.test.ts`, `commands.test.ts`, `cli.test.ts`).
+  - [x] P1-1 contiguity only through the window end for instant targets (`restore-live.ts`, `restore-live.test.ts`, `prove.ts` S2 variant).
+  - [x] P1-2 backup overwrite guards: id-prefix `ls` with regeneration, per-part and per-record `decideUpload` (`backup-run.ts`, `backup-run.test.ts`).
+  - [x] P1-3 sbenc1 without a usable public key refused with exit 3 before lock/upload (`archive-run.ts`, `backup-run.ts`, `commands.ts` init).
+  - [x] P1-4 per-phase rates from moved bytes, drill receipt from the receipt, ciphertext link rate (`receipt.ts`, `restore-live.ts`, `drill.ts`, `RUNBOOK.md`, `receipt.test.ts`, `drill.test.ts`).
+  - [x] P1-5 runbook activation order: archiver before the first backup (`RUNBOOK.md`).
+  - [x] P1-6 confirmed `pg_ctl -m fast -t <budget> stop` before any receipt or datadir reuse (`restore-live.ts`, `restore-live.test.ts`).
+  - [x] P1-7 `postgres.log` truncated before every `startPg` (`restore-live.ts`, `restore-live.test.ts`).
+  - [ ] P2-1..P2-10 deferred (doc/lab follow-ups needing a lab re-run; see FIX-PR56 report).
 - [x] **Lot N — Final validation**
   - [x] `make lint`, `make test`, `make vitest`, `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. Evidence: all PASS on 2026-12-07 (vitest 66 files / 1179 tests, attribution 11 commits).
   - [x] Confirm `make lab-recovery-down` ran and free disk ≥ 50 GB. Evidence: down rc=0 after prove and drill; 89 GB free.
