@@ -7,6 +7,8 @@ import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { modelFixture, type ModelFixtureOptions } from "./host.js";
 import { runOAuthStoreConformanceV1, type StepId } from "../src/conformance/index.js";
+import { runWithFixtures } from "../src/conformance/run.js";
+import { loadFixtures } from "../src/conformance/support/fixtures.js";
 import type { ReceiptV1 } from "../src/receipt/index.js";
 
 const PG_URL = process.env.L03_PG_URL ?? "postgres://l03:l03@127.0.0.1:55432/l03";
@@ -98,5 +100,35 @@ describe("model variants for review findings", () => {
     const atRest = c5.checks.find((c) => c.id === "c5.at-rest");
     expect(atRest?.result).toBe("fail");
     expect(atRest?.code).toBe("secret-found");
+  }, 180_000);
+
+  it("P1-3: passes c2.race cleanly when fixture policy copy is refuse-only", async () => {
+    const baseFixtures = loadFixtures();
+    const refuseOnlyFixtures = {
+      ...baseFixtures,
+      policy: { ...baseFixtures.policy, c2RaceLoserPolicy: "refuse-only" as const },
+    };
+    const fixture = await modelFixture({
+      connectionString: PG_URL,
+      lockfilePath: new URL("../../../package-lock.json", import.meta.url).pathname,
+      suiteVersion: "0.1.0-pre.1",
+      epoch: vectors.epoch,
+      policy: { refreshTtlSeconds: 604800, authCodeTtlSeconds: 60, jwksPropagationSeconds: 30 },
+      c2RaceLoserPolicy: "refuse-only",
+    });
+    let receipt: ReceiptV1 | null = null;
+    try {
+      receipt = await runWithFixtures(fixture, refuseOnlyFixtures, { only: ["C2"] });
+      const c2 = receipt.cases.find((c) => c.id === "C2")!;
+      expect(c2.checks.filter((c) => c.result !== "pass")).toEqual([]);
+      expect(c2.result).toBe("pass");
+    } finally {
+      if (receipt) {
+        for (const schema of receipt.schema.names) {
+          await fixture.schemas.drop(schema).catch(() => undefined);
+        }
+      }
+      await fixture.dispose();
+    }
   }, 180_000);
 });

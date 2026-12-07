@@ -32,6 +32,8 @@ export interface ModelSubjectOptions {
     accessTokenTtlSeconds: number;
     verificationSkewSeconds: number;
   };
+  /** Concurrent race loser handling (default: `revoke-family`). */
+  c2RaceLoserPolicy?: "revoke-family" | "refuse-only";
   /** Whether the wired KEK harness still serves a version; omitted for a KEK that never refuses. */
   kekAvailable?: (ref: { providerId: string; keyId: string; version: string }) => Promise<boolean>;
   logs?: string[];
@@ -79,6 +81,7 @@ export function modelSubject(options: ModelSubjectOptions): ModelSubject {
     query,
     now,
     refreshTtlSeconds: options.policy.refreshTtlSeconds,
+    ...(options.c2RaceLoserPolicy === undefined ? {} : { c2RaceLoserPolicy: options.c2RaceLoserPolicy }),
     readConsent: (tx, key) => consent.read(tx, { clientId: key.clientId, principalId: key.principalId, tenantId: key.tenantId }),
     readMembership: (tx, key) => membership.readCurrent(tx, key),
   });

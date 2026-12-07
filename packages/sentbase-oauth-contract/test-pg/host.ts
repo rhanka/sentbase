@@ -62,6 +62,8 @@ export interface ModelFixtureOptions {
   logs?: string[];
   /** Mount the in-process model token function (default: true). */
   mountRoutes?: boolean;
+  /** Concurrent race loser handling for the model refresh store (default: `revoke-family`). */
+  c2RaceLoserPolicy?: "revoke-family" | "refuse-only";
   /**
    * The kill matrix's seam (§8): a mutant decorates every subject this fixture boots, so a
    * deliberately wrong library can be run through the real suite. Omitted by every other caller,
@@ -155,6 +157,7 @@ export async function modelFixture(options: ModelFixtureOptions): Promise<ModelF
         accessTokenTtlSeconds: ACCESS_TOKEN_TTL_SECONDS,
         verificationSkewSeconds: VERIFICATION_SKEW_SECONDS,
       },
+      ...(options.c2RaceLoserPolicy === undefined ? {} : { c2RaceLoserPolicy: options.c2RaceLoserPolicy }),
       kekAvailable: async (ref) => kek.serves(ref),
       logs,
     });
