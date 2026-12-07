@@ -138,11 +138,75 @@ function seedArchive(keys: { publicKey: string }) {
   return { bucket, record, tarRaw };
 }
 
+function seedGapArchive(keys: { publicKey: string }) {
+  const prefix = "acme/prod/v1/";
+  const backupId = "20261207T100000Z-1a2b";
+  const partKey = `${prefix}base/${backupId}/part-00000.zst.sbenc`;
+  const tarRaw = Buffer.from("synthetic-tar-bytes");
+  const partSealed = encrypt({
+    plaintext: zstdCompressSync(tarRaw),
+    objectKey: partKey,
+    publicKey: keys.publicKey,
+  });
+  const record: BaseBackupRecord = {
+    backupId,
+    systemIdentifier: "7411",
+    timeline: 1,
+    walSegmentSize: SEG_SIZE,
+    startLsn: "0/100028",
+    stopLsn: "0/100100",
+    startSeg: "1",
+    stopSeg: "1",
+    startTime: "2026-12-07T10:00:00Z",
+    stopTime: "2026-12-07T10:01:00Z",
+    uncompressedBytes: tarRaw.length,
+    parts: [
+      {
+        name: "part-00000.zst.sbenc",
+        plaintextBytes: tarRaw.length,
+        ciphertextBytes: partSealed.length,
+        sha256: sha256(partSealed),
+      },
+    ],
+    kid: kidOf(keys.publicKey),
+    toolVersion: "0.1.0",
+  };
+  const recBytes = serializeRecord(record);
+  const sealedRecKey = `${prefix}base/${backupId}/backup.json.sbenc`;
+  const sealedRec = encrypt({
+    plaintext: zstdCompressSync(recBytes),
+    objectKey: sealedRecKey,
+    publicKey: keys.publicKey,
+  });
+
+  const bucket = new Map<string, { body: Buffer; lastModified: string }>([
+    [`${prefix}fence/7411-00000001`, { body: Buffer.from("ok"), lastModified: "2026-12-07T09:00:00Z" }],
+    [`${prefix}base/${backupId}/backup.json`, { body: recBytes, lastModified: "2026-12-07T10:01:00Z" }],
+    [sealedRecKey, { body: sealedRec, lastModified: "2026-12-07T10:01:01Z" }],
+    [partKey, { body: partSealed, lastModified: "2026-12-07T10:00:30Z" }],
+  ]);
+  for (const [seg, ts] of [
+    ["000000010000000000000001", "2026-12-07T10:01:00Z"],
+    ["000000010000000000000002", "2026-12-07T10:05:00Z"],
+    ["000000010000000000000004", "2026-12-07T10:20:00Z"],
+  ] as const) {
+    const key = `${prefix}wal/00000001/${seg}.zst.sbenc`;
+    const sealed = encrypt({
+      plaintext: zstdCompressSync(Buffer.alloc(SEG_SIZE, 0x33)),
+      objectKey: key,
+      publicKey: keys.publicKey,
+    });
+    bucket.set(key, { body: sealed, lastModified: ts });
+  }
+  return { bucket, record, tarRaw };
+}
+
 function makeTargetHarness(
   bucket: Map<string, { body: Buffer; lastModified: string }>,
   opts: {
     shortOfTargetFirst?: boolean;
     shortOfTargetAlways?: boolean;
+    dieDuringReplayFirst?: boolean;
     pgdataEntries?: string[];
   } = {},
 ) {
@@ -151,6 +215,7 @@ function makeTargetHarness(
   let pgCtlStarts = 0;
   let resumed = false;
   let pgRunning = false;
+  let crashed = false;
   let logText = "";
   let s3Calls: { env: NodeJS.ProcessEnv; sub: string }[] = [];
 
@@ -217,7 +282,15 @@ function makeTargetHarness(
             logText = "FATAL:  recovery ended before configured recovery target was reached\n";
             return { stdout: "", stderr: "pg_ctl: could not start server", code: 1 };
           }
+          if (hasTarget && opts.dieDuringReplayFirst && pgCtlStarts === 1) {
+            crashed = true;
+            pgRunning = false;
+            logText =
+              "FATAL:  recovery ended before configured recovery target was reached\nLOG:  database system is shut down\n";
+            return { stdout: "server started\n", stderr: "", code: 0 };
+          }
           pgRunning = true;
+          crashed = false;
           logText = "LOG:  last completed transaction was at log time 2026-12-07 10:04:00.000000+00\n";
           return { stdout: "server started\n", stderr: "", code: 0 };
         }
@@ -227,6 +300,9 @@ function makeTargetHarness(
         }
       }
       if (cmd[0] === "psql") {
+        if (crashed) {
+          return { stdout: "", stderr: "psql: connection refused", code: 1 };
+        }
         const sql = cmd[cmd.indexOf("-c") + 1]!;
         if (sql.includes("pg_get_wal_replay_pause_state")) {
           return { stdout: resumed ? "not paused\n" : "paused\n", stderr: "", code: 0 };
@@ -443,5 +519,176 @@ describe("live restore end-to-end", () => {
     expect(h.pgCtlStarts).toBe(2);
     const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
     expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("detects a server stop during pause polling and routes to end-of-wal (S2 crash after pg_ctl -w start)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket, { dieDuringReplayFirst: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      replayTimeoutMs: 5_000,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.receipt!.targetReached).toBe("end-of-wal");
+    expect(h.pgCtlStarts).toBe(2);
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("fails with the explicit end-of-wal message when the server stops during replay without cover (no --allow-earlier)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    bucket.delete("acme/prod/v1/status/archiver.json");
+    const h = makeTargetHarness(bucket, { dieDuringReplayFirst: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      replayTimeoutMs: 5_000,
+      synthetic: true,
+    });
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toContain("pass --allow-earlier");
+    expect(res.logTail).toContain("recovery ended before configured recovery target was reached");
+    expect(res.error).not.toContain("did not pause");
+  });
+
+  it("starts directly without target settings when the chain is truncated at a gap under --allow-earlier (S2)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedGapArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z",
+      allowEarlier: true,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(h.pgCtlStarts).toBe(1);
+    expect(res.receipt!.targetReached).toBe("latest");
+    expect(res.receipt!.targetTime).toBe("latest");
+    const checked = checkReceipt(res.receipt!, { rtoMinutes: rtoMinutes(config.profile) });
+    expect(checked).toEqual({ pass: true, findings: [] });
+  });
+
+  it("refuses before replay naming the missing segment when the chain has a gap without --allow-earlier (S2)", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedGapArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:25:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toContain("000000010000000000000003");
+    expect(h.pgCtlStarts).toBe(0);
   });
 });

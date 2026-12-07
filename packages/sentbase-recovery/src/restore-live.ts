@@ -173,6 +173,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   let walBytesDownloaded = 0;
   let widenedRetry = false;
   let preflightResult: { required: number; free: number; ok: boolean } | undefined;
+  let truncatedAtGap = false;
 
   // --- Phase 1: resolve ---
   const tResolve = performance.now();
@@ -312,6 +313,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         const parsed = parseSegment(seg.name, record.walSegmentSize)!;
         return parsed.index <= lastContig;
       });
+      truncatedAtGap = true;
     } else {
       if (chain.lastSegment === null || chain.lastSegment < stopSeg) {
         return fail(`base ${record.backupId} has incomplete WAL coverage through stopSeg ${stopSeg}`);
@@ -567,10 +569,92 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
 
   try {
     existingAutoConf = (await targetTransport.readPgdataFile("postgresql.auto.conf")) ?? "";
-    await writeRecoveryConfig(isLatest ? null : targetTime);
+    let directToEnd = false;
+    if (!isLatest && allowEarlier && truncatedAtGap) {
+      const newestAt =
+        availableSegments
+          .map((s) => s.lastModified)
+          .filter(Boolean)
+          .sort()
+          .pop() ?? null;
+      const targetMs = Date.parse(targetTime);
+      const newestMs = newestAt !== null ? Date.parse(newestAt) : Number.NaN;
+      if (newestAt !== null && !Number.isNaN(targetMs) && !Number.isNaN(newestMs) && targetMs > newestMs) {
+        directToEnd = true;
+      }
+    }
+    await writeRecoveryConfig(isLatest || directToEnd ? null : targetTime);
 
     const tReplay = performance.now();
-    if (isLatest) {
+    const restartAtEndOfWal = async (logTail: string): Promise<RestoreLiveResult | null> => {
+      const newestSegmentAt =
+        availableSegments
+          .map((s) => s.lastModified)
+          .filter(Boolean)
+          .sort()
+          .pop() ?? null;
+      const passes = endOfWalPasses({
+        targetTime,
+        newestSegmentAt,
+        heartbeat,
+        timeline: record.timeline,
+      });
+      if (!passes && !allowEarlier) {
+        return fail(
+          `recovery ended before target ${targetTime} and archive does not demonstrably extend to ${targetTime} (pass --allow-earlier to restore to end of WAL)`,
+          { logTail },
+        );
+      }
+      await writeRecoveryConfig(null);
+      const retryStart = await startPg();
+      if (retryStart.code !== 0) {
+        const retryLog = await targetTransport.readLogTail();
+        return fail(`end-of-wal replay start failed (${retryStart.code}): ${retryStart.stderr.trim()}`, {
+          logTail: retryLog,
+        });
+      }
+      pgStarted = true;
+      await waitUntilPromoted();
+      timings.replay = Math.round(performance.now() - tReplay);
+      const tProm = performance.now();
+      replayTimestamp = await readReplayTimestamp();
+      timings.promote = Math.round(performance.now() - tProm);
+      targetReached = "end-of-wal";
+      if (passes) {
+        endOfWalEvidence = {
+          baseTimeline: record.timeline,
+          newestSegmentAt,
+          heartbeat: heartbeat
+            ? {
+                checkedAt: heartbeat.checkedAt,
+                timeline: heartbeat.timeline,
+                unarchivedBytes: heartbeat.unarchivedBytes,
+                spoolDepth: heartbeat.spoolDepth,
+              }
+            : null,
+        };
+      }
+      return null;
+    };
+    const widenOnce = async (unstaged: string[], logTail: string): Promise<RestoreLiveResult | null> => {
+      const dfRetry = await targetTransport.run(["df", "-Pk", targetConfig.pgdata]);
+      const freeRetry = dfRetry.code === 0 ? parseDfAvailableBytes(dfRetry.stdout) : 0;
+      const retryPreflight = await diskPreflight({
+        record,
+        stagedSegments: availableSegments.length,
+        freeBytes: freeRetry,
+      });
+      if (!retryPreflight.ok) {
+        return fail(
+          `insufficient disk space for widen-and-retry: required ${retryPreflight.required}, free ${retryPreflight.free}`,
+          { diskPreflight: retryPreflight, logTail },
+        );
+      }
+      await stageSegmentNames(unstaged);
+      widenedRetry = true;
+      return null;
+    };
+    if (isLatest || directToEnd) {
       const startRes = await startPg();
       if (startRes.code !== 0) {
         const logTail = await targetTransport.readLogTail();
@@ -583,15 +667,47 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       replayTimestamp = await readReplayTimestamp();
       timings.promote = Math.round(performance.now() - tProm);
       targetReached = "latest";
+      if (directToEnd) {
+        const newestSegmentAt =
+          availableSegments
+            .map((s) => s.lastModified)
+            .filter(Boolean)
+            .sort()
+            .pop() ?? null;
+        const passes = endOfWalPasses({
+          targetTime,
+          newestSegmentAt,
+          heartbeat,
+          timeline: record.timeline,
+        });
+        targetReached = "end-of-wal";
+        if (passes) {
+          endOfWalEvidence = {
+            baseTimeline: record.timeline,
+            newestSegmentAt,
+            heartbeat: heartbeat
+              ? {
+                  checkedAt: heartbeat.checkedAt,
+                  timeline: heartbeat.timeline,
+                  unarchivedBytes: heartbeat.unarchivedBytes,
+                  spoolDepth: heartbeat.spoolDepth,
+                }
+              : null,
+          };
+        }
+      }
     } else {
       let alreadyWidened = false;
       while (true) {
         const startRes = await startPg();
         if (startRes.code === 0) {
           pgStarted = true;
-          // Wait until paused at target (or promoted).
+          // Wait until paused at target (or promoted). Detect a server stop during recovery
+          // without waiting for the full deadline: pg_ctl -w start returns once read-only
+          // connections are ready, but recovery can still fail afterwards (S2 WAL gap).
           const deadline = Date.now() + replayTimeoutMs;
           let paused = false;
+          let stoppedLogTail: string | null = null;
           while (Date.now() < deadline) {
             const state = await targetTransport.run(
               commandArgv.psql(config.source.role, "SELECT pg_get_wal_replay_pause_state()"),
@@ -604,7 +720,39 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
               commandArgv.psql(config.source.role, "SELECT pg_is_in_recovery()"),
             );
             if (inRec.code === 0 && inRec.stdout.trim() === "f") break;
+            if (state.code !== 0 && inRec.code !== 0) {
+              const probeTail = await targetTransport.readLogTail();
+              if (probeTail && /fatal|shut|postmaster|recovery ended/i.test(probeTail)) {
+                stoppedLogTail = probeTail;
+                break;
+              }
+            }
             await sleep(pollIntervalMs);
+          }
+          if (!paused && stoppedLogTail !== null) {
+            const unstagedProbe = availableSegments.map((s) => s.name).filter((n) => !stagedSet.has(n));
+            const probeOutcome = classifyReplayOutcome({
+              paused: false,
+              fatal: stoppedLogTail,
+              stagedThroughTarget: unstagedProbe.length === 0,
+              hasNewerSegments: unstagedProbe.length > 0,
+              alreadyWidened,
+            });
+            if (probeOutcome.action === "refuse") {
+              await stopPg();
+              return fail(`replay stopped: ${probeOutcome.reason}`, { logTail: stoppedLogTail });
+            }
+            if (probeOutcome.action === "widen-and-retry") {
+              await stopPg();
+              const widenFail = await widenOnce(unstagedProbe, stoppedLogTail);
+              if (widenFail) return widenFail;
+              alreadyWidened = true;
+              continue;
+            }
+            await stopPg();
+            const endFail = await restartAtEndOfWal(stoppedLogTail);
+            if (endFail) return endFail;
+            break;
           }
           if (!paused) {
             const logTail = await targetTransport.readLogTail();
@@ -645,77 +793,15 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         }
 
         if (outcome.action === "widen-and-retry") {
-          // Re-check disk space for the full WAL chain, stage remaining segments, retry once (S3).
-          const dfRetry = await targetTransport.run(["df", "-Pk", targetConfig.pgdata]);
-          const freeRetry = dfRetry.code === 0 ? parseDfAvailableBytes(dfRetry.stdout) : 0;
-          const retryPreflight = await diskPreflight({
-            record,
-            stagedSegments: availableSegments.length,
-            freeBytes: freeRetry,
-          });
-          if (!retryPreflight.ok) {
-            return fail(
-              `insufficient disk space for widen-and-retry: required ${retryPreflight.required}, free ${retryPreflight.free}`,
-              { diskPreflight: retryPreflight, logTail },
-            );
-          }
-          await stageSegmentNames(unstaged);
+          const widenFail = await widenOnce(unstaged, logTail);
+          if (widenFail) return widenFail;
           alreadyWidened = true;
-          widenedRetry = true;
           continue;
         }
 
-        // outcome.action === "end-of-wal": verify archive demonstrably extends to T, or allowEarlier.
-        const newestSegmentAt =
-          availableSegments
-            .map((s) => s.lastModified)
-            .filter(Boolean)
-            .sort()
-            .pop() ?? null;
-        const passes = endOfWalPasses({
-          targetTime,
-          newestSegmentAt,
-          heartbeat,
-          timeline: record.timeline,
-        });
-        if (!passes && !allowEarlier) {
-          return fail(
-            `recovery ended before target ${targetTime} and archive does not demonstrably extend to ${targetTime} (pass --allow-earlier to restore to end of WAL)`,
-            { logTail },
-          );
-        }
-
-        // Restart without target settings so PostgreSQL replays to the end of WAL and promotes (S11 / S2).
-        await writeRecoveryConfig(null);
-        const retryStart = await startPg();
-        if (retryStart.code !== 0) {
-          const retryLog = await targetTransport.readLogTail();
-          return fail(`end-of-wal replay start failed (${retryStart.code}): ${retryStart.stderr.trim()}`, {
-            logTail: retryLog,
-          });
-        }
-        pgStarted = true;
-        await waitUntilPromoted();
-        timings.replay = Math.round(performance.now() - tReplay);
-
-        const tProm = performance.now();
-        replayTimestamp = await readReplayTimestamp();
-        timings.promote = Math.round(performance.now() - tProm);
-        targetReached = "end-of-wal";
-        if (passes) {
-          endOfWalEvidence = {
-            baseTimeline: record.timeline,
-            newestSegmentAt,
-            heartbeat: heartbeat
-              ? {
-                  checkedAt: heartbeat.checkedAt,
-                  timeline: heartbeat.timeline,
-                  unarchivedBytes: heartbeat.unarchivedBytes,
-                  spoolDepth: heartbeat.spoolDepth,
-                }
-              : null,
-          };
-        }
+        // outcome.action === "end-of-wal": restart without target settings (S11 / S2).
+        const endFail = await restartAtEndOfWal(logTail);
+        if (endFail) return endFail;
         break;
       }
     }
