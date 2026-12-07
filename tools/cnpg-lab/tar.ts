@@ -75,8 +75,10 @@ export interface TarVisitorResult {
   skip?: boolean;
   /** First 128 bytes of a regular file. */
   head?: boolean;
-  /** Full content of a regular file, capped at 1 MiB. */
+  /** Full content of a regular file, capped at `maxBufferBytes` (default 1 MiB, max 32 MiB). */
   buffer?: boolean;
+  /** Optional per-entry buffer cap in bytes (clamped to MAX_DATABASE = 32 MiB). */
+  maxBufferBytes?: number;
   /** Streamed sha256 of a regular file. */
   hash?: boolean;
 }
@@ -86,8 +88,22 @@ export interface TarOptions {
   limits?: { maxEntryBytes?: number; maxArchiveBytes?: number };
 }
 
-const MAX_BUFFER = 1024 * 1024;
-const MAX_DATABASE = 32 * 1024 * 1024;
+/** Thrown when an archive, metadata record, database or buffered entry exceeds its byte cap. */
+export class TarLimitError extends Error {
+  readonly path: string;
+  readonly size: number;
+  readonly limit: number;
+  constructor(message: string, path: string, size: number, limit: number) {
+    super(message);
+    this.name = "TarLimitError";
+    this.path = path;
+    this.size = size;
+    this.limit = limit;
+  }
+}
+
+export const MAX_BUFFER = 1024 * 1024;
+export const MAX_DATABASE = 32 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 2 * 1024 ** 3;
 const MAX_ARCHIVE_BYTES = 8 * 1024 ** 3;
 const HEAD_BYTES = 128;
@@ -157,16 +173,22 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
   while (true) {
     const header = await consume(512, true);
     archiveBytes += 512;
-    if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+    if (archiveBytes > maxArchiveBytes) {
+      throw new TarLimitError("Oversized tar archive for the visitor", "<archive>", archiveBytes, maxArchiveBytes);
+    }
     if (header.every((b) => b === 0)) {
       const secondZero = await consume(512, true);
       archiveBytes += 512;
-      if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+      if (archiveBytes > maxArchiveBytes) {
+        throw new TarLimitError("Oversized tar archive for the visitor", "<archive>", archiveBytes, maxArchiveBytes);
+      }
       if (!secondZero.every((b) => b === 0)) throw new Error("Invalid tar terminator");
       // Accept only zero padding blocks after the two-block terminator, bounded by maxArchiveBytes.
       const checkZeros = (buf: Buffer) => {
         archiveBytes += buf.length;
-        if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+        if (archiveBytes > maxArchiveBytes) {
+          throw new TarLimitError("Oversized tar archive for the visitor", "<archive>", archiveBytes, maxArchiveBytes);
+        }
         if (!buf.every((b) => b === 0)) throw new Error("Invalid tar terminator");
       };
       if (chunk.length > 0) {
@@ -195,12 +217,25 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
       (/^\/var\/lib\/dpkg\/status\.d\/[^/]+$/.test(path) && !path.endsWith(".md5sums"));
     const database =
       regular && (dpkg || path === "/lib/apk/db/installed" || path === "/usr/lib/apk/db/installed");
-    if (meta && size > MAX_DATABASE) throw new Error("Oversized tar metadata");
-    if (database && size > MAX_DATABASE) throw new Error("Oversized tar database");
-    if (size > maxEntryBytes) throw new Error("Oversized tar entry for the visitor");
+    if (meta && size > MAX_DATABASE) {
+      throw new TarLimitError(`Oversized tar metadata: ${path} (${size} > ${MAX_DATABASE})`, path, size, MAX_DATABASE);
+    }
+    if (!visitor && database && size > MAX_DATABASE) {
+      throw new TarLimitError(`Oversized tar database: ${path} (${size} > ${MAX_DATABASE})`, path, size, MAX_DATABASE);
+    }
+    if (size > maxEntryBytes) {
+      throw new TarLimitError(
+        `Oversized tar entry for the visitor: ${path} (${size} > ${maxEntryBytes})`,
+        path,
+        size,
+        maxEntryBytes,
+      );
+    }
     const pad = (512 - (size % 512)) % 512;
     archiveBytes += size + pad;
-    if (archiveBytes > maxArchiveBytes) throw new Error("Oversized tar archive for the visitor");
+    if (archiveBytes > maxArchiveBytes) {
+      throw new TarLimitError("Oversized tar archive for the visitor", "<archive>", archiveBytes, maxArchiveBytes);
+    }
     const entry: TarEntry = {
       path,
       type,
@@ -215,10 +250,23 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     const head = Boolean(wanted?.head && regular);
     const buffer = Boolean(wanted?.buffer && regular);
     const hash = Boolean(wanted?.hash && regular);
-    if (buffer && size > (database ? MAX_DATABASE : MAX_BUFFER)) throw new Error("Oversized tar entry for the visitor");
-    // Metadata headers, a requested buffer and a package database keep the whole body; `head` keeps
-    // only its first bytes.
-    const save = meta || buffer || database;
+    const requestedCap =
+      wanted?.maxBufferBytes !== undefined && Number.isFinite(wanted.maxBufferBytes) && wanted.maxBufferBytes > 0
+        ? Math.min(wanted.maxBufferBytes, MAX_DATABASE)
+        : MAX_BUFFER;
+    const bufferCap = database ? MAX_DATABASE : requestedCap;
+    if (buffer && size > bufferCap) {
+      throw new TarLimitError(
+        `Oversized tar entry for the visitor: ${path} (${size} > ${bufferCap})`,
+        path,
+        size,
+        bufferCap,
+      );
+    }
+    // Metadata headers, a requested buffer and an in-cap package database keep the whole body; `head`
+    // keeps only its first bytes. A visitor that declines an oversized database skips buffering it.
+    const saveDatabase = database && (!visitor || size <= MAX_DATABASE);
+    const save = meta || buffer || saveDatabase;
     const hasher = hash ? createHash("sha256") : undefined;
     const headChunks: Buffer[] = [];
     let headBytes = 0;
@@ -248,7 +296,7 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     if (regular) result.fileBytes += size;
     if (regular || type === "1" || type === "2")
       recordPath(result, path, type === "2" || (octal(header, 100, 8) & 0o111) !== 0);
-    if (database) {
+    if (saveDatabase) {
       result.databases.push(path);
       result.packages.push(...parsePackages(bytes.toString(), dpkg ? "dpkg" : "apk"));
     }

@@ -155,6 +155,49 @@ describe("scanTar: oversized entries reach the visitor", () => {
     ]);
     await expect(scanTar(Readable.from([withJunkAfterEnd]))).rejects.toThrow(/terminator/i);
   });
+
+  it("allows a visitor to raise the per-entry buffer cap up to MAX_DATABASE (32 MiB) and still rejects above it", async () => {
+    // 2.1 MiB simulates a real Boost Debian copyright file (~2.05 MiB).
+    const body = filler(2_100_000, 0x63);
+    const archive = tar([{ name: "usr/share/doc/libboost/copyright", contents: body }]);
+    let buffered = "";
+    await scanTar(Readable.from([archive]), {
+      visit: () => ({ buffer: true, maxBufferBytes: 8 * 1024 * 1024 }),
+      data(chunk) {
+        if (chunk.kind === "buffer") buffered = chunk.text;
+      },
+    });
+    expect(buffered.length).toBe(body.length);
+
+    // Still fails when the entry exceeds the requested cap.
+    await expect(
+      scanTar(Readable.from([archive]), { visit: () => ({ buffer: true, maxBufferBytes: 2 * 1024 * 1024 }) }),
+    ).rejects.toThrow(/Oversized tar entry/);
+
+    // A visitor asking for more than MAX_DATABASE (32 MiB) is clamped to MAX_DATABASE.
+    const hugeClaim = header("usr/share/doc/huge/copyright", 0o644, 33 * 1024 * 1024, "0", "");
+    await expect(
+      scanTar(Readable.from([Buffer.concat([hugeClaim, filler(128)])]), {
+        visit: () => ({ buffer: true, maxBufferBytes: 64 * 1024 * 1024 }),
+      }),
+    ).rejects.toThrow(/Oversized tar entry/);
+  });
+
+  it("does not throw on an oversized database when a visitor declines buffering it", async () => {
+    const hugeDb = tar([
+      { name: "var/lib/dpkg/status", contents: filler(2000) },
+      { name: "usr/bin/app", mode: 0o755, contents: "ELF" },
+    ]);
+    const visited: string[] = [];
+    // Declining a database entry skips buffering and still reaches subsequent entries cleanly.
+    await scanTar(Readable.from([hugeDb]), {
+      visit(entry) {
+        visited.push(entry.path);
+        return {};
+      },
+    });
+    expect(visited).toEqual(["/var/lib/dpkg/status", "/usr/bin/app"]);
+  });
 });
 
 describe("scanTar: PAX and GNU metadata records", () => {
