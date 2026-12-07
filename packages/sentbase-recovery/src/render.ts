@@ -61,16 +61,24 @@ function labels(config: Pick<RecoveryConfig, "tenant" | "cluster">): Record<stri
 }
 
 /**
+ * Every rendered object carries the cluster name: two database clusters in one tenant namespace would
+ * otherwise overwrite each other's ServiceAccount, Role, RoleBinding, Deployment and CronJob.
+ */
+function objectName(config: Pick<RecoveryConfig, "cluster">, suffix: string): string {
+  return `${RUNNER_NAME}-${config.cluster}${suffix}`;
+}
+
+/**
  * `pods/exec` into the database container is equivalent to database superuser and to full access to
  * its files, so both verbs are restricted to the one pod.
  */
-export function renderRole(source: SourceConfig): RoleDocument {
-  const namespace = namespaceOf(source);
-  const pod = source.pod!;
+export function renderRole(config: RecoveryConfig): RoleDocument {
+  const namespace = namespaceOf(config.source);
+  const pod = config.source.pod!;
   return {
     apiVersion: "rbac.authorization.k8s.io/v1",
     kind: "Role",
-    metadata: { name: `${namespace}-${RUNNER_NAME}`, namespace, labels: { "app.kubernetes.io/name": RUNNER_NAME } },
+    metadata: { name: objectName(config, ""), namespace, labels: labels(config) },
     rules: [
       { apiGroups: [""], resources: ["pods"], verbs: ["get"], resourceNames: [pod] },
       { apiGroups: [""], resources: ["pods/exec"], verbs: ["create"], resourceNames: [pod] },
@@ -78,17 +86,17 @@ export function renderRole(source: SourceConfig): RoleDocument {
   };
 }
 
-export function renderRoleBinding(source: SourceConfig): Namespaced & {
+export function renderRoleBinding(config: RecoveryConfig): Namespaced & {
   subjects: { kind: string; name: string; namespace: string }[];
   roleRef: { apiGroup: string; kind: string; name: string };
 } {
-  const namespace = namespaceOf(source);
+  const namespace = namespaceOf(config.source);
   return {
     apiVersion: "rbac.authorization.k8s.io/v1",
     kind: "RoleBinding",
-    metadata: { name: `${namespace}-${RUNNER_NAME}`, namespace, labels: { "app.kubernetes.io/name": RUNNER_NAME } },
-    subjects: [{ kind: "ServiceAccount", name: SA_NAME, namespace }],
-    roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${namespace}-${RUNNER_NAME}` },
+    metadata: { name: objectName(config, ""), namespace, labels: labels(config) },
+    subjects: [{ kind: "ServiceAccount", name: objectName(config, ""), namespace }],
+    roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: objectName(config, "") },
   };
 }
 
@@ -97,7 +105,7 @@ export function renderServiceAccount(config: RecoveryConfig): Namespaced {
   return {
     apiVersion: "v1",
     kind: "ServiceAccount",
-    metadata: { name: SA_NAME, namespace, labels: labels(config) },
+    metadata: { name: objectName(config, ""), namespace, labels: labels(config) },
   };
 }
 
@@ -112,6 +120,7 @@ export interface DeploymentDocument extends Namespaced {
   spec: {
     replicas: number;
     strategy: { type: string };
+    selector: { matchLabels: Record<string, string> };
     template: {
       metadata: { labels: Record<string, string> };
       spec: {
@@ -126,14 +135,24 @@ export interface DeploymentDocument extends Namespaced {
 
 const TENANT_IMAGE = "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>";
 
+/**
+ * A runner pod archives and takes base backups, so it gets the writer role only: the reader (read every
+ * archive) and pruner (`s3:DeleteObject`) credentials stay out of the cluster, where a compromised pod
+ * could use them to exfiltrate history or destroy the backups.
+ */
 function credentialEnv(config: RecoveryConfig): Container["env"] {
   const env: Container["env"] = [];
   for (const target of config.targets) {
-    for (const role of ["writer", "reader", "pruner"] as const) {
-      const names = target.credentialsEnv[role];
-      env.push({ name: names.accessKey, valueFrom: { secretKeyRef: { name: `${target.name}-${role}` } } });
-      env.push({ name: names.secretKey, valueFrom: { secretKeyRef: { name: `${target.name}-${role}` } } });
-    }
+    const names = target.credentialsEnv.writer;
+    const secretName = `${config.cluster}-${target.name}-writer`;
+    env.push({
+      name: names.accessKey,
+      valueFrom: { secretKeyRef: { name: secretName, key: "accessKey" } },
+    });
+    env.push({
+      name: names.secretKey,
+      valueFrom: { secretKeyRef: { name: secretName, key: "secretKey" } },
+    });
   }
   return env;
 }
@@ -144,14 +163,15 @@ export function renderDeployment(config: RecoveryConfig): DeploymentDocument {
   return {
     apiVersion: "apps/v1",
     kind: "Deployment",
-    metadata: { name: RUNNER_NAME, namespace, labels: labels(config) },
+    metadata: { name: objectName(config, ""), namespace, labels: labels(config) },
     spec: {
       replicas: 1,
       strategy: { type: "Recreate" },
+      selector: { matchLabels: labels(config) },
       template: {
-        metadata: { labels: { "app.kubernetes.io/name": RUNNER_NAME, tenant: config.tenant } },
+        metadata: { labels: labels(config) },
         spec: {
-          serviceAccountName: SA_NAME,
+          serviceAccountName: objectName(config, ""),
           automountServiceAccountToken: true,
           restartPolicy: "Always",
           containers: [
@@ -172,7 +192,11 @@ export interface CronJobDocument extends Namespaced {
   spec: {
     schedule: string;
     concurrencyPolicy: string;
-    jobTemplate: { spec: { template: { spec: { serviceAccountName: string; containers: Container[] } } } };
+    jobTemplate: {
+      spec: {
+        template: { spec: { serviceAccountName: string; restartPolicy: string; containers: Container[] } };
+      };
+    };
   };
 }
 
@@ -181,7 +205,7 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
   return {
     apiVersion: "batch/v1",
     kind: "CronJob",
-    metadata: { name: `${RUNNER_NAME}-base`, namespace, labels: labels(config) },
+    metadata: { name: objectName(config, "-base"), namespace, labels: labels(config) },
     spec: {
       schedule: "0 3 * * *",
       concurrencyPolicy: "Forbid",
@@ -189,7 +213,9 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
         spec: {
           template: {
             spec: {
-              serviceAccountName: SA_NAME,
+              serviceAccountName: objectName(config, ""),
+              // `batch/v1` refuses `Always`: a job pod has to terminate.
+              restartPolicy: "OnFailure",
               containers: [
                 {
                   name: `${RUNNER_NAME}-base`,
@@ -206,16 +232,24 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
   };
 }
 
+/**
+ * A quote-double YAML 1.2 scalar for every string: `JSON.stringify` escapes what YAML would otherwise read
+ * as a mapping (`: `), a comment (`#`) or a block indicator, and the image placeholder alone carries a colon.
+ */
+function scalar(value: string): string {
+  return JSON.stringify(value);
+}
+
 function yaml(value: unknown, indent = 0): string[] {
   const pad = "  ".repeat(indent);
   if (value === null || value === undefined) return [`${pad}null`];
-  if (typeof value === "string") return [`${pad}${value === "" ? '""' : value}`];
+  if (typeof value === "string") return [`${pad}${scalar(value)}`];
   if (typeof value !== "object") return [`${pad}${String(value)}`];
   if (Array.isArray(value)) {
     if (value.length === 0) return [`${pad}[]`];
     return value.flatMap((item) => {
       if (typeof item === "object" && item !== null) return [`${pad}-`, ...yaml(item, indent + 1)];
-      if (typeof item === "string") return [`${pad}- ${item === "" ? '""' : item}`];
+      if (typeof item === "string") return [`${pad}- ${scalar(item)}`];
       return [`${pad}- ${String(item)}`];
     });
   }
@@ -223,9 +257,9 @@ function yaml(value: unknown, indent = 0): string[] {
   if (entries.length === 0) return [`${pad}{}`];
   return entries.flatMap(([key, child]) => {
     const rendered = yaml(child, indent + 1);
-    const scalar =
+    const scalarChild =
       typeof child !== "object" || child === null || (Array.isArray(child) && child.length === 0);
-    return scalar ? [`${pad}${key}: ${rendered[0]!.trim()}`] : [`${pad}${key}:`, ...rendered];
+    return scalarChild ? [`${pad}${key}: ${rendered[0]!.trim()}`] : [`${pad}${key}:`, ...rendered];
   });
 }
 
@@ -245,9 +279,9 @@ export function renderAll(config: RecoveryConfig): string {
     "",
     yaml(renderServiceAccount(config)).join("\n"),
     "---",
-    yaml(renderRole(config.source)).join("\n"),
+    yaml(renderRole(config)).join("\n"),
     "---",
-    yaml(renderRoleBinding(config.source)).join("\n"),
+    yaml(renderRoleBinding(config)).join("\n"),
     "---",
     yaml(renderDeployment(config)).join("\n"),
     "---",
