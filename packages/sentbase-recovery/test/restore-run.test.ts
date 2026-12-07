@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { zstdCompressSync } from "node:zlib";
 import { encrypt, generateKeyPair } from "../src/sbenc.js";
 import { loadBase, stageWal, diskPreflight, fetchPart, RestoreError } from "../src/restore-run.js";
-import { serializeRecord } from "../src/backup.js";
+import { serializeRecord, sha256 } from "../src/backup.js";
 import type { BaseBackupRecord } from "../src/verify.js";
 
 const keys = generateKeyPair();
@@ -78,6 +78,16 @@ describe("loadBase", () => {
       loadBase({ source, prefix, backupId: record.backupId, privateKeys: [], mode: "sbenc1" }),
     ).rejects.toThrow(/no private key/);
   });
+
+  it("refuses a record describing another backup", async () => {
+    const otherId = "20261205T110000Z-ffff";
+    const otherJson = `${prefix}base/${otherId}/backup.json`;
+    const otherSealed = `${otherJson}.sbenc`;
+    const source = sourceOf({ [otherJson]: clear, [otherSealed]: sealed(otherSealed, clear) });
+    await expect(
+      loadBase({ source, prefix, backupId: otherId, privateKeys: [keys.privateKey], mode: "sbenc1" }),
+    ).rejects.toThrow(/does not match/);
+  });
 });
 
 describe("stageWal", () => {
@@ -85,9 +95,12 @@ describe("stageWal", () => {
     const walPrefix = `${prefix}wal/00000002/`;
     const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
     const objects: Record<string, Buffer> = {
-      [`${prefix}wal/00000002.history.zst.sbenc`]: sealed(`${prefix}wal/00000002.history.zst.sbenc`, Buffer.from("hist")),
+      [`${walPrefix}00000002.history.zst.sbenc`]: sealed(
+        `${walPrefix}00000002.history.zst.sbenc`,
+        Buffer.from("hist"),
+      ),
     };
-    for (const index of [1, 2, 3]) objects[segment(index)] = sealed(segment(index), Buffer.alloc(16, index));
+    for (const index of [0, 1, 2, 3]) objects[segment(index)] = sealed(segment(index), Buffer.alloc(16, index));
     const staged = await stageWal({
       source: sourceOf(objects),
       prefix,
@@ -98,18 +111,91 @@ describe("stageWal", () => {
       mode: "sbenc1",
     });
     expect(staged.segments.map((s) => s.name)).toEqual([
+      "000000020000000000000000",
       "000000020000000000000001",
       "000000020000000000000002",
       "000000020000000000000003",
     ]);
+    // The history file lives inside the timeline directory, where `planArchive` uploads it.
     expect(staged.history?.name).toBe("00000002.history");
-    expect(staged.segments[1]!.plaintext[0]).toBe(2);
+    expect(staged.history?.plaintext.toString()).toBe("hist");
+    expect(staged.segments[2]!.plaintext[0]).toBe(2);
   });
 
-  it("stages nothing from another timeline directory", async () => {
-    const foreign = `${prefix}wal/00000001/000000010000000000000001.zst.sbenc`;
+  it("refuses when a segment of the base window is missing", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+    };
+    await expect(
+      stageWal({
+        source: sourceOf(objects),
+        prefix,
+        record,
+        targetTime: null,
+        latest: true,
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/has no WAL segment for index 0/);
+  });
+
+  it("stages the base window even when LastModified lags the target time", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
+      [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+    };
+    const source = {
+      get: async (key: string) => objects[key]!,
+      ls: async () => Object.keys(objects).map((key) => ({ key, size: 1, lastModified: "2030-01-01T00:00:00Z" })),
+    };
     const staged = await stageWal({
-      source: sourceOf({ [foreign]: sealed(foreign, Buffer.alloc(16)) }),
+      source,
+      prefix,
+      record,
+      targetTime: "2026-12-05T10:02:00Z",
+      latest: false,
+      privateKeys: [keys.privateKey],
+      mode: "sbenc1",
+    });
+    expect(staged.segments.map((s) => s.name)).toHaveLength(4);
+  });
+
+  it("refuses a segment chain that holds nothing of the base window", async () => {
+    const foreign = `${prefix}wal/00000001/000000010000000000000001.zst.sbenc`;
+    await expect(
+      stageWal({
+        source: sourceOf({ [foreign]: sealed(foreign, Buffer.alloc(16)) }),
+        prefix,
+        record,
+        targetTime: null,
+        latest: true,
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/has no WAL segment for index 0/);
+  });
+
+  it("ignores a segment nested under a sub-path of the timeline directory", async () => {
+    const walPrefix = `${prefix}wal/00000002/`;
+    const segment = (index: number) => `${walPrefix}${`00000002000000000000000${index}`.slice(0, 24)}.zst.sbenc`;
+    const nested = `${walPrefix}sub/000000020000000000000009.zst.sbenc`;
+    const objects: Record<string, Buffer> = {
+      [segment(0)]: sealed(segment(0), Buffer.alloc(16)),
+      [segment(1)]: sealed(segment(1), Buffer.alloc(16)),
+      [segment(2)]: sealed(segment(2), Buffer.alloc(16)),
+      [segment(3)]: sealed(segment(3), Buffer.alloc(16)),
+      [nested]: sealed(nested, Buffer.alloc(16)),
+    };
+    const staged = await stageWal({
+      source: sourceOf(objects),
       prefix,
       record,
       targetTime: null,
@@ -117,14 +203,14 @@ describe("stageWal", () => {
       privateKeys: [keys.privateKey],
       mode: "sbenc1",
     });
-    expect(staged.segments).toEqual([]);
+    expect(staged.segments.map((s) => s.name)).not.toContain("sub/000000020000000000000009");
   });
 
   it("skips the history file for timeline 1", async () => {
     const staged = await stageWal({
       source: sourceOf({}),
       prefix,
-      record: { ...record, timeline: 1 },
+      record: { ...record, timeline: 1, startSeg: "1", stopSeg: "0" },
       targetTime: null,
       latest: true,
       privateKeys: [keys.privateKey],
@@ -145,14 +231,54 @@ describe("disk preflight and parts", () => {
 
   it("returns one part as raw tar bytes after authentication", async () => {
     const key = `${prefix}base/${record.backupId}/part-00000.zst.sbenc`;
+    const cleartext = Buffer.from("tar-bytes");
+    const sealedPart = sealed(key, cleartext);
     const part = await fetchPart({
-      source: sourceOf({ [key]: sealed(key, Buffer.from("tar-bytes")) }),
+      source: sourceOf({ [key]: sealedPart }),
       prefix,
       backupId: record.backupId,
-      name: "part-00000.zst.sbenc",
+      part: {
+        name: "part-00000.zst.sbenc",
+        plaintextBytes: cleartext.length,
+        ciphertextBytes: sealedPart.length,
+        sha256: sha256(sealedPart),
+      },
       privateKeys: [keys.privateKey],
       mode: "sbenc1",
     });
     expect(part.toString()).toBe("tar-bytes");
+  });
+
+  it("refuses a part whose bytes do not match the authenticated record", async () => {
+    const key = `${prefix}base/${record.backupId}/part-00000.zst.sbenc`;
+    const sealedPart = sealed(key, Buffer.from("tar-bytes"));
+    await expect(
+      fetchPart({
+        source: sourceOf({ [key]: sealedPart }),
+        prefix,
+        backupId: record.backupId,
+        part: {
+          name: "part-00000.zst.sbenc",
+          plaintextBytes: 9,
+          ciphertextBytes: sealedPart.length,
+          sha256: "0".repeat(64),
+        },
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/does not match the size or sha256/);
+  });
+
+  it("refuses a part name outside the part shape", async () => {
+    await expect(
+      fetchPart({
+        source: sourceOf({}),
+        prefix,
+        backupId: record.backupId,
+        part: { name: "../backup.json", plaintextBytes: 0, ciphertextBytes: 0, sha256: "" },
+        privateKeys: [keys.privateKey],
+        mode: "sbenc1",
+      }),
+    ).rejects.toThrow(/invalid base part name/);
   });
 });

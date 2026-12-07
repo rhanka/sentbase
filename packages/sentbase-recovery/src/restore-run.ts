@@ -1,14 +1,21 @@
 import { zstdDecompressSync } from "node:zlib";
 import { decrypt } from "./sbenc.js";
-import { parseRecord, baseKey, requiredBytes } from "./backup.js";
+import { parseRecord, baseKey, requiredBytes, sha256, PART_BYTES } from "./backup.js";
+import { parseSegment } from "./analysis.js";
 import { walWindowsToStage, historyFileFor, type SegmentObject } from "./restore.js";
-import type { BaseBackupRecord } from "./verify.js";
+import type { BaseBackupRecord, PartRecord } from "./verify.js";
 
 /**
  * The byte side of design §7: what is downloaded, in which order, and what must be written into PGDATA before
  * the next object is fetched. Kept apart from the transport so the ordering rules (nothing into PGDATA before
  * the first object authenticates, `backup.json.sbenc` must equal `backup.json`) are testable without docker.
  */
+
+/** `backup.json` is a few kilobytes; the bound exists so a crafted object cannot inflate past memory. */
+const RECORD_MAX_BYTES = 16 * 1024 * 1024;
+/** A history file is a few hundred bytes of timeline switches. */
+const HISTORY_MAX_BYTES = 1024 * 1024;
+const SEGMENT_REL = /^[0-9A-F]{24}\.zst\.sbenc$/;
 
 export interface ObjectSource {
   get(key: string): Promise<Buffer>;
@@ -24,9 +31,16 @@ export class RestoreError extends Error {
   }
 }
 
-function open(sealed: Buffer, objectKey: string, privateKeys: readonly string[], mode: "sbenc1" | "none"): Buffer {
+function open(
+  sealed: Buffer,
+  objectKey: string,
+  privateKeys: readonly string[],
+  mode: "sbenc1" | "none",
+  maxOutputLength: number,
+): Buffer {
   const compressed = mode === "none" ? sealed : decrypt({ sealed, objectKey, privateKeys: [...privateKeys] });
-  return zstdDecompressSync(compressed);
+  // A bounded inflate is what keeps a crafted object from exhausting the restore host's memory.
+  return zstdDecompressSync(compressed, { maxOutputLength });
 }
 
 /**
@@ -44,11 +58,15 @@ export async function loadBase(input: {
   const jsonKey = baseKey(input.prefix, input.backupId, "backup.json");
   const sealedKey = baseKey(input.prefix, input.backupId, "backup.json.sbenc");
   const [cleartext, sealed] = await Promise.all([input.source.get(jsonKey), input.source.get(sealedKey)]);
-  const authenticated = open(sealed, sealedKey, input.privateKeys, input.mode);
+  const authenticated = open(sealed, sealedKey, input.privateKeys, input.mode, RECORD_MAX_BYTES);
   if (!authenticated.equals(cleartext)) {
     throw new RestoreError([`${sealedKey} does not match ${jsonKey}: refusing to trust either`]);
   }
-  return parseRecord(cleartext);
+  const record = parseRecord(cleartext);
+  if (record.backupId !== input.backupId) {
+    throw new RestoreError([`backup.json backupId ${record.backupId} does not match ${input.backupId}`]);
+  }
+  return record;
 }
 
 export interface StagedSegment {
@@ -68,27 +86,64 @@ export async function stageWal(input: {
 }): Promise<{ segments: StagedSegment[]; history: StagedSegment | null; listing: SegmentObject[] }> {
   const timelineHex = input.record.timeline.toString(16).toUpperCase().padStart(8, "0");
   const walPrefix = `${input.prefix}wal/${timelineHex}/`;
+  const startSeg = BigInt(input.record.startSeg);
+  const stopSeg = BigInt(input.record.stopSeg);
   const listing = (await input.source.ls(walPrefix))
-    .filter((entry) => /[0-9A-F]{24}\.zst\.sbenc$/.test(entry.key))
-    .map((entry) => ({
-      name: entry.key.slice(walPrefix.length).replace(/\.zst\.sbenc$/, ""),
-      lastModified: entry.lastModified,
-    }));
+    .map((entry) => ({ rel: entry.key.slice(walPrefix.length), lastModified: entry.lastModified }))
+    .filter((entry) => SEGMENT_REL.test(entry.rel))
+    .map((entry) => ({ name: entry.rel.slice(0, 24), lastModified: entry.lastModified }));
+  const inBase = (name: string): boolean => {
+    const parsed = parseSegment(name, input.record.walSegmentSize);
+    return parsed !== null && parsed.timeline === input.record.timeline && parsed.index >= startSeg;
+  };
   const chosen = new Set(
     walWindowsToStage({ segments: listing, targetTime: input.targetTime, latest: input.latest }),
   );
+  // The base was taken with `-X none`, so the segments through `stopSeg` are part of the recovery set
+  // whatever their `LastModified` says: a replication target stamps the copy time, not the write time.
+  for (const entry of listing) {
+    if (inBase(entry.name)) {
+      const parsed = parseSegment(entry.name, input.record.walSegmentSize)!;
+      if (parsed.index <= stopSeg) chosen.add(entry.name);
+    }
+  }
+  const present = new Set<bigint>();
+  for (const name of chosen) {
+    const parsed = parseSegment(name, input.record.walSegmentSize);
+    if (parsed && parsed.index >= startSeg && parsed.index <= stopSeg) present.add(parsed.index);
+  }
+  for (let index = startSeg; index <= stopSeg; index++) {
+    if (!present.has(index)) {
+      throw new RestoreError([`base backup ${input.record.backupId} has no WAL segment for index ${index}`]);
+    }
+  }
   const segments: StagedSegment[] = [];
-  for (const name of listing.map((entry) => entry.name).sort()) {
+  for (const name of listing.map((entry) => entry.name).filter(inBase).sort()) {
     if (!chosen.has(name)) continue;
     const key = `${walPrefix}${name}.zst.sbenc`;
-    segments.push({ name, plaintext: open(await input.source.get(key), key, input.privateKeys, input.mode) });
+    segments.push({
+      name,
+      plaintext: open(
+        await input.source.get(key),
+        key,
+        input.privateKeys,
+        input.mode,
+        input.record.walSegmentSize,
+      ),
+    });
   }
   const historyName = historyFileFor(input.record.timeline);
   let history: StagedSegment | null = null;
   if (historyName !== null) {
-    const key = `${input.prefix}wal/${historyName}.zst.sbenc`;
-    const found = (await input.source.ls(key)).some((entry) => entry.key === key);
-    if (found) history = { name: historyName, plaintext: open(await input.source.get(key), key, input.privateKeys, input.mode) };
+    // `planArchive` uploads the history file inside the timeline directory, so the key carries `${timelineHex}/`.
+    const key = `${walPrefix}${historyName}.zst.sbenc`;
+    const found = (await input.source.ls(walPrefix)).some((entry) => entry.key === key);
+    if (found) {
+      history = {
+        name: historyName,
+        plaintext: open(await input.source.get(key), key, input.privateKeys, input.mode, HISTORY_MAX_BYTES),
+      };
+    }
   }
   return { segments, history, listing };
 }
@@ -107,15 +162,26 @@ export async function diskPreflight(input: {
   return { required, free: input.freeBytes, ok: input.freeBytes >= required };
 }
 
-/** One base part after authentication and decompression: raw tar bytes, ready for `tar -xf -`. */
+/**
+ * One base part after authentication and decompression: raw tar bytes, ready for `tar -xf -`. The part is
+ * checked against the authenticated `backup.json` record (size and SHA-256) before it is decompressed, so a
+ * writer holding only the public key cannot swap a part out from under a locked `backup.json.sbenc`.
+ */
 export async function fetchPart(input: {
   source: ObjectSource;
   prefix: string;
   backupId: string;
-  name: string;
+  part: PartRecord;
   privateKeys: readonly string[];
   mode: "sbenc1" | "none";
 }): Promise<Buffer> {
-  const key = baseKey(input.prefix, input.backupId, input.name);
-  return open(await input.source.get(key), key, input.privateKeys, input.mode);
+  if (!/^part-\d{5}\.zst\.sbenc$/.test(input.part.name)) {
+    throw new RestoreError([`invalid base part name ${input.part.name}`]);
+  }
+  const key = baseKey(input.prefix, input.backupId, input.part.name);
+  const sealed = await input.source.get(key);
+  if (sealed.length !== input.part.ciphertextBytes || sha256(sealed) !== input.part.sha256) {
+    throw new RestoreError([`${key} does not match the size or sha256 recorded in backup.json`]);
+  }
+  return open(sealed, key, input.privateKeys, input.mode, PART_BYTES * 2);
 }
