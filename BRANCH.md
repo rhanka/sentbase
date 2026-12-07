@@ -79,9 +79,9 @@ one conformance entry point and seal a receipt. The package never imports the li
   - [x] `run.ts` preflight, ordering, per-check timeout, seal
   - [x] Cases C1, C2, C7, C8; model subject for them
   - [x] Lot gate: `make test-oauth-contract` on those steps
-- [ ] **Lot C — Remaining cases and route probes**
-  - [ ] C3, C4, C5, C6, C9, C10; `route-probes.ts`; model subject completed; model token function
-  - [ ] Lot gate: full run all-pass on the model
+- [x] **Lot C — Remaining cases and route probes**
+  - [x] C3, C4, C5, C6, C9, C10; `route-probes.ts`; model subject completed; model token function
+  - [x] Lot gate: full run all-pass on the model
 - [ ] **Lot D — Kill matrix, drill, pack, CI**
   - [ ] `test-pg/mutants.ts` + kill-matrix harness with declared `coupled`
   - [ ] `verifyRestoredCopyRecoveryV1` against a read-only model session

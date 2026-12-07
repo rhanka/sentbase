@@ -111,6 +111,7 @@ const MIGRATIONS: Array<{ id: string; statements: (schema: string) => string[] }
          kek_version text NOT NULL,
          published_at timestamptz NOT NULL,
          activated_at timestamptz,
+         superseded_at timestamptz,
          pruned_at timestamptz
        )`,
     ],
@@ -145,9 +146,7 @@ export async function migrate(
   const applied: string[] = [];
   try {
     await client.query("BEGIN");
-    if (options.advisoryLockMs !== undefined) {
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [schema]);
-    }
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [schema]);
     // A schema the model has already migrated is not migrated again: the version marker says how
     // far it got, and a replay applies nothing. That is what `c9.replay-noop` observes, and it is
     // how a real chain avoids re-running DDL that would fail the second time. A schema with no

@@ -102,6 +102,11 @@ export async function readMembership(
   };
 }
 
+/** SHA-256 hex digest of a client secret so raw secrets never rest in `l03_apps`. */
+export function clientSecretDigest(secret: string): string {
+  return createHash("sha256").update(secret, "utf8").digest("hex");
+}
+
 /**
  * `world.provision` and `membership.*` for the model.
  *
@@ -140,7 +145,7 @@ export function modelWorld(adminSql: SqlPort): WorldHarness {
         await adminSql.query(
           `INSERT INTO "${HOST_SCHEMA}".l03_apps (client_id, redirect_uri, auth, secret) VALUES ($1, $2, $3, $4)
              ON CONFLICT (client_id) DO NOTHING`,
-          [ids.clients[client.alias], client.redirectUri, client.auth, client.secret ?? null],
+          [ids.clients[client.alias], client.redirectUri, client.auth, client.secret ? clientSecretDigest(client.secret) : null],
         );
       }
       return ids;
