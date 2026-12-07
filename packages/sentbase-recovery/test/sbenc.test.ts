@@ -205,6 +205,35 @@ describe("negative vectors", () => {
     ).toThrow(/does not hold the key/);
   });
 
+  it("refuses a non-canonical kid before any key selection", () => {
+    const { keys, sealed } = sealedFixture(Buffer.from("x"));
+    // A byte with bit 7 set used to be masked by an ASCII decode into a usable kid.
+    const masked = Buffer.from(sealed);
+    masked[8] = 0x80 | 0x30;
+    expect(() => decrypt({ sealed: masked, objectKey: OBJECT_KEY, privateKey: keys.privateKey })).toThrow(
+      /kid is not 16 lowercase hex/,
+    );
+  });
+
+  it("never echoes the header-bound object key in an error", () => {
+    const { keys, sealed } = sealedFixture(Buffer.from("x"));
+    // A same-length key of control characters: the header tag still fails, and the bytes must not leak.
+    const hostile = "geo/geo-prod/v1/\u0007<b>forged</b>" + "x".repeat(OBJECT_KEY.length - 28);
+    const forged = Buffer.from(sealed);
+    forged.writeUInt16BE(Buffer.byteLength(hostile), 63);
+    Buffer.from(hostile, "utf8").copy(forged, HEADER_BYTES_WITHOUT_KEY);
+    expect(() => decrypt({ sealed: forged, objectKey: OBJECT_KEY, privateKey: keys.privateKey })).toThrow(
+      /header authentication failed/,
+    );
+    let message = "";
+    try {
+      decrypt({ sealed: forged, objectKey: OBJECT_KEY, privateKey: keys.privateKey });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).not.toContain("forged");
+  });
+
   it("refuses a corrupted header tag", () => {
     const { keys, sealed } = sealedFixture(Buffer.from("x"));
     const tampered = Buffer.from(sealed);
@@ -248,6 +277,32 @@ describe("key material", () => {
     expect(
       decrypt({ sealed, objectKey: OBJECT_KEY, privateKey: keys.privateKey }).toString(),
     ).toBe("abc");
+  });
+
+  it("refuses a key that is not canonical unpadded base64url", () => {
+    const keys = pair();
+    // `Buffer.from(..., "base64url")` skips `+`, `/`, `=` and whitespace, so these must be rejected outright.
+    for (const bad of [`${keys.publicKey}=`, `${keys.publicKey.slice(0, 40)}+/=`, ` ${keys.publicKey}`]) {
+      expect(() => encrypt({ plaintext: Buffer.from("x"), objectKey: OBJECT_KEY, publicKey: bad })).toThrow(/base64url/);
+    }
+    const sealed = encrypt({ plaintext: Buffer.from("x"), objectKey: OBJECT_KEY, publicKey: keys.publicKey });
+    expect(() =>
+      decrypt({ sealed, objectKey: OBJECT_KEY, privateKey: `${keys.privateKey.slice(0, 42)}!` }),
+    ).toThrow(/base64url/);
+  });
+
+  it("reports a low-order peer key as an exchange failure, not a raw OpenSSL error", () => {
+    const keys = pair();
+    const zeroPoint = Buffer.alloc(32).toString("base64url");
+    expect(() =>
+      encrypt({ plaintext: Buffer.from("x"), objectKey: OBJECT_KEY, publicKey: zeroPoint }),
+    ).toThrow(/not a valid curve point/);
+    const sealed = encrypt({ plaintext: Buffer.from("x"), objectKey: OBJECT_KEY, publicKey: keys.publicKey });
+    const lowOrder = Buffer.from(sealed);
+    Buffer.alloc(32).copy(lowOrder, 24);
+    expect(() => decrypt({ sealed: lowOrder, objectKey: OBJECT_KEY, privateKey: keys.privateKey })).toThrow(
+      /not a valid curve point/,
+    );
   });
 });
 
