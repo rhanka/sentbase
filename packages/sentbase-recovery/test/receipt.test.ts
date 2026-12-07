@@ -131,6 +131,87 @@ describe("receipt", () => {
     expect(checkReceipt(instantLatest, { rtoMinutes: 120 }).pass).toBe(false);
   });
 
+  it("accepts earlier only with allowEarlier and a well-formed gap segment, for instant and latest targets", () => {
+    const instantEarlier = buildReceipt(
+      input({
+        targetTime: "2026-12-05T10:00:00Z",
+        targetReached: "earlier",
+        allowEarlier: true,
+        gapSegment: "000000010000000000000003",
+      }),
+    );
+    expect(checkReceipt(instantEarlier, { rtoMinutes: 120 })).toEqual({ pass: true, findings: [] });
+
+    const latestEarlier = buildReceipt(
+      input({
+        targetTime: "latest",
+        targetReached: "earlier",
+        allowEarlier: true,
+        gapSegment: "000000010000000000000003",
+      }),
+    );
+    expect(checkReceipt(latestEarlier, { rtoMinutes: 120 })).toEqual({ pass: true, findings: [] });
+
+    // Missing or malformed gap fields fail.
+    expect(checkReceipt(buildReceipt(input({ targetReached: "earlier" })), { rtoMinutes: 120 }).pass).toBe(false);
+    expect(
+      checkReceipt(
+        buildReceipt(input({ targetReached: "earlier", allowEarlier: true, gapSegment: "not-a-segment" })),
+        { rtoMinutes: 120 },
+      ).pass,
+    ).toBe(false);
+    expect(
+      checkReceipt(
+        buildReceipt(input({ targetReached: "earlier", gapSegment: "000000010000000000000003" })),
+        { rtoMinutes: 120 },
+      ).pass,
+    ).toBe(false);
+
+    // Gap-truncation fields on any other outcome fail: an earlier restore never borrows another outcome.
+    expect(
+      checkReceipt(
+        buildReceipt(input({ targetReached: "instant", allowEarlier: true, gapSegment: "000000010000000000000003" })),
+        { rtoMinutes: 120 },
+      ).pass,
+    ).toBe(false);
+    expect(
+      checkReceipt(
+        buildReceipt(input({ targetTime: "latest", targetReached: "latest", gapSegment: "000000010000000000000003" })),
+        { rtoMinutes: 120 },
+      ).pass,
+    ).toBe(false);
+  });
+
+  it("measures per-phase rates where the bytes move: ciphertext for downloads, plaintext tar for extract, zero elsewhere", () => {
+    const receipt = buildReceipt(
+      input({
+        base: { backupId: "20261205T100000Z-1a2b", ageMinutes: 240, bytes: 1024 ** 3 },
+        wal: { segments: 4, bytes: 4 * 16 * 1024 ** 2 },
+        timings: {
+          ...emptyTimings(),
+          baseDownload: 60_000,
+          extract: 30_000,
+          walFetch: 10_000,
+          replay: 20_000,
+          promote: 2_000,
+          checks: 500,
+        },
+        baseCiphertextBytes: 39_602_281,
+        extractBytes: 1024 ** 3,
+        walCiphertextBytes: 2_000_000,
+      }),
+    );
+    expect(receipt.rates.baseDownload).toBeCloseTo(rateMiB(39_602_281, 60_000), 5);
+    expect(receipt.rates.baseDownload).toBeLessThan(receipt.rates.extract);
+    expect(receipt.rates.extract).toBeCloseTo(rateMiB(1024 ** 3, 30_000), 5);
+    expect(receipt.rates.walFetch).toBeCloseTo(rateMiB(2_000_000, 10_000), 5);
+    expect(receipt.rates.resolve).toBe(0);
+    expect(receipt.rates.replay).toBe(0);
+    expect(receipt.rates.promote).toBe(0);
+    expect(receipt.rates.checks).toBe(0);
+    expect(checkReceipt(receipt, { rtoMinutes: 120 }).pass).toBe(true);
+  });
+
   it("refuses a receipt whose verdict is not a pass", () => {
     const receipt = buildReceipt(input({ verdict: "fail" }));
     const result = checkReceipt(receipt, { rtoMinutes: 120 });

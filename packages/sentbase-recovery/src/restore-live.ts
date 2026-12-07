@@ -8,6 +8,7 @@ import { probeExecUser } from "./live.js";
 import {
   buildReceipt,
   emptyTimings,
+  rtoMinutes,
   type EndOfWalEvidence,
   type Receipt,
   type TargetReached,
@@ -62,6 +63,11 @@ export interface RestoreLiveOptions {
   synthetic?: boolean;
   pollIntervalMs?: number;
   replayTimeoutMs?: number;
+  /**
+   * Explicit replay budget in minutes (`--replay-timeout-minutes`). When absent, the budget is the
+   * profile RTO (2 h standard, 4 h geo); an explicit `replayTimeoutMs` still wins for tests.
+   */
+  replayTimeoutMinutes?: number;
   walWindowSlackMs?: number;
   now?: () => number;
 }
@@ -131,7 +137,11 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   const { config, targetConfig, targetTime, allowEarlier, privateKeys, targetTransport, makeS3 } = options;
   const now = options.now ?? (() => Date.now());
   const pollIntervalMs = options.pollIntervalMs ?? 250;
-  const replayTimeoutMs = options.replayTimeoutMs ?? 10 * 60_000;
+  // One replay budget from the profile RTO (production replay outlasts any fixed bound), with an
+  // explicit override; it drives `pg_ctl -t`, the exec deadline and every poll loop below.
+  const replayTimeoutMs =
+    options.replayTimeoutMs ?? (options.replayTimeoutMinutes ?? rtoMinutes(config.profile)) * 60_000;
+  const replayTimeoutSecs = Math.max(1, Math.ceil(replayTimeoutMs / 1000));
   const timings = emptyTimings();
 
   const fail = (
@@ -171,9 +181,15 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   let totalPlaintextBytes = 0;
   let totalCiphertextBytes = 0;
   let walBytesDownloaded = 0;
+  // Per-phase byte counts for receipt rates: base download moves ciphertext, extract writes
+  // plaintext tar bytes, WAL fetch moves ciphertext; totals stay cumulative across all phases.
+  let baseCiphertextBytes = 0;
+  let extractPlaintextBytes = 0;
+  let walCiphertextBytes = 0;
   let widenedRetry = false;
   let preflightResult: { required: number; free: number; ok: boolean } | undefined;
   let truncatedAtGap = false;
+  let firstMissingSegment: string | null = null;
 
   // --- Phase 1: resolve ---
   const tResolve = performance.now();
@@ -274,25 +290,54 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       })
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    let highestSeg = stopSeg;
     const segLastModified = new Map<bigint, string>();
     for (const seg of allWal) {
       const parsed = parseSegment(seg.name, record.walSegmentSize)!;
-      if (parsed.index > highestSeg) highestSeg = parsed.index;
       segLastModified.set(parsed.index, seg.lastModified);
     }
 
+    // The staging window first: instant targets stage through the first segment whose upload
+    // time exceeds T + slack (and at least through stopSeg); latest stages everything. Contiguity
+    // is required only from startSeg through the window end, so a gap entirely after the target no
+    // longer refuses a PITR the continuous chain fully covers; latest keeps the through-newest rule.
+    const startSegName = formatSegment(record.timeline, startSeg, record.walSegmentSize);
+    const fullWindow = new Set(
+      walWindowsToStage({
+        segments: allWal,
+        targetTime: isLatest ? null : targetTime,
+        latest: isLatest,
+        startSeg: startSegName,
+        slackMs: options.walWindowSlackMs,
+      }),
+    );
+    for (const seg of allWal) {
+      const parsed = parseSegment(seg.name, record.walSegmentSize)!;
+      if (parsed.index <= stopSeg) fullWindow.add(seg.name);
+    }
+    let windowEnd = stopSeg;
+    for (const name of fullWindow) {
+      const parsed = parseSegment(name, record.walSegmentSize)!;
+      if (parsed.index > windowEnd) windowEnd = parsed.index;
+    }
+
+    // `contiguity` always walks to the newest name it sees, so only the window (through the
+    // window end) is passed in: names beyond it must not fail this restore.
+    const windowNames = allWal
+      .filter((seg) => parseSegment(seg.name, record.walSegmentSize)!.index <= windowEnd)
+      .map((s) => s.name);
     const chain = contiguity({
-      names: allWal.map((s) => s.name),
+      names: windowNames,
       timeline: record.timeline,
       walSegmentSize: record.walSegmentSize,
       from: startSeg,
-      through: highestSeg,
+      through: windowEnd,
     });
 
     if (!chain.complete) {
       const missingText = formatMissingRanges(chain.missing, record.timeline, record.walSegmentSize);
       const lastContig = chain.lastContiguous;
+      firstMissingSegment =
+        chain.missing.length > 0 ? formatSegment(record.timeline, chain.missing[0]!, record.walSegmentSize) : null;
       const lastInstant =
         lastContig !== null && lastContig >= stopSeg
           ? (segLastModified.get(lastContig) ?? record.stopTime)
@@ -318,7 +363,11 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       if (chain.lastSegment === null || chain.lastSegment < stopSeg) {
         return fail(`base ${record.backupId} has incomplete WAL coverage through stopSeg ${stopSeg}`);
       }
-      availableSegments = allWal;
+      // Segments beyond the window end (including any after a later gap) are out of this restore.
+      availableSegments = allWal.filter((seg) => {
+        const parsed = parseSegment(seg.name, record.walSegmentSize)!;
+        return parsed.index <= windowEnd;
+      });
     }
 
     // Require history file presence up front for timeline > 1.
@@ -330,7 +379,6 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       }
     }
 
-    const startSegName = formatSegment(record.timeline, startSeg, record.walSegmentSize);
     const chosen = new Set(
       walWindowsToStage({
         segments: availableSegments,
@@ -401,6 +449,8 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     timings.baseDownload += Math.round(performance.now() - tDown0);
     totalPlaintextBytes += firstPartBytes.length;
     totalCiphertextBytes += record.parts[0]!.ciphertextBytes;
+    baseCiphertextBytes += record.parts[0]!.ciphertextBytes;
+    extractPlaintextBytes += firstPartBytes.length;
 
     const tarProc = targetTransport.spawn(commandArgv.tarExtract(targetConfig.pgdata));
     const tarErr: Buffer[] = [];
@@ -426,6 +476,8 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         timings.baseDownload += Math.round(performance.now() - tDown);
         totalPlaintextBytes += raw.length;
         totalCiphertextBytes += part.ciphertextBytes;
+        baseCiphertextBytes += part.ciphertextBytes;
+        extractPlaintextBytes += raw.length;
 
         const tExt = performance.now();
         await writeWithBackpressure(tarProc.stdin, raw);
@@ -487,6 +539,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       walBytesDownloaded += plaintext.length;
       totalPlaintextBytes += plaintext.length;
       totalCiphertextBytes += sealed.length;
+      walCiphertextBytes += sealed.length;
     }
     timings.walFetch += Math.round(performance.now() - tWal);
   };
@@ -502,6 +555,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       await targetTransport.writeSpoolFile(historyName, plaintext);
       totalPlaintextBytes += plaintext.length;
       totalCiphertextBytes += sealed.length;
+      walCiphertextBytes += sealed.length;
       timings.walFetch += Math.round(performance.now() - tHist);
     }
   } catch (error) {
@@ -515,22 +569,81 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   let replayTimestamp: string | null = null;
   let pgStarted = false;
 
-  const startPg = async () => {
+  const startPg = async (): Promise<{ code: number; stderr: string; postmasterAlive: boolean }> => {
+    // Classify only the current attempt's log: drop the previous attempt's lines first, so a retry
+    // is never routed by the first attempt's "recovery ended before configured recovery target".
+    await targetTransport.run(commandArgv.rm(`${targetConfig.stagingDir}/postgres.log`)).catch(() => {});
     const argv = commandArgv.pgCtl(
       targetConfig.pgdata,
       "-l",
       `${targetConfig.stagingDir}/postgres.log`,
       "-w",
+      "-t",
+      String(replayTimeoutSecs),
       "start",
       targetConfig.postgresOptions,
     );
-    return targetTransport.run(argv, { timeoutMs: replayTimeoutMs });
+    try {
+      const res = await targetTransport.run(argv, { timeoutMs: replayTimeoutMs });
+      if (res.code !== 0 && (await postmasterAlive().catch(() => false))) {
+        // `pg_ctl -w` timed out but the postmaster is recovering: unknown state, not a refusal.
+        pgStarted = true;
+        return { code: res.code, stderr: res.stderr, postmasterAlive: true };
+      }
+      return { code: res.code, stderr: res.stderr, postmasterAlive: false };
+    } catch (error) {
+      // The exec itself failed (deadline, transport): the postmaster may still have been launched.
+      if (await postmasterAlive().catch(() => false)) {
+        pgStarted = true;
+        return { code: -1, stderr: error instanceof Error ? error.message : String(error), postmasterAlive: true };
+      }
+      throw error;
+    }
   };
 
-  const stopPg = async () => {
-    if (!pgStarted) return;
-    await targetTransport.run(commandArgv.pgCtl(targetConfig.pgdata, "-m", "fast", "stop")).catch(() => {});
-    pgStarted = false;
+  /** `pg_ctl status` exit 0 means the postmaster is up; anything else means it is confirmed down. */
+  const postmasterAlive = async (): Promise<boolean> => {
+    const status = await targetTransport.run(commandArgv.pgCtl(targetConfig.pgdata, "status"));
+    return status.code === 0;
+  };
+
+  /**
+   * Confirmed shutdown: `pg_ctl -m fast -t <budget> stop` must exit 0 and the postmaster must be
+   * gone before the volume is handed over. Returns ok=false with the log tail when the server
+   * cannot be confirmed down; callers then refuse with exit 3 and no receipt.
+   */
+  const stopPg = async (): Promise<{ ok: boolean; logTail?: string }> => {
+    if (!pgStarted) return { ok: true };
+    const stopRes = await targetTransport.run(
+      commandArgv.pgCtl(targetConfig.pgdata, "-m", "fast", "-t", String(replayTimeoutSecs), "stop"),
+      { timeoutMs: replayTimeoutMs },
+    );
+    if (stopRes.code !== 0) {
+      const tail = await targetTransport.readLogTail().catch(() => "");
+      return { ok: false, logTail: tail || stopRes.stderr.trim() || undefined };
+    }
+    const confirmDeadline = Date.now() + Math.min(30_000, replayTimeoutMs);
+    while (Date.now() < confirmDeadline) {
+      if (!(await postmasterAlive().catch(() => true))) {
+        pgStarted = false;
+        return { ok: true };
+      }
+      await sleep(pollIntervalMs);
+    }
+    const tail = await targetTransport.readLogTail().catch(() => "");
+    return { ok: false, logTail: tail || undefined };
+  };
+
+  /** Stop with confirmation, then refuse: no receipt is ever written over an unconfirmed server. */
+  const failAfterStop = async (reason: string, extra: Partial<RestoreLiveResult> = {}): Promise<RestoreLiveResult> => {
+    const stopped = await stopPg();
+    if (!stopped.ok) {
+      return fail(
+        `refusing receipt: PostgreSQL could not be confirmed stopped after ${reason} (${stopped.logTail ?? "no log tail"})`,
+        { ...extra, logTail: stopped.logTail ?? extra.logTail },
+      );
+    }
+    return fail(reason, extra);
   };
 
   const writeRecoveryConfig = async (effectiveTargetTime: string | null) => {
@@ -593,7 +706,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
           .filter(Boolean)
           .sort()
           .pop() ?? null;
-      const passes = endOfWalPasses({
+      // A gap-truncated chain never earns end-of-WAL evidence: a segment needed to reach T is
+      // known missing, so upload times and heartbeats cannot prove the archive extends to T.
+      const passes = !truncatedAtGap && endOfWalPasses({
         targetTime,
         newestSegmentAt,
         heartbeat,
@@ -607,9 +722,16 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       }
       await writeRecoveryConfig(null);
       const retryStart = await startPg();
-      if (retryStart.code !== 0) {
+      if (retryStart.code !== 0 && !retryStart.postmasterAlive) {
         const retryLog = await targetTransport.readLogTail();
-        return fail(`end-of-wal replay start failed (${retryStart.code}): ${retryStart.stderr.trim()}`, {
+        // Name the current attempt's own FATAL line: the log is reset before every start (P1-7).
+        const fatal = retryLog
+          .split(/\r?\n/)
+          .filter((line) => line.includes("FATAL:"))
+          .pop()
+          ?.trim();
+        const cause = fatal ?? retryStart.stderr.trim();
+        return fail(`end-of-wal replay start failed (${retryStart.code}): ${cause}`, {
           logTail: retryLog,
         });
       }
@@ -619,7 +741,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       const tProm = performance.now();
       replayTimestamp = await readReplayTimestamp();
       timings.promote = Math.round(performance.now() - tProm);
-      targetReached = "end-of-wal";
+      targetReached = truncatedAtGap ? "earlier" : "end-of-wal";
       if (passes) {
         endOfWalEvidence = {
           baseTimeline: record.timeline,
@@ -656,7 +778,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     };
     if (isLatest || directToEnd) {
       const startRes = await startPg();
-      if (startRes.code !== 0) {
+      if (startRes.code !== 0 && !startRes.postmasterAlive) {
         const logTail = await targetTransport.readLogTail();
         return fail(`pg_ctl start failed (${startRes.code}): ${startRes.stderr.trim()}`, { logTail });
       }
@@ -666,41 +788,14 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       const tProm = performance.now();
       replayTimestamp = await readReplayTimestamp();
       timings.promote = Math.round(performance.now() - tProm);
-      targetReached = "latest";
-      if (directToEnd) {
-        const newestSegmentAt =
-          availableSegments
-            .map((s) => s.lastModified)
-            .filter(Boolean)
-            .sort()
-            .pop() ?? null;
-        const passes = endOfWalPasses({
-          targetTime,
-          newestSegmentAt,
-          heartbeat,
-          timeline: record.timeline,
-        });
-        targetReached = "end-of-wal";
-        if (passes) {
-          endOfWalEvidence = {
-            baseTimeline: record.timeline,
-            newestSegmentAt,
-            heartbeat: heartbeat
-              ? {
-                  checkedAt: heartbeat.checkedAt,
-                  timeline: heartbeat.timeline,
-                  unarchivedBytes: heartbeat.unarchivedBytes,
-                  spoolDepth: heartbeat.spoolDepth,
-                }
-              : null,
-          };
-        }
-      }
+      // A gap-truncated chain replays only to the end of the continuous chain: an `earlier`
+      // restore, never a `latest` pass, for instant and `latest` requests alike.
+      targetReached = truncatedAtGap ? "earlier" : "latest";
     } else {
       let alreadyWidened = false;
       while (true) {
         const startRes = await startPg();
-        if (startRes.code === 0) {
+        if (startRes.code === 0 || startRes.postmasterAlive) {
           pgStarted = true;
           // Wait until paused at target (or promoted). Detect a server stop during recovery
           // without waiting for the full deadline: pg_ctl -w start returns once read-only
@@ -739,25 +834,35 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
               alreadyWidened,
             });
             if (probeOutcome.action === "refuse") {
-              await stopPg();
-              return fail(`replay stopped: ${probeOutcome.reason}`, { logTail: stoppedLogTail });
+              return failAfterStop(`replay stopped: ${probeOutcome.reason}`, { logTail: stoppedLogTail });
             }
             if (probeOutcome.action === "widen-and-retry") {
-              await stopPg();
+              const stoppedForWiden = await stopPg();
+              if (!stoppedForWiden.ok) {
+                return fail(
+                  `refusing receipt: PostgreSQL could not be confirmed stopped before widen-and-retry (${stoppedForWiden.logTail ?? "no log tail"})`,
+                  { logTail: stoppedForWiden.logTail ?? stoppedLogTail },
+                );
+              }
               const widenFail = await widenOnce(unstagedProbe, stoppedLogTail);
               if (widenFail) return widenFail;
               alreadyWidened = true;
               continue;
             }
-            await stopPg();
+            const stoppedForEnd = await stopPg();
+            if (!stoppedForEnd.ok) {
+              return fail(
+                `refusing receipt: PostgreSQL could not be confirmed stopped before the end-of-WAL restart (${stoppedForEnd.logTail ?? "no log tail"})`,
+                { logTail: stoppedForEnd.logTail ?? stoppedLogTail },
+              );
+            }
             const endFail = await restartAtEndOfWal(stoppedLogTail);
             if (endFail) return endFail;
             break;
           }
           if (!paused) {
             const logTail = await targetTransport.readLogTail();
-            await stopPg();
-            return fail("PostgreSQL did not pause at configured recovery_target_time", { logTail });
+            return failAfterStop("PostgreSQL did not pause at configured recovery_target_time", { logTail });
           }
           replayTimestamp = await readReplayTimestamp();
           timings.replay = Math.round(performance.now() - tReplay);
@@ -768,8 +873,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
           );
           if (resumeRes.code !== 0) {
             const logTail = await targetTransport.readLogTail();
-            await stopPg();
-            return fail(`pg_wal_replay_resume() failed: ${resumeRes.stderr.trim()}`, { logTail });
+            return failAfterStop(`pg_wal_replay_resume() failed: ${resumeRes.stderr.trim()}`, { logTail });
           }
           await waitUntilPromoted();
           timings.promote = Math.round(performance.now() - tProm);
@@ -817,8 +921,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       commandArgv.psql(config.source.role, "CREATE TEMP TABLE sentbase_recovery_probe (ok int)"),
     );
     if (probeRes.code !== 0) {
-      await stopPg();
-      return fail(`write probe failed (${probeRes.code}): ${probeRes.stderr.trim()}`);
+      return failAfterStop(`write probe failed (${probeRes.code}): ${probeRes.stderr.trim()}`);
     }
 
     const checkResults: { name: string; row: string }[] = [];
@@ -828,26 +931,31 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         timeoutMs: targetTransport.transferTimeoutMs,
       });
       if (res.code !== 0) {
-        await stopPg();
-        return fail(`tenant check ${check.name} failed (${res.code}): ${res.stderr.trim()}`);
+        return failAfterStop(`tenant check ${check.name} failed (${res.code}): ${res.stderr.trim()}`);
       }
       const rows = res.stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
       if (rows.length !== 1) {
-        await stopPg();
-        return fail(
+        return failAfterStop(
           `tenant check ${check.name} returned ${rows.length} row(s), expected 1 (stdout=${JSON.stringify(res.stdout.slice(0, 200))}, stderr=${JSON.stringify(res.stderr.slice(0, 200))})`,
         );
       }
       checkResults.push({ name: check.name, row: rows[0]! });
     }
 
-    // Permanent postgresql.auto.conf (archive_mode = off), remove stagingDir, stop cleanly.
+    // Permanent postgresql.auto.conf (archive_mode = off), remove stagingDir, stop cleanly. The
+    // receipt is written only after the server is confirmed down.
     await targetTransport.writePgdataFile("postgresql.auto.conf", permanentAutoConf(existingAutoConf));
     await targetTransport.run(["rm", "-rf", targetConfig.stagingDir]);
-    await stopPg();
+    const stoppedFinal = await stopPg();
+    if (!stoppedFinal.ok) {
+      return fail(
+        `refusing receipt: PostgreSQL could not be confirmed stopped (${stoppedFinal.logTail ?? "no log tail"})`,
+        { logTail: stoppedFinal.logTail },
+      );
+    }
     timings.checks = Math.max(1, Math.round(performance.now() - tChecks));
 
     const stopMs = Date.parse(record.stopTime);
@@ -862,9 +970,14 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       databaseBytes: record.uncompressedBytes,
       base: { backupId: record.backupId, ageMinutes: baseAgeMinutes, bytes: record.uncompressedBytes },
       wal: { segments: stagedSet.size, bytes: walBytesDownloaded },
-      targetTime: allowEarlier && targetReached === "end-of-wal" && !endOfWalEvidence ? "latest" : targetTime,
-      targetReached: allowEarlier && targetReached === "end-of-wal" && !endOfWalEvidence ? "latest" : targetReached,
+      targetTime,
+      targetReached,
       ...(endOfWalEvidence ? { endOfWalEvidence } : {}),
+      // The gap fields ride only on `earlier`: a pause exactly at T with a later gap in the
+      // window is a clean `instant` pass, since replay never needed the truncated tail.
+      ...(targetReached === "earlier" && truncatedAtGap && firstMissingSegment
+        ? { allowEarlier: true as const, gapSegment: firstMissingSegment }
+        : {}),
       kid: record.kid ?? "none",
       bucket: readTarget.bucket,
       failureDomain: readTarget.failureDomain,
@@ -873,6 +986,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       synthetic: options.synthetic ?? false,
       plaintextBytes: totalPlaintextBytes,
       ciphertextBytes: totalCiphertextBytes,
+      baseCiphertextBytes,
+      extractBytes: extractPlaintextBytes,
+      walCiphertextBytes,
       findings: [],
     });
 
@@ -886,7 +1002,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     };
   } catch (error) {
     const logTail = await targetTransport.readLogTail().catch(() => "");
-    await stopPg();
+    await stopPg().catch(() => undefined);
     return fail(error instanceof Error ? error.message : String(error), {
       diskPreflight: preflightResult,
       logTail: logTail || undefined,

@@ -7,9 +7,9 @@ import { PROFILES } from "./config.js";
  * is what makes RTO and RPO comparable between runs, so the thresholds live here rather than in prose.
  */
 
-export const RECEIPT_SCHEMA = "sentbase-recovery/receipt/1";
+export const RECEIPT_SCHEMA = "sentbase-recovery/receipt/2";
 
-export type TargetReached = "instant" | "end-of-wal" | "latest";
+export type TargetReached = "instant" | "end-of-wal" | "latest" | "earlier";
 
 export type PhaseName = "resolve" | "baseDownload" | "extract" | "walFetch" | "replay" | "promote" | "checks";
 
@@ -55,6 +55,13 @@ export interface Receipt {
   targetReached: TargetReached;
   /** Required when `targetReached === "end-of-wal"` (S11 idle-period proof). */
   endOfWalEvidence?: EndOfWalEvidence;
+  /**
+   * Set only when `targetReached === "earlier"`: a WAL gap truncated the chain, so the restore
+   * stopped at the end of the continuous chain before the requested target. `gapSegment` names
+   * the first missing segment.
+   */
+  allowEarlier?: boolean;
+  gapSegment?: string;
   kid: string | "none";
   bucket: string;
   failureDomain: string;
@@ -116,6 +123,8 @@ export interface ReceiptInput {
   targetTime: string | "latest";
   targetReached: TargetReached;
   endOfWalEvidence?: EndOfWalEvidence;
+  allowEarlier?: boolean;
+  gapSegment?: string;
   kid: string | "none";
   bucket: string;
   failureDomain: string;
@@ -124,14 +133,23 @@ export interface ReceiptInput {
   synthetic?: boolean;
   plaintextBytes?: number;
   ciphertextBytes?: number;
+  /**
+   * Per-phase byte counts for rates: base download moves ciphertext, extract writes plaintext tar
+   * bytes, WAL fetch moves ciphertext. Each falls back to the legacy aggregate when absent, and
+   * every other phase reports 0 (no bulk data moves there).
+   */
+  baseCiphertextBytes?: number;
+  extractBytes?: number;
+  walCiphertextBytes?: number;
   findings?: string[];
 }
 
 export function buildReceipt(input: ReceiptInput): Receipt {
   const rates = emptyTimings() as Record<PhaseName, number>;
   // Only the phases that move bytes have a meaningful rate; the others report zero rather than Infinity.
-  rates.baseDownload = rateMiB(input.base.bytes, input.timings.baseDownload);
-  rates.walFetch = rateMiB(input.wal.bytes, input.timings.walFetch);
+  rates.baseDownload = rateMiB(input.baseCiphertextBytes ?? input.base.bytes, input.timings.baseDownload);
+  rates.extract = rateMiB(input.extractBytes ?? 0, input.timings.extract);
+  rates.walFetch = rateMiB(input.walCiphertextBytes ?? input.wal.bytes, input.timings.walFetch);
   const phaseMs = PHASES.reduce((sum, phase) => sum + input.timings[phase], 0);
   return {
     schema: RECEIPT_SCHEMA,
@@ -147,6 +165,8 @@ export function buildReceipt(input: ReceiptInput): Receipt {
     targetTime: input.targetTime,
     targetReached: input.targetReached,
     ...(input.endOfWalEvidence !== undefined ? { endOfWalEvidence: input.endOfWalEvidence } : {}),
+    ...(input.allowEarlier !== undefined ? { allowEarlier: input.allowEarlier } : {}),
+    ...(input.gapSegment !== undefined ? { gapSegment: input.gapSegment } : {}),
     kid: input.kid,
     bucket: input.bucket,
     failureDomain: input.failureDomain,
@@ -263,8 +283,22 @@ export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResu
   if (!(elapsed <= options.rtoMinutes * 60_000)) {
     findings.push(`RTO ${Math.round(computedPhaseMs / 1000)} s exceeds ${options.rtoMinutes} min or no phase was timed`);
   }
+  // A gap-truncated restore never borrows another outcome: `earlier` is the only outcome that may
+  // carry `allowEarlier`/`gapSegment`, and it must carry both with a well-formed segment name.
+  if (receipt.targetReached === "earlier") {
+    if (receipt.allowEarlier !== true) {
+      findings.push(`targetReached is "earlier" without allowEarlier: true`);
+    }
+    if (typeof receipt.gapSegment !== "string" || !/^[0-9A-F]{24}$/.test(receipt.gapSegment)) {
+      findings.push(`targetReached is "earlier" without a well-formed gapSegment naming the first missing segment`);
+    }
+  } else {
+    if (receipt.allowEarlier === true || receipt.gapSegment !== undefined) {
+      findings.push(`targetReached is ${String(receipt.targetReached)} but the receipt carries gap-truncation fields`);
+    }
+  }
   if (receipt.targetTime === "latest") {
-    if (receipt.targetReached !== "latest") {
+    if (receipt.targetReached !== "latest" && receipt.targetReached !== "earlier") {
       findings.push(`targetTime is "latest" but targetReached is ${String(receipt.targetReached)}`);
     }
   } else if (typeof receipt.targetTime === "string") {
@@ -279,7 +313,7 @@ export function checkReceipt(receipt: Receipt, options: CheckOptions): CheckResu
           `targetReached is "end-of-wal" without valid archive-extent evidence covering ${receipt.targetTime}`,
         );
       }
-    } else {
+    } else if (receipt.targetReached !== "earlier") {
       findings.push(`targetTime ${receipt.targetTime} is incompatible with targetReached ${String(receipt.targetReached)}`);
     }
   } else {
