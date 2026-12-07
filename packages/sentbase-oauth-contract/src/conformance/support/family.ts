@@ -81,10 +81,13 @@ export async function issueFamily(
   grant: ReturnType<typeof grantOf>,
 ): Promise<Outcome<RefreshIssue>> {
   const subject = await run.boot();
-  const outcome = await call(() => subject.withTransaction(async (tx: Tx) => subject.refresh.createFamily(tx, grant)));
+  const outcome = (await call(() =>
+    subject.withTransaction(async (tx: Tx) => subject.refresh.createFamily(tx, grant)),
+  )) as Outcome<RefreshIssue>;
+  if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
   if (outcome.kind === "refused") run.refusals.push("refresh.createFamily:" + outcome.code);
   if (outcome.kind === "error") run.errors.push("refresh.createFamily: " + String(outcome.error));
-  return outcome as Outcome<RefreshIssue>;
+  return outcome;
 }
 
 export async function rotateFamily(run: CaseRun, token: string, client = "c-web"): Promise<Outcome<RefreshIssue>> {
@@ -92,6 +95,7 @@ export async function rotateFamily(run: CaseRun, token: string, client = "c-web"
   const outcome = (await call(() =>
     subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token, clientId: clientOf(run, client) })),
   )) as Outcome<RefreshIssue>;
+  if (outcome.kind === "value") run.registry.add("refresh-token", outcome.value.token);
   if (outcome.kind === "refused") run.refusals.push("refresh.rotate:" + outcome.code);
   if (outcome.kind === "error") run.errors.push("refresh.rotate: " + String(outcome.error));
   return outcome;

@@ -188,35 +188,79 @@ export const caseC1: CaseDefinition = {
     {
       id: "c1.uniform",
       async run(run) {
-        const unknown = await redeem(run, {
+        const subject = await run.boot();
+        const rawRedeem = async (query: { code: string; clientId: string; redirectUri: string; codeVerifier: string }) => {
+          const result = await subject.withTransaction(async (tx: Tx) => subject.codes.redeem(tx, query));
+          if (!result.ok) run.refusals.push("codes.redeem:" + result.error.code);
+          return result;
+        };
+        const unknown = await rawRedeem({
           code: run.secret("authorization-code"),
-          clientId: clientOf(run, "c-web"),
-          redirectUri: redirectOf(run, "c-web"),
+          clientId: clientOf(run, "c-cli"),
+          redirectUri: redirectOf(run, "c-cli"),
           codeVerifier: run.knownVerifier,
         });
-        const used = await issue(run, { codeChallenge: run.knownChallenge });
+        const used = await issue(run, {
+          clientId: clientOf(run, "c-cli"),
+          redirectUri: redirectOf(run, "c-cli"),
+          codeChallenge: run.knownChallenge,
+        });
         const usedQuery = {
           code: used.code,
           clientId: used.payload.clientId,
           redirectUri: used.payload.redirectUri,
           codeVerifier: run.knownVerifier,
         };
-        await redeem(run, usedQuery);
-        const reused = await redeem(run, usedQuery);
-        const expired = await issue(run, { codeChallenge: run.knownChallenge });
+        await rawRedeem(usedQuery);
+        const reused = await rawRedeem(usedQuery);
+        const expired = await issue(run, {
+          clientId: clientOf(run, "c-cli"),
+          redirectUri: redirectOf(run, "c-cli"),
+          codeChallenge: run.knownChallenge,
+        });
         run.advance(T(run.hostPolicy.authCodeTtlSeconds));
-        const stale = await redeem(run, {
+        const stale = await rawRedeem({
           code: expired.code,
           clientId: expired.payload.clientId,
           redirectUri: expired.payload.redirectUri,
           codeVerifier: run.knownVerifier,
         });
-        const shapes = [unknown, reused, stale].map((outcome) => {
-          assert(outcome.kind === "refused", "refusal shape", outcome.kind);
-          return { code: outcome.code, hasRef: outcome.ref !== undefined };
+        const pkce = freshPkce(run);
+        const bound = await issue(run, {
+          clientId: clientOf(run, "c-cli"),
+          redirectUri: redirectOf(run, "c-cli"),
+          codeChallenge: pkce.challenge,
         });
-        const expected = { code: "invalid_grant", hasRef: false };
-        for (const shape of shapes) equal(shape, expected, "uniform refusal");
+        const wrongRedirect = await rawRedeem({
+          code: bound.code,
+          clientId: bound.payload.clientId,
+          redirectUri: "https://client.example.invalid/other",
+          codeVerifier: pkce.verifier,
+        });
+        const wrongVerifier = await rawRedeem({
+          code: bound.code,
+          clientId: bound.payload.clientId,
+          redirectUri: bound.payload.redirectUri,
+          codeVerifier: freshPkce(run).verifier,
+        });
+        const wrongClient = await rawRedeem({
+          code: bound.code,
+          clientId: clientOf(run, "c-alt"),
+          redirectUri: bound.payload.redirectUri,
+          codeVerifier: pkce.verifier,
+        });
+        const expected = { ok: false, error: { v: 1, code: "invalid_grant" } };
+        for (const [cause, result] of [
+          ["unknown", unknown],
+          ["used", reused],
+          ["expired", stale],
+          ["wrong-redirect", wrongRedirect],
+          ["wrong-verifier", wrongVerifier],
+          ["wrong-client", wrongClient],
+        ] as const) {
+          assert(!result.ok, "uniform refusal " + cause, "accepted", "accepted");
+          equal(result, expected, "uniform refusal " + cause);
+        }
       },
     },
     {

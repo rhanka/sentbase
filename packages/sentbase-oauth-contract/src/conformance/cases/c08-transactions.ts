@@ -41,9 +41,11 @@ async function ownFamily(run: CaseRun, subject: Awaited<ReturnType<CaseRun["boot
   await subject.withTransaction(async (tx: Tx) =>
     subject.consent.grant(tx, key, ["tasks.read", "tasks.write", "offline_access"]),
   );
-  return subject.withTransaction(async (tx: Tx) =>
+  const result = await subject.withTransaction(async (tx: Tx) =>
     subject.refresh.createFamily(tx, { ...key, scope: "tasks.read offline_access" }),
   );
+  if (result.ok) run.registry.add("refresh-token", result.value.token);
+  return result;
 }
 
 export const caseC8: CaseDefinition = {
@@ -174,16 +176,20 @@ export const caseC8: CaseDefinition = {
           subject.refresh.rotate(tx, { token: family.value.token, clientId: clientOf(run, "c-web") }),
         );
         assert(retried.ok, "rotate after the trigger was dropped", undefined, "refused");
+        run.registry.add("refresh-token", retried.value.token);
       },
     },
     {
       id: "c8.jwks-atomic",
       async run(run) {
+        const schema = await run.isolate("c8jwks");
+        const manifest = run.fixture.manifest({ schema });
         const trigger = `l03_c8j_${run.identity.runId}`;
-        const schema = run.manifest.schema;
-        const table = `"${schema}"."${run.manifest.signingKeys.table}"`;
-        const before = await rowDigest(run.fixture.adminSql, run.manifest);
-        const subject = await run.boot();
+        const table = `"${schema}"."${manifest.signingKeys.table}"`;
+        const subject = await run.boot(schema);
+        await subject.jwks.create();
+        await subject.jwks.create();
+        const before = await rowDigest(run.fixture.adminSql, manifest);
         const published = await subject.jwks.listPublic();
         await run.fixture.adminSql.query(
           `CREATE OR REPLACE FUNCTION "${schema}".${trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -195,15 +201,47 @@ export const caseC8: CaseDefinition = {
         try {
           const created = await guarded(() => subject.jwks.create());
           assert(created.kind === "storage", "jwks.create under a failing insert", created.kind);
-          const after = await rowDigest(run.fixture.adminSql, run.manifest);
+          const after = await rowDigest(run.fixture.adminSql, manifest);
           equal(after, before, "signing key rows changed by a failed create");
           equal((await subject.jwks.listPublic()).length, published.length, "a failed create published a key");
         } finally {
           await run.fixture.adminSql.query(`DROP TRIGGER ${trigger} ON ${table}`);
           await run.fixture.adminSql.query(`DROP FUNCTION "${schema}".${trigger}_fn()`);
         }
+
+        // Trigger raising on the second updated row during rewrap(): after it is dropped, rewrap()
+        // completes and every envelope still recovers (§5.2 c8.jwks-atomic).
+        await run.fixture.kek.rotate();
+        for (const material of run.fixture.kek.testMaterial()) run.registry.add("kek", material);
+        const seq = `l03_c8u_seq_${run.identity.runId}`;
+        const upd = `l03_c8u_${run.identity.runId}`;
+        await run.fixture.adminSql.query(`CREATE SEQUENCE "${schema}".${seq}`);
+        await run.fixture.adminSql.query(
+          `CREATE OR REPLACE FUNCTION "${schema}".${upd}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF nextval('"${schema}".${seq}') >= 2 THEN
+               RAISE EXCEPTION 'l03 injected rewrap failure';
+             END IF;
+             RETURN NEW;
+           END $$`,
+        );
+        await run.fixture.adminSql.query(
+          `CREATE TRIGGER ${upd} BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION "${schema}".${upd}_fn()`,
+        );
+        try {
+          const rewrapped = await guarded(() => subject.jwks.rewrap());
+          assert(rewrapped.kind === "storage", "jwks.rewrap under a failing second update", rewrapped.kind);
+        } finally {
+          await run.fixture.adminSql.query(`DROP TRIGGER ${upd} ON ${table}`);
+          await run.fixture.adminSql.query(`DROP FUNCTION "${schema}".${upd}_fn()`);
+          await run.fixture.adminSql.query(`DROP SEQUENCE "${schema}".${seq}`);
+        }
+        const completed = await subject.jwks.rewrap();
+        equal(completed.remaining, 0, "rewrap completed after trigger dropped");
+        await run.close(subject);
         const recovered = await run.fixture.recover({ schema });
-        assert(recovered.ok, "recover after a failed create");
+        assert(recovered.ok, "recover after a failed create and failed rewrap");
+        equal(recovered.value.length, published.length, "every envelope still recovers");
       },
     },
     {
@@ -287,8 +325,10 @@ export const caseC8: CaseDefinition = {
         // must be refused. A rotate that was itself refused leaves nothing to present, and the
         // family is already revoked, which is the same verdict for the caller.
         if (rotated.kind === "value") {
+          const nextToken = rotatedToken(rotated);
+          run.registry.add("refresh-token", nextToken);
           const reuse = await call(() =>
-            subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: rotatedToken(rotated), clientId: clientOf(run, "c-web") })),
+            subject.withTransaction(async (tx: Tx) => subject.refresh.rotate(tx, { token: nextToken, clientId: clientOf(run, "c-web") })),
           );
           assert(reuse.kind === "refused", "successor of a revoked family", reuse.kind);
         } else {
@@ -299,39 +339,45 @@ export const caseC8: CaseDefinition = {
     {
       id: "c8.race-mix",
       async run(run) {
-        // The four racers are the same four operations every round; only the family changes. One
-        // subject per racer for the whole check, with the family kept in `prepared`.
+        // §5.2: parallel rotate ×4, consent.withdraw, membership.invalidate, revokeFamily.
         const key = {
           clientId: clientOf(run, "c-web"),
           principalId: principalOf(run, "u-ada"),
           tenantId: tenantOf(run, "t-alpha"),
         };
-        const racers = await Promise.all(Array.from({ length: 4 }, () => run.boot()));
-        const subjects = await Promise.all(Array.from({ length: run.policy.raceRounds }, () => run.boot()));
-        const prepared: Array<{ familyId: string; token: string; subject: Awaited<ReturnType<CaseRun["boot"]>> }> = [];
+        const racers = await Promise.all(Array.from({ length: 7 }, () => run.boot()));
+        const seeder = await run.boot();
+        const prepared: Array<{ familyId: string; token: string }> = [];
         const seen: string[] = [];
         const rounds = await runRace({
           racers: racers.length,
           rounds: run.policy.raceRounds,
-          async prepare(round) {
-            const subject = at(subjects, round);
-            const family = await subject.withTransaction(async (tx: Tx) =>
-              subject.refresh.createFamily(tx, { ...key, scope: "tasks.read offline_access" }),
+          async prepare() {
+            await seeder.withTransaction(async (tx: Tx) =>
+              seeder.consent.grant(tx, key, ["tasks.read", "tasks.write", "offline_access"]),
+            );
+            const family = await seeder.withTransaction(async (tx: Tx) =>
+              seeder.refresh.createFamily(tx, { ...key, scope: "tasks.read offline_access" }),
             );
             assert(family.ok, "createFamily", undefined, "refused");
-            prepared.push({ familyId: family.value.familyId, token: family.value.token, subject });
+            run.registry.add("refresh-token", family.value.token);
+            prepared.push({ familyId: family.value.familyId, token: family.value.token });
           },
           racer: async (index, round) => {
             const racer = at(racers, index);
             const { token, familyId } = at(prepared, round);
             const outcome = await guarded(() =>
               racer.withTransaction(async (tx: Tx) => {
-                if (index === 0) return racer.refresh.rotate(tx, { token, clientId: key.clientId });
-                if (index === 1) return racer.consent.withdraw(tx, key, ["tasks.write"]);
-                if (index === 2) return racer.membership.invalidate(tx, key);
+                if (index < 4) return racer.refresh.rotate(tx, { token, clientId: key.clientId });
+                if (index === 4) return racer.consent.withdraw(tx, key, ["tasks.write"]);
+                if (index === 5) return racer.membership.invalidate(tx, key);
                 return racer.refresh.revokeFamily(tx, familyId);
               }),
             );
+            if (index < 4 && outcome.kind === "value") {
+              const rotated = outcome.value as { token?: string } | undefined;
+              if (rotated && typeof rotated.token === "string") run.registry.add("refresh-token", rotated.token);
+            }
             if (outcome.kind === "error" || outcome.kind === "storage") seen.push(renderError(outcome.kind === "error" ? outcome.error : outcome.failure));
             if (outcome.kind === "refused") seen.push(outcome.code);
             return outcome;
@@ -342,14 +388,14 @@ export const caseC8: CaseDefinition = {
             assert(outcome.kind === "value" || outcome.kind === "refused", "race-mix round " + round, outcome.kind);
             if (outcome.kind === "refused") assert(["invalid_grant", "consent_required"].includes(outcome.code), "race-mix refusal", outcome.code);
           }
-          const { familyId, subject } = at(prepared, round);
-          const after = await subject.withTransaction(async (tx: Tx) => subject.refresh.familyStatus(tx, familyId));
+          const { familyId } = at(prepared, round);
+          const after = await seeder.withTransaction(async (tx: Tx) => seeder.refresh.familyStatus(tx, familyId));
           if (after.status === "revoked") equal(after.liveLeaves, 0, "revoked family with live leaves in round " + round);
         }
         for (const line of seen.filter((line) => line.includes("40P01") || line.includes("40001") || line.includes("storage_failure"))) {
           run.errors.push("race-mix: " + line);
         }
-        for (const subject of [...racers, ...subjects]) await run.close(subject);
+        for (const subject of [...racers, seeder]) await run.close(subject);
       },
     },
   ],
