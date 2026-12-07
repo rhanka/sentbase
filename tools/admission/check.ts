@@ -10,6 +10,13 @@ import { allArtifactPins, type ArtifactPin } from "./pins.js";
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
 import { artifactEvidenceMatchesPin, buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
+  validateArtifactEvidence,
+  validateComponents,
+  validateImageEvidence,
+  validatePolicy,
+  validateSbom,
+} from "./schema.js";
+import {
   decisionWarning,
   evaluateSubjects,
   utcDay,
@@ -62,6 +69,8 @@ export interface CheckInput {
   candidates: Candidate[];
   /** Whether the committed npm SBOM equals a fresh in-memory generation. */
   npmSbomFresh?: boolean;
+  /** Schema or file-read drift findings collected before evaluation (always exit 2). */
+  schemaDrift?: string[];
 }
 
 export interface CheckReport {
@@ -174,9 +183,11 @@ function decisionProblems(decision: unknown): string[] {
 
 /** Every rule of §5.3 over the in-memory register. Pure: the caller loads the files. */
 export function checkRegister(input: CheckInput): CheckReport {
-  const drift: string[] = [];
+  const drift: string[] = [...(input.schemaDrift ?? [])];
   const failures: string[] = [];
   const warnings: string[] = [];
+
+  for (const err of validatePolicy(input.policy)) drift.push(`invalid-schema:${err}`);
 
   // 1. Validate decisions before evaluating subjects so malformed files never throw.
   const validDecisions: Decision[] = [];
@@ -204,12 +215,23 @@ export function checkRegister(input: CheckInput): CheckReport {
   // 4. verdicts.json and REPORT.md recomputed in memory and byte-compared.
   const rows = evaluateSubjects(input.subjects, input.policy, validDecisions, input.nowDay);
   const expectedVerdicts = renderVerdicts(input.policy, rows);
-  if (!jsonEquals(JSON.parse(expectedVerdicts), JSON.parse(input.verdictsText))) drift.push("verdicts.json is stale or hand-edited");
+  if (!input.verdictsText) {
+    drift.push("verdicts.json is missing");
+  } else {
+    try {
+      if (!jsonEquals(JSON.parse(expectedVerdicts), JSON.parse(input.verdictsText))) {
+        drift.push("verdicts.json is stale or hand-edited");
+      }
+    } catch {
+      drift.push("verdicts.json is invalid JSON");
+    }
+  }
   const expectedReport = renderReport(rows);
   // The report is part of the register: absent is as wrong as stale, never silently exempt.
   if (input.reportText !== expectedReport) drift.push("REPORT.md is stale, hand-edited or missing");
 
-  // 3. every pin has evidence, every evidence file has a pin (images and URL artifacts).
+  // 3. every pin has evidence, every evidence file has a pin (images and URL artifacts), and every
+  // evidence file conforms to the evidence schema.
   const pinned = new Set<string>();
   const pinnedArtifacts = new Set<string>();
   const artifactPinByHex = new Map((input.artifactPins ?? []).map((pin) => [pin.sha256, pin]));
@@ -229,11 +251,15 @@ export function checkRegister(input: CheckInput): CheckReport {
       }
     }
   }
-  for (const hex of input.evidence.keys()) {
+  for (const [hex, ev] of input.evidence.entries()) {
     if (!pinned.has(hex)) drift.push(`orphan-evidence:${hex}`);
+    const problems = validateImageEvidence(hex, ev);
+    if (problems.length > 0) drift.push(`invalid-evidence:${hex}:${problems.join(",")}`);
   }
-  for (const hex of input.artifacts.keys()) {
+  for (const [hex, art] of input.artifacts.entries()) {
     if (!pinnedArtifacts.has(hex)) drift.push(`orphan-artifact-evidence:${hex}`);
+    const problems = validateArtifactEvidence(hex, art);
+    if (problems.length > 0) drift.push(`invalid-artifact-evidence:${hex}:${problems.join(",")}`);
   }
 
   // 2. SBOM input hashes, and the npm document itself: it reads only committed files.
@@ -318,26 +344,66 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   status: Record<string, unknown> | null;
 } {
   const admission = join(root, "admission");
+  const schemaDrift: string[] = [];
   const policyText = readFileSync(join(admission, "policy.json"), "utf8");
   const policy = JSON.parse(policyText) as Policy;
   const nowDay = options.nowDay ?? todayUtcDay();
 
+  const tryReadJson = (path: string, label: string): { ok: true; value: unknown; text: string } | { ok: false } => {
+    if (!existsSync(path)) {
+      schemaDrift.push(`missing:${label}`);
+      return { ok: false };
+    }
+    const text = readFileSync(path, "utf8");
+    try {
+      return { ok: true, value: JSON.parse(text), text };
+    } catch {
+      schemaDrift.push(`invalid-json:${label}`);
+      return { ok: false };
+    }
+  };
+
   const evidence = new Map<string, Evidence>();
   for (const file of listDir(join(admission, "evidence/images"))) {
     if (!file.endsWith(".json")) continue;
-    evidence.set(file.slice(0, -5), readJson<Evidence>(join(admission, "evidence/images", file)));
+    const loaded = tryReadJson(join(admission, "evidence/images", file), `evidence/images/${file}`);
+    if (loaded.ok) evidence.set(file.slice(0, -5), loaded.value as Evidence);
   }
   const artifacts = new Map<string, unknown>();
   for (const file of listDir(join(admission, "evidence/artifacts"))) {
     if (!file.endsWith(".json")) continue;
-    artifacts.set(file.slice(0, -5), readJson(join(admission, "evidence/artifacts", file)));
+    const loaded = tryReadJson(join(admission, "evidence/artifacts", file), `evidence/artifacts/${file}`);
+    if (loaded.ok) artifacts.set(file.slice(0, -5), loaded.value);
   }
   const versions = readJson<Parameters<typeof ledgerPins>[0]>(join(root, "tools/cnpg-lab/versions.json"));
   const pins = ledgerPins(versions);
   const artifactPins = allArtifactPins(root);
-  // The same subject list `make admission-verdicts` writes: one builder for both halves.
-  const subjects = buildRegisterSubjects(root, policy);
-  const candidates = readJson<Candidate[]>(join(admission, "components.json"));
+
+  const componentsLoaded = tryReadJson(join(admission, "components.json"), "components.json");
+  let candidates: Candidate[] = [];
+  if (componentsLoaded.ok) {
+    const compErrors = validateComponents(componentsLoaded.value);
+    for (const err of compErrors) schemaDrift.push(`invalid-schema:${err}`);
+    if (compErrors.length === 0) candidates = componentsLoaded.value as Candidate[];
+  }
+
+  const npmLoaded = tryReadJson(join(admission, "sbom/npm.cdx.json"), "sbom/npm.cdx.json");
+  const cargoLoaded = tryReadJson(join(admission, "sbom/cargo.cdx.json"), "sbom/cargo.cdx.json");
+  if (npmLoaded.ok) {
+    for (const err of validateSbom(npmLoaded.value, "npm")) schemaDrift.push(`invalid-schema:npm:${err}`);
+  }
+  if (cargoLoaded.ok) {
+    for (const err of validateSbom(cargoLoaded.value, "cargo")) schemaDrift.push(`invalid-schema:cargo:${err}`);
+  }
+
+  let subjects: Subject[] = [];
+  if (componentsLoaded.ok && npmLoaded.ok && cargoLoaded.ok) {
+    try {
+      subjects = buildRegisterSubjects(root, policy);
+    } catch (error) {
+      schemaDrift.push(`invalid-register:${(error as Error).message}`);
+    }
+  }
 
   const decisions: unknown[] = [];
   const decisionsDir = join(admission, "decisions");
@@ -358,21 +424,21 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
 
   const withReasons = subjects;
 
-  const npmText = readFileSync(join(admission, "sbom/npm.cdx.json"), "utf8");
-  const cargoText = readFileSync(join(admission, "sbom/cargo.cdx.json"), "utf8");
-  const sbomProperty = (text: string) => {
-    const document = JSON.parse(text) as { metadata?: { properties?: { name: string; value: string }[] } };
-    return document.metadata?.properties?.find((property) => property.name === "sentbase:inputSha256")?.value ?? "";
+  const sbomProperty = (value: unknown) => {
+    const document = value as { metadata?: { properties?: { name: string; value: string }[] } };
+    return document?.metadata?.properties?.find((property) => property.name === "sentbase:inputSha256")?.value ?? "";
   };
   const npmInput = npmInputSha256(root);
   // The npm SBOM reads only committed files, so it is recomputed even offline: a hand-edited
   // licence cannot hide behind an intact `sentbase:inputSha256`.
-  const npmDrift = jsonEquals(JSON.parse(renderNpmSbom(root)), JSON.parse(npmText));
+  const npmDrift = npmLoaded.ok ? jsonEquals(JSON.parse(renderNpmSbom(root)), npmLoaded.value) : false;
+  const verdictsPath = join(admission, "verdicts.json");
+  const verdictsText = existsSync(verdictsPath) ? readFileSync(verdictsPath, "utf8") : "";
 
   const input: CheckInput = {
     policy,
     subjects: withReasons,
-    verdictsText: readFileSync(join(admission, "verdicts.json"), "utf8"),
+    verdictsText,
     reportText: existsSync(join(admission, "REPORT.md")) ? readFileSync(join(admission, "REPORT.md"), "utf8") : "",
     evidence: evidence as Map<string, unknown>,
     artifacts,
@@ -380,11 +446,15 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     decisions,
     nowDay,
     inputSha256: { npm: npmInput, cargo: cargoInputSha256(root) },
-    committedInputSha256: { npm: sbomProperty(npmText), cargo: sbomProperty(cargoText) },
+    committedInputSha256: {
+      npm: npmLoaded.ok ? sbomProperty(npmLoaded.value) : "",
+      cargo: cargoLoaded.ok ? sbomProperty(cargoLoaded.value) : "",
+    },
     files: referencedFiles(root, policy),
     referenceBlocked: pins.filter((pin) => pin.scope === "reference-blocked").map((pin) => `${pin.repository}:${pin.tag}`),
     candidates,
     npmSbomFresh: npmDrift,
+    schemaDrift,
   };
 
   const report = checkRegister(input);
