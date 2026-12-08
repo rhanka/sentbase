@@ -7,7 +7,8 @@ export type PlacementMode = (typeof placementModes)[number];
 export const tenantMajors = [18] as const;
 export type TenantMajor = (typeof tenantMajors)[number];
 /** The operator-only D4 PostGIS operand is pinned at `16-3.4` and no PostGIS image exists for a later
- *  major, so the `postgis` flavor keeps asking major 16 until such an operand is admitted. */
+ *  major, so the `postgis` flavor keeps asking major 16 until such an operand is admitted. It is
+ *  operator-only (EX-20261208-03): a tenant request never selects it. */
 export const postgisMajors = [16] as const;
 export type EngineMajor = TenantMajor | (typeof postgisMajors)[number];
 export type Environment = string;
@@ -85,8 +86,10 @@ export const databaseRequestV1Schema = {
       name: identifier,
       engine: obj(
         {
-          major: { type: "integer", enum: [...tenantMajors, ...postgisMajors] },
-          flavor: choice("standard", "postgis"),
+          // Tenant requests carry a tenant operand and the standard flavor only: the PostGIS flavor
+          // and its major are operator-only (EX-20261208-03) and never appear in this contract.
+          major: { type: "integer", enum: [...tenantMajors] },
+          flavor: choice("standard"),
           extensions: { type: "array", items: str(/^[a-z][a-z0-9_]{0,62}$/), minItems: 0, uniqueItems: true },
         },
         ["major", "flavor"],
@@ -220,9 +223,11 @@ export function validateDatabaseRequest(input: unknown): ValidationResult {
     refuse("$.size.memoryLimit", "Memory limit must cover the request");
   if (request.engine.flavor === "standard" && request.engine.extensions?.includes("postgis"))
     refuse("$.engine.extensions", "PostGIS requires the PostGIS image family");
-  const admittedMajors: readonly number[] =
-    request.engine.flavor === "postgis" ? postgisMajors : tenantMajors;
-  if (!admittedMajors.includes(request.engine.major))
+  // The PostGIS operand is operator-only (EX-20261208-03): a tenant request cannot select it, and
+  // asking for the `postgis` extension on the `postgis` flavor does not open the operator path.
+  if (request.engine.flavor === "postgis")
+    refuse("$.engine.flavor", "The PostGIS operand is operator-only and not requestable by a tenant");
+  else if (!(tenantMajors as readonly number[]).includes(request.engine.major))
     refuse("$.engine.major", "No admitted operand for the requested engine family");
   if (request.placement === "cross-tenant-pool") {
     const reason = crossTenantRefusal(request);

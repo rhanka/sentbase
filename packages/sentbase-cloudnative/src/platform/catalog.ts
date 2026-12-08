@@ -20,8 +20,11 @@ function eligible(ledger: readonly ImagePin[], pin: ImagePin, scope: "platform" 
       (other.admission === "not-admitted" || (scope !== "lab" && other.scope === "lab-only")));
 }
 function standardFamily(pin: ImagePin) {
+  // Tenant PostgreSQL operands are exactly `18-standard-trixie` until CNPG admits 19 (owner decision
+  // of 2026-12-08, "18 maintenant, 1.31 dès stable"): no 19 tag, no 16/17 tag, and no `18-<other>`
+  // tag of the same repository may pass.
   return !pin.repository.endsWith("/postgresql") ||
-    (pin.admission === "standard-python-free" && /^(18|19)-standard-/.test(pin.tag));
+    (pin.admission === "standard-python-free" && pin.tag === "18-standard-trixie");
 }
 export function approvedJobDigests(ledger: readonly ImagePin[], scope: "platform" | "lab", actor: "tenant" | "operator" = "tenant") {
   return [...new Set(ledger.filter(pin => eligible(ledger, pin, scope) && standardFamily(pin) &&
@@ -42,13 +45,21 @@ export function admittedImage(ledger: readonly ImagePin[], repository: string, t
     throw new Error("Plain PostgreSQL requires a standard Python-free operand");
   return repository + ":" + tag + "@" + pin.digest;
 }
-export function renderCatalog(catalog: CatalogDefinition, ledger: readonly ImagePin[]) {
+export function renderCatalog(
+  catalog: CatalogDefinition,
+  ledger: readonly ImagePin[],
+  actor: "tenant" | "operator" = "tenant",
+) {
   if (
     !dnsLabel.test(catalog.name) ||
     !catalog.images.length ||
     new Set(catalog.images.map((i) => i.major)).size !== catalog.images.length
   )
     throw new Error("Expected a named catalog with one image per major");
+  // The PostGIS operand is operator-only (EX-20261208-03): the tenant path never renders it. Only an
+  // explicit operator call may build the `postgis` catalog.
+  if (catalog.flavor === "postgis" && actor !== "operator")
+    throw new Error("The PostGIS catalog is operator-only and cannot be rendered for a tenant");
   const family = catalog.flavor === "postgis" ? "/postgis" : "/postgresql";
   // Tenant PostgreSQL operands are 18 only until the operator admits 19 (owner decision of 2026-12-08,
   // "18 maintenant, 1.31 dès stable") and carry their own major in the tag (`18-standard-trixie`). The

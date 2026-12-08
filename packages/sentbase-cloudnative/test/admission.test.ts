@@ -287,6 +287,18 @@ it("excludes d4-admitted-python and lab-only images from tenant job digests whil
     expect(operatorDigests).not.toContain(pin?.digest);
   }
 });
+it("admits exactly the 18-standard-trixie tenant operand and no other PostgreSQL tag", () => {
+  // Owner decision of 2026-12-08 ("18 maintenant, 1.31 dès stable"): no 19, no 17, no other 18.x tag.
+  const admitted = images.find((i) => i.tag === "18-standard-trixie")!;
+  expect(admitted.repository).toBe("ghcr.io/cloudnative-pg/postgresql");
+  expect(admittedImage(images, admitted.repository, admitted.tag)).toBe(
+    admitted.repository + ":" + admitted.tag + "@" + admitted.digest,
+  );
+  for (const tag of ["19-standard-trixie", "18.4-standard-trixie", "18-1-standard-trixie", "17-standard-trixie"]) {
+    const ledger = [...images, { ...admitted, tag, digest: "sha256:" + tag.length.toString(16).padStart(64, "0") }];
+    expect(() => admittedImage(ledger, admitted.repository, tag)).toThrow(/standard/);
+  }
+});
 it("checks digest admission on every path including aliases of withdrawn images", () => {
   const { repository, tag } = catalog.images[0]!;
   const pin = images.find((i) => i.repository === repository && i.tag === tag)!;

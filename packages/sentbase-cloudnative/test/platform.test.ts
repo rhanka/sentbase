@@ -10,6 +10,7 @@ import {
   renderCluster,
   renderDatabase,
   renderNetworkPolicy,
+  renderCatalog,
 } from "@sentropic/sentbase-cloudnative/platform";
 import { policy, quota, request, zero } from "./fixtures.js";
 
@@ -108,7 +109,7 @@ it.each(placementModes)(
     expect(result.secretIntents).toHaveLength(mode === "cross-tenant-pool" ? 3 : 4);
   },
 );
-it("honors an explicit placement override and renders PostGIS on the admitted operand", () => {
+it("refuses a tenant plan on the operator-only PostGIS catalog", () => {
   const r = request();
   r.placement = "same-tenant-pool";
   r.engine = { major: 16, flavor: "postgis", extensions: ["postgis"] };
@@ -118,10 +119,12 @@ it("honors an explicit placement override and renders PostGIS on the admitted op
     flavor: "postgis",
     images: [{ major: 16, repository: "ghcr.io/cloudnative-pg/postgis", tag: "16-3.4" }],
   };
-  const result = plan(r, p, quota());
-  expect(result.target.name).toBe("geo-pool");
-  expect(result.target.imageCatalog.image).toMatch(/16-3\.4@sha256:[0-9a-f]{64}$/);
-  expect(result.databases[0]?.spec.extensions).toEqual([{ name: "postgis" }]);
+  // The PostGIS operand is operator-only (EX-20261208-03): a tenant plan never renders it, and the
+  // catalog itself refuses the flavor on the tenant path.
+  expect(() => plan(r, p, quota())).toThrow();
+  expect(() => renderCatalog({ ...p.catalog, flavor: "postgis" }, p.images)).toThrow(/operator-only/);
+  const operator = renderCatalog({ ...p.catalog, flavor: "postgis" }, p.images, "operator");
+  expect(operator.spec.images[0]?.image).toMatch(/16-3\.4@sha256:[0-9a-f]{64}$/);
 });
 it.each(["same-tenant-pool", "cross-tenant-pool"] as const)(
   "hosts two isolated DBs on one %s Cluster",

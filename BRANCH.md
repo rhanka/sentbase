@@ -131,6 +131,16 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     keeps admissible) and a top-level `earliestExpiry` = the earliest across all of them, so the
     receipt is bound to a shipped dependency's lapse, not only to our own image. A status whose
     `earliestExpiry` is later than its own exception list is refused.
+  - [x] **P0.4 — the PostGIS operand is operator-only on the tenant path.** `contracts/request.ts`
+    no longer advertises the `postgis` flavor or its major: the schema enum is `[18]` and enum
+    `flavor` is `["standard"]`, and the validator states the operator-only reason (EX-20261208-03).
+    `platform/catalog.ts` `renderCatalog` takes an actor and refuses a `postgis` catalog for a
+    tenant; `renderAdmission` and the CNPG lab helper render as `operator`, the only path that
+    builds it. `plan()` therefore cannot render a tenant PostGIS cluster. Tests: tenant request at
+    majors 16/18/19 refused, `renderCatalog(postgis)` refused, operator render still pinned.
+  - [x] **P1.1 — exactly `18-standard-trixie`.** `standardFamily()` and the policy tag pattern admit
+    only the pinned `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie`: no `19-standard-*`, no
+    other `18-*` tag of that repository.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

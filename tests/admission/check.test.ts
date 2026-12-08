@@ -316,4 +316,29 @@ describe("policy loading helper", () => {
     expect(committed.releaseSurface).toContain("Dockerfile.alpine");
     expect(committed.gatedScopes).toEqual(["release", "operator-only"]);
   });
+
+  it("admits exactly the pinned 18-standard-trixie tenant operand", () => {
+    // The owner narrowed the tenant operands to PostgreSQL 18 while CNPG 1.30.2 is current (2026-12-08,
+    // "18 maintenant, 1.31 dès stable"): no 19 tag and no other 18.x tag may pass (review P1.1).
+    const committed = JSON.parse(
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require("node:fs").readFileSync(join(process.cwd(), "admission/policy.json"), "utf8"),
+    ) as Policy;
+    const operand = committed.operands.find((entry) => entry.repository === "ghcr.io/cloudnative-pg/postgresql");
+    expect(operand).toBeDefined();
+    const admitted = operand!.admittedTagPatterns.map((pattern) => new RegExp(pattern));
+    const accepts = (tag: string) => admitted.some((pattern) => pattern.test(tag));
+    expect(accepts("18-standard-trixie")).toBe(true);
+    for (const tag of [
+      "19-standard-trixie",
+      "17-standard-trixie",
+      "18.4-standard-trixie",
+      "18-1-standard-trixie",
+      "18-standard-bookworm",
+      "18-standard-trixie-rc1",
+      "standard-trixie",
+    ]) {
+      expect(accepts(tag)).toBe(false);
+    }
+  });
 });

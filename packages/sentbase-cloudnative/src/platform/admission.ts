@@ -95,7 +95,9 @@ export function renderAdmission(config: AdmissionConfig) {
     },
   ];
   const check = (expression: string, message: string) => ({ expression, message });
-  const catalogs = config.catalogs.map((c) => renderCatalog(c, config.images));
+  // Admission renders the platform's own catalogs, so it sees every family the operator admits,
+  // including the operator-only PostGIS operand (EX-20261208-03); tenants never get this far.
+  const catalogs = config.catalogs.map((c) => renderCatalog(c, config.images, "operator"));
   const catalogRules = catalogs.map(({ metadata, spec }) => {
     const entries = spec.images.map(
       (i) => "(i.major == " + i.major + " && i.image == " + JSON.stringify(i.image) + ")",
