@@ -206,3 +206,6 @@ Fixes for `.h2a/REVIEW-L02B6-r2-chatgpt.md`, one commit per finding.
 - [x] **P2 — injected clock.** `verifyReceipt` resolves the verification day once and uses it for
   both the create step and the stored-expiry re-check; it no longer re-reads the real clock after
   `createReceipt` defaulted the day. Covered by a midnight-crossing test.
+
+## CI fix (PR #63, first run)
+- [x] The image job refused the receipt with "The admission status was computed for another source": `check-admission(-offline)` ran in the toolchain container without `GITHUB_SHA`, so the status carried `sourceSha: null`. `ADMISSION_RUN` passes `GITHUB_SHA` to both admission targets (Makefile, under `BR02-EX1`). Local check: the status now carries the HEAD commit. The `kill-matrix` failure on the same run is the known load flake of the OAuth contract suite (it passed in the parallel run).
