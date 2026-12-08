@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "logs": {
+    "5": {
+      "log_id": {
+        "leader_id": {
+          "term": 2,
+          "node_id": 3
+        },
+        "index": 5
+      },
+      "payload": {
+        "Normal": {
+          "record": {
+            "version": 2,
+            "tx_id": 42,
+            "range_id": 1,
+            "ts": 100,
+            "actor": "alice",
+            "mutations": []
+          }
+        }
+      }
+    },
+    "6": {
+      "log_id": {
+        "leader_id": {
+          "term": 2,
+          "node_id": 3
+        },
+        "index": 6
+      },
+      "payload": {
+        "Membership": {
+          "configs": [
+            [
+              1,
+              2,
+              3
+            ]
+          ],
+          "nodes": {
+            "1": {
+              "addr": "127.0.0.1:5001"
+            },
+            "2": {
+              "addr": "127.0.0.1:5002"
+            },
+            "3": {
+              "addr": "127.0.0.1:5003"
+            }
+          }
+        }
+      }
+    }
+  },
+  "vote": {
+    "leader_id": {
+      "term": 2,
+      "node_id": 3
+    },
+    "committed": false
+  },
+  "committed": {
+    "leader_id": {
+      "term": 2,
+      "node_id": 3
+    },
+    "index": 6
+  },
+  "last_applied": {
+    "leader_id": {
+      "term": 2,
+      "node_id": 3
+    },
+    "index": 6
+  },
+  "last_membership": {
+    "log_id": {
+      "leader_id": {
+        "term": 2,
+        "node_id": 3
+      },
+      "index": 6
+    },
+    "membership": {
+      "configs": [
+        [
+          1,
+          2,
+          3
+        ]
+      ],
+      "nodes": {
+        "1": {
+          "addr": "127.0.0.1:5001"
+        },
+        "2": {
+          "addr": "127.0.0.1:5002"
+        },
+        "3": {
+          "addr": "127.0.0.1:5003"
+        }
+      }
+    }
+  },
+  "current_snapshot": null,
+  "last_purged_log_id": null,
+  "applied_normal_count": 1
+}
