@@ -2,61 +2,61 @@
   "barman": [],
   "barmanCloud": [],
   "binaries": {
-    "/usr/lib/postgresql/17/bin/pg_basebackup": {
+    "/usr/lib/postgresql/18/bin/pg_basebackup": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/17/bin/pg_basebackup",
-      "sha256": "06544c7c8122e85de974a6bbc85fbaefb2dfc16652deec24bdb2536c8afe83d2",
+      "resolved": "/usr/lib/postgresql/18/bin/pg_basebackup",
+      "sha256": "98e0925e6e06cd8f3e12c8c63606320b6b06bc9d6dcd530d21659330681f04de",
       "size": 200216,
       "type": "file"
     },
-    "/usr/lib/postgresql/17/bin/pg_receivewal": {
+    "/usr/lib/postgresql/18/bin/pg_receivewal": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/17/bin/pg_receivewal",
-      "sha256": "8ec92993b2b3e2a748e3c68fed2bfe2d1d95d2ca29f23446d5fb76e87b3cd25a",
+      "resolved": "/usr/lib/postgresql/18/bin/pg_receivewal",
+      "sha256": "2292a258992f1b051b0c882bc3f3e32ffed4923403366c8d38721e2eb520b3de",
       "size": 117760,
       "type": "file"
     },
-    "/usr/lib/postgresql/17/bin/postgres": {
+    "/usr/lib/postgresql/18/bin/postgres": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/17/bin/postgres",
-      "sha256": "7dbdb3ba3212ed4839b1728a8b47d7263c3887cba29cf8197b3857f7e1ba6fa8",
-      "size": 10238472,
+      "resolved": "/usr/lib/postgresql/18/bin/postgres",
+      "sha256": "ebccb6092378c3821154756a524e31fe35cac92282cd43f1f62b9512a03c41f3",
+      "size": 10595128,
       "type": "file"
     }
   },
   "config": {
     "diffIds": [
-      "sha256:dd57f90311a2567b55ff22eeacff1602fd04ad7566e315957731359eab173b90",
-      "sha256:d8011463546cd05b47b3175bcc6c9a58c535b20c94d8e1cf746156fcf12cc901",
-      "sha256:4a696fcd384735583398416f7c221b4f418a3090044439ccc92a864158406237",
-      "sha256:e6d91169febaa5e3f813796f0ad9e37fe8d533264dae9ca15bbe06dbb0f99b70"
+      "sha256:54ae9782e24f4abba5eebc5cc388f983b590abb011b69f20e0e592240bb7a698",
+      "sha256:a704116bb458bdf807706f294664f813c924a8dc9d728f6cef78e3d0610df5d3",
+      "sha256:b1b05d1b132735725b7b4de2be8e5e466c32384566989a855a601fd05ff8547b",
+      "sha256:c1cdd249b66da21c347751a393d2c173f6c194aa90a1eae6712802a150154612"
     ],
     "env": {
-      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin"
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/18/bin"
     },
     "labels": {
       "org.opencontainers.image.authors": "The CloudNativePG Contributors",
-      "org.opencontainers.image.base.digest": "sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2",
+      "org.opencontainers.image.base.digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "org.opencontainers.image.base.name": "docker.io/library/debian:trixie-slim",
-      "org.opencontainers.image.created": "2026-11-23T08:09:46Z",
-      "org.opencontainers.image.description": "A standard PostgreSQL 17.12 container image",
+      "org.opencontainers.image.created": "2026-12-07T08:09:46Z",
+      "org.opencontainers.image.description": "A standard PostgreSQL 18.7 container image",
       "org.opencontainers.image.documentation": "https://github.com/cloudnative-pg/postgres-containers",
       "org.opencontainers.image.licenses": "Apache-2.0",
-      "org.opencontainers.image.revision": "f717faecf9c35847402333b1007320f728c74cee",
+      "org.opencontainers.image.revision": "257c0b9b77a181bf5a6e0bfe1a0439c63fdfbe69",
       "org.opencontainers.image.source": "https://github.com/cloudnative-pg/postgres-containers",
-      "org.opencontainers.image.title": "CloudNativePG PostgreSQL 17.12 standard",
+      "org.opencontainers.image.title": "CloudNativePG PostgreSQL 18.7 standard",
       "org.opencontainers.image.url": "https://github.com/cloudnative-pg/postgres-containers",
       "org.opencontainers.image.vendor": "The CloudNativePG Contributors",
-      "org.opencontainers.image.version": "17.12"
+      "org.opencontainers.image.version": "18.7"
     }
   },
-  "fileBytes": 661782920,
+  "fileBytes": 650082320,
   "inventoryBinaries": {
     "pg_dump": [
-      "/usr/lib/postgresql/17/bin/pg_dump"
+      "/usr/lib/postgresql/18/bin/pg_dump"
     ],
     "pg_restore": [
-      "/usr/lib/postgresql/17/bin/pg_restore"
+      "/usr/lib/postgresql/18/bin/pg_restore"
     ]
   },
   "osRelease": {
@@ -514,20 +514,6 @@
       "name": "libacl1",
       "origin": "dpkg",
       "version": "2.3.2-2+b1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "GPL-2+",
-        "BSD-3-clause or GPL-2+",
-        "LGPL-2.1+",
-        "GPL-2",
-        "BSD-3-clause"
-      ],
-      "name": "libapparmor1",
-      "origin": "dpkg",
-      "version": "4.1.0-1"
     },
     {
       "families": [],
@@ -1409,6 +1395,20 @@
       "version": "1.8-3"
     },
     {
+      "families": [
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL.",
+        "LGPL."
+      ],
+      "name": "libnuma1",
+      "origin": "dpkg",
+      "version": "2.0.19-1"
+    },
+    {
       "families": [],
       "licenceSource": "dep5",
       "licences": [
@@ -1799,7 +1799,7 @@
       ],
       "name": "libssl3t64",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [
@@ -1819,21 +1819,6 @@
       "name": "libstdc++6",
       "origin": "dpkg",
       "version": "14.2.0-19"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "LGPL-2.1+",
-        "CC0-1.0",
-        "GPL-2 with Linux-syscall-note exception",
-        "Expat",
-        "public-domain",
-        "GPL-2+"
-      ],
-      "name": "libsystemd-shared",
-      "origin": "dpkg",
-      "version": "257.13-1~deb13u1"
     },
     {
       "families": [],
@@ -1954,6 +1939,20 @@
       "families": [],
       "licenceSource": "dep5",
       "licences": [
+        "MIT",
+        "LGPL-2.1+ or MIT",
+        "GPL-2 with Linux-syscall-note exception or MIT",
+        "GPL-2 with Linux-syscall-note exception",
+        "LGPL-2.1+"
+      ],
+      "name": "liburing2",
+      "origin": "dpkg",
+      "version": "2.9-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
         "GPL-2+",
         "GPL-2",
         "GPL-3+",
@@ -2027,7 +2026,7 @@
       ],
       "name": "libzstd1",
       "origin": "dpkg",
-      "version": "1.5.7+dfsg-1"
+      "version": "1.5.7+dfsg-1+deb13u1"
     },
     {
       "families": [],
@@ -2168,7 +2167,7 @@
       ],
       "name": "login.defs",
       "origin": "dpkg",
-      "version": "1:4.17.4-2"
+      "version": "1:4.17.4-2+deb13u1"
     },
     {
       "families": [],
@@ -2250,7 +2249,7 @@
       ],
       "name": "openssl",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [],
@@ -2263,7 +2262,7 @@
       ],
       "name": "openssl-provider-legacy",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [],
@@ -2275,7 +2274,7 @@
       ],
       "name": "passwd",
       "origin": "dpkg",
-      "version": "1:4.17.4-2"
+      "version": "1:4.17.4-2+deb13u1"
     },
     {
       "families": [],
@@ -2430,39 +2429,9 @@
         "Custom-regex",
         "Tcl"
       ],
-      "name": "postgresql-17",
+      "name": "postgresql-18",
       "origin": "dpkg",
-      "version": "17.12-1.pgdg13+1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-17-pg-failover-slots",
-      "origin": "dpkg",
-      "version": "1.2.1-2.pgdg13+2"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-17-pgaudit",
-      "origin": "dpkg",
-      "version": "17.2-1.pgdg13+1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-17-pgvector",
-      "origin": "dpkg",
-      "version": "0.8.7-1.pgdg13+2"
+      "version": "18.7-1.pgdg13+5"
     },
     {
       "families": [],
@@ -2480,9 +2449,59 @@
         "Custom-regex",
         "Tcl"
       ],
-      "name": "postgresql-client-17",
+      "name": "postgresql-18-jit",
       "origin": "dpkg",
-      "version": "17.12-1.pgdg13+1"
+      "version": "18.7-1.pgdg13+5"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-18-pg-failover-slots",
+      "origin": "dpkg",
+      "version": "1.2.1-3.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-18-pgaudit",
+      "origin": "dpkg",
+      "version": "18.1-1.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-18-pgvector",
+      "origin": "dpkg",
+      "version": "0.8.7-2.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL",
+        "PostgreSQL and Custom-regex and Tcl",
+        "Custom-pg_dump",
+        "BSD-3-Clause",
+        "Custom-Unicode",
+        "double-metaphone",
+        "nagaysau-ishii",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "Custom-regex",
+        "Tcl"
+      ],
+      "name": "postgresql-client-18",
+      "origin": "dpkg",
+      "version": "18.7-1.pgdg13+5"
     },
     {
       "families": [],
@@ -2591,7 +2610,22 @@
         "public-domain",
         "GPL-2+"
       ],
-      "name": "systemd",
+      "name": "systemd-standalone-sysusers",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "systemd-standalone-tmpfiles",
       "origin": "dpkg",
       "version": "257.13-1~deb13u1"
     },
@@ -2676,23 +2710,23 @@
       "version": "1:1.3.dfsg+really1.3.1-1+deb13u1"
     }
   ],
-  "pinnedDigest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190",
+  "pinnedDigest": "sha256:8c80ef72406b75b47fcf873b41e2963bb089f3dc5ff691d54f432d2e513fe2ad",
   "platform": "linux/amd64",
-  "platformManifestDigest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190",
+  "platformManifestDigest": "sha256:8c80ef72406b75b47fcf873b41e2963bb089f3dc5ff691d54f432d2e513fe2ad",
   "postgres": {
     "clientPackage": {
-      "name": "postgresql-client-17",
+      "name": "postgresql-client-18",
       "owns": [
-        "/usr/lib/postgresql/17/bin/pg_basebackup",
-        "/usr/lib/postgresql/17/bin/pg_receivewal"
+        "/usr/lib/postgresql/18/bin/pg_basebackup",
+        "/usr/lib/postgresql/18/bin/pg_receivewal"
       ],
-      "version": "17.12-1.pgdg13+1"
+      "version": "18.7-1.pgdg13+5"
     },
-    "major": 17,
+    "major": 18,
     "serverPackage": {
-      "name": "postgresql-17",
+      "name": "postgresql-18",
       "ownsServer": true,
-      "version": "17.12-1.pgdg13+1"
+      "version": "18.7-1.pgdg13+5"
     }
   },
   "python": {
@@ -2713,6 +2747,7 @@
     "/usr/share/menu/bash",
     "/usr/share/menu/dash"
   ],
+  "truncated": false,
   "unpackagedExecutables": [
     "/usr/sbin/policy-rc.d",
     "/var/lib/dpkg/info/adduser.postrm",
@@ -2808,12 +2843,12 @@
     "/var/lib/dpkg/info/perl.postinst",
     "/var/lib/dpkg/info/pinentry-curses.postinst",
     "/var/lib/dpkg/info/pinentry-curses.prerm",
-    "/var/lib/dpkg/info/postgresql-17.postinst",
-    "/var/lib/dpkg/info/postgresql-17.postrm",
-    "/var/lib/dpkg/info/postgresql-17.preinst",
-    "/var/lib/dpkg/info/postgresql-17.prerm",
-    "/var/lib/dpkg/info/postgresql-client-17.postinst",
-    "/var/lib/dpkg/info/postgresql-client-17.prerm",
+    "/var/lib/dpkg/info/postgresql-18.postinst",
+    "/var/lib/dpkg/info/postgresql-18.postrm",
+    "/var/lib/dpkg/info/postgresql-18.preinst",
+    "/var/lib/dpkg/info/postgresql-18.prerm",
+    "/var/lib/dpkg/info/postgresql-client-18.postinst",
+    "/var/lib/dpkg/info/postgresql-client-18.prerm",
     "/var/lib/dpkg/info/postgresql-client-common.postinst",
     "/var/lib/dpkg/info/postgresql-client-common.postrm",
     "/var/lib/dpkg/info/postgresql-client-common.preinst",
@@ -2831,10 +2866,6 @@
     "/var/lib/dpkg/info/readline-common.postrm",
     "/var/lib/dpkg/info/ssl-cert.postinst",
     "/var/lib/dpkg/info/ssl-cert.postrm",
-    "/var/lib/dpkg/info/systemd.postinst",
-    "/var/lib/dpkg/info/systemd.postrm",
-    "/var/lib/dpkg/info/systemd.preinst",
-    "/var/lib/dpkg/info/systemd.prerm",
     "/var/lib/dpkg/info/tar.postinst",
     "/var/lib/dpkg/info/tar.prerm",
     "/var/lib/dpkg/info/tzdata.config",

@@ -2,61 +2,61 @@
   "barman": [],
   "barmanCloud": [],
   "binaries": {
-    "/usr/lib/postgresql/16/bin/pg_basebackup": {
+    "/usr/lib/postgresql/19/bin/pg_basebackup": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/16/bin/pg_basebackup",
-      "sha256": "2ab2812f44f7506b9c2418105209b21ebfd752b1e53d08532bec38fb9e828f90",
-      "size": 196056,
+      "resolved": "/usr/lib/postgresql/19/bin/pg_basebackup",
+      "sha256": "aab41d89d95536086ebc6df3c30d632f836692b6ac62df22ab19cf910eb64108",
+      "size": 200216,
       "type": "file"
     },
-    "/usr/lib/postgresql/16/bin/pg_receivewal": {
+    "/usr/lib/postgresql/19/bin/pg_receivewal": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/16/bin/pg_receivewal",
-      "sha256": "93429b2668d294892888a0e32b11f35ef8a4c8664361f66b5202c801777ad4c6",
-      "size": 113664,
+      "resolved": "/usr/lib/postgresql/19/bin/pg_receivewal",
+      "sha256": "f747f8e8fed20aac822793d283eff825d0976c46ecd3beb8f4c1823819680f5d",
+      "size": 117760,
       "type": "file"
     },
-    "/usr/lib/postgresql/16/bin/postgres": {
+    "/usr/lib/postgresql/19/bin/postgres": {
       "mode": "0755",
-      "resolved": "/usr/lib/postgresql/16/bin/postgres",
-      "sha256": "c4b73b872b60d9b3aaf0316e6a59c7ef46f9132953de8eb90cd3cc1d4c4acb43",
-      "size": 9745504,
+      "resolved": "/usr/lib/postgresql/19/bin/postgres",
+      "sha256": "ac863823c77ee309f53cee86398a47485188be1dbaa1fe8d8f2eb1911bb353dc",
+      "size": 10968392,
       "type": "file"
     }
   },
   "config": {
     "diffIds": [
-      "sha256:dd57f90311a2567b55ff22eeacff1602fd04ad7566e315957731359eab173b90",
-      "sha256:42f00b14a920949430a765149e0e30a3fe03671211df92132a493efb9e7089a4",
-      "sha256:33d0092cd92d280a0a735e1ad1b8de6ef7b118b552067db12812473a93edfe56",
-      "sha256:19cbb4031177e2dce5ecb733955081a0223cb0e86de2966fb4116c25620380c7"
+      "sha256:54ae9782e24f4abba5eebc5cc388f983b590abb011b69f20e0e592240bb7a698",
+      "sha256:d44ec64af6b68d3cb43fdcd13f539a4327672d6766b54c3044f89b0c5fe28c80",
+      "sha256:6414697a5b4e1278058380f0c9bc2a389245af172d8a86241cbed48feaffa687",
+      "sha256:584df65adbdbbee55a2e951c8e5f2cbb05f8a6b366e624c7f96f9107ef991985"
     ],
     "env": {
-      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/16/bin"
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/19/bin"
     },
     "labels": {
       "org.opencontainers.image.authors": "The CloudNativePG Contributors",
-      "org.opencontainers.image.base.digest": "sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2",
+      "org.opencontainers.image.base.digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "org.opencontainers.image.base.name": "docker.io/library/debian:trixie-slim",
-      "org.opencontainers.image.created": "2026-11-23T08:09:50Z",
-      "org.opencontainers.image.description": "A standard PostgreSQL 16.16 container image",
+      "org.opencontainers.image.created": "2026-12-07T08:09:58Z",
+      "org.opencontainers.image.description": "A standard PostgreSQL 19.0 container image",
       "org.opencontainers.image.documentation": "https://github.com/cloudnative-pg/postgres-containers",
       "org.opencontainers.image.licenses": "Apache-2.0",
-      "org.opencontainers.image.revision": "f717faecf9c35847402333b1007320f728c74cee",
+      "org.opencontainers.image.revision": "257c0b9b77a181bf5a6e0bfe1a0439c63fdfbe69",
       "org.opencontainers.image.source": "https://github.com/cloudnative-pg/postgres-containers",
-      "org.opencontainers.image.title": "CloudNativePG PostgreSQL 16.16 standard",
+      "org.opencontainers.image.title": "CloudNativePG PostgreSQL 19.0 standard",
       "org.opencontainers.image.url": "https://github.com/cloudnative-pg/postgres-containers",
       "org.opencontainers.image.vendor": "The CloudNativePG Contributors",
-      "org.opencontainers.image.version": "16.16"
+      "org.opencontainers.image.version": "19.0"
     }
   },
-  "fileBytes": 660094166,
+  "fileBytes": 651873663,
   "inventoryBinaries": {
     "pg_dump": [
-      "/usr/lib/postgresql/16/bin/pg_dump"
+      "/usr/lib/postgresql/19/bin/pg_dump"
     ],
     "pg_restore": [
-      "/usr/lib/postgresql/16/bin/pg_restore"
+      "/usr/lib/postgresql/19/bin/pg_restore"
     ]
   },
   "osRelease": {
@@ -514,20 +514,6 @@
       "name": "libacl1",
       "origin": "dpkg",
       "version": "2.3.2-2+b1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "GPL-2+",
-        "BSD-3-clause or GPL-2+",
-        "LGPL-2.1+",
-        "GPL-2",
-        "BSD-3-clause"
-      ],
-      "name": "libapparmor1",
-      "origin": "dpkg",
-      "version": "4.1.0-1"
     },
     {
       "families": [],
@@ -1409,6 +1395,20 @@
       "version": "1.8-3"
     },
     {
+      "families": [
+        "GPL",
+        "LGPL"
+      ],
+      "licenceSource": "prose",
+      "licences": [
+        "GPL.",
+        "LGPL."
+      ],
+      "name": "libnuma1",
+      "origin": "dpkg",
+      "version": "2.0.19-1"
+    },
+    {
       "families": [],
       "licenceSource": "dep5",
       "licences": [
@@ -1799,7 +1799,7 @@
       ],
       "name": "libssl3t64",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [
@@ -1819,21 +1819,6 @@
       "name": "libstdc++6",
       "origin": "dpkg",
       "version": "14.2.0-19"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "LGPL-2.1+",
-        "CC0-1.0",
-        "GPL-2 with Linux-syscall-note exception",
-        "Expat",
-        "public-domain",
-        "GPL-2+"
-      ],
-      "name": "libsystemd-shared",
-      "origin": "dpkg",
-      "version": "257.13-1~deb13u1"
     },
     {
       "families": [],
@@ -1954,6 +1939,20 @@
       "families": [],
       "licenceSource": "dep5",
       "licences": [
+        "MIT",
+        "LGPL-2.1+ or MIT",
+        "GPL-2 with Linux-syscall-note exception or MIT",
+        "GPL-2 with Linux-syscall-note exception",
+        "LGPL-2.1+"
+      ],
+      "name": "liburing2",
+      "origin": "dpkg",
+      "version": "2.9-1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
         "GPL-2+",
         "GPL-2",
         "GPL-3+",
@@ -2027,7 +2026,7 @@
       ],
       "name": "libzstd1",
       "origin": "dpkg",
-      "version": "1.5.7+dfsg-1"
+      "version": "1.5.7+dfsg-1+deb13u1"
     },
     {
       "families": [],
@@ -2168,7 +2167,7 @@
       ],
       "name": "login.defs",
       "origin": "dpkg",
-      "version": "1:4.17.4-2"
+      "version": "1:4.17.4-2+deb13u1"
     },
     {
       "families": [],
@@ -2250,7 +2249,7 @@
       ],
       "name": "openssl",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [],
@@ -2263,7 +2262,7 @@
       ],
       "name": "openssl-provider-legacy",
       "origin": "dpkg",
-      "version": "3.5.9-1~deb13u1"
+      "version": "3.5.10-1~deb13u1"
     },
     {
       "families": [],
@@ -2275,7 +2274,7 @@
       ],
       "name": "passwd",
       "origin": "dpkg",
-      "version": "1:4.17.4-2"
+      "version": "1:4.17.4-2+deb13u1"
     },
     {
       "families": [],
@@ -2419,70 +2418,92 @@
       "licenceSource": "dep5",
       "licences": [
         "PostgreSQL",
+        "APACHE-2-LLVM-EXCEPTIONS",
         "PostgreSQL and Custom-regex and Tcl",
-        "Custom-pg_dump",
         "BSD-3-Clause",
         "Custom-Unicode",
+        "Custom-Whitley",
+        "Custom-pg_dump",
+        "Apache-2.0 or BSL-1.0",
         "double-metaphone",
-        "nagaysau-ishii",
         "BSD-3-clause",
         "BSD-2-clause",
+        "Apache-2.0",
+        "BSL-1.0",
         "Custom-regex",
         "Tcl"
       ],
-      "name": "postgresql-16",
+      "name": "postgresql-19",
       "origin": "dpkg",
-      "version": "16.16-1.pgdg13+1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-16-pg-failover-slots",
-      "origin": "dpkg",
-      "version": "1.2.1-2.pgdg13+2"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-16-pgaudit",
-      "origin": "dpkg",
-      "version": "16.2-1.pgdg13+1"
-    },
-    {
-      "families": [],
-      "licenceSource": "dep5",
-      "licences": [
-        "PostgreSQL"
-      ],
-      "name": "postgresql-16-pgvector",
-      "origin": "dpkg",
-      "version": "0.8.7-1.pgdg13+2"
+      "version": "19.0-2.pgdg13+1"
     },
     {
       "families": [],
       "licenceSource": "dep5",
       "licences": [
         "PostgreSQL",
+        "APACHE-2-LLVM-EXCEPTIONS",
         "PostgreSQL and Custom-regex and Tcl",
-        "Custom-pg_dump",
         "BSD-3-Clause",
         "Custom-Unicode",
+        "Custom-Whitley",
+        "Custom-pg_dump",
+        "Apache-2.0 or BSL-1.0",
         "double-metaphone",
-        "nagaysau-ishii",
         "BSD-3-clause",
         "BSD-2-clause",
+        "Apache-2.0",
+        "BSL-1.0",
         "Custom-regex",
         "Tcl"
       ],
-      "name": "postgresql-client-16",
+      "name": "postgresql-19-jit",
       "origin": "dpkg",
-      "version": "16.16-1.pgdg13+1"
+      "version": "19.0-2.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-19-pgaudit",
+      "origin": "dpkg",
+      "version": "19.0-2.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL"
+      ],
+      "name": "postgresql-19-pgvector",
+      "origin": "dpkg",
+      "version": "0.8.7-2.pgdg13+1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "PostgreSQL",
+        "APACHE-2-LLVM-EXCEPTIONS",
+        "PostgreSQL and Custom-regex and Tcl",
+        "BSD-3-Clause",
+        "Custom-Unicode",
+        "Custom-Whitley",
+        "Custom-pg_dump",
+        "Apache-2.0 or BSL-1.0",
+        "double-metaphone",
+        "BSD-3-clause",
+        "BSD-2-clause",
+        "Apache-2.0",
+        "BSL-1.0",
+        "Custom-regex",
+        "Tcl"
+      ],
+      "name": "postgresql-client-19",
+      "origin": "dpkg",
+      "version": "19.0-2.pgdg13+1"
     },
     {
       "families": [],
@@ -2591,7 +2612,22 @@
         "public-domain",
         "GPL-2+"
       ],
-      "name": "systemd",
+      "name": "systemd-standalone-sysusers",
+      "origin": "dpkg",
+      "version": "257.13-1~deb13u1"
+    },
+    {
+      "families": [],
+      "licenceSource": "dep5",
+      "licences": [
+        "LGPL-2.1+",
+        "CC0-1.0",
+        "GPL-2 with Linux-syscall-note exception",
+        "Expat",
+        "public-domain",
+        "GPL-2+"
+      ],
+      "name": "systemd-standalone-tmpfiles",
       "origin": "dpkg",
       "version": "257.13-1~deb13u1"
     },
@@ -2676,23 +2712,23 @@
       "version": "1:1.3.dfsg+really1.3.1-1+deb13u1"
     }
   ],
-  "pinnedDigest": "sha256:29d173bc84f5522171f6254b41b8c11d33e218ac073daec7c0d93694b01bbb02",
+  "pinnedDigest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
   "platform": "linux/amd64",
-  "platformManifestDigest": "sha256:29d173bc84f5522171f6254b41b8c11d33e218ac073daec7c0d93694b01bbb02",
+  "platformManifestDigest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
   "postgres": {
     "clientPackage": {
-      "name": "postgresql-client-16",
+      "name": "postgresql-client-19",
       "owns": [
-        "/usr/lib/postgresql/16/bin/pg_basebackup",
-        "/usr/lib/postgresql/16/bin/pg_receivewal"
+        "/usr/lib/postgresql/19/bin/pg_basebackup",
+        "/usr/lib/postgresql/19/bin/pg_receivewal"
       ],
-      "version": "16.16-1.pgdg13+1"
+      "version": "19.0-2.pgdg13+1"
     },
-    "major": 16,
+    "major": 19,
     "serverPackage": {
-      "name": "postgresql-16",
+      "name": "postgresql-19",
       "ownsServer": true,
-      "version": "16.16-1.pgdg13+1"
+      "version": "19.0-2.pgdg13+1"
     }
   },
   "python": {
@@ -2713,6 +2749,7 @@
     "/usr/share/menu/bash",
     "/usr/share/menu/dash"
   ],
+  "truncated": false,
   "unpackagedExecutables": [
     "/usr/sbin/policy-rc.d",
     "/var/lib/dpkg/info/adduser.postrm",
@@ -2808,12 +2845,12 @@
     "/var/lib/dpkg/info/perl.postinst",
     "/var/lib/dpkg/info/pinentry-curses.postinst",
     "/var/lib/dpkg/info/pinentry-curses.prerm",
-    "/var/lib/dpkg/info/postgresql-16.postinst",
-    "/var/lib/dpkg/info/postgresql-16.postrm",
-    "/var/lib/dpkg/info/postgresql-16.preinst",
-    "/var/lib/dpkg/info/postgresql-16.prerm",
-    "/var/lib/dpkg/info/postgresql-client-16.postinst",
-    "/var/lib/dpkg/info/postgresql-client-16.prerm",
+    "/var/lib/dpkg/info/postgresql-19.postinst",
+    "/var/lib/dpkg/info/postgresql-19.postrm",
+    "/var/lib/dpkg/info/postgresql-19.preinst",
+    "/var/lib/dpkg/info/postgresql-19.prerm",
+    "/var/lib/dpkg/info/postgresql-client-19.postinst",
+    "/var/lib/dpkg/info/postgresql-client-19.prerm",
     "/var/lib/dpkg/info/postgresql-client-common.postinst",
     "/var/lib/dpkg/info/postgresql-client-common.postrm",
     "/var/lib/dpkg/info/postgresql-client-common.preinst",
@@ -2831,10 +2868,6 @@
     "/var/lib/dpkg/info/readline-common.postrm",
     "/var/lib/dpkg/info/ssl-cert.postinst",
     "/var/lib/dpkg/info/ssl-cert.postrm",
-    "/var/lib/dpkg/info/systemd.postinst",
-    "/var/lib/dpkg/info/systemd.postrm",
-    "/var/lib/dpkg/info/systemd.preinst",
-    "/var/lib/dpkg/info/systemd.prerm",
     "/var/lib/dpkg/info/tar.postinst",
     "/var/lib/dpkg/info/tar.prerm",
     "/var/lib/dpkg/info/tzdata.config",
