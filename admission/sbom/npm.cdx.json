@@ -1201,7 +1201,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "6c43c539a3001d310fd44ce9bc74db9b047c52c1721d22ac462b0b20754c5e7a4d79f49b180d5b0fa095cbea8a8c64aa999a8da810d5d9acce068f13824715a3"
+          "content": "7ca547a6290f760e062a4b3726e2c486fc12cafc33176de19da6cfcba0c3f258d56c2efee89e5d43376fe1aad5ea3aaae7b7639cc82cd47281c57e0ff1a048dc"
         }
       ],
       "licenses": [
@@ -1216,9 +1216,9 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/%40types/pg@8.20.0",
+      "purl": "pkg:npm/%40types/pg@8.23.1",
       "type": "library",
-      "version": "8.20.0"
+      "version": "8.23.1"
     },
     {
       "hashes": [
@@ -1339,7 +1339,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "918d0149a4cd6169e80cc568c98f2ec66c878e9256d6078e98131d49289c2a8f422085a44b13088f6ae4792479d5bf0a00f07b9beab2b23b8799ee6728ff84e5"
+          "content": "362335619a49d94c72784ebb0e90c367e4ecc3860b5f7b6b4a590d4fb4e6f5e2a850d6f52ef680690cd781842c5acf8043d4d49a6c0c9813825eeaaac5458a29"
         }
       ],
       "licenses": [
@@ -1354,9 +1354,9 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/drizzle-orm@0.45.2",
+      "purl": "pkg:npm/drizzle-orm@0.45.4",
       "type": "library",
-      "version": "0.45.2"
+      "version": "0.45.4"
     },
     {
       "hashes": [
@@ -1891,7 +1891,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "ea5b305554b3b661e246d0fa23c870e2a3ff9c39b51096ca31185fdc70986aab9dedfac6cac3efec5609e67a1941d850b4ddb12678a67ccb6f42adb5a5d6f3c9"
+          "content": "e8f41bb05599729f44989130cb97064362daf80316a4fe3a9606dbf17f94fd7b07214c1e603342a5eb8a724e51c4bd8c755162ee4adb6c48b99d7e1987b261ad"
         }
       ],
       "licenses": [
@@ -1906,15 +1906,15 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/pg-cloudflare@1.3.0",
+      "purl": "pkg:npm/pg-cloudflare@1.4.1",
       "type": "library",
-      "version": "1.3.0"
+      "version": "1.4.1"
     },
     {
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "53baa0f9ba6cc1fdc2b39c4bcd1a9b5db425f399e0d267d257f2749e7037d4c08b82f11a028ec222199ecab989a4eafba3ece6d2b5cafa13674f997d44790291"
+          "content": "a91de418d3c12e908db73d1ebdb280d18fcc4455f0492753fa94c9bd8a7f6d74dc45e65bbd7d64cc5d08c93735427c6a17b0196ce78184d2fc47999841957f30"
         }
       ],
       "licenses": [
@@ -1929,9 +1929,9 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/pg-connection-string@2.12.0",
+      "purl": "pkg:npm/pg-connection-string@2.14.1",
       "type": "library",
-      "version": "2.12.0"
+      "version": "2.14.1"
     },
     {
       "hashes": [
@@ -1960,7 +1960,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "801f91f97b9dd602c5b910ff42038880638113628240f68fc24cc10460bda06ebda474e4850788b9e8d5224dff7270f25f7f5abf6031a26422c8f4f5dd628740"
+          "content": "80ab4f9057503d4dc392ca2854b8bd2ec8d9c6bb015192296beeda571f8b579a4d8742b33f86657ae776a68f82a27af16ee5c6049e877deafa85d829201a416b"
         }
       ],
       "licenses": [
@@ -1975,15 +1975,15 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/pg-pool@3.13.0",
+      "purl": "pkg:npm/pg-pool@3.14.0",
       "type": "library",
-      "version": "3.13.0"
+      "version": "3.14.0"
     },
     {
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "cf376f5df4babfcf6beafece7050877c79721bfc2faf2d402f1668e0baa0528cbb5bdc6104331aa8eb8c885dea115e3956ab0deab76571e847adf0ed9423dcf3"
+          "content": "a7d54e14c88707f65b2404deb5b83ef7d3f1b2c4d5490467cae3d243aee6375fb52813a365a67cdd943396d9f13e12704ac0b79f0563275d0354995eadb1732e"
         }
       ],
       "licenses": [
@@ -1998,9 +1998,9 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/pg-protocol@1.13.0",
+      "purl": "pkg:npm/pg-protocol@1.16.1",
       "type": "library",
-      "version": "1.13.0"
+      "version": "1.16.1"
     },
     {
       "hashes": [
@@ -2029,7 +2029,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "95d84cc73dabf1f97fe909179c10f7091f7fc60ebde284fa0d9436b3a73f448dbc3a3b523a9c673eb50218e049e3a442531716771de9ea4c3fc670c78cabda44"
+          "content": "68bf7a00700db568cf2c338baa7871fa7829f7e50aec44c453c549ac3086bec4928bf9862dc598b12e877ab83b96668125ee2ec2b7eab1aee04c415a4a2cc3a1"
         }
       ],
       "licenses": [
@@ -2044,9 +2044,9 @@
           "value": "toolchain"
         }
       ],
-      "purl": "pkg:npm/pg@8.20.0",
+      "purl": "pkg:npm/pg@8.23.1",
       "type": "library",
-      "version": "8.20.0"
+      "version": "8.23.1"
     },
     {
       "hashes": [
@@ -2558,7 +2558,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "9a5fc93ce8fd7ce40af113675a88c0ebb19b6740295c0525376510725c2fd9e5604e09fb3bd820f68ee969958a329e20d07de74cbb52f4b573864a4e1482b3a2"
+          "content": "dcdc4df3eefc39dcdb4fb0bf5a31acc9f3c0b4968ddc5343b16c6fed8ee6703b13fe83a6816f01a72410145067bd91378fd63649dcf550b14b7b32fb11bdb217"
         }
       ],
       "licenses": [
@@ -2573,9 +2573,9 @@
           "value": "release"
         }
       ],
-      "purl": "pkg:npm/yaml@2.8.4",
+      "purl": "pkg:npm/yaml@2.9.1",
       "type": "library",
-      "version": "2.8.4"
+      "version": "2.9.1"
     }
   ],
   "dependencies": [
@@ -2752,10 +2752,10 @@
     {
       "dependsOn": [
         "pkg:npm/%40types/node@26.6.11",
-        "pkg:npm/pg-protocol@1.13.0",
+        "pkg:npm/pg-protocol@1.16.1",
         "pkg:npm/pg-types@2.2.0"
       ],
-      "ref": "pkg:npm/%40types/pg@8.20.0"
+      "ref": "pkg:npm/%40types/pg@8.23.1"
     },
     {
       "dependsOn": [
@@ -2779,7 +2779,7 @@
       "ref": "pkg:npm/detect-libc@2.1.2"
     },
     {
-      "ref": "pkg:npm/drizzle-orm@0.45.2"
+      "ref": "pkg:npm/drizzle-orm@0.45.4"
     },
     {
       "ref": "pkg:npm/es-module-lexer@2.3.2"
@@ -2899,19 +2899,19 @@
       "ref": "pkg:npm/obug@3.0.0"
     },
     {
-      "ref": "pkg:npm/pg-cloudflare@1.3.0"
+      "ref": "pkg:npm/pg-cloudflare@1.4.1"
     },
     {
-      "ref": "pkg:npm/pg-connection-string@2.12.0"
+      "ref": "pkg:npm/pg-connection-string@2.14.1"
     },
     {
       "ref": "pkg:npm/pg-int8@1.0.1"
     },
     {
-      "ref": "pkg:npm/pg-pool@3.13.0"
+      "ref": "pkg:npm/pg-pool@3.14.0"
     },
     {
-      "ref": "pkg:npm/pg-protocol@1.13.0"
+      "ref": "pkg:npm/pg-protocol@1.16.1"
     },
     {
       "dependsOn": [
@@ -2925,14 +2925,14 @@
     },
     {
       "dependsOn": [
-        "pkg:npm/pg-cloudflare@1.3.0",
-        "pkg:npm/pg-connection-string@2.12.0",
-        "pkg:npm/pg-pool@3.13.0",
-        "pkg:npm/pg-protocol@1.13.0",
+        "pkg:npm/pg-cloudflare@1.4.1",
+        "pkg:npm/pg-connection-string@2.14.1",
+        "pkg:npm/pg-pool@3.14.0",
+        "pkg:npm/pg-protocol@1.16.1",
         "pkg:npm/pg-types@2.2.0",
         "pkg:npm/pgpass@1.0.5"
       ],
-      "ref": "pkg:npm/pg@8.20.0"
+      "ref": "pkg:npm/pg@8.23.1"
     },
     {
       "dependsOn": [
@@ -3064,7 +3064,7 @@
       "ref": "pkg:npm/xtend@4.0.2"
     },
     {
-      "ref": "pkg:npm/yaml@2.8.4"
+      "ref": "pkg:npm/yaml@2.9.1"
     }
   ],
   "metadata": {
@@ -3083,7 +3083,7 @@
       },
       {
         "name": "sentbase:inputSha256",
-        "value": "bd24961a546fb7ede8734e06a4f8ea35f9fc4717094de851e8ca5f5c537e24d7"
+        "value": "b769f720eb542687501006f4e15355466a8236b64fdfa57df23dfc6717f2c15d"
       }
     ]
   },
