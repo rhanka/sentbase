@@ -216,7 +216,12 @@ function quantity(value: unknown): Quantity {
   if (!suffix || (suffix[1] && !unit)) throw new Error("Unmodeled CEL quantity " + JSON.stringify(value));
   return { value: Number(match[1]) * (unit ? unit[1] : 1) };
 }
-function compare(left: Quantity, right: Quantity) {
+function isQuantity(value: unknown): value is Quantity {
+  return typeof value === "object" && value !== null && typeof (value as Quantity).value === "number";
+}
+function compare(left: unknown, right: unknown) {
+  if (!isQuantity(left) || !isQuantity(right))
+    throw new Error("Unmodeled CEL quantity comparison " + JSON.stringify(left) + " / " + JSON.stringify(right));
   if (left.value < right.value) return -1;
   return left.value > right.value ? 1 : 0;
 }
