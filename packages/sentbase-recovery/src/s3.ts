@@ -150,7 +150,8 @@ export class S3Client {
   /**
    * `ls` of a prefix or one object; a missing key is an empty listing, any other error is raised. A prefix
    * ending in `/` gets a trailing `*` because `s5cmd ls` without it lists one delimiter level and returns
-   * directories rather than the objects below them; an exact object key uses `--raw` without a wildcard.
+   * directories rather than the objects below them. An exact object key is listed without a wildcard, which
+   * `s5cmd` still resolves as a prefix, so every caller must filter the result for the exact key.
    */
   async ls(prefixOrKey: string): Promise<ListEntryS3[]> {
     this.assertAllowed("list");

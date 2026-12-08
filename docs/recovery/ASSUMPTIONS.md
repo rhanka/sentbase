@@ -42,8 +42,10 @@ Receipt copies are read-only in `.h2a/evidence/` (`S1.json`…`S15.json`, `R1-su
 
 Lab facts learned while fixing the lab, recorded where they belong:
 
-- `s5cmd` has no `--region` flag; `ls --raw` was dropped (`ls` runs as `--json ls`, `--raw` only
-  on single-object `cat`/`rm`). (U2)
+- `s5cmd` has no `--region` flag; the region reaches it through `AWS_REGION`/`AWS_DEFAULT_REGION`.
+  `ls --raw` was dropped (`ls` runs as `--json ls`, `--raw` only on single-object `cat`/`rm`). Without
+  `--raw`, `ls` on an exact key is a prefix listing, so `head` and every per-key listing filter for the
+  exact key. (U2)
 - PostgreSQL rejects a trailing `Z` in `recovery_target_time` at postmaster startup, so UTC is written
   as `+00:00`. (U1, `restore`)
 - With a WAL gap, recovery stops with "recovery ended before configured recovery target was reached"
@@ -59,6 +61,7 @@ versioning and object-lock semantics need the lot 0.2 probe on the real provider
 | # | Item | Why it is open | Where it lands |
 |---|---|---|---|
 | U2-remainder | Session-token credentials through `s5cmd` (`AWS_SESSION_TOKEN`) | No lab scenario sets a session token; the code forwards it but the lab never exercises it | `replicate`, `archive`, `verify --deep` on a real provider |
+| U2-region | Whether `s5cmd` 2.2.2 signs with the `AWS_REGION`/`AWS_DEFAULT_REGION` scope the client sets | Unproven on a region-strict provider: the lab's VersityGW accepts `us-east-1` regardless, so a signature that ignored the configured region would still pass | The lot 0.2 provider probe (R4), against OVH or Scaleway |
 | U3-remainder | Versioning or object lock protecting earlier versions from the writer key | Lab-only VersityGW pin; the design flags this as a lot 0.2 provider probe | R4 |
 | U6 | Whether an API server or load-balancer stream limit interrupts a large `kubectl exec` transfer | Owner question 1(a); needs a real cluster, which this branch never touches | R3 at stage B |
 | U7 | Runner image inventory: which tenant image already carries Node ≥ 22.15.0, `s5cmd` and `kubectl` | An input from lot 0.2's inventory | `doctor` requirement, runbook |

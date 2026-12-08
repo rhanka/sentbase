@@ -245,6 +245,39 @@ describe("argv rendering", () => {
     expect(found).toEqual({ key: "geo/v1/wal/a", size: 42, lastModified: "2026-12-06T10:00:00Z" });
   });
 
+  // Without `--raw`, `ls` on an exact key is a prefix listing: siblings sharing that prefix come back too.
+  it("filters a prefix listing down to the exact key in head", async () => {
+    const { execFile } = fake({
+      stdout: [
+        '{"key":"geo/v1/wal/a.zst.sbenc","size":1,"last_modified":"2026-12-06T10:00:00Z"}',
+        '{"key":"geo/v1/wal/ab","size":42,"last_modified":"2026-12-06T10:00:01Z"}',
+        '{"key":"geo/v1/wal/aa","size":7,"last_modified":"2026-12-06T10:00:02Z"}',
+      ].join("\n"),
+    });
+    const found = await client(execFile, "reader").head("geo/v1/wal/ab");
+    expect(found).toEqual({
+      key: "geo/v1/wal/ab",
+      size: 42,
+      lastModified: "2026-12-06T10:00:01Z",
+    });
+  });
+
+  it("returns null from head when the prefix listing holds only siblings", async () => {
+    const { execFile } = fake({
+      stdout: '{"key":"geo/v1/wal/000000010000000000000003.zst.sbenc","size":42,"last_modified":""}\n',
+    });
+    expect(await client(execFile, "reader").head("geo/v1/wal/000000010000000000000003")).toBeNull();
+  });
+
+  it("refuses a glob-bearing key before spawning s5cmd", async () => {
+    const { calls, execFile } = fake();
+    const c = client(execFile, "reader");
+    await expect(c.head("geo/v1/wal/0000000*")).rejects.toThrow(/glob/);
+    await expect(c.ls("geo/v1/wal/0000[0-9]/")).rejects.toThrow(/glob/);
+    await expect(c.get("geo/v1/wal/a?.zst.sbenc")).rejects.toThrow(/glob/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("requires a tenant prefix and enforces prefix confinement", async () => {
     const { execFile } = fake();
     expect(
