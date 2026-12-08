@@ -201,6 +201,12 @@ it("requires a store and prefix in physical mode, forbids physical backup in sha
     }),
   ).not.toThrow();
 });
+it("rejects a quantity comparison on non-quantity operands", () => {
+  expect(() => evaluate(`"a".compareTo("b")`, {})).toThrow(/Unmodeled/);
+  expect(() => evaluate(`"a".isGreaterThan("b")`, {})).toThrow(/Unmodeled/);
+  expect(evaluate(`quantity("1Gi").compareTo(quantity("512Mi"))`, {})).toBe(1);
+  expect(evaluate(`quantity("1Gi").isGreaterThan(quantity("512Mi"))`, {})).toBe(true);
+});
 it("rejects Clusters whose storageClass is absent or outside the Retain allow-list", () => {
   type Vap = Extract<ReturnType<typeof renderAdmission>["items"][number], { kind: "ValidatingAdmissionPolicy" }>;
   const shape = (options?: Partial<AdmissionConfig>) => {
