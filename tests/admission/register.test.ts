@@ -316,10 +316,10 @@ describe("register subjects", () => {
     archived(root);
   });
 
-  it("enumerates all 38 distinct image digests and 4 URL artifact pins from the committed repo", () => {
+  it("enumerates all 37 distinct image digests and 6 URL artifact pins from the committed repo", () => {
     const images = allImagePins(process.cwd());
     const distinct = new Set(images.map((p) => p.digest));
-    expect(distinct.size).toBe(38);
+    expect(distinct.size).toBe(37);
     expect(images.filter((p) => p.source === "tools/Dockerfile.pins").length).toBe(4);
     expect(images.filter((p) => p.source === "Dockerfile.alpine").length).toBe(1);
     const artifacts = allArtifactPins(process.cwd());
@@ -328,6 +328,8 @@ describe("register subjects", () => {
       "plugin:release",
       "certManager:release",
       "k3d:lab-only",
+      "s5cmd:release",
+      "kubectl:release",
     ]);
   });
 

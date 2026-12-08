@@ -348,7 +348,14 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   if (componentsLoaded.ok) {
     const compErrors = validateComponents(componentsLoaded.value);
     for (const err of compErrors) schemaDrift.push(`invalid-schema:${err}`);
-    if (compErrors.length === 0) candidates = componentsLoaded.value as Candidate[];
+    if (compErrors.length === 0) {
+      // Only a `candidate` scope is refused by name: a component registered with an admitted scope
+      // (`release` here, through `tools/admission/binaries.json`) carries its own pin and evidence,
+      // so its subject is evaluated like any other artifact and the name pattern no longer applies.
+      candidates = (componentsLoaded.value as (Candidate & { scope?: string })[]).filter(
+        (component) => (component.scope ?? "candidate") === "candidate",
+      );
+    }
   }
 
   const npmLoaded = tryReadJson(join(admission, "sbom/npm.cdx.json"), "sbom/npm.cdx.json");

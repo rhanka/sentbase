@@ -15,12 +15,32 @@ export interface ImagePin extends Pin {
 }
 
 export interface ArtifactPin {
-  key: "operator" | "plugin" | "certManager" | "k3d";
+  key: string;
   url: string;
   sha256: string;
   kind: "k8s-manifest" | "binary";
   scope: "release" | "lab-only";
 }
+
+/** One entry of `tools/admission/binaries.json`, the registry of the binaries the runner hands over. */
+export interface BinaryEntry {
+  id: string;
+  kind: string;
+  scope: "release" | "lab-only";
+  version: string;
+  url: string;
+  sha256: string;
+  license: string;
+  checksumSource: string;
+  referencePatterns: string[];
+}
+
+interface BinariesRegistry {
+  platform: "linux/amd64";
+  binaries: BinaryEntry[];
+}
+
+export const BINARIES_FILE = "tools/admission/binaries.json";
 
 export interface DockerfilePin {
   ref: string;
@@ -104,8 +124,10 @@ export function allImagePins(root = ROOT): ImagePin[] {
   return pins;
 }
 
+type VersionsAssetKey = "operator" | "plugin" | "certManager" | "k3d";
+
 const ARTIFACT_KEYS: readonly {
-  key: ArtifactPin["key"];
+  key: VersionsAssetKey;
   kind: ArtifactPin["kind"];
   scope: ArtifactPin["scope"];
 }[] = [
@@ -115,7 +137,7 @@ const ARTIFACT_KEYS: readonly {
   { key: "k3d", kind: "binary", scope: "lab-only" },
 ];
 
-/** Every URL artifact pin in `tools/cnpg-lab/versions.json`, with pin-derived scope (§2). */
+/** Every URL artifact pin, with pin-derived scope (§2). */
 export function allArtifactPins(root = ROOT): ArtifactPin[] {
   const versions = readJson<Versions>(join(root, "tools/cnpg-lab/versions.json"));
   const pins: ArtifactPin[] = [];
@@ -131,6 +153,26 @@ export function allArtifactPins(root = ROOT): ArtifactPin[] {
       kind: spec.kind,
       scope: spec.scope,
     });
+  }
+  pins.push(...binaryArtifactPins(root));
+  return pins;
+}
+
+/**
+ * The native binaries the release runner hands over (`tools/admission/binaries.json`): the release
+ * surface references `s5cmd` and `kubectl` by name, so each is pinned by release URL and SHA-256 and
+ * carries the scope of its own registry entry (§2, rule RS).
+ */
+export function binaryArtifactPins(root = ROOT): ArtifactPin[] {
+  const path = join(root, BINARIES_FILE);
+  if (!existsSync(path)) return [];
+  const registry = readJson<BinariesRegistry>(path);
+  const pins: ArtifactPin[] = [];
+  for (const entry of registry.binaries ?? []) {
+    if (typeof entry.url !== "string" || typeof entry.sha256 !== "string") continue;
+    const hex = entry.sha256.replace(/^sha256:/, "").toLowerCase();
+    if (!HEX64.test(hex)) continue;
+    pins.push({ key: entry.id, url: entry.url, sha256: hex, kind: "binary", scope: entry.scope });
   }
   return pins;
 }
