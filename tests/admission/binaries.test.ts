@@ -249,15 +249,41 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
 
 describe("binary pin provenance", () => {
   const SHA = "de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4";
+  const URL = "https://example.org/s5cmd_2.3.0_Linux-64bit.tar.gz";
 
   it("confirms a pin the publisher's checksum file lists", () => {
     const text = [
       "8c1e0e2a9d3aa1b5a0c2ea69dce7f8ce58d0dd0f2d0b5e0b6a6b0f6d0c2a7f11  s5cmd_2.3.0_Linux-arm64.tar.gz",
       `${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`,
     ].join("\n");
-    expect(confirmsPin(text, SHA)).toBe(true);
+    expect(confirmsPin(text, SHA, URL)).toBe(true);
     // A `sha256:` prefix and a different case are the same digest.
-    expect(confirmsPin(text, `sha256:${SHA.toUpperCase()}`)).toBe(true);
+    expect(confirmsPin(text, `sha256:${SHA.toUpperCase()}`, URL)).toBe(true);
+  });
+
+  it("refuses a checksum that belongs to another artefact of the same release", () => {
+    // A second cross review found `confirmsPin` ignoring filenames, so an ARM64 line confirmed an
+    // AMD64 pin. The checksum now has to name the artefact the download URL points at.
+    const arm64 = "8c1e0e2a9d3aa1b5a0c2ea69dce7f8ce58d0dd0f2d0b5e0b6a6b0f6d0c2a7f11  s5cmd_2.3.0_Linux-arm64.tar.gz\n";
+    expect(confirmsPin(`${SHA}  s5cmd_2.3.0_Linux-arm64.tar.gz`, SHA, URL)).toBe(false);
+    expect(confirmsPin(arm64, SHA, URL)).toBe(false);
+    // The matching line is confirmed, and nothing else.
+    expect(confirmsPin(`${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`, SHA, URL)).toBe(true);
+    expect(confirmsPin(`${SHA}  ./s5cmd_2.3.0_Linux-64bit.tar.gz`, SHA, URL)).toBe(true);
+  });
+
+  it("reads kubectl's single-digest file only for its own URL", () => {
+    // `dl.k8s.io` publishes `<hex>` alone, with no filename: the digest is bound by construction to
+    // the exact URL it was fetched for, so an unpaired line confirms that URL and nothing else.
+    const kubectl = "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl";
+    const amd64 = `${SHA}\n`;
+    expect(confirmsPin(amd64, SHA, kubectl)).toBe(true);
+    // The same bytes published for another artefact do not confirm the AMD64 pin.
+    expect(confirmsPin(amd64, SHA, "https://dl.k8s.io/release/v1.37.3/bin/linux/arm64/kubectl")).toBe(true);
+    // A single-digest document cannot confirm a pin whose URL names an archive: no filename, no match.
+    expect(confirmsPin(amd64, SHA, URL)).toBe(false);
+    // Anything beyond one digest in a filename-less document is not a single-digest document.
+    expect(confirmsPin(`${SHA}\n${"f".repeat(64)}\n`, SHA, kubectl)).toBe(false);
   });
 
   it("refuses a checksum file that does not publish the recorded digest", () => {
@@ -269,20 +295,23 @@ describe("binary pin provenance", () => {
       `s5cmd_2.3.0_Linux-64bit.tar.gz  ${SHA}`,
       "",
     ]) {
-      expect(confirmsPin(text, SHA)).toBe(false);
+      expect(confirmsPin(text, SHA, URL)).toBe(false);
     }
   });
 
   it("refuses a malformed pin rather than matching anything", () => {
-    expect(confirmsPin(`${SHA}  x`, "not-a-digest")).toBe(false);
-    expect(confirmsPin(`${SHA}  x`, "")).toBe(false);
+    expect(confirmsPin(`${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`, "not-a-digest", URL)).toBe(false);
+    expect(confirmsPin(`${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`, "", URL)).toBe(false);
   });
 
   it("resolves the checksum source of every registry entry", () => {
     const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY] });
-    expect(pinsToCheck(root)).toEqual([
-      { id: "s5cmd", sha256: SHA_A, checksumSource: "https://example.org/s5cmd_checksums.txt" },
-    ]);
+    expect(pinsToCheck(root)).toEqual([{
+      id: "s5cmd",
+      sha256: SHA_A,
+      checksumSource: "https://example.org/s5cmd_checksums.txt",
+      url: "https://example.org/s5cmd.tar.gz",
+    }]);
     archived(root);
   });
 });

@@ -15,6 +15,8 @@ export interface CheckedPin {
   id: string;
   sha256: string;
   checksumSource: string;
+  /** The download URL the pin was recorded for: its artefact filename binds the checksum to it. */
+  url: string;
 }
 
 /** The registry entries whose provenance must be resolved, in registry order. */
@@ -23,22 +25,58 @@ export function pinsToCheck(root?: string): CheckedPin[] {
     id: entry.id,
     sha256: entry.sha256,
     checksumSource: entry.checksumSource,
+    url: entry.url,
   }));
+}
+
+/** The last path segment of a URL, without a query string or fragment. */
+function artifactName(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const segment = parsed.pathname.split("/").filter(Boolean).at(-1) ?? "";
+    return decodeURIComponent(segment);
+  } catch {
+    return url.split(/[?#]/)[0]!.split("/").filter(Boolean).at(-1) ?? "";
+  }
+}
+
+/** An archive a publisher ships several builds of: its name alone is not enough to bind a digest. */
+const ARCHIVE = /\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar\.zst|zip|gz|xz|bz2)$/i;
+
+function isBareArtifact(name: string): boolean {
+  return name.length > 0 && !ARCHIVE.test(name);
 }
 
 /**
  * A publisher checksum file lists `<sha256>  <file>` or `<sha256> <file>` per line; the pin is
- * confirmed when the recorded digest appears as the whole first field of some line. Nothing else
- * counts: a comment, a digest of another file, or a truncated digest never confirms a pin.
+ * confirmed only when a line's digest is the recorded one *and* the file it names is the artefact the
+ * download `url` points at. A checksum of another build of the same release (the ARM64 archive, say)
+ * names another file and therefore confirms nothing (review P1).
+ *
+ * `dl.k8s.io` publishes `<hex>` alone, with no filename, per artefact URL. Such a document is
+ * accepted only when it is exactly one digest: a filename-less file carries no other evidence that
+ * it describes this artefact, so it is bound by the URL it was fetched for and by nothing else.
  */
-export function confirmsPin(text: string, sha256: string): boolean {
+export function confirmsPin(text: string, sha256: string, url: string): boolean {
   const wanted = sha256.replace(/^sha256:/i, "").toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(wanted)) return false;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
+  const expected = artifactName(url);
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  // The single-digest form: one bare digest, nothing else. It carries no filename, so it can only
+  // describe a URL that denotes the artefact directly — never an archive a publisher also ships
+  // other builds of (an ARM64 digest must not confirm an AMD64 archive pin).
+  if (lines.length === 1 && /^[a-f0-9]{64}$/i.test(lines[0]!)) {
+    return isBareArtifact(expected) && lines[0]!.toLowerCase() === wanted;
+  }
+  for (const line of lines) {
     const fields = line.split(/\s+/);
-    if (fields[0]?.toLowerCase() === wanted) return true;
+    if (fields[0]?.toLowerCase() !== wanted) continue;
+    const named = (fields[1] ?? "").replace(/^\*/, "").replace(/^\.\//, "");
+    if (named === "" || artifactName(named) !== expected) continue;
+    return true;
   }
   return false;
 }
@@ -66,8 +104,8 @@ async function main(): Promise<number> {
       failures += 1;
       continue;
     }
-    if (!confirmsPin(text, pin.sha256)) {
-      process.stderr.write(`check-binary-pins: ${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256}\n`);
+    if (!confirmsPin(text, pin.sha256, pin.url)) {
+      process.stderr.write(`check-binary-pins: ${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256} for ${artifactName(pin.url) || pin.url}\n`);
       failures += 1;
       continue;
     }
