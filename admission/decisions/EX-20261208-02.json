@@ -1,0 +1,43 @@
+{
+  "id": "EX-20261208-02",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-08T11:18:06Z",
+  "via": "dossier",
+  "verbatim": "A : exceptions 90 j (Recommandé)",
+  "subjects": [
+    {
+      "ref": "ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2",
+      "digest": "sha256:7172ea6acc90b0af204e513ee7b5f05fb04a44dcf96a8666655de88511758d7f",
+      "reasonsSha256": "912439a5c78c3176457e3b2265cf904ad90481182b7598b12de16179734fd8fe"
+    },
+    {
+      "ref": "ghcr.io/cloudnative-pg/plugin-barman-cloud:v0.16.0",
+      "digest": "sha256:44860fd00b3d294bf501c059dc2832822485aa26c2d5a29c31572ff765869000",
+      "reasonsSha256": "96ac108e4a997ba144b25882ff52241f1a3abe90edbcbfdbcf642d0dac12d59f"
+    },
+    {
+      "ref": "quay.io/jetstack/cert-manager-acmesolver:v1.21.3",
+      "digest": "sha256:5d9c98380d108c34fba252ce675857a9b63e00271ecb64ecfa7f58626723dac0",
+      "reasonsSha256": "912439a5c78c3176457e3b2265cf904ad90481182b7598b12de16179734fd8fe"
+    },
+    {
+      "ref": "quay.io/jetstack/cert-manager-cainjector:v1.21.3",
+      "digest": "sha256:165691f631d61931a27e4fbbb82bbed8205431d0446b3c14d170081aeff75f0a",
+      "reasonsSha256": "912439a5c78c3176457e3b2265cf904ad90481182b7598b12de16179734fd8fe"
+    },
+    {
+      "ref": "quay.io/jetstack/cert-manager-controller:v1.21.3",
+      "digest": "sha256:9b262e9493ab3e0daebc2c9cfbddc6df68b9ac91afc036a759584f3d49d607e5",
+      "reasonsSha256": "912439a5c78c3176457e3b2265cf904ad90481182b7598b12de16179734fd8fe"
+    },
+    {
+      "ref": "quay.io/jetstack/cert-manager-webhook:v1.21.3",
+      "digest": "sha256:fc2845cc042ab57c8b98c5ff62462d50dcd5d8d3302f9e6875cd05042ce1020b",
+      "reasonsSha256": "912439a5c78c3176457e3b2265cf904ad90481182b7598b12de16179734fd8fe"
+    }
+  ],
+  "covers": ["closure-unverified", "copyleft", "licence-unknown"],
+  "restrictScope": null,
+  "expires": "2027-03-08",
+  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV"
+}

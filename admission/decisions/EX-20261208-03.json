@@ -1,0 +1,23 @@
+{
+  "id": "EX-20261208-03",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-08T11:18:06Z",
+  "via": "dossier",
+  "verbatim": "A : exceptions 90 j (Recommandé)",
+  "subjects": [
+    {
+      "ref": "ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar:v0.16.0",
+      "digest": "sha256:bfe9ea224a26134086e4bc5af46600ad5f6fb8c1efe3bd82e711b7e9300cf595",
+      "reasonsSha256": "0c7ea53e447be6cc7f7da33646eed272270b31c2ac4f1bbeff70395be02bde41"
+    },
+    {
+      "ref": "ghcr.io/cloudnative-pg/postgis:16-3.4",
+      "digest": "sha256:b614fe4561c4447efd066a64ef19b4dc0d89435f4bd5b02c5569417191875006",
+      "reasonsSha256": "fde65ba565725164e4d672a3fe6dffaca7732086169f6331f185b571a7ce1690"
+    }
+  ],
+  "covers": ["closure-unverified", "copyleft", "licence-not-allowed", "licence-unknown", "python-present"],
+  "restrictScope": "operator-only",
+  "expires": "2027-03-08",
+  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV"
+}

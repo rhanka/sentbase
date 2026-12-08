@@ -1,0 +1,18 @@
+{
+  "id": "EX-20261208-04",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-08T11:18:06Z",
+  "via": "dossier",
+  "verbatim": "A : exceptions 90 j (Recommandé)",
+  "subjects": [
+    {
+      "ref": "pkg:cargo/unicode-ident@1.0.24",
+      "digest": "sha256:e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+      "reasonsSha256": "450b68960fd4facbdaa392918fc8e5aec43da1589daa40c72892e78822c3b1e5"
+    }
+  ],
+  "covers": ["licence-not-allowed"],
+  "restrictScope": null,
+  "expires": "2027-03-08",
+  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV"
+}

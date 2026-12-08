@@ -1,0 +1,33 @@
+{
+  "id": "EX-20261208-01",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-08T11:18:06Z",
+  "via": "dossier",
+  "verbatim": "A : exceptions 90 j (Recommandé)",
+  "subjects": [
+    {
+      "ref": "Dockerfile.alpine",
+      "digest": "sha256:13e1138ca2a7d3d087e40ea4fb07c3f9aa525576e75be104b1b84ef05712e5e6",
+      "reasonsSha256": "86514c163525988df372dfd4bc47912ec49703579ad4f61cb5a7f1af456d568f"
+    },
+    {
+      "ref": "alpine:3.24",
+      "digest": "sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+      "reasonsSha256": "ce6438ab80830fb5678d2bcdf119a297034c2361732b4404dd0092d353da1e79"
+    },
+    {
+      "ref": "ghcr.io/cloudnative-pg/postgresql:18-standard-trixie",
+      "digest": "sha256:8c80ef72406b75b47fcf873b41e2963bb089f3dc5ff691d54f432d2e513fe2ad",
+      "reasonsSha256": "0f09e5cbde7f801aa881afbe951d49fd5ee483632aa4d237bba33eb650974321"
+    },
+    {
+      "ref": "ghcr.io/cloudnative-pg/postgresql:19-standard-trixie",
+      "digest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
+      "reasonsSha256": "7ff3aaf497c151ece5a28d6aada5f25ef9093d4880f3e3426ee9fb0e1d8ff640"
+    }
+  ],
+  "covers": ["closure-unverified", "copyleft", "licence-not-allowed", "licence-unknown"],
+  "restrictScope": null,
+  "expires": "2027-03-08",
+  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV"
+}
