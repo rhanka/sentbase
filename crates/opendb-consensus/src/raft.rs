@@ -236,7 +236,8 @@ impl RootRangeRaftHarness {
                 // Snapshots stay disabled (`SnapshotPolicy::Never`); surface the leader vote so a
                 // follower steps down on a higher-term snapshot leader, then refuse the chunk.
                 // Surface the vote through a harmless empty snapshot install that cannot panic
-                // (last_log_id None) and does not touch peer-controlled log ids.
+                // (last_log_id None) and does not touch peer-controlled log ids. The reply keeps
+                // the node's vote, including the higher vote a refused stale sender must adopt.
                 let vote = rpc.vote;
                 let dummy = Snapshot {
                     meta: SnapshotMeta {
@@ -245,16 +246,26 @@ impl RootRangeRaftHarness {
                     },
                     snapshot: (),
                 };
-                let _ = self.raft.install_full_snapshot(vote, dummy).await;
-                // Refuse with a Fatal that the 0.9/0.10 senders map to Unreachable, backing the
-                // leader replication off instead of resetting the chunk offset to 0 forever.
-                let err = openraft::StorageError::write_snapshot(
-                    None,
-                    <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
-                        "root range raft snapshots are disabled in milestone 1",
-                    ),
-                );
-                let response = Err(RaftError::Fatal(Fatal::from(err)));
+                let response = match self.raft.install_full_snapshot(vote, dummy).await {
+                    // The node holds a strictly higher vote than the sender: answer Ok with it so
+                    // the deposed leader steps down on this RPC instead of reading a Fatal as
+                    // Unreachable and keeping its stale leadership.
+                    Ok(response) if response.vote > vote => Ok(InstallSnapshotResponse {
+                        vote: response.vote,
+                    }),
+                    // Refuse with a Fatal that the 0.9/0.10 senders map to Unreachable, backing
+                    // the leader replication off instead of resetting the chunk offset to 0
+                    // forever.
+                    Ok(_) | Err(_) => {
+                        let err = openraft::StorageError::write_snapshot(
+                            None,
+                            <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                                "root range raft snapshots are disabled in milestone 1",
+                            ),
+                        );
+                        Err(RaftError::Fatal(Fatal::from(err)))
+                    }
+                };
                 write_json_frame(
                     &mut stream,
                     &RootRangeRaftRpcResponse::InstallSnapshot(response),
@@ -1809,6 +1820,48 @@ mod tests {
         assert_eq!(
             leader_vote, metrics.vote,
             "follower should have adopted the leader vote, got {}",
+            metrics.vote
+        );
+
+        follower.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_replies_with_the_higher_vote_to_a_stale_leader() {
+        // Same real handler, opposite branch: a deposed lower-term leader must learn the
+        // follower's higher vote in the reply, so it cannot read the refusal as a mere
+        // unreachable peer and keep leading on a stale term.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let follower = RootRangeRaftHarness::new_single_node(2, temp_dir.path())
+            .await
+            .expect("create follower");
+        let follower = Arc::new(follower);
+        follower.initialize_single_node().await.expect("init");
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        // A higher-term snapshot leader first moves the follower's vote up.
+        let current_vote = RootRangeVote::new_committed(9, 1);
+        let _ = send_snapshot_rpc(addr, current_vote).await;
+
+        // Then a stale leader in a lower term tries the same RPC.
+        let stale_vote = RootRangeVote::new_committed(4, 3);
+        let response = send_snapshot_rpc(addr, stale_vote).await;
+
+        match response {
+            RootRangeRaftRpcResponse::InstallSnapshot(Ok(response)) => {
+                assert_eq!(
+                    current_vote, response.vote,
+                    "stale leader must receive the follower's higher vote"
+                );
+            }
+            other => panic!("expected an Ok reply carrying the higher vote, got {other:?}"),
+        }
+
+        // The stale vote did not move the follower backwards.
+        let metrics = follower.raft.metrics().borrow_watched().clone();
+        assert_eq!(
+            current_vote, metrics.vote,
+            "follower should keep its higher vote, got {}",
             metrics.vote
         );
 

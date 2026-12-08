@@ -80,5 +80,6 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
   - [x] `make lint`, `make test`, `make cargo-audit`, `make check-no-python`, `make scope-check`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Review round 2 P1: the snapshot-vote test drives the real peer-RPC listener.
+  - [x] Review round 2 P2-a: the snapshot handler hands a stale leader the higher vote.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
