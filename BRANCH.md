@@ -77,7 +77,7 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
 - [x] **Lot 5 — Tests**
   - [x] Keep the existing consensus tests; add adapter tests (storage mapping, vote/log-id conversion).
 - [ ] **Lot 6 — Final validation**
-  - [ ] `make lint`, `make test`, `make cargo-audit`, `make check-no-python`, `make scope-check`,
+  - [x] `make lint`, `make test`, `make cargo-audit`, `make check-no-python`, `make scope-check`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
