@@ -122,6 +122,15 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     for anything not admitted and adds `referenced-unpinned:<id>`: a required binary (s5cmd, kubectl)
     the registry does not pin, but the release surface names, is a policy failure. Negative tests for
     each case in `tests/admission/binaries.test.ts`.
+  - [x] **P0.2 + P0.3 — receipt expiry fails closed, and covers every relied-on exception.**
+    `tools/image-receipt.mjs` resolves the verification day (injectable; default: current UTC day)
+    in **both** creation and verification, refuses a malformed day instead of coercing it, and
+    refuses on or after the expiry (`2027-03-08` exactly is refused; `2027-03-07` passes). An
+    `exception-received` verdict with a null, missing or malformed expiry is refused. The status now
+    carries `exceptions[]` (every decision covering an admitted gated row, with the subjects it
+    keeps admissible) and a top-level `earliestExpiry` = the earliest across all of them, so the
+    receipt is bound to a shipped dependency's lapse, not only to our own image. A status whose
+    `earliestExpiry` is later than its own exception list is refused.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

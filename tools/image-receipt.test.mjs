@@ -64,6 +64,87 @@ test('should reject an exception that lapsed before verification', () => {
   assert.deepEqual(verifyReceipt(lapsed, ...inputs()), lapsed);
 });
 
+// A cross review found the receipt not fail-closed on expiry: `createReceipt` compared no date at
+// all, an explicitly undefined verification day skipped the comparison through `expiry <= undefined`
+// being false, and an `exception-received` verdict with a null expiry was admitted. The receipt now
+// carries the earliest expiry across every exception the release relies on, and both creation and
+// verification refuse on or after it.
+
+const DAY = (date) => date;
+test('should carry the earliest expiry across every exception the release relies on', () => {
+  const result = createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    exceptions: [{ id: 'EX-20261208-01', expires: '2027-03-08' }, { id: 'EX-20261208-02', expires: '2027-03-08' }],
+    earliestExpiry: '2027-03-08' }, DAY('2027-03-07'));
+  assert.equal(result.admission.earliestExpiry, '2027-03-08');
+  assert.deepEqual(result.admission.exceptions, [
+    { id: 'EX-20261208-01', expires: '2027-03-08' }, { id: 'EX-20261208-02', expires: '2027-03-08' }]);
+});
+
+test('should bind the receipt to the earliest expiry, not to our own image alone', () => {
+  // Our image itself is covered until June, but a shipped dependency's exception lapses in March:
+  // the receipt must carry March, so a later verification cannot outlive the dependency.
+  const reliedOn = {
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-06-01' },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-03-08' }],
+    earliestExpiry: '2027-03-08',
+  };
+  const result = createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reliedOn }, DAY('2026-12-08'));
+  assert.equal(result.admission.earliestExpiry, '2027-03-08');
+  assert.throws(() => verifyReceipt(result, context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reliedOn }, DAY('2027-03-08')), /lapsed/);
+  assert.deepEqual(verifyReceipt(result, context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reliedOn }, DAY('2027-03-07')), result);
+});
+
+test('should refuse to create a receipt for a lapsed exception', () => {
+  for (const day of ['2027-03-08', '2027-03-09', '2027-06-01']) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } },
+      DAY(day)), /lapsed|verified/);
+  }
+  // The day before the expiry is still admitted.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } },
+    DAY('2027-03-07')));
+});
+
+test('should require a verification day and default it to the current UTC day', () => {
+  const lapsed = { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } };
+  // No explicit day: both calls compare against today's UTC day instead of skipping the check. The
+  // expiry is in the future relative to today, so a receipt created now verifies now.
+  const now = createReceipt(context, checks(), metadata, imageId, integration, lapsed);
+  assert.doesNotThrow(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed));
+  // An explicitly undefined day is the same as no day: it must not silently bypass the comparison.
+  const explicit = createReceipt(context, checks(), metadata, imageId, integration, lapsed, undefined);
+  assert.deepEqual(explicit, now);
+  // A malformed day is refused by both entry points.
+  for (const bad of ['', 'soon', '2027-3-8']) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, lapsed, bad),
+      /UTC day/);
+    assert.throws(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed, bad),
+      /UTC day/);
+  }
+});
+
+test('should refuse an exception-received verdict with no expiry, malformed or otherwise', () => {
+  for (const expiry of [null, undefined, '', '2027-03-08T00:00:00Z', 'next-year']) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: expiry } },
+      DAY('2026-12-08')), /expiry/);
+  }
+  // A conforming image needs no expiry at all.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ourImage: { verdict: 'conforming', earliestExpiry: null } }, DAY('2026-12-08')));
+});
+
+test('should refuse a status that understates the earliest expiry of its exceptions', () => {
+  // The status names two exceptions but reports a later expiry: the receipt refuses the mismatch.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-03-08' }],
+    earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
+});
+
 test('should reject missing, failed, skipped, cancelled and stale checks', () => {
   for (const job of jobs) {
     for (const result of ['failure', 'skipped', 'cancelled', undefined]) {
