@@ -463,10 +463,12 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
       );
     }
     const reliedOn = rowExceptions(rows, loadedDecisions.valid, policy, nowDay, trackEvents);
+    // The receipt refuses a bare hex digest, so the status writes both hashes in `sha256:<hex>` form,
+    // the same form `verdicts.json` and the evidence files use.
     status = {
       sourceSha: process.env.GITHUB_SHA ?? null,
-      policySha256: sha256(stableJson(policy)),
-      verdictsSha256: sha256(expectedVerdictsText(policy, rows)),
+      policySha256: `sha256:${sha256(stableJson(policy))}`,
+      verdictsSha256: `sha256:${sha256(expectedVerdictsText(policy, rows))}`,
       ourImage: ourImage(rows, expiries),
       earliestExpiry: reliedOn.length > 0 ? reliedOn[0]!.expires : null,
       exceptions: reliedOn,

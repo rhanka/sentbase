@@ -47,6 +47,10 @@ test('should reject a register that did not pass, a foreign status and an unadmi
   for (const field of ['policySha256', 'verdictsSha256']) {
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
       { ...admission(), [field]: 'not-a-digest' }, today), /hashes/);
+    // A bare hex digest is refused too: the status must write `sha256:<hex>`, which is what the
+    // admission status writer emits. A producer drifting back to bare hex breaks the receipt here.
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...admission(), [field]: 'e'.repeat(64) }, today), /hashes/);
   }
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
     undefined, today), /did not pass/);
