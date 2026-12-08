@@ -1786,32 +1786,13 @@ mod tests {
         addr
     }
 
-    // The frame costs at most one error: `RaftError::Fatal` is a `#[from] Fatal`, so it never
-    // serializes as its own tag. A refusal therefore travels as a bare `Fatal` and an acceptance as
-    // a bare response; decoding it either way is what tells the sender which one it got.
     async fn send_snapshot_rpc(addr: SocketAddr, vote: RootRangeVote) -> RootRangeRaftRpcResponse {
         let meta = openraft_legacy::network_v1::SnapshotMeta {
             last_log_id: None,
             last_membership: StoredMembership::default(),
             snapshot_id: format!("test-{vote}"),
         };
-        let response = send_snapshot_request(addr, vote, meta).await;
-        match response {
-            RootRangeRaftRpcResponse::InstallSnapshot(refusal @ Err(_)) => {
-                RootRangeRaftRpcResponse::InstallSnapshot(refusal)
-            }
-            RootRangeRaftRpcResponse::InstallSnapshot(Ok(accepted)) => {
-                let encoded = serde_json::to_value(Ok::<
-                    _,
-                    openraft::error::Fatal<RootRangeTypeConfig>,
-                >(accepted))
-                .expect("encode the snapshot acceptance");
-                RootRangeRaftRpcResponse::InstallSnapshot(
-                    serde_json::from_value(encoded).expect("decode the snapshot acceptance"),
-                )
-            }
-            other => other,
-        }
+        send_snapshot_request(addr, vote, meta).await
     }
 
     async fn send_snapshot_request(
@@ -1837,51 +1818,56 @@ mod tests {
         // The follower's handler answers the chunk and then drops the connection without waiting
         // for the sender, so this case runs on its own runtime: a handler that a regression leaves
         // talking to an absent peer must not hold the whole suite's runtime open. The runtime is
-        // torn down here with a bound either way.
+        // torn down here with a bound either way, and the body is driven to completion under its
+        // own deadline so a hung handler fails this case instead of stalling it.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build a runtime for the snapshot case");
-        runtime.spawn(async {
-            let temp_dir = tempfile::tempdir().expect("create temp dir");
-            let follower = RootRangeRaftHarness::new_single_node(2, temp_dir.path())
-                .await
-                .expect("create follower");
-            let follower = Arc::new(follower);
-            follower.initialize_single_node().await.expect("init");
-            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let temp_dir = tempfile::tempdir().expect("create temp dir");
+                let follower = RootRangeRaftHarness::new_single_node(2, temp_dir.path())
+                    .await
+                    .expect("create follower");
+                let follower = Arc::new(follower);
+                follower.initialize_single_node().await.expect("init");
+                let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
-            // A higher-term leader's chunked snapshot RPC reaches the real handler: the follower
-            // adopts that vote and refuses the chunk with a Fatal the sender backs off on.
-            let leader_vote = RootRangeVote::new_committed(9, 1);
-            let seen = send_snapshot_rpc(addr, leader_vote).await;
+                // A higher-term leader's chunked snapshot RPC reaches the real handler: the follower
+                // adopts that vote and refuses the chunk with a Fatal the sender backs off on.
+                let leader_vote = RootRangeVote::new_committed(9, 1);
+                let seen = send_snapshot_rpc(addr, leader_vote).await;
 
-            // The sender reads a refusal that carries the follower's own words, which is what a
-            // 0.9 sender maps to a backoff on the target rather than to a storage failure of its
-            // own. A handler that drops the snapshot result and invents its own error answers
-            // something else, and the text below is what notices.
-            let refusal = match seen {
-                RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
-                other => panic!("expected the follower's refusal, got {other:?}"),
-            };
-            assert!(
-                matches!(refusal, RaftError::Fatal(_)),
-                "the chunk is refused with a Fatal the sender backs off on: {refusal:?}"
-            );
-            assert!(
-                refusal.to_string().contains("snapshots are disabled"),
-                "the refusal is the follower's own snapshot refusal: {refusal:?}"
-            );
+                // The sender reads a refusal that carries the follower's own words, which is what a
+                // 0.9 sender maps to a backoff on the target rather than to a storage failure of
+                // its own. A handler that drops the snapshot result and invents its own error
+                // answers something else, and the text below is what notices.
+                let refusal = match seen {
+                    RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
+                    other => panic!("expected the follower's refusal, got {other:?}"),
+                };
+                assert!(
+                    matches!(refusal, RaftError::Fatal(_)),
+                    "the chunk is refused with a Fatal the sender backs off on: {refusal:?}"
+                );
+                assert!(
+                    refusal.to_string().contains("snapshots are disabled"),
+                    "the refusal is the follower's own snapshot refusal: {refusal:?}"
+                );
 
-            // The follower's vote advanced to the leader vote.
-            let metrics = follower.raft.metrics().borrow_watched().clone();
-            assert_eq!(
-                leader_vote, metrics.vote,
-                "follower should have adopted the leader vote, got {}",
-                metrics.vote
-            );
+                // The follower's vote advanced to the leader vote.
+                let metrics = follower.raft.metrics().borrow_watched().clone();
+                assert_eq!(
+                    leader_vote, metrics.vote,
+                    "follower should have adopted the leader vote, got {}",
+                    metrics.vote
+                );
 
-            follower.shutdown().await.expect("shutdown");
+                follower.shutdown().await.expect("shutdown");
+            })
+            .await
+            .expect("the snapshot case must finish within its deadline");
         });
 
         runtime.shutdown_timeout(std::time::Duration::from_secs(5));
