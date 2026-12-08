@@ -93,8 +93,11 @@ export interface CheckInput {
   /** `repository:tag` values whose scope is `reference-blocked`. */
   referenceBlocked: string[];
   candidates: Candidate[];
-  /** The registry binaries of `tools/admission/binaries.json` with their own subject's scope and verdict (rule RS). */
-  binaryReferences?: BinaryBinding[];
+  /**
+   * The registry entries of `tools/admission/binaries.json`, each with its own subject's scope and
+   * verdict when the caller already resolved it (rule RS reads the binding, never the claim).
+   */
+  binaryReferences?: (BinaryBinding | { id: string; referencePatterns: string[]; scope?: string })[];
   /** Whether the committed npm SBOM equals a fresh in-memory generation. */
   npmSbomFresh?: boolean;
   /** Schema or file-read drift findings collected before evaluation (always exit 2). */
@@ -265,11 +268,6 @@ function namesBinary(id: string, content: string): boolean {
 }
 
 /**
- * Resolves each registry entry to the subject its own pin produced. A registry entry no subject
- * accounts for is reported as a blocked binding under its declared scope, and an entry whose pin
- * landed on another scope keeps the subject's: RS reads the subject, never the registry's claim.
- */
-/**
  * Resolves each registry entry to the subject its own pin produced. A registry entry the register
  * does not scan, or whose pin landed on no row, keeps the entry's declared values but is reported as
  * `blocked`: RS never inherits an admission the register did not compute.
@@ -282,12 +280,12 @@ export function binaryBindings(
 ): BinaryBinding[] {
   const artifactRows = rows.filter((row) => row.kind === "artifact");
   return entries.map((entry) => {
-    const declared = "verdict" in entry ? entry : null;
-    const base = {
+    const declared: BinaryBinding | null = "verdict" in entry ? entry : null;
+    const base: BinaryBinding = {
       id: entry.id,
       referencePatterns: [...entry.referencePatterns],
-      scope: declared ? entry.scope : (entry.scope ?? "lab-only"),
-      verdict: declared ? declared.verdict : ("blocked" as const),
+      scope: declared ? declared.scope : (entry.scope ?? "lab-only"),
+      verdict: declared ? declared.verdict : "blocked",
       expires: declared ? declared.expires : null,
     };
     // The subject of a binary is the artifact row of its pin's digest: the pin's own sha256 is the
