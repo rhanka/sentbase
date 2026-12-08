@@ -779,6 +779,67 @@ describe("live restore end-to-end", () => {
     expect(checked).toEqual({ pass: true, findings: [] });
   });
 
+  // P2-2(a): the lab exercises this path with `walWindowSlackMs: 0`, an option the CLI never sets. With the
+  // production 30-minute slack the initial window stops after the first segment whose upload exceeds T + 30
+  // min, so a later over-slack segment is staged only by the widen.
+  it("widens and retries once at the default 30-minute slack when a later segment lands far after the target", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    // T is 10:05. Segment 1 uploads before T + 30 min, segment 2 after it (so it closes the initial
+    // window), and segment 3 lands two hours later: only the widen can stage segment 3.
+    bucket.get("acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc")!.lastModified =
+      "2026-12-07T10:10:00Z";
+    bucket.get("acme/prod/v1/wal/00000001/000000010000000000000002.zst.sbenc")!.lastModified =
+      "2026-12-07T10:40:00Z";
+    const thirdKey = "acme/prod/v1/wal/00000001/000000010000000000000003.zst.sbenc";
+    bucket.set(thirdKey, {
+      body: encrypt({
+        plaintext: zstdCompressSync(Buffer.alloc(SEG_SIZE, 0x44)),
+        objectKey: thirdKey,
+        publicKey: keys.publicKey,
+      }),
+      lastModified: "2026-12-07T12:30:00Z",
+    });
+    const h = makeTargetHarness(bucket, { shortOfTargetFirst: true });
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:05:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.exitCode).toBe(0);
+    expect(res.widenedRetry).toBe(true);
+    expect(h.pgCtlStarts).toBe(2);
+    expect(res.receipt!.targetReached).toBe("instant");
+    expect(res.receipt!.targetTime).toBe("2026-12-07T10:05:00Z");
+  });
+
   it("widens and retries once when the first window stops short of the target (S3)", async () => {
     const keys = generateKeyPair();
     const config = makeConfig(keys.publicKey);
