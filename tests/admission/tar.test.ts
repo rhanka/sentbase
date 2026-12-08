@@ -183,20 +183,31 @@ describe("scanTar: oversized entries reach the visitor", () => {
     ).rejects.toThrow(/Oversized tar entry/);
   });
 
-  it("does not throw on an oversized database when a visitor declines buffering it", async () => {
-    const hugeDb = tar([
-      { name: "var/lib/dpkg/status", contents: filler(2000) },
-      { name: "usr/bin/app", mode: 0o755, contents: "ELF" },
-    ]);
+  it("fails closed on a real >32 MiB database unless the visitor records it with skip", async () => {
+    const buildDb = () =>
+      tar([
+        { name: "var/lib/dpkg/status", contents: filler(33 * 1024 * 1024) },
+        { name: "usr/bin/app", mode: 0o755, contents: "ELF" },
+      ]);
+    // A raw visitor that declines without `skip: true` fails closed.
+    await expect(
+      scanTar(Readable.from([buildDb()]), {
+        visit: () => ({}),
+      }),
+    ).rejects.toThrow(/Oversized tar database/);
+    // A visitor that records the oversized database and returns `skip: true` skips buffering
+    // and still reaches subsequent entries cleanly, with no database in the result.
     const visited: string[] = [];
-    // Declining a database entry skips buffering and still reaches subsequent entries cleanly.
-    await scanTar(Readable.from([hugeDb]), {
+    const result = await scanTar(Readable.from([buildDb()]), {
       visit(entry) {
         visited.push(entry.path);
+        if (entry.path === "/var/lib/dpkg/status") return { skip: true };
         return {};
       },
     });
     expect(visited).toEqual(["/var/lib/dpkg/status", "/usr/bin/app"]);
+    expect(result.databases).toEqual([]);
+    expect(result.packages).toEqual([]);
   });
 });
 
@@ -242,5 +253,21 @@ describe("scanTar: PAX and GNU metadata records", () => {
     );
     const seen = await collect(archive, () => ({}));
     expect(seen[0]!.entry.linkname).toBe(longTarget);
+  });
+
+  it("fails closed on a PAX size with a very long digit string instead of recording Infinity", async () => {
+    const hugeDigits = "9".repeat(400);
+    const real = header("usr/bin/pax-huge-size", 0o755, 0, "0", "");
+    const archive = paxHeader([["size", hugeDigits]], Buffer.concat([real, filler(16), Buffer.alloc(1024)]));
+    await expect(scanTar(Readable.from([archive]), { visit: () => ({ hash: true }) })).rejects.toThrow(
+      /Invalid PAX size/,
+    );
+  });
+
+  it("canonicalizes tar entry paths with internal dot segments", async () => {
+    const archive = tar([{ name: "usr/share/doc/../doc/pkg/copyright", contents: "Format: x\n" }]);
+    const seen = await collect(archive, () => ({}));
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.entry.path).toBe("/usr/share/doc/pkg/copyright");
   });
 });

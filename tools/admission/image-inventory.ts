@@ -48,6 +48,9 @@ export const MAX_DATABASE_BYTES = MAX_DATABASE;
 export const MAX_COPYRIGHT_BYTES = 8 * 1024 * 1024;
 export const MAX_INFO_LIST_BYTES = 4 * 1024 * 1024;
 export const MAX_METADATA_BYTES = MAX_BUFFER;
+// Aggregate cap over all buffered bodies: past this budget further candidates degrade to
+// `oversizedEntries` (blocked) instead of exhausting scanner memory.
+export const MAX_TOTAL_BUFFERED_BYTES = 256 * 1024 * 1024;
 
 export interface Inventory {
   index: Record<string, IndexEntry>;
@@ -59,6 +62,8 @@ export interface Inventory {
   unpackagedExecutables: string[];
   /** Buffered or tar-limited entries that exceeded their cap and could not be inspected (fail closed). */
   oversizedEntries: OversizedEntryFact[];
+  /** True when a `TarLimitError` cut the archive scan short; facts then describe a prefix only. */
+  truncated: boolean;
   bodies: Map<string, string>;
   postgres: {
     major: number | null;
@@ -86,6 +91,8 @@ export interface InventoryOptions {
   commonLicenceFamilies?: Record<string, string>;
   /** Optional low-level `scanTar` entry/archive byte caps (for tests). */
   tarLimits?: TarOptions["limits"];
+  /** Optional aggregate buffered-bytes budget override (for tests; default 256 MiB). */
+  maxTotalBufferedBytes?: number;
 }
 
 const PYTHON_INTERPRETER = /^(?:python(?:[23](?:\.\d+)?[a-z]?)?|pypy[0-9.]*|micropython[0-9.]*)$/;
@@ -304,12 +311,18 @@ export async function buildImageInventory(
   const hashes = new Map<string, string>();
   const heads = new Map<string, string>();
   const oversizedMap = new Map<string, OversizedEntryFact>();
+  let bufferedBytes = 0;
+  const totalBudget = options.maxTotalBufferedBytes ?? MAX_TOTAL_BUFFERED_BYTES;
+  let oversizedSkip = false;
 
   // Head, buffer and hash results are attached to the entry the visitor last announced.
   let pendingPath: string | null = null;
   const visitor = {
-    visit(entry: TarEntry): { head?: boolean; buffer?: boolean; maxBufferBytes?: number; hash?: boolean } {
+    visit(
+      entry: TarEntry,
+    ): { skip?: boolean; head?: boolean; buffer?: boolean; maxBufferBytes?: number; hash?: boolean } {
       pendingPath = entry.path;
+      oversizedSkip = false;
       const type: IndexEntry["type"] =
         ["0", "\0", "7"].includes(entry.type)
           ? "file"
@@ -329,8 +342,16 @@ export async function buildImageInventory(
           // Never crash the scan and never silently skip: record the oversized entry so verdicts fail closed.
           oversizedMap.set(entry.path, { path: entry.path, size: entry.size, limit: bufferCap });
           bodies.delete(entry.path);
+          oversizedSkip = true;
+        } else if (bufferedBytes + entry.size > totalBudget) {
+          // Aggregate bound: degrade further buffered candidates to oversized instead of
+          // exhausting scanner memory; the outcome stays blocked via `oversized-entry`.
+          oversizedMap.set(entry.path, { path: entry.path, size: entry.size, limit: totalBudget });
+          bodies.delete(entry.path);
+          oversizedSkip = true;
         } else {
           wantsBuffer = true;
+          bufferedBytes += entry.size;
           oversizedMap.delete(entry.path);
         }
       }
@@ -342,6 +363,7 @@ export async function buildImageInventory(
       const executable = (entry.mode & 0o111) !== 0 && entry.size > 0;
       const needsHash = isRegular && (wantedNames.has(name) || serverDeclaredList.includes(entry.path) || executable);
       return {
+        ...(oversizedSkip ? { skip: true } : {}),
         head: needsHead,
         buffer: wantsBuffer,
         ...(wantsBuffer ? { maxBufferBytes: bufferCap! } : {}),
@@ -356,11 +378,13 @@ export async function buildImageInventory(
     },
   };
 
+  let truncated = false;
   try {
     await scanTar(input, visitor, options.tarLimits ? { limits: options.tarLimits } : {});
   } catch (error) {
     if (!(error instanceof TarLimitError)) throw error;
     oversizedMap.set(error.path, { path: error.path, size: error.size, limit: error.limit });
+    truncated = true;
     // Drain the remaining stream so an upstream `docker export` pipe exits cleanly instead of SIGPIPE.
     for await (const _chunk of input) {
       // discard remaining bytes after limit error
@@ -478,6 +502,7 @@ export async function buildImageInventory(
     inventoryBinaries,
     unpackagedExecutables,
     oversizedEntries,
+    truncated,
     bodies,
     postgres: {
       major,
@@ -619,6 +644,7 @@ export function inventoryEvidence(inventory: Inventory, input: EvidenceInput) {
     inventoryBinaries: inventory.inventoryBinaries,
     unpackagedExecutables: inventory.unpackagedExecutables,
     oversizedEntries: inventory.oversizedEntries,
+    truncated: inventory.truncated,
     postgres: inventory.postgres,
     packages: inventory.packages,
     upstreamSbom: { present: false, sha256: null, predicateType: null, packageCount: 0, applicationPackageCount: 0 },

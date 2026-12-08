@@ -528,6 +528,7 @@ describe("image inventory: oversized buffered entries (fail-closed, no crash)", 
       { name: "usr/share/doc/libboost-serialization1.74.0/copyright", contents: bigCopyright },
     ]);
     expect(inventory.oversizedEntries).toEqual([]);
+    expect(inventory.truncated).toBe(false);
     expect(inventory.packages).toContainEqual(
       expect.objectContaining({
         origin: "dpkg",
@@ -575,6 +576,7 @@ describe("image inventory: oversized buffered entries (fail-closed, no crash)", 
         limit: 8 * 1024 * 1024,
       },
     ]);
+    expect(inventory.truncated).toBe(false);
     const evidence = inventoryEvidence(inventory, {
       pinnedDigest: "sha256:" + "a".repeat(64),
       platformManifestDigest: "sha256:" + "a".repeat(64),
@@ -617,5 +619,55 @@ describe("image inventory: oversized buffered entries (fail-closed, no crash)", 
     });
     expect(chunksRead).toBe(chunks.length);
     expect(inventory.oversizedEntries).toEqual([{ path: "/usr/bin/big", size: 4096, limit: 1024 }]);
+    expect(inventory.truncated).toBe(true);
+    const evidence = inventoryEvidence(inventory, {
+      pinnedDigest: "sha256:" + "b".repeat(64),
+      platformManifestDigest: "sha256:" + "b".repeat(64),
+      diffIds: [],
+      labels: {},
+      env: {},
+    });
+    expect(evidence.truncated).toBe(true);
+  });
+
+  it("records a real >32 MiB dpkg status as oversized and completes the scan", async () => {
+    const hugeStatus = `Package: huge-db\nStatus: install ok installed\nVersion: 1.0\n` + "a".repeat(33 * 1024 * 1024);
+    const inventory = await scan([
+      { name: "var/lib/dpkg/status", contents: hugeStatus },
+      { name: "usr/bin/after-db", mode: 0o755, contents: "ELF" },
+    ]);
+    expect(inventory.index["/usr/bin/after-db"]).toBeDefined();
+    expect(inventory.oversizedEntries).toEqual([
+      { path: "/var/lib/dpkg/status", size: Buffer.byteLength(hugeStatus), limit: 32 * 1024 * 1024 },
+    ]);
+    expect(inventory.truncated).toBe(false);
+    expect(inventory.packages).toEqual([]);
+  });
+
+  it("degrades buffered candidates past the aggregate budget to oversized instead of exhausting memory", async () => {
+    const budget = 1024 * 1024;
+    const copyrightOf = (size: number) => `Format: x\n` + "c".repeat(size);
+    const oneMiB = 400 * 1024;
+    const inventory = await buildImageInventory(
+      Readable.from([
+        tar([
+          {
+            name: "var/lib/dpkg/status",
+            contents:
+              "Package: pkg-a\nStatus: install ok installed\nVersion: 1.0\n\n" +
+              "Package: pkg-b\nStatus: install ok installed\nVersion: 1.0\n\n" +
+              "Package: pkg-c\nStatus: install ok installed\nVersion: 1.0\n\n",
+          },
+          { name: "usr/share/doc/pkg-a/copyright", contents: copyrightOf(oneMiB) },
+          { name: "usr/share/doc/pkg-b/copyright", contents: copyrightOf(oneMiB) },
+          { name: "usr/share/doc/pkg-c/copyright", contents: copyrightOf(oneMiB) },
+        ]),
+      ]),
+      { ...options, maxTotalBufferedBytes: budget },
+    );
+    expect(inventory.oversizedEntries).toEqual([
+      { path: "/usr/share/doc/pkg-c/copyright", size: Buffer.byteLength(copyrightOf(oneMiB)), limit: budget },
+    ]);
+    expect(inventory.truncated).toBe(false);
   });
 });

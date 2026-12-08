@@ -41,6 +41,7 @@ const makeEvidence = (digest: string, overrides: Record<string, unknown> = {}) =
   config: { diffIds: [], labels: {}, env: {} },
   packages: [PACKAGE],
   unpackagedExecutables: [],
+  oversizedEntries: [],
   python: { interpreters: [], libraries: [], packages: [], markers: [], shebangs: [] },
   binaries: {
     "/usr/local/bin/node": { resolved: "/usr/local/bin/node", type: "file", mode: "0755", size: 1, sha256: "a".repeat(64) },

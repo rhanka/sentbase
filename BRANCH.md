@@ -73,3 +73,12 @@ decisions (`EX-*.json`), and hand over the blocked component list and open quest
 - [x] **Lot 4 — Verification gates & builder report**
   - [x] Run `make lint`, `make vitest` (<= 2 workers), `make check-ts`, `make check-no-python`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, and record `make check-admission-offline`.
   - [x] Write `BUILD-LOT02B-report.md` (out of tree).
+- [ ] **Cross review fixes (REVIEW-MUSE-PR55)**
+  - [ ] P1-1 oversized-database skip contract plus real >32 MiB tests at both levels.
+  - [ ] P1-2 required oversizedEntries plus missing-field drift test (no rescan).
+  - [ ] P2-1 explicit maxBufferBytes respected for databases.
+  - [ ] P2-2 truncated flag emitted, validated, and asserted.
+  - [ ] P2-3 PAX size Infinity rejected fail-closed.
+  - [ ] P2-4 aggregate buffered-bytes budget degrades to oversizedEntries.
+  - [ ] P2-5 two-pin scan.sh test proves image-loop stdin isolation.
+  - [ ] P2-6 tar entry paths canonicalized via posix.normalize.
