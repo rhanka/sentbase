@@ -7,9 +7,6 @@ import { promisify } from "node:util";
 import {
   archiveCommand,
   checkReceipt,
-  defaultExecFile,
-  defaultExecFileBytes,
-  defaultSpawn,
   ExecTransport,
   generateKeyPair,
   kidOf,
@@ -35,6 +32,9 @@ import {
 import {
   dir,
   docker,
+  labExecFile,
+  labExecFileBytes,
+  labSpawn,
   preflight,
   primary,
   primaryVolume,
@@ -137,9 +137,9 @@ const CLOCK_SQL = "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM
 
 function makeTransport(config: RecoveryConfig): ExecTransport {
   return new ExecTransport({
-    execFile: defaultExecFile,
-    execFileBytes: defaultExecFileBytes,
-    spawn: defaultSpawn,
+    execFile: labExecFile,
+    execFileBytes: labExecFileBytes,
+    spawn: labSpawn,
     source: config.source,
   });
 }
@@ -149,9 +149,9 @@ function makeTargetTransport(
   target: RestoreTarget = buildRestoreTargetConfig(),
 ): ExecTransport {
   return new ExecTransport({
-    execFile: defaultExecFile,
-    execFileBytes: defaultExecFileBytes,
-    spawn: defaultSpawn,
+    execFile: labExecFile,
+    execFileBytes: labExecFileBytes,
+    spawn: labSpawn,
     source: {
       ...config.source,
       transport: target.transport,
@@ -164,7 +164,7 @@ function makeTargetTransport(
 
 function makeS3Factory(env: NodeJS.ProcessEnv) {
   return (target: TargetConfig, role: CredentialRole, prefix: string) =>
-    new S3Client({ target, role, prefix, env, execFile: defaultExecFile });
+    new S3Client({ target, role, prefix, env, execFile: labExecFile });
 }
 
 async function listSpool(container = primary): Promise<string[]> {

@@ -86,6 +86,23 @@ describe("lab entry point", () => {
     expect(() => guardEnvironment({ SENTBASE_RECOVERY_TRANSPORT: "docker" })).not.toThrow();
   });
 
+  // P2-4: the lab's own docker calls use a clean environment, but the scenarios' transports inherited the
+  // operator's process env, so a remote DOCKER_HOST/DOCKER_CONTEXT could send containers and `docker exec`
+  // to different daemons.
+  it("guards against a docker context or host override before touching docker", async () => {
+    const { guardEnvironment } = await import("../../tools/recovery-lab/common.js");
+    expect(() => guardEnvironment({ DOCKER_HOST: "tcp://remote:2376" })).toThrow(/DOCKER_HOST/);
+    expect(() => guardEnvironment({ DOCKER_CONTEXT: "remote" })).toThrow(/DOCKER_CONTEXT/);
+    expect(() => guardEnvironment({ PATH: "/usr/bin" })).not.toThrow();
+  });
+
+  it("gives the scenario children the same environment as the lab's own docker calls", async () => {
+    const { labEnv } = await import("../../tools/recovery-lab/common.js");
+    expect(labEnv).toEqual({ PATH: process.env.PATH, HOME: expect.stringContaining("tmp/recovery-lab") });
+    expect(labEnv).not.toHaveProperty("DOCKER_HOST");
+    expect(labEnv).not.toHaveProperty("DOCKER_CONTEXT");
+  });
+
   it("renders least-privilege writer/reader/pruner bucket policy for VersityGW", async () => {
     const { buildRecoveryBucketPolicy, signS3Request } = await import("../../tools/recovery-lab/s3-admin.js");
     const policy = buildRecoveryBucketPolicy("lab-offsite", {

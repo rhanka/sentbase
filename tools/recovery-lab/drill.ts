@@ -6,9 +6,6 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   checkReceipt,
-  defaultExecFile,
-  defaultExecFileBytes,
-  defaultSpawn,
   ExecTransport,
   generateKeyPair,
   makeRunCommand,
@@ -22,7 +19,17 @@ import {
   type CredentialRole,
   type TargetConfig,
 } from "../../packages/sentbase-recovery/src/index.js";
-import { dir, docker, preflight, primary, SPOOL_SIBLING, writeReceipt } from "./common.js";
+import {
+  dir,
+  docker,
+  labExecFile,
+  labExecFileBytes,
+  labSpawn,
+  preflight,
+  primary,
+  SPOOL_SIBLING,
+  writeReceipt,
+} from "./common.js";
 import {
   buildLabConfig,
   buildLabEnv,
@@ -103,7 +110,7 @@ async function runDrill(sizeGb: number): Promise<void> {
   const sha = await gitSha();
   const env = buildLabEnv(state);
   const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string) =>
-    new S3Client({ target, role, prefix, env, execFile: defaultExecFile });
+    new S3Client({ target, role, prefix, env, execFile: labExecFile });
 
   // Design §9: timed runs use archive_timeout = 300.
   await recreatePrimary(300);
@@ -138,9 +145,9 @@ async function runDrill(sizeGb: number): Promise<void> {
   const dbSizeBytes = Number((await execPgSql(primary, "SELECT pg_database_size(current_database())")).trim());
 
   const transport = new ExecTransport({
-    execFile: defaultExecFile,
-    execFileBytes: defaultExecFileBytes,
-    spawn: defaultSpawn,
+    execFile: labExecFile,
+    execFileBytes: labExecFileBytes,
+    spawn: labSpawn,
     source: config.source,
   });
 
@@ -177,9 +184,9 @@ async function runDrill(sizeGb: number): Promise<void> {
 
   const targetConfig = parseTargetConfig(buildRestoreTargetConfig(), config.source);
   const targetTransport = new ExecTransport({
-    execFile: defaultExecFile,
-    execFileBytes: defaultExecFileBytes,
-    spawn: defaultSpawn,
+    execFile: labExecFile,
+    execFileBytes: labExecFileBytes,
+    spawn: labSpawn,
     source: {
       ...config.source,
       transport: targetConfig.transport,
