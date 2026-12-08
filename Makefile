@@ -178,7 +178,7 @@ vitest: npm-ci build ## Run all vitest suites (npm test), including SQL parity's
 # ----- Admission register (DESIGN-LOT-0.2.r2 §5) -----------------------------
 
 .PHONY: sbom sbom-licence-overlay admission-scan admission-verdicts
-.PHONY: check-admission check-admission-offline test-admission protection-probe
+.PHONY: check-admission check-admission-offline test-admission check-binary-pins protection-probe
 sbom: npm-ci ## Admission: regenerate the committed npm and cargo SBOMs (CycloneDX 1.6)
 	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/sbom.ts
 
@@ -200,6 +200,12 @@ check-admission: npm-ci ## Admission: verify the register and its SBOM inputs (c
 
 test-admission: npm-ci ## Admission: run the register unit tests only (tests/admission)
 	$(TOOLCHAIN_RUN) node_modules/.bin/vitest run tests/admission $(if $(MAXWORKERS),--maxWorkers=$(MAXWORKERS),)
+
+# The only admission target that reaches the network, and only for the pin step: it resolves each
+# `checksumSource` of tools/admission/binaries.json and refuses a pin the publisher does not confirm.
+# Deliberately outside `make check`, so no other gate depends on the network.
+check-binary-pins: npm-ci ## Admission: verify every binary pin against its publisher checksum source (network)
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/binary-pins.ts
 
 export PROVIDER REGION ENDPOINT BUCKET ROLE OUT REQUIRE_SSE ALLOW_RETAINED_WRITE
 protection-probe: npm-ci ## Admission: probe a bucket for server-side protection (PROVIDER= REGION= BUCKET= ROLE= OUT=)
