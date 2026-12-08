@@ -113,21 +113,51 @@ test('should refuse to create a receipt for a lapsed exception', () => {
     DAY('2027-03-07')));
 });
 
+// A second cross review found this test time-dependent: it relied on the real clock being before
+// 2027-03-08, so it would fail on or after the expiry. The clock is frozen around a fixed instant and
+// both sides of the boundary are covered without depending on the day the suite runs.
+const freezeClock = (iso) => {
+  const RealDate = Date;
+  const FrozenDate = function (...args) {
+    return args.length === 0 ? new RealDate(iso) : new RealDate(...args);
+  };
+  FrozenDate.prototype = RealDate.prototype;
+  FrozenDate.now = () => new RealDate(iso).getTime();
+  FrozenDate.parse = RealDate.parse;
+  FrozenDate.UTC = RealDate.UTC;
+  globalThis.Date = FrozenDate;
+  return () => { globalThis.Date = RealDate; };
+};
+
 test('should require a verification day and default it to the current UTC day', () => {
   const lapsed = { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } };
-  // No explicit day: both calls compare against today's UTC day instead of skipping the check. The
-  // expiry is in the future relative to today, so a receipt created now verifies now.
-  const now = createReceipt(context, checks(), metadata, imageId, integration, lapsed);
-  assert.doesNotThrow(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed));
-  // An explicitly undefined day is the same as no day: it must not silently bypass the comparison.
-  const explicit = createReceipt(context, checks(), metadata, imageId, integration, lapsed, undefined);
-  assert.deepEqual(explicit, now);
-  // A malformed day is refused by both entry points.
-  for (const bad of ['', 'soon', '2027-3-8']) {
-    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, lapsed, bad),
-      /UTC day/);
-    assert.throws(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed, bad),
-      /UTC day/);
+  // Frozen before the expiry: the default day is 2027-03-07, so a receipt created and verified now
+  // is accepted on both paths.
+  let restore = freezeClock('2027-03-07T12:00:00.000Z');
+  try {
+    const now = createReceipt(context, checks(), metadata, imageId, integration, lapsed);
+    assert.doesNotThrow(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed));
+    // An explicitly undefined day is the same as no day: it must not silently bypass the comparison.
+    const explicit = createReceipt(context, checks(), metadata, imageId, integration, lapsed, undefined);
+    assert.deepEqual(explicit, now);
+    // A malformed day is refused by both entry points.
+    for (const bad of ['', 'soon', '2027-3-8']) {
+      assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, lapsed, bad),
+        /UTC day/);
+      assert.throws(() => verifyReceipt(now, context, checks(), metadata, imageId, integration, lapsed, bad),
+        /UTC day/);
+    }
+  } finally {
+    restore();
+  }
+  // Frozen on the expiry day itself: the same status, with no explicit day, is now refused.
+  restore = freezeClock('2027-03-08T00:00:00.000Z');
+  try {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, lapsed), /lapsed/);
+    const earlier = createReceipt(context, checks(), metadata, imageId, integration, lapsed, '2027-03-07');
+    assert.throws(() => verifyReceipt(earlier, context, checks(), metadata, imageId, integration, lapsed), /lapsed/);
+  } finally {
+    restore();
   }
 });
 

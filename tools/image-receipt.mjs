@@ -18,8 +18,13 @@ function isUtcDay(value) {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+/** A `Date` by its internal tag, so a frozen or sub-classed clock is still recognised as one. */
+function isDateValue(value) {
+  return Object.prototype.toString.call(value) === '[object Date]';
+}
+
 function utcDay(value = new Date()) {
-  const date = value instanceof Date ? value : new Date(value);
+  const date = isDateValue(value) ? value : new Date(value);
   if (Number.isNaN(date.getTime())) throw Error('Invalid UTC day');
   return date.toISOString().slice(0, 10);
 }
@@ -29,7 +34,7 @@ function utcDay(value = new Date()) {
 // silently skipped comparison is exactly how an expired exception used to pass verification.
 function resolveDay(value) {
   if (value === undefined || value === null) return utcDay();
-  const day = value instanceof Date ? utcDay(value) : String(value);
+  const day = isDateValue(value) ? utcDay(value) : String(value);
   if (!isUtcDay(day)) throw Error('Invalid UTC day: expected a real YYYY-MM-DD day');
   return day;
 }
@@ -137,18 +142,28 @@ export function createReceipt(context, needs, metadata, imageId, integration, ad
 }
 
 export function verifyReceipt(receipt, ...inputs) {
+  // The verification day is resolved once, before anything else, and the created receipt and the
+  // stored-expiry re-check below both compare against that one day. A second read of the real clock
+  // would let a verification straddling midnight compare the stored expiry against a day the create
+  // step never saw (review P2).
+  const day = resolveDay(explicitDay(inputs));
   const expected = createReceipt(...inputs);
   try { deepStrictEqual(receipt, expected); } catch {
     throw Error('Image receipt does not match this image, SHA, run and attempt');
   }
-  // `createReceipt` already refused a lapsed or absent expiry against the verification day, which it
-  // defaults to the current UTC day; the receipt's own expiry is re-checked so a caller that rewrites
-  // the stored expiry cannot outlive it. The day is read only when the caller supplied one: the
-  // create step owns the default.
-  const supplied = inputs.at(-1);
-  const day = typeof supplied === 'string' ? resolveDay(supplied) : utcDay();
+  // `createReceipt` already refused a lapsed or absent expiry; the receipt's own expiry is
+  // re-checked so a caller that rewrites the stored expiry cannot outlive it.
   refuseExpired(receipt.admission?.earliestExpiry ?? null, day);
   return receipt;
+}
+
+/**
+ * The verification day the caller supplied, or `undefined`. It sits after the admission status, in
+ * the seventh position, and is absent when the caller let `createReceipt` default it: a seventh
+ * value that is not a day can only be an admission-shaped object, which is never read as one.
+ */
+function explicitDay(inputs) {
+  return inputs.length > 6 ? inputs[6] : undefined;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
