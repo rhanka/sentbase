@@ -7,6 +7,17 @@ const digest = /^sha256:[a-f0-9]{64}$/;
 const admittedVerdicts = ['conforming', 'exception-received'];
 const utcDayPattern = /^\d{4}-\d{2}-\d{2}$/;
 
+/**
+ * A real calendar day, not just four digits: the string must survive a round trip through `Date`.
+ * `2027-13-99` and `2027-00-00` match the shape and are not days, and accepting them would let a
+ * malformed expiry compare as "later" than a genuine one (review P1).
+ */
+function isUtcDay(value) {
+  if (typeof value !== 'string' || !utcDayPattern.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 function utcDay(value = new Date()) {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) throw Error('Invalid UTC day');
@@ -24,30 +35,46 @@ function resolveDay(value) {
 }
 
 /**
- * The expiry the receipt is bound to: the earliest expiry across every exception the release relies
- * on, never only our own image. A status that reports a later `earliestExpiry` than its own exception
- * list, or an exception-received verdict with no usable expiry, fails closed.
+ * The expiry the receipt is bound to: the earliest expiry across every source the release relies on
+ * — our own image, the reported earliest, and each exception — never only one of them. Every source
+ * is validated on its own first, so a list of later exceptions cannot mask a malformed or absent
+ * own-image expiry, and the receipt then refuses a status whose reported earliest is later than any
+ * source it names (review P0: the returned expiry used to come from the exception list alone).
  */
 function earliestReliedOnExpiry(admission) {
   const exceptions = admission.exceptions ?? [];
   if (!Array.isArray(exceptions)) throw Error('The admission status carries a malformed exception list');
-  let earliest = null;
+  const sources = [];
   for (const exception of exceptions) {
     const expires = exception?.expires;
-    if (typeof expires !== 'string' || !utcDayPattern.test(expires)) {
+    if (typeof expires !== 'string' || !isUtcDay(expires)) {
       throw Error(`The admission status carries a malformed expiry for ${String(exception?.id)}`);
     }
-    if (earliest === null || expires < earliest) earliest = expires;
+    sources.push(expires);
   }
-  const reported = admission.earliestExpiry ?? admission.ourImage?.earliestExpiry ?? null;
-  if (reported !== null && (typeof reported !== 'string' || !utcDayPattern.test(reported))) {
+  // Our own image is validated on its own: an admitted own image that carries an exception must
+  // state a usable expiry, and a stated one must be a real day, whatever the list says.
+  const own = admission.ourImage ?? {};
+  const ownExpiry = own.earliestExpiry ?? null;
+  if (ownExpiry !== null && (typeof ownExpiry !== 'string' || !isUtcDay(ownExpiry))) {
+    throw Error('The admission status carries a malformed expiry for our own image');
+  }
+  if (admittedVerdicts.includes(own.verdict) && own.verdict !== 'conforming' && ownExpiry === null) {
+    throw Error('Our own image carries no expiry: the receipt cannot bound its validity');
+  }
+  if (ownExpiry !== null) sources.push(ownExpiry);
+  const reported = admission.earliestExpiry ?? null;
+  if (reported !== null && (typeof reported !== 'string' || !isUtcDay(reported))) {
     throw Error('The admission status carries a malformed expiry');
   }
-  if (earliest !== null && (reported === null || earliest < reported)) {
-    throw Error('The admission status understates the earliest expiry of its exceptions');
+  if (reported !== null) sources.push(reported);
+  const earliest = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
+  // The status's own headline must be the earliest of everything it names; a later one is a status
+  // that overstates its validity, and the receipt refuses it rather than quietly shortening it.
+  if (reported !== null && earliest !== null && reported !== earliest) {
+    throw Error('The admission status misstates the earliest expiry of the release it describes');
   }
-  // A status without an exception list still binds the receipt to the expiry its own image reports.
-  return earliest ?? reported;
+  return earliest;
 }
 
 function refuseExpired(expiry, day) {
