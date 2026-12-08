@@ -33,42 +33,49 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
 
 ## Feedback Loop
 
-### BR18-EX1 — `Cargo.toml` (workspace openraft version line only)
+### BR18-EX1 — `Cargo.toml` (workspace openraft dependency lines only)
 - **Reason**: Dependabot PR #43 bumps `openraft = { version = "0.9", features = ["serde"] }` to
-  `0.10`; the dependency version line lives in the workspace manifest and nowhere else. No other
-  line of `Cargo.toml` is touched (no new member, no other version, no feature change beyond what
-  the 0.10 crate requires).
+  `0.10`, and 0.10.2 moved `AppendEntriesResponse`, `InstallSnapshotRequest`,
+  `InstallSnapshotResponse`, `InstallSnapshotError`, `SnapshotMismatch` and `SnapshotSegmentId` out
+  of `openraft` into `openraft-legacy`. Keeping the 0.9 serde wire layout for those RPC frames (see
+  Lot 3) therefore needs one added workspace line,
+  `openraft-legacy = { version = "0.10", features = ["serde"] }`. Both lines live in the workspace
+  manifest and nowhere else. No other line of `Cargo.toml` is touched (no new member, no other
+  version, no feature change beyond what the 0.10 crates require).
 - **Impact**: the whole workspace resolves `openraft` 0.10; only `crates/opendb-consensus` names
-  openraft types, so the compile impact is confined to that crate (`Cargo.lock` follows).
-  openraft 0.10 is `MIT OR Apache-2.0`, MIT-compatible per `rules/MASTER.md`.
-- **Rollback**: revert the `Cargo.toml` line to `version = "0.9"` and run
-  `make cargo-update CRATES="-p openraft --precise 0.9.24"`; the consensus crate sources revert with
-  the same commit range. Persisted `raft-state.json` (version 1) stays readable by 0.9 because the
+  openraft types, so the compile impact is confined to that crate (`Cargo.lock` follows, and
+  `crates/opendb-consensus/Cargo.toml` gains `openraft-legacy.workspace = true`).
+  `openraft` and `openraft-legacy` are both `MIT OR Apache-2.0`, MIT-compatible per
+  `rules/MASTER.md`; verified from the resolved 0.10.2 crate metadata.
+- **Rollback**: revert both `Cargo.toml` lines to the single `version = "0.9"` line and run
+  `make cargo-update CRATES="-p openraft"`; the consensus crate sources revert with the same commit
+  range. Persisted `raft-state.json` (version 1) stays readable by 0.9 because the
   `Entry`/`SnapshotMeta`/`StoredMembership` literals are byte-identical (see Lot 1).
-- subagent/agent: `attention` — openraft 0.10's `install_snapshot` errors still carry
-  `SnapshotSignature` without `snapshot_id`; the message text already asserted the snapshot is
-  unsupported before that type is formatted, so the wire body changes only in a failure path.
+- subagent/agent: `attention` — 0.10 fixes the network error type to `RPCError<C>` whose API slot is
+  `Infallible`, so a `RaftError` a peer reports can no longer travel inside `RPCError::RemoteError`;
+  the network layer flattens it into a `NetworkError` that keeps the peer's own message, the shape
+  the 0.9 snapshot path already used. The wire frames themselves are unchanged.
 - conductor/owner: `clarification` — none at this time.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/raft10` and branch `chore/openraft-0.10`.
-  - [ ] Declare `BR18-EX1` and confirm scope boundaries.
-  - [ ] Record the openraft 0.10 licence from the crate metadata (`MIT OR Apache-2.0`).
-- [ ] **Lot 1 — Dependency bump**
-  - [ ] Bump the workspace openraft line to `0.10` and refresh `Cargo.lock` via `make cargo-update`.
-- [ ] **Lot 2 — Storage API: `RaftStorage` + `Adaptor` -> `RaftLogStorage` + `RaftStateMachine`**
-  - [ ] Split `RootRangeRaftStore` into a log store and a state machine sharing one persisted state.
-  - [ ] Keep `PersistedRootRangeRaftStoreState` field layout and `RAFT_STORE_VERSION = 1` unchanged.
-  - [ ] Map `truncate` -> `truncate_after`, `purge_logs_upto` -> `purge`, `apply_to_state_machine` -> `apply`.
-  - [ ] Lot gate: `make lint` + `make test`.
-- [ ] **Lot 3 — Network API: `RaftNetwork` -> `RaftNetworkV2`**
-  - [ ] `append_entries` -> `AppendResult`, `install_snapshot` -> `full_snapshot`.
-  - [ ] Keep the JSON frame wire format and the 16 MiB frame guard.
-- [ ] **Lot 4 — Raft handle API**
-  - [ ] Linearizable read policy, `Wait` timeouts, `Config` literal, error paths.
-- [ ] **Lot 5 — Tests**
-  - [ ] Keep the existing consensus tests; add adapter tests (storage mapping, vote/log-id conversion).
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft10` and branch `chore/openraft-0.10`.
+  - [x] Declare `BR18-EX1` and confirm scope boundaries.
+  - [x] Record the openraft 0.10 licence from the crate metadata (`MIT OR Apache-2.0`).
+- [x] **Lot 1 — Dependency bump**
+  - [x] Bump the workspace openraft line to `0.10` and refresh `Cargo.lock` via `make cargo-update`.
+- [x] **Lot 2 — Storage API: `RaftStorage` + `Adaptor` -> `RaftLogStorage` + `RaftStateMachine`**
+  - [x] Split `RootRangeRaftStore` into a log store and a state machine sharing one persisted state.
+  - [x] Keep `PersistedRootRangeRaftStoreState` field layout and `RAFT_STORE_VERSION = 1` unchanged.
+  - [x] Map `truncate` -> `truncate_after`, `purge_logs_upto` -> `purge`, `apply_to_state_machine` -> `apply`.
+  - [x] Lot gate: `make lint` + `make test`.
+- [x] **Lot 3 — Network API: `RaftNetwork` -> `RaftNetworkV2`**
+  - [x] `append_entries` -> `AppendResult`, `install_snapshot` -> `full_snapshot`.
+  - [x] Keep the JSON frame wire format and the 16 MiB frame guard.
+- [x] **Lot 4 — Raft handle API**
+  - [x] Linearizable read policy, `Wait` timeouts, `Config` literal, error paths.
+- [x] **Lot 5 — Tests**
+  - [x] Keep the existing consensus tests; add adapter tests (storage mapping, vote/log-id conversion).
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make cargo-audit`, `make check-no-python`, `make scope-check`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.

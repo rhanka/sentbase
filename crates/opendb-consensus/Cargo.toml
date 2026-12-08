@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures.workspace = true
 opendb-common = { path = "../opendb-common" }
 opendb-storage = { path = "../opendb-storage" }
 openraft.workspace = true
+openraft-legacy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
