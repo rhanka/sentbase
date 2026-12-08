@@ -103,6 +103,23 @@ describe("lab entry point", () => {
     expect(labEnv).not.toHaveProperty("DOCKER_CONTEXT");
   });
 
+  // P2-9: a host Node older than 22.15 reaches the zstd imports and fails deep inside a scenario instead of
+  // at startup, which is indistinguishable from a lab defect.
+  it("refuses a Node runtime older than 22.15 before any scenario runs", async () => {
+    const { assertRuntime } = await import("../../tools/recovery-lab/common.js");
+    const zstd = { zstdCompressSync: () => Buffer.alloc(0), zstdDecompressSync: () => Buffer.alloc(0) };
+    expect(() => assertRuntime("22.15.0", zstd)).not.toThrow();
+    expect(() => assertRuntime("24.1.0", zstd)).not.toThrow();
+    expect(() => assertRuntime("22.14.0", zstd)).toThrow(/22\.15/);
+    expect(() => assertRuntime("20.11.1", zstd)).toThrow(/22\.15/);
+    expect(() => assertRuntime("22.11", zstd)).toThrow(/22\.15/);
+  });
+
+  it("refuses a Node runtime without zstd support", async () => {
+    const { assertRuntime } = await import("../../tools/recovery-lab/common.js");
+    expect(() => assertRuntime("24.1.0", {})).toThrow(/zstd/);
+  });
+
   it("renders least-privilege writer/reader/pruner bucket policy for VersityGW", async () => {
     const { buildRecoveryBucketPolicy, signS3Request } = await import("../../tools/recovery-lab/s3-admin.js");
     const policy = buildRecoveryBucketPolicy("lab-offsite", {

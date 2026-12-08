@@ -4,6 +4,7 @@ import { mkdir, readFile, statfs, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import * as zlibModule from "node:zlib";
 import {
   defaultExecFile,
   defaultExecFileBytes,
@@ -140,7 +141,40 @@ export async function freeBytes(path: string): Promise<number> {
   return stats.bavail * stats.bsize;
 }
 
+/** The lowest Node that ships `node:zlib` zstd support, which every archive and restore path uses. */
+export const MIN_NODE = "22.15.0";
+
+/**
+ * The lab is the only place where a host Node runs the recovery code directly (every quality target uses
+ * the pinned image). An older runtime would fail deep inside a scenario on the zstd imports, which reads
+ * like a lab defect rather than an environment one, so the check runs before anything is provisioned.
+ */
+export function assertRuntime(nodeVersion: string, zlib: Partial<typeof import("node:zlib")> = zlibModule): void {
+  if (typeof zlib.zstdCompressSync !== "function" || typeof zlib.zstdDecompressSync !== "function") {
+    throw new Error(
+      `Refusing to start the recovery lab: this Node has no zstd support in node:zlib (Node ${nodeVersion}); use Node ${MIN_NODE} or newer`,
+    );
+  }
+  const parsed = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(nodeVersion);
+  const version = parsed
+    ? [Number.parseInt(parsed[1]!, 10), Number.parseInt(parsed[2]!, 10), Number.parseInt(parsed[3] ?? "0", 10)]
+    : null;
+  const minimum = MIN_NODE.split(".").map((part) => Number.parseInt(part, 10));
+  if (version === null) {
+    throw new Error(`Refusing to start the recovery lab: unrecognised Node version ${JSON.stringify(nodeVersion)}`);
+  }
+  for (let i = 0; i < 3; i++) {
+    if (version[i]! > minimum[i]!) return;
+    if (version[i]! < minimum[i]!) {
+      throw new Error(
+        `Refusing to start the recovery lab: Node ${nodeVersion} is older than ${MIN_NODE}, the first release with zstd in node:zlib`,
+      );
+    }
+  }
+}
+
 export async function preflight(): Promise<void> {
+  assertRuntime(process.versions.node);
   guardEnvironment();
   guardDisk(await freeBytes(root));
 }

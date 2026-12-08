@@ -40,22 +40,24 @@ any finding that no longer applies to the code on `main`.
 
 ## Feedback Loop
 
-**BR17-EX1 — `Makefile`, `lab-recovery-*` targets only.**
-- *Reason*: P2-9 is a Makefile finding. The four `lab-recovery-*` recipes invoke bare `node --import tsx`
-  on the host, so a host Node older than 22.15 reaches the zstd imports and fails deep inside a scenario
-  instead of at startup; every other quality target already runs through `$(TOOLCHAIN_RUN)` (the pinned
-  Rust + Node image). The exception also lets the node-version floor be enforced by the image itself
-  rather than by a host accident.
-- *Impact*: only `lab-recovery-pin`, `lab-recovery-up`, `lab-recovery-down`, `lab-recovery-prove` and
-  `lab-recovery-drill` change. No pre-existing target, no variable, no CI job is touched. The lab still
-  needs a reachable local docker daemon (the pinned image runs with the docker socket not mounted and
-  uses `docker` from the host `PATH`), exactly as before.
-- *Rollback*: revert the one commit that reworks those five recipes; the rest of the branch is
-  independent of it, and the `preflight()` Node/zstd refusal (part of P2-9) stays useful either way.
+**BR17-EX1 — `Makefile`, `lab-recovery-*` targets only. DECLARED, THEN WITHDRAWN UNUSED.**
+- *Reason*: P2-9 was expected to rework the five `lab-recovery-*` recipes so the lab runs on the pinned
+  Node instead of the host `node --import tsx`.
+- *Why it was not used*: the pinned toolchain image ships Node 26 and Rust but **no docker CLI**, and the
+  lab's whole job is to drive the host docker daemon (`docker run/exec`, plus the lab's own disk and S3
+  admin calls). Running the recipes through `$(TOOLCHAIN_RUN)` would either need a docker CLI installed
+  in the image (a new image, which design §9 forbids: "adds no image to the repo's pins") or the docker
+  socket mounted into it, which design §9 forbids explicitly ("the docker socket is mounted nowhere") and
+  which `docs/recovery/ASSUMPTIONS.md` states as the lab's isolation premise. The Makefile half of P2-9
+  is therefore refused with that reason; the finding's own preferred fix (a startup refusal) is applied
+  instead, in `preflight()`.
+- *Impact of the withdrawal*: the `Makefile` is untouched by this branch and stays a forbidden path.
+- *Rollback*: nothing to roll back — no Makefile edit was made.
 
-- subagent/agent: none — no finding was refused on re-inspection.
-- conductor/owner: `attention` — P2-2(c) and P1-4 own the S4/S10 receipt numbers; this branch adds the
-  disclosure fields and the runbook wording but cannot re-measure them without a lab run.
+- subagent/agent: `attention` — P2-9's Makefile half is refused, see BR17-EX1 above.
+- conductor/owner: `attention` — P2-2(c) own the S4 receipt numbers and P2-2(b) the S3/S11 simulated
+  clocks; this branch adds the disclosure fields and the runbook wording but cannot re-measure them
+  without a lab run. P1-4 (not in this branch) owns the S10 rate recomputation.
 
 ## Plan / Todo (lot-based)
 - [ ] **Lot 0 — Baseline & constraints**
@@ -71,7 +73,8 @@ any finding that no longer applies to the code on `main`.
 
 - [ ] **Lot 2 — Lab isolation, toolchain and receipt disclosure**
   - [x] P2-4 — the lab guard refuses `DOCKER_HOST`/`DOCKER_CONTEXT`; scenario children get the lab env.
-  - [ ] P2-9 — `preflight()` refuses a Node older than 22.15 or no zstd; lab targets use the pinned image.
+  - [x] P2-9 — `preflight()` refuses a Node older than 22.15 or no zstd. The Makefile half is refused
+        (BR17-EX1 withdrawn unused): see `## Feedback Loop`.
   - [ ] P2-2 — receipts mark simulated clocks and lab-only parameters; widen path proven at default slack.
   - [ ] P2-3 — `archive once` gets an end-to-end CLI proof.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
