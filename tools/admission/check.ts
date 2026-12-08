@@ -45,6 +45,21 @@ export interface Candidate {
   referencePatterns: string[];
 }
 
+/**
+ * One registry binary as rule RS reads it: its id and reference patterns, the scope of the subject
+ * its pin produced, and that subject's verdict with the expiry of the decision that admits it. A
+ * pin alone is not enough: only an eligible scope and an admitted verdict let the surface name it
+ * (review P0, RS scope bypass).
+ */
+export interface BinaryBinding {
+  id: string;
+  scope: string;
+  referencePatterns: string[];
+  verdict: "conforming" | "exception-received" | "blocked";
+  /** The covering decision's expiry, `null` when no decision covers the subject. */
+  expires: string | null;
+}
+
 export interface RuleContext {
   policy: Policy;
   /** Bare lower-case 64-hex digests of subjects in `release`, `operator-only`, or `toolchain`. */
@@ -52,8 +67,10 @@ export interface RuleContext {
   /** `repository:tag` and `repository@digest` references in `reference-blocked`, `lab-only`, or `candidate`. */
   nonAdmittedReferences: string[];
   candidates: Candidate[];
-  /** The reference patterns of `tools/admission/binaries.json` (rule RS reads them as an allowlist). */
-  binaryReferences?: Candidate[];
+  /** The registry binaries of `tools/admission/binaries.json` with their own subject's scope and verdict. */
+  binaryReferences?: BinaryBinding[];
+  /** The evaluation day: an `exception-received` binary is admitted only while its expiry is still ahead. */
+  nowDay?: number;
   /** Every binary the registry must pin (P1.2): a required id absent from `binaryReferences` fails RS. */
   requiredBinaries?: string[];
 }
@@ -76,8 +93,8 @@ export interface CheckInput {
   /** `repository:tag` values whose scope is `reference-blocked`. */
   referenceBlocked: string[];
   candidates: Candidate[];
-  /** The reference patterns of `tools/admission/binaries.json`, read strictly (rule RS). */
-  binaryReferences?: Candidate[];
+  /** The registry binaries of `tools/admission/binaries.json` with their own subject's scope and verdict (rule RS). */
+  binaryReferences?: BinaryBinding[];
   /** Whether the committed npm SBOM equals a fresh in-memory generation. */
   npmSbomFresh?: boolean;
   /** Schema or file-read drift findings collected before evaluation (always exit 2). */
@@ -131,17 +148,49 @@ const DIGEST = /sha256:([a-fA-F0-9]{64})/gi;
  */
 export const REQUIRED_BINARIES: readonly string[] = ["s5cmd", "kubectl"];
 
+/** The scopes whose binary subject may be named by the release surface (§2: a release binary only). */
+const ELIGIBLE_BINARY_SCOPES: ReadonlySet<string> = new Set(["release"]);
+
+const utcDayPattern = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Why a gated registry binary may not be named by the release surface, or `null` when it may. The
+ * verdict decides first: a blocked subject is refused whatever its scope, then a subject outside the
+ * eligible release scope, then an exception with no live decision behind it.
+ */
+function binaryRefusal(binding: BinaryBinding, nowDay: number): string | null {
+  if (binding.verdict === "blocked") return "blocked";
+  if (!ELIGIBLE_BINARY_SCOPES.has(binding.scope)) return binding.scope;
+  if (binding.verdict === "exception-received") {
+    if (binding.expires === null || !utcDayPattern.test(binding.expires) || utcDay(binding.expires) <= nowDay) {
+      return "exception-received";
+    }
+  }
+  return null;
+}
+
 /**
  * Rule RS (§5.3 rule 6, allowlist): no file of the release surface contains a `sha256:<64-hex>`
  * outside `allowedDigests` (`release`, `operator-only`, `toolchain`), a `repository:tag` or
  * `repository@digest` of a `reference-blocked`/`lab-only`/`candidate` subject (regardless of
- * verdict), a match of any candidate's `referencePatterns`, or the name of a binary the registry
- * does not pin (`referenced-unpinned`).
+ * verdict), a match of any candidate's `referencePatterns`, or a binary the registry does not pin
+ * (`referenced-unpinned`). A binary the registry does pin is named only when its own subject is of
+ * release scope with an admitted verdict; otherwise every surface file that matches its reference
+ * patterns fails with `referenced-unadmitted` (review P0: a pin alone must not clear the surface).
  */
 export function ruleReasons(files: Map<string, string>, context: RuleContext): string[] {
   const inSurface = surfaceMatcher(context.policy);
   const allowed = new Set([...context.allowedDigests].map((hex) => hex.replace(/^sha256:/i, "").toLowerCase()));
   const reasons: string[] = [];
+  const binaries = context.binaryReferences ?? [];
+  const required = context.requiredBinaries ?? [];
+  // A registry binary nothing pins is only refused where the surface names it; a pinned one is
+  // refused everywhere its own reference patterns match.
+  const declined = new Map<string, string>();
+  for (const binding of binaries) {
+    const refusal = binaryRefusal(binding, context.nowDay ?? 0);
+    if (refusal !== null) declined.set(binding.id, refusal);
+  }
   for (const [path, content] of files) {
     if (!inSurface(path)) continue;
     if (path.endsWith("/")) continue; // a directory is not a file of the surface
@@ -159,17 +208,96 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
         if (new RegExp(pattern).test(content)) reasons.push(`referenced-non-admitted:${path}:${candidate.id}`);
       }
     }
-    // A binary the registry must pin but does not: the surface names it and no pin covers it. A
-    // binary the registry does pin is admitted here and carries its own digest evidence instead, so
-    // the registry patterns are consulted only for the ids that are missing.
-    for (const id of context.requiredBinaries ?? []) {
-      if ((context.binaryReferences ?? []).some((entry) => entry.id === id)) continue;
-      if (new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(content)) {
-        reasons.push(`referenced-unpinned:${id}`);
+    for (const binding of binaries) {
+      const textual = mentions(binding.id, content);
+      // The registry patterns are evaluated, not copied: a file that mentions the binary is admitted
+      // only through an eligible scope with an admitted verdict, and a mention that matches none of
+      // the binary's own patterns is refused as a broken pin.
+      if (declined.has(binding.id)) {
+        if (referenceMatches(binding, content)) reasons.push(`referenced-unadmitted:${binding.id}:${declined.get(binding.id)!}`);
+      } else if (textual && patternMisses(binding, content)) {
+        reasons.push(`referenced-unadmitted:${binding.id}:reference-pattern`);
       }
+    }
+    for (const id of required) {
+      if (binaries.some((entry) => entry.id === id)) continue;
+      if (namesBinary(id, content)) reasons.push(`referenced-unpinned:${id}`);
     }
   }
   return [...new Set(reasons)].sort();
+}
+
+/** A whole-word occurrence of a binary name, or a match of one of its registry reference patterns. */
+function referenceMatches(binding: BinaryBinding, content: string): boolean {
+  if (namesBinary(binding.id, content)) return true;
+  return binding.referencePatterns.some((pattern) => {
+    try {
+      return new RegExp(pattern).test(content);
+    } catch {
+      // A pattern that does not compile proves nothing: the word search above still applies.
+      return false;
+    }
+  });
+}
+
+/**
+ * A pattern that never matches cannot carry RS's weight: it is a registry value nothing evaluated,
+ * so a file naming the binary but matching no pattern fails with `reference-pattern` rather than
+ * passing unexamined.
+ */
+function patternMisses(binding: BinaryBinding, content: string): boolean {
+  return !binding.referencePatterns.some((pattern) => {
+    try {
+      return new RegExp(pattern).test(content);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** The file mentions the binary: an unescaped, case-insensitive occurrence of its id anywhere. */
+function mentions(id: string, content: string): boolean {
+  return id.length > 0 && content.toLowerCase().includes(id.toLowerCase());
+}
+
+function namesBinary(id: string, content: string): boolean {
+  return new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(content);
+}
+
+/**
+ * Resolves each registry entry to the subject its own pin produced. A registry entry no subject
+ * accounts for is reported as a blocked binding under its declared scope, and an entry whose pin
+ * landed on another scope keeps the subject's: RS reads the subject, never the registry's claim.
+ */
+/**
+ * Resolves each registry entry to the subject its own pin produced. A registry entry the register
+ * does not scan, or whose pin landed on no row, keeps the entry's declared values but is reported as
+ * `blocked`: RS never inherits an admission the register did not compute.
+ */
+export function binaryBindings(
+  entries: readonly (BinaryBinding | { id: string; referencePatterns: string[]; scope?: string })[],
+  rows: readonly Row[],
+  artifacts: readonly ArtifactPin[] = [],
+  decisions: readonly Decision[] = [],
+): BinaryBinding[] {
+  const artifactRows = rows.filter((row) => row.kind === "artifact");
+  return entries.map((entry) => {
+    const declared = "verdict" in entry ? entry : null;
+    const base = {
+      id: entry.id,
+      referencePatterns: [...entry.referencePatterns],
+      scope: declared ? entry.scope : (entry.scope ?? "lab-only"),
+      verdict: declared ? declared.verdict : ("blocked" as const),
+      expires: declared ? declared.expires : null,
+    };
+    // The subject of a binary is the artifact row of its pin's digest: the pin's own sha256 is the
+    // only trustworthy link back to the row, and the row's scope and verdict win over any claim.
+    const pin = artifacts.find((candidate) => candidate.kind === "binary" && candidate.key === entry.id);
+    const row = pin ? artifactRows.find((candidate) => candidate.digest === `sha256:${pin.sha256}`) : undefined;
+    if (!row) return base;
+    const covering = decisions.find((decision) => decision.id === row.decision);
+    return { ...base, scope: row.scope, verdict: row.verdict, expires: covering ? covering.expires : null };
+  });
 }
 
 /** Every rule of §5.3 over the in-memory register. Pure: the caller loads the files. */
@@ -294,8 +422,9 @@ export function checkRegister(input: CheckInput): CheckReport {
       allowedDigests,
       nonAdmittedReferences: [...nonAdmittedReferences].sort(),
       candidates: input.candidates,
-      binaryReferences: input.binaryReferences ?? [],
+      binaryReferences: binaryBindings(input.binaryReferences ?? [], rows, input.artifactPins ?? [], validDecisions),
       requiredBinaries: REQUIRED_BINARIES.filter((id) => !(input.binaryReferences ?? []).some((entry) => entry.id === id)),
+      nowDay: input.nowDay,
     }),
   );
 
