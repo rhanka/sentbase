@@ -85,5 +85,6 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
   - [x] Review round 2 P2-a: the snapshot handler hands a stale leader the higher vote.
   - [x] Review round 2 P2-b: the oversized batch test pins a contiguous maximal prefix.
   - [x] Review round 2 P2-d: append_entries measures the built frame instead of a clone.
+  - [x] Cross reviews: muse-wonder-full-1.0 r1 CHANGES (P1 oversized AppendEntries never replicate, 4 P2), fixed; Gemini 4 Carbon r2 CHANGES (P1 vacuous snapshot test, 4 P2: stale-leader vote, maximal prefix, golden 0.9 dump, hot-path clone), fixed, golden fixture dumped by real openraft 0.9 code; Gemini 4 Carbon r3 CHANGES (P1 snapshot test body never polled on a current-thread runtime, P2 no-op round-trip), fixed: the test now runs under block_on with a 10 s deadline and passes. Conductor gates: make lint, make test (consensus suite green), scope-check, check-attribution.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
