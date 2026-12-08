@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { readBinaryRegistry, rsReferencePatterns } from "../../tools/admission/pins.js";
+import { confirmsPin, pinsToCheck } from "../../tools/admission/binary-pins.js";
 import { ruleReasons } from "../../tools/admission/check.js";
 import type { Policy } from "../../tools/admission/verdicts.js";
 
@@ -163,5 +164,45 @@ describe("rule RS: referenced binaries", () => {
 
   it("collects the reference patterns of the registry entries", () => {
     expect(rsReferencePatterns([ENTRY])).toEqual([{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }]);
+  });
+});
+
+describe("binary pin provenance", () => {
+  const SHA = "de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4";
+
+  it("confirms a pin the publisher's checksum file lists", () => {
+    const text = [
+      "8c1e0e2a9d3aa1b5a0c2ea69dce7f8ce58d0dd0f2d0b5e0b6a6b0f6d0c2a7f11  s5cmd_2.3.0_Linux-arm64.tar.gz",
+      `${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`,
+    ].join("\n");
+    expect(confirmsPin(text, SHA)).toBe(true);
+    // A `sha256:` prefix and a different case are the same digest.
+    expect(confirmsPin(text, `sha256:${SHA.toUpperCase()}`)).toBe(true);
+  });
+
+  it("refuses a checksum file that does not publish the recorded digest", () => {
+    const other = "0".repeat(64);
+    for (const text of [
+      `${other}  s5cmd_2.3.0_Linux-64bit.tar.gz`,
+      `${SHA}abc  s5cmd_2.3.0_Linux-64bit.tar.gz`,
+      `# ${SHA}  s5cmd_2.3.0_Linux-64bit.tar.gz`,
+      `s5cmd_2.3.0_Linux-64bit.tar.gz  ${SHA}`,
+      "",
+    ]) {
+      expect(confirmsPin(text, SHA)).toBe(false);
+    }
+  });
+
+  it("refuses a malformed pin rather than matching anything", () => {
+    expect(confirmsPin(`${SHA}  x`, "not-a-digest")).toBe(false);
+    expect(confirmsPin(`${SHA}  x`, "")).toBe(false);
+  });
+
+  it("resolves the checksum source of every registry entry", () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY] });
+    expect(pinsToCheck(root)).toEqual([
+      { id: "s5cmd", sha256: SHA_A, checksumSource: "https://example.org/s5cmd_checksums.txt" },
+    ]);
+    archived(root);
   });
 });

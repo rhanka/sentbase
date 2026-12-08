@@ -141,6 +141,17 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
   - [x] **P1.1 — exactly `18-standard-trixie`.** `standardFamily()` and the policy tag pattern admit
     only the pinned `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie`: no `19-standard-*`, no
     other `18-*` tag of that repository.
+  - [x] **P1.2 — the pin's provenance and reference patterns are consumed.** `referencePatterns` feeds
+    rule RS through `rsReferencePatterns` (P0.1: `referenced-unpinned`). `checksumSource` is now
+    resolved: `tools/admission/binary-pins.ts` (`make check-binary-pins`, network allowed for this pin
+    step only, deliberately outside `make check`) refuses a pin its publisher does not list.
+    Run on 2026-12-08: `2/2 pins confirmed` (s5cmd v2.3.0 via `s5cmd_checksums.txt`, kubectl v1.37.3
+    via `kubectl.sha256`).
+    **Execution binding — unverified.** `packages/sentbase-recovery` only checks that `s5cmd` and
+    `kubectl` are on `PATH` (`binaryOnPath` in `commands.ts`); it has no download-and-verify path, so
+    nothing establishes that the runner executes the pinned bytes. Follow-up (not this branch): install
+    the two binaries from `tools/admission/binaries.json` (url + sha256) in the recovery runner and
+    verify before exec, then the pin would bind execution.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,
