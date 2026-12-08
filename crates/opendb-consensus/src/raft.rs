@@ -1671,21 +1671,50 @@ mod tests {
             sent.len()
         );
         assert!(!sent.is_empty(), "at least one entry should fit");
+        // The prefix must be contiguous from the head of the batch, in order: a sender that
+        // dropped, reordered or skipped entries would advance the follower past a hole.
+        let sent_log_ids: Vec<RootRangeLogId> = sent.iter().map(|entry| entry.log_id).collect();
+        let expected_log_ids: Vec<RootRangeLogId> = entries[..sent.len()]
+            .iter()
+            .map(|entry| entry.log_id)
+            .collect();
+        assert_eq!(
+            sent_log_ids, expected_log_ids,
+            "sent entries are not the leading prefix of the batch"
+        );
+        for (sent_entry, batch_entry) in sent.iter().zip(entries.iter()) {
+            assert!(
+                format!("{:?}", sent_entry.payload) == format!("{:?}", batch_entry.payload),
+                "entry {} carries another payload than the batch entry",
+                sent_entry.log_id.index
+            );
+        }
         // The ack must be the truncated prefix last, not the full last.
         let prefix_last = sent.last().expect("prefix last").log_id;
         assert_eq!(Ok(Some(prefix_last)), result);
+
         // Truncated frame must fit.
-        let truncated_req =
-            RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+        let truncated_len = |count: usize| {
+            let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
                 vote,
                 prev_log_id: prev,
-                entries: sent,
+                entries: entries[..count].to_vec(),
                 leader_commit: prev,
             }));
-        let trunc_len = encoded_json_len(&truncated_req).expect("encode trunc");
+            encoded_json_len(&req).expect("encode prefix")
+        };
+        let trunc_len = truncated_len(sent.len());
         assert!(
             trunc_len <= MAX_RAFT_RPC_FRAME_LEN,
             "truncated should fit: {trunc_len}"
+        );
+        // Maximality: one more entry would have fit, so a sender that stopped at any shorter
+        // prefix would be under-filling the frame and costing round trips.
+        let next_len = truncated_len(sent.len() + 1);
+        assert!(
+            next_len > MAX_RAFT_RPC_FRAME_LEN,
+            "prefix {} of {n} is not maximal: the next entry would still fit ({next_len} <= {MAX_RAFT_RPC_FRAME_LEN})",
+            sent.len()
         );
     }
 
