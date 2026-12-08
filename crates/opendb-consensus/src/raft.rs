@@ -1219,4 +1219,64 @@ mod tests {
         );
         assert!(message.contains("failed vote"), "unexpected: {message}");
     }
+
+    // A node upgraded from 0.9 must read the `raft-state.json` it already wrote. Pin the on-disk
+    // key set and the nested vote / log-id / membership shapes, which 0.10 keeps byte-identical.
+    #[test]
+    fn persisted_state_keeps_the_version_1_document_shape() {
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(7, 2);
+        let log_id = RootRangeLogId::new(leader_id, 4);
+        let persisted = PersistedRootRangeRaftStoreState {
+            version: RAFT_STORE_VERSION,
+            logs: BTreeMap::from([(
+                4,
+                RootRangeEntry {
+                    log_id,
+                    payload: EntryPayload::Blank,
+                },
+            )]),
+            vote: Some(RootRangeVote::new(7, 2)),
+            committed: Some(log_id),
+            last_applied: Some(log_id),
+            last_membership: StoredMembership::default(),
+            current_snapshot: None,
+            last_purged_log_id: None,
+            applied_normal_count: 0,
+        };
+
+        let value = serde_json::to_value(&persisted).expect("encode raft state");
+        let object = value.as_object().expect("raft state is a JSON object");
+
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            vec![
+                "applied_normal_count",
+                "committed",
+                "current_snapshot",
+                "last_applied",
+                "last_membership",
+                "last_purged_log_id",
+                "logs",
+                "version",
+                "vote",
+            ],
+            keys,
+            "raft-state.json document keys changed"
+        );
+
+        assert_eq!(1, value["version"], "RAFT_STORE_VERSION must stay 1");
+        assert_eq!(7, value["vote"]["leader_id"]["term"]);
+        assert_eq!(2, value["vote"]["leader_id"]["node_id"]);
+        assert_eq!(4, value["logs"]["4"]["log_id"]["index"]);
+        assert_eq!(7, value["logs"]["4"]["log_id"]["leader_id"]["term"]);
+        assert_eq!("Blank", value["logs"]["4"]["payload"]);
+        assert!(value["last_membership"]["log_id"].is_null());
+        assert!(value["last_membership"]["membership"]["nodes"].is_object());
+
+        let decoded: PersistedRootRangeRaftStoreState =
+            serde_json::from_value(value).expect("decode raft state");
+        assert_eq!(Some(log_id), decoded.committed);
+        assert_eq!(RAFT_STORE_VERSION, decoded.version);
+    }
 }
