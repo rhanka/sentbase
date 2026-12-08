@@ -1,6 +1,6 @@
 import type { Readable } from "node:stream";
 import { createHash } from "node:crypto";
-import { basename } from "node:path/posix";
+import { basename, normalize } from "node:path/posix";
 
 interface Package {
   name: string;
@@ -50,6 +50,9 @@ export function recordPath(result: Inventory, path: string, executable: boolean)
 /**
  * Optional per-entry hook for the admission inventory (`tools/admission/image-inventory.ts`).
  * Without a visitor, `scanTar` returns exactly the inventory shape of the CNPG lab.
+ * A visitor must itself record any package database above 32 MiB and return `skip: true`
+ * for it: `scanTar` drops such a database without error only when `skip` was returned,
+ * and otherwise throws `TarLimitError` fail-closed.
  */
 export interface TarVisitor {
   /** Called for every entry, once its header and metadata are read. */
@@ -72,6 +75,7 @@ export interface TarEntry {
 export type TarVisitorChunk = { kind: "head"; bytes: Buffer } | { kind: "buffer"; text: string } | { kind: "hash"; hex: string };
 
 export interface TarVisitorResult {
+  /** Visitor has recorded this entry itself; suppresses the fail-closed database throw. */
   skip?: boolean;
   /** First 128 bytes of a regular file. */
   head?: boolean;
@@ -209,8 +213,11 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     const meta = type === "x" || type === "L" || type === "K";
     const size = meta ? octal(header, 124, 12) : (paxSize ?? octal(header, 124, 12));
     const prefix = field(header, 345, 155);
-    const path =
-      "/" + (longPath ?? (prefix ? prefix + "/" : "") + field(header, 0, 100)).replace(/^(?:\.\/|\/)+/, "");
+    const rawPath = (longPath ?? (prefix ? prefix + "/" : "") + field(header, 0, 100)).replace(
+      /^(?:\.\/|\/)+/,
+      "",
+    );
+    const path = normalize(`/${rawPath}`);
     const regular = ["0", "\0", "7"].includes(type);
     const dpkg =
       path === "/var/lib/dpkg/status" ||
@@ -247,6 +254,14 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
     index += 1;
     // The visitor decides what to keep before the bytes are consumed, so nothing is buffered twice.
     const wanted = !meta && visitor ? visitor.visit(entry) ?? {} : undefined;
+    if (database && size > MAX_DATABASE && wanted?.skip !== true) {
+      throw new TarLimitError(
+        `Oversized tar database: ${path} (${size} > ${MAX_DATABASE})`,
+        path,
+        size,
+        MAX_DATABASE,
+      );
+    }
     const head = Boolean(wanted?.head && regular);
     const buffer = Boolean(wanted?.buffer && regular);
     const hash = Boolean(wanted?.hash && regular);
@@ -254,7 +269,7 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
       wanted?.maxBufferBytes !== undefined && Number.isFinite(wanted.maxBufferBytes) && wanted.maxBufferBytes > 0
         ? Math.min(wanted.maxBufferBytes, MAX_DATABASE)
         : MAX_BUFFER;
-    const bufferCap = database ? MAX_DATABASE : requestedCap;
+    const bufferCap = wanted?.maxBufferBytes !== undefined ? requestedCap : database ? MAX_DATABASE : MAX_BUFFER;
     if (buffer && size > bufferCap) {
       throw new TarLimitError(
         `Oversized tar entry for the visitor: ${path} (${size} > ${bufferCap})`,
@@ -264,7 +279,8 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
       );
     }
     // Metadata headers, a requested buffer and an in-cap package database keep the whole body; `head`
-    // keeps only its first bytes. A visitor that declines an oversized database skips buffering it.
+    // keeps only its first bytes. A visitor that records an oversized database returns `skip: true`
+    // and its body is streamed away without buffering.
     const saveDatabase = database && (!visitor || size <= MAX_DATABASE);
     const save = meta || buffer || saveDatabase;
     const hasher = hash ? createHash("sha256") : undefined;
@@ -286,7 +302,13 @@ export async function scanTar(input: Readable, visitor?: TarVisitor, options: Ta
         const records = paxRecords(bytes);
         if (records.path !== undefined) longPath = records.path;
         if (records.linkpath !== undefined) longLink = records.linkpath;
-        paxSize = records.size !== undefined && /^\d+$/.test(records.size) ? Number(records.size) : undefined;
+        if (records.size !== undefined) {
+          const parsed = Number(records.size);
+          if (!/^\d+$/.test(records.size) || !Number.isSafeInteger(parsed)) throw new Error("Invalid PAX size");
+          paxSize = parsed;
+        } else {
+          paxSize = undefined;
+        }
       }
       continue;
     }

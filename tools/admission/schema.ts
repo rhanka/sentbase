@@ -235,26 +235,29 @@ export function validateImageEvidence(hex: string, raw: unknown): string[] {
     errors.push("upstreamSbom");
   }
 
-  if (raw.oversizedEntries !== undefined) {
-    if (!Array.isArray(raw.oversizedEntries)) {
-      errors.push("oversizedEntries");
-    } else {
-      for (const [idx, item] of raw.oversizedEntries.entries()) {
-        if (
-          !isRecord(item) ||
-          typeof item.path !== "string" ||
-          item.path.length === 0 ||
-          typeof item.size !== "number" ||
-          !Number.isInteger(item.size) ||
-          item.size < 0 ||
-          typeof item.limit !== "number" ||
-          !Number.isInteger(item.limit) ||
-          item.limit <= 0
-        ) {
-          errors.push(`oversizedEntries[${idx}]`);
-        }
+  if (raw.oversizedEntries === undefined) {
+    errors.push("oversizedEntries");
+  } else if (!Array.isArray(raw.oversizedEntries)) {
+    errors.push("oversizedEntries");
+  } else {
+    for (const [idx, item] of raw.oversizedEntries.entries()) {
+      if (
+        !isRecord(item) ||
+        typeof item.path !== "string" ||
+        item.path.length === 0 ||
+        typeof item.size !== "number" ||
+        !Number.isInteger(item.size) ||
+        item.size < 0 ||
+        typeof item.limit !== "number" ||
+        !Number.isInteger(item.limit) ||
+        item.limit <= 0
+      ) {
+        errors.push(`oversizedEntries[${idx}]`);
       }
     }
+  }
+  if (raw.truncated !== undefined && typeof raw.truncated !== "boolean") {
+    errors.push("truncated");
   }
 
   return errors;

@@ -127,7 +127,7 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
         'case "$1" in',
         '  run)',
         '    case "$*" in',
-        `      *"--list-images"*) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\n' ;;`,
+        `      *"--list-images"*) printf 'ghcr.io/x/y sha256:${"a".repeat(64)}\\nghcr.io/x/z sha256:${"c".repeat(64)}\\n' ;;`,
         `      *"--list-artifacts"*) printf 'k8s-manifest operator ${"b".repeat(64)} https://example.invalid/operator.yaml\\nbinary k3d ${"d".repeat(64)} https://example.invalid/k3d\\n' ;;`,
         '      *) cat >/dev/null ;;',
         '    esac ;;',
@@ -170,12 +170,13 @@ describe("scan.sh: host orchestration, trap cleanup, KEEP=1 and Makefile wiring"
     const def = runScanSh({ KEEP: undefined });
     expect(def.exitCode).toBe(0);
     expect(def.calls.some((line) => line.startsWith("image inspect ghcr.io/x/y@sha256:"))).toBe(true);
+    expect(def.calls.some((line) => line.startsWith("image inspect ghcr.io/x/z@sha256:"))).toBe(true);
     expect(def.calls.some((line) => line.includes("buildx imagetools inspect --raw"))).toBe(true);
     expect(def.calls.some((line) => line.includes("create ") && line.endsWith("/__inventory_only"))).toBe(true);
-    expect(def.calls.some((line) => line.startsWith("run ") && line.includes(" -i ") && line.includes("scan.ts --image-stdin"))).toBe(true);
+    expect(def.calls.filter((line) => line.startsWith("run ") && line.includes(" -i ") && line.includes("scan.ts --image-stdin"))).toHaveLength(2);
     expect(def.calls.some((line) => line.includes("scan.ts --artifact") && line.includes("b".repeat(64)))).toBe(true);
     expect(def.calls.some((line) => line.includes("scan.ts --artifact") && line.includes("d".repeat(64)))).toBe(true);
-    expect(def.calls.some((line) => line.startsWith("rmi --force "))).toBe(true);
+    expect(def.calls.filter((line) => line.startsWith("rmi --force ghcr.io/x/"))).toHaveLength(2);
 
     const kept = runScanSh({ KEEP: "1" });
     expect(kept.exitCode).toBe(0);
