@@ -35,10 +35,8 @@ export interface BinaryEntry {
   referencePatterns: string[];
 }
 
-interface BinariesRegistry {
-  platform: "linux/amd64";
-  binaries: BinaryEntry[];
-}
+/** The scopes a registry entry may declare: a lab-only binary never reaches the release surface. */
+const BINARY_SCOPES: ReadonlySet<string> = new Set(["release", "lab-only"]);
 
 export const BINARIES_FILE = "tools/admission/binaries.json";
 
@@ -159,22 +157,112 @@ export function allArtifactPins(root = ROOT): ArtifactPin[] {
 }
 
 /**
+ * Rule RS reads the registry's `referencePatterns` as its allowlist: a registry that fails to parse,
+ * or an entry whose patterns are missing, must refuse the surface rather than shrink it. `problems`
+ * is empty only for a registry every entry of which passed validation.
+ */
+export interface BinaryRegistry {
+  binaries: BinaryEntry[];
+  problems: string[];
+}
+
+const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+
+function regexpValid(pattern: string): boolean {
+  try {
+    new RegExp(pattern);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One entry, as problems: a pin without url, sha256, id, version, licence or patterns never counts. */
+function binaryEntryProblems(entry: unknown, index: number): { problems: string[]; id: string } {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { problems: [`entry:${index}:not-object`], id: String(index) };
+  }
+  const value = entry as Partial<BinaryEntry>;
+  const id = nonEmptyString(value.id) ? value.id : String(index);
+  const problems: string[] = [];
+  if (!nonEmptyString(value.id)) problems.push(`entry:${id}:id`);
+  if (!nonEmptyString(value.kind)) problems.push(`entry:${id}:kind`);
+  if (!nonEmptyString(value.scope) || !BINARY_SCOPES.has(value.scope)) problems.push(`entry:${id}:scope`);
+  if (!nonEmptyString(value.version)) problems.push(`entry:${id}:version`);
+  if (!nonEmptyString(value.url)) problems.push(`entry:${id}:url`);
+  if (!nonEmptyString(value.license)) problems.push(`entry:${id}:license`);
+  if (!nonEmptyString(value.checksumSource)) problems.push(`entry:${id}:checksumSource`);
+  if (!nonEmptyString(value.sha256) || !HEX64.test(value.sha256.replace(/^sha256:/, "").toLowerCase())) {
+    problems.push(`entry:${id}:sha256`);
+  }
+  if (!Array.isArray(value.referencePatterns) || value.referencePatterns.length === 0) {
+    problems.push(`entry:${id}:referencePatterns`);
+  } else if (!value.referencePatterns.every((pattern) => typeof pattern === "string" && regexpValid(pattern))) {
+    problems.push(`entry:${id}:referencePatterns`);
+  }
+  return { problems, id };
+}
+
+/**
+ * Reads `tools/admission/binaries.json` strictly. A missing file, malformed JSON, a non-object
+ * document, a missing `binaries` array or one malformed entry yields a problem; the caller turns
+ * problems into register drift, so an unreadable registry can never mean "no binaries".
+ */
+export function readBinaryRegistry(root = ROOT): BinaryRegistry {
+  const path = join(root, BINARIES_FILE);
+  if (!existsSync(path)) return { binaries: [], problems: [`missing:${BINARIES_FILE}`] };
+  const text = readFileSync(path, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { binaries: [], problems: [`invalid-json:${BINARIES_FILE}`] };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { binaries: [], problems: ["registry:not-object"] };
+  }
+  const list = (parsed as { binaries?: unknown }).binaries;
+  if (!Array.isArray(list)) return { binaries: [], problems: ["registry:binaries"] };
+  if (list.length === 0) return { binaries: [], problems: ["registry:empty"] };
+
+  const problems: string[] = [];
+  const binaries: BinaryEntry[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of list.entries()) {
+    const checked = binaryEntryProblems(entry, index);
+    problems.push(...checked.problems);
+    if (seen.has(checked.id)) {
+      problems.push(`entry:${checked.id}:duplicate-id`);
+      continue;
+    }
+    seen.add(checked.id);
+    if (checked.problems.length > 0) continue;
+    const value = entry as BinaryEntry;
+    binaries.push({ ...value, sha256: value.sha256.replace(/^sha256:/, "").toLowerCase() });
+  }
+  return { binaries, problems };
+}
+
+/** The RS reference patterns of the registry entries, in registry order. */
+export function rsReferencePatterns(
+  binaries: readonly { id: string; referencePatterns: string[] }[],
+): { id: string; referencePatterns: string[] }[] {
+  return binaries.map((entry) => ({ id: entry.id, referencePatterns: [...entry.referencePatterns] }));
+}
+
+/**
  * The native binaries the release runner hands over (`tools/admission/binaries.json`): the release
  * surface references `s5cmd` and `kubectl` by name, so each is pinned by release URL and SHA-256 and
  * carries the scope of its own registry entry (§2, rule RS).
  */
 export function binaryArtifactPins(root = ROOT): ArtifactPin[] {
-  const path = join(root, BINARIES_FILE);
-  if (!existsSync(path)) return [];
-  const registry = readJson<BinariesRegistry>(path);
-  const pins: ArtifactPin[] = [];
-  for (const entry of registry.binaries ?? []) {
-    if (typeof entry.url !== "string" || typeof entry.sha256 !== "string") continue;
-    const hex = entry.sha256.replace(/^sha256:/, "").toLowerCase();
-    if (!HEX64.test(hex)) continue;
-    pins.push({ key: entry.id, url: entry.url, sha256: hex, kind: "binary", scope: entry.scope });
-  }
-  return pins;
+  return readBinaryRegistry(root).binaries.map((entry) => ({
+    key: entry.id,
+    url: entry.url,
+    sha256: entry.sha256,
+    kind: "binary",
+    scope: entry.scope,
+  }));
 }
 
 /** Every Dockerfile subject of §2: `Dockerfile.alpine` (`release`) and `deploy/docker/Dockerfile.{node,operator}` (`lab-only`). */
