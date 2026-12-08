@@ -213,6 +213,8 @@ function makeTargetHarness(
     fatalSecondStart?: boolean;
     /** `pg_ctl stop` exits non-zero, so the shutdown can never be confirmed (P1-6). */
     stopFails?: boolean;
+    /** `stagingDir` reports its own filesystem device, so the preflight must measure it separately (P2-7). */
+    stagingOnSeparateDevice?: boolean;
     pgdataEntries?: string[];
   } = {},
 ) {
@@ -272,6 +274,12 @@ function makeTargetHarness(
           stderr: "",
           code: 0,
         };
+      }
+      if (cmd[0] === "stat") {
+        // Filesystem identity of the directory in `cmd[cmd.length - 1]`; P2-7 compares pgdata and staging.
+        const path = cmd[cmd.length - 1]!;
+        const device = opts.stagingOnSeparateDevice && path.includes("staging") ? "1793" : "64768";
+        return { stdout: `${device}\n`, stderr: "", code: 0 };
       }
       if (cmd[0] === "pg_verifybackup") {
         return { stdout: "backup successfully verified\n", stderr: "", code: 0 };
@@ -507,6 +515,50 @@ describe("live restore end-to-end", () => {
       expect(h.tarReceived).toEqual([]);
       expect(h.writtenFiles.size).toBe(0);
     }
+  });
+
+  // P2-7: a part absent from the archive must refuse from the initial listing, before `tar` spawns, so no
+  // partial PGDATA is left behind to block the retry.
+  it("refuses before spawning tar when a recorded part is absent from the listing", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket, record } = seedArchive(keys);
+    bucket.delete(`acme/prod/v1/base/${record.backupId}/part-00000.zst.sbenc`);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "latest",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/missing 1 part\(s\): part-00000\.zst\.sbenc/);
+    expect(h.tarReceived).toEqual([]);
+    expect(h.writtenFiles.size).toBe(0);
   });
 
   it("passes idle-period PITR with targetReached=end-of-wal and valid evidence (S11)", async () => {

@@ -80,7 +80,7 @@ any finding that no longer applies to the code on `main`.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
 - [ ] **Lot 3 — Restore pre-flight**
-  - [ ] P2-7 — `df` both filesystems, verify every recorded part before `tar`, assert plaintext length.
+  - [x] P2-7 — `df` both filesystems, verify every recorded part before `tar`, assert plaintext length.
   - [ ] Lot gate: `make lint` + `make test` + `make vitest MAXWORKERS=2`
 
 - [ ] **Lot 4 — Final validation**

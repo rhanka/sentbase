@@ -178,18 +178,88 @@ export async function stageWal(input: {
   return { segments, history, listing };
 }
 
-/** Design §7 step 1: printed before anything is downloaded, so an operator learns an exit 3 up front. */
+/** Free space and filesystem identity of one directory, as `df -Pk` and `stat -c %d` report them. */
+export interface DirectorySpace {
+  freeBytes: number;
+  /** Filesystem identity; two paths reporting the same device share one pool of free space. */
+  device: string;
+}
+
+/** Result of the disk pre-flight: both directories' verdict plus the numbers behind it. */
+export interface DiskPreflight {
+  required: number;
+  free: number;
+  ok: boolean;
+  findings: string[];
+}
+
+/**
+ * Design §7 step 1: printed before anything is downloaded, so an operator learns an exit 3 up front. Both
+ * directories are measured — `stagingDir` may be a different volume (design §3.2's second layout), so a
+ * single `df` on `pgdata` would pass while WAL staging filled its own filesystem.
+ */
 export async function diskPreflight(input: {
   record: BaseBackupRecord;
   stagedSegments: number;
-  freeBytes: number;
-}): Promise<{ required: number; free: number; ok: boolean }> {
+  pgdata: DirectorySpace;
+  staging: DirectorySpace;
+}): Promise<DiskPreflight> {
   const required = requiredBytes({
     uncompressedBytes: input.record.uncompressedBytes,
     stagedSegments: input.stagedSegments,
     walSegmentSize: input.record.walSegmentSize,
   });
-  return { required, free: input.freeBytes, ok: input.freeBytes >= required };
+  const walBytes = input.stagedSegments * input.record.walSegmentSize;
+  const baseNeed = input.record.uncompressedBytes + Math.ceil(Math.max(2 * 1024 ** 3, input.record.uncompressedBytes * 0.2));
+  const findings: string[] = [];
+  if (input.pgdata.device === input.staging.device) {
+    const free = input.pgdata.freeBytes;
+    if (free < required) {
+      findings.push(
+        `shared filesystem (device ${input.pgdata.device}) holds both pgdata and staging: required ${required} bytes, free ${free} bytes`,
+      );
+    }
+    return { required, free, ok: findings.length === 0, findings };
+  }
+  if (input.pgdata.freeBytes < baseNeed) {
+    findings.push(`pgdata (device ${input.pgdata.device}) requires ${baseNeed} bytes, free ${input.pgdata.freeBytes} bytes`);
+  }
+  if (input.staging.freeBytes < walBytes) {
+    findings.push(
+      `staging (device ${input.staging.device}) requires ${walBytes} bytes for ${input.stagedSegments} staged segment(s), free ${input.staging.freeBytes} bytes`,
+    );
+  }
+  return {
+    required,
+    free: input.pgdata.freeBytes + input.staging.freeBytes,
+    ok: findings.length === 0,
+    findings,
+  };
+}
+
+/**
+ * Every part the record names must be present, with the recorded ciphertext size, before `tar` starts.
+ * Discovering a missing part one `get` at a time left a partial `PGDATA` behind, which then blocks retries.
+ */
+export function missingParts(
+  record: BaseBackupRecord,
+  listing: readonly { key: string; size: number }[],
+  prefix: string,
+): PartRecord[] {
+  const sizes = new Map(listing.map((entry) => [entry.key, entry.size]));
+  const missing: PartRecord[] = [];
+  for (const part of record.parts) {
+    const key = baseKey(prefix, record.backupId, part.name);
+    const size = sizes.get(key);
+    if (size === undefined) {
+      missing.push(part);
+      continue;
+    }
+    if (size !== part.ciphertextBytes) {
+      throw new RestoreError([`${key} is ${size} bytes, backup.json records ${part.ciphertextBytes}`]);
+    }
+  }
+  return missing;
 }
 
 /**
@@ -213,5 +283,13 @@ export async function fetchPart(input: {
   if (sealed.length !== input.part.ciphertextBytes || sha256(sealed) !== input.part.sha256) {
     throw new RestoreError([`${key} does not match the size or sha256 recorded in backup.json`]);
   }
-  return open(sealed, key, input.privateKeys, input.mode, PART_BYTES * 2);
+  const raw = open(sealed, key, input.privateKeys, input.mode, PART_BYTES * 2);
+  // The authenticated record also states the uncompressed length: a part that decompressed to less than the
+  // record says would otherwise reach PGDATA and be rejected only by tar, after earlier parts were written.
+  if (raw.length !== input.part.plaintextBytes) {
+    throw new RestoreError([
+      `${key} decompresses to ${raw.length} bytes, backup.json records a plaintext length of ${input.part.plaintextBytes}`,
+    ]);
+  }
+  return raw;
 }

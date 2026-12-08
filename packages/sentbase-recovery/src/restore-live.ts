@@ -25,7 +25,15 @@ import {
   type SegmentObject,
   type TargetConfig as RestoreTargetConfig,
 } from "./restore.js";
-import { diskPreflight, fetchPart, loadBase, RestoreError } from "./restore-run.js";
+import {
+  diskPreflight,
+  fetchPart,
+  loadBase,
+  missingParts,
+  type DiskPreflight,
+  RestoreError,
+  type DirectorySpace,
+} from "./restore-run.js";
 import type { S3Client } from "./s3.js";
 import { decrypt } from "./sbenc.js";
 import { commandArgv, ExecTransport } from "./transport.js";
@@ -78,7 +86,7 @@ export interface RestoreLiveResult {
   replayTimestamp: string | null;
   checkResults: { name: string; row: string }[];
   widenedRetry: boolean;
-  diskPreflight?: { required: number; free: number; ok: boolean };
+  diskPreflight?: DiskPreflight;
   /** `stopTime` of the oldest complete base, reported when the target precedes every base. */
   lastBaseStopTime?: string | null;
   /** Upload time of `lastContiguousSegment`: an upper bound, never the instant of a replayed commit. */
@@ -102,6 +110,23 @@ function parseDfAvailableBytes(stdout: string): number {
   const availKb = Number.parseInt(columns[3] ?? "", 10);
   if (!Number.isFinite(availKb) || availKb < 0) return 0;
   return availKb * 1024;
+}
+
+/**
+ * Free bytes and filesystem identity of one directory on the target. The device is what tells two paths that
+ * share a volume apart from two paths that do not, so the preflight can compare each against its own share.
+ */
+async function measureDirectory(
+  transport: ExecTransport,
+  path: string,
+): Promise<{ space: DirectorySpace } | { error: string }> {
+  const dfRes = await transport.run(["df", "-Pk", path]);
+  if (dfRes.code !== 0) return { error: `df ${path} failed: ${dfRes.stderr.trim()}` };
+  const statRes = await transport.run(["stat", "-c", "%d", path]);
+  if (statRes.code !== 0) return { error: `stat ${path} failed: ${statRes.stderr.trim()}` };
+  const device = statRes.stdout.trim();
+  if (device === "") return { error: `stat ${path} reported no filesystem identity` };
+  return { space: { freeBytes: parseDfAvailableBytes(dfRes.stdout), device } };
 }
 
 async function writeWithBackpressure(stream: NodeJS.WritableStream, chunk: Buffer): Promise<void> {
@@ -191,7 +216,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   let extractPlaintextBytes = 0;
   let walCiphertextBytes = 0;
   let widenedRetry = false;
-  let preflightResult: { required: number; free: number; ok: boolean } | undefined;
+  let preflightResult: DiskPreflight | undefined;
   let truncatedAtGap = false;
   let firstMissingSegment: string | null = null;
 
@@ -422,14 +447,33 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       return fail(`target pgdata ${targetConfig.pgdata} is not empty: found ${nonLostFound.slice(0, 5).join(", ")}`);
     }
 
-    // Disk preflight (design §7 step 1).
-    const dfRes = await targetTransport.run(["df", "-Pk", targetConfig.pgdata]);
-    if (dfRes.code !== 0) return fail(`df ${targetConfig.pgdata} failed: ${dfRes.stderr.trim()}`);
-    const free = parseDfAvailableBytes(dfRes.stdout);
-    preflightResult = await diskPreflight({ record, stagedSegments: initialWindow.length, freeBytes: free });
+    // Disk preflight (design §7 step 1) for BOTH directories: `stagingDir` may be a different volume
+    // (design §3.2), so a single `df` on `pgdata` would pass while WAL staging filled its own filesystem.
+    const pgdataSpace = await measureDirectory(targetTransport, targetConfig.pgdata);
+    if ("error" in pgdataSpace) return fail(pgdataSpace.error);
+    const stagingSpace = await measureDirectory(targetTransport, targetConfig.stagingDir);
+    if ("error" in stagingSpace) return fail(stagingSpace.error);
+    preflightResult = await diskPreflight({
+      record,
+      stagedSegments: initialWindow.length,
+      pgdata: pgdataSpace.space,
+      staging: stagingSpace.space,
+    });
     if (!preflightResult.ok) {
+      return fail(`insufficient disk space on target: ${preflightResult.findings.join("; ")}`, {
+        diskPreflight: preflightResult,
+      });
+    }
+
+    // Every recorded part must be present with its recorded ciphertext size before `tar` starts: fetching
+    // them one at a time left a partial PGDATA behind, which then blocked every retry.
+    const missingKeys = missingParts(record, allEntries, prefix);
+    if (missingKeys.length > 0) {
       return fail(
-        `insufficient disk space on target: required ${preflightResult.required} bytes, free ${preflightResult.free} bytes`,
+        `base ${record.backupId} is missing ${missingKeys.length} part(s): ${missingKeys
+          .slice(0, 5)
+          .map((part) => part.name)
+          .join(", ")}`,
         { diskPreflight: preflightResult },
       );
     }
@@ -775,16 +819,19 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       return null;
     };
     const widenOnce = async (unstaged: string[], logTail: string): Promise<RestoreLiveResult | null> => {
-      const dfRetry = await targetTransport.run(["df", "-Pk", targetConfig.pgdata]);
-      const freeRetry = dfRetry.code === 0 ? parseDfAvailableBytes(dfRetry.stdout) : 0;
+      const pgdataRetry = await measureDirectory(targetTransport, targetConfig.pgdata);
+      if ("error" in pgdataRetry) return fail(pgdataRetry.error, { logTail });
+      const stagingRetry = await measureDirectory(targetTransport, targetConfig.stagingDir);
+      if ("error" in stagingRetry) return fail(stagingRetry.error, { logTail });
       const retryPreflight = await diskPreflight({
         record,
         stagedSegments: availableSegments.length,
-        freeBytes: freeRetry,
+        pgdata: pgdataRetry.space,
+        staging: stagingRetry.space,
       });
       if (!retryPreflight.ok) {
         return fail(
-          `insufficient disk space for widen-and-retry: required ${retryPreflight.required}, free ${retryPreflight.free}`,
+          `insufficient disk space for widen-and-retry: ${retryPreflight.findings.join("; ")}`,
           { diskPreflight: retryPreflight, logTail },
         );
       }
