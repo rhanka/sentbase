@@ -1473,7 +1473,10 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       // (4) `archive once` through the real CLI (P2-3): every live command must have one end-to-end
       // subprocess proof, including privilege probing, `--key-env` loading and exit-code mapping.
       await switchAndWaitSpool();
-      const cliSeg = (await execPgSql(primary, "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")).trim();
+      const spooledBeforeCli = await listSpool();
+      if (spooledBeforeCli.length === 0) {
+        throw new Error("S13 expected a spooled segment before archive once via CLI, spool was empty");
+      }
       const archiveCli = await runCliSubprocess(
         ["archive", "once", "--config", cfgPath],
         writerOnlyEnv,
@@ -1486,8 +1489,10 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       if (spoolAfterCli.length !== 0) {
         throw new Error(`S13 archive once via CLI left the spool undrained: ${spoolAfterCli.join(",")}`);
       }
-      if (!archived.some((entry) => entry.key.endsWith(`/${cliSeg}.zst.sbenc`))) {
-        throw new Error(`S13 archive once via CLI did not upload ${cliSeg}`);
+      for (const seg of spooledBeforeCli) {
+        if (!archived.some((entry) => entry.key.endsWith(`/${seg}.zst.sbenc`))) {
+          throw new Error(`S13 archive once via CLI did not upload ${seg}`);
+        }
       }
 
       return {
@@ -1498,7 +1503,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
           sizeConflictExit: conflictRes.exitCode,
           archiveOnceCliExit: archiveCli.code,
           archiveOnceCliSpoolDrained: spoolAfterCli.length === 0,
-          archiveOnceCliSegment: cliSeg,
+          archiveOnceCliSegments: spooledBeforeCli,
           preservedExistingObject: storedAfter === "wrong-size",
           keptSpoolFile: true,
         },
