@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   checkRegister,
   ruleReasons,
+  type CheckInput,
   type CheckReport,
 } from "../../tools/admission/check.js";
 import {
@@ -78,7 +79,7 @@ function fixture(options: {
   dropEvidence?: boolean;
   extraEvidence?: boolean;
   extraImageRow?: boolean;
-} = {}) {
+} = {}): CheckInput {
   const subjects: Subject[] = [conforming, blockedSubject];
   const rows: Row[] = evaluateSubjects(subjects, POLICY, [], nowDay);
   const verdicts = options.overwriteVerdicts ?? renderVerdicts(POLICY, rows);
