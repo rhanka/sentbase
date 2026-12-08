@@ -187,18 +187,34 @@ export async function preflight(): Promise<void> {
 export const labEnv = { PATH: process.env.PATH, HOME: dir };
 
 /**
+ * The environment a lab child runs with: `labEnv` overlaid with the caller's environment. The caller wins
+ * so an `S3Client` keeps its `AWS_*` credentials and the `binDir` `PATH` prefix that `buildLabEnv` adds for
+ * `s5cmd`; a scenario transport that passes no environment keeps the clean `labEnv`. Only `DOCKER_HOST`,
+ * `DOCKER_CONTEXT` and `KUBECONFIG` are stripped: `guardEnvironment` still refuses them at startup, so
+ * stripping is defence in depth for one child, never a way to start the lab with them set.
+ */
+export function labChildEnv(callerEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...labEnv, ...(callerEnv ?? {}) };
+  delete merged.DOCKER_HOST;
+  delete merged.DOCKER_CONTEXT;
+  delete merged.KUBECONFIG;
+  return merged;
+}
+
+/**
  * Lab-scoped implementations of the three child-process channels the recovery package exposes. Each one
- * forces `labEnv`, so a scenario transport or an `S3Client` can never inherit `DOCKER_HOST`,
- * `DOCKER_CONTEXT`, a proxy or a kubeconfig from the operator's shell.
+ * merges the caller environment over `labEnv` via `labChildEnv`, so a scenario transport or an `S3Client`
+ * keeps its own `PATH` and credentials while `DOCKER_HOST`, `DOCKER_CONTEXT` and `KUBECONFIG` never reach
+ * a child.
  */
 export const labExecFile: ExecFileImpl = (file, args, options = {}) =>
-  defaultExecFile(file, args, { ...options, env: labEnv });
+  defaultExecFile(file, args, { ...options, env: labChildEnv(options.env) });
 
 export const labExecFileBytes: ExecFileImplBytes = (file, args, options = {}) =>
-  defaultExecFileBytes(file, args, { ...options, env: labEnv });
+  defaultExecFileBytes(file, args, { ...options, env: labChildEnv(options.env) });
 
 export const labSpawn: SpawnImpl = (file, args, options = {}) =>
-  defaultSpawn(file, args, { ...options, env: labEnv });
+  defaultSpawn(file, args, { ...options, env: labChildEnv(options.env) });
 
 export async function run(binary: string, args: string[], timeoutMs = 600_000, input?: string): Promise<string> {
   const result = await promisify(execFile)(binary, args, {

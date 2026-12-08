@@ -83,6 +83,9 @@ any finding that no longer applies to the code on `main`.
   - [x] P2-7 — `df` both filesystems, verify every recorded part before `tar`, assert plaintext length.
   - [x] Lot gate: `make lint` + `make test` + `make vitest MAXWORKERS=2`
 
+- [x] **Review fix P1-1** — lab `labExecFile`/`Bytes`/`Spawn` merge the caller env over `labEnv`, keep the
+      caller PATH and strip only `DOCKER_HOST`/`DOCKER_CONTEXT`/`KUBECONFIG`.
+
 - [ ] **Lot 4 — Final validation**
   - [x] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — all green.
