@@ -289,6 +289,36 @@ describe("rule RS", () => {
     const reasons = ruleReasons(surface("Dockerfile.alpine", `FROM x@sha256:${"2".repeat(64)}`), context);
     expect(reasons).toEqual([]);
   });
+
+  it("fails RS when a pinned binary's own subject is out of the release scope or blocked", () => {
+    // A second cross review found the required-binary check satisfied by the registry entry alone:
+    // re-scoping `s5cmd` to `lab-only`, or a blocked subject, still cleared the surface. The binary
+    // is now resolved to the subject its pin produced, and only an eligible scope with an admitted
+    // verdict may be named by the release surface.
+    const binding = (overrides: Record<string, unknown>) => ({
+      id: "s5cmd",
+      referencePatterns: ["\\bs5cmd\\b"],
+      scope: "release",
+      verdict: "conforming",
+      expires: null,
+      ...overrides,
+    });
+    const run = (bindings: ReturnType<typeof binding>[]) => {
+      const input = fixture();
+      input.files = new Map([["Dockerfile.alpine", "RUN install /out/s5cmd /usr/local/bin/s5cmd\n"]]);
+      input.binaryReferences = bindings;
+      return checkRegister(input);
+    };
+    expect(run([binding({})]).exitCode).toBe(0);
+    const labOnly = run([binding({ scope: "lab-only" })]);
+    expect(labOnly.exitCode).toBe(1);
+    expect(labOnly.failures).toContain("referenced-unadmitted:s5cmd:lab-only");
+    const blocked = run([binding({ verdict: "blocked" })]);
+    expect(blocked.failures).toContain("referenced-unadmitted:s5cmd:blocked");
+    // An exception-received binding without a live decision behind it admits nothing either.
+    const lapsed = run([binding({ verdict: "exception-received", expires: "2026-12-08" })]);
+    expect(lapsed.failures).toContain("referenced-unadmitted:s5cmd:exception-received");
+  });
 });
 
 describe("surface matching", () => {
