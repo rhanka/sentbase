@@ -176,6 +176,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
         const check = verifyFence({
           keys: fenceKeys,
           live: { systemIdentifier: live.systemIdentifier, timeline: live.timeline },
+          fenceDir,
         });
         if (!check.ok) {
           if (target.required) {
