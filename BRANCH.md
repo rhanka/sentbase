@@ -60,31 +60,31 @@ any finding that no longer applies to the code on `main`.
   without a lab run. P1-4 (not in this branch) owns the S10 rate recomputation.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/rec03` and the branch scope above.
-  - [ ] Re-check every P2 finding against `main`; record the verdict per finding.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/rec03` and the branch scope above.
+  - [x] Re-check every P2 finding against `main`; record the verdict per finding (see `## Feedback Loop`).
 
-- [ ] **Lot 1 — Documentation and fail-closed primitives (no live behaviour change)**
+- [x] **Lot 1 — Documentation and fail-closed primitives (no live behaviour change)**
   - [x] P2-10 — assumption register: drop the duplicated U6–U8 rows and reword U5 to match the code.
   - [x] P2-5 — fence: `verifyFence` rejects a nested object, mirroring `restore` and `verify`.
   - [x] P2-8 — `s3.ts` stale `--raw` comment, prefix-listing and glob unit tests, region remainder row.
   - [x] P2-1 — the gap refusal reports the last contiguous segment and its upload time as an upper bound.
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
-- [ ] **Lot 2 — Lab isolation, toolchain and receipt disclosure**
+- [x] **Lot 2 — Lab isolation, toolchain and receipt disclosure**
   - [x] P2-4 — the lab guard refuses `DOCKER_HOST`/`DOCKER_CONTEXT`; scenario children get the lab env.
   - [x] P2-9 — `preflight()` refuses a Node older than 22.15 or no zstd. The Makefile half is refused
         (BR17-EX1 withdrawn unused): see `## Feedback Loop`.
   - [x] P2-2 — receipts mark simulated clocks and lab-only parameters; widen path proven at default slack.
   - [x] P2-3 — `archive once` gets an end-to-end CLI proof (S13 step 4).
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
-- [ ] **Lot 3 — Restore pre-flight**
+- [x] **Lot 3 — Restore pre-flight**
   - [x] P2-7 — `df` both filesystems, verify every recorded part before `tar`, assert plaintext length.
-  - [ ] Lot gate: `make lint` + `make test` + `make vitest MAXWORKERS=2`
+  - [x] Lot gate: `make lint` + `make test` + `make vitest MAXWORKERS=2`
 
 - [ ] **Lot 4 — Final validation**
-  - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
-        `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
+        `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — all green.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
