@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { readBinaryRegistry, rsReferencePatterns } from "../../tools/admission/pins.js";
-import { confirmsPin, pinsToCheck } from "../../tools/admission/binary-pins.js";
+import { confirmsPin, pinsToCheck, runBinaryPins } from "../../tools/admission/binary-pins.js";
 import { ruleReasons, type BinaryBinding } from "../../tools/admission/check.js";
 import type { Policy } from "../../tools/admission/verdicts.js";
 
@@ -312,6 +312,25 @@ describe("binary pin provenance", () => {
       checksumSource: "https://example.org/s5cmd_checksums.txt",
       url: "https://example.org/s5cmd.tar.gz",
     }]);
+    archived(root);
+  });
+
+  // A second cross review found the pin step silently verified the readable half of a broken
+  // registry: `pinsToCheck` dropped validation problems, so one malformed entry and one valid entry
+  // reported `1/1 pins confirmed`. Any registry problem now fails the step before the first fetch.
+  it("fails on any registry problem before performing a network call", async () => {
+    const malformed = { ...ENTRY, id: "kubectl", sha256: "deadbeef" };
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY, malformed] });
+    expect(() => pinsToCheck(root)).toThrow(/entry:kubectl:sha256/);
+    // The check itself refuses the run rather than shrinking it, and reaches no network.
+    const calls: string[] = [];
+    const result = await runBinaryPins({ root, fetcher: async (url: string) => {
+      calls.push(url);
+      return { ok: true, status: 200, text: async () => `${SHA_A}  s5cmd.tar.gz\n` };
+    } });
+    expect(result.exitCode).toBe(1);
+    expect(calls).toEqual([]);
+    expect(result.errors.join(" ")).toContain("entry:kubectl:sha256");
     archived(root);
   });
 });

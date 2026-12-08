@@ -19,14 +19,75 @@ export interface CheckedPin {
   url: string;
 }
 
-/** The registry entries whose provenance must be resolved, in registry order. */
+/**
+ * The registry entries whose provenance must be resolved, in registry order. Any registry problem —
+ * a missing file, malformed JSON, one malformed entry — throws: a partially readable registry must
+ * never shrink the set of pins the step verifies (review P1).
+ */
 export function pinsToCheck(root?: string): CheckedPin[] {
-  return readBinaryRegistry(root).binaries.map((entry: BinaryEntry) => ({
+  const registry = readBinaryRegistry(root);
+  if (registry.problems.length > 0) {
+    throw Error(`the binary registry is invalid: ${registry.problems.join(",")}`);
+  }
+  return registry.binaries.map((entry: BinaryEntry) => ({
     id: entry.id,
     sha256: entry.sha256,
     checksumSource: entry.checksumSource,
     url: entry.url,
   }));
+}
+
+export interface BinaryPinsResult {
+  exitCode: number;
+  confirmed: number;
+  total: number;
+  errors: string[];
+}
+
+/** The one network call the step makes, injectable so a test can prove it is never reached. */
+export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
+
+/**
+ * Resolves every pin against its publisher. The registry is validated first: a registry problem
+ * fails the run before the first fetch, because verifying the readable half of a broken registry is
+ * exactly the false "n/N confirmed" this step must not produce.
+ */
+export async function runBinaryPins(
+  options: { root?: string; fetcher?: Fetcher; log?: (line: string) => void } = {},
+): Promise<BinaryPinsResult> {
+  const errors: string[] = [];
+  const log = options.log ?? ((line: string) => process.stdout.write(`${line}\n`));
+  let pins: CheckedPin[];
+  try {
+    pins = pinsToCheck(options.root);
+  } catch (error) {
+    return { exitCode: 1, confirmed: 0, total: 0, errors: [(error as Error).message] };
+  }
+  if (pins.length === 0) return { exitCode: 1, confirmed: 0, total: 0, errors: ["the binary registry declares no pin"] };
+  const fetcher: Fetcher = options.fetcher ?? ((url) => fetch(url, { redirect: "follow" }));
+  let confirmed = 0;
+  for (const pin of pins) {
+    let text: string;
+    try {
+      const response = await fetcher(pin.checksumSource);
+      if (!response.ok) {
+        errors.push(`${pin.id}: ${pin.checksumSource} answered ${response.status}`);
+        continue;
+      }
+      text = await response.text();
+    } catch (error) {
+      errors.push(`${pin.id}: ${pin.checksumSource} unreachable (${(error as Error).message})`);
+      continue;
+    }
+    if (!confirmsPin(text, pin.sha256, pin.url)) {
+      errors.push(`${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256} for ${artifactName(pin.url) || pin.url}`);
+      continue;
+    }
+    confirmed += 1;
+    log(`check-binary-pins: ${pin.id}: ${pin.sha256} confirmed by ${pin.checksumSource}`);
+  }
+  log(`check-binary-pins: ${confirmed}/${pins.length} pins confirmed`);
+  return { exitCode: errors.length === 0 ? 0 : 1, confirmed, total: pins.length, errors };
 }
 
 /** The last path segment of a URL, without a query string or fragment. */
@@ -82,37 +143,9 @@ export function confirmsPin(text: string, sha256: string, url: string): boolean 
 }
 
 async function main(): Promise<number> {
-  const root = process.env.ADMISSION_WORK || undefined;
-  const pins = pinsToCheck(root);
-  if (pins.length === 0) {
-    process.stderr.write("check-binary-pins: the binary registry declares no pin\n");
-    return 1;
-  }
-  let failures = 0;
-  for (const pin of pins) {
-    let text: string;
-    try {
-      const response = await fetch(pin.checksumSource, { redirect: "follow" });
-      if (!response.ok) {
-        process.stderr.write(`check-binary-pins: ${pin.id}: ${pin.checksumSource} answered ${response.status}\n`);
-        failures += 1;
-        continue;
-      }
-      text = await response.text();
-    } catch (error) {
-      process.stderr.write(`check-binary-pins: ${pin.id}: ${pin.checksumSource} unreachable (${(error as Error).message})\n`);
-      failures += 1;
-      continue;
-    }
-    if (!confirmsPin(text, pin.sha256, pin.url)) {
-      process.stderr.write(`check-binary-pins: ${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256} for ${artifactName(pin.url) || pin.url}\n`);
-      failures += 1;
-      continue;
-    }
-    process.stdout.write(`check-binary-pins: ${pin.id}: ${pin.sha256} confirmed by ${pin.checksumSource}\n`);
-  }
-  process.stdout.write(`check-binary-pins: ${pins.length - failures}/${pins.length} pins confirmed\n`);
-  return failures === 0 ? 0 : 1;
+  const result = await runBinaryPins({ root: process.env.ADMISSION_WORK || undefined });
+  for (const error of result.errors) process.stderr.write(`check-binary-pins: ${error}\n`);
+  return result.exitCode;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
