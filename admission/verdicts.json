@@ -6231,21 +6231,6 @@
       "verdict": "blocked"
     },
     {
-      "base": null,
-      "decision": null,
-      "digest": null,
-      "evidenceSha256": null,
-      "kind": "component",
-      "reasons": [
-        "closure-unverified",
-        "not-pinned"
-      ],
-      "reasonsSha256": "d60c0538a3b87da02932186a7f03f737444ac1a593e7b1348f186bf0017b886e",
-      "ref": "kubectl",
-      "scope": "candidate",
-      "verdict": "blocked"
-    },
-    {
       "base": {
         "kind": "os-release",
         "ref": "debian:12"
@@ -12525,21 +12510,6 @@
     {
       "base": null,
       "decision": null,
-      "digest": null,
-      "evidenceSha256": null,
-      "kind": "component",
-      "reasons": [
-        "closure-unverified",
-        "not-pinned"
-      ],
-      "reasonsSha256": "d60c0538a3b87da02932186a7f03f737444ac1a593e7b1348f186bf0017b886e",
-      "ref": "s5cmd",
-      "scope": "candidate",
-      "verdict": "blocked"
-    },
-    {
-      "base": null,
-      "decision": null,
       "digest": "sha256:06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0",
       "evidenceSha256": "608aa314a915a7ce8cf2c2c7d82bde956b1c1a4973c736662516e5a642eec673",
       "kind": "artifact",
@@ -12547,6 +12517,18 @@
       "reasonsSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "ref": "sha256:06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0",
       "scope": "lab-only",
+      "verdict": "conforming"
+    },
+    {
+      "base": null,
+      "decision": null,
+      "digest": "sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
+      "evidenceSha256": "608aa314a915a7ce8cf2c2c7d82bde956b1c1a4973c736662516e5a642eec673",
+      "kind": "artifact",
+      "reasons": [],
+      "reasonsSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ref": "sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
+      "scope": "release",
       "verdict": "conforming"
     },
     {
@@ -12570,6 +12552,18 @@
       "reasons": [],
       "reasonsSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "ref": "sha256:c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74",
+      "scope": "release",
+      "verdict": "conforming"
+    },
+    {
+      "base": null,
+      "decision": null,
+      "digest": "sha256:de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4",
+      "evidenceSha256": "608aa314a915a7ce8cf2c2c7d82bde956b1c1a4973c736662516e5a642eec673",
+      "kind": "artifact",
+      "reasons": [],
+      "reasonsSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ref": "sha256:de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4",
       "scope": "release",
       "verdict": "conforming"
     },

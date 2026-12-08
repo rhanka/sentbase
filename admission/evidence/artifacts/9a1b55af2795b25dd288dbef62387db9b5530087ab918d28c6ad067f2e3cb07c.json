@@ -1,0 +1,12 @@
+{
+  "byteLength": 61890722,
+  "kind": "binary",
+  "referencedImages": [],
+  "scanner": {
+    "version": 2
+  },
+  "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
+  "urls": [
+    "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl"
+  ]
+}

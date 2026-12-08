@@ -107,6 +107,12 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     the catalog/render/request defaults, the footprint and move lab fixtures and their tests, its evidence
     file and its line in `EX-20261208-01` (with the decision verbatim in that file's `notes`).
   - [x] Verdicts and `REPORT.md` recomputed; follow-up line added above (CNPG 1.31.0 stable).
+- [x] **Lot 8 — Clear rule RS**
+  - [x] `s5cmd` v2.3.0 (MIT) and `kubectl` v1.37.3 (Apache-2.0) pinned by release URL and SHA-256 in
+    `tools/admission/binaries.json`, scanned as `release` artifacts into `admission/evidence/artifacts/`;
+    removed from `admission/components.json`. Both come out `conforming`, so `EX-20261208-02` is unchanged:
+    the Go-without-SBOM exception the owner approved on 2026-12-08 ("A : exceptions 90 j", same expiry) was
+    not needed for them. No exception added.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

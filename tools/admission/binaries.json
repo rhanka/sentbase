@@ -1,0 +1,29 @@
+{
+  "platform": "linux/amd64",
+  "binaries": [
+    {
+      "id": "s5cmd",
+      "kind": "native-binary",
+      "scope": "release",
+      "version": "v2.3.0",
+      "url": "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-64bit.tar.gz",
+      "sha256": "de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4",
+      "license": "MIT",
+      "checksumSource": "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_checksums.txt",
+      "referencePatterns": ["\\bs5cmd\\b"],
+      "note": "S3 transport of packages/sentbase-recovery against the tenant bucket; same release as the recovery lab pin in tools/recovery-lab/versions.json."
+    },
+    {
+      "id": "kubectl",
+      "kind": "native-binary",
+      "scope": "release",
+      "version": "v1.37.3",
+      "url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl",
+      "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
+      "license": "Apache-2.0",
+      "checksumSource": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256",
+      "referencePatterns": ["\\bkubectl\\b"],
+      "note": "Cluster transport of packages/sentbase-recovery (exec into the tenant pod)."
+    }
+  ]
+}
