@@ -3,7 +3,6 @@ import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "no
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import ts from "typescript";
 import { expect, it } from "vitest";
 import * as platform from "@sentropic/sentbase-cloudnative/platform";
 import * as tenant from "@sentropic/sentbase-cloudnative/tenant";
@@ -15,6 +14,33 @@ import { validateDatabaseRequest } from "../src/contracts/index.js";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const workspace = join(root, "packages/sentbase-cloudnative");
 const run = promisify(execFile);
+// TypeScript 7 ships the compiler as a binary only: the consumer is typechecked by running it, not through an API.
+const tsc = join(root, "node_modules/typescript/bin/tsc");
+
+// A tsconfig for the probe only: no ambient types, so a consumer cannot lean on the workspace's.
+async function configure(directory: string): Promise<string> {
+  const path = join(directory, "tsconfig.consumer.json");
+  await writeFile(path, JSON.stringify({
+    compilerOptions: { strict: true, noEmit: true, module: "NodeNext", moduleResolution: "NodeNext", types: [] },
+    files: ["consumer.mts"],
+  }));
+  return path;
+}
+
+// The file the compiler picks for a specifier, read from its resolution trace.
+async function resolved(specifier: string, directory: string): Promise<string> {
+  const config = await configure(directory);
+  const { stdout } = await run(process.execPath, [tsc, "-p", config, "--traceResolution"], { cwd: directory })
+    .catch((error) => error);
+  const trace = String(stdout).split("\n");
+  const start = trace.findIndex((line) => line.includes("======== Resolving module '" + specifier + "'"));
+  if (start === -1) throw new Error("No resolution trace for " + specifier);
+  const outcome = trace.slice(start).find((line) => line.includes("======== Module name"));
+  if (!outcome || !outcome.includes("was successfully resolved")) throw new Error("Could not resolve " + specifier);
+  const file = /to '([^']+)'/.exec(outcome)?.[1];
+  if (!file) throw new Error("No resolved file for " + specifier + " in " + outcome);
+  return file;
+}
 
 it("resolves all workspace entrypoints to the development sources", () => {
   expect(platform.createGatekeeperService).toBe(createGatekeeperService);
@@ -50,12 +76,10 @@ it("builds from an empty dist and imports and typechecks the dist-only consumer 
     const probe = join(consumer, "consumer.mts");
     await writeFile(probe, Object.keys(api).map(part =>
       'export * as ' + part + ' from "@sentropic/sentbase-cloudnative/' + part + '";').join("\n"));
-    const options = { strict: true, noEmit: true, module: ts.ModuleKind.NodeNext, types: [] };
     for (const part of Object.keys(api)) {
       const name = pkg.name + "/" + part;
       const declaration = join(installed, "dist", part, "index.d.ts");
-      expect(ts.resolveModuleName(name, probe, options, ts.sys, undefined, undefined, ts.ModuleKind.ESNext)
-        .resolvedModule?.resolvedFileName).toBe(declaration);
+      expect(await resolved(name, consumer)).toBe(declaration);
       await access(declaration + ".map");
       for (const flags of [[], ["--conditions=@sentropic/source"], ["--conditions=development"]]) {
       const { stdout } = await run(process.execPath, [...flags, "--input-type=module", "--eval",
@@ -66,8 +90,8 @@ it("builds from an empty dist and imports and typechecks the dist-only consumer 
       expect(exports).toEqual(Object.keys(api[part as keyof typeof api]).sort());
       }
     }
-    const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([probe], options));
-    expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"))).toEqual([]);
+    // The consumer's own declarations typecheck against the packed dist.
+    await run(process.execPath, [tsc, "-p", await configure(consumer)], { cwd: consumer });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
