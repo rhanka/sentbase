@@ -152,6 +152,10 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     nothing establishes that the runner executes the pinned bytes. Follow-up (not this branch): install
     the two binaries from `tools/admission/binaries.json` (url + sha256) in the recovery runner and
     verify before exec, then the pin would bind execution.
+  - [x] **P1.6 — the footprint lab requests major 18.** `tools/cnpg-lab/footprint-lab.ts`
+    `pg17Cluster` asked major 16 from the standard catalog, which now carries 18 alone; both
+    footprint clusters request 18. `tests/cnpg-lab/runners.test.ts` no longer normalizes the
+    inconsistency: it asserts 18 for both.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

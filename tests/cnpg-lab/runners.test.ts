@@ -548,10 +548,11 @@ it("samples kubectl top --containers, computes p50/p95/max and proposes minimal 
   const clusters = renderFootprintClusters(versions);
   expect(clusters.pg16Namespace.metadata.name).toBe("lab-dedicated");
   expect(clusters.pg16Pv.spec.local.path).toBe("/var/lib/cnpg-lab/dedicated");
+  // Both footprint clusters draw from the standard catalog, which now carries PostgreSQL 18 alone.
   expect(clusters.pg16Cluster.spec.imageCatalogRef.major).toBe(18);
   expect(clusters.pg17Namespace.metadata.name).toBe("lab-footprint-pg17");
   expect(clusters.pg17Pv.spec.local.path).toBe("/var/lib/cnpg-lab/pool");
-  expect(clusters.pg17Cluster.spec.imageCatalogRef.major).toBe(16);
+  expect(clusters.pg17Cluster.spec.imageCatalogRef.major).toBe(18);
 
   const dockerCalls: string[][] = [];
   const runId = "12345678-1234-1234-1234-123456789abc";
