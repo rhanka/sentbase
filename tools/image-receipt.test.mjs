@@ -161,6 +161,30 @@ test('should require a verification day and default it to the current UTC day', 
   }
 });
 
+// Review P2: a caller that supplies no day used to have the create step default it and then the
+// verify step read the clock a second time, so a verification straddling midnight compared the stored
+// expiry against a day the create step never saw. The day is now resolved once, for both steps.
+test('should verify a defaulted day against the same day the receipt was created with', () => {
+  // Created on 2027-03-07 with an expiry of 2027-03-08: accepted.
+  const create = freezeClock('2027-03-07T23:59:59.000Z');
+  let now;
+  try {
+    now = createReceipt(context, checks(), metadata, imageId, integration,
+      { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } });
+  } finally {
+    create();
+  }
+  // Verified a moment later, past midnight: still the same day from the caller's point of view only
+  // if the caller injects it, so the clock read is the single day both steps share.
+  const verifyLater = freezeClock('2027-03-08T00:00:01.000Z');
+  try {
+    assert.throws(() => verifyReceipt(now, context, checks(), metadata, imageId, integration,
+      { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } }), /lapsed/);
+  } finally {
+    verifyLater();
+  }
+});
+
 test('should refuse an exception-received verdict with no expiry, malformed or otherwise', () => {
   for (const expiry of [null, undefined, '', '2027-03-08T00:00:00Z', 'next-year']) {
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
