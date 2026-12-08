@@ -156,6 +156,11 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     `pg17Cluster` asked major 16 from the standard catalog, which now carries 18 alone; both
     footprint clusters request 18. `tests/cnpg-lab/runners.test.ts` no longer normalizes the
     inconsistency: it asserts 18 for both.
+  - [x] **P1.7 — the superseding owner answer is recorded.** `admission/decisions/EX-20261208-01.json`
+    `notes.superseded` records, dated 2026-12-08 and `decidedBy: owner`, the verbatim answer
+    "18 maintenant, 1.31 dès stable (Recommandé)" (Q4), its effect on Q3 and the follow-up line. The
+    Track event for Q4 is **not** written here: `.track/` is append-only with `track` as single writer
+    and belongs to the conductor, so the note says `pending — written by the conductor`.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

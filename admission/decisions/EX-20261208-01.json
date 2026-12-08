@@ -26,6 +26,14 @@
   "expires": "2027-03-08",
   "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV",
   "notes": {
+    "superseded": {
+      "answer": "18 maintenant, 1.31 dès stable (Recommandé)",
+      "decidedAt": "2026-12-08",
+      "decidedBy": "owner",
+      "function": "Q4 — narrows Q3 (\"A : 18 et 19, Debian 13 (Recommandé)\") to PostgreSQL 18 alone",
+      "effect": "the tenant operand set is ghcr.io/cloudnative-pg/postgresql:18-standard-trixie alone, with operator CNPG 1.30.2 (supported 15-18); the PostgreSQL 19 line of this exception is withdrawn",
+      "trackEvent": "pending — written by the conductor through the track CLI, never by this branch"
+    },
     "withdrawn": [
       {
         "ref": "ghcr.io/cloudnative-pg/postgresql:19-standard-trixie",
