@@ -19,6 +19,7 @@ import {
   validateSbom,
 } from "./schema.js";
 import {
+  decisionCovers,
   decisionWarning,
   evaluateSubjects,
   utcDay,
@@ -450,7 +451,8 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   const rows = evaluateSubjects(withReasons, policy, loadedDecisions.valid, nowDay, { trackEvents });
   let status: Record<string, unknown> | null = null;
   if (report.exitCode === EXIT_OK) {
-    // The receipt refuses a lapsed exception, so the earliest expiry is computed here, not left null.
+    // The receipt is bound to every exception the release relies on, not only to our own image: each
+    // admitted row's nearest covering expiry is recorded, and the earliest of them bounds the receipt.
     const expiries = new Map<string, string | null>();
     for (const row of rows) {
       expiries.set(
@@ -460,11 +462,14 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
         }),
       );
     }
+    const reliedOn = rowExceptions(rows, loadedDecisions.valid, policy, nowDay, trackEvents);
     status = {
       sourceSha: process.env.GITHUB_SHA ?? null,
       policySha256: sha256(stableJson(policy)),
       verdictsSha256: sha256(expectedVerdictsText(policy, rows)),
       ourImage: ourImage(rows, expiries),
+      earliestExpiry: reliedOn.length > 0 ? reliedOn[0]!.expires : null,
+      exceptions: reliedOn,
       gate: "pass",
     };
   }
@@ -473,6 +478,35 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
 
 function expectedVerdictsText(policy: Policy, rows: Row[]): string {
   return renderVerdicts(policy, rows);
+}
+
+/**
+ * Every exception the release relies on: each decision covering an admitted row, with the rows it
+ * keeps admissible, sorted by expiry then id. The receipt is bound to the earliest entry, so a
+ * dependency's lapse bounds the release exactly like our own image's would (review P0.3).
+ */
+export function rowExceptions(
+  rows: Row[],
+  decisions: Decision[],
+  policy: Policy,
+  nowDay: number,
+  trackEvents?: ReadonlySet<string> | null,
+): { id: string; expires: string; subjects: string[] }[] {
+  const byId = new Map<string, { id: string; expires: string; subjects: Set<string> }>();
+  for (const row of rows) {
+    if (!policy.gatedScopes.includes(row.scope)) continue;
+    if (row.verdict !== "exception-received") continue;
+    for (const decision of decisions) {
+      const subject: Subject = { kind: row.kind as Subject["kind"], ref: row.ref, digest: row.digest, scope: row.scope, reasons: row.reasons };
+      if (!decisionCovers(decision, subject, nowDay, policy, { trackEvents })) continue;
+      const existing = byId.get(decision.id) ?? { id: decision.id, expires: decision.expires, subjects: new Set<string>() };
+      existing.subjects.add(row.ref);
+      byId.set(decision.id, existing);
+    }
+  }
+  return [...byId.values()]
+    .map((entry) => ({ id: entry.id, expires: entry.expires, subjects: [...entry.subjects].sort() }))
+    .sort((a, b) => (a.expires === b.expires ? (a.id < b.id ? -1 : 1) : a.expires < b.expires ? -1 : 1));
 }
 
 /**
