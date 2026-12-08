@@ -81,21 +81,21 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
   and decision hunks; verdicts and `REPORT.md` are regenerated.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/l02b6` and branch `feat/lot-0.2b-step6b`; disk free ≥ 50 GB.
-  - [ ] Declare `BR02-EX1`/`EX2`/`EX3`; record the three owner decisions in Track.
-- [ ] **Lot 1 — First-party licence and stale npm SBOM**
-  - [ ] `"license": "MIT"` in `packages/sentbase-cloudnative/package.json`.
-  - [ ] Regenerate `admission/sbom/npm.cdx.json` with `make sbom`.
-- [ ] **Lot 2 — Re-pin the tenant operands to 18/19 `standard-trixie`**
-  - [ ] Ledger, policy patterns, catalog/render defaults, contracts, tests and fixtures; default major 18.
-  - [ ] Report CNPG 1.30.2 PostgreSQL 19 support (verified/unverified) and PostGIS 18 availability.
-- [ ] **Lot 3 — Rescan and recompute**
-  - [ ] `make admission-scan` for the two new digests; `make admission-verdicts`.
-- [ ] **Lot 4 — Owner exceptions**
-  - [ ] Four `EX-*.json` per dossier §4 with the new digests; recompute verdicts.
-- [ ] **Lot 5 — Gate wiring and receipt**
-  - [ ] `check-admission`/`check-admission-offline` in `make check` and CI; receipt field; tests; rule RS.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/l02b6` and branch `feat/lot-0.2b-step6b`; disk free ≥ 50 GB.
+  - [x] Declare `BR02-EX1`/`EX2`/`EX3`; record the three owner decisions in Track.
+- [x] **Lot 1 — First-party licence and stale npm SBOM**
+  - [x] `"license": "MIT"` in `packages/sentbase-cloudnative/package.json`.
+  - [x] Regenerate `admission/sbom/npm.cdx.json` with `make sbom`.
+- [x] **Lot 2 — Re-pin the tenant operands to 18/19 `standard-trixie`**
+  - [x] Ledger, policy patterns, catalog/render defaults, contracts, tests and fixtures; default major 18.
+  - [x] Report CNPG 1.30.2 PostgreSQL 19 support (verified/unverified) and PostGIS 18 availability.
+- [x] **Lot 3 — Rescan and recompute**
+  - [x] `make admission-scan` for the two new digests; `make admission-verdicts`.
+- [x] **Lot 4 — Owner exceptions**
+  - [x] Four `EX-*.json` per dossier §4 with the new digests; recompute verdicts.
+- [x] **Lot 5 — Gate wiring and receipt**
+  - [x] `check-admission`/`check-admission-offline` in `make check` and CI; receipt field; tests; rule RS.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

@@ -250,7 +250,7 @@ lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
 .PHONY: check
-check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-ci scope-check ## Full check pipeline
+check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
 .PHONY: check-license
 check-license: toolchain ## Check every workspace package and the npm manifest declare MIT
@@ -361,12 +361,12 @@ image-integration: image npm-ci ## Test the exact image ID with SQL write/read a
 RECEIPT_RUN = $(DOCKER_RUN) -e GITHUB_REPOSITORY -e GITHUB_SHA -e GITHUB_WORKFLOW \
 	-e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e CI_NEEDS -e SOURCE_SHA="$$($(GIT) rev-parse HEAD)" \
 	$(TOOLCHAIN_IMAGE) node tools/image-receipt.mjs
-RECEIPT_FILES := tmp/ci/image-receipt.json tmp/ci/image-metadata.json tmp/ci/image-id tmp/ci/image-integration.json
-image-receipt: image-integration ## Require source gates and exact-image integration before writing a receipt
+RECEIPT_FILES := tmp/ci/image-receipt.json tmp/ci/image-metadata.json tmp/ci/image-id tmp/ci/image-integration.json tmp/ci/admission-status.json
+image-receipt: image-integration check-admission-offline ## Require source gates, admission and exact-image integration before writing a receipt
 	$(RECEIPT_RUN) write $(RECEIPT_FILES)
-verify-image-receipt: toolchain ## Inspect the currently loaded tag and verify its exact-image receipt
+verify-image-receipt: toolchain check-admission-offline ## Inspect the currently loaded tag and verify its exact-image receipt
 	@actual_id="$$(docker image inspect $(IMAGE_TAG) --format '{{.Id}}')" && \
-	  $(RECEIPT_RUN) verify tmp/ci/image-receipt.json tmp/ci/image-metadata.json "$$actual_id" tmp/ci/image-integration.json
+	  $(RECEIPT_RUN) verify tmp/ci/image-receipt.json tmp/ci/image-metadata.json "$$actual_id" tmp/ci/image-integration.json tmp/ci/admission-status.json
 
 .PHONY: poc-bench
 poc-bench: ## Sprint 20: side-by-side latency bench opendb-node vs postgres:16-alpine
