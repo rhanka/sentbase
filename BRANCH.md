@@ -62,21 +62,22 @@ port and no longer ships the JavaScript compiler API (`ts.createSourceFile`, `ts
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/ts7` on branch `chore/typescript-7` and install git hooks (`make hooks`).
   - [x] Write `BRANCH.md` with the scope boundaries above and verify `make scope-check`.
-- [ ] **Lot 1 — Boundary tests without the TypeScript compiler API**
-  - [ ] Rewrite `packages/sentbase-cloudnative/test/boundary.test.ts` on `es-module-lexer`.
-  - [ ] Rewrite `packages/sentbase-oauth-contract/test/boundary.test.ts` on the same scanner.
-  - [ ] Add negative tests proving every specifier form is detected (import, export-from, require,
+- [x] **Lot 1 — Boundary tests without the TypeScript compiler API**
+  - [x] Rewrite `packages/sentbase-cloudnative/test/boundary.test.ts` on `es-module-lexer`.
+  - [x] Rewrite `packages/sentbase-oauth-contract/test/boundary.test.ts` on the same scanner.
+  - [x] Add negative tests proving every specifier form is detected (import, export-from, require,
         `import type`, import-equals, dynamic import, comments and strings that look like specifiers).
-  - [ ] Lot gate: `make vitest MAXWORKERS=2` on the two suites + `make check-ts`.
-- [ ] **Lot 2 — Remaining compiler-API test consumers**
-  - [ ] Replace the parse in `test/cel.ts` and the dist typecheck in `test/distribution.test.ts` with
+  - [x] Lot gate: `make vitest MAXWORKERS=2` on the two suites + `make check-ts`.
+- [x] **Lot 2 — Remaining compiler-API test consumers**
+  - [x] Replace the parse in `test/cel.ts` and the dist typecheck in `test/distribution.test.ts` with
         subprocess `tsc` invocations (no JavaScript API).
-  - [ ] Lot gate: `make vitest MAXWORKERS=2` + `make check-ts`.
-- [ ] **Lot 3 — TypeScript 7.0.2**
-  - [ ] `make npm-install NPM_DEV=1 NPM_LIB="typescript@7.0.2"`.
-  - [ ] Fix remaining type errors or removed tsconfig options (minimal, no behaviour change).
-- [ ] **Lot 4 — Final validation**
-  - [ ] `make check-ts`, `make vitest MAXWORKERS=2`, `make lint`, `make npm-audit`, `make check-no-python`,
+  - [x] Lot gate: `make vitest MAXWORKERS=2` + `make check-ts`.
+- [x] **Lot 3 — TypeScript 7.0.2**
+  - [x] `make npm-install NPM_DEV=1 NPM_LIB="typescript@7.0.2"`.
+  - [x] Fix remaining type errors or removed tsconfig options (minimal, no behaviour change).
+        None were needed: all five `tsc` projects and the full suite pass unmodified.
+- [x] **Lot 4 — Final validation**
+  - [x] `make check-ts`, `make vitest MAXWORKERS=2`, `make lint`, `make npm-audit`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,
         `make test-oauth-contract`, `make pack-oauth-contract`.
   - [ ] Builder report out of tree; PR body = this `BRANCH.md`; owner sign-off; remove `BRANCH.md` before merge.
