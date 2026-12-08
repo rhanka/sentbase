@@ -149,6 +149,42 @@ test('should refuse a status that understates the earliest expiry of its excepti
     earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
 });
 
+// A second cross review found the opposite hole: with our own image expiring 2027-03-08, a reported
+// earliest of 2027-03-08 and an exception list holding only 2027-06-01, the receipt came out bound to
+// June. The own-image expiry is now validated on its own and every source is reconciled against it.
+test('should never extend the receipt past our own image expiry', () => {
+  // The reviewer's exact case: the list is later than our own image, which stays the binding expiry.
+  const reviewer = {
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: '2027-03-08',
+  };
+  const result = createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reviewer }, DAY('2026-12-08'));
+  assert.equal(result.admission.earliestExpiry, '2027-03-08');
+  // The image is refused on its own expiry, not on June's.
+  assert.throws(() => verifyReceipt(result, context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reviewer }, DAY('2027-03-08')), /lapsed/);
+  // A reported earliest that claims June, with our image on March, is an inconsistent status.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reviewer, earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
+});
+
+test('should validate our own image expiry on its own', () => {
+  // A malformed own-image expiry cannot be masked by a well-formed exception list.
+  for (const expiry of ['2027-13-99', '2027-00-00', 'March', '2027-03-08T00:00:00Z']) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+      ourImage: { verdict: 'exception-received', earliestExpiry: expiry },
+      exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+      earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /expiry/);
+  }
+  // An exception-received image with no expiry is refused even when a later exception is reported.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: null },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /expiry/);
+});
+
 test('should reject missing, failed, skipped, cancelled and stale checks', () => {
   for (const job of jobs) {
     for (const result of ['failure', 'skipped', 'cancelled', undefined]) {
