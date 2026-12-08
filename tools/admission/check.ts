@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMISSION, ROOT, listDir, readJson, sha256, stableJson, writeStable } from "./common.js";
-import { allArtifactPins, type ArtifactPin } from "./pins.js";
+import { allArtifactPins, readBinaryRegistry, rsReferencePatterns, type ArtifactPin } from "./pins.js";
 import { cargoInputSha256, npmInputSha256, renderCargoSbom, renderNpmSbom } from "./sbom.js";
 import { artifactEvidenceMatchesPin, buildRegisterSubjects, nearestCoveringDecision } from "./register.js";
 import {
@@ -51,6 +51,10 @@ export interface RuleContext {
   /** `repository:tag` and `repository@digest` references in `reference-blocked`, `lab-only`, or `candidate`. */
   nonAdmittedReferences: string[];
   candidates: Candidate[];
+  /** The reference patterns of `tools/admission/binaries.json` (rule RS reads them as an allowlist). */
+  binaryReferences?: Candidate[];
+  /** Every binary the registry must pin (P1.2): a required id absent from `binaryReferences` fails RS. */
+  requiredBinaries?: string[];
 }
 
 export interface CheckInput {
@@ -71,6 +75,8 @@ export interface CheckInput {
   /** `repository:tag` values whose scope is `reference-blocked`. */
   referenceBlocked: string[];
   candidates: Candidate[];
+  /** The reference patterns of `tools/admission/binaries.json`, read strictly (rule RS). */
+  binaryReferences?: Candidate[];
   /** Whether the committed npm SBOM equals a fresh in-memory generation. */
   npmSbomFresh?: boolean;
   /** Schema or file-read drift findings collected before evaluation (always exit 2). */
@@ -119,10 +125,17 @@ export function surfaceMatcher(policy: Policy): (path: string) => boolean {
 const DIGEST = /sha256:([a-fA-F0-9]{64})/gi;
 
 /**
+ * The binaries the release surface references by name (rule RS). Each one must have a registry pin;
+ * a registry that drops one leaves the reference unpinned, and RS refuses it by name.
+ */
+export const REQUIRED_BINARIES: readonly string[] = ["s5cmd", "kubectl"];
+
+/**
  * Rule RS (§5.3 rule 6, allowlist): no file of the release surface contains a `sha256:<64-hex>`
  * outside `allowedDigests` (`release`, `operator-only`, `toolchain`), a `repository:tag` or
  * `repository@digest` of a `reference-blocked`/`lab-only`/`candidate` subject (regardless of
- * verdict), or a match of any candidate's `referencePatterns`.
+ * verdict), a match of any candidate's `referencePatterns`, or the name of a binary the registry
+ * does not pin (`referenced-unpinned`).
  */
 export function ruleReasons(files: Map<string, string>, context: RuleContext): string[] {
   const inSurface = surfaceMatcher(context.policy);
@@ -143,6 +156,15 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
     for (const candidate of context.candidates) {
       for (const pattern of candidate.referencePatterns) {
         if (new RegExp(pattern).test(content)) reasons.push(`referenced-non-admitted:${path}:${candidate.id}`);
+      }
+    }
+    // A binary the registry must pin but does not: the surface names it and no pin covers it. A
+    // binary the registry does pin is admitted here and carries its own digest evidence instead, so
+    // the registry patterns are consulted only for the ids that are missing.
+    for (const id of context.requiredBinaries ?? []) {
+      if ((context.binaryReferences ?? []).some((entry) => entry.id === id)) continue;
+      if (new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(content)) {
+        reasons.push(`referenced-unpinned:${id}`);
       }
     }
   }
@@ -271,6 +293,8 @@ export function checkRegister(input: CheckInput): CheckReport {
       allowedDigests,
       nonAdmittedReferences: [...nonAdmittedReferences].sort(),
       candidates: input.candidates,
+      binaryReferences: input.binaryReferences ?? [],
+      requiredBinaries: REQUIRED_BINARIES.filter((id) => !(input.binaryReferences ?? []).some((entry) => entry.id === id)),
     }),
   );
 
@@ -342,6 +366,11 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
   const versions = readJson<Parameters<typeof ledgerPins>[0]>(join(root, "tools/cnpg-lab/versions.json"));
   const pins = ledgerPins(versions);
   const artifactPins = allArtifactPins(root);
+  // The binary registry is read strictly: a missing, malformed or incomplete registry is register
+  // drift, never an empty binary set the gate would silently pass (rule RS, P0.1).
+  const binaryRegistry = readBinaryRegistry(root);
+  for (const problem of binaryRegistry.problems) schemaDrift.push(`binaries:${problem}`);
+  const binaryReferences = rsReferencePatterns(binaryRegistry.binaries);
 
   const componentsLoaded = tryReadJson(join(admission, "components.json"), "components.json");
   let candidates: Candidate[] = [];
@@ -412,6 +441,7 @@ export function runCheck(root = ROOT, options: { offline: boolean; nowDay?: numb
     files: referencedFiles(root, policy),
     referenceBlocked: pins.filter((pin) => pin.scope === "reference-blocked").map((pin) => `${pin.repository}:${pin.tag}`),
     candidates,
+    binaryReferences,
     npmSbomFresh: npmDrift,
     schemaDrift,
   };

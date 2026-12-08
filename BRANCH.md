@@ -113,6 +113,15 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     removed from `admission/components.json`. Both come out `conforming`, so `EX-20261208-02` is unchanged:
     the Go-without-SBOM exception the owner approved on 2026-12-08 ("A : exceptions 90 j", same expiry) was
     not needed for them. No exception added.
+- [x] **Lot 9 — Cross review fixes**
+  - [x] **P0.1 — rule RS and the binary registry fail closed.** `tools/admission/pins.ts` reads
+    `tools/admission/binaries.json` strictly (`readBinaryRegistry`): a missing file, malformed JSON,
+    a non-object document, a missing or empty `binaries` array, a duplicate id, or an entry without
+    id/kind/scope/version/url/licence/checksumSource/sha256/referencePatterns is a problem, and
+    `check.ts` turns every problem into register drift (exit 2). RS keeps its pre-existing strictness
+    for anything not admitted and adds `referenced-unpinned:<id>`: a required binary (s5cmd, kubectl)
+    the registry does not pin, but the release surface names, is a policy failure. Negative tests for
+    each case in `tests/admission/binaries.test.ts`.
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,
