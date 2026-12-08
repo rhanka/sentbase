@@ -13,7 +13,7 @@ any finding that no longer applies to the code on `main`.
 - Zero Python. All new text in English.
 - Each finding is checked against `main` before it is applied; a finding that no longer applies is
   refused with its reason in `## Feedback Loop`.
-- No cluster, no lab start on this branch: scenarios that need a live lab are proven by unit tests only.
+- No cluster. The recovery lab was run by the conductor after the build (see Lot 4).
 
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
@@ -89,5 +89,7 @@ any finding that no longer applies to the code on `main`.
 - [ ] **Lot 4 — Final validation**
   - [x] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — all green.
+  - [x] Cross review (muse-ember-1.0, builder deepseek-4.1-flash): CHANGES with one P1 (lab child env dropped the S3 keys and the s5cmd PATH), fixed in the Review fix P1-1 commit.
+  - [x] Recovery lab (`make lab-recovery-up/prove/down`): first run failed S1 on that P1, second run failed S13 step 4 on a test bug (it checked the still-open WAL segment), fixed; final run passes S1-S9 and S11-S15 (14/14). `make lab-recovery-drill SIZE_GB=1` passes (1 GiB backup in 38 s, RTO target 120 min).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
