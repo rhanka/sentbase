@@ -25,6 +25,9 @@ DOCKER_RUN = docker run --rm --init --user "$$(id -u):$$(id -g)" \
 	-e npm_config_cache=/workspace/tmp/toolchain/npm
 TOOLCHAIN_RUN = $(DOCKER_RUN) $(TOOLCHAIN_IMAGE) \
 	sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec "$$@"' --
+# The admission status records the commit it was computed for; the image receipt compares it to GITHUB_SHA.
+ADMISSION_RUN = $(DOCKER_RUN) -e GITHUB_SHA $(TOOLCHAIN_IMAGE) \
+	sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec "$$@"' --
 
 .DEFAULT_GOAL := help
 
@@ -193,10 +196,10 @@ admission-verdicts: npm-ci ## Admission: recompute verdicts.json and REPORT.md
 	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/verdicts.ts
 
 check-admission-offline: npm-ci ## Admission: verify the register with no network, no cargo and no docker
-	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/check.ts --offline
+	$(ADMISSION_RUN) node_modules/.bin/tsx tools/admission/check.ts --offline
 
 check-admission: npm-ci ## Admission: verify the register and its SBOM inputs (cargo metadata)
-	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/check.ts
+	$(ADMISSION_RUN) node_modules/.bin/tsx tools/admission/check.ts
 
 test-admission: npm-ci ## Admission: run the register unit tests only (tests/admission)
 	$(TOOLCHAIN_RUN) node_modules/.bin/vitest run tests/admission $(if $(MAXWORKERS),--maxWorkers=$(MAXWORKERS),)
