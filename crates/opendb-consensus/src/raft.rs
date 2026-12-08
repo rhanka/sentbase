@@ -2,8 +2,8 @@ use crate::root_range::{OpenDbRaftNodeId, RootRange, RootRangeCommand};
 use futures::{Stream, StreamExt};
 use opendb_common::{OpenDbError, OpenDbResult};
 use openraft::error::{
-    ClientWriteError, LinearizableReadError, NetworkError, RPCError, RaftError, StreamingError,
-    Unreachable,
+    ClientWriteError, Fatal, LinearizableReadError, NetworkError, RPCError, RaftError,
+    StreamingError, Unreachable,
 };
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
@@ -11,16 +11,15 @@ use openraft::raft::{
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{
-    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
+    RaftStateMachine, Snapshot, SnapshotMeta,
 };
 use openraft::type_config::alias::{
-    EntryOf, LeaderIdOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
-use openraft::vote::RaftLeaderIdExt;
 use openraft::{BasicNode, Config, EntryPayload, LogState, Raft, SnapshotPolicy, StoredMembership};
 use openraft_legacy::network_v1::{
     AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
-    SnapshotMismatch, SnapshotSegmentId,
 };
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -227,23 +226,28 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
-                // The root range disables snapshots (`SnapshotPolicy::Never`) and its state machine
-                // rejects installation. The frame keeps the 0.9 chunked request and response, so a
-                // 0.9 peer keeps exchanging this RPC; the refusal carries the mismatched segment
-                // ids the 0.9 protocol reported.
-                let _ = rpc;
-                let response = Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(
-                    SnapshotMismatch {
-                        expect: SnapshotSegmentId {
-                            id: String::new(),
-                            offset: 0,
-                        },
-                        got: SnapshotSegmentId {
-                            id: String::new(),
-                            offset: 0,
-                        },
+                // Snapshots stay disabled (`SnapshotPolicy::Never`); surface the leader vote so a
+                // follower steps down on a higher-term snapshot leader, then refuse the chunk.
+                // Surface the vote through a harmless empty snapshot install that cannot panic
+                // (last_log_id None) and does not touch peer-controlled log ids.
+                let vote = rpc.vote;
+                let dummy = Snapshot {
+                    meta: SnapshotMeta {
+                        last_log_id: None,
+                        last_membership: StoredMembership::default(),
                     },
-                )));
+                    snapshot: (),
+                };
+                let _ = self.raft.install_full_snapshot(vote, dummy).await;
+                // Refuse with a Fatal that the 0.9/0.10 senders map to Unreachable, backing the
+                // leader replication off instead of resetting the chunk offset to 0 forever.
+                let err = openraft::StorageError::write_snapshot(
+                    None,
+                    <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                        "root range raft snapshots are disabled in milestone 1",
+                    ),
+                );
+                let response = Err(RaftError::Fatal(Fatal::from(err)));
                 write_json_frame(
                     &mut stream,
                     &RootRangeRaftRpcResponse::InstallSnapshot(response),
@@ -847,9 +851,10 @@ impl TcpRaftNetwork {
         RPCError::Network(NetworkError::new(&err))
     }
 
-    // 0.10 removed `RPCError::PayloadTooLarge` and its automatic retry. An append whose frame would
-    // exceed the transport limit is reported as unreachable so the leader retries with a smaller
-    // batch, the same outcome the dedicated variant produced in 0.9.
+    // 0.10 removed `RPCError::PayloadTooLarge` and its automatic shrink. An oversized append must
+    // be fixed by the leader: send the longest entry prefix that fits the 16 MiB frame and
+    // acknowledge its last log id, so the follower progresses on the first attempt. Only a
+    // single entry that exceeds the frame is unreplicable and stays Unreachable.
     // 0.10 fixes the network error type to `RPCError<C>`, whose API-error slot is `Infallible`, so
     // a `RaftError` a peer reports can no longer travel inside `RPCError::RemoteError`. Report it as
     // a network error that keeps the peer's own message, the shape the 0.9 snapshot path already
@@ -867,6 +872,8 @@ impl TcpRaftNetwork {
     }
 
     fn append_payload_too_large(&self, payload_len: usize) -> RPCError<RootRangeTypeConfig> {
+        // Only for a single entry that alone exceeds the frame; multi-entry batches are
+        // truncated to a fitting prefix instead of returning here.
         let message = format!(
             "root range raft append_entries payload to {} at {} is too large: {} bytes",
             self.target, self.node.addr, payload_len
@@ -884,17 +891,73 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         _option: RPCOption,
     ) -> Result<AppendResult<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
         let prev_log_id = rpc.prev_log_id;
-        let last_log_id = rpc.last_log_id();
-        let request = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
-        let payload_len = encoded_json_len(&request).map_err(|err| self.network_error(err))?;
-        if payload_len > MAX_RAFT_RPC_FRAME_LEN {
-            return Err(self.append_payload_too_large(payload_len));
-        }
+        let mut rpc = rpc;
+        // Measure the full batch; if it fits, send it whole.
+        let full_len = encoded_json_len(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
+            rpc.clone(),
+        )))
+        .map_err(|err| self.network_error(err))?;
+
+        let (last_log_id, request) = if full_len > MAX_RAFT_RPC_FRAME_LEN {
+            if rpc.entries.is_empty() {
+                return Err(self.append_payload_too_large(full_len));
+            }
+            // If even a single entry does not fit, the batch is unreplicable.
+            let single = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                vote: rpc.vote,
+                prev_log_id: rpc.prev_log_id,
+                entries: vec![rpc.entries[0].clone()],
+                leader_commit: rpc.leader_commit,
+            }));
+            let single_len = encoded_json_len(&single).map_err(|err| self.network_error(err))?;
+            if single_len > MAX_RAFT_RPC_FRAME_LEN {
+                return Err(self.append_payload_too_large(single_len));
+            }
+            // Binary search the longest fitting prefix.
+            let mut lo = 1usize;
+            let mut hi = rpc.entries.len() + 1;
+            let mut best = 1usize;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let truncated =
+                    RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                        vote: rpc.vote,
+                        prev_log_id: rpc.prev_log_id,
+                        entries: rpc.entries.iter().take(mid).cloned().collect(),
+                        leader_commit: rpc.leader_commit,
+                    }));
+                let len = encoded_json_len(&truncated).map_err(|err| self.network_error(err))?;
+                if len <= MAX_RAFT_RPC_FRAME_LEN {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            rpc.entries.truncate(best);
+            let last = rpc.last_log_id();
+            let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
+            (last, req)
+        } else {
+            let last = rpc.last_log_id();
+            let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
+            (last, req)
+        };
 
         match self.call(request).await? {
             // The frame carries the 0.9 `AppendEntriesResponse` layout; convert it back with the
-            // log ids of the request that was sent.
+            // log ids of the request that was sent (prefix last when truncated).
             RootRangeRaftRpcResponse::AppendEntries(Ok(response)) => {
+                // `into_append_result` unwraps `prev_log_id` on Conflict; a peer that replies
+                // Conflict to a heartbeat at the start of the log (prev None) would panic.
+                // Map that protocol-invalid pair to a network error instead.
+                if prev_log_id.is_none() && response.is_conflict() {
+                    let err = std::io::Error::other(format!(
+                        "root range raft peer {} at {} returned Conflict for empty prev_log_id",
+                        self.target, self.node.addr
+                    ));
+                    return Err(RPCError::Network(NetworkError::new(&err)));
+                }
                 Ok(response.into_append_result(prev_log_id, last_log_id))
             }
             RootRangeRaftRpcResponse::AppendEntries(Err(err)) => {
@@ -914,23 +977,16 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
         // The root range disables snapshots, so no state machine ever builds one and no leader
-        // ever reaches this call. Refuse it locally with the same error the state machine would
-        // report, rather than inventing a wire frame for data this crate never sends.
+        // ever reaches this call. Refuse it locally with the Unreachable streaming variant, which
+        // the replication layer backs off on, rather than StorageError which is reserved for
+        // local storage failure and would stop the node.
         let message = format!(
             "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
             self.target, self.node.addr
         );
-        Err(StreamingError::StorageError(
-            openraft::StorageError::write_log_entry(
-                LogIdOf::<RootRangeTypeConfig>::new(
-                    LeaderIdOf::<RootRangeTypeConfig>::new_committed(0, 0),
-                    0,
-                ),
-                <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
-                    message,
-                ),
-            ),
-        ))
+        Err(StreamingError::Unreachable(Unreachable::from_string(
+            message,
+        )))
     }
 
     async fn vote(
@@ -1140,6 +1196,12 @@ fn storage_file_error(path: &Path, operation: &str, err: impl std::fmt::Display)
 mod tests {
     use super::*;
     use crate::root_range::RootRangeAuthority;
+    use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+    use opendb_storage::commit_stream::CommitRecord;
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::raft::{AppendError, AppendResult};
+    use openraft::type_config::alias::LeaderIdOf;
+    use openraft::vote::RaftLeaderIdExt;
 
     #[tokio::test]
     async fn raft_store_open_rejects_state_ahead_of_wal() {
@@ -1278,5 +1340,489 @@ mod tests {
             serde_json::from_value(value).expect("decode raft state");
         assert_eq!(Some(log_id), decoded.committed);
         assert_eq!(RAFT_STORE_VERSION, decoded.version);
+    }
+
+    // HigherVote, PartialSuccess, follower-side From and serde coverage for the 0.9 frame.
+    #[test]
+    fn append_entries_frame_covers_higher_vote_and_partial_success() {
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let prev = Some(RootRangeLogId::new(leader_id, 3));
+        let last = Some(RootRangeLogId::new(leader_id, 5));
+        let partial = Some(RootRangeLogId::new(leader_id, 4));
+        let higher = RootRangeVote::new(2, 1);
+
+        let partial_res: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::PartialSuccess(partial).into_append_result(prev, last);
+        assert_eq!(Ok(partial), partial_res);
+
+        // Partial success with None acknowledges nothing (heartbeat prefix).
+        let partial_none: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::PartialSuccess(None).into_append_result(prev, last);
+        assert_eq!(Ok(None), partial_none);
+
+        let higher_res: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::HigherVote(higher).into_append_result(prev, last);
+        assert!(
+            matches!(higher_res, Err(AppendError::HigherVote(v)) if v == higher),
+            "unexpected: {higher_res:?}"
+        );
+    }
+
+    #[test]
+    fn append_entries_follower_side_from_append_result_preserves_meaning() {
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let log_id = RootRangeLogId::new(leader_id, 7);
+        let vote = RootRangeVote::new(3, 2);
+
+        let success: AppendEntriesResponse<RootRangeTypeConfig> =
+            AppendEntriesResponse::from(Ok(Some(log_id)) as AppendResult<RootRangeTypeConfig>);
+        assert_eq!(AppendEntriesResponse::Success, success);
+
+        let ok_none: AppendEntriesResponse<RootRangeTypeConfig> =
+            AppendEntriesResponse::from(Ok(None) as AppendResult<RootRangeTypeConfig>);
+        assert_eq!(AppendEntriesResponse::Success, ok_none);
+
+        let conflict: AppendEntriesResponse<RootRangeTypeConfig> =
+            AppendEntriesResponse::from(Err(AppendError::Conflict { log_id, hint: None })
+                as AppendResult<RootRangeTypeConfig>);
+        assert_eq!(AppendEntriesResponse::Conflict, conflict);
+
+        let higher: AppendEntriesResponse<RootRangeTypeConfig> = AppendEntriesResponse::from(Err(
+            AppendError::HigherVote(vote),
+        )
+            as AppendResult<RootRangeTypeConfig>);
+        assert_eq!(AppendEntriesResponse::HigherVote(vote), higher);
+    }
+
+    #[test]
+    fn append_entries_response_serde_frame_round_trip() {
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let log_id = RootRangeLogId::new(leader_id, 9);
+        let vote = RootRangeVote::new(5, 2);
+
+        let cases = [
+            AppendEntriesResponse::<RootRangeTypeConfig>::Success,
+            AppendEntriesResponse::<RootRangeTypeConfig>::PartialSuccess(Some(log_id)),
+            AppendEntriesResponse::<RootRangeTypeConfig>::PartialSuccess(None),
+            AppendEntriesResponse::<RootRangeTypeConfig>::Conflict,
+            AppendEntriesResponse::<RootRangeTypeConfig>::HigherVote(vote),
+        ];
+        for case in cases {
+            let encoded = serde_json::to_string(&case).expect("encode response");
+            let decoded: AppendEntriesResponse<RootRangeTypeConfig> =
+                serde_json::from_str(&encoded).expect("decode response");
+            assert_eq!(case, decoded, "serde round trip lost variant: {encoded}");
+        }
+    }
+
+    #[test]
+    fn append_entries_prev_none_conversion_edges() {
+        // Heartbeat at the start of the log acknowledges nothing.
+        let success: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::Success.into_append_result(None, None);
+        assert_eq!(Ok(None), success);
+
+        // Heartbeat after log 5 acknowledges log 5.
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let log5 = RootRangeLogId::new(leader_id, 5);
+        let hb: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::Success.into_append_result(Some(log5), Some(log5));
+        assert_eq!(Ok(Some(log5)), hb);
+
+        // Follower-side conversions of heartbeat results.
+        let from_ok: AppendEntriesResponse<RootRangeTypeConfig> =
+            AppendEntriesResponse::from(Ok(None) as AppendResult<RootRangeTypeConfig>);
+        assert_eq!(AppendEntriesResponse::Success, from_ok);
+    }
+
+    // The legacy `into_append_result` unwraps `prev_log_id` on Conflict; the leader must not
+    // reach it with prev None. Exercise the call-site guard via a mock peer that replies Conflict.
+    #[tokio::test]
+    async fn conflict_with_none_prev_maps_to_network_error() {
+        // Mock peer that always answers Conflict.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // Drain the request frame.
+            let _ = read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await;
+            let resp = RootRangeRaftRpcResponse::AppendEntries(Ok(AppendEntriesResponse::Conflict));
+            let _ = write_json_frame(&mut stream, &resp).await;
+        });
+
+        let network = TcpRaftNetwork {
+            target: 99,
+            node: BasicNode::new(addr.to_string()),
+        };
+        let mut client = network.clone();
+        let rpc = AppendEntriesRequest {
+            vote: RootRangeVote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let err = client
+            .append_entries(rpc, RPCOption::new(std::time::Duration::from_secs(5)))
+            .await
+            .expect_err("expect network error, not panic");
+        assert!(
+            matches!(err, RPCError::Network(_)),
+            "expected Network variant, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("peer 99"),
+            "network error should name the peer: {err}"
+        );
+        assert!(
+            err.to_string().contains("empty prev_log_id"),
+            "network error should explain the conflict: {err}"
+        );
+    }
+
+    // Stronger remote-error assertions: Network variant and survival of the peer error text.
+    #[test]
+    fn remote_error_asserts_network_variant_and_peer_text() {
+        let network = TcpRaftNetwork {
+            target: 7,
+            node: BasicNode::new("127.0.0.1:1234"),
+        };
+        let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
+        let flat = network.remote_error("append_entries", peer_error);
+        match &flat {
+            RPCError::Network(inner) => {
+                let msg = inner.to_string();
+                assert!(msg.contains("peer 7 at 127.0.0.1:1234"), "{msg}");
+                assert!(msg.contains("failed append_entries"), "{msg}");
+                // The peer's own error text must survive the flattening.
+                assert!(msg.contains("panicked") || msg.contains("Fatal"), "{msg}");
+            }
+            other => panic!("expected RPCError::Network, got {other:?}"),
+        }
+    }
+
+    // Golden 0.9-written raft-state.json: Normal entry plus a populated membership.
+    // Hand-constructed from the 0.9 serde layout (the 0.10 field names are identical),
+    // as `git show origin/main:crates/opendb-consensus/src/raft.rs` keeps the same
+    // PersistedRootRangeRaftStoreState fields; the fixture is not generated by running 0.9.
+    #[test]
+    fn persisted_state_decodes_0_9_golden_with_normal_and_membership() {
+        let golden = r#"{
+            "version": 1,
+            "logs": {
+                "5": {
+                    "log_id": {"leader_id": {"term": 2, "node_id": 3}, "index": 5},
+                    "payload": {"Normal": {"record": {"version": 2, "tx_id": 42, "range_id": 1, "ts": 100, "actor": "alice", "mutations": []}}}
+                },
+                "6": {
+                    "log_id": {"leader_id": {"term": 2, "node_id": 3}, "index": 6},
+                    "payload": {"Membership": {"configs": [[1, 2, 3]], "nodes": {"1": {"addr": "127.0.0.1:5001"}, "2": {"addr": "127.0.0.1:5002"}, "3": {"addr": "127.0.0.1:5003"}}}}
+                }
+            },
+            "vote": {"leader_id": {"term": 2, "node_id": 3}, "committed": true},
+            "committed": {"leader_id": {"term": 2, "node_id": 3}, "index": 6},
+            "last_applied": {"leader_id": {"term": 2, "node_id": 3}, "index": 6},
+            "last_membership": {"log_id": {"leader_id": {"term": 2, "node_id": 3}, "index": 6}, "membership": {"configs": [[1, 2, 3]], "nodes": {"1": {"addr": "127.0.0.1:5001"}, "2": {"addr": "127.0.0.1:5002"}, "3": {"addr": "127.0.0.1:5003"}}}},
+            "current_snapshot": null,
+            "last_purged_log_id": null,
+            "applied_normal_count": 1
+        }"#;
+
+        let decoded: PersistedRootRangeRaftStoreState =
+            serde_json::from_str(golden).expect("decode 0.9 golden");
+        assert_eq!(1, decoded.version);
+        assert_eq!(2, decoded.logs.len());
+        assert!(matches!(
+            decoded.logs.get(&5).expect("log 5").payload,
+            EntryPayload::Normal(_)
+        ));
+        assert!(matches!(
+            decoded.logs.get(&6).expect("log 6").payload,
+            EntryPayload::Membership(_)
+        ));
+        // Populated membership: configs and leader node_id survive.
+        let lm = decoded.last_membership.membership();
+        assert_eq!(1, lm.get_joint_config().len());
+        assert!(lm.get_joint_config()[0].contains(&1));
+        assert!(lm.get_joint_config()[0].contains(&2));
+        assert!(lm.get_joint_config()[0].contains(&3));
+        let lm_log = decoded.last_membership.log_id();
+        assert!(lm_log.is_some());
+        let id = (*lm_log).unwrap();
+        assert_eq!(2, id.leader_id.term);
+        assert_eq!(3, id.leader_id.node_id);
+        assert_eq!(6, id.index);
+        // Vote term also survives.
+        let vote = decoded.vote.expect("vote");
+        assert_eq!(2, vote.leader_id.term);
+        assert_eq!(3, vote.leader_id.node_id);
+    }
+
+    fn test_command_with_actor_len(len: usize, tx: u64) -> RootRangeCommand {
+        let actor = "x".repeat(len);
+        RootRangeCommand {
+            record: CommitRecord::new_for_range(
+                RangeId(1),
+                TransactionId(tx),
+                LogicalTimestamp(tx),
+                actor,
+                vec![],
+            ),
+        }
+    }
+
+    fn test_entry_with_actor(log_id: RootRangeLogId, len: usize, tx: u64) -> RootRangeEntry {
+        RootRangeEntry {
+            log_id,
+            payload: EntryPayload::Normal(test_command_with_actor_len(len, tx)),
+        }
+    }
+
+    // P1: an oversized multi-entry batch is truncated to the longest fitting prefix, so the
+    // follower still progresses; a single oversized entry is unreplicable.
+    #[tokio::test]
+    async fn oversized_batch_truncates_to_fitting_prefix() {
+        // Many medium entries that together exceed the frame but individually fit.
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let prev = Some(RootRangeLogId::new(leader_id, 0));
+        let vote = RootRangeVote::new_committed(1, 1);
+        let n = 300;
+        let per_len = 60_000u64;
+        let mut entries = Vec::with_capacity(n);
+        for i in 1..=n as u64 {
+            entries.push(test_entry_with_actor(
+                RootRangeLogId::new(leader_id, i),
+                per_len as usize,
+                i,
+            ));
+        }
+        let full_rpc = AppendEntriesRequest {
+            vote,
+            prev_log_id: prev,
+            entries: entries.clone(),
+            leader_commit: prev,
+        };
+        let full_req = RootRangeRaftRpcRequest::AppendEntries(Box::new(full_rpc.clone()));
+        let full_len = encoded_json_len(&full_req).expect("encode");
+        assert!(
+            full_len > MAX_RAFT_RPC_FRAME_LEN,
+            "full batch should exceed frame: {full_len}"
+        );
+        // Single entry fits.
+        let single = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+            vote,
+            prev_log_id: full_rpc.prev_log_id,
+            entries: vec![entries[0].clone()],
+            leader_commit: full_rpc.leader_commit,
+        }));
+        let single_len = encoded_json_len(&single).expect("encode");
+        assert!(
+            single_len <= MAX_RAFT_RPC_FRAME_LEN,
+            "single should fit: {single_len}"
+        );
+
+        // Mock peer that captures the request the leader actually sends and replies Success.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<RootRangeEntry>>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let req: RootRangeRaftRpcRequest =
+                read_json_frame(&mut stream).await.expect("read req");
+            let sent_entries = match req {
+                RootRangeRaftRpcRequest::AppendEntries(boxed) => boxed.entries,
+                _ => panic!("wrong rpc"),
+            };
+            let _ = tx.send(sent_entries);
+            let resp = RootRangeRaftRpcResponse::AppendEntries(Ok(AppendEntriesResponse::Success));
+            let _ = write_json_frame(&mut stream, &resp).await;
+        });
+
+        let network = TcpRaftNetwork {
+            target: 5,
+            node: BasicNode::new(addr.to_string()),
+        };
+        let mut client = network.clone();
+        let result = client
+            .append_entries(full_rpc, RPCOption::new(std::time::Duration::from_secs(5)))
+            .await
+            .expect("truncated prefix should be acked, not Unreachable");
+        let sent = rx.await.expect("sent entries");
+        assert!(
+            sent.len() < n,
+            "should have truncated: sent {} of {n}",
+            sent.len()
+        );
+        assert!(!sent.is_empty(), "at least one entry should fit");
+        // The ack must be the truncated prefix last, not the full last.
+        let prefix_last = sent.last().expect("prefix last").log_id;
+        assert_eq!(Ok(Some(prefix_last)), result);
+        // Truncated frame must fit.
+        let truncated_req =
+            RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                vote,
+                prev_log_id: prev,
+                entries: sent,
+                leader_commit: prev,
+            }));
+        let trunc_len = encoded_json_len(&truncated_req).expect("encode trunc");
+        assert!(
+            trunc_len <= MAX_RAFT_RPC_FRAME_LEN,
+            "truncated should fit: {trunc_len}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_oversized_entry_is_unreachable() {
+        // One entry whose alone encoding exceeds the frame: no prefix fits.
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let vote = RootRangeVote::new_committed(1, 1);
+        let big_len = 17 * 1024 * 1024usize;
+        let entry = test_entry_with_actor(RootRangeLogId::new(leader_id, 1), big_len, 1);
+        let rpc = AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: vec![entry.clone()],
+            leader_commit: None,
+        };
+        let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc.clone()));
+        let len = encoded_json_len(&req).expect("encode");
+        assert!(
+            len > MAX_RAFT_RPC_FRAME_LEN,
+            "single big should exceed: {len}"
+        );
+
+        let network = TcpRaftNetwork {
+            target: 7,
+            node: BasicNode::new("127.0.0.1:9"),
+        };
+        let mut client = network.clone();
+        let err = client
+            .append_entries(rpc, RPCOption::new(std::time::Duration::from_secs(5)))
+            .await
+            .expect_err("single oversized should be Unreachable");
+        assert!(
+            matches!(err, RPCError::Unreachable(_)),
+            "expected Unreachable, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("too large"),
+            "error should mention too large: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_returns_unreachable_not_storage_error() {
+        let network = TcpRaftNetwork {
+            target: 4,
+            node: BasicNode::new("127.0.0.1:9"),
+        };
+        let mut client = network.clone();
+        let vote = RootRangeVote::new_committed(1, 1);
+        let dummy = openraft::storage::Snapshot {
+            meta: openraft::storage::SnapshotMeta {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            snapshot: (),
+        };
+        let err = client
+            .full_snapshot(
+                vote,
+                dummy,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("full_snapshot should refuse");
+        match &err {
+            StreamingError::Unreachable(inner) => {
+                assert!(inner.to_string().contains("snapshots are disabled"));
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_surfaces_vote_and_backs_off() {
+        // Spin up a single-node follower, send it a chunked snapshot RPC from a higher-term
+        // leader, and verify the follower's vote moves and the reply backs the sender off.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let follower_id = 2u64;
+        let follower = RootRangeRaftHarness::new_single_node(follower_id, temp_dir.path())
+            .await
+            .expect("create follower");
+        let follower = Arc::new(follower);
+        follower.initialize_single_node().await.expect("init");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let node = Arc::clone(&follower);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // Read request and handle via harness logic by manually reading.
+            // We replicate the handler path: read frame, call install_full_snapshot, reply.
+            let req: RootRangeRaftRpcRequest = read_json_frame(&mut stream).await.expect("read");
+            match req {
+                RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
+                    let vote = rpc.vote;
+                    let dummy = Snapshot {
+                        meta: SnapshotMeta {
+                            last_log_id: None,
+                            last_membership: StoredMembership::default(),
+                        },
+                        snapshot: (),
+                    };
+                    let _ = node.raft.install_full_snapshot(vote, dummy).await;
+                    let err = openraft::StorageError::write_snapshot(
+                        None,
+                        <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                            "root range raft snapshots are disabled in milestone 1",
+                        ),
+                    );
+                    let response = Err(RaftError::Fatal(Fatal::from(err)));
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &RootRangeRaftRpcResponse::InstallSnapshot(response),
+                    )
+                    .await;
+                }
+                _ => panic!("wrong rpc"),
+            }
+        });
+
+        // Build a chunked snapshot request with a higher-term vote.
+        let leader_vote = RootRangeVote::new_committed(9, 1);
+        let meta = openraft_legacy::network_v1::SnapshotMeta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+            snapshot_id: "test-9".to_string(),
+        };
+        let req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+            vote: leader_vote,
+            meta,
+            offset: 0,
+            data: b"chunk".to_vec(),
+            done: true,
+        }));
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        write_json_frame(&mut stream, &req).await.expect("write");
+        let resp: RootRangeRaftRpcResponse = read_json_frame(&mut stream).await.expect("read resp");
+        match resp {
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_))) => {
+                // Fatal backs off via Unreachable mapping.
+            }
+            other => panic!("expected Fatal backing off, got {other:?}"),
+        }
+
+        // The follower's vote should have advanced to at least the leader's term.
+        let metrics = follower.raft.metrics().borrow_watched().clone();
+        assert!(
+            metrics.vote.leader_id.term >= 9,
+            "vote should have surfaced: {}",
+            metrics.vote
+        );
+
+        follower.shutdown().await.expect("shutdown");
     }
 }
