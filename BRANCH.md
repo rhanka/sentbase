@@ -65,7 +65,7 @@ any finding that no longer applies to the code on `main`.
 - [ ] **Lot 1 — Documentation and fail-closed primitives (no live behaviour change)**
   - [x] P2-10 — assumption register: drop the duplicated U6–U8 rows and reword U5 to match the code.
   - [x] P2-5 — fence: `verifyFence` rejects a nested object, mirroring `restore` and `verify`.
-  - [ ] P2-8 — `s3.ts` stale `--raw` comment, prefix-listing and glob unit tests, region remainder row.
+  - [x] P2-8 — `s3.ts` stale `--raw` comment, prefix-listing and glob unit tests, region remainder row.
   - [ ] P2-1 — `lastRestorableInstant` reports an upload-time upper bound, not a restorable instant.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
