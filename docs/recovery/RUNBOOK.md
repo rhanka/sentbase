@@ -129,7 +129,8 @@ managed block is appended to `postgresql.auto.conf`, and replay starts.
 
 - An instant `T` pauses at the target; the tool records the replay timestamp and resumes, which promotes.
 - `latest` replays to the end of the archive and promotes.
-- A WAL gap before the target refuses with exit 3 and names the last restorable instant; pass
+- A WAL gap before the target refuses with exit 3 and names the last contiguous segment with its upload
+  time, which is an upper bound on what is replayable, not the instant of the last replayed commit; pass
   `--allow-earlier` to restore before the gap instead (lab scenario S2).
 - If PostgreSQL stops with "recovery ended before configured recovery target was reached", the tool either
   widens the window once (the expected case after an archiver outage, lab scenario S3) or replays to the end

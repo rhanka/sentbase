@@ -230,7 +230,7 @@ describe("report aggregation", () => {
     const result = report(listing(), [completeBase("b1", minutesAgo(120))]);
     expect(result.level).toBe(0);
     expect(result.lastContiguousSegment).toBe(index(3));
-    expect(result.lastRestorableInstant).toBe(minutesAgo(20));
+    expect(result.lastContiguousSegmentUploadedAt).toBe(minutesAgo(20));
     expect(worstLevel([result])).toBe(0);
   });
 
@@ -240,7 +240,7 @@ describe("report aggregation", () => {
     expect(result.level).toBe(3);
     expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain(index(2));
     expect(result.lastContiguousSegment).toBeNull();
-    expect(result.lastRestorableInstant).toBeNull();
+    expect(result.lastContiguousSegmentUploadedAt).toBeNull();
   });
 
   it("validates every complete base, detects gaps and missing parts in an older base, and reports ranges", () => {
@@ -278,7 +278,7 @@ describe("report aggregation", () => {
     expect(gapReport.level).toBe(3);
     expect(gapReport.findings.find((f) => f.check === "contiguity")?.detail).toContain(`${index(13)}..${index(14)}`);
     expect(gapReport.lastContiguousSegment).toBe(index(12));
-    expect(gapReport.lastRestorableInstant).toBe(minutesAgo(30 - 12));
+    expect(gapReport.lastContiguousSegmentUploadedAt).toBe(minutesAgo(30 - 12));
 
     // Missing part belonging only to the older base must not return level 0.
     const olderPartMissing = {
@@ -427,7 +427,7 @@ describe("report aggregation", () => {
     );
     expect(clean.level).toBe(0);
     expect(clean.lastContiguousSegment).toBe(index(257));
-    expect(clean.lastRestorableInstant).toBe(minutesAgo(20));
+    expect(clean.lastContiguousSegmentUploadedAt).toBe(minutesAgo(20));
 
     // Delete 256 with heartbeat at 257: must report 256 missing and last contiguous 255.
     const deleted256 = report(
@@ -468,7 +468,7 @@ describe("report aggregation", () => {
     const result = report(listing({ objects }), [completeBase("b1", minutesAgo(120))]);
     expect(result.level).toBe(3);
     expect(result.findings.find((f) => f.check === "contiguity")?.detail).toContain("no WAL segment");
-    expect(result.lastRestorableInstant).toBeNull();
+    expect(result.lastContiguousSegmentUploadedAt).toBeNull();
   });
 
   it("refuses a zero-byte WAL object and a base whose parts are gone or resized", () => {

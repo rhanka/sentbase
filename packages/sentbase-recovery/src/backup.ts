@@ -206,7 +206,7 @@ export interface BaseCandidate {
   authenticated: boolean;
 }
 
-export type SelectRefusal = { ok: false; reason: string; lastRestorableInstant: string | null };
+export type SelectRefusal = { ok: false; reason: string; lastBaseStopTime: string | null };
 export type SelectResult = { ok: true; base: BaseCandidate };
 
 /**
@@ -219,7 +219,7 @@ export function selectBase(input: {
 }): SelectResult | SelectRefusal {
   const usable = input.candidates.filter((candidate) => candidate.complete && candidate.authenticated);
   if (usable.length === 0) {
-    return { ok: false, reason: "no complete, authenticated base backup", lastRestorableInstant: null };
+    return { ok: false, reason: "no complete, authenticated base backup", lastBaseStopTime: null };
   }
   const stamped = usable
     .map((candidate) => ({ candidate, stopNanos: instantNanos(candidate.record.stopTime) }))
@@ -228,7 +228,7 @@ export function selectBase(input: {
     return {
       ok: false,
       reason: "no complete, authenticated base backup with a valid stopTime",
-      lastRestorableInstant: null,
+      lastBaseStopTime: null,
     };
   }
   const byStopDesc = (a: { stopNanos: bigint }, b: { stopNanos: bigint }): number =>
@@ -239,7 +239,7 @@ export function selectBase(input: {
   }
   const target = instantNanos(input.targetTime);
   if (target === null) {
-    return { ok: false, reason: `invalid target time ${input.targetTime}`, lastRestorableInstant: null };
+    return { ok: false, reason: `invalid target time ${input.targetTime}`, lastBaseStopTime: null };
   }
   const eligible = stamped.filter((entry) => entry.stopNanos <= target).sort(byStopDesc);
   if (eligible.length === 0) {
@@ -247,7 +247,7 @@ export function selectBase(input: {
     return {
       ok: false,
       reason: `target ${input.targetTime} precedes the oldest complete base (${oldest.candidate.record.stopTime})`,
-      lastRestorableInstant: oldest.candidate.record.stopTime,
+      lastBaseStopTime: oldest.candidate.record.stopTime,
     };
   }
   return { ok: true, base: eligible[0]!.candidate };

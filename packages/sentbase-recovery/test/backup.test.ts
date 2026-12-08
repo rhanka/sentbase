@@ -155,10 +155,10 @@ describe("base selection", () => {
     expect(result.ok && result.base.backupId).toBe("new");
   });
 
-  it("refuses a target earlier than every base and names the earliest base", () => {
+  it("refuses a target earlier than every base and names the earliest base stopTime", () => {
     const result = selectBase({ candidates, targetTime: "2026-11-30T00:00:00Z" });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.lastRestorableInstant).toBe("2026-12-01T00:05:00Z");
+    if (!result.ok) expect(result.lastBaseStopTime).toBe("2026-12-01T00:05:00Z");
   });
 
   it("never selects an unauthenticated or incomplete base", () => {

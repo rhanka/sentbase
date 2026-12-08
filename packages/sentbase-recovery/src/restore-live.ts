@@ -79,7 +79,11 @@ export interface RestoreLiveResult {
   checkResults: { name: string; row: string }[];
   widenedRetry: boolean;
   diskPreflight?: { required: number; free: number; ok: boolean };
-  lastRestorableInstant?: string | null;
+  /** `stopTime` of the oldest complete base, reported when the target precedes every base. */
+  lastBaseStopTime?: string | null;
+  /** Upload time of `lastContiguousSegment`: an upper bound, never the instant of a replayed commit. */
+  lastContiguousSegmentUploadedAt?: string | null;
+  lastContiguousSegment?: string | null;
   error?: string;
   logTail?: string;
 }
@@ -259,7 +263,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
 
     const selected = selectBase({ candidates, targetTime });
     if (!selected.ok) {
-      return fail(selected.reason, { lastRestorableInstant: selected.lastRestorableInstant });
+      return fail(selected.reason, { lastBaseStopTime: selected.lastBaseStopTime });
     }
     record = selected.base.record;
 
@@ -342,15 +346,20 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
         lastContig !== null && lastContig >= stopSeg
           ? (segLastModified.get(lastContig) ?? record.stopTime)
           : null;
+      const lastSegmentName =
+        lastContig !== null && lastContig >= stopSeg
+          ? formatSegment(record.timeline, lastContig, record.walSegmentSize)
+          : null;
       if (lastContig === null || lastContig < stopSeg) {
         return fail(`base ${record.backupId} cannot reach consistency: missing WAL ${missingText}`, {
-          lastRestorableInstant: null,
+          lastContiguousSegmentUploadedAt: null,
+          lastContiguousSegment: null,
         });
       }
       if (!allowEarlier) {
         return fail(
-          `WAL gap before target (missing ${missingText}); last restorable instant ${lastInstant ?? "unknown"} (pass --allow-earlier to restore before the gap)`,
-          { lastRestorableInstant: lastInstant },
+          `WAL gap before target (missing ${missingText}); last contiguous segment ${lastSegmentName ?? "unknown"} was uploaded at ${lastInstant ?? "unknown"} (an upload-time upper bound, not the last replayed commit; pass --allow-earlier to restore before the gap)`,
+          { lastContiguousSegmentUploadedAt: lastInstant, lastContiguousSegment: lastSegmentName },
         );
       }
       // Restrict to the continuous chain before the gap.

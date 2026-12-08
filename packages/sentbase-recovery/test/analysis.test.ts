@@ -4,7 +4,7 @@ import {
   contiguity,
   formatSegment,
   isExactSegment,
-  lastRestorableInstant,
+  lastContiguousSegmentName,
   parseSegment,
   segmentsPerLogFile,
   stopSegmentOf,
@@ -200,21 +200,21 @@ describe("contiguity", () => {
     expect(capped.missingTruncated).toBe(true);
   });
 
-  it("reports the last restorable instant as the end of the last contiguous segment", () => {
+  it("reports the last contiguous segment, not an instant claimed as restorable", () => {
     const result = contiguity({ names: names(1, 2, 3), timeline: 1, walSegmentSize: size, from: 1n });
     expect(result.lastContiguous).toBe(3n);
-    expect(lastRestorableInstant(result, 1, size)).toBe(formatSegment(1, 3n, size));
+    expect(lastContiguousSegmentName(result, 1, size)).toBe(formatSegment(1, 3n, size));
 
     // When a gap follows a contiguous prefix, lastContiguous names the last usable segment before the gap.
     const gapped = contiguity({ names: names(1, 2, 3, 5), timeline: 1, walSegmentSize: size, from: 1n });
     expect(gapped.complete).toBe(false);
     expect(gapped.lastContiguous).toBe(3n);
-    expect(lastRestorableInstant(gapped, 1, size)).toBe(formatSegment(1, 3n, size));
+    expect(lastContiguousSegmentName(gapped, 1, size)).toBe(formatSegment(1, 3n, size));
 
     // When `from` itself is missing, there is no contiguous prefix.
     const missingStart = contiguity({ names: names(2, 3), timeline: 1, walSegmentSize: size, from: 1n });
     expect(missingStart.lastContiguous).toBeNull();
-    expect(lastRestorableInstant(missingStart, 1, size)).toBeNull();
+    expect(lastContiguousSegmentName(missingStart, 1, size)).toBeNull();
   });
 
   it("is incomplete when only segments below `from` are present", () => {
@@ -222,7 +222,7 @@ describe("contiguity", () => {
     const result = contiguity({ names: names(1, 2, 3), timeline: 1, walSegmentSize: size, from: 5n });
     expect(result.complete).toBe(false);
     expect(result.lastSegment).toBeNull();
-    expect(lastRestorableInstant(result, 1, size)).toBeNull();
+    expect(lastContiguousSegmentName(result, 1, size)).toBeNull();
   });
 
   it("is incomplete when `from` itself is the only segment below a required `through`", () => {
