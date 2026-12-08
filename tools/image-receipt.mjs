@@ -30,7 +30,7 @@ function utcDay(value = new Date()) {
 function resolveDay(value) {
   if (value === undefined || value === null) return utcDay();
   const day = value instanceof Date ? utcDay(value) : String(value);
-  if (!utcDayPattern.test(day)) throw Error('Invalid UTC day: expected YYYY-MM-DD');
+  if (!isUtcDay(day)) throw Error('Invalid UTC day: expected a real YYYY-MM-DD day');
   return day;
 }
 

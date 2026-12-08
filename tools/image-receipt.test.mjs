@@ -149,9 +149,31 @@ test('should refuse a status that understates the earliest expiry of its excepti
     earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
 });
 
-// A second cross review found the opposite hole: with our own image expiring 2027-03-08, a reported
-// earliest of 2027-03-08 and an exception list holding only 2027-06-01, the receipt came out bound to
-// June. The own-image expiry is now validated on its own and every source is reconciled against it.
+// A second cross review found the day check was a shape check only: `2027-13-99` matched the
+// pattern, and an injected verification day of `2027-00-00` compared as later than every expiry,
+// which skipped the refusal. Every day — an exception expiry, our own image expiry, the reported
+// earliest and the injected verification day — must be a real calendar day.
+test('should refuse a date that is not a real calendar day', () => {
+  for (const bad of ['2027-13-99', '2027-00-00', '2027-02-30', '2027-04-31', '2027-1-01']) {
+    // As an injected verification day, through both entry points.
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, admission(), bad),
+      /UTC day/);
+    assert.throws(() => verifyReceipt(receipt(), context, checks(), metadata, imageId, integration, admission(), bad),
+      /UTC day/);
+  }
+  // That day cannot bypass an expired exception either: the comparison never happens.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } },
+    DAY('2027-00-00')), /UTC day/);
+  // As an expiry, of an exception and of our own image.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-13-99' }],
+    earliestExpiry: '2027-03-08' }, DAY('2026-12-08')), /expiry/);
+  // A leap day is a real day, so it passes the calendar check.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2028-02-29' },
+    exceptions: [], earliestExpiry: '2028-02-29' }, DAY('2028-02-28')));
+});
 test('should never extend the receipt past our own image expiry', () => {
   // The reviewer's exact case: the list is later than our own image, which stays the binding expiry.
   const reviewer = {
