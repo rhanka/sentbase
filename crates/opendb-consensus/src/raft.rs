@@ -1,23 +1,30 @@
 use crate::root_range::{OpenDbRaftNodeId, RootRange, RootRangeCommand};
+use futures::{Stream, StreamExt};
 use opendb_common::{OpenDbError, OpenDbResult};
 use openraft::error::{
-    CheckIsLeaderError, ClientWriteError, InstallSnapshotError, NetworkError, PayloadTooLarge,
-    RPCError, RaftError, RemoteError,
+    ClientWriteError, LinearizableReadError, NetworkError, RPCError, RaftError, StreamingError,
+    Unreachable,
 };
-use openraft::network::RPCOption;
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, ReadPolicy, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::storage::Adaptor;
-use openraft::{
-    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, Raft,
-    RaftLogReader, RaftNetwork, RaftNetworkFactory, RaftSnapshotBuilder, RaftStorage, Snapshot,
-    SnapshotMeta, SnapshotPolicy, StorageError, StoredMembership, Vote,
+use openraft::storage::{
+    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+};
+use openraft::type_config::alias::{
+    EntryOf, LeaderIdOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+};
+use openraft::vote::RaftLeaderIdExt;
+use openraft::{BasicNode, Config, EntryPayload, LogState, Raft, SnapshotPolicy, StoredMembership};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
+    SnapshotMismatch, SnapshotSegmentId,
 };
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::io::{Cursor, ErrorKind};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
@@ -30,18 +37,25 @@ const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const RAFT_STORE_VERSION: u16 = 1;
 const RAFT_STORE_FILE: &str = "raft-state.json";
 
-type LeaderCheckError =
-    RaftError<OpenDbRaftNodeId, CheckIsLeaderError<OpenDbRaftNodeId, BasicNode>>;
-type RaftRpcError = RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId>>;
+type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
+type RootRangeEntry = EntryOf<RootRangeTypeConfig>;
+type RootRangeLogId = LogIdOf<RootRangeTypeConfig>;
+type RootRangeSnapshotMeta = SnapshotMetaOf<RootRangeTypeConfig>;
+type RootRangeVote = VoteOf<RootRangeTypeConfig>;
 
+// `RootRangeTypeConfig` relies on the `declare_raft_types!` defaults, which openraft 0.10 keeps
+// serialization-compatible with 0.9 for the default types: `LeaderId` is still
+// `leader_id_adv::LeaderId` (same `single-term-leader`-off semantics as 0.9), `Entry` is
+// `<CommittedLeaderId, EntryPayload<D, Membership>>`, and `SnapshotData` moved from the type
+// config to the state machine and the network, where it stays `()`: the root range disables
+// snapshots and never transfers snapshot data (`SnapshotData` in 0.9 was unused for the same
+// reason).
 openraft::declare_raft_types!(
-    RootRangeTypeConfig:
+    pub(crate) RootRangeTypeConfig:
         D = RootRangeCommand,
         R = RootRangeResponse,
         NodeId = OpenDbRaftNodeId,
         Node = BasicNode,
-        Entry = Entry<RootRangeTypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
         AsyncRuntime = openraft::TokioRuntime,
 );
 
@@ -52,7 +66,7 @@ pub(crate) enum RootRangeResponse {
 }
 
 pub(crate) struct RootRangeRaftHarness {
-    raft: Raft<RootRangeTypeConfig>,
+    raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
 }
 
@@ -70,7 +84,7 @@ impl RootRangeRaftHarness {
             bootstrap_replica_node_ids,
         );
         let store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
-        let (log_store, state_machine) = Adaptor::new(store);
+        let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
         let config = Arc::new(root_range_raft_config()?);
         let raft = Raft::new(
             node_id,
@@ -134,8 +148,11 @@ impl RootRangeRaftHarness {
     }
 
     pub(crate) async fn ensure_linearizable_leader(&self) -> Result<(), Box<LeaderCheckError>> {
+        // 0.9's `ensure_linearizable()` was the ReadIndex protocol: confirm leadership with a
+        // quorum before serving the read. `ReadPolicy::ReadIndex` keeps that guarantee; the new
+        // `LeaseRead` policy would weaken it to a local lease check.
         self.raft
-            .ensure_linearizable()
+            .ensure_linearizable(ReadPolicy::ReadIndex)
             .await
             .map(|_| ())
             .map_err(Box::new)
@@ -195,7 +212,14 @@ impl RootRangeRaftHarness {
     async fn handle_peer_rpc(&self, mut stream: TcpStream) -> OpenDbResult<()> {
         match read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await? {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
-                let response = self.raft.append_entries(*rpc).await;
+                // 0.10 answers with an `AppendResult` that carries the accepted log id and a
+                // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
+                // `openraft-legacy` preserves, so convert here and convert back on the leader.
+                let response = self
+                    .raft
+                    .append_entries(*rpc)
+                    .await
+                    .map(AppendEntriesResponse::from);
                 write_json_frame(
                     &mut stream,
                     &RootRangeRaftRpcResponse::AppendEntries(response),
@@ -203,7 +227,23 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
-                let response = self.raft.install_snapshot(*rpc).await;
+                // The root range disables snapshots (`SnapshotPolicy::Never`) and its state machine
+                // rejects installation. The frame keeps the 0.9 chunked request and response, so a
+                // 0.9 peer keeps exchanging this RPC; the refusal carries the mismatched segment
+                // ids the 0.9 protocol reported.
+                let _ = rpc;
+                let response = Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(
+                    SnapshotMismatch {
+                        expect: SnapshotSegmentId {
+                            id: String::new(),
+                            offset: 0,
+                        },
+                        got: SnapshotSegmentId {
+                            id: String::new(),
+                            offset: 0,
+                        },
+                    },
+                )));
                 write_json_frame(
                     &mut stream,
                     &RootRangeRaftRpcResponse::InstallSnapshot(response),
@@ -211,7 +251,7 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
-                let response = self.raft.vote(rpc).await;
+                let response = self.raft.vote(*rpc).await;
                 write_json_frame(&mut stream, &RootRangeRaftRpcResponse::Vote(response)).await
             }
         }
@@ -226,7 +266,7 @@ impl RootRangeRaftHarness {
 }
 
 fn map_client_write_error(
-    err: RaftError<OpenDbRaftNodeId, ClientWriteError<OpenDbRaftNodeId, BasicNode>>,
+    err: RaftError<RootRangeTypeConfig, ClientWriteError<RootRangeTypeConfig>>,
 ) -> OpenDbError {
     if let Some(forward) = err.forward_to_leader() {
         return OpenDbError::NotLeader {
@@ -248,7 +288,7 @@ fn root_range_raft_config() -> OpenDbResult<Config> {
     .map_err(|err| OpenDbError::Storage(format!("invalid root range raft config: {err}")))
 }
 
-fn response_for_entry(entry: &Entry<RootRangeTypeConfig>) -> RootRangeResponse {
+fn response_for_entry(entry: &RootRangeEntry) -> RootRangeResponse {
     match &entry.payload {
         EntryPayload::Normal(_) => RootRangeResponse::Applied,
         EntryPayload::Blank | EntryPayload::Membership(_) => RootRangeResponse::Noop,
@@ -264,35 +304,53 @@ impl SharedRaftLogStore {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RootRangeRaftStore {
     state: SharedRaftLogStore,
 }
+
+// openraft 0.10 removed `RaftStorage` and its `Adaptor`: an application implements the log
+// storage and the state machine separately and hands both to `Raft::new()`. The root range keeps
+// its single persisted state (`raft-state.json`) behind one mutex, and the two adapters below read
+// and write the same `RootRangeRaftStoreState`. Nothing about what is stored, or in which order,
+// changes; only which trait each method is reached through.
+#[derive(Clone, Debug)]
+struct RootRangeRaftLogStore {
+    store: RootRangeRaftStore,
+}
+
+impl RootRangeRaftLogStore {
+    fn new(store: RootRangeRaftStore) -> Self {
+        Self { store }
+    }
+}
+
+type RootRangeRaftStateMachine = RootRangeRaftStore;
 
 #[derive(Debug)]
 struct RootRangeRaftStoreState {
     root_range: Arc<RootRange>,
     state_path: PathBuf,
-    logs: BTreeMap<u64, Entry<RootRangeTypeConfig>>,
-    vote: Option<Vote<OpenDbRaftNodeId>>,
-    committed: Option<LogId<OpenDbRaftNodeId>>,
-    last_applied: Option<LogId<OpenDbRaftNodeId>>,
-    last_membership: StoredMembership<OpenDbRaftNodeId, BasicNode>,
-    current_snapshot: Option<SnapshotMeta<OpenDbRaftNodeId, BasicNode>>,
-    last_purged_log_id: Option<LogId<OpenDbRaftNodeId>>,
+    logs: BTreeMap<u64, RootRangeEntry>,
+    vote: Option<RootRangeVote>,
+    committed: Option<RootRangeLogId>,
+    last_applied: Option<RootRangeLogId>,
+    last_membership: StoredMembershipOf<RootRangeTypeConfig>,
+    current_snapshot: Option<RootRangeSnapshotMeta>,
+    last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedRootRangeRaftStoreState {
     version: u16,
-    logs: BTreeMap<u64, Entry<RootRangeTypeConfig>>,
-    vote: Option<Vote<OpenDbRaftNodeId>>,
-    committed: Option<LogId<OpenDbRaftNodeId>>,
-    last_applied: Option<LogId<OpenDbRaftNodeId>>,
-    last_membership: StoredMembership<OpenDbRaftNodeId, BasicNode>,
-    current_snapshot: Option<SnapshotMeta<OpenDbRaftNodeId, BasicNode>>,
-    last_purged_log_id: Option<LogId<OpenDbRaftNodeId>>,
+    logs: BTreeMap<u64, RootRangeEntry>,
+    vote: Option<RootRangeVote>,
+    committed: Option<RootRangeLogId>,
+    last_applied: Option<RootRangeLogId>,
+    last_membership: StoredMembershipOf<RootRangeTypeConfig>,
+    current_snapshot: Option<RootRangeSnapshotMeta>,
+    last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
 }
 
@@ -389,11 +447,7 @@ impl RootRangeRaftStoreState {
         }
     }
 
-    async fn persist(
-        &self,
-        subject: ErrorSubject<OpenDbRaftNodeId>,
-        verb: ErrorVerb,
-    ) -> Result<(), Box<StorageError<OpenDbRaftNodeId>>> {
+    async fn persist(&self) -> Result<(), std::io::Error> {
         let persisted = PersistedRootRangeRaftStoreState {
             version: RAFT_STORE_VERSION,
             logs: self.logs.clone(),
@@ -406,27 +460,14 @@ impl RootRangeRaftStoreState {
             applied_normal_count: self.applied_normal_count,
         };
 
+        // openraft 0.10 storage methods return an `io::Error` and add the error subject and verb
+        // themselves, so the message here names the state file only.
         write_json_file_atomic(&self.state_path, &persisted)
             .await
-            .map_err(|err| Box::new(Self::storage_error(subject, verb, err)))
+            .map_err(|err| storage_io_error(err.to_string()))
     }
 
-    fn storage_error(
-        subject: ErrorSubject<OpenDbRaftNodeId>,
-        verb: ErrorVerb,
-        message: impl ToString,
-    ) -> StorageError<OpenDbRaftNodeId> {
-        StorageError::from_io_error(subject, verb, std::io::Error::other(message.to_string()))
-    }
-
-    fn apply_error(
-        log_id: LogId<OpenDbRaftNodeId>,
-        err: OpenDbError,
-    ) -> StorageError<OpenDbRaftNodeId> {
-        Self::storage_error(ErrorSubject::Apply(log_id), ErrorVerb::Write, err)
-    }
-
-    fn last_log_id(&self) -> Option<LogId<OpenDbRaftNodeId>> {
+    fn last_log_id(&self) -> Option<RootRangeLogId> {
         self.logs
             .values()
             .next_back()
@@ -434,7 +475,7 @@ impl RootRangeRaftStoreState {
             .or(self.last_purged_log_id)
     }
 
-    fn already_applied(&self, log_id: LogId<OpenDbRaftNodeId>) -> bool {
+    fn already_applied(&self, log_id: RootRangeLogId) -> bool {
         self.last_applied
             .map(|last_applied| last_applied >= log_id)
             .unwrap_or(false)
@@ -442,49 +483,45 @@ impl RootRangeRaftStoreState {
 
     async fn apply_normal_entry(
         &mut self,
-        entry: &Entry<RootRangeTypeConfig>,
+        entry: &RootRangeEntry,
         command: &RootRangeCommand,
-    ) -> Result<(), Box<StorageError<OpenDbRaftNodeId>>> {
-        let records = self
-            .root_range
-            .replay()
-            .await
-            .map_err(|err| Self::apply_error(entry.log_id, err))?;
+    ) -> Result<(), std::io::Error> {
+        let records = self.root_range.replay().await.map_err(apply_io_error)?;
 
         match records.get(self.applied_normal_count) {
             Some(existing) if existing == &command.record => {}
             Some(existing) => {
-                return Err(Box::new(Self::storage_error(
-                    ErrorSubject::Apply(entry.log_id),
-                    ErrorVerb::Write,
-                    format!(
-                        "root range WAL record {} differs from raft log {}: existing {:?}, proposed {:?}",
-                        self.applied_normal_count, entry.log_id, existing, command.record
-                    ),
-                )));
+                return Err(apply_io_error(OpenDbError::Storage(format!(
+                    "root range WAL record {} differs from raft log {}: existing {:?}, proposed {:?}",
+                    self.applied_normal_count, entry.log_id, existing, command.record
+                ))));
             }
             None if records.len() == self.applied_normal_count => {
                 self.root_range
                     .apply_committed(&command.record)
                     .await
-                    .map_err(|err| Self::apply_error(entry.log_id, err))?;
+                    .map_err(apply_io_error)?;
             }
             None => {
-                return Err(Box::new(Self::storage_error(
-                    ErrorSubject::Apply(entry.log_id),
-                    ErrorVerb::Write,
-                    format!(
-                        "root range WAL has {} records but raft expected applied normal offset {}",
-                        records.len(),
-                        self.applied_normal_count
-                    ),
-                )));
+                return Err(apply_io_error(OpenDbError::Storage(format!(
+                    "root range WAL has {} records but raft expected applied normal offset {}",
+                    records.len(),
+                    self.applied_normal_count
+                ))));
             }
         }
 
         self.applied_normal_count += 1;
         Ok(())
     }
+}
+
+fn storage_io_error(message: impl ToString) -> std::io::Error {
+    std::io::Error::other(message.to_string())
+}
+
+fn apply_io_error(err: OpenDbError) -> std::io::Error {
+    storage_io_error(err)
 }
 
 async fn validate_persisted_state_matches_wal(
@@ -546,7 +583,7 @@ impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + openraft::OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RootRangeTypeConfig>>, StorageError<OpenDbRaftNodeId>> {
+    ) -> Result<Vec<RootRangeEntry>, std::io::Error> {
         let state = self.0.lock().await;
         Ok(state
             .logs
@@ -554,63 +591,34 @@ impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
             .map(|(_, entry)| entry.clone())
             .collect())
     }
+
+    // openraft 0.10 moved `read_vote()` from the log storage to the log reader: openraft reads the
+    // vote through the reader that `get_log_reader()` returns.
+    async fn read_vote(&mut self) -> Result<Option<RootRangeVote>, std::io::Error> {
+        Ok(self.0.lock().await.vote)
+    }
 }
 
-impl RaftLogReader<RootRangeTypeConfig> for RootRangeRaftStore {
+impl RaftLogReader<RootRangeTypeConfig> for RootRangeRaftLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + openraft::OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RootRangeTypeConfig>>, StorageError<OpenDbRaftNodeId>> {
-        self.state.try_get_log_entries(range).await
+    ) -> Result<Vec<RootRangeEntry>, std::io::Error> {
+        let mut reader = self.store.state.clone();
+        reader.try_get_log_entries(range).await
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<RootRangeVote>, std::io::Error> {
+        let mut reader = self.store.state.clone();
+        reader.read_vote().await
     }
 }
 
-impl RaftStorage<RootRangeTypeConfig> for RootRangeRaftStore {
+impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
     type LogReader = SharedRaftLogStore;
-    type SnapshotBuilder = Self;
 
-    async fn save_vote(
-        &mut self,
-        vote: &Vote<OpenDbRaftNodeId>,
-    ) -> Result<(), StorageError<OpenDbRaftNodeId>> {
-        let mut state = self.state.0.lock().await;
-        state.vote = Some(*vote);
-        state
-            .persist(ErrorSubject::Vote, ErrorVerb::Write)
-            .await
-            .map_err(|err| *err)?;
-        Ok(())
-    }
-
-    async fn read_vote(
-        &mut self,
-    ) -> Result<Option<Vote<OpenDbRaftNodeId>>, StorageError<OpenDbRaftNodeId>> {
-        Ok(self.state.0.lock().await.vote)
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<OpenDbRaftNodeId>>,
-    ) -> Result<(), StorageError<OpenDbRaftNodeId>> {
-        let mut state = self.state.0.lock().await;
-        state.committed = committed;
-        state
-            .persist(ErrorSubject::Store, ErrorVerb::Write)
-            .await
-            .map_err(|err| *err)?;
-        Ok(())
-    }
-
-    async fn read_committed(
-        &mut self,
-    ) -> Result<Option<LogId<OpenDbRaftNodeId>>, StorageError<OpenDbRaftNodeId>> {
-        Ok(self.state.0.lock().await.committed)
-    }
-
-    async fn get_log_state(
-        &mut self,
-    ) -> Result<LogState<RootRangeTypeConfig>, StorageError<OpenDbRaftNodeId>> {
-        let state = self.state.0.lock().await;
+    async fn get_log_state(&mut self) -> Result<LogState<RootRangeTypeConfig>, std::io::Error> {
+        let state = self.store.state.0.lock().await;
         Ok(LogState {
             last_purged_log_id: state.last_purged_log_id,
             last_log_id: state.last_log_id(),
@@ -618,155 +626,174 @@ impl RaftStorage<RootRangeTypeConfig> for RootRangeRaftStore {
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.state.clone()
+        self.store.state.clone()
     }
 
-    async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<OpenDbRaftNodeId>>
+    async fn save_vote(&mut self, vote: &RootRangeVote) -> Result<(), std::io::Error> {
+        let mut state = self.store.state.0.lock().await;
+        state.vote = Some(*vote);
+        state.persist().await
+    }
+
+    async fn save_committed(
+        &mut self,
+        committed: Option<RootRangeLogId>,
+    ) -> Result<(), std::io::Error> {
+        let mut state = self.store.state.0.lock().await;
+        state.committed = committed;
+        state.persist().await
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<RootRangeLogId>, std::io::Error> {
+        Ok(self.store.state.0.lock().await.committed)
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: IOFlushed<RootRangeTypeConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RootRangeTypeConfig>> + openraft::OptionalSend,
+        I: IntoIterator<Item = RootRangeEntry> + openraft::OptionalSend,
+        I::IntoIter: openraft::OptionalSend,
     {
-        let mut state = self.state.0.lock().await;
-        for entry in entries {
-            state.logs.insert(entry.log_id.index, entry);
+        let result = async {
+            let mut state = self.store.state.0.lock().await;
+            for entry in entries {
+                state.logs.insert(entry.log_id.index, entry);
+            }
+            state.persist().await
         }
-        state
-            .persist(ErrorSubject::Logs, ErrorVerb::Write)
-            .await
-            .map_err(|err| *err)?;
-        Ok(())
+        .await;
+
+        // The entries are readable once the state is written; the callback reports the flush to
+        // openraft, as the 0.9 `append_to_log` did by returning.
+        match &result {
+            Ok(()) => callback.io_completed(Ok(())),
+            Err(err) => callback.io_completed(Err(storage_io_error(err))),
+        }
+        result
     }
 
-    async fn delete_conflict_logs_since(
+    // `delete_conflict_logs_since(log_id)` removed the logs from `log_id.index` on; 0.10's
+    // `truncate_after(last_log_id)` keeps the logs up to and including `last_log_id`.
+    async fn truncate_after(
         &mut self,
-        log_id: LogId<OpenDbRaftNodeId>,
-    ) -> Result<(), StorageError<OpenDbRaftNodeId>> {
-        let mut state = self.state.0.lock().await;
-        state.logs.retain(|index, _| *index < log_id.index);
-        state
-            .persist(ErrorSubject::Log(log_id), ErrorVerb::Delete)
-            .await
-            .map_err(|err| *err)?;
-        Ok(())
+        last_log_id: Option<RootRangeLogId>,
+    ) -> Result<(), std::io::Error> {
+        let mut state = self.store.state.0.lock().await;
+        state.logs.retain(|index, _| match last_log_id {
+            Some(last_log_id) => *index <= last_log_id.index,
+            None => false,
+        });
+        state.persist().await
     }
 
-    async fn purge_logs_upto(
-        &mut self,
-        log_id: LogId<OpenDbRaftNodeId>,
-    ) -> Result<(), StorageError<OpenDbRaftNodeId>> {
-        let mut state = self.state.0.lock().await;
+    // `purge_logs_upto(log_id)` is `purge(log_id)` in 0.10, with the same inclusive semantics.
+    async fn purge(&mut self, log_id: RootRangeLogId) -> Result<(), std::io::Error> {
+        let mut state = self.store.state.0.lock().await;
         state.logs.retain(|index, _| *index > log_id.index);
         state.last_purged_log_id = Some(log_id);
-        state
-            .persist(ErrorSubject::Log(log_id), ErrorVerb::Delete)
-            .await
-            .map_err(|err| *err)?;
-        Ok(())
+        state.persist().await
     }
+}
 
-    async fn last_applied_state(
+impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
+    type SnapshotData = ();
+    type SnapshotBuilder = RootRangeRaftSnapshotBuilder;
+
+    async fn applied_state(
         &mut self,
     ) -> Result<
         (
-            Option<LogId<OpenDbRaftNodeId>>,
-            StoredMembership<OpenDbRaftNodeId, BasicNode>,
+            Option<RootRangeLogId>,
+            StoredMembershipOf<RootRangeTypeConfig>,
         ),
-        StorageError<OpenDbRaftNodeId>,
+        std::io::Error,
     > {
         let state = self.state.0.lock().await;
         Ok((state.last_applied, state.last_membership.clone()))
     }
 
-    async fn apply_to_state_machine(
-        &mut self,
-        entries: &[Entry<RootRangeTypeConfig>],
-    ) -> Result<Vec<RootRangeResponse>, StorageError<OpenDbRaftNodeId>> {
-        let mut responses = Vec::with_capacity(entries.len());
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), std::io::Error>
+    where
+        Strm: Stream<Item = Result<EntryResponder<RootRangeTypeConfig>, std::io::Error>>
+            + Unpin
+            + openraft::OptionalSend,
+    {
         let mut state = self.state.0.lock().await;
 
-        for entry in entries {
-            if state.already_applied(entry.log_id) {
-                responses.push(response_for_entry(entry));
-                continue;
-            }
+        while let Some(entry_responder) = entries.next().await {
+            let (entry, responder) = entry_responder?;
+            let response = if state.already_applied(entry.log_id) {
+                response_for_entry(&entry)
+            } else {
+                match &entry.payload {
+                    EntryPayload::Blank => {
+                        state.last_applied = Some(entry.log_id);
+                        state.persist().await?;
+                        RootRangeResponse::Noop
+                    }
+                    EntryPayload::Membership(membership) => {
+                        state.last_membership =
+                            StoredMembership::new(Some(entry.log_id), membership.clone());
+                        state.last_applied = Some(entry.log_id);
+                        state.persist().await?;
+                        RootRangeResponse::Noop
+                    }
+                    EntryPayload::Normal(command) => {
+                        state.apply_normal_entry(&entry, command).await?;
+                        state.last_applied = Some(entry.log_id);
+                        state.persist().await?;
+                        RootRangeResponse::Applied
+                    }
+                }
+            };
 
-            match &entry.payload {
-                EntryPayload::Blank => {
-                    state.last_applied = Some(entry.log_id);
-                    state
-                        .persist(ErrorSubject::Apply(entry.log_id), ErrorVerb::Write)
-                        .await
-                        .map_err(|err| *err)?;
-                    responses.push(RootRangeResponse::Noop);
-                }
-                EntryPayload::Membership(membership) => {
-                    state.last_membership =
-                        StoredMembership::new(Some(entry.log_id), membership.clone());
-                    state.last_applied = Some(entry.log_id);
-                    state
-                        .persist(ErrorSubject::Apply(entry.log_id), ErrorVerb::Write)
-                        .await
-                        .map_err(|err| *err)?;
-                    responses.push(RootRangeResponse::Noop);
-                }
-                EntryPayload::Normal(command) => {
-                    state
-                        .apply_normal_entry(entry, command)
-                        .await
-                        .map_err(|err| *err)?;
-                    state.last_applied = Some(entry.log_id);
-                    state
-                        .persist(ErrorSubject::Apply(entry.log_id), ErrorVerb::Write)
-                        .await
-                        .map_err(|err| *err)?;
-                    responses.push(RootRangeResponse::Applied);
-                }
+            // 0.10 answers the client through the responder paired with its entry instead of
+            // returning a `Vec` of responses; a follower's entries carry no responder.
+            if let Some(responder) = responder {
+                responder.send(response);
             }
         }
 
-        Ok(responses)
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<OpenDbRaftNodeId>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+        RootRangeRaftSnapshotBuilder
     }
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<OpenDbRaftNodeId, BasicNode>,
-        _snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), StorageError<OpenDbRaftNodeId>> {
-        Err(RootRangeRaftStoreState::storage_error(
-            ErrorSubject::Snapshot(Some(meta.signature())),
-            ErrorVerb::Write,
-            "root range raft snapshots are disabled in milestone 1",
-        ))
+        _meta: &RootRangeSnapshotMeta,
+        _snapshot: Self::SnapshotData,
+    ) -> Result<(), std::io::Error> {
+        Err(snapshots_disabled_error())
     }
 
     async fn get_current_snapshot(
         &mut self,
-    ) -> Result<Option<Snapshot<RootRangeTypeConfig>>, StorageError<OpenDbRaftNodeId>> {
+    ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
         Ok(None)
     }
 }
 
-impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftStore {
+#[derive(Debug)]
+struct RootRangeRaftSnapshotBuilder;
+
+impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
+    type SnapshotData = ();
+
     async fn build_snapshot(
         &mut self,
-    ) -> Result<Snapshot<RootRangeTypeConfig>, StorageError<OpenDbRaftNodeId>> {
-        Err(RootRangeRaftStoreState::storage_error(
-            ErrorSubject::Snapshot(None),
-            ErrorVerb::Write,
-            "root range raft snapshots are disabled in milestone 1",
-        ))
+    ) -> Result<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>, std::io::Error> {
+        Err(snapshots_disabled_error())
     }
+}
+
+fn snapshots_disabled_error() -> std::io::Error {
+    storage_io_error("root range raft snapshots are disabled in milestone 1")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -793,7 +820,7 @@ impl TcpRaftNetwork {
     async fn call(
         &self,
         request: RootRangeRaftRpcRequest,
-    ) -> Result<RootRangeRaftRpcResponse, Box<RaftRpcError>> {
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
         let mut stream = TcpStream::connect(&self.node.addr)
             .await
             .map_err(|err| self.network_error(err))?;
@@ -803,34 +830,16 @@ impl TcpRaftNetwork {
         read_json_frame(&mut stream)
             .await
             .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))
-            .map_err(Box::new)
     }
 
-    fn network_error<E>(
-        &self,
-        err: E,
-    ) -> RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId>>
+    fn network_error<E>(&self, err: E) -> RPCError<RootRangeTypeConfig>
     where
         E: std::error::Error + 'static,
     {
         RPCError::Network(NetworkError::new(&err))
     }
 
-    fn remote_error<E>(&self, err: E) -> RPCError<OpenDbRaftNodeId, BasicNode, E>
-    where
-        E: std::error::Error,
-    {
-        RPCError::RemoteError(RemoteError::new_with_node(
-            self.target,
-            self.node.clone(),
-            err,
-        ))
-    }
-
-    fn unexpected_response<E>(&self, message: &str) -> RPCError<OpenDbRaftNodeId, BasicNode, E>
-    where
-        E: std::error::Error,
-    {
+    fn unexpected_response(&self, message: &str) -> RPCError<RootRangeTypeConfig> {
         let err = std::io::Error::other(format!(
             "root range raft peer {} at {} returned {message}",
             self.target, self.node.addr
@@ -838,110 +847,145 @@ impl TcpRaftNetwork {
         RPCError::Network(NetworkError::new(&err))
     }
 
-    fn append_payload_too_large(
+    // 0.10 removed `RPCError::PayloadTooLarge` and its automatic retry. An append whose frame would
+    // exceed the transport limit is reported as unreachable so the leader retries with a smaller
+    // batch, the same outcome the dedicated variant produced in 0.9.
+    // 0.10 fixes the network error type to `RPCError<C>`, whose API-error slot is `Infallible`, so
+    // a `RaftError` a peer reports can no longer travel inside `RPCError::RemoteError`. Report it as
+    // a network error that keeps the peer's own message, the shape the 0.9 snapshot path already
+    // used to flatten a remote error.
+    fn remote_error(
         &self,
-        payload_len: usize,
-        entries_len: usize,
-    ) -> RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId>> {
+        rpc: &str,
+        err: RaftError<RootRangeTypeConfig>,
+    ) -> RPCError<RootRangeTypeConfig> {
         let err = std::io::Error::other(format!(
+            "root range raft peer {} at {} failed {rpc}: {err}",
+            self.target, self.node.addr
+        ));
+        RPCError::Network(NetworkError::new(&err))
+    }
+
+    fn append_payload_too_large(&self, payload_len: usize) -> RPCError<RootRangeTypeConfig> {
+        let message = format!(
             "root range raft append_entries payload to {} at {} is too large: {} bytes",
             self.target, self.node.addr, payload_len
-        ));
-        let entries_hint = entries_len.saturating_sub(1).max(1) as u64;
-        RPCError::PayloadTooLarge(
-            PayloadTooLarge::new_entries_hint(entries_hint).with_source_error(&err),
-        )
+        );
+        RPCError::Unreachable(Unreachable::from_string(message))
     }
 }
 
-impl RaftNetwork<RootRangeTypeConfig> for TcpRaftNetwork {
+impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
+    type SnapshotData = ();
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<RootRangeTypeConfig>,
         _option: RPCOption,
-    ) -> Result<
-        AppendEntriesResponse<OpenDbRaftNodeId>,
-        RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId>>,
-    > {
-        let entries_len = rpc.entries.len();
+    ) -> Result<AppendResult<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
+        let prev_log_id = rpc.prev_log_id;
+        let last_log_id = rpc.last_log_id();
         let request = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
         let payload_len = encoded_json_len(&request).map_err(|err| self.network_error(err))?;
         if payload_len > MAX_RAFT_RPC_FRAME_LEN {
-            return Err(self.append_payload_too_large(payload_len, entries_len));
+            return Err(self.append_payload_too_large(payload_len));
         }
 
-        match self.call(request).await.map_err(|err| *err)? {
-            RootRangeRaftRpcResponse::AppendEntries(Ok(response)) => Ok(response),
-            RootRangeRaftRpcResponse::AppendEntries(Err(err)) => Err(self.remote_error(err)),
+        match self.call(request).await? {
+            // The frame carries the 0.9 `AppendEntriesResponse` layout; convert it back with the
+            // log ids of the request that was sent.
+            RootRangeRaftRpcResponse::AppendEntries(Ok(response)) => {
+                Ok(response.into_append_result(prev_log_id, last_log_id))
+            }
+            RootRangeRaftRpcResponse::AppendEntries(Err(err)) => {
+                Err(self.remote_error("append_entries", err))
+            }
             _ => Err(self.unexpected_response("unexpected append_entries response")),
         }
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<RootRangeTypeConfig>,
+        vote: RootRangeVote,
+        _snapshot: SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>,
+        _cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed>
+        + openraft::OptionalSend
+        + 'static,
         _option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<OpenDbRaftNodeId>,
-        RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId, InstallSnapshotError>>,
-    > {
-        let response = self
-            .call(RootRangeRaftRpcRequest::InstallSnapshot(Box::new(rpc)))
-            .await
-            .map_err(|err| match *err {
-                RPCError::Timeout(err) => RPCError::Timeout(err),
-                RPCError::Unreachable(err) => RPCError::Unreachable(err),
-                RPCError::PayloadTooLarge(err) => RPCError::PayloadTooLarge(err),
-                RPCError::Network(err) => RPCError::Network(err),
-                RPCError::RemoteError(err) => RPCError::Network(NetworkError::new(&err)),
-            })?;
-
-        match response {
-            RootRangeRaftRpcResponse::InstallSnapshot(Ok(response)) => Ok(response),
-            RootRangeRaftRpcResponse::InstallSnapshot(Err(err)) => Err(self.remote_error(err)),
-            _ => Err(self.unexpected_response("unexpected install_snapshot response")),
-        }
+    ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
+        // The root range disables snapshots, so no state machine ever builds one and no leader
+        // ever reaches this call. Refuse it locally with the same error the state machine would
+        // report, rather than inventing a wire frame for data this crate never sends.
+        let message = format!(
+            "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
+            self.target, self.node.addr
+        );
+        Err(StreamingError::StorageError(
+            openraft::StorageError::write_log_entry(
+                LogIdOf::<RootRangeTypeConfig>::new(
+                    LeaderIdOf::<RootRangeTypeConfig>::new_committed(0, 0),
+                    0,
+                ),
+                <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                    message,
+                ),
+            ),
+        ))
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<OpenDbRaftNodeId>,
+        rpc: VoteRequest<RootRangeTypeConfig>,
         _option: RPCOption,
-    ) -> Result<
-        VoteResponse<OpenDbRaftNodeId>,
-        RPCError<OpenDbRaftNodeId, BasicNode, RaftError<OpenDbRaftNodeId>>,
-    > {
+    ) -> Result<VoteResponse<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
         match self
-            .call(RootRangeRaftRpcRequest::Vote(rpc))
-            .await
-            .map_err(|err| *err)?
+            .call(RootRangeRaftRpcRequest::Vote(Box::new(rpc)))
+            .await?
         {
             RootRangeRaftRpcResponse::Vote(Ok(response)) => Ok(response),
-            RootRangeRaftRpcResponse::Vote(Err(err)) => Err(self.remote_error(err)),
+            RootRangeRaftRpcResponse::Vote(Err(err)) => Err(self.remote_error("vote", err)),
             _ => Err(self.unexpected_response("unexpected vote response")),
         }
     }
+
+    async fn transfer_leader(
+        &mut self,
+        _req: TransferLeaderRequest<RootRangeTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<TransferLeaderResponse<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
+        // 0.9 had no leadership-transfer RPC; keep that: report the target unreachable so the
+        // cluster falls back to an ordinary election, exactly as the default 0.10 impl does.
+        Err(RPCError::Unreachable(Unreachable::from_string(format!(
+            "root range raft peer {} at {} does not implement leadership transfer",
+            self.target, self.node.addr
+        ))))
+    }
 }
 
+// The RPC frames keep the 0.9 layout. `openraft-legacy` preserves the 0.9 serde encoding of its
+// moved message types, so a 0.9 peer can still exchange append-entries and chunked snapshot RPCs
+// with this node while the crate runs on 0.10.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "method", content = "payload")]
 enum RootRangeRaftRpcRequest {
     AppendEntries(Box<AppendEntriesRequest<RootRangeTypeConfig>>),
     InstallSnapshot(Box<InstallSnapshotRequest<RootRangeTypeConfig>>),
-    Vote(VoteRequest<OpenDbRaftNodeId>),
+    Vote(Box<VoteRequest<RootRangeTypeConfig>>),
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "method", content = "payload")]
 enum RootRangeRaftRpcResponse {
-    AppendEntries(Result<AppendEntriesResponse<OpenDbRaftNodeId>, RaftError<OpenDbRaftNodeId>>),
+    AppendEntries(
+        Result<AppendEntriesResponse<RootRangeTypeConfig>, RaftError<RootRangeTypeConfig>>,
+    ),
     InstallSnapshot(
         Result<
-            InstallSnapshotResponse<OpenDbRaftNodeId>,
-            RaftError<OpenDbRaftNodeId, InstallSnapshotError>,
+            InstallSnapshotResponse<RootRangeTypeConfig>,
+            RaftError<RootRangeTypeConfig, InstallSnapshotError>,
         >,
     ),
-    Vote(Result<VoteResponse<OpenDbRaftNodeId>, RaftError<OpenDbRaftNodeId>>),
+    Vote(Result<VoteResponse<RootRangeTypeConfig>, RaftError<RootRangeTypeConfig>>),
 }
 
 async fn read_json_frame<T>(stream: &mut TcpStream) -> OpenDbResult<T>
@@ -1096,7 +1140,6 @@ fn storage_file_error(path: &Path, operation: &str, err: impl std::fmt::Display)
 mod tests {
     use super::*;
     use crate::root_range::RootRangeAuthority;
-    use openraft::CommittedLeaderId;
 
     #[tokio::test]
     async fn raft_store_open_rejects_state_ahead_of_wal() {
@@ -1106,7 +1149,7 @@ mod tests {
             RootRangeAuthority::Standalone,
             vec![0],
         );
-        let log_id = LogId::new(CommittedLeaderId::new(1, 0), 1);
+        let log_id = RootRangeLogId::new(LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1), 1);
         let state_path = temp_dir.path().join("root-range").join(RAFT_STORE_FILE);
         let persisted = PersistedRootRangeRaftStoreState {
             version: RAFT_STORE_VERSION,
@@ -1133,5 +1176,47 @@ mod tests {
                 .contains("reports 1 applied normal records but WAL has 0 records"),
             "unexpected error: {error}"
         );
+    }
+
+    // The RPC frames keep the 0.9 layouts: the follower answers with a legacy
+    // `AppendEntriesResponse` and the leader converts it back with the log ids of the request it
+    // sent. Pin that arrow, since 0.10 changed both ends of it.
+    #[test]
+    fn append_entries_frame_round_trip_keeps_the_0_9_response_meaning() {
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let prev = Some(RootRangeLogId::new(leader_id, 3));
+        let last = Some(RootRangeLogId::new(leader_id, 5));
+
+        let success: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::Success.into_append_result(prev, last);
+        assert_eq!(Ok(last), success);
+
+        let conflict: AppendResult<RootRangeTypeConfig> =
+            AppendEntriesResponse::Conflict.into_append_result(prev, last);
+        assert!(
+            matches!(conflict, Err(openraft::raft::AppendError::Conflict { log_id, hint: None }) if Some(log_id) == prev),
+            "unexpected append result: {conflict:?}"
+        );
+    }
+
+    // A `RaftError` a peer reports cannot travel inside `RPCError::RemoteError` on 0.10, whose API
+    // slot is `Infallible`; the network layer flattens it into a network error that keeps the peer
+    // message. Pin that the message survives.
+    #[test]
+    fn remote_error_flattens_into_a_network_error_that_names_the_peer() {
+        let network = TcpRaftNetwork {
+            target: 3,
+            node: BasicNode::new("127.0.0.1:9"),
+        };
+        let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
+
+        let flat = network.remote_error("vote", peer_error);
+        let message = flat.to_string();
+
+        assert!(
+            message.contains("peer 3 at 127.0.0.1:9"),
+            "unexpected: {message}"
+        );
+        assert!(message.contains("failed vote"), "unexpected: {message}");
     }
 }

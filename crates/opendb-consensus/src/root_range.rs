@@ -36,6 +36,21 @@ pub struct RootRangeCommand {
     pub record: CommitRecord,
 }
 
+// openraft 0.10 requires `Display` on the application data type (it summaries log entries in
+// traces). The rendering names the transaction and the range only; the mutations stay out of it.
+impl fmt::Display for RootRangeCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "RootRangeCommand(tx={}, ts={}, range={:?}, mutations={})",
+            self.record.tx_id.0,
+            self.record.ts.0,
+            self.record.range_id,
+            self.record.mutations.len()
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RootRangeAuthority {
     Standalone,
