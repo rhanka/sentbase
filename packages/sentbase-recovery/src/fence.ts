@@ -42,8 +42,29 @@ export interface FenceResult {
 /**
  * `archive run` and `backup run` call this at start and on every loop: exactly one entry, equal to the
  * live database's pair. Anything else stops with exit 3 and nothing is uploaded or removed.
+ *
+ * `parseFence` reads the last path segment, so a bare key list would let `fence/<anything>/<pair>`
+ * satisfy the fence while a real listing of `fence/` is empty. `fenceDir` makes the direct-child rule
+ * explicit, mirroring what `restore` (`restore-live.ts`) and `verify` (`commands.ts`) already require.
  */
-export function verifyFence(input: { keys: readonly string[]; live: FencePair }): FenceResult {
+export function verifyFence(input: {
+  keys: readonly string[];
+  live: FencePair;
+  fenceDir: string;
+}): FenceResult {
+  // A nested object is not a fence entry: the writers would otherwise accept a key that `restore` rejects.
+  // A key without the directory prefix is a bare entry name and is judged as one.
+  const nested = input.keys.filter((key) => {
+    const rel = key.startsWith(input.fenceDir) ? key.slice(input.fenceDir.length) : key;
+    return rel.includes("/");
+  });
+  if (nested.length > 0) {
+    return {
+      ok: false,
+      exitCode: 3,
+      reason: `fence entry is not a direct child of ${input.fenceDir}: ${nested.slice(0, 5).join(", ")}`,
+    };
+  }
   // An entry the fence cannot parse is not "no entry": a foreign or malformed object in `fence/` means the
   // prefix is not provably this database's, so the check refuses instead of ignoring it.
   const parsed = input.keys.map((key) => parseFence(key));

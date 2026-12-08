@@ -32,53 +32,43 @@ describe("fence entry", () => {
 
 describe("fence decision", () => {
   const live = { systemIdentifier: "7716262232635494419", timeline: 1 };
+  const fenceDir = fenceKeyFor(prefixFor("geo", "geo-prod"));
+  const verify = (keys: readonly string[], target = live) => verifyFence({ keys, live: target, fenceDir });
 
   it("accepts exactly one entry equal to the live pair", () => {
-    const result = verifyFence({ keys: [fenceEntryName("7716262232635494419", 1)], live });
+    const result = verify([fenceEntryName("7716262232635494419", 1)]);
     expect(result.ok).toBe(true);
     expect(result.exitCode).toBe(0);
   });
 
   it("refuses an empty fence with exit 3", () => {
-    const result = verifyFence({ keys: [], live });
+    const result = verify([]);
     expect(result.ok).toBe(false);
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/no fence/);
   });
 
   it("refuses more than one entry", () => {
-    const result = verifyFence({
-      keys: [fenceEntryName("7716262232635494419", 1), fenceEntryName("7716262232635494419", 2)],
-      live,
-    });
+    const result = verify([fenceEntryName("7716262232635494419", 1), fenceEntryName("7716262232635494419", 2)]);
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/2 entries/);
   });
 
   it("refuses a restored copy on a new timeline", () => {
-    const result = verifyFence({
-      keys: [fenceEntryName("7716262232635494419", 1)],
-      live: { systemIdentifier: "7716262232635494419", timeline: 2 },
-    });
+    const result = verify([fenceEntryName("7716262232635494419", 1)], { systemIdentifier: "7716262232635494419", timeline: 2 });
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/timeline/);
   });
 
   it("refuses another database with the same timeline", () => {
-    const result = verifyFence({
-      keys: [fenceEntryName("1111111111111111111", 1)],
-      live,
-    });
+    const result = verify([fenceEntryName("1111111111111111111", 1)]);
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/system identifier/);
   });
 
   // A listing of `fence/` carrying anything the fence cannot account for is not a one-entry fence.
   it("refuses an unexpected object next to the fence entry", () => {
-    const result = verifyFence({
-      keys: [fenceEntryName("7716262232635494419", 1), "geo/geo-prod/v1/fence/notes.txt"],
-      live,
-    });
+    const result = verify([`${fenceDir}${fenceEntryName("7716262232635494419", 1)}`, `${fenceDir}notes.txt`]);
     expect(result.ok).toBe(false);
     expect(result.exitCode).toBe(3);
     expect(result.reason).toMatch(/unexpected object/);
@@ -89,8 +79,27 @@ describe("fence decision", () => {
       systemIdentifier: "7716262232635494419",
       timeline: 0xab,
     });
-    const result = verifyFence({ keys: ["geo/geo-prod/v1/fence/7716262232635494419-00000001"], live });
+    const result = verify(["geo/geo-prod/v1/fence/7716262232635494419-00000001"]);
     expect(result.ok).toBe(true);
+  });
+
+  // `parseFence` reads the last path segment, so without the directory the archiver and the backup would
+  // accept `fence/<anything>/<pair>` while a real listing of `fence/` is empty. Restore and verify already
+  // require a direct child; the writers must too (review P2-5).
+  it("refuses a nested object whose last segment looks like a fence entry", () => {
+    const result = verify(["geo/geo-prod/v1/fence/nested/7716262232635494419-00000001"]);
+    expect(result.ok).toBe(false);
+    expect(result.exitCode).toBe(3);
+    expect(result.reason).toMatch(/not a direct child/);
+  });
+
+  it("refuses a nested object even next to a correct direct child", () => {
+    const result = verify([
+      "geo/geo-prod/v1/fence/7716262232635494419-00000001",
+      "geo/geo-prod/v1/fence/nested/7716262232635494419-00000001",
+    ]);
+    expect(result.exitCode).toBe(3);
+    expect(result.reason).toMatch(/not a direct child/);
   });
 });
 
