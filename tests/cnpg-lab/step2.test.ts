@@ -28,7 +28,7 @@ it("renders each tenant's allow before its catch-all reject", async () => {
     expect.objectContaining({
       kind: "Cluster",
       spec: expect.objectContaining({
-        imageName: expect.stringMatching(/:17-standard-bookworm@sha256:[0-9a-f]{64}$/),
+        imageName: expect.stringMatching(/:19-standard-trixie@sha256:[0-9a-f]{64}$/),
         enableSuperuserAccess: false,
         postgresql: {
           pg_hba: [

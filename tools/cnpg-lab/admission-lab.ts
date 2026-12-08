@@ -97,7 +97,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
-      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 18 },
       storage: { storageClass: "lab-local", size: "1Gi" },
       resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
       plugins: [{ name: pluginName, isWALArchiver: true, parameters: { barmanObjectName: "tenant-a" } }],
@@ -156,7 +156,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
-      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 18 },
       storage: { storageClass: "lab-local", size: "1Gi" },
       resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
       bootstrap: { recovery: { source: "dedicated", recoveryTarget: { targetTime: "2026-11-28T20:52:57.377790Z" } } },
@@ -178,7 +178,7 @@ export function admissionCases(versions: Pins): AdmissionCase[] {
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
-      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 18 },
       storage: { storageClass: "lab-local", size: "1Gi" },
       resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
       bootstrap: { recovery: { source: "origin" } },

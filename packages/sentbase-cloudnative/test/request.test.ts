@@ -88,6 +88,24 @@ describe("DatabaseRequest v1", () => {
     expect(result.diagnostics.length).toBeGreaterThan(0);
     expect(JSON.stringify(result.diagnostics)).not.toContain("CREDENTIAL_CANARY");
   });
+  it("ties the engine major to the operand family: 18 and 19 for standard, 16 for postgis", () => {
+    const standard = (major: number) => ({ ...request(), engine: { major, flavor: "standard" } });
+    expect(validate(standard(18)).ok).toBe(true);
+    expect(validate(standard(19)).ok).toBe(true);
+    expect(validate(standard(16))).toMatchObject({
+      ok: false,
+      diagnostics: [{ path: "$.engine.major" }],
+    });
+    const postgis = (major: number) => ({
+      ...request(),
+      engine: { major, flavor: "postgis", extensions: ["postgis"] },
+    });
+    expect(validate(postgis(16)).ok).toBe(true);
+    expect(validate(postgis(18))).toMatchObject({
+      ok: false,
+      diagnostics: [{ path: "$.engine.major" }],
+    });
+  });
   it("reports all missing nested fields together", () => {
     const value = { ...request(), backup: {}, engine: {}, size: {} };
     expect(validate(value).diagnostics.map((d) => d.path)).toEqual(

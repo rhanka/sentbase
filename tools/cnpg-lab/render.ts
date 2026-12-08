@@ -23,7 +23,7 @@ export function render(p: Pins, name: Placement, apiService: string, apiEndpoint
   const image = imageRef(
     p,
     "ghcr.io/cloudnative-pg/" + (postgis ? "postgis" : "postgresql"),
-    postgis ? "16-3.4" : pool ? "17-standard-bookworm" : "16-standard-bookworm",
+    postgis ? "16-3.4" : pool ? "19-standard-trixie" : "18-standard-trixie",
   );
   const instances = { matchLabels: { "cnpg.io/cluster": name } };
   const policy = (id: string, spec: object) => ({

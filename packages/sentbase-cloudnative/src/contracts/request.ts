@@ -2,6 +2,13 @@ import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos, quantityPattern
 
 export const placementModes = ["dedicated", "same-tenant-pool", "cross-tenant-pool"] as const;
 export type PlacementMode = (typeof placementModes)[number];
+/** Tenant PostgreSQL operands (Q3, 2026-12-08). */
+export const tenantMajors = [18, 19] as const;
+export type TenantMajor = (typeof tenantMajors)[number];
+/** The operator-only D4 PostGIS operand is pinned at `16-3.4` and no PostGIS image exists for a later
+ *  major, so the `postgis` flavor keeps asking major 16 until such an operand is admitted. */
+export const postgisMajors = [16] as const;
+export type EngineMajor = TenantMajor | (typeof postgisMajors)[number];
 export type Environment = string;
 export interface AllowedDatabaseParameters {
   search_path?: "public";
@@ -12,7 +19,7 @@ export interface DatabaseRequestV1 {
   environment: Environment;
   app: string;
   name: string;
-  engine: { major: 16 | 17; flavor: "standard" | "postgis"; extensions?: string[] };
+  engine: { major: EngineMajor; flavor: "standard" | "postgis"; extensions?: string[] };
   placement?: PlacementMode;
   databaseParameters?: AllowedDatabaseParameters;
   size: { storage: string; cpuRequest: string; cpuLimit?: string; memoryRequest: string; memoryLimit: string };
@@ -77,7 +84,7 @@ export const databaseRequestV1Schema = {
       name: identifier,
       engine: obj(
         {
-          major: { type: "integer", enum: [16, 17] },
+          major: { type: "integer", enum: [...tenantMajors, ...postgisMajors] },
           flavor: choice("standard", "postgis"),
           extensions: { type: "array", items: str(/^[a-z][a-z0-9_]{0,62}$/), minItems: 0, uniqueItems: true },
         },
@@ -212,6 +219,10 @@ export function validateDatabaseRequest(input: unknown): ValidationResult {
     refuse("$.size.memoryLimit", "Memory limit must cover the request");
   if (request.engine.flavor === "standard" && request.engine.extensions?.includes("postgis"))
     refuse("$.engine.extensions", "PostGIS requires the PostGIS image family");
+  const admittedMajors: readonly number[] =
+    request.engine.flavor === "postgis" ? postgisMajors : tenantMajors;
+  if (!admittedMajors.includes(request.engine.major))
+    refuse("$.engine.major", "No admitted operand for the requested engine family");
   if (request.placement === "cross-tenant-pool") {
     const reason = crossTenantRefusal(request);
     if (reason) refuse("$.placement", reason);

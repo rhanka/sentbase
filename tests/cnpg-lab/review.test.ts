@@ -548,7 +548,7 @@ it.each([false, true])("runs a tenant move with installer egress to the shared p
       expect(await moveFixtures.authorizeMovePod(pod, installer, join(scratch, "grant.json"))).toBe("scoped-token");
       return action(kube);
     };
-    const tenant = new TenantMove(moveFixtures.moveClients(installer, grant, 17, [sites.pool], scratch));
+    const tenant = new TenantMove(moveFixtures.moveClients(installer, grant, 19, [sites.pool], scratch));
     const query = tenant.sql(sites.pool, "moving", "SELECT 1");
     if (survives) await expect(query).rejects.toThrow(/pods.*remain/i);
     else expect(await query).toBe("1");
@@ -593,7 +593,7 @@ it("refuses to broker a sibling credential or endpoint for a move approved only 
   const preflight = vi.spyOn(lab, "preflight").mockResolvedValue(undefined);
   const installer = vi.fn(async () => { throw Error("unexpected API write"); });
   try {
-    const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 17, [sites.pool], scratch);
+    const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 19, [sites.pool], scratch);
     await expect(client("sibling", async () => {}, [sites.pool])).rejects.toThrow(/outside.*approved move/i);
     await expect(client("moving", async () => {}, [sites.mergeFrom])).rejects.toThrow(/outside.*approved move/i);
     expect(installer).not.toHaveBeenCalled();
@@ -603,11 +603,11 @@ it("refuses to broker a sibling credential or endpoint for a move approved only 
   }
 });
 it("renders the shared move Cluster with the admitted catalog and a request label", () => {
-  const cluster = moveFixtures.renderMoveCluster("shared", 17, [sites.pool, sites.sibling], "ignored", false);
+  const cluster = moveFixtures.renderMoveCluster("shared", 19, [sites.pool, sites.sibling], "ignored", false);
   expect(cluster.metadata).toMatchObject({
     name: "shared", namespace: "pg-shared-lab", labels: { "sentbase.io/request": "req-move-shared" },
   });
-  expect(cluster.spec).toMatchObject({ imageCatalogRef: { kind: "ClusterImageCatalog", name: "lab-standard", major: 17 } });
+  expect(cluster.spec).toMatchObject({ imageCatalogRef: { kind: "ClusterImageCatalog", name: "lab-standard", major: 19 } });
   expect(cluster.spec).not.toHaveProperty("imageName");
 });
 it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
@@ -655,7 +655,7 @@ it.each(["conflict", "lost and absent", "lost and owned", "replacement"])(
       return "";
     });
     try {
-      const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 17, [sites.pool], scratch);
+      const client = moveFixtures.moveClients(installer, async (_pod, action) => action(async () => ""), 19, [sites.pool], scratch);
       await expect(client("moving", async () => {}, [sites.pool])).rejects.toThrow(
         outcome === "replacement" ? "UID precondition refused" : "Job create response unavailable",
       );
@@ -717,7 +717,7 @@ it.each([
   "CustomRunner",
 ])("pins both container lists for %s and refuses any image missing from the ledger", async (kind) => {
   const versions = await pins();
-  const known = "ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm";
+  const known = "ghcr.io/cloudnative-pg/postgresql:18-standard-trixie";
   const pod = { containers: [{ image: known }], initContainers: [{ image: known }] };
   const template = { spec: pod };
   const object =
@@ -756,7 +756,7 @@ it("records both catalog kinds and Barman ObjectStore metadata in the audit poli
 });
 it("refuses the entire release when a later document contains an unknown init image", async () => {
   const versions = await pins(),
-    image = "ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm";
+    image = "ghcr.io/cloudnative-pg/postgresql:18-standard-trixie";
   const job = {
     kind: "Job",
     spec: { template: { spec: { containers: [{ image }], initContainers: [{ image }] } } },

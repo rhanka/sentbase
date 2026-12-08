@@ -33,7 +33,10 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
   - `tools/cnpg-lab/versions.json`
   - `tools/cnpg-lab/render.ts`
   - `tools/cnpg-lab/admission.ts`
+  - `tools/cnpg-lab/admission-lab.ts`
+  - `tools/cnpg-lab/footprint-lab.ts`
   - `tools/cnpg-lab/move-fixtures.ts`
+  - `tools/cnpg-lab/move-lab.ts`
   - `tools/cnpg-lab/pitr-lab.ts`
   - `tests/cnpg-lab/**`
   - `packages/sentbase-cloudnative/src/**`
