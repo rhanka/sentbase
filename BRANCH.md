@@ -76,7 +76,7 @@ any finding that no longer applies to the code on `main`.
   - [x] P2-9 — `preflight()` refuses a Node older than 22.15 or no zstd. The Makefile half is refused
         (BR17-EX1 withdrawn unused): see `## Feedback Loop`.
   - [x] P2-2 — receipts mark simulated clocks and lab-only parameters; widen path proven at default slack.
-  - [ ] P2-3 — `archive once` gets an end-to-end CLI proof.
+  - [x] P2-3 — `archive once` gets an end-to-end CLI proof (S13 step 4).
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
 - [ ] **Lot 3 — Restore pre-flight**
