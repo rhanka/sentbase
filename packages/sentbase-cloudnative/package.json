@@ -2,6 +2,7 @@
   "name": "@sentropic/sentbase-cloudnative",
   "version": "0.1.0",
   "private": false,
+  "license": "MIT",
   "type": "module",
   "files": [
     "dist"
