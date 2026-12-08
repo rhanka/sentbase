@@ -4,6 +4,14 @@ import { mkdir, readFile, statfs, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  defaultExecFile,
+  defaultExecFileBytes,
+  defaultSpawn,
+  type ExecFileImpl,
+  type ExecFileImplBytes,
+  type SpawnImpl,
+} from "../../packages/sentbase-recovery/src/exec.js";
 
 /**
  * Disposable recovery lab (design §9). Plain docker driven from the host: there is no runner container and
@@ -111,6 +119,10 @@ export async function images(): Promise<{ postgres: string; versitygw: string }>
  */
 export function guardEnvironment(env: NodeJS.ProcessEnv = process.env): void {
   if (env.KUBECONFIG) throw new Error("Refusing to start the recovery lab: KUBECONFIG is set");
+  // The scenarios' transports inherited the operator's process env, so a remote daemon would receive the
+  // `docker exec` calls while the lab's own management kept using the local one.
+  if (env.DOCKER_HOST) throw new Error("Refusing to start the recovery lab: DOCKER_HOST is set");
+  if (env.DOCKER_CONTEXT) throw new Error("Refusing to start the recovery lab: DOCKER_CONTEXT is set");
   if (env.SENTBASE_RECOVERY_TRANSPORT && env.SENTBASE_RECOVERY_TRANSPORT !== "docker") {
     throw new Error("Refusing to start the recovery lab: the transport is not docker");
   }
@@ -133,11 +145,30 @@ export async function preflight(): Promise<void> {
   guardDisk(await freeBytes(root));
 }
 
-export const childEnv = { PATH: process.env.PATH, HOME: dir };
+/**
+ * The environment every child of the lab runs with: the lab's own `docker()` calls and the scenario
+ * transports alike. It is the same clean `{PATH, HOME}` on purpose, so a scenario child cannot pick a
+ * different docker daemon from the one the lab created its containers on.
+ */
+export const labEnv = { PATH: process.env.PATH, HOME: dir };
+
+/**
+ * Lab-scoped implementations of the three child-process channels the recovery package exposes. Each one
+ * forces `labEnv`, so a scenario transport or an `S3Client` can never inherit `DOCKER_HOST`,
+ * `DOCKER_CONTEXT`, a proxy or a kubeconfig from the operator's shell.
+ */
+export const labExecFile: ExecFileImpl = (file, args, options = {}) =>
+  defaultExecFile(file, args, { ...options, env: labEnv });
+
+export const labExecFileBytes: ExecFileImplBytes = (file, args, options = {}) =>
+  defaultExecFileBytes(file, args, { ...options, env: labEnv });
+
+export const labSpawn: SpawnImpl = (file, args, options = {}) =>
+  defaultSpawn(file, args, { ...options, env: labEnv });
 
 export async function run(binary: string, args: string[], timeoutMs = 600_000, input?: string): Promise<string> {
   const result = await promisify(execFile)(binary, args, {
-    env: childEnv,
+    env: labEnv,
     timeout: timeoutMs,
     maxBuffer: 64 * 1024 * 1024,
     ...(input === undefined ? {} : { input }),
