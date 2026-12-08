@@ -184,3 +184,25 @@ Fixes for `.h2a/REVIEW-L02B6-r2-chatgpt.md`, one commit per finding.
   committed `kubectl` pattern was `\bkubectl\b` and missed `guardKubectlCommand` in
   `packages/sentbase-cloudnative/src/platform/guard.ts`, so it became `\b[kK]ubectl\b`. Negative
   tests: lab-only entry, blocked verdict, lapsed exception, uncovered pattern, absent registry entry.
+- [x] **P0 — expiry reconciliation.** `earliestReliedOnExpiry` validates our own image's expiry on
+  its own, then takes the minimum over every source: our image, the reported earliest, and each
+  exception. A reported earliest that is not that minimum refuses the receipt, and an
+  `exception-received` own image with no expiry is refused even when a later exception is listed.
+  The reviewer's exact case (own image 2027-03-08, reported 2027-03-08, list only 2027-06-01) now
+  yields 2027-03-08 and is refused on that day; a reported June is refused as inconsistent.
+- [x] **P1 — calendar dates.** `isUtcDay` round-trips through `Date`, so `2027-13-99`, `2027-00-00`,
+  `2027-02-30` and `2027-04-31` are refused as an exception expiry, as our own image's expiry, as the
+  reported earliest and as the injected verification day. `2028-02-29` passes.
+- [x] **P1 — checksum provenance.** `CheckedPin` carries the download `url`, and `confirmsPin(text,
+  sha256, url)` confirms a line only when its digest matches *and* the filename it names is the URL's
+  artefact. An ARM64 line no longer confirms the AMD64 pin. `kubectl.sha256` is a filename-less
+  single-digest document: it is honoured only for a URL that denotes the artefact directly, never for
+  an archive other builds of which the publisher also ships. Live run: 2/2 confirmed.
+- [x] **P1 — partial registry verification.** `pinsToCheck` throws on any registry problem, and
+  `runBinaryPins` validates the registry before the first fetch, so one malformed entry plus one valid
+  entry fails the step with no network call. Test asserts the fetcher is never invoked.
+- [x] **P1 — time-dependent test.** The default-day test freezes the clock and covers both sides of
+  the boundary: `2027-03-07` accepted, `2027-03-08` refused, independently of the real date.
+- [x] **P2 — injected clock.** `verifyReceipt` resolves the verification day once and uses it for
+  both the create step and the stored-expiry re-check; it no longer re-reads the real clock after
+  `createReceipt` defaulted the day. Covered by a midnight-crossing test.
