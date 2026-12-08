@@ -205,5 +205,7 @@ than from the machine that generated it.
 - Where the restore runner runs when the private key must reach it (design §12, question 1).
 - Provider-side protection and versioning semantics: lot 0.2, receipt R4.
 - VersityGW versioning or object lock: `unverified`, a lot 0.2 probe on real providers.
-- The value of the RPO in your own environment: it is measured by scenario S4, not asserted (lab S4
-  measured 7.27 s against the 15 min limit).
+- The value of the RPO in your own environment: it is measured by scenario S4, not asserted. The lab
+  figure is 7.27 s against the 15 min limit, measured with lab-only parameters (`archive_timeout = 10`
+  and a 1 s archiver poll, versus the 300 s timeout and 30 s poll this runbook configures), so it sizes
+  nothing on your side; the receipt records them as `archiveTimeoutSeconds` and `pollSeconds`.

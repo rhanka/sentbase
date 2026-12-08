@@ -646,6 +646,9 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
           recoveredVerifyExit: cleanVerify.exitCode,
           widenedRetry: restoreRes.widenedRetry,
           outageSimulatedSlackMs: 0,
+          // The freshness leg reads a clock 20 minutes ahead of the lab's; nothing waits that long.
+          simulatedClock: true,
+          simulatedClockLegs: { staleVerifyPastRpoMinutes: 20 },
           targetOutage,
           markers: { o2, o3 },
         },
@@ -729,6 +732,9 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
           pass: true,
           detail: {
             archiveTimeoutSeconds: 10,
+            // Lab-only values: the runbook configures archive_timeout = 300 and a 30 s archiver poll, so
+            // `measuredRpoSeconds` sizes nothing outside the lab.
+            labParameters: { archiveTimeoutSeconds: 10, pollSeconds: 1, productionArchiveTimeoutSeconds: 300, productionPollSeconds: 30 },
             failureInstant: new Date(failureInstantMs).toISOString(),
             lastHeartbeatRow: maxHb,
             restoredRows: Number(rowCount),
@@ -1306,6 +1312,10 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
           tIdle,
           targetReached: restoreRes.receipt.targetReached,
           endOfWalEvidence: restoreRes.receipt.endOfWalEvidence,
+          // The idle leg does not wait 20 minutes: it calls `verifyTarget` with a future clock and a
+          // heartbeat stamped in that future, so the level is a computed result, not a measured one.
+          simulatedClock: true,
+          simulatedClockLegs: { idleVerifyMinutes: 20, heartbeatAgeMinutes: 1 },
           receipt: restoreRes.receipt,
         },
       };

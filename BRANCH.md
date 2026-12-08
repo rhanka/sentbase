@@ -75,7 +75,7 @@ any finding that no longer applies to the code on `main`.
   - [x] P2-4 — the lab guard refuses `DOCKER_HOST`/`DOCKER_CONTEXT`; scenario children get the lab env.
   - [x] P2-9 — `preflight()` refuses a Node older than 22.15 or no zstd. The Makefile half is refused
         (BR17-EX1 withdrawn unused): see `## Feedback Loop`.
-  - [ ] P2-2 — receipts mark simulated clocks and lab-only parameters; widen path proven at default slack.
+  - [x] P2-2 — receipts mark simulated clocks and lab-only parameters; widen path proven at default slack.
   - [ ] P2-3 — `archive once` gets an end-to-end CLI proof.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
