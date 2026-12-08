@@ -166,7 +166,7 @@ it("refuses incompatible pool members and shared placement without an eligible n
   );
   expect(() =>
     plan(
-      [request(), { ...request(), app: "other", engine: { major: 19, flavor: "standard" } }],
+      [request(), { ...request(), app: "other", engine: { major: 16, flavor: "standard" } }],
       same,
       quota(),
     ),

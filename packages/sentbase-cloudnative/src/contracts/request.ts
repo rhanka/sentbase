@@ -2,8 +2,9 @@ import { cpuMillis, nanosPerMilli, quantityBytes, quantityNanos, quantityPattern
 
 export const placementModes = ["dedicated", "same-tenant-pool", "cross-tenant-pool"] as const;
 export type PlacementMode = (typeof placementModes)[number];
-/** Tenant PostgreSQL operands (Q3, 2026-12-08). */
-export const tenantMajors = [18, 19] as const;
+/** Tenant PostgreSQL operands: PostgreSQL 18 only until the operator admits 19 (owner decision of
+ *  2026-12-08, "18 maintenant, 1.31 dès stable"). */
+export const tenantMajors = [18] as const;
 export type TenantMajor = (typeof tenantMajors)[number];
 /** The operator-only D4 PostGIS operand is pinned at `16-3.4` and no PostGIS image exists for a later
  *  major, so the `postgis` flavor keeps asking major 16 until such an operand is admitted. */

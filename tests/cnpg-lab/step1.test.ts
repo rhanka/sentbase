@@ -68,7 +68,7 @@ it("pins linux/amd64 manifests, release checksums and all expected image familie
           }),
         );
       }
-  for (const major of [18, 19])
+  for (const major of [18])
     expect(p.images).toContainEqual(
       expect.objectContaining({
         repository: "ghcr.io/cloudnative-pg/postgresql",

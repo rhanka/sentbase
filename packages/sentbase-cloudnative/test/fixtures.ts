@@ -11,7 +11,7 @@ export const images = ledger.images as ImagePin[];
 export const catalog = {
   name: "pg-standard",
   flavor: "standard",
-  images: [18, 19].map((major) => ({
+  images: [18].map((major) => ({
     major,
     repository: "ghcr.io/cloudnative-pg/postgresql",
     tag: major + "-standard-trixie",

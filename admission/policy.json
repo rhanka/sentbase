@@ -71,7 +71,7 @@
     {
       "repository": "ghcr.io/cloudnative-pg/postgresql",
       "admittedTagPatterns": [
-        "^(1[89])(?:\\.\\d+)*(?:-\\d+)?-standard-trixie$"
+        "^(18)(?:\\.\\d+)*(?:-\\d+)?-standard-trixie$"
       ],
       "forbiddenTagPatterns": [
         "^\\d+(?:\\.\\d+)*(?:-\\d+)?$",

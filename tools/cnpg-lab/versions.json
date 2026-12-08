@@ -181,12 +181,6 @@
       "admission": "standard-python-free"
     },
     {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "19-standard-trixie",
-      "digest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
-      "admission": "standard-python-free"
-    },
-    {
       "repository": "ghcr.io/cloudnative-pg/postgis",
       "tag": "16-3.4",
       "digest": "sha256:b614fe4561c4447efd066a64ef19b4dc0d89435f4bd5b02c5569417191875006",
