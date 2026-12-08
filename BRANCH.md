@@ -82,5 +82,6 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
   - [x] Review round 2 P1: the snapshot-vote test drives the real peer-RPC listener.
   - [x] Review round 2 P2-a: the snapshot handler hands a stale leader the higher vote.
   - [x] Review round 2 P2-b: the oversized batch test pins a contiguous maximal prefix.
+  - [x] Review round 2 P2-d: append_entries measures the built frame instead of a clone.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.

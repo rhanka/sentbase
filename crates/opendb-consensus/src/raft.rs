@@ -909,14 +909,16 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         _option: RPCOption,
     ) -> Result<AppendResult<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
         let prev_log_id = rpc.prev_log_id;
-        let mut rpc = rpc;
-        // Measure the full batch; if it fits, send it whole.
-        let full_len = encoded_json_len(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
-            rpc.clone(),
-        )))
-        .map_err(|err| self.network_error(err))?;
+        // Build the frame first and measure it; the batch is only truncated (re-boxed) when it
+        // does not fit. The sub-frame hot path therefore moves the request instead of cloning
+        // every entry payload just to measure a copy.
+        let mut request = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
+        let full_len = encoded_json_len(&request).map_err(|err| self.network_error(err))?;
 
-        let (last_log_id, request) = if full_len > MAX_RAFT_RPC_FRAME_LEN {
+        if full_len > MAX_RAFT_RPC_FRAME_LEN {
+            let RootRangeRaftRpcRequest::AppendEntries(rpc) = &mut request else {
+                unreachable!("append_entries builds an AppendEntries frame");
+            };
             if rpc.entries.is_empty() {
                 return Err(self.append_payload_too_large(full_len));
             }
@@ -953,14 +955,12 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                 }
             }
             rpc.entries.truncate(best);
-            let last = rpc.last_log_id();
-            let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
-            (last, req)
-        } else {
-            let last = rpc.last_log_id();
-            let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
-            (last, req)
+        }
+
+        let RootRangeRaftRpcRequest::AppendEntries(rpc) = &request else {
+            unreachable!("append_entries builds an AppendEntries frame");
         };
+        let last_log_id = rpc.last_log_id();
 
         match self.call(request).await? {
             // The frame carries the 0.9 `AppendEntriesResponse` layout; convert it back with the
