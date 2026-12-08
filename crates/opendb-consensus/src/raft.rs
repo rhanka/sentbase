@@ -197,6 +197,13 @@ impl RootRangeRaftHarness {
             ))
         })?;
 
+        self.serve_peer_rpc_with_listener(listener).await
+    }
+
+    async fn serve_peer_rpc_with_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+    ) -> OpenDbResult<()> {
         loop {
             let (stream, _) = listener.accept().await.map_err(|err| {
                 OpenDbError::Storage(format!("accept root range raft RPC connection: {err}"))
@@ -1742,63 +1749,30 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn install_snapshot_surfaces_vote_and_backs_off() {
-        // Spin up a single-node follower, send it a chunked snapshot RPC from a higher-term
-        // leader, and verify the follower's vote moves and the reply backs the sender off.
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let follower_id = 2u64;
-        let follower = RootRangeRaftHarness::new_single_node(follower_id, temp_dir.path())
+    // The follower answers the 0.9 chunked snapshot RPC through its real peer-RPC listener
+    // (`serve_peer_rpc` -> `handle_peer_rpc`), not through a re-implemented handler: the test
+    // connects to the port the harness bound and reads the frame it wrote back.
+    // The listener is bound here so the port is known before the serve loop starts, then handed
+    // to the production serve path unchanged (no close/re-bind window).
+    async fn serve_follower_on_free_port(follower: Arc<RootRangeRaftHarness>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("create follower");
-        let follower = Arc::new(follower);
-        follower.initialize_single_node().await.expect("init");
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let node = Arc::clone(&follower);
+            .expect("bind follower");
+        let addr = listener.local_addr().expect("follower addr");
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            // Read request and handle via harness logic by manually reading.
-            // We replicate the handler path: read frame, call install_full_snapshot, reply.
-            let req: RootRangeRaftRpcRequest = read_json_frame(&mut stream).await.expect("read");
-            match req {
-                RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
-                    let vote = rpc.vote;
-                    let dummy = Snapshot {
-                        meta: SnapshotMeta {
-                            last_log_id: None,
-                            last_membership: StoredMembership::default(),
-                        },
-                        snapshot: (),
-                    };
-                    let _ = node.raft.install_full_snapshot(vote, dummy).await;
-                    let err = openraft::StorageError::write_snapshot(
-                        None,
-                        <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
-                            "root range raft snapshots are disabled in milestone 1",
-                        ),
-                    );
-                    let response = Err(RaftError::Fatal(Fatal::from(err)));
-                    let _ = write_json_frame(
-                        &mut stream,
-                        &RootRangeRaftRpcResponse::InstallSnapshot(response),
-                    )
-                    .await;
-                }
-                _ => panic!("wrong rpc"),
-            }
+            let _ = follower.serve_peer_rpc_with_listener(listener).await;
         });
+        addr
+    }
 
-        // Build a chunked snapshot request with a higher-term vote.
-        let leader_vote = RootRangeVote::new_committed(9, 1);
+    async fn send_snapshot_rpc(addr: SocketAddr, vote: RootRangeVote) -> RootRangeRaftRpcResponse {
         let meta = openraft_legacy::network_v1::SnapshotMeta {
             last_log_id: None,
             last_membership: StoredMembership::default(),
-            snapshot_id: "test-9".to_string(),
+            snapshot_id: format!("test-{vote}"),
         };
         let req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
-            vote: leader_vote,
+            vote,
             meta,
             offset: 0,
             data: b"chunk".to_vec(),
@@ -1807,19 +1781,34 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         write_json_frame(&mut stream, &req).await.expect("write");
-        let resp: RootRangeRaftRpcResponse = read_json_frame(&mut stream).await.expect("read resp");
-        match resp {
-            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_))) => {
-                // Fatal backs off via Unreachable mapping.
-            }
-            other => panic!("expected Fatal backing off, got {other:?}"),
+        read_json_frame(&mut stream).await.expect("read resp")
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_surfaces_vote_and_backs_off() {
+        // A higher-term leader's chunked snapshot RPC reaches the real handler: the follower
+        // adopts the leader vote and refuses the chunk with a Fatal the sender backs off on.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let follower = RootRangeRaftHarness::new_single_node(2, temp_dir.path())
+            .await
+            .expect("create follower");
+        let follower = Arc::new(follower);
+        follower.initialize_single_node().await.expect("init");
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        let leader_vote = RootRangeVote::new_committed(9, 1);
+        let response = send_snapshot_rpc(addr, leader_vote).await;
+
+        match response {
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_))) => {}
+            other => panic!("expected a Fatal refusal, got {other:?}"),
         }
 
-        // The follower's vote should have advanced to at least the leader's term.
+        // The follower's vote advanced to the leader's vote.
         let metrics = follower.raft.metrics().borrow_watched().clone();
-        assert!(
-            metrics.vote.leader_id.term >= 9,
-            "vote should have surfaced: {}",
+        assert_eq!(
+            leader_vote, metrics.vote,
+            "follower should have adopted the leader vote, got {}",
             metrics.vote
         );
 
