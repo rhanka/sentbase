@@ -209,3 +209,6 @@ Fixes for `.h2a/REVIEW-L02B6-r2-chatgpt.md`, one commit per finding.
 
 ## CI fix (PR #63, first run)
 - [x] The image job refused the receipt with "The admission status was computed for another source": `check-admission(-offline)` ran in the toolchain container without `GITHUB_SHA`, so the status carried `sourceSha: null`. `ADMISSION_RUN` passes `GITHUB_SHA` to both admission targets (Makefile, under `BR02-EX1`). Local check: the status now carries the HEAD commit. The `kill-matrix` failure on the same run is the known load flake of the OAuth contract suite (it passed in the parallel run).
+
+## Lab evidence — PostgreSQL 18 on CNPG 1.30.2 (2026-12-08)
+- [x] Local k3d CNPG lab on this branch (separate kubeconfig; default kubeconfig unchanged, 0 leftover container, lab volumes removed): cluster up, operator 1.30.2 install, PITR lab rendered with `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` (major 18), down. PITR `passed: true` (marker A recovered, marker B absent after the target time), key rotation `passed: true` (old key 403 after revoke, no pod restart), S3 isolation (reader PUT/foreign GET/LIST 403). Receipts kept outside the repository (`tmp/dossiers/cnpg-lane/lab-receipts-pg18/`).
