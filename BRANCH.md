@@ -19,10 +19,16 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
 - **Q2 — "A : chiffré côté client (Recommandé)".** Client-side encryption with the tenant key, single
   `sbenc1` container (already implemented in lot 1.0); `SBA1` withdrawn. Recorded, no code change expected.
   Track decision `01M9AP05M3FRDC536XETQNNM1X`.
-- **Q3 — "A : 18 et 19, Debian 13 (Recommandé)".** The tenant operands become exactly
-  `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` and `19-standard-trixie` (18 is the default, 19 is
-  offered); the six 16/17 bookworm/bullseye/trixie operands leave the admitted release set.
-  Track decision `01M9AP05RXGXGT8GJS9D43Q1VZ`.
+- **Q3 — "A : 18 et 19, Debian 13 (Recommandé)".** Superseded on 2026-12-08 by the owner answer
+  "18 maintenant, 1.31 dès stable (Recommandé)": the tenant operands are
+  `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` alone with operator CNPG 1.30.2 (supported 15–18).
+  PostgreSQL 19 `standard-trixie` is withdrawn from the admitted release set until CNPG 1.31.0 is released
+  stable, then the operator is bumped, scanned, lab-proven and 19 is added back. Track decision
+  `01M9AP05RXGXGT8GJS9D43Q1VZ` for Q3; the 2026-12-08 answer narrows it and is recorded verbatim below.
+- **Q4 — "18 maintenant, 1.31 dès stable (Recommandé)" (2026-12-08).** PostgreSQL 18 only. `19-standard-trixie`
+  is removed from the admitted operands, its tag pattern, the catalog/render defaults, the request rule,
+  the tests/fixtures, its evidence file and its line in `EX-20261208-01`. Follow-up:
+  **CNPG 1.31.0 stable: bump operator, rescan, CNPG lab, re-admit 19-standard-trixie.**
 
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
@@ -96,6 +102,11 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
   - [x] Four `EX-*.json` per dossier §4 with the new digests; recompute verdicts.
 - [x] **Lot 5 — Gate wiring and receipt**
   - [x] `check-admission`/`check-admission-offline` in `make check` and CI; receipt field; tests; rule RS.
+- [x] **Lot 7 — Withdraw PostgreSQL 19 `standard-trixie`**
+  - [x] `19-standard-trixie` removed from `tools/cnpg-lab/versions.json`, the policy tag pattern (`18` only),
+    the catalog/render/request defaults, the footprint and move lab fixtures and their tests, its evidence
+    file and its line in `EX-20261208-01` (with the decision verbatim in that file's `notes`).
+  - [x] Verdicts and `REPORT.md` recomputed; follow-up line added above (CNPG 1.31.0 stable).
 - [ ] **Lot 6 — Final validation**
   - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,

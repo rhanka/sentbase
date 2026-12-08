@@ -50,11 +50,11 @@ export function renderCatalog(catalog: CatalogDefinition, ledger: readonly Image
   )
     throw new Error("Expected a named catalog with one image per major");
   const family = catalog.flavor === "postgis" ? "/postgis" : "/postgresql";
-  // Tenant PostgreSQL operands are 18 and 19 (Q3, 2026-12-08) and carry their own major in the tag
-  // (`<major>-standard-trixie`). The PostGIS operand family stays on its single operator pin, whose tag
-  // carries the PostgreSQL major of its base image (`16-3.4` is PostGIS 3.4 on PostgreSQL 16), not the
-  // catalog major a tenant requests.
-  const majors = catalog.flavor === "postgis" ? [16] : [18, 19];
+  // Tenant PostgreSQL operands are 18 only until the operator admits 19 (owner decision of 2026-12-08,
+  // "18 maintenant, 1.31 dès stable") and carry their own major in the tag (`18-standard-trixie`). The
+  // PostGIS operand family stays on its single operator pin, whose tag carries the PostgreSQL major of
+  // its base image (`16-3.4` is PostGIS 3.4 on PostgreSQL 16), not the catalog major a tenant requests.
+  const majors = catalog.flavor === "postgis" ? [16] : [18];
   const images = catalog.images.map(({ major, repository, tag }) => {
     const tagMatchesMajor = catalog.flavor === "postgis" || tag.startsWith(major + "-");
     if (!majors.includes(major) || !repository.endsWith(family) || !tagMatchesMajor)

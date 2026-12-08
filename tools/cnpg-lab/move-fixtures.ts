@@ -155,7 +155,7 @@ function matchesManifest(expected: unknown, observed: unknown): boolean {
   return expected === observed;
 }
 
-export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 19,
+export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 18,
   approvedEndpoints: readonly Endpoint[], artifactDirectory = dir): WithClient {
   const move = structuredClone(approvedEndpoints);
   return async (role, action, endpoints) => {
@@ -170,7 +170,7 @@ export function moveClients(installer: Kube, grant: MovePodAccess, major: 16 | 1
     const image =
       major === 16
         ? imageRef(p, "docker.io/library/postgres", "16-alpine")
-        : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "19-standard-trixie");
+        : imageRef(p, "ghcr.io/cloudnative-pg/postgresql", "18-standard-trixie");
     const name = "move-client-" + randomUUID(),
       path = join(artifactDirectory, name + ".json");
     const sqlPeers = [...approved.values()];
@@ -450,8 +450,8 @@ export function fixtures(args: string[]) {
   async function cluster(name: string, major: number, endpoints: Endpoint[], spatial = false) {
     const targetNamespace = name === "shared" ? sharedNamespace : namespace;
     await verifyNode();
-    // The PG17 move rehearsal uses the disposable worker's /run tmpfs.
-    const path = (major === 19 ? "/run/cnpg-lab/" : "/var/lib/cnpg-lab/") + name;
+    // The PG18 move rehearsal uses the disposable worker's /run tmpfs.
+    const path = (major === 18 ? "/run/cnpg-lab/" : "/var/lib/cnpg-lab/") + name;
     await run("docker", ["exec", node, "mkdir", "-p", path]);
     await run("docker", ["exec", node, "chown", "26:26", path]);
     await apply({
@@ -480,7 +480,7 @@ export function fixtures(args: string[]) {
       "ghcr.io/cloudnative-pg/" + (spatial ? "postgis" : "postgresql"),
       spatial ? "16-3.4" : major + "-standard-trixie",
     );
-    const cachedOnly = major === 19 && name !== "shared";
+    const cachedOnly = major === 18 && name !== "shared";
     if (cachedOnly) {
       const manager = p.images.find((i) => i.repository === "ghcr.io/cloudnative-pg/cloudnative-pg")!;
       const operand = p.images.find((i) => image.endsWith("@" + i.digest))!;

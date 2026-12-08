@@ -24,7 +24,7 @@ function definition(flavor: "standard" | "postgis"): CatalogDefinition {
     images:
       flavor === "postgis"
         ? [{ major: 16, repository: "ghcr.io/cloudnative-pg/postgis", tag: "16-3.4" }]
-        : [18, 19].map((major) => ({
+        : [18].map((major) => ({
             major,
             repository: "ghcr.io/cloudnative-pg/postgresql",
             tag: major + "-standard-trixie",

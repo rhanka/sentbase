@@ -264,7 +264,7 @@ export function renderFootprintClusters(versions: Pins) {
       spec: {
         instances: 1,
         enableSuperuserAccess: false,
-        imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 19 },
+        imageCatalogRef: { apiGroup: group, kind: "ClusterImageCatalog", name: catalogName, major: 16 },
         storage: { storageClass: "lab-local", size: "1Gi" },
         resources: { requests: { cpu: "50m", memory: "128Mi" }, limits: { cpu: "500m", memory: "512Mi" } },
       },

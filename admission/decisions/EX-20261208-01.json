@@ -19,15 +19,22 @@
       "ref": "ghcr.io/cloudnative-pg/postgresql:18-standard-trixie",
       "digest": "sha256:8c80ef72406b75b47fcf873b41e2963bb089f3dc5ff691d54f432d2e513fe2ad",
       "reasonsSha256": "0f09e5cbde7f801aa881afbe951d49fd5ee483632aa4d237bba33eb650974321"
-    },
-    {
-      "ref": "ghcr.io/cloudnative-pg/postgresql:19-standard-trixie",
-      "digest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
-      "reasonsSha256": "7ff3aaf497c151ece5a28d6aada5f25ef9093d4880f3e3426ee9fb0e1d8ff640"
     }
   ],
   "covers": ["closure-unverified", "copyleft", "licence-not-allowed", "licence-unknown"],
   "restrictScope": null,
   "expires": "2027-03-08",
-  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV"
+  "trackEvent": "01M9AP01X5BPBN69GM5RZSCBEV",
+  "notes": {
+    "withdrawn": [
+      {
+        "ref": "ghcr.io/cloudnative-pg/postgresql:19-standard-trixie",
+        "digest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
+        "day": "2026-12-08",
+        "reason": "PostgreSQL 19 is withdrawn until CNPG 1.31.0 is released stable; the operator pinned here is 1.30.2 (supported 15-18).",
+        "decision": "18 maintenant, 1.31 dès stable (Recommandé)",
+        "followUp": "CNPG 1.31.0 stable: bump operator, rescan, CNPG lab, re-admit 19-standard-trixie"
+      }
+    ]
+  }
 }

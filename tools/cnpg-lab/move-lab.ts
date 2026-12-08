@@ -160,7 +160,7 @@ export async function runMoveLab(argv: string[]) {
     throw Error("Expected tenant-phase <operation> <scenario> with explicit lab target");
   const f = fixtures(args);
   await f.kube("delete", "rolebinding", "cnpg-lab-move-tenant", "--ignore-not-found");
-  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(selected ?? "") ? 16 : 19;
+  const major = ["alpine", "gis", "setup-alpine", "setup-gis", "gis-retry"].includes(selected ?? "") ? 16 : 18;
   const grant = grantMovePod(args, f.kube);
   const t = new TenantMove(moveClients(f.kube, grant, major, scenarioName ? moveScenarios[scenarioName] : []));
   const siblingTenant = new TenantMove(moveClients(f.kube, grant, major, [s.sibling]));
@@ -289,10 +289,10 @@ export async function runMoveLab(argv: string[]) {
         }, [e]);
     if (drained !== (held ? 0 : 1)) throw Error("Unexpected held writer count");
     const start = await footprint();
-    const pulseBefore = major === 19 ? await sibling() : null;
+    const pulseBefore = major === 18 ? await sibling() : null;
     console.log("Dump", id);
     await t.withDump(e, to, async (archive) => {
-      const pulseAfter = major === 19 ? await sibling() : null;
+      const pulseAfter = major === 18 ? await sibling() : null;
       if (pulseBefore && pulseAfter) {
         const [a, pid] = pulseBefore.split("|"),
           [b, first, last] = pulseAfter.split("|");
@@ -359,10 +359,10 @@ export async function runMoveLab(argv: string[]) {
       await f.releaseLegacy();
       break;
     case "setup-pool":
-      await f.cluster("shared", 17, [s.pool, s.sibling]);
+      await f.cluster("shared", 18, [s.pool, s.sibling]);
       await f.database(s.pool);
       await f.database(s.sibling);
-      await f.cluster("single", 17, [s.single]);
+      await f.cluster("single", 18, [s.single]);
       await f.database(s.single);
       await f.database(s.partial);
       await f.hba(
@@ -448,7 +448,7 @@ export async function runMoveLab(argv: string[]) {
       console.log("Rollback marker 1, retained slot 0");
       break;
     case "merge":
-      await f.cluster("merge-source", 17, [s.mergeFrom]);
+      await f.cluster("merge-source", 18, [s.mergeFrom]);
       await f.database(s.mergeFrom);
       await f.addMergeRoles(s.mergeTo);
       await f.database(s.mergeTo);
