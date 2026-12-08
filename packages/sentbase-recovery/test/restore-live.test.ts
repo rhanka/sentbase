@@ -996,6 +996,11 @@ describe("live restore end-to-end", () => {
     });
     expect(res.exitCode).toBe(3);
     expect(res.error).toContain("000000010000000000000003");
+    // P2-1: the refusal names the segment and its upload time, and never an instant it cannot prove.
+    expect(res.error).toMatch(/last contiguous segment 000000010000000000000002 was uploaded at /);
+    expect(res.error).toContain("upload-time upper bound");
+    expect(res.lastContiguousSegment).toBe("000000010000000000000002");
+    expect(res.lastContiguousSegmentUploadedAt).toMatch(/^2026-12-07T/);
     expect(h.pgCtlStarts).toBe(0);
   });
 });

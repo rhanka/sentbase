@@ -354,7 +354,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
               },
             ],
             lastContiguousSegment: null,
-            lastRestorableInstant: null,
+            lastContiguousSegmentUploadedAt: null,
             newestBase: null,
           });
           continue;
@@ -711,8 +711,12 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       {
         verdict: "fail",
         error: result.error ?? "restore failed",
-        ...(result.lastRestorableInstant !== undefined
-          ? { lastRestorableInstant: result.lastRestorableInstant }
+        ...(result.lastBaseStopTime !== undefined ? { lastBaseStopTime: result.lastBaseStopTime } : {}),
+        ...(result.lastContiguousSegment !== undefined
+          ? { lastContiguousSegment: result.lastContiguousSegment }
+          : {}),
+        ...(result.lastContiguousSegmentUploadedAt !== undefined
+          ? { lastContiguousSegmentUploadedAt: result.lastContiguousSegmentUploadedAt }
           : {}),
         ...(result.diskPreflight ? { diskPreflight: result.diskPreflight } : {}),
         ...(result.logTail ? { logTail: result.logTail } : {}),

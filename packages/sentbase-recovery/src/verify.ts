@@ -206,7 +206,8 @@ export interface TargetReport {
   level: VerifyLevel;
   findings: Finding[];
   lastContiguousSegment: string | null;
-  lastRestorableInstant: string | null;
+  /** Upload time of `lastContiguousSegment`: an upper bound, never the instant of a replayed commit. */
+  lastContiguousSegmentUploadedAt: string | null;
   newestBase: { backupId: string; ageMinutes: number } | null;
 }
 
@@ -599,7 +600,7 @@ export function verifyTarget(input: {
     level,
     findings: input.target.required ? findings : findings.map((f) => ({ ...f, level: cap(f.level) })),
     lastContiguousSegment: lastContiguousSeg,
-    lastRestorableInstant: lastInstant,
+    lastContiguousSegmentUploadedAt: lastInstant,
     newestBase:
       newest && newestAge !== null
         ? { backupId: newest.base.backupId, ageMinutes: Math.round(newestAge) }

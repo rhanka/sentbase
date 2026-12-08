@@ -66,7 +66,7 @@ any finding that no longer applies to the code on `main`.
   - [x] P2-10 — assumption register: drop the duplicated U6–U8 rows and reword U5 to match the code.
   - [x] P2-5 — fence: `verifyFence` rejects a nested object, mirroring `restore` and `verify`.
   - [x] P2-8 — `s3.ts` stale `--raw` comment, prefix-listing and glob unit tests, region remainder row.
-  - [ ] P2-1 — `lastRestorableInstant` reports an upload-time upper bound, not a restorable instant.
+  - [x] P2-1 — the gap refusal reports the last contiguous segment and its upload time as an upper bound.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 
 - [ ] **Lot 2 — Lab isolation, toolchain and receipt disclosure**

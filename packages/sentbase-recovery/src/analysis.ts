@@ -193,7 +193,13 @@ export function formatMissingRanges(
   return ranges.join(", ");
 }
 
-export function lastRestorableInstant(
+/**
+ * The last contiguous segment's name, or null when the chain has no contiguous prefix. It is deliberately
+ * named after the segment: the segment's object timestamp is an upload time, and only the archiver knows
+ * when that upload happened, so no keyless reader can turn this into the instant of the last replayable
+ * commit.
+ */
+export function lastContiguousSegmentName(
   result: ContiguityResult,
   timeline: number,
   walSegmentSize: number,

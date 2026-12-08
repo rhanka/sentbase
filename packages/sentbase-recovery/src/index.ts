@@ -52,7 +52,7 @@ export {
   formatLsn,
   isExactSegment,
   contiguity,
-  lastRestorableInstant,
+  lastContiguousSegmentName,
   type ContiguityResult,
   type ParsedSegment,
   type SpoolKind,
