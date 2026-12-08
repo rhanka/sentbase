@@ -170,3 +170,17 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
         `make check-admission-offline`, `make check-admission`, `make test-admission`.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## Review round 2
+
+Fixes for `.h2a/REVIEW-L02B6-r2-chatgpt.md`, one commit per finding.
+
+- [x] **P0 — RS scope bypass.** A binary the release surface names must resolve to an eligible
+  (`release`) subject whose verdict is admitted; a registry pin alone no longer clears it. Every
+  registry entry is resolved to the artifact row of its own pin's sha256, and the row's scope and
+  verdict win over the registry's claim. `ruleReasons` reports `referenced-unadmitted:<id>:<scope>`
+  (lab-only), `:blocked`, `:exception-received` (expired or undecided) and `:reference-pattern`
+  (a mention its own patterns do not cover). The patterns are now evaluated, not copied: the
+  committed `kubectl` pattern was `\bkubectl\b` and missed `guardKubectlCommand` in
+  `packages/sentbase-cloudnative/src/platform/guard.ts`, so it became `\b[kK]ubectl\b`. Negative
+  tests: lab-only entry, blocked verdict, lapsed exception, uncovered pattern, absent registry entry.
