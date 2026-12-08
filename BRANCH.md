@@ -130,7 +130,9 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     carries `exceptions[]` (every decision covering an admitted gated row, with the subjects it
     keeps admissible) and a top-level `earliestExpiry` = the earliest across all of them, so the
     receipt is bound to a shipped dependency's lapse, not only to our own image. A status whose
-    `earliestExpiry` is later than its own exception list is refused.
+    `earliestExpiry` is later than its own exception list is refused. A manual CLI round-trip showed
+    the status writer emitting bare hex where the receipt requires `sha256:<hex>`: the writer now
+    writes the prefixed form, and a receipt test pins that requirement.
   - [x] **P0.4 — the PostGIS operand is operator-only on the tenant path.** `contracts/request.ts`
     no longer advertises the `postgis` flavor or its major: the schema enum is `[18]` and enum
     `flavor` is `["standard"]`, and the validator states the operator-only reason (EX-20261208-03).
