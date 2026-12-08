@@ -7,7 +7,7 @@ describe("DatabaseRequest v1", () => {
   it("accepts the study request with an explicit backup operator", () => {
     const value = {
       ...request(),
-      engine: { major: 16, flavor: "postgis", extensions: ["postgis"] },
+      engine: { major: 18, flavor: "standard" },
       backup: { ...request().backup, pitrDays: 7 },
       migration: { from: "legacy/geo", method: "dump-restore" },
     };
@@ -88,26 +88,28 @@ describe("DatabaseRequest v1", () => {
     expect(result.diagnostics.length).toBeGreaterThan(0);
     expect(JSON.stringify(result.diagnostics)).not.toContain("CREDENTIAL_CANARY");
   });
-  it("ties the engine major to the operand family: 18 alone for standard, 16 for postgis", () => {
+  it("ties the engine major to the operand family: 18 alone for standard, and no tenant PostGIS", () => {
     const standard = (major: number) => ({ ...request(), engine: { major, flavor: "standard" } });
     expect(validate(standard(18)).ok).toBe(true);
-    expect(validate(standard(19))).toMatchObject({
-      ok: false,
-      diagnostics: [{ path: "$.engine.major" }],
-    });
-    expect(validate(standard(16))).toMatchObject({
-      ok: false,
-      diagnostics: [{ path: "$.engine.major" }],
-    });
+    for (const major of [16, 17, 19]) {
+      expect(validate(standard(major))).toMatchObject({
+        ok: false,
+        diagnostics: [{ path: "$.engine.major" }],
+      });
+    }
+    // The PostGIS operand is operator-only (EX-20261208-03): a tenant request never reaches it,
+    // whatever major it names and even when it only asks for the extension. The contract itself
+    // stops advertising the flavor and its major, and the validator states the operator-only reason.
     const postgis = (major: number) => ({
       ...request(),
       engine: { major, flavor: "postgis", extensions: ["postgis"] },
     });
-    expect(validate(postgis(16)).ok).toBe(true);
-    expect(validate(postgis(18))).toMatchObject({
-      ok: false,
-      diagnostics: [{ path: "$.engine.major" }],
-    });
+    for (const major of [16, 18, 19]) {
+      const result = validate(postgis(major));
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result.diagnostics)).toMatch(/operator-only|allowed string/);
+    }
+    expect(() => validate({ ...request(), engine: { major: 16, flavor: "standard" } })).not.toThrow();
   });
   it("reports all missing nested fields together", () => {
     const value = { ...request(), backup: {}, engine: {}, size: {} };

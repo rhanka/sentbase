@@ -32,7 +32,8 @@ function definition(flavor: "standard" | "postgis"): CatalogDefinition {
   };
 }
 export function catalog(p: Pins, flavor: "standard" | "postgis" = "standard") {
-  return renderCatalog(definition(flavor), p.images);
+  // The lab is the operator surface: it renders both families, including operator-only PostGIS.
+  return renderCatalog(definition(flavor), p.images, "operator");
 }
 export function admission(p: Pins, stage: "warn" | "deny", operatorProbe?: string) {
   if (stage !== "warn" && stage !== "deny") throw new Error("Expected warn or deny");
