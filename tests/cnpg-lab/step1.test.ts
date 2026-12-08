@@ -59,7 +59,7 @@ it("pins linux/amd64 manifests, release checksums and all expected image familie
   const p = await pins();
   expect(p.images.every((i) => digestRE.test(i.digest))).toBe(true);
   for (const major of [16, 17])
-    for (const variant of ["minimal", "standard", "system"])
+    for (const variant of ["minimal", "system"])
       for (const os of ["bullseye", "bookworm", "trixie"]) {
         expect(p.images).toContainEqual(
           expect.objectContaining({
@@ -68,6 +68,14 @@ it("pins linux/amd64 manifests, release checksums and all expected image familie
           }),
         );
       }
+  for (const major of [18, 19])
+    expect(p.images).toContainEqual(
+      expect.objectContaining({
+        repository: "ghcr.io/cloudnative-pg/postgresql",
+        tag: [major, "standard", "trixie"].join("-"),
+        admission: "standard-python-free",
+      }),
+    );
   for (const repository of [
     "docker.io/library/postgres",
     "docker.io/postgis/postgis",

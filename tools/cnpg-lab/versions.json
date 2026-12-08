@@ -104,24 +104,6 @@
     },
     {
       "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "16-standard-bookworm",
-      "digest": "sha256:4577273813bbdf95469abe27c31e4894af506e22b0e4e2dc49f85afe42b9749e",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "16-standard-bullseye",
-      "digest": "sha256:3795cc409ad775ad0ebe4b6068ab118faf6e84578414d0d38ec1c1a1d7d61db5",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "16-standard-trixie",
-      "digest": "sha256:29d173bc84f5522171f6254b41b8c11d33e218ac073daec7c0d93694b01bbb02",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
       "tag": "16-system-bookworm",
       "digest": "sha256:92e19e497f74cb3930937a4bb760e1a6e3a5616775ce273159801b21f6d6ceef",
       "admission": "not-admitted"
@@ -176,24 +158,6 @@
     },
     {
       "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "17-standard-bookworm",
-      "digest": "sha256:20a12401a13f3a5089e28e686989c074a614b912f9d1df1fe771aa39fc82b353",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "17-standard-bullseye",
-      "digest": "sha256:f0f3084531db85bbd7ce750412221c40f432f806321d877f4384773a91c8ec73",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
-      "tag": "17-standard-trixie",
-      "digest": "sha256:484fc36d3aa7f0d689217d93cf38110669b5de5f52721e8c39610bb94da1a190",
-      "admission": "standard-python-free"
-    },
-    {
-      "repository": "ghcr.io/cloudnative-pg/postgresql",
       "tag": "17-system-bookworm",
       "digest": "sha256:dea5493a17675793990835d2c6875ff52b5413f0e4187f9e8cb6c15f34eb1f7e",
       "admission": "not-admitted"
@@ -209,6 +173,18 @@
       "tag": "17-system-trixie",
       "digest": "sha256:aeef35bdd142a683fa6c81216b2721ecde4e836a0f77a23f7d61d5cf305d6312",
       "admission": "not-admitted"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "18-standard-trixie",
+      "digest": "sha256:8c80ef72406b75b47fcf873b41e2963bb089f3dc5ff691d54f432d2e513fe2ad",
+      "admission": "standard-python-free"
+    },
+    {
+      "repository": "ghcr.io/cloudnative-pg/postgresql",
+      "tag": "19-standard-trixie",
+      "digest": "sha256:daf8932678238b397d9bd464d992beca215988b965b4e92b933df5fcc7248481",
+      "admission": "standard-python-free"
     },
     {
       "repository": "ghcr.io/cloudnative-pg/postgis",

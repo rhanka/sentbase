@@ -32,7 +32,7 @@ it.each(placementModes)(
       metadata: { namespace: p.namespacePolicy.namespace, name },
       spec: {
         enableSuperuserAccess: false,
-        imageCatalogRef: { name: "pg-standard", kind: "ClusterImageCatalog", major: 16 },
+        imageCatalogRef: { name: "pg-standard", kind: "ClusterImageCatalog", major: 18 },
       },
     });
     expect(cluster.spec).not.toHaveProperty("imageName");
@@ -166,7 +166,7 @@ it("refuses incompatible pool members and shared placement without an eligible n
   );
   expect(() =>
     plan(
-      [request(), { ...request(), app: "other", engine: { major: 17, flavor: "standard" } }],
+      [request(), { ...request(), app: "other", engine: { major: 19, flavor: "standard" } }],
       same,
       quota(),
     ),

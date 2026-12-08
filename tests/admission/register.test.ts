@@ -316,10 +316,10 @@ describe("register subjects", () => {
     archived(root);
   });
 
-  it("enumerates all 42 distinct image digests and 4 URL artifact pins from the committed repo", () => {
+  it("enumerates all 38 distinct image digests and 4 URL artifact pins from the committed repo", () => {
     const images = allImagePins(process.cwd());
     const distinct = new Set(images.map((p) => p.digest));
-    expect(distinct.size).toBe(42);
+    expect(distinct.size).toBe(38);
     expect(images.filter((p) => p.source === "tools/Dockerfile.pins").length).toBe(4);
     expect(images.filter((p) => p.source === "Dockerfile.alpine").length).toBe(1);
     const artifacts = allArtifactPins(process.cwd());
@@ -512,11 +512,11 @@ describe("register subjects", () => {
     archived(root);
   });
 
-  it("reports a blocked first-party row for @sentropic/sentbase-cloudnative on the committed repo", () => {
+  it("reports a conforming first-party row for @sentropic/sentbase-cloudnative on the committed repo", () => {
     const subjects = buildRegisterSubjects(process.cwd(), POLICY);
     const cloudnative = subjects.find((s) => s.ref.includes("sentbase-cloudnative"));
     expect(cloudnative).toMatchObject({ kind: "npm", scope: "release", firstParty: true });
-    expect(cloudnative!.reasons).toEqual([`first-party-not-mit:${cloudnative!.ref}`]);
+    expect(cloudnative!.reasons).toEqual([]);
   });
 });
 

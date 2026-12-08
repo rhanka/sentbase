@@ -21,7 +21,7 @@ function eligible(ledger: readonly ImagePin[], pin: ImagePin, scope: "platform" 
 }
 function standardFamily(pin: ImagePin) {
   return !pin.repository.endsWith("/postgresql") ||
-    (pin.admission === "standard-python-free" && /^(16|17)-standard-/.test(pin.tag));
+    (pin.admission === "standard-python-free" && /^(18|19)-standard-/.test(pin.tag));
 }
 export function approvedJobDigests(ledger: readonly ImagePin[], scope: "platform" | "lab", actor: "tenant" | "operator" = "tenant") {
   return [...new Set(ledger.filter(pin => eligible(ledger, pin, scope) && standardFamily(pin) &&
@@ -50,8 +50,14 @@ export function renderCatalog(catalog: CatalogDefinition, ledger: readonly Image
   )
     throw new Error("Expected a named catalog with one image per major");
   const family = catalog.flavor === "postgis" ? "/postgis" : "/postgresql";
+  // Tenant PostgreSQL operands are 18 and 19 (Q3, 2026-12-08) and carry their own major in the tag
+  // (`<major>-standard-trixie`). The PostGIS operand family stays on its single operator pin, whose tag
+  // carries the PostgreSQL major of its base image (`16-3.4` is PostGIS 3.4 on PostgreSQL 16), not the
+  // catalog major a tenant requests.
+  const majors = catalog.flavor === "postgis" ? [16] : [18, 19];
   const images = catalog.images.map(({ major, repository, tag }) => {
-    if (![16, 17].includes(major) || !repository.endsWith(family) || !tag.startsWith(major + "-"))
+    const tagMatchesMajor = catalog.flavor === "postgis" || tag.startsWith(major + "-");
+    if (!majors.includes(major) || !repository.endsWith(family) || !tagMatchesMajor)
       throw new Error("Catalog image family or major mismatch");
     return { major, image: admittedImage(ledger, repository, tag) };
   });

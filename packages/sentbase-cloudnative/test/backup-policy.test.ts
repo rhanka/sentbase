@@ -191,7 +191,7 @@ it.each([
 it.each(["jobs", "cronjobs"])("checks every container and init container in %s and keeps Python D4 images operator-only", (resource) => {
   const jobs = spec("job-images");
   const rule = jobs.validations.find((v) => v.message.startsWith("Every container"))!;
-  const pin = images.find(i => i.repository === "ghcr.io/cloudnative-pg/postgresql" && i.tag === "16-standard-bookworm")!;
+  const pin = images.find(i => i.repository === "ghcr.io/cloudnative-pg/postgresql" && i.tag === "18-standard-trixie")!;
   const d4Pin = images.find(i => i.admission === "d4-admitted-python")!;
   const labPin = images.find(i => i.repository === "docker.io/library/postgres")!;
   const pinned = { image: pin.repository + "@" + pin.digest };

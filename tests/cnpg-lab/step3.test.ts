@@ -5,7 +5,7 @@ import { imageRef, render } from "../../tools/cnpg-lab/render.js";
 
 it("refuses a withdrawn digest for both the plain cluster and catalog", async () => {
   const p = await pins();
-  p.images.find((i) => i.tag === "16-standard-bookworm")!.admission = "not-admitted";
+  p.images.find((i) => i.tag === "18-standard-trixie")!.admission = "not-admitted";
   expect(() => render(p, "dedicated", "10.43.0.1", "172.22.0.2")).toThrow(/not admitted/);
   expect(() => catalog(p)).toThrow(/not admitted/);
 });

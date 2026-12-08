@@ -11,10 +11,10 @@ export const images = ledger.images as ImagePin[];
 export const catalog = {
   name: "pg-standard",
   flavor: "standard",
-  images: [16, 17].map((major) => ({
+  images: [18, 19].map((major) => ({
     major,
     repository: "ghcr.io/cloudnative-pg/postgresql",
-    tag: major + "-standard-bookworm",
+    tag: major + "-standard-trixie",
   })),
   resourceVersion: "15",
 } as const;
@@ -25,7 +25,7 @@ export function request(): DatabaseRequestV1 {
     environment: "preprod",
     app: "geo-api",
     name: "geo",
-    engine: { major: 16, flavor: "standard", extensions: [] },
+    engine: { major: 18, flavor: "standard", extensions: [] },
     databaseParameters: { search_path: "public" },
     size: { storage: "8Gi", cpuRequest: "100m", memoryRequest: "512Mi", memoryLimit: "1Gi" },
     access: [{ namespace: "geo-preprod", podSelector: { "app.kubernetes.io/name": "geo-api" }, role: "app" }],

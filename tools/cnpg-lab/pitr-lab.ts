@@ -269,7 +269,7 @@ export function renderPitrManifests(
       environment: "preprod",
       app: "app",
       name: "app",
-      engine: { major: 16, flavor: "standard", extensions: [] },
+      engine: { major: 18, flavor: "standard", extensions: [] },
       placement: "dedicated",
       size: { storage: "1Gi", cpuRequest: "100m", memoryRequest: "256Mi", memoryLimit: "512Mi" },
       access: [{ namespace: "lab-dedicated", podSelector: { app: "lab-client" }, role: "app" }],
@@ -287,7 +287,7 @@ export function renderPitrManifests(
       catalog: {
         name: catalogName,
         flavor: "standard",
-        images: [{ major: 16, repository: "ghcr.io/cloudnative-pg/postgresql", tag: "16-standard-bookworm" }],
+        images: [{ major: 18, repository: "ghcr.io/cloudnative-pg/postgresql", tag: "18-standard-trixie" }],
       },
       images: versions.images,
     },
@@ -305,7 +305,7 @@ export function renderPitrManifests(
     spec: {
       instances: 1,
       enableSuperuserAccess: false,
-      imageCatalogRef: { apiGroup: "postgresql.cnpg.io", kind: "ClusterImageCatalog", name: catalogName, major: 16 },
+      imageCatalogRef: { apiGroup: "postgresql.cnpg.io", kind: "ClusterImageCatalog", name: catalogName, major: 18 },
       storage: { storageClass: "lab-local", size: "1Gi" },
       resources: { requests: { cpu: "100m", memory: "256Mi" }, limits: { cpu: "100m", memory: "512Mi" } },
       backup: { retentionPolicy: "7d" },
