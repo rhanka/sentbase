@@ -63,7 +63,7 @@ any finding that no longer applies to the code on `main`.
   - [ ] Re-check every P2 finding against `main`; record the verdict per finding.
 
 - [ ] **Lot 1 — Documentation and fail-closed primitives (no live behaviour change)**
-  - [ ] P2-10 — assumption register: drop the duplicated U6–U8 rows and reword U5 to match the code.
+  - [x] P2-10 — assumption register: drop the duplicated U6–U8 rows and reword U5 to match the code.
   - [ ] P2-5 — fence: `verifyFence` rejects a nested object, mirroring `restore` and `verify`.
   - [ ] P2-8 — `s3.ts` stale `--raw` comment, prefix-listing and glob unit tests, region remainder row.
   - [ ] P2-1 — `lastRestorableInstant` reports an upload-time upper bound, not a restorable instant.
