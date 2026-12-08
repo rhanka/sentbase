@@ -79,7 +79,9 @@ formats, same log/snapshot/vote semantics, same public API of the crate.
 - [ ] **Lot 6 — Final validation**
   - [x] `make lint`, `make test`, `make cargo-audit`, `make check-no-python`, `make scope-check`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [x] Review round 2 P1: the snapshot-vote test drives the real peer-RPC listener.
+  - [x] Review round 2 P1: the snapshot-vote test drives the real peer-RPC listener and fails
+    when the handler fix is reverted.
+  - [x] Review round 2 P2-c: the 0.9 golden raft state is dumped by openraft 0.9 itself.
   - [x] Review round 2 P2-a: the snapshot handler hands a stale leader the higher vote.
   - [x] Review round 2 P2-b: the oversized batch test pins a contiguous maximal prefix.
   - [x] Review round 2 P2-d: append_entries measures the built frame instead of a clone.
