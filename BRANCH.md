@@ -80,4 +80,5 @@ port and no longer ships the JavaScript compiler API (`ts.createSourceFile`, `ts
   - [x] `make check-ts`, `make vitest MAXWORKERS=2`, `make lint`, `make npm-audit`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,
         `make test-oauth-contract`, `make pack-oauth-contract`.
+  - [x] Cross review (muse-ember-1.0, builder deepseek-4.1-flash): APPROVE with 3 P2 (template interpolations not scanned, single-quoted specifiers, non-quantity CEL comparisons), all fixed with tests in the review-fix commit. Conductor re-ran `make check-ts`, `make vitest MAXWORKERS=2` (1301 tests), `make lint`, `make test-oauth-contract` (24/24; two race tests fail only under host load above 20, they also pass on main at normal load).
   - [ ] Builder report out of tree; PR body = this `BRANCH.md`; owner sign-off; remove `BRANCH.md` before merge.
