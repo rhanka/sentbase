@@ -136,6 +136,18 @@ describe("rule RS digests", () => {
     const allowedUpper = ruleReasons(new Map([["Dockerfile.alpine", `FROM x@sha256:${"C".repeat(64)}`]]), context);
     expect(allowedUpper).toEqual([]);
   });
+
+  it("refuses to evaluate at all when the evaluation day is omitted", () => {
+    // The day decides whether an `exception-received` binding is still live, so a missing one used to
+    // mean day 0 and every lapsed exception read as live. It is now required in the type and at
+    // runtime: a caller that never resolved the day gets a refusal, not an admission
+    // (review round 3, P1).
+    const { nowDay: _omitted, ...withoutDay } = context;
+    expect(() => ruleReasons(new Map([["Dockerfile.alpine", "FROM x"]]), withoutDay as never)).toThrow(/evaluation day/);
+    expect(() => ruleReasons(new Map([["Dockerfile.alpine", "FROM x"]]), { ...context, nowDay: undefined } as never)).toThrow(
+      /evaluation day/,
+    );
+  });
 });
 
 describe("decision validation", () => {
