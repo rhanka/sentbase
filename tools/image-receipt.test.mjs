@@ -203,6 +203,23 @@ test('should refuse a status that understates the earliest expiry of its excepti
     earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
 });
 
+test('should refuse a status whose exception list has no headline expiry', () => {
+  // The headline is the only place the status states what a reader can rely on: a non-empty list with
+  // no headline leaves the receipt to derive an expiry the status never published, so it is refused.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'conforming', earliestExpiry: null },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: undefined }, DAY('2026-12-08')), /headline/);
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'conforming', earliestExpiry: null },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: null }, DAY('2026-12-08')), /headline/);
+  // An empty list with no headline is a conforming status: there is nothing to bound.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'conforming', earliestExpiry: null }, exceptions: [], earliestExpiry: null },
+  DAY('2026-12-08')));
+});
+
 // A second cross review found the day check was a shape check only: `2027-13-99` matched the
 // pattern, and an injected verification day of `2027-00-00` compared as later than every expiry,
 // which skipped the refusal. Every day — an exception expiry, our own image expiry, the reported

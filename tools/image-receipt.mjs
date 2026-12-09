@@ -72,6 +72,12 @@ function earliestReliedOnExpiry(admission) {
   if (reported !== null && (typeof reported !== 'string' || !isUtcDay(reported))) {
     throw Error('The admission status carries a malformed expiry');
   }
+  // A status that names exceptions publishes their earliest as its own headline: without one, the
+  // receipt would derive an expiry the status never stated, and every later comparison would bound
+  // the release to a day its reader cannot find in it (review round 3, P1).
+  if (exceptions.length > 0 && reported === null) {
+    throw Error('The admission status names exceptions but carries no headline expiry');
+  }
   if (reported !== null) sources.push(reported);
   const earliest = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
   // The status's own headline must be the earliest of everything it names; a later one is a status
