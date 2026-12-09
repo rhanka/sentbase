@@ -40,20 +40,23 @@ test('should reject a register that did not pass, a foreign status and an unadmi
     { ...admission(), gate: 'fail' }, today), /did not pass/);
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
     { ...admission(), sourceSha: 'd'.repeat(40) }, today), /another source/);
-  for (const verdict of ['blocked', 'candidate', undefined]) {
+  for (const verdict of ['blocked', 'candidate']) {
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
       { ...admission(), ourImage: { verdict, earliestExpiry: null } }, today), /not admitted/);
   }
+  // A missing verdict is an incomplete status, refused before any verdict rule reads it.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ourImage: { earliestExpiry: null } }, today), /incomplete/);
   for (const field of ['policySha256', 'verdictsSha256']) {
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-      { ...admission(), [field]: 'not-a-digest' }, today), /hashes/);
+      { ...admission(), [field]: 'not-a-digest' }, today), /incomplete/);
     // A bare hex digest is refused too: the status must write `sha256:<hex>`, which is what the
     // admission status writer emits. A producer drifting back to bare hex breaks the receipt here.
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-      { ...admission(), [field]: 'e'.repeat(64) }, today), /hashes/);
+      { ...admission(), [field]: 'e'.repeat(64) }, today), /incomplete/);
   }
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-    undefined, today), /did not pass/);
+    undefined, today), /incomplete/);
 });
 
 test('should reject an exception that lapsed before verification', () => {
@@ -354,4 +357,25 @@ test('should judge a verification against the one day it resolved, even if the c
     globalThis.Date = RealDate;
   }
   assert.equal(reads, 1, 'verification must read the clock exactly once');
+});
+
+// The round-3 review kept the expiry reconciliation PARTIAL: "incomplete status can still be
+// accepted". A status missing a field the receipt relies on must be refused by name rather than
+// skipped over, so the fields the receipt requires are listed here, one test per field.
+test('should refuse a status missing any field the receipt relies on', () => {
+  const complete = { sourceSha: sha, policySha256, verdictsSha256, gate: 'pass',
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } };
+  for (const field of ['sourceSha', 'policySha256', 'verdictsSha256', 'gate', 'ourImage']) {
+    const { [field]: _omitted, ...incomplete } = complete;
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, incomplete, DAY('2026-12-08')),
+      /admission status/, `a status without ${field} must be refused`);
+  }
+  // The verdict is what decides every expiry rule below it.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+    { ...complete, ourImage: { earliestExpiry: '2027-03-08' } }, DAY('2026-12-08')), /admission status/);
+  // An incomplete status is refused whichever entry point is used.
+  assert.throws(() => verifyReceipt(receipt(), context, checks(), metadata, imageId, integration,
+    { ...complete, gate: undefined }, DAY('2026-12-08')), /admission status/);
+  // The complete status still passes, so the check refuses only what is missing.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, complete, DAY('2026-12-08')));
 });

@@ -88,6 +88,30 @@ function earliestReliedOnExpiry(admission) {
   return earliest;
 }
 
+/**
+ * The admission status fields the receipt requires, each with the rule its value must satisfy. They
+ * are named here, once: `sourceSha`, `policySha256`, `verdictsSha256`, `gate` and `ourImage.verdict`.
+ * A status that omits or malforms one is refused by name, before any expiry rule reads it: every
+ * expiry rule below decides on `ourImage.verdict`, and every comparison on the source and the hashes,
+ * so an incomplete status must never reach them (round-3 review: "reject inconsistent or incomplete
+ * status" was still only partly done).
+ */
+const REQUIRED_STATUS_FIELDS = [
+  ['sourceSha', (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)],
+  ['policySha256', (value) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)],
+  ['verdictsSha256', (value) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)],
+  ['gate', (value) => typeof value === 'string' && value.trim().length > 0],
+  ['ourImage', (value) => Boolean(value) && typeof value === 'object' && typeof value.verdict === 'string'],
+];
+
+function refuseIncompleteStatus(admission) {
+  for (const [field, present] of REQUIRED_STATUS_FIELDS) {
+    if (!admission || !present(admission[field])) {
+      throw Error(`The admission status is incomplete: ${field} is missing or malformed`);
+    }
+  }
+}
+
 function refuseExpired(expiry, day) {
   // On or after the expiry day the exception no longer holds: the receipt is refused, not touched up.
   if (expiry !== null && expiry <= day) throw Error('An admitted exception lapsed before this receipt was verified');
@@ -117,12 +141,10 @@ export function createReceipt(context, needs, metadata, imageId, integration, ad
     || !['sql-write-read', 'restart-recovery'].every(check => integration.checks?.includes(check))) {
     throw Error('Image integration did not successfully exercise this exact source and digest');
   }
-  if (admission?.gate !== 'pass') throw Error('The admission register did not pass for this source');
+  refuseIncompleteStatus(admission);
+  if (admission.gate !== 'pass') throw Error('The admission register did not pass for this source');
   if (admission.sourceSha !== sha) throw Error('The admission status was computed for another source');
-  if (!digest.test(admission.policySha256 ?? '') || !digest.test(admission.verdictsSha256 ?? '')) {
-    throw Error('The admission status is missing its policy or verdict hashes');
-  }
-  if (!admittedVerdicts.includes(admission.ourImage?.verdict)) {
+  if (!admittedVerdicts.includes(admission.ourImage.verdict)) {
     throw Error('Our own image is not admitted by the register');
   }
   const earliestExpiry = earliestReliedOnExpiry(admission);
