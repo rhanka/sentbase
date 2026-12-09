@@ -257,3 +257,16 @@ Fixes for `.h2a/REVIEW-L02B6-r3-chatgpt.md`, one commit per finding, test first.
   `ourImage` (object with a string `verdict`). `earliestExpiry` and `exceptions` are not required on
   their own: their rules depend on the verdict and are enforced below. One test per field, plus a
   complete status that still passes and an incomplete one refused through `verifyReceipt` too.
+
+## Review round 4
+
+Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
+
+- [x] **P0 — missing registry coverage.** `REQUIRED_BINARIES` is back in `tools/admission/check.ts`,
+  independent of the registry: `s5cmd` and `kubectl` are the binaries the release surface hands over,
+  and a required binary the registry does not pin is refused by name wherever the surface names it —
+  `referenced-unadmitted:<id>:missing-registration` — whether the registry is empty or merely holds
+  other entries. Refusals are now reported by id over the whole refused set, so a required binary with
+  no binding is examined exactly like a resolved one. Restored regressions: required binary absent
+  from a one-entry registry, every required binary absent from an empty registry, a required binary
+  the surface never names stays admitted, and a caller-supplied id list cannot narrow the rule.
