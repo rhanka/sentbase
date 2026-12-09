@@ -270,3 +270,16 @@ Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
   no binding is examined exactly like a resolved one. Restored regressions: required binary absent
   from a one-entry registry, every required binary absent from an empty registry, a required binary
   the surface never names stays admitted, and a caller-supplied id list cannot narrow the rule.
+- [x] **P0 — pattern-only references ignored.** Detection is the union of two independent searches,
+  so one cannot switch the other off: the name, found both as a whole word and inside a longer
+  identifier (`guardKubectlCommand`), case-insensitively; and each pattern the registry declares.
+  A refused binary is now reported by id over the whole refused set, so its registered patterns are
+  evaluated exactly like its name — a pattern that reaches a reference the whole word misses is no
+  longer an escape. `regexpValid` accepts the `(?i)` prefix RS already honours, instead of refusing a
+  registry pattern the rule can evaluate. The committed `kubectl` pattern became
+  `(?i)[A-Za-z0-9_$]*kubectl[A-Za-z0-9_$]*`, the identifier-spanning form that covers both spellings
+  `packages/sentbase-cloudnative/src/platform/guard.ts` uses; the quoted `Kubectl` in the guard's
+  error message became `Connection override refused`, so the surface names the binary only where the
+  pattern covers it. Tests: a registered pattern reaching `kubectlCommand` with no whole-word name, a
+  pattern wider than the id it stands for, and a pattern that matches nothing while the file still
+  names the binary.

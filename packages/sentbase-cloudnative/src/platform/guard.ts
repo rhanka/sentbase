@@ -17,7 +17,7 @@ export function guardKubectlCommand(args: readonly string[]) {
       ) ||
       /^-[AaiqtwhRfps]*s/.test(arg)
     )
-      throw new Error("Kubectl connection override refused");
+      throw new Error("Connection override refused");
   }
 }
 function record(input: unknown): input is Record<string, unknown> {
