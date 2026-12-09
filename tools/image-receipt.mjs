@@ -40,11 +40,14 @@ function resolveDay(value) {
 }
 
 /**
- * The expiry the receipt is bound to: the earliest expiry across every source the release relies on
- * — our own image, the reported earliest, and each exception — never only one of them. Every source
- * is validated on its own first, so a list of later exceptions cannot mask a malformed or absent
- * own-image expiry, and the receipt then refuses a status whose reported earliest is later than any
- * source it names (review P0: the returned expiry used to come from the exception list alone).
+ * The expiry the receipt is bound to: the global minimum over every source the release relies on —
+ * our own image and each exception — never only one of them. Every source is validated on its own
+ * first, so a list of later exceptions cannot mask a malformed or absent own-image expiry, and the
+ * reported headline must be that same global minimum: a later one overstates the release's validity,
+ * an earlier one bounds it to a day no source states, and both are refused as inconsistent (review
+ * P0: the returned expiry used to come from the exception list alone; review round 5, P1: the
+ * headline was narrowed to the exception list, so a March image under a June headline passed while a
+ * correct March headline was refused).
  */
 function earliestReliedOnExpiry(admission) {
   const exceptions = admission.exceptions;
@@ -67,22 +70,20 @@ function earliestReliedOnExpiry(admission) {
   if (admittedVerdicts.includes(own.verdict) && own.verdict !== 'conforming' && ownExpiry === null) {
     throw Error('Our own image carries no expiry: the receipt cannot bound its validity');
   }
-  // The headline is the minimum of the exception list, exactly: an empty list has nothing to
-  // summarize and carries `null`, a non-empty one carries its own earliest. Any other pair is a
-  // status whose summary disagrees with what it lists — a later headline overstates the release's
-  // validity, an earlier one bounds it to a day no exception states — and is refused as inconsistent
-  // rather than quietly corrected (review round 4, P0).
+  if (ownExpiry !== null) sources.push(ownExpiry);
+  // The headline is the global minimum over the sources above, exactly: no source to bound carries
+  // `null`, and any other status carries the earliest day it names. A headline that disagrees is a
+  // status whose summary overstates or understates the release's validity, and is refused as
+  // inconsistent rather than quietly corrected.
   const reported = admission.earliestExpiry;
   if (reported !== null && !isUtcDay(reported)) {
     throw Error('The admission status carries a malformed expiry');
   }
-  const stated = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
-  if (reported !== stated) {
-    throw Error('The admission status is inconsistent: its headline expiry is not the earliest of the exceptions it lists');
+  const earliest = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
+  if (reported !== earliest) {
+    throw Error('The admission status is inconsistent: its headline expiry is not the earliest expiry the release relies on');
   }
-  if (reported !== null) sources.push(reported);
-  if (ownExpiry !== null) sources.push(ownExpiry);
-  return sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
+  return earliest;
 }
 
 /**

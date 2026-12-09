@@ -247,10 +247,11 @@ test('should refuse a date that is not a real calendar day', () => {
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-13-99' }],
     earliestExpiry: '2027-13-99' }, DAY('2026-12-08')), /expiry|incomplete/);
-  // A leap day is a real day, so it passes the calendar check.
+  // A leap day is a real day, so it passes the calendar check. With no exception listed, the image
+  // is the only source the release relies on, and the headline is that day.
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'exception-received', earliestExpiry: '2028-02-29' },
-    exceptions: [], earliestExpiry: null }, DAY('2028-02-28')));
+    exceptions: [], earliestExpiry: '2028-02-29' }, DAY('2028-02-28')));
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'exception-received', earliestExpiry: '2028-02-29' },
     exceptions: [{ id: 'EX-20261208-01', expires: '2028-02-29' }],
@@ -260,12 +261,18 @@ test('should refuse a date that is not a real calendar day', () => {
     exceptions: [{ id: 'EX-20261208-01', expires: '2028-02-30' }],
     earliestExpiry: '2028-02-29' }, DAY('2028-02-28')), /expiry|incomplete/);
 });
+// The headline is the global minimum over every source the release relies on — our own image and
+// every exception — not the minimum of the exception list alone. Round 4 narrowed it to the list, so
+// the reviewer's March image, June dependency and March headline became a refused status while a June
+// headline bounding nothing became acceptable (review round 5, P1). The earlier regression is
+// restored: a headline at the global minimum is accepted, a later one is refused.
 test('should never extend the receipt past our own image expiry', () => {
-  // The reviewer's exact case: the list is later than our own image, which stays the binding expiry.
+  // The reviewer's exact case: the list is later than our own image, so March is the global minimum
+  // and stays the binding expiry.
   const reviewer = {
     ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
-    earliestExpiry: '2027-06-01',
+    earliestExpiry: '2027-03-08',
   };
   const result = createReceipt(context, checks(), metadata, imageId, integration,
     { ...admission(), ...reviewer }, DAY('2026-12-08'));
@@ -273,12 +280,24 @@ test('should never extend the receipt past our own image expiry', () => {
   // The image is refused on its own expiry, not on June's.
   assert.throws(() => verifyReceipt(result, context, checks(), metadata, imageId, integration,
     { ...admission(), ...reviewer }, DAY('2027-03-08')), /lapsed/);
-  // A headline that disagrees with the list is an inconsistent status: a later one overstates the
-  // release's validity, an earlier one bounds it to a day no exception states.
+  // A headline that claims June, with our image on March, overstates the release's validity: it is
+  // later than a source the status names, so the status is inconsistent and the receipt refused.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-    { ...admission(), ...reviewer, earliestExpiry: '2027-09-01' }, DAY('2026-12-08')), /inconsistent/);
+    { ...admission(), ...reviewer, earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
+  // A headline earlier than every source is refused as well: the status would bound the release to a
+  // day nothing it names states, and the receipt never invents an expiry.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-    { ...admission(), ...reviewer, earliestExpiry: '2027-01-01' }, DAY('2026-12-08')), /inconsistent/);
+    { ...admission(), ...reviewer, earliestExpiry: '2027-01-01' }, DAY('2026-12-08')), /earliest expiry/);
+  // A headline equal to the global minimum is accepted whichever source states it.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'conforming', earliestExpiry: null },
+    exceptions: [{ id: 'EX-20261208-01', expires: '2027-03-08' },
+      { id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: '2027-03-08' }, DAY('2026-12-08')));
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+    exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
+    earliestExpiry: '2027-03-08' }, DAY('2026-12-08')));
 });
 
 test('should validate our own image expiry on its own', () => {
@@ -380,7 +399,7 @@ test('should judge a verification against the one day it resolved, even if the c
 test('should refuse a status missing any field the receipt relies on', () => {
   const complete = { sourceSha: sha, policySha256, verdictsSha256, gate: 'pass',
     ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
-    exceptions: [], earliestExpiry: null };
+    exceptions: [], earliestExpiry: '2027-03-08' };
   for (const field of ['sourceSha', 'policySha256', 'verdictsSha256', 'gate', 'ourImage', 'exceptions', 'earliestExpiry']) {
     const { [field]: _omitted, ...incomplete } = complete;
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, incomplete, DAY('2026-12-08')),
@@ -405,7 +424,7 @@ test('should refuse a status missing any field the receipt relies on', () => {
 test('should refuse a status that does not publish its exception summary', () => {
   const complete = { ...admission(),
     ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
-    exceptions: [], earliestExpiry: null };
+    exceptions: [], earliestExpiry: '2027-03-08' };
   // The complete status, with both fields present, still passes.
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, complete, DAY('2026-12-08')));
   for (const field of ['exceptions', 'earliestExpiry']) {
