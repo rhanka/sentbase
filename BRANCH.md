@@ -306,3 +306,34 @@ Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
   nothing, is refused; and coverage — the word-bounded pattern, a case-only pattern and the
   identifier-spanning pattern are each applied to the same file, only the last admitting it. The
   test fails under whole-word-only detection and passes with embedded-identifier detection.
+
+## Review round 5
+
+Fixes for `.h2a/REVIEW-L02B6-r5-chatgpt.md`, one commit per finding, test first.
+
+- [x] **P0 — pattern-only references were measured against the whole file.** `ruleReasons` asked
+  `covers(patterns, content, 0, content.length)`, i.e. for a match spanning the entire file, so a
+  registered pattern matching an alias inside a larger body reached nothing unless the binary's own
+  name also appeared. Pattern detection is now an independent existence check, `matchesAny`, under
+  the flags the register records (`(?i)` honoured, global, non-empty match): a file references a
+  refused binary when its name is mentioned anywhere **or** any of its registered patterns matches
+  anywhere, and every such reference must still resolve to an admitted release row. Test first: a
+  file calling the synthetic alias `objsync` inside a unit of code is refused while `s5cmd` is
+  unresolved and accepted once it resolves; the test fails against the whole-file containment check.
+- [x] **P1 — pattern-only regressions spelled the binary id.** Both fixtures contained
+  `kubectlCommand` / `kctlWrapper`, so embedded-name detection alone passed them and the pattern was
+  never exercised. They now declare synthetic aliases that name neither binary — `\bobjsync\b` for
+  `s5cmd` inside a larger body, and `\btransferShim\b` for `kctl` — refused when unresolved, accepted
+  when resolved. Verified: with the pattern half removed from `ruleReasons`, all three fail.
+- [x] **P1 — headline expiry contract had been narrowed.** Round 4 made the headline the minimum of
+  the exception list alone, so the reviewer's March image + June dependency + March headline was
+  refused while a June headline passed despite the March image. `earliestReliedOnExpiry` again returns
+  and enforces the global minimum over our own image expiry and every exception expiry; a headline
+  later or earlier than that minimum is refused as inconsistent, an equal one accepted. The
+  production status (`tools/admission/check.ts`) already writes that minimum, and the live
+  `check-admission-offline` run still passes.
+- [x] **P1 — the own-image regression normalized the narrowed contract.** The "never extend the
+  receipt past our own image expiry" test is restored to its previous form instead of asserting the
+  round-4 behaviour: March image, June dependency and March headline accepted and bound to March, a
+  June headline refused. The round-4 fixtures that encoded an empty list under a March image now
+  state the headline their sources imply.
