@@ -190,6 +190,10 @@ function binaryRefusal(binding: BinaryBinding, nowDay: number): string | null {
  * register never computed.)
  */
 export function ruleReasons(files: Map<string, string>, context: RuleContext): string[] {
+  // The day is what decides whether an `exception-received` binding is still live. A caller that did
+  // not resolve it must be refused: defaulting it to day 0 would read every lapsed exception as live
+  // (review round 3, P1). The type already requires it; this is the runtime half.
+  if (!Number.isFinite(context.nowDay)) throw Error("ruleReasons requires the evaluation day");
   const inSurface = surfaceMatcher(context.policy);
   const allowed = new Set([...context.allowedDigests].map((hex) => hex.replace(/^sha256:/i, "").toLowerCase()));
   const reasons: string[] = [];
