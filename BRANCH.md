@@ -212,3 +212,48 @@ Fixes for `.h2a/REVIEW-L02B6-r2-chatgpt.md`, one commit per finding.
 
 ## Lab evidence — PostgreSQL 18 on CNPG 1.30.2 (2026-12-08)
 - [x] Local k3d CNPG lab on this branch (separate kubeconfig; default kubeconfig unchanged, 0 leftover container, lab volumes removed): cluster up, operator 1.30.2 install, PITR lab rendered with `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` (major 18), down. PITR `passed: true` (marker A recovered, marker B absent after the target time), key rotation `passed: true` (old key 403 after revoke, no pod restart), S3 isolation (reader PUT/foreign GET/LIST 403). Receipts kept outside the repository (`tmp/dossiers/cnpg-lane/lab-receipts-pg18/`).
+
+## Review round 3
+
+Fixes for `.h2a/REVIEW-L02B6-r3-chatgpt.md`, one commit per finding, test first.
+
+- [x] **P0 — unverified binary admission.** `binaryBindings` no longer falls back to a declared
+  verdict. `BinaryBinding` is a discriminated union: an entry either resolves to the artifact row of
+  its own pin's digest — carrying that row's `scope` and `verdict` — or it resolves to nothing, has no
+  verdict field to inherit, and is refused as `referenced-unadmitted:<id>:no-registered-artifact`.
+  A `blocked` row is no subject, so it resolves to nothing as well. `CheckInput.binaryReferences` and
+  `RuleContext.binaryReferences` now carry only the id and patterns the registry declares, so a caller
+  has no admission value left to inject. The `referenced-unpinned` rule and `REQUIRED_BINARIES` list
+  were removed: an absent registry entry is now the same refusal. Tests drive the real resolution
+  (registry file → pin → artifact evidence → subject → row → binding) through `checkRegister`, with
+  only the registry and the artifact evidence varying: admitted row, absent evidence, mismatched
+  evidence, and the injected-binding case the review named.
+- [x] **P1 — incomplete reference coverage.** `patternMisses` is gone. `ruleReasons` locates *every*
+  whole-word occurrence of a binary's id, case-insensitively, and admits the file only when each one
+  lies inside a match of the binary's own registry pattern; `occurrencesCovered` reports the file
+  otherwise. Tests: a file whose `guardKubectlCommand` is covered but whose quoted `Kubectl` is not is
+  refused, the same file under `\b[kK]ubectl\b` is admitted, and an unresolved entry is refused
+  wherever it is named.
+- [x] **P1 — missing expiry summary.** `earliestReliedOnExpiry` refuses a status whose exception list
+  is non-empty and whose headline `earliestExpiry` is absent (`undefined` or `null`): the receipt is
+  never left to derive an expiry the status never published. An empty list with no headline is still
+  a conforming status. Test per case.
+- [x] **P1 — checksum source binding.** `confirmsPin(text, sha256, url, checksumSource)` accepts a
+  filename-less single-digest document only when `checksumSource` is exactly `<download URL>.sha256`,
+  the document the publisher serves for that artefact. The test that accepted the same bare digest for
+  both AMD64 and ARM64 URLs was replaced by one that refuses it, alongside a foreign `.sha256`, a
+  directory URL and an archive URL. Live run: 2/2 pins confirmed, kubectl only through its own
+  `kubectl.sha256`.
+- [x] **P1 — unsafe default evaluation day.** `RuleContext.nowDay` is required by the type, and
+  `ruleReasons` throws at runtime when it is not a finite day instead of defaulting to `0`. All
+  callers pass the resolved day; a test asserts that an omitted or `undefined` day throws.
+- [x] **P2 — clock regression test.** `verifyReceipt` resolves the day once and hands it to
+  `createReceipt` in place of the caller's value, so the create step cannot read a second day. The new
+  test instruments the clock and asserts that a full verification reads it exactly once.
+- [x] **PARTIAL — incomplete status accepted.** The status fields the receipt requires are enumerated
+  once, in `REQUIRED_STATUS_FIELDS` of `tools/image-receipt.mjs`, and a status missing or malforming
+  any of them is refused before an expiry rule reads it:
+  `sourceSha` (40-hex), `policySha256` and `verdictsSha256` (`sha256:<64-hex>`), `gate` (non-empty),
+  `ourImage` (object with a string `verdict`). `earliestExpiry` and `exceptions` are not required on
+  their own: their rules depend on the verdict and are enforced below. One test per field, plus a
+  complete status that still passes and an incomplete one refused through `verifyReceipt` too.
