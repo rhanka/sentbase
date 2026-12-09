@@ -125,6 +125,7 @@ describe("rule RS digests", () => {
     allowedDigests: new Set(["c".repeat(64)]),
     nonAdmittedReferences: [],
     candidates: [],
+    nowDay,
   };
 
   it("flags an upper-case or lower-case digest outside allowedDigests and allows a permitted one regardless of case", () => {

@@ -2,10 +2,28 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { readBinaryRegistry, rsReferencePatterns } from "../../tools/admission/pins.js";
+import {
+  allArtifactPins,
+  readBinaryRegistry,
+  rsReferencePatterns,
+  type ArtifactPin,
+} from "../../tools/admission/pins.js";
 import { confirmsPin, pinsToCheck, runBinaryPins } from "../../tools/admission/binary-pins.js";
-import { ruleReasons, type BinaryBinding } from "../../tools/admission/check.js";
-import type { Policy } from "../../tools/admission/verdicts.js";
+import {
+  binaryBindings,
+  checkRegister,
+  ruleReasons,
+  type BinaryBinding,
+  type CheckReport,
+} from "../../tools/admission/check.js";
+import { buildRegisterSubjects } from "../../tools/admission/register.js";
+import {
+  evaluateSubjects,
+  renderReport,
+  renderVerdicts,
+  type Policy,
+  type Subject,
+} from "../../tools/admission/verdicts.js";
 
 // A cross review found rule RS weakened: `tools/admission/binaries.json` was read with a silent
 // `continue` per entry, so a missing file, a malformed pin or a binary dropped from the registry
@@ -29,6 +47,7 @@ const POLICY: Policy = {
 };
 
 const SHA_A = "a".repeat(64);
+const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
 
 const ENTRY = {
   id: "s5cmd",
@@ -130,21 +149,25 @@ describe("binary registry: fail closed", () => {
 
 describe("rule RS: referenced binaries", () => {
   const surface = (content: string) => new Map([["Dockerfile.alpine", content]]);
-  // The required binaries are what the release surface references; the registry argument is what is
-  // left of the registry once it has been read strictly, resolved to its own subject.
-  const REQUIRED = ["s5cmd", "kubectl"];
+  // A binding is what the register resolves — never what a registry entry declares (review round 3,
+  // P0) — so these fixtures state only the id and patterns a registry file carries, and the
+  // resolution from the registry is tested below.
+  const resolved = (binaries: { id: string; referencePatterns: string[] }[], overrides: Record<string, unknown> = {}) =>
+    rsReferencePatterns(binaries).map((entry) => ({
+      ...entry,
+      resolved: true as const,
+      scope: "release",
+      verdict: "conforming" as const,
+      expires: null,
+      ...overrides,
+    }));
   const context = (binaries: { id: string; referencePatterns: string[] }[]) => ({
     policy: POLICY,
     allowedDigests: new Set([SHA_A]),
     nonAdmittedReferences: [] as string[],
     candidates: [] as { id: string; referencePatterns: string[] }[],
-    binaryReferences: rsReferencePatterns(binaries).map((entry) => ({
-      ...entry,
-      scope: "release",
-      verdict: "conforming" as const,
-      expires: null,
-    })),
-    requiredBinaries: REQUIRED,
+    binaryReferences: resolved(binaries),
+    nowDay,
   });
 
   it("accepts a referenced binary that the registry pins", () => {
@@ -152,23 +175,61 @@ describe("rule RS: referenced binaries", () => {
     expect(reasons).toEqual([]);
   });
 
-  it("refuses a referenced binary that is absent from the registry", () => {
-    // `s5cmd` was dropped from the registry: the surface still names it, so RS must fail by name.
-    const reasons = ruleReasons(surface("RUN curl -o /bin/s5cmd https://example.org/s5cmd"), context([]));
-    expect(reasons).toContain("referenced-unpinned:s5cmd");
-  });
-
-  it("refuses each required binary the registry drops, naming it", () => {
-    // Both required binaries are absent: each name in the surface fails on its own line.
+  it("refuses each unresolved binary the surface names, by its own reason", () => {
+    // Both bindings failed to resolve, and the surface names both: each fails on its own, so a file
+    // cannot ride on the other's clearance (review round 3, P1: one covered occurrence is not a
+    // verdict for the file).
     const reasons = ruleReasons(
       surface("RUN curl -o /bin/s5cmd https://example.org/s5cmd\nRUN install /tmp/kubectl /usr/local/bin/kubectl"),
-      context([]),
+      {
+        ...context([]),
+        binaryReferences: [
+          {
+            id: "s5cmd",
+            referencePatterns: ["\\bs5cmd\\b"],
+            resolved: false,
+            scope: "lab-only",
+            refused: "no-registered-artifact",
+            expires: null,
+          },
+          {
+            id: "kubectl",
+            referencePatterns: ["\\b[kK]ubectl\\b"],
+            resolved: false,
+            scope: "lab-only",
+            refused: "no-registered-artifact",
+            expires: null,
+          },
+        ],
+      },
     );
-    expect(reasons).toEqual(["referenced-unpinned:kubectl", "referenced-unpinned:s5cmd"]);
+    expect(reasons).toEqual([
+      "referenced-unadmitted:kubectl:no-registered-artifact",
+      "referenced-unadmitted:s5cmd:no-registered-artifact",
+    ]);
   });
 
   it("collects the reference patterns of the registry entries", () => {
     expect(rsReferencePatterns([ENTRY])).toEqual([{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }]);
+  });
+
+  it("refuses a binary whose registry identity names no admitted release subject", () => {
+    // Review round 3, P0: the rule must never read a caller's admission. The binding below is the one
+    // `binaryBindings` produces for an entry whose pin resolved to no row: it carries no verdict at
+    // all, and the surface naming the binary fails, whatever a registry entry might have claimed.
+    const unresolved: BinaryBinding = {
+      id: "s5cmd",
+      resolved: false,
+      referencePatterns: ["\\bs5cmd\\b"],
+      scope: "lab-only",
+      refused: "no-registered-artifact",
+      expires: null,
+    };
+    const reasons = ruleReasons(surface("RUN install /out/s5cmd /usr/local/bin/s5cmd"), {
+      ...context([]),
+      binaryReferences: [unresolved],
+    });
+    expect(reasons).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
   });
 });
 
@@ -177,21 +238,24 @@ describe("rule RS: referenced binaries", () => {
 // entry re-scoped to `lab-only`, or one whose subject is blocked, still cleared the surface, and the
 // patterns were copied without ever being evaluated. RS now requires each referenced binary to
 // resolve to an *eligible* (`release`) subject whose verdict is admitted (`conforming`, or
-// `exception-received` under a live exception).
+// `exception-received` under a live exception). The fixtures below state that resolution as
+// `binaryBindings` produces it; how it is produced from the register is tested separately.
 describe("rule RS: a referenced binary needs an admitted release subject", () => {
   const surface = (content: string) => new Map([["Dockerfile.alpine", content]]);
   const SHA_B = "b".repeat(64);
   const REFERENCE = "RUN install /out/s5cmd /usr/local/bin/s5cmd";
 
-  /** The registry entry as `checkRegister` sees it: its id, its patterns, its scope and its subject. */
-  const binding = (overrides: Partial<BinaryBinding> = {}): BinaryBinding => ({
-    id: "s5cmd",
-    scope: "release",
-    referencePatterns: ["\\bs5cmd\\b"],
-    verdict: "conforming",
-    expires: null,
-    ...overrides,
-  });
+  /** One resolved binding: the scope and verdict of the subject the pin produced. */
+  const binding = (overrides: Record<string, unknown> = {}): BinaryBinding =>
+    ({
+      id: "s5cmd",
+      resolved: true,
+      scope: "release",
+      referencePatterns: ["\\bs5cmd\\b"],
+      verdict: "conforming",
+      expires: null,
+      ...overrides,
+    }) as BinaryBinding;
 
   const context = (bindings: BinaryBinding[]) => ({
     policy: POLICY,
@@ -199,7 +263,7 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
     nonAdmittedReferences: [] as string[],
     candidates: [] as { id: string; referencePatterns: string[] }[],
     binaryReferences: bindings,
-    requiredBinaries: ["s5cmd", "kubectl"],
+    nowDay,
   });
 
   it("accepts a binary whose release subject is conforming", () => {
@@ -230,7 +294,7 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
     expect(reasons).toContain("referenced-unadmitted:s5cmd:exception-received");
   });
 
-  it("refuses a release binary whose patterns do not cover every reference", () => {
+  it("refuses a release binding the surface names nowhere it is covered", () => {
     // A pattern that misses a spelling the surface actually uses cannot carry RS's weight: the file
     // writes `Kubectl` (an exported identifier) and the registry's `\bkubectl\b` never matches it,
     // so the reference was never evaluated. RS refuses the id rather than trusting the pattern.
@@ -241,16 +305,181 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
     expect(reasons).toContain("referenced-unadmitted:kubectl:reference-pattern");
   });
 
-  it("refuses a gated surface reference that the registry does not declare at all", () => {
-    const reasons = ruleReasons(surface(REFERENCE), context([]));
-    expect(reasons).toContain("referenced-unpinned:s5cmd");
+  it("refuses a file when one of two occurrences escapes the patterns", () => {
+    // The registry pattern reaches `guardKubectlCommand` but not the quoted `Kubectl` below it, so
+    // the file is half-evaluated: RS refuses it instead of clearing it on the covered spelling.
+    const reasons = ruleReasons(
+      surface("export function guardKubectlCommand(args) {}\nconst guarded = \"Kubectl\";\n"),
+      context([binding({ id: "kubectl", referencePatterns: ["([Kk]ubectl)Command"] })]),
+    );
+    expect(reasons).toContain("referenced-unadmitted:kubectl:reference-pattern");
+  });
+
+  it("accepts a file whose every occurrence the patterns cover", () => {
+    // The same file, under the registry pattern that reaches both spellings: nothing escapes.
+    const reasons = ruleReasons(
+      surface("export function guardKubectlCommand(args) {}\nconst guarded = \"Kubectl\";\n"),
+      context([binding({ id: "kubectl", referencePatterns: ["\\b[kK]ubectl\\b"] })]),
+    );
+    expect(reasons).toEqual([]);
+  });
+
+  it("refuses a registry binary the register resolves to no subject", () => {
+    // An empty binding set leaves the reference unexamined, so this file must come from a binding
+    // that failed to resolve — the P0 case, one level down: no verdict exists, so the surface fails.
+    const reasons = ruleReasons(surface(REFERENCE), {
+      ...context([]),
+      binaryReferences: [
+        {
+          id: "s5cmd",
+          referencePatterns: ["\\bs5cmd\\b"],
+          resolved: false,
+          scope: "lab-only",
+          refused: "no-registered-artifact",
+          expires: null,
+        },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:s5cmd:no-registered-artifact"]);
   });
 });
+
+// Review round 3, P0: `binaryBindings` kept a caller-supplied `conforming` verdict whenever the pin
+// resolved to no artifact row, so a registry entry was admitted by its own declaration. These tests
+// drive the real resolution — registry file → pin → artifact evidence → subject → row — through
+// `checkRegister`; only the registry and the committed artifact evidence vary.
+describe("rule RS: a binary is admitted only through its registered artifact", () => {
+  const SHA = "7".repeat(64);
+  const URL = "https://example.org/s5cmd_2.3.0_Linux-64bit.tar.gz";
+  const ENTRY = {
+    id: "s5cmd",
+    kind: "native-binary",
+    scope: "release",
+    version: "v2.3.0",
+    url: URL,
+    sha256: SHA,
+    license: "MIT",
+    checksumSource: "https://example.org/s5cmd_checksums.txt",
+    referencePatterns: ["\\bs5cmd\\b"],
+  };
+  const REFERENCE = "RUN install /out/s5cmd /usr/local/bin/s5cmd\n";
+
+  /** The artifact evidence the scanner writes for a pinned binary: the pin, by digest and by URL. */
+  const evidence = () => ({
+    sha256: SHA,
+    urls: [URL],
+    byteLength: 1,
+    kind: "binary",
+    referencedImages: [],
+    scanner: { version: 2 },
+  });
+
+  /** A register tree holding one binary registry and its artifact evidence (`null`: none). */
+  function tree(options: { evidence?: unknown } = {}): string {
+    const root = mkdtempSync(join(tmpdir(), "sentbase-rs-"));
+    mkdirSync(join(root, "tools/admission"), { recursive: true });
+    mkdirSync(join(root, "tools/cnpg-lab"), { recursive: true });
+    mkdirSync(join(root, "admission/evidence/artifacts"), { recursive: true });
+    mkdirSync(join(root, "admission/evidence/images"), { recursive: true });
+    mkdirSync(join(root, "admission/sbom"), { recursive: true });
+    writeFileSync(join(root, "tools/cnpg-lab/versions.json"), JSON.stringify({}));
+    writeFileSync(join(root, "package.json"), JSON.stringify({ license: "MIT" }));
+    writeFileSync(join(root, "Dockerfile.alpine"), REFERENCE);
+    writeFileSync(join(root, "admission/sbom/npm.cdx.json"), JSON.stringify({ components: [] }));
+    writeFileSync(join(root, "admission/sbom/cargo.cdx.json"), JSON.stringify({ components: [] }));
+    writeFileSync(
+      join(root, "tools/admission/binaries.json"),
+      JSON.stringify({ platform: "linux/amd64", binaries: [ENTRY] }, null, 2),
+    );
+    const artifact = options.evidence === undefined ? evidence() : options.evidence;
+    if (artifact !== null) {
+      writeFileSync(join(root, "admission/evidence/artifacts", `${SHA}.json`), JSON.stringify(artifact, null, 2));
+    }
+    return root;
+  }
+
+  interface Registration {
+    root: string;
+    subjects: Subject[];
+    artifactPins: ArtifactPin[];
+    entries: { id: string; referencePatterns: string[] }[];
+  }
+
+  /**
+   * The register as the CLI builds it, minus everything this test does not exercise: the tree's own
+   * artifact subjects (with the rows they produce) and the binary registry entries. The
+   * `Dockerfile.alpine` subject is dropped so rule 7's gate does not restate the RS failure, and the
+   * ruled evidence maps are cleared so the gate reports RS alone.
+   */
+  const register = (root: string): Registration => {
+    const artifactPins = allArtifactPins(root);
+    const subjects = buildRegisterSubjects(root, POLICY).filter((item) => item.kind !== "dockerfile");
+    return { root, subjects, artifactPins, entries: rsReferencePatterns(readBinaryRegistry(root).binaries) };
+  };
+
+  /** The gate as the CLI runs it: `checkRegister` resolves the registry binding itself. */
+  function gate(at: Registration): CheckReport {
+    const rows = evaluateSubjects(at.subjects, POLICY, [], nowDay);
+    return checkRegister({
+      policy: POLICY,
+      subjects: at.subjects,
+      verdictsText: renderVerdicts(POLICY, rows),
+      reportText: renderReport(rows),
+      evidence: new Map<string, unknown>(),
+      artifacts: new Map<string, unknown>(),
+      artifactPins: at.artifactPins,
+      decisions: [],
+      schemaDrift: [],
+      nowDay,
+      inputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      committedInputSha256: { npm: "a".repeat(64), cargo: "b".repeat(64) },
+      files: new Map([["Dockerfile.alpine", REFERENCE]]),
+      referenceBlocked: [],
+      candidates: [],
+      binaryReferences: at.entries,
+    });
+  }
+
+  const rows = (at: Registration) => evaluateSubjects(at.subjects, POLICY, [], nowDay);
+  const bind = (at: Registration) => binaryBindings(at.entries, rows(at), at.artifactPins, []);
+
+  it("admits a binary whose pin resolves to its own registered artifact row", () => {
+    const at = register(tree());
+    expect(bind(at)).toEqual([
+      { id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"], resolved: true, scope: "release", verdict: "conforming", expires: null },
+    ]);
+    expect(gate(at).failures).toEqual([]);
+    rmSync(at.root, { recursive: true, force: true });
+  });
+
+  it("refuses a binary whose pin resolves to no artifact row, whatever the registry declares", () => {
+    // No artifact evidence at all: the registry still claims `scope: release`, which must never
+    // become an admission — the surface names the binary, and nothing registered admits it.
+    const at = register(tree({ evidence: null }));
+    expect(bind(at)).toEqual([
+      { id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"], resolved: false, scope: "lab-only", expires: null, refused: "no-registered-artifact" },
+    ]);
+    expect(gate(at).failures).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
+    rmSync(at.root, { recursive: true, force: true });
+  });
+
+  it("refuses a binary whose evidence does not match its pin", () => {
+    // The evidence exists but names another URL: it matches no pin, the subject is `no-evidence`,
+    // and there is no row to resolve to.
+    const at = register(tree({ evidence: { ...evidence(), urls: ["https://example.org/other.tar.gz"] } }));
+    // The evidence exists but `artifactEvidenceMatchesPin` refuses it, so the subject is
+    // `no-evidence` and its row is `blocked`: the surface reference resolves to no admitted row.
+    expect(rows(at).find((row) => row.kind === "artifact")!.verdict).toBe("blocked");
+    expect(bind(at)[0]!.resolved).toBe(false);
+    expect(gate(at).failures).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
+    rmSync(at.root, { recursive: true, force: true });
+  });
+});
+
 
 describe("binary pin provenance", () => {
   const SHA = "de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4";
   const URL = "https://example.org/s5cmd_2.3.0_Linux-64bit.tar.gz";
-
   it("confirms a pin the publisher's checksum file lists", () => {
     const text = [
       "8c1e0e2a9d3aa1b5a0c2ea69dce7f8ce58d0dd0f2d0b5e0b6a6b0f6d0c2a7f11  s5cmd_2.3.0_Linux-arm64.tar.gz",
