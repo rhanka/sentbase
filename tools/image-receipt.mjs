@@ -148,12 +148,11 @@ export function createReceipt(context, needs, metadata, imageId, integration, ad
 }
 
 export function verifyReceipt(receipt, ...inputs) {
-  // The verification day is resolved once, before anything else, and the created receipt and the
-  // stored-expiry re-check below both compare against that one day. A second read of the real clock
-  // would let a verification straddling midnight compare the stored expiry against a day the create
-  // step never saw (review P2).
+  // The verification day is resolved once, here, and handed to `createReceipt` in place of whatever
+  // the caller passed: a second read of the real clock would let a verification straddling midnight
+  // compare the stored expiry against a day the create step never saw (review P2).
   const day = resolveDay(explicitDay(inputs));
-  const expected = createReceipt(...inputs);
+  const expected = createReceipt(...inputs.slice(0, 6), day);
   try { deepStrictEqual(receipt, expected); } catch {
     throw Error('Image receipt does not match this image, SHA, run and attempt');
   }
