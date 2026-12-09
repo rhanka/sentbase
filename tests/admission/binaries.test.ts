@@ -218,8 +218,9 @@ describe("rule RS: referenced binaries", () => {
   // Review round 4, P0: an unresolved binary could escape through its own registered patterns — a
   // file that matches `\b[kK]ubectl\b` was refused only because that pattern also happens to catch
   // the whole-word name, so a pattern written wider (or narrower) than the id decided whether the
-  // reference was examined at all. Detection is the union of two independent searches: the name
-  // (whole word and embedded in a longer identifier, case-insensitively) and every registered pattern.
+  // reference was examined at all. A refused binary is now examined twice, independently: by its name
+  // (whole word and embedded in a longer identifier, case-insensitively) and by each pattern the
+  // registry declares, matched anywhere in the file.
   it("refuses an unresolved binary a registered pattern reaches without the whole-word name", () => {
     // `kubectlCommand` alone: the id never occurs as a whole word, so name detection alone would let
     // this file through. The entry is unresolved, so its pattern must refuse the reference.
@@ -256,6 +257,43 @@ describe("rule RS: referenced binaries", () => {
       ],
     });
     expect(reasons).toEqual(["referenced-unadmitted:kctl:no-registered-artifact"]);
+  });
+
+  // Review round 5, P0: a registered pattern was evaluated with `covers(patterns, content, 0,
+  // content.length)`, which asks for a match spanning the *whole file*. A registry alias inside a
+  // larger body therefore reached nothing unless the binary's own name also appeared. The alias below
+  // (`objsync`, registered for `s5cmd`) names neither binary, and the file around it is a normal unit
+  // of code, so only an independent pattern-existence check can detect it.
+  const ALIAS_ENTRY = { id: "s5cmd", referencePatterns: ["\\bobjsync\\b"] };
+  const ALIAS_BODY = [
+    "import { spawn } from \"node:child_process\";",
+    "",
+    "// The tenant bucket upload goes through the operator's sync shim.",
+    "export function upload(bucket: string, key: string) {",
+    "  return spawn(\"objsync\", [`s3://${bucket}/${key}`, \"/var/tmp/out\"]);",
+    "}",
+    "",
+  ].join("\n");
+
+  it("refuses an unresolved binary whose pattern reaches an alias inside a larger file", () => {
+    const reasons = ruleReasons(surface(ALIAS_BODY), {
+      ...context([]),
+      binaryReferences: [
+        { id: "s5cmd", referencePatterns: ALIAS_ENTRY.referencePatterns, resolved: false, scope: "lab-only", refused: "no-registered-artifact", expires: null },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:s5cmd:no-registered-artifact"]);
+  });
+
+  it("accepts an alias inside a larger file once the binary is admitted", () => {
+    // Same file, same pattern, resolved binding: the alias is a reference the register admits, so the
+    // file passes. Detection did not depend on the whole file being one match.
+    expect(ruleReasons(surface(ALIAS_BODY), {
+      ...context([]),
+      binaryReferences: [
+        { id: "s5cmd", referencePatterns: ALIAS_ENTRY.referencePatterns, resolved: true, scope: "release", verdict: "conforming", expires: null },
+      ],
+    })).toEqual([]);
   });
 
   it("still refuses an unresolved binary whose patterns match nothing, when the file names it", () => {
