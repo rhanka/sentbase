@@ -175,6 +175,46 @@ describe("rule RS: referenced binaries", () => {
     expect(reasons).toEqual([]);
   });
 
+  // Review round 4, P0: dropping `REQUIRED_BINARIES` made detection depend on the registry's own
+  // contents, so a binary the release surface names but the registry forgot was never examined —
+  // only a pinned entry was. The required binaries are listed independently again, and one the
+  // registry does not pin is refused wherever the surface names it, whether the registry is empty
+  // or merely holds other entries.
+  it("refuses a required binary the registry does not pin", () => {
+    const reasons = ruleReasons(
+      surface("RUN curl -o /bin/s5cmd https://example.org/s5cmd\nRUN install /tmp/kubectl /usr/local/bin/kubectl"),
+      context([ENTRY]),
+    );
+    expect(reasons).toEqual(["referenced-unadmitted:kubectl:missing-registration"]);
+  });
+
+  it("refuses every required binary the surface names when the registry is empty", () => {
+    const reasons = ruleReasons(
+      surface("RUN curl -o /bin/s5cmd https://example.org/s5cmd\nRUN install /tmp/kubectl /usr/local/bin/kubectl"),
+      context([]),
+    );
+    expect(reasons).toEqual([
+      "referenced-unadmitted:kubectl:missing-registration",
+      "referenced-unadmitted:s5cmd:missing-registration",
+    ]);
+  });
+
+  it("does not refuse a required binary the surface never names", () => {
+    // The registry pins `s5cmd` alone here; `kubectl` is required but unregistered, and this file
+    // never mentions it, so there is nothing to refuse.
+    expect(ruleReasons(surface("COPY --from=build /out/s5cmd /usr/local/bin/s5cmd"), context([ENTRY]))).toEqual([]);
+  });
+
+  it("refuses a required binary the registry dropped even under a caller-supplied id list", () => {
+    // `CheckInput.binaryReferences` is what the caller declared; the required list is the rule's own
+    // and cannot be narrowed by it.
+    const reasons = ruleReasons(surface("RUN install /tmp/kubectl /usr/local/bin/kubectl"), {
+      ...context([]),
+      binaryReferences: [],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:kubectl:missing-registration"]);
+  });
+
   it("refuses each unresolved binary the surface names, by its own reason", () => {
     // Both bindings failed to resolve, and the surface names both: each fails on its own, so a file
     // cannot ride on the other's clearance (review round 3, P1: one covered occurrence is not a

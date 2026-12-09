@@ -162,6 +162,14 @@ const ELIGIBLE_BINARY_SCOPES: ReadonlySet<string> = new Set(["release"]);
 const utcDayPattern = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
+ * The binaries the release surface hands over, listed here and nowhere derived from the registry:
+ * `packages/sentbase-recovery` shells out to both by name. Detection must not depend on the registry's
+ * own contents, or a binary the registry forgot would be examined by nothing at all (review round 4,
+ * P0). A required binary the registry does not pin is refused wherever the surface names it.
+ */
+export const REQUIRED_BINARIES: readonly string[] = ["s5cmd", "kubectl"];
+
+/**
  * Why a gated registry binary may not be named by the release surface, or `null` when it may. An
  * entry the register could not resolve is refused first, and by its own reason: there is no verdict
  * to weigh, because none was computed.
@@ -184,10 +192,11 @@ function binaryRefusal(binding: BinaryBinding, nowDay: number): string | null {
  * `repository@digest` of a `reference-blocked`/`lab-only`/`candidate` subject (regardless of
  * verdict), or a match of any candidate's `referencePatterns`. A binary is named only when the
  * register resolves its own pin to a subject of release scope with an admitted verdict; otherwise
- * every surface file that mentions it fails with `referenced-unadmitted`, including a binary the
- * registry does not list at all — an empty registry is register drift, but RS does not rely on that.
- * (Review P0: a pin alone must not clear the surface; review round 3: nor may a declared verdict the
- * register never computed.)
+ * every surface file that mentions it fails with `referenced-unadmitted`. The binaries RS looks for
+ * are `REQUIRED_BINARIES` plus every registry entry, so a binary the registry does not list — or a
+ * registry that is empty — is still examined and refused as `missing-registration` where the surface
+ * names it. (Review P0: a pin alone must not clear the surface; review round 3: nor may a declared
+ * verdict the register never computed; review round 4: nor may the registry decide what is looked at.)
  */
 export function ruleReasons(files: Map<string, string>, context: RuleContext): string[] {
   // The day is what decides whether an `exception-received` binding is still live. A caller that did
@@ -206,6 +215,11 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
     const refusal = binaryRefusal(binding, context.nowDay);
     if (refusal !== null) refused.set(binding.id, refusal);
   }
+  // A required binary the registry never listed has no binding to refuse it: it is examined from the
+  // independent list, so a registry that lost an entry cannot shrink what RS looks for (round 4, P0).
+  for (const id of REQUIRED_BINARIES) {
+    if (!refused.has(id) && !binaries.some((binding) => binding.id === id)) refused.set(id, "missing-registration");
+  }
   for (const [path, content] of files) {
     if (!inSurface(path)) continue;
     if (path.endsWith("/")) continue; // a directory is not a file of the surface
@@ -223,13 +237,11 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
         if (new RegExp(pattern).test(content)) reasons.push(`referenced-non-admitted:${path}:${candidate.id}`);
       }
     }
+    for (const id of refused.keys()) {
+      if (mentions(id, content).length > 0) reasons.push(`referenced-unadmitted:${id}:${refused.get(id)!}`);
+    }
     for (const binding of binaries) {
-      if (refused.has(binding.id)) {
-        if (mentions(binding.id, content).length > 0) {
-          reasons.push(`referenced-unadmitted:${binding.id}:${refused.get(binding.id)!}`);
-        }
-        continue;
-      }
+      if (refused.has(binding.id)) continue;
       // The registry patterns are evaluated, not copied, and every occurrence of the id is: a file
       // that names the binary is admitted only when each occurrence lies inside a pattern of the
       // binary's own registry entry (review round 3: one covered occurrence used to clear the file).
