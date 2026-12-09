@@ -168,9 +168,15 @@ export interface BinaryRegistry {
 
 const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 
+/**
+ * A registry pattern, in the dialect rule RS evaluates: an optional leading `(?i)` for a
+ * case-insensitive reference, then a `RegExp` body. `(?i)` is not a JS flag, so it is stripped before
+ * the body is compiled — the same reading `check.ts` applies — and a pattern that only compiles
+ * without it is still refused here rather than silently ignored there.
+ */
 function regexpValid(pattern: string): boolean {
   try {
-    new RegExp(pattern);
+    new RegExp(pattern.startsWith("(?i)") ? pattern.slice(4) : pattern);
     return true;
   } catch {
     return false;

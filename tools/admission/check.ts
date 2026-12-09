@@ -238,7 +238,15 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
       }
     }
     for (const id of refused.keys()) {
-      if (mentions(id, content).length > 0) reasons.push(`referenced-unadmitted:${id}:${refused.get(id)!}`);
+      const binding = binaries.find((item) => item.id === id);
+      // An unresolved binary is refused wherever its own patterns reach as well: a pattern the
+      // registry declares is a reference to that binary, and leaving it out let an entry's pattern
+      // decide whether the reference was examined at all (review round 4, P0). A required binary the
+      // registry never listed has no patterns, so only its name can name it.
+      const patterns = binding?.referencePatterns ?? [];
+      if (mentions(id, content).length > 0 || covers(patterns, content, 0, content.length)) {
+        reasons.push(`referenced-unadmitted:${id}:${refused.get(id)!}`);
+      }
     }
     for (const binding of binaries) {
       if (refused.has(binding.id)) continue;
@@ -261,40 +269,63 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
 function occurrencesCovered(id: string, patterns: readonly string[], content: string): boolean {
   const occurrences = mentions(id, content);
   if (occurrences.length === 0) return true;
-  const spans: [number, number][] = [];
+  return occurrences.every(([start, end]) => covers(patterns, content, start, end));
+}
+
+/** True when some match of `patterns` encloses the whole of the `[start, end)` span of `content`. */
+function covers(patterns: readonly string[], content: string, start: number, end: number): boolean {
   for (const pattern of patterns) {
-    let flags = "g";
-    let source = pattern;
-    // `(?i)` is not a JS flag: honour it where a fixture or a registry writes it, or the match stays
-    // case-sensitive while claiming otherwise. `new RegExp` refuses anything else that will not compile.
-    if (source.startsWith("(?i)")) {
-      source = source.slice(4);
-      flags += "i";
-    }
-    let regexp: RegExp;
-    try {
-      regexp = new RegExp(source, flags);
-    } catch {
-      continue;
-    }
+    const regexp = compileReference(pattern);
+    if (regexp === null) continue;
     for (const match of content.matchAll(regexp)) {
       if (match[0].length === 0) continue;
-      spans.push([match.index!, match.index! + match[0].length]);
+      const at = match.index!;
+      if (at <= start && at + match[0].length >= end) return true;
     }
   }
-  return occurrences.every((at) => spans.some(([start, end]) => at >= start && at < end));
+  return false;
+}
+
+/** A registry pattern as a global `RegExp`, or `null` when it will not compile (it then covers nothing). */
+function compileReference(pattern: string): RegExp | null {
+  let flags = "g";
+  let source = pattern;
+  // `(?i)` is not a JS flag: honour it where a fixture or a registry writes it, or the match stays
+  // case-sensitive while claiming otherwise. `new RegExp` refuses anything else that will not compile.
+  if (source.startsWith("(?i)")) {
+    source = source.slice(4);
+    flags += "i";
+  }
+  try {
+    return new RegExp(source, flags);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Every whole-word, case-insensitive occurrence of `id`, by offset. The pattern escapes the id, so
- * the name is compared literally: `-` and `@` are not word characters, and `\b` around them would
- * make the boundaries vacuously true. The case of every occurrence counts, because a registry pattern
- * that reaches one spelling and not another would otherwise claim the file was evaluated in full.
+ * Every occurrence of `id` in `content`, by span, in either of the two forms a reference takes: the
+ * whole word (bounded by anything but a word character or `-`, which no identifier or version string
+ * continues) and the identifier an occurrence is embedded in (`guardKubectlCommand`). Both are
+ * case-insensitive, and the two searches are independent: an embedded occurrence is not a whole word,
+ * so a pattern-only or word-only search would miss one of the two forms entirely (review round 4, P0).
  */
-function mentions(id: string, content: string): number[] {
+function mentions(id: string, content: string): [number, number][] {
   if (!id.trim()) return [];
-  const pattern = new RegExp(`(?<![\\w-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi");
-  return [...content.matchAll(pattern)].map((match) => match.index!);
+  const literal = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const spans: [number, number][] = [];
+  for (const source of [`(?<![\\w-])${literal}(?![\\w-])`, `[A-Za-z0-9_$]*${literal}[A-Za-z0-9_$]*`]) {
+    for (const match of content.matchAll(new RegExp(source, "gi"))) {
+      const at = match.index!;
+      const end = at + match[0].length;
+      // An occurrence is reported once, by its own span: a longer identifier that contains the word
+      // covers the word, so only the identifier is tested. That is the stricter form, and reporting
+      // both would make the identifier's coverage depend on the word's pattern.
+      if (spans.some(([start, stop]) => at >= start && end <= stop)) continue;
+      spans.push([at, end]);
+    }
+  }
+  return spans.sort((left, right) => left[0] - right[0]);
 }
 
 /**

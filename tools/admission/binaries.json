@@ -22,8 +22,8 @@
       "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
       "license": "Apache-2.0",
       "checksumSource": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256",
-      "referencePatterns": ["\\b[kK]ubectl\\b"],
-      "note": "Cluster transport of packages/sentbase-recovery (exec into the tenant pod)."
+      "referencePatterns": ["(?i)[A-Za-z0-9_$]*kubectl[A-Za-z0-9_$]*"],
+      "note": "Cluster transport of packages/sentbase-recovery (exec into the tenant pod). The pattern is case-insensitive and spans the whole identifier, so it covers the embedded `guardKubectlCommand` as well as the quoted name: a pattern bounded by `\\b` reaches only the whole word and leaves the embedded reference uncovered."
     }
   ]
 }

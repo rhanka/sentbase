@@ -215,6 +215,67 @@ describe("rule RS: referenced binaries", () => {
     expect(reasons).toEqual(["referenced-unadmitted:kubectl:missing-registration"]);
   });
 
+  // Review round 4, P0: an unresolved binary could escape through its own registered patterns — a
+  // file that matches `\b[kK]ubectl\b` was refused only because that pattern also happens to catch
+  // the whole-word name, so a pattern written wider (or narrower) than the id decided whether the
+  // reference was examined at all. Detection is the union of two independent searches: the name
+  // (whole word and embedded in a longer identifier, case-insensitively) and every registered pattern.
+  it("refuses an unresolved binary a registered pattern reaches without the whole-word name", () => {
+    // `kubectlCommand` alone: the id never occurs as a whole word, so name detection alone would let
+    // this file through. The entry is unresolved, so its pattern must refuse the reference.
+    const reasons = ruleReasons(surface("const runner = kubectlCommand(args);\n"), {
+      ...context([]),
+      binaryReferences: [
+        {
+          id: "kubectl",
+          referencePatterns: ["kubectlCommand"],
+          resolved: false,
+          scope: "lab-only",
+          refused: "no-registered-artifact",
+          expires: null,
+        },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:kubectl:no-registered-artifact"]);
+  });
+
+  it("refuses an unresolved binary whose pattern is wider than the id it stands for", () => {
+    // A fixture registry pattern that catches the wrapper by name: the id `kctl` appears nowhere, and
+    // only the registered pattern ties the file to the unresolved binary.
+    const reasons = ruleReasons(surface("const wrapper = kctlWrapper;\n"), {
+      ...context([]),
+      binaryReferences: [
+        {
+          id: "kctl",
+          referencePatterns: ["kctlWrapper"],
+          resolved: false,
+          scope: "lab-only",
+          refused: "no-registered-artifact",
+          expires: null,
+        },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:kctl:no-registered-artifact"]);
+  });
+
+  it("still refuses an unresolved binary whose patterns match nothing, when the file names it", () => {
+    // The two searches are independent: a pattern that reaches nothing does not switch detection off.
+    const reasons = ruleReasons(surface("RUN install /out/s5cmd /usr/local/bin/s5cmd"), {
+      ...context([]),
+      binaryReferences: [
+        {
+          id: "s5cmd",
+          referencePatterns: ["s5cmdShadow"],
+          resolved: false,
+          scope: "lab-only",
+          refused: "no-registered-artifact",
+          expires: null,
+        },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:s5cmd:no-registered-artifact"]);
+  });
+
   it("refuses each unresolved binary the surface names, by its own reason", () => {
     // Both bindings failed to resolve, and the surface names both: each fails on its own, so a file
     // cannot ride on the other's clearance (review round 3, P1: one covered occurrence is not a
@@ -356,10 +417,12 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
   });
 
   it("accepts a file whose every occurrence the patterns cover", () => {
-    // The same file, under the registry pattern that reaches both spellings: nothing escapes.
+    // Two occurrences, one pattern: the whole-word name and the identifier it is embedded in. The
+    // identifier is not a whole word, so `\b[kK]ubectl\b` covers only one of the two references and
+    // is refused by the test above; a pattern has to enclose both spans to admit the file.
     const reasons = ruleReasons(
       surface("export function guardKubectlCommand(args) {}\nconst guarded = \"Kubectl\";\n"),
-      context([binding({ id: "kubectl", referencePatterns: ["\\b[kK]ubectl\\b"] })]),
+      context([binding({ id: "kubectl", referencePatterns: ["(?i)\\w*kubectl\\w*"] })]),
     );
     expect(reasons).toEqual([]);
   });
