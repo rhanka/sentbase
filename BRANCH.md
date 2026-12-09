@@ -300,3 +300,9 @@ Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
   drives a pattern that genuinely reaches one occurrence and not the other. Tests: three prefix-only
   patterns, a match straddling the start and stopping inside, and the enclosing pattern that admits
   the same file; the prefix case fails against the start-offset check and passes on the span check.
+- [x] **P1 — misleading regression test.** The `guardKubectlCommand` test that claimed
+  `\b[kK]ubectl\b` covered an identifier it never reaches is replaced. The new test separates the two
+  properties: detection — a file whose only reference is the identifier, under a pattern that matches
+  nothing, is refused; and coverage — the word-bounded pattern, a case-only pattern and the
+  identifier-spanning pattern are each applied to the same file, only the last admitting it. The
+  test fails under whole-word-only detection and passes with embedded-identifier detection.

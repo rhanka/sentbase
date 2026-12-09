@@ -395,15 +395,38 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
     expect(reasons).toContain("referenced-unadmitted:s5cmd:exception-received");
   });
 
-  it("refuses a release binding the surface names nowhere it is covered", () => {
-    // A pattern that misses a spelling the surface actually uses cannot carry RS's weight: the file
-    // writes `Kubectl` (an exported identifier) and the registry's `\bkubectl\b` never matches it,
-    // so the reference was never evaluated. RS refuses the id rather than trusting the pattern.
-    const reasons = ruleReasons(
-      surface("export function guardKubectlCommand(args) {\n  throw new Error(\"Kubectl override refused\");\n}\n"),
-      context([binding({ id: "kubectl", referencePatterns: ["\\bkubectl\\b"] })]),
-    );
-    expect(reasons).toContain("referenced-unadmitted:kubectl:reference-pattern");
+  it("detects an embedded identifier the whole-word pattern never reaches", () => {
+    // Review round 4, P1: the previous version of this test claimed `\b[kK]ubectl\b` *covered* the
+    // identifier `guardKubectlCommand`, which it never does — `\b` cannot match between `guard` and
+    // `Kubectl`, so the reference was not covered, it was simply not detected. The two things are
+    // separated here. First, detection: a file whose only reference is the identifier, under a
+    // registry pattern that reaches nothing, is refused whatever the pattern says.
+    const identifier = "export function guardKubectlCommand(args) {}\n";
+    expect(ruleReasons(surface(identifier), context([
+      binding({ id: "kubectl", referencePatterns: ["kubectlShadow"] }),
+    ]))).toEqual(["referenced-unadmitted:kubectl:reference-pattern"]);
+    // Then coverage, one pattern per spelling the pattern can take. The word-bounded pattern misses
+    // the identifier, so the file is refused; a case-only pattern reaches the inner `Kubectl` but not
+    // the identifier it sits in, so the whole span is uncovered; the identifier-spanning pattern is
+    // the only one that encloses it, and with it the same file is admitted.
+    for (const pattern of ["\\b[kK]ubectl\\b", "(?i)kubectl"]) {
+      expect(ruleReasons(surface(identifier), context([binding({ id: "kubectl", referencePatterns: [pattern] })]))
+        , `pattern ${pattern} does not cover the identifier`).toEqual([
+        "referenced-unadmitted:kubectl:reference-pattern",
+      ]);
+    }
+    expect(ruleReasons(surface(identifier), context([
+      binding({ id: "kubectl", referencePatterns: ["(?i)[A-Za-z0-9_$]*kubectl[A-Za-z0-9_$]*"] }),
+    ]))).toEqual([]);
+    // The same file with both spellings is admitted by the spanning pattern and refused by the
+    // word-bounded one, so the difference is coverage and not detection: both files are examined.
+    const both = "export function guardKubectlCommand(args) {}\nconst guarded = \"Kubectl\";\n";
+    expect(ruleReasons(surface(both), context([
+      binding({ id: "kubectl", referencePatterns: ["(?i)[A-Za-z0-9_$]*kubectl[A-Za-z0-9_$]*"] }),
+    ]))).toEqual([]);
+    expect(ruleReasons(surface(both), context([
+      binding({ id: "kubectl", referencePatterns: ["\\b[kK]ubectl\\b"] }),
+    ]))).toEqual(["referenced-unadmitted:kubectl:reference-pattern"]);
   });
 
   it("refuses a file when one of two occurrences escapes the patterns", () => {
