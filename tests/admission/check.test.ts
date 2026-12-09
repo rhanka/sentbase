@@ -241,6 +241,28 @@ describe("rule RS", () => {
     allowedDigests: new Set(["2".repeat(64)]),
     nonAdmittedReferences: ["ghcr.io/x/y:2", `ghcr.io/x/y@sha256:${"3".repeat(64)}`],
     candidates: [{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }],
+    nowDay,
+  };
+
+  const BINARY_SHA = "b".repeat(64);
+  const BINARY_URL = "https://example.org/s5cmd_2.3.0_Linux-64bit.tar.gz";
+
+  /**
+   * The artifact subject a binary's pin resolves to: the scope comes from the binding under test and
+   * the reasons from its verdict, so an `exception-received` binding needs the live decision this
+   * fixture does not model and gets the reasons of a blocked subject instead.
+   */
+  const artifactRow = (binding: { scope: string; verdict: string; expires?: string | null; id?: string }): Subject => {
+    const digest = `sha256:${BINARY_SHA}`;
+    const reasons = binding.verdict === "conforming" ? [] : ["ledger-not-admitted"];
+    return {
+      kind: "artifact",
+      ref: digest,
+      digest,
+      scope: binding.scope,
+      reasons,
+      evidence: { packages: [] },
+    };
   };
 
   it("reports a candidate named in a surface file", () => {
@@ -295,7 +317,9 @@ describe("rule RS", () => {
     // A second cross review found the required-binary check satisfied by the registry entry alone:
     // re-scoping `s5cmd` to `lab-only`, or a blocked subject, still cleared the surface. The binary
     // is now resolved to the subject its pin produced, and only an eligible scope with an admitted
-    // verdict may be named by the release surface.
+    // verdict may be named by the release surface. The case lives on `Dockerfile.alpine` alone: that
+    // file is where the release surface names `s5cmd`, and the other required binary stays unpinned so
+    // this test isolates the scope and verdict rules.
     const binding = (overrides: Record<string, unknown>) => ({
       id: "s5cmd",
       referencePatterns: ["\\bs5cmd\\b"],
@@ -307,20 +331,52 @@ describe("rule RS", () => {
     const run = (bindings: ReturnType<typeof binding>[]) => {
       const input = fixture();
       input.files = new Map([["Dockerfile.alpine", "RUN install /out/s5cmd /usr/local/bin/s5cmd\n"]]);
-      input.binaryReferences = bindings;
-      return checkRegister(input);
+      input.subjects = [...input.subjects, artifactRow(bindings[0] ?? binding({}))];
+      const rows = evaluateSubjects(input.subjects, POLICY, [], nowDay);
+      input.verdictsText = renderVerdicts(POLICY, rows);
+      input.reportText = renderReport(rows);
+      input.artifacts.set(BINARY_SHA, {
+        sha256: BINARY_SHA, urls: [BINARY_URL], byteLength: 1, kind: "binary", referencedImages: [], scanner: { version: 2 },
+      });
+      input.artifactPins = [{ key: "s5cmd", url: BINARY_URL, sha256: BINARY_SHA, kind: "binary", scope: "release" }];
+      // The registry entry is the only description of the binary the rule takes: the operator and the
+      // verdict come from the register, through `binaryBindings`.
+      input.binaryReferences = [{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }];
+      const report = checkRegister(input);
+      expect(report.drift).toEqual([]);
+      return report;
     };
-    expect(run([binding({})]).exitCode).toBe(0);
+    // The admitted case has no RS failure at all: this fixture names `s5cmd` alone, and the required
+    // binaries it does not declare are only refused where the surface names them.
+    expect(run([binding({})]).failures).toEqual([]);
     const labOnly = run([binding({ scope: "lab-only" })]);
     expect(labOnly.exitCode).toBe(1);
     expect(labOnly.failures).toContain("referenced-unadmitted:s5cmd:lab-only");
+    // A blocked artifact row is no subject at all, so the pin resolves to nothing: the surface is
+    // refused as unresolved rather than reported as a blocked verdict (review round 3, P0).
     const blocked = run([binding({ verdict: "blocked" })]);
-    expect(blocked.failures).toContain("referenced-unadmitted:s5cmd:blocked");
-    // An exception-received binding without a live decision behind it admits nothing either.
+    expect(blocked.failures).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
+    // An exception-received row whose decision this fixture never loads keeps the reasons of its
+    // subject, so the register reads it as blocked and the pin resolves to nothing either.
     const lapsed = run([binding({ verdict: "exception-received", expires: "2026-12-08" })]);
-    expect(lapsed.failures).toContain("referenced-unadmitted:s5cmd:exception-received");
+    expect(lapsed.failures).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
+  });
+
+  it("refuses a binary the register resolves to no artifact row, whatever the caller passes in", () => {
+    // Review round 3, P0: `checkRegister` used to forward a caller-supplied `verdict` whenever the
+    // pin resolved to no artifact row, so an injected pre-admitted binding cleared the surface and
+    // the rule never saw the register. The only input left is the registry's id and patterns: the
+    // resolution is the register's, and an entry it cannot resolve is `blocked` by name.
+    const input = fixture();
+    input.files = new Map([["Dockerfile.alpine", "RUN install /out/s5cmd /usr/local/bin/s5cmd\n"]]);
+    input.binaryReferences = [{ id: "s5cmd", referencePatterns: ["\\bs5cmd\\b"] }];
+    const report = checkRegister(input);
+    expect(report.exitCode).toBe(1);
+    expect(report.failures).toContain("referenced-unadmitted:s5cmd:no-registered-artifact");
   });
 });
+
+
 
 describe("surface matching", () => {
   it("applies the policy glob to direct children and recursive matches", () => {
@@ -330,6 +386,7 @@ describe("surface matching", () => {
       allowedDigests: new Set<string>(),
       nonAdmittedReferences: [],
       candidates: [{ id: "wal-g", referencePatterns: ["\\bwal-g\\b"] }],
+      nowDay,
     };
     expect(ruleReasons(new Map([["Dockerfile.alpine", "wal-g"]]), context).length).toBe(1);
     expect(ruleReasons(new Map([["packages/a/src/x.ts", "wal-g"]]), context).length).toBe(1);
