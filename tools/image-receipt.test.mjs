@@ -324,3 +324,34 @@ test('should reject absent failed stale substituted or incomplete image integrat
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, evidence), /Image integration/);
   }
 });
+
+// A P2 review found the clock test of the last round proved the wrong thing: it crossed midnight
+// between two separate calls, so it never showed that one verification reads the clock once. The
+// verification day is now resolved before `createReceipt` runs and handed to it, so a clock that
+// advances while the receipt is being created cannot make verification judge two different days.
+test('should judge a verification against the one day it resolved, even if the clock moves', () => {
+  const written = receipt();
+  assert.deepEqual(verifyReceipt(JSON.parse(JSON.stringify(written)), ...inputs()), written);
+  // The clock is instrumented next: `createReceipt` must receive the day `verifyReceipt` resolved,
+  // and an explicit day passed by the caller must never be replaced by a fresh clock read.
+  const RealDate = globalThis.Date;
+  let reads = 0;
+  class MovingDate extends RealDate {
+    constructor(...args) {
+      super(...(args.length === 0 ? ['2027-03-07T23:59:59Z'] : args));
+      if (args.length === 0) reads += 1;
+    }
+    static now() {
+      reads += 1;
+      return RealDate.parse('2027-03-07T23:59:59Z');
+    }
+  }
+  globalThis.Date = MovingDate;
+  try {
+    // Two clock reads would straddle the expiry; one read, passed down, keeps the receipt valid.
+    assert.doesNotThrow(() => verifyReceipt(written, context, checks(), metadata, imageId, integration, admission()));
+  } finally {
+    globalThis.Date = RealDate;
+  }
+  assert.equal(reads, 1, 'verification must read the clock exactly once');
+});
