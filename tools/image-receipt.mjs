@@ -47,7 +47,7 @@ function resolveDay(value) {
  * source it names (review P0: the returned expiry used to come from the exception list alone).
  */
 function earliestReliedOnExpiry(admission) {
-  const exceptions = admission.exceptions ?? [];
+  const exceptions = admission.exceptions;
   if (!Array.isArray(exceptions)) throw Error('The admission status carries a malformed exception list');
   const sources = [];
   for (const exception of exceptions) {
@@ -67,34 +67,34 @@ function earliestReliedOnExpiry(admission) {
   if (admittedVerdicts.includes(own.verdict) && own.verdict !== 'conforming' && ownExpiry === null) {
     throw Error('Our own image carries no expiry: the receipt cannot bound its validity');
   }
-  if (ownExpiry !== null) sources.push(ownExpiry);
-  const reported = admission.earliestExpiry ?? null;
-  if (reported !== null && (typeof reported !== 'string' || !isUtcDay(reported))) {
+  // The headline is the minimum of the exception list, exactly: an empty list has nothing to
+  // summarize and carries `null`, a non-empty one carries its own earliest. Any other pair is a
+  // status whose summary disagrees with what it lists — a later headline overstates the release's
+  // validity, an earlier one bounds it to a day no exception states — and is refused as inconsistent
+  // rather than quietly corrected (review round 4, P0).
+  const reported = admission.earliestExpiry;
+  if (reported !== null && !isUtcDay(reported)) {
     throw Error('The admission status carries a malformed expiry');
   }
-  // A status that names exceptions publishes their earliest as its own headline: without one, the
-  // receipt would derive an expiry the status never stated, and every later comparison would bound
-  // the release to a day its reader cannot find in it (review round 3, P1).
-  if (exceptions.length > 0 && reported === null) {
-    throw Error('The admission status names exceptions but carries no headline expiry');
+  const stated = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
+  if (reported !== stated) {
+    throw Error('The admission status is inconsistent: its headline expiry is not the earliest of the exceptions it lists');
   }
   if (reported !== null) sources.push(reported);
-  const earliest = sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
-  // The status's own headline must be the earliest of everything it names; a later one is a status
-  // that overstates its validity, and the receipt refuses it rather than quietly shortening it.
-  if (reported !== null && earliest !== null && reported !== earliest) {
-    throw Error('The admission status misstates the earliest expiry of the release it describes');
-  }
-  return earliest;
+  if (ownExpiry !== null) sources.push(ownExpiry);
+  return sources.length === 0 ? null : sources.reduce((low, day) => (day < low ? day : low));
 }
 
 /**
  * The admission status fields the receipt requires, each with the rule its value must satisfy. They
- * are named here, once: `sourceSha`, `policySha256`, `verdictsSha256`, `gate` and `ourImage.verdict`.
- * A status that omits or malforms one is refused by name, before any expiry rule reads it: every
- * expiry rule below decides on `ourImage.verdict`, and every comparison on the source and the hashes,
- * so an incomplete status must never reach them (round-3 review: "reject inconsistent or incomplete
- * status" was still only partly done).
+ * are named here, once: `sourceSha`, `policySha256`, `verdictsSha256`, `gate`, `ourImage.verdict`,
+ * and the exception summary itself — `exceptions` (an array, possibly empty) and `earliestExpiry` (a
+ * day, or `null`). A status that omits or malforms one is refused by name, before any expiry rule
+ * reads it: every expiry rule below decides on `ourImage.verdict`, and every comparison on the source
+ * and the hashes, so an incomplete status must never reach them (round-3 review: "reject inconsistent
+ * or incomplete status" was still only partly done). The summary is required because an omitted one
+ * reads as "nothing to bound": a release whose dependencies carry exceptions would then pass with a
+ * receipt of unbounded validity (review round 4, P0).
  */
 const REQUIRED_STATUS_FIELDS = [
   ['sourceSha', (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)],
@@ -102,6 +102,11 @@ const REQUIRED_STATUS_FIELDS = [
   ['verdictsSha256', (value) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)],
   ['gate', (value) => typeof value === 'string' && value.trim().length > 0],
   ['ourImage', (value) => Boolean(value) && typeof value === 'object' && typeof value.verdict === 'string'],
+  ['exceptions', (value) => Array.isArray(value)
+    && value.every(exception => Boolean(exception) && typeof exception === 'object'
+      && typeof exception.id === 'string' && exception.id.trim().length > 0
+      && typeof exception.expires === 'string' && isUtcDay(exception.expires))],
+  ['earliestExpiry', (value) => value === null || isUtcDay(value)],
 ];
 
 function refuseIncompleteStatus(admission) {

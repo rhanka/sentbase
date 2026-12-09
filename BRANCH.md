@@ -283,3 +283,13 @@ Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
   pattern covers it. Tests: a registered pattern reaching `kubectlCommand` with no whole-word name, a
   pattern wider than the id it stands for, and a pattern that matches nothing while the file still
   names the binary.
+- [x] **P0 — incomplete expiry evidence.** `REQUIRED_STATUS_FIELDS` now carries the exception summary:
+  `exceptions` (an array, possibly empty, each entry a named real day) and `earliestExpiry` (a real day
+  or an explicit `null`). Both are required, so an omitted summary can no longer read as "nothing to
+  bound". `earliestReliedOnExpiry` enforces the consistency of the pair: an empty list carries `null`,
+  and a non-empty one carries exactly its own minimum — a later headline overstates the release's
+  validity, an earlier one bounds it to a day no exception states, and both are refused as
+  inconsistent. Tests: each field omitted, explicitly `undefined`, malformed list entries and headline
+  types, the empty/null and non-empty/minimum consistent cases, and both inconsistent directions
+  through `createReceipt` and `verifyReceipt`. The round-3 tests that drove the old absent-headline
+  path now assert the pair the new rules require.

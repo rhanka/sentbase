@@ -14,7 +14,8 @@ const checks = () => Object.fromEntries(jobs.map(job => [job, { result: 'success
 const integration = { result: 'success', sourceSha: sha, imageDigest, imageId,
   checks: ['sql-write-read', 'restart-recovery'] };
 const admission = () => ({ sourceSha: sha, policySha256, verdictsSha256, gate: 'pass',
-  ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } });
+  ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+  exceptions: [{ id: 'EX-20261208-01', expires: '2027-03-08' }], earliestExpiry: '2027-03-08' });
 const today = '2026-12-08';
 const inputs = () => [context, checks(), metadata, imageId, integration, admission(), today];
 const receipt = () => createReceipt(...inputs());
@@ -25,7 +26,8 @@ test('should bind a receipt to the built image, the jobs and the admission statu
   assert.equal(result.imageDigest, imageDigest);
   assert.deepEqual(result.testedJobs, jobs.map(job => ({ job, sha })));
   assert.deepEqual(result.admission, {
-    policySha256, verdictsSha256, status: 'pass', earliestExpiry: '2027-03-08' });
+    policySha256, verdictsSha256, status: 'pass', earliestExpiry: '2027-03-08',
+    exceptions: [{ id: 'EX-20261208-01', expires: '2027-03-08' }] });
   assert.deepEqual(verifyReceipt(JSON.parse(JSON.stringify(result)), ...inputs()), result);
 });
 
@@ -203,21 +205,22 @@ test('should refuse a status that understates the earliest expiry of its excepti
   // The status names two exceptions but reports a later expiry: the receipt refuses the mismatch.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-03-08' }],
-    earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
+    earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /inconsistent/);
 });
 
 test('should refuse a status whose exception list has no headline expiry', () => {
   // The headline is the only place the status states what a reader can rely on: a non-empty list with
-  // no headline leaves the receipt to derive an expiry the status never published, so it is refused.
+  // no headline leaves the receipt to derive an expiry the status never published, so it is refused —
+  // an absent headline is an incomplete status, a null one with a non-empty list an inconsistent one.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'conforming', earliestExpiry: null },
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
-    earliestExpiry: undefined }, DAY('2026-12-08')), /headline/);
+    earliestExpiry: undefined }, DAY('2026-12-08')), /incomplete/);
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'conforming', earliestExpiry: null },
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
-    earliestExpiry: null }, DAY('2026-12-08')), /headline/);
-  // An empty list with no headline is a conforming status: there is nothing to bound.
+    earliestExpiry: null }, DAY('2026-12-08')), /inconsistent/);
+  // An empty list with a null headline is a conforming status: there is nothing to bound.
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'conforming', earliestExpiry: null }, exceptions: [], earliestExpiry: null },
   DAY('2026-12-08')));
@@ -237,23 +240,32 @@ test('should refuse a date that is not a real calendar day', () => {
   }
   // That day cannot bypass an expired exception either: the comparison never happens.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-    { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } },
+    { ...admission(), ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+      exceptions: [], earliestExpiry: null },
     DAY('2027-00-00')), /UTC day/);
   // As an expiry, of an exception and of our own image.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-13-99' }],
-    earliestExpiry: '2027-03-08' }, DAY('2026-12-08')), /expiry/);
+    earliestExpiry: '2027-13-99' }, DAY('2026-12-08')), /expiry|incomplete/);
   // A leap day is a real day, so it passes the calendar check.
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
     ourImage: { verdict: 'exception-received', earliestExpiry: '2028-02-29' },
-    exceptions: [], earliestExpiry: '2028-02-29' }, DAY('2028-02-28')));
+    exceptions: [], earliestExpiry: null }, DAY('2028-02-28')));
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2028-02-29' },
+    exceptions: [{ id: 'EX-20261208-01', expires: '2028-02-29' }],
+    earliestExpiry: '2028-02-29' }, DAY('2028-02-28')));
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+    exceptions: [{ id: 'EX-20261208-01', expires: '2028-02-30' }],
+    earliestExpiry: '2028-02-29' }, DAY('2028-02-28')), /expiry|incomplete/);
 });
 test('should never extend the receipt past our own image expiry', () => {
   // The reviewer's exact case: the list is later than our own image, which stays the binding expiry.
   const reviewer = {
     ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
     exceptions: [{ id: 'EX-20261208-02', expires: '2027-06-01' }],
-    earliestExpiry: '2027-03-08',
+    earliestExpiry: '2027-06-01',
   };
   const result = createReceipt(context, checks(), metadata, imageId, integration,
     { ...admission(), ...reviewer }, DAY('2026-12-08'));
@@ -261,9 +273,12 @@ test('should never extend the receipt past our own image expiry', () => {
   // The image is refused on its own expiry, not on June's.
   assert.throws(() => verifyReceipt(result, context, checks(), metadata, imageId, integration,
     { ...admission(), ...reviewer }, DAY('2027-03-08')), /lapsed/);
-  // A reported earliest that claims June, with our image on March, is an inconsistent status.
+  // A headline that disagrees with the list is an inconsistent status: a later one overstates the
+  // release's validity, an earlier one bounds it to a day no exception states.
   assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
-    { ...admission(), ...reviewer, earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /earliest expiry/);
+    { ...admission(), ...reviewer, earliestExpiry: '2027-09-01' }, DAY('2026-12-08')), /inconsistent/);
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+    { ...admission(), ...reviewer, earliestExpiry: '2027-01-01' }, DAY('2026-12-08')), /inconsistent/);
 });
 
 test('should validate our own image expiry on its own', () => {
@@ -364,8 +379,9 @@ test('should judge a verification against the one day it resolved, even if the c
 // skipped over, so the fields the receipt requires are listed here, one test per field.
 test('should refuse a status missing any field the receipt relies on', () => {
   const complete = { sourceSha: sha, policySha256, verdictsSha256, gate: 'pass',
-    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' } };
-  for (const field of ['sourceSha', 'policySha256', 'verdictsSha256', 'gate', 'ourImage']) {
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+    exceptions: [], earliestExpiry: null };
+  for (const field of ['sourceSha', 'policySha256', 'verdictsSha256', 'gate', 'ourImage', 'exceptions', 'earliestExpiry']) {
     const { [field]: _omitted, ...incomplete } = complete;
     assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, incomplete, DAY('2026-12-08')),
       /admission status/, `a status without ${field} must be refused`);
@@ -378,4 +394,63 @@ test('should refuse a status missing any field the receipt relies on', () => {
     { ...complete, gate: undefined }, DAY('2026-12-08')), /admission status/);
   // The complete status still passes, so the check refuses only what is missing.
   assert.ok(createReceipt(context, checks(), metadata, imageId, integration, complete, DAY('2026-12-08')));
+});
+
+// A fourth review found the exception summary still optional: a status that omitted `exceptions` and
+// `earliestExpiry` altogether was read as "nothing to bound", so a release whose dependencies carry
+// exceptions could pass with a receipt of unbounded validity. Both fields are now required — present,
+// with `exceptions` an array (possibly empty) and `earliestExpiry` a day or null — and their
+// consistency is enforced: an empty list carries a null headline, a non-empty one carries exactly the
+// minimum of its expiries.
+test('should refuse a status that does not publish its exception summary', () => {
+  const complete = { ...admission(),
+    ourImage: { verdict: 'exception-received', earliestExpiry: '2027-03-08' },
+    exceptions: [], earliestExpiry: null };
+  // The complete status, with both fields present, still passes.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, complete, DAY('2026-12-08')));
+  for (const field of ['exceptions', 'earliestExpiry']) {
+    const { [field]: _omitted, ...incomplete } = complete;
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, incomplete,
+      DAY('2026-12-08')), /incomplete/, `a status without ${field} must be refused`);
+    // Whichever entry point reads the status refuses it.
+    assert.throws(() => verifyReceipt(receipt(), context, checks(), metadata, imageId, integration,
+      incomplete, DAY('2026-12-08')), /incomplete/);
+    // An explicit `undefined` is the same omission as an absent key.
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...complete, [field]: undefined }, DAY('2026-12-08')), /incomplete/);
+  }
+  // A malformed pair is refused as well: `exceptions` is a list of named expiries, never another type.
+  for (const exceptions of [{}, 'none', 0, [{ id: 'EX-1' }], [{ expires: '2027-03-08' }]]) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...complete, exceptions }, DAY('2026-12-08')), /incomplete|malformed/);
+  }
+  // And the headline is a day or an explicit null.
+  for (const earliestExpiry of ['March', '2027-13-99', 0, {}]) {
+    assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration,
+      { ...complete, earliestExpiry }, DAY('2026-12-08')), /incomplete|malformed/);
+  }
+});
+
+test('should enforce the consistency of the exception summary', () => {
+  const own = { verdict: 'conforming', earliestExpiry: null };
+  // An empty list carries a null headline: a headline with nothing to summarize is an inconsistent
+  // status, so it is refused rather than trusted.
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: own, exceptions: [], earliestExpiry: '2027-03-08' }, DAY('2026-12-08')), /inconsistent/);
+  // A non-empty list carries the minimum of its own expiries, never a later one and never an earlier
+  // one the list does not state.
+  const list = [{ id: 'EX-20261208-01', expires: '2027-03-08' }, { id: 'EX-20261208-02', expires: '2027-06-01' }];
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: own, exceptions: list, earliestExpiry: '2027-03-08' }, DAY('2026-12-08')));
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: own, exceptions: list, earliestExpiry: '2027-06-01' }, DAY('2026-12-08')), /inconsistent/);
+  assert.throws(() => createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: own, exceptions: list, earliestExpiry: '2027-01-01' }, DAY('2026-12-08')), /inconsistent/);
+  // A single exception still states itself.
+  assert.ok(createReceipt(context, checks(), metadata, imageId, integration, { ...admission(),
+    ourImage: own, exceptions: [list[1]], earliestExpiry: list[1].expires }, DAY('2026-12-08')));
+  // The same inconsistent pair is refused through verification too.
+  assert.throws(() => verifyReceipt(receipt(), context, checks(), metadata, imageId, integration,
+    { ...admission(), ourImage: own, exceptions: [], earliestExpiry: '2027-03-08' },
+    DAY('2026-12-08')), /inconsistent/);
 });
