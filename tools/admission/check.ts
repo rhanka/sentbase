@@ -242,9 +242,12 @@ export function ruleReasons(files: Map<string, string>, context: RuleContext): s
       // An unresolved binary is refused wherever its own patterns reach as well: a pattern the
       // registry declares is a reference to that binary, and leaving it out let an entry's pattern
       // decide whether the reference was examined at all (review round 4, P0). A required binary the
-      // registry never listed has no patterns, so only its name can name it.
+      // registry never listed has no patterns, so only its name can name it. The two searches are
+      // independent — a mention of the name anywhere, a match of any pattern anywhere — so neither
+      // can switch the other off (review round 5, P0: containment in the whole file reached only a
+      // file that was itself one match).
       const patterns = binding?.referencePatterns ?? [];
-      if (mentions(id, content).length > 0 || covers(patterns, content, 0, content.length)) {
+      if (mentions(id, content).length > 0 || matchesAny(patterns, content)) {
         reasons.push(`referenced-unadmitted:${id}:${refused.get(id)!}`);
       }
     }
@@ -270,6 +273,23 @@ function occurrencesCovered(id: string, patterns: readonly string[], content: st
   const occurrences = mentions(id, content);
   if (occurrences.length === 0) return true;
   return occurrences.every(([start, end]) => covers(patterns, content, start, end));
+}
+
+/**
+ * True when some pattern of the registry matches anywhere in `content`, the existence half of the
+ * reference search: a registered pattern is a way of spelling the binary, so one non-empty match
+ * anywhere in the file makes the file a reference to it, however much text surrounds the match. A
+ * pattern that does not compile reaches nothing.
+ */
+function matchesAny(patterns: readonly string[], content: string): boolean {
+  for (const pattern of patterns) {
+    const regexp = compileReference(pattern);
+    if (regexp === null) continue;
+    for (const match of content.matchAll(regexp)) {
+      if (match[0].length > 0) return true;
+    }
+  }
+  return false;
 }
 
 /** True when some match of `patterns` encloses the whole of the `[start, end)` span of `content`. */
