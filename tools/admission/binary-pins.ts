@@ -79,7 +79,7 @@ export async function runBinaryPins(
       errors.push(`${pin.id}: ${pin.checksumSource} unreachable (${(error as Error).message})`);
       continue;
     }
-    if (!confirmsPin(text, pin.sha256, pin.url)) {
+    if (!confirmsPin(text, pin.sha256, pin.url, pin.checksumSource)) {
       errors.push(`${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256} for ${artifactName(pin.url) || pin.url}`);
       continue;
     }
@@ -114,11 +114,13 @@ function isBareArtifact(name: string): boolean {
  * download `url` points at. A checksum of another build of the same release (the ARM64 archive, say)
  * names another file and therefore confirms nothing (review P1).
  *
- * `dl.k8s.io` publishes `<hex>` alone, with no filename, per artefact URL. Such a document is
- * accepted only when it is exactly one digest: a filename-less file carries no other evidence that
- * it describes this artefact, so it is bound by the URL it was fetched for and by nothing else.
+ * `dl.k8s.io` publishes `<hex>` alone, with no filename, per artefact URL. Such a document carries no
+ * evidence of its own about which artefact it describes, so it is accepted only when it is exactly
+ * one digest *and* `checksumSource` is the document the publisher serves for this exact download URL:
+ * `<url>.sha256`. Without that link the same digest would confirm every URL it was copied to — the
+ * ARM64 check would pass on the AMD64 pin (review round 3, P1).
  */
-export function confirmsPin(text: string, sha256: string, url: string): boolean {
+export function confirmsPin(text: string, sha256: string, url: string, checksumSource: string): boolean {
   const wanted = sha256.replace(/^sha256:/i, "").toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(wanted)) return false;
   const expected = artifactName(url);
@@ -126,11 +128,15 @@ export function confirmsPin(text: string, sha256: string, url: string): boolean 
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("#"));
-  // The single-digest form: one bare digest, nothing else. It carries no filename, so it can only
-  // describe a URL that denotes the artefact directly — never an archive a publisher also ships
-  // other builds of (an ARM64 digest must not confirm an AMD64 archive pin).
+  // The single-digest form: one bare digest, nothing else. It can only describe a URL that denotes
+  // the artefact directly — never an archive a publisher also ships other builds of — and only when
+  // the source is that URL's own checksum document.
   if (lines.length === 1 && /^[a-f0-9]{64}$/i.test(lines[0]!)) {
-    return isBareArtifact(expected) && lines[0]!.toLowerCase() === wanted;
+    return (
+      isBareArtifact(expected) &&
+      lines[0]!.toLowerCase() === wanted &&
+      checksumSource === `${url}.sha256`
+    );
   }
   for (const line of lines) {
     const fields = line.split(/\s+/);
