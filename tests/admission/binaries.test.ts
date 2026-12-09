@@ -407,13 +407,37 @@ describe("rule RS: a referenced binary needs an admitted release subject", () =>
   });
 
   it("refuses a file when one of two occurrences escapes the patterns", () => {
-    // The registry pattern reaches `guardKubectlCommand` but not the quoted `Kubectl` below it, so
-    // the file is half-evaluated: RS refuses it instead of clearing it on the covered spelling.
+    // The registry pattern reaches `kubectlCommand` but not the quoted `Kubectl` below it, so the
+    // file is half-evaluated: RS refuses it instead of clearing it on the covered spelling.
     const reasons = ruleReasons(
       surface("export function guardKubectlCommand(args) {}\nconst guarded = \"Kubectl\";\n"),
-      context([binding({ id: "kubectl", referencePatterns: ["([Kk]ubectl)Command"] })]),
+      context([binding({ id: "kubectl", referencePatterns: ["(?i)[a-z0-9_$]*kubectlCommand"] })]),
     );
     expect(reasons).toContain("referenced-unadmitted:kubectl:reference-pattern");
+  });
+
+  it("refuses a pattern that covers only a prefix of the occurrence", () => {
+    // Review round 4, P1: coverage used to test the start offset alone, so a pattern that matched
+    // `kube` accepted the reference `kubectl` — the identifier was never reached. The whole span is
+    // validated now: a match that starts inside or at the occurrence and stops before its end covers
+    // nothing.
+    for (const pattern of ["kube", "(?i)kube", "[A-Za-z0-9_$]*kube"]) {
+      const reasons = ruleReasons(surface("RUN install /out/kubectl /usr/local/bin\n"), context([
+        binding({ id: "kubectl", referencePatterns: [pattern] }),
+      ]));
+      expect(reasons, `pattern ${pattern} covers only a prefix`).toEqual([
+        "referenced-unadmitted:kubectl:reference-pattern",
+      ]);
+    }
+    // A match that starts before the occurrence but ends inside it covers nothing either.
+    const reasons = ruleReasons(surface("RUN install /out/kubectl /usr/local/bin\n"), context([
+      binding({ id: "kubectl", referencePatterns: ["install /out/kube"] }),
+    ]));
+    expect(reasons).toEqual(["referenced-unadmitted:kubectl:reference-pattern"]);
+    // The same file with a pattern that encloses the whole occurrence is admitted.
+    expect(ruleReasons(surface("RUN install /out/kubectl /usr/local/bin\n"), context([
+      binding({ id: "kubectl", referencePatterns: ["(?i)[a-z0-9_$]*kubectl"] }),
+    ]))).toEqual([]);
   });
 
   it("accepts a file whose every occurrence the patterns cover", () => {

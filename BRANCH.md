@@ -293,3 +293,10 @@ Fixes for `.h2a/REVIEW-L02B6-r4-chatgpt.md`, one commit per finding, test first.
   types, the empty/null and non-empty/minimum consistent cases, and both inconsistent directions
   through `createReceipt` and `verifyReceipt`. The round-3 tests that drove the old absent-headline
   path now assert the pair the new rules require.
+- [x] **P1 — incomplete occurrence coverage.** `occurrencesCovered` validates the whole span of every
+  occurrence through `covers`, which admits an occurrence only inside a match that starts at or before
+  it and ends at or after it. A pattern that reaches only a prefix (`kube`, or a match that begins
+  earlier and stops inside the identifier) no longer covers anything. The half-covered-file test now
+  drives a pattern that genuinely reaches one occurrence and not the other. Tests: three prefix-only
+  patterns, a match straddling the start and stopping inside, and the enclosing pattern that admits
+  the same file; the prefix case fails against the start-offset check and passes on the span check.
