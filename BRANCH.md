@@ -164,11 +164,19 @@ rule RS, and wire the admission gate into `make check` and CI so the register is
     Track decision for Q4 is written by the conductor through the `track` CLI: `01M9B9YX44SPVZ4MGH3TGC2RWD`
     (option A, outcome go, numbered). The exception note keeps `pending — written by the conductor` so the
     exception file hashes do not move.
-- [ ] **Lot 6 — Final validation**
-  - [ ] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
+- [ ] **Lot 6 — Final validation** (open until the owner sign-off below)
+  - [x] `make lint`, `make test`, `make vitest MAXWORKERS=2`, `make check-ts`, `make check-no-python`,
         `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`,
         `make check-admission-offline`, `make check-admission`, `make test-admission`.
-  - [ ] PR body = this `BRANCH.md`; CI green on the PR.
+  - [x] PR body = this `BRANCH.md`; CI green on the PR (all 8 jobs, run on the round-5 fixes).
+  - [x] Cross review, GPT-6.2 Extra High, six rounds: r1 CHANGES (4 P0, 7 P1), r2 CHANGES (2 P0, 4 P1),
+        r3 CHANGES (1 P0, 4 P1), r4 CHANGES (3 P0, 2 P1), r5 CHANGES (1 P0, 3 P1), r6 APPROVE (one P2:
+        a duplicated unresolved-alias test, non-blocking). Every finding fixed test-first, one commit each.
+  - [x] Conductor gates on the final HEAD: rust tests, check-admission-offline, check-admission,
+        test-admission, test-image-receipt, check-binary-pins, scope-check, check-attribution all pass.
+        `make vitest` locally: one unrelated timeout (`tests/parity/sql-smoke.test.ts`, the node health
+        endpoint did not come up under host load); green in CI.
+  - [x] CNPG lab, PostgreSQL 18 on operator 1.30.2: PITR, key rotation and S3 isolation passed (see above).
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
 
 ## Review round 2
