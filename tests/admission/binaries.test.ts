@@ -216,54 +216,16 @@ describe("rule RS: referenced binaries", () => {
   });
 
   // Review round 4, P0: an unresolved binary could escape through its own registered patterns — a
-  // file that matches `\b[kK]ubectl\b` was refused only because that pattern also happens to catch
+  // file that matches \b[kK]kubectl\b was refused only because that pattern also happens to catch
   // the whole-word name, so a pattern written wider (or narrower) than the id decided whether the
   // reference was examined at all. A refused binary is now examined twice, independently: by its name
   // (whole word and embedded in a longer identifier, case-insensitively) and by each pattern the
   // registry declares, matched anywhere in the file.
-  it("refuses an unresolved binary a registered pattern reaches without the whole-word name", () => {
-    // `kubectlCommand` alone: the id never occurs as a whole word, so name detection alone would let
-    // this file through. The entry is unresolved, so its pattern must refuse the reference.
-    const reasons = ruleReasons(surface("const runner = kubectlCommand(args);\n"), {
-      ...context([]),
-      binaryReferences: [
-        {
-          id: "kubectl",
-          referencePatterns: ["kubectlCommand"],
-          resolved: false,
-          scope: "lab-only",
-          refused: "no-registered-artifact",
-          expires: null,
-        },
-      ],
-    });
-    expect(reasons).toEqual(["referenced-unadmitted:kubectl:no-registered-artifact"]);
-  });
-
-  it("refuses an unresolved binary whose pattern is wider than the id it stands for", () => {
-    // A fixture registry pattern that catches the wrapper by name: the id `kctl` appears nowhere, and
-    // only the registered pattern ties the file to the unresolved binary.
-    const reasons = ruleReasons(surface("const wrapper = kctlWrapper;\n"), {
-      ...context([]),
-      binaryReferences: [
-        {
-          id: "kctl",
-          referencePatterns: ["kctlWrapper"],
-          resolved: false,
-          scope: "lab-only",
-          refused: "no-registered-artifact",
-          expires: null,
-        },
-      ],
-    });
-    expect(reasons).toEqual(["referenced-unadmitted:kctl:no-registered-artifact"]);
-  });
-
-  // Review round 5, P0: a registered pattern was evaluated with `covers(patterns, content, 0,
-  // content.length)`, which asks for a match spanning the *whole file*. A registry alias inside a
-  // larger body therefore reached nothing unless the binary's own name also appeared. The alias below
-  // (`objsync`, registered for `s5cmd`) names neither binary, and the file around it is a normal unit
-  // of code, so only an independent pattern-existence check can detect it.
+  //
+  // Review round 5, P0 and P1: the pattern search used to ask for a match spanning the whole file,
+  // and the fixtures of these tests spelled the id, so name detection alone passed them. The fixtures
+  // below declare synthetic aliases that name neither binary, inside a larger body of ordinary code:
+  // only an independent pattern-existence check detects them.
   const ALIAS_ENTRY = { id: "s5cmd", referencePatterns: ["\\bobjsync\\b"] };
   const ALIAS_BODY = [
     "import { spawn } from \"node:child_process\";",
@@ -275,7 +237,33 @@ describe("rule RS: referenced binaries", () => {
     "",
   ].join("\n");
 
+  it("refuses an unresolved binary whose pattern reaches an alias without the id anywhere", () => {
+    // Neither the id nor the other required binary appears in this file: the alias is the only
+    // reference, and it is the registry's own pattern that states it.
+    const reasons = ruleReasons(surface(ALIAS_BODY), {
+      ...context([]),
+      binaryReferences: [
+        { id: "s5cmd", referencePatterns: ALIAS_ENTRY.referencePatterns, resolved: false, scope: "lab-only", refused: "no-registered-artifact", expires: null },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:s5cmd:no-registered-artifact"]);
+  });
+
+  it("refuses an unresolved binary whose pattern is wider than the id it stands for", () => {
+    // A second alias, registered on its own: the id `kctl` appears nowhere, and only the registered
+    // pattern ties the file to the unresolved binary. Detection is by the pattern, not by a name.
+    const reasons = ruleReasons(surface("const wrapper = transferShim.run(args);\n"), {
+      ...context([]),
+      binaryReferences: [
+        { id: "kctl", referencePatterns: ["\\btransferShim\\b"], resolved: false, scope: "lab-only", refused: "no-registered-artifact", expires: null },
+      ],
+    });
+    expect(reasons).toEqual(["referenced-unadmitted:kctl:no-registered-artifact"]);
+  });
+
   it("refuses an unresolved binary whose pattern reaches an alias inside a larger file", () => {
+    // The alias sits in the middle of a normal unit of code, so a pattern test that had to span the
+    // whole file would miss it: the reference is real, and the file is refused.
     const reasons = ruleReasons(surface(ALIAS_BODY), {
       ...context([]),
       binaryReferences: [
@@ -287,7 +275,7 @@ describe("rule RS: referenced binaries", () => {
 
   it("accepts an alias inside a larger file once the binary is admitted", () => {
     // Same file, same pattern, resolved binding: the alias is a reference the register admits, so the
-    // file passes. Detection did not depend on the whole file being one match.
+    // file passes. Detection never depended on the whole file being one match.
     expect(ruleReasons(surface(ALIAS_BODY), {
       ...context([]),
       binaryReferences: [
