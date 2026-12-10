@@ -1515,38 +1515,145 @@ fn aggregate_item_default_name(item: &crate::ast::AggregateSelectItem, index: us
     }
 }
 
+/// Evaluate a SELECT-list expression (a literal, a scalar function, a
+/// `jsonb || jsonb` concatenation, or a `jsonb_build_object(...)` call) to
+/// a single value. Shared by the SELECT-expression executor and by the
+/// parser's constant folding for literal positions.
+pub(crate) fn eval_select_expr(expr: &crate::ast::SelectExpr) -> OpenDbResult<Value> {
+    use crate::ast::{SelectExpr, SelectFunction};
+    match expr {
+        SelectExpr::Literal(value) => Ok(value.clone()),
+        SelectExpr::Function(SelectFunction::Version) => Ok(Value::Text(
+            "opendb-node 0.1.0 on PostgreSQL 16.0 compatible".to_owned(),
+        )),
+        SelectExpr::Function(SelectFunction::Now | SelectFunction::CurrentTimestamp) => {
+            Ok(Value::Timestamp(wall_clock_microseconds()))
+        }
+        SelectExpr::JsonbConcat(left, right) => {
+            jsonb_concat_values(&eval_select_expr(left)?, &eval_select_expr(right)?)
+        }
+        SelectExpr::JsonbBuildObject(args) => {
+            let values = args
+                .iter()
+                .map(eval_select_expr)
+                .collect::<OpenDbResult<Vec<Value>>>()?;
+            jsonb_build_object_values(&values)
+        }
+    }
+}
+
+/// Convert a value to its `serde_json` counterpart. `None` means SQL NULL.
+/// A text value that parses as JSON (the usual `'...'::jsonb` literal
+/// shape) becomes that JSON value; any other text becomes a JSON string.
+fn value_to_json(value: &Value) -> Option<serde_json::Value> {
+    match value {
+        Value::Null => None,
+        Value::Json(json) => Some(json.clone()),
+        Value::Text(text) => Some(
+            serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.clone())),
+        ),
+        Value::Int64(number) => Some(serde_json::json!(number)),
+        Value::Float64(number) => Some(
+            serde_json::Number::from_f64(*number)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ),
+        Value::Bool(flag) => Some(serde_json::json!(flag)),
+        Value::Timestamp(micros) => {
+            Some(serde_json::Value::String(format_timestamp_micros(*micros)))
+        }
+    }
+}
+
+fn format_timestamp_micros(micros: i64) -> String {
+    let secs = micros.div_euclid(1_000_000);
+    let frac = micros.rem_euclid(1_000_000) as u32;
+    let datetime =
+        chrono::DateTime::from_timestamp(secs, frac * 1_000).unwrap_or_else(chrono::Utc::now);
+    datetime.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+}
+
+/// PostgreSQL `jsonb || jsonb` concatenation, with NULL propagation:
+/// object||object merges (right-hand keys win), array||array concatenates,
+/// array||other appends, other||array prepends, and any remaining pair
+/// (object||scalar, scalar||scalar, ...) becomes a two-element array.
+fn jsonb_concat_values(left: &Value, right: &Value) -> OpenDbResult<Value> {
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let left = value_to_json(left).unwrap_or(serde_json::Value::Null);
+    let right = value_to_json(right).unwrap_or(serde_json::Value::Null);
+    let merged = match (left, right) {
+        (serde_json::Value::Object(mut a), serde_json::Value::Object(b)) => {
+            for (key, value) in b {
+                a.insert(key, value);
+            }
+            serde_json::Value::Object(a)
+        }
+        (serde_json::Value::Array(mut a), serde_json::Value::Array(b)) => {
+            a.extend(b);
+            serde_json::Value::Array(a)
+        }
+        (serde_json::Value::Array(mut a), other) => {
+            a.push(other);
+            serde_json::Value::Array(a)
+        }
+        (other, serde_json::Value::Array(mut b)) => {
+            b.insert(0, other);
+            serde_json::Value::Array(b)
+        }
+        (a, b) => serde_json::Value::Array(vec![a, b]),
+    };
+    Ok(Value::Json(merged))
+}
+
+/// PostgreSQL `jsonb_build_object(...)` over already-evaluated arguments.
+/// Errors use the PostgreSQL messages; `InvalidInput` is the variant the
+/// pgwire layer reports as SQLSTATE 22023. A NULL value becomes JSON null;
+/// a NULL key is an error.
+fn jsonb_build_object_values(args: &[Value]) -> OpenDbResult<Value> {
+    if !args.len().is_multiple_of(2) {
+        return Err(OpenDbError::InvalidInput(
+            "argument list must have an even number of arguments".to_owned(),
+        ));
+    }
+    let mut object = serde_json::Map::new();
+    for (index, pair) in args.chunks_exact(2).enumerate() {
+        let key = match &pair[0] {
+            Value::Null => {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "argument {}: required key parameter must not be null",
+                    index * 2 + 1
+                )));
+            }
+            Value::Text(text) => text.clone(),
+            Value::Json(serde_json::Value::String(text)) => text.clone(),
+            Value::Json(json) => json.to_string(),
+            Value::Int64(number) => number.to_string(),
+            Value::Float64(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Timestamp(micros) => format_timestamp_micros(*micros),
+        };
+        let value = value_to_json(&pair[1]).unwrap_or(serde_json::Value::Null);
+        object.insert(key, value);
+    }
+    Ok(Value::Json(serde_json::Value::Object(object)))
+}
+
 impl SqlEngine {
     fn select_expr(&self, items: Vec<crate::ast::SelectExprItem>) -> OpenDbResult<QueryResult> {
         use crate::ast::{SelectExpr, SelectFunction};
         let mut column_names = Vec::with_capacity(items.len());
         let mut row: Vec<Value> = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
-            let (value, default_name) = match item.expr {
-                SelectExpr::Literal(value) => {
-                    let name = match &value {
-                        Value::Int64(_) => "?column?".to_string(),
-                        Value::Text(_) => "?column?".to_string(),
-                        Value::Bool(_) => "?column?".to_string(),
-                        Value::Float64(_) => "?column?".to_string(),
-                        Value::Timestamp(_) => "?column?".to_string(),
-                        Value::Json(_) => "?column?".to_string(),
-                        Value::Null => "?column?".to_string(),
-                    };
-                    (value, name)
+            let default_name = match &item.expr {
+                SelectExpr::Function(SelectFunction::Version) => "version".to_owned(),
+                SelectExpr::Function(SelectFunction::Now) => "now".to_owned(),
+                SelectExpr::Function(SelectFunction::CurrentTimestamp) => {
+                    "current_timestamp".to_owned()
                 }
-                SelectExpr::Function(SelectFunction::Version) => (
-                    Value::Text("opendb-node 0.1.0 on PostgreSQL 16.0 compatible".to_owned()),
-                    "version".to_owned(),
-                ),
-                SelectExpr::Function(SelectFunction::Now) => (
-                    Value::Timestamp(wall_clock_microseconds()),
-                    "now".to_owned(),
-                ),
-                SelectExpr::Function(SelectFunction::CurrentTimestamp) => (
-                    Value::Timestamp(wall_clock_microseconds()),
-                    "current_timestamp".to_owned(),
-                ),
+                _ => "?column?".to_owned(),
             };
+            let value = eval_select_expr(&item.expr)?;
             let name = item.alias.unwrap_or_else(|| {
                 if default_name == "?column?" {
                     format!("?column?_{index}")
@@ -3258,6 +3365,282 @@ mod tests {
             parse("INSERT INTO t (id, data) VALUES (1, '{not json}'::jsonb)").expect("parse"),
         );
         assert!(matches!(result, Err(OpenDbError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn jsonb_concat_merges_objects_with_right_hand_keys_winning() {
+        let result = jsonb_concat_values(
+            &Value::Json(serde_json::json!({"a": 1, "b": 1})),
+            &Value::Json(serde_json::json!({"b": 2, "c": 3})),
+        )
+        .expect("concat");
+        assert_eq!(
+            result,
+            Value::Json(serde_json::json!({"a": 1, "b": 2, "c": 3}))
+        );
+    }
+
+    #[test]
+    fn jsonb_concat_concatenates_arrays_and_appends_or_prepends_scalars() {
+        let concat = |left: serde_json::Value, right: Value| {
+            jsonb_concat_values(&Value::Json(left), &right).expect("concat")
+        };
+        assert_eq!(
+            concat(
+                serde_json::json!([1, 2]),
+                Value::Json(serde_json::json!([3]))
+            ),
+            Value::Json(serde_json::json!([1, 2, 3]))
+        );
+        assert_eq!(
+            concat(serde_json::json!([1, 2]), Value::Json(serde_json::json!(3))),
+            Value::Json(serde_json::json!([1, 2, 3]))
+        );
+        assert_eq!(
+            concat(serde_json::json!(3), Value::Json(serde_json::json!([1, 2]))),
+            Value::Json(serde_json::json!([3, 1, 2]))
+        );
+    }
+
+    #[test]
+    fn jsonb_concat_wraps_remaining_pairs_into_an_array() {
+        let concat = |left: serde_json::Value, right: serde_json::Value| {
+            jsonb_concat_values(&Value::Json(left), &Value::Json(right)).expect("concat")
+        };
+        // object || scalar wraps both operands, in order.
+        assert_eq!(
+            concat(serde_json::json!({"a": 1}), serde_json::json!(2)),
+            Value::Json(serde_json::json!([{"a": 1}, 2]))
+        );
+        assert_eq!(
+            concat(serde_json::json!(2), serde_json::json!({"a": 1})),
+            Value::Json(serde_json::json!([2, {"a": 1}]))
+        );
+        // scalar || scalar also wraps.
+        assert_eq!(
+            concat(serde_json::json!(1), serde_json::json!(2)),
+            Value::Json(serde_json::json!([1, 2]))
+        );
+        // object || array prepends the object as one element; array ||
+        // object appends it as one element.
+        assert_eq!(
+            concat(serde_json::json!({"a": 1}), serde_json::json!([1, 2])),
+            Value::Json(serde_json::json!([{"a": 1}, 1, 2]))
+        );
+        assert_eq!(
+            concat(serde_json::json!([1, 2]), serde_json::json!({"a": 1})),
+            Value::Json(serde_json::json!([1, 2, {"a": 1}]))
+        );
+    }
+
+    #[test]
+    fn jsonb_concat_propagates_null() {
+        let object = Value::Json(serde_json::json!({"a": 1}));
+        assert_eq!(
+            jsonb_concat_values(&Value::Null, &object).expect("concat"),
+            Value::Null
+        );
+        assert_eq!(
+            jsonb_concat_values(&object, &Value::Null).expect("concat"),
+            Value::Null
+        );
+        assert_eq!(
+            jsonb_concat_values(&Value::Null, &Value::Null).expect("concat"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn jsonb_build_object_builds_pairs_of_mixed_types() {
+        let result = jsonb_build_object_values(&[
+            Value::Text("int".to_owned()),
+            Value::Int64(1),
+            Value::Text("text".to_owned()),
+            Value::Text("x".to_owned()),
+            Value::Text("flag".to_owned()),
+            Value::Bool(true),
+            Value::Text("ratio".to_owned()),
+            Value::Float64(1.5),
+            Value::Text("nothing".to_owned()),
+            Value::Null,
+            Value::Text("nested".to_owned()),
+            Value::Text("{\"k\":1}".to_owned()),
+            Value::Text("list".to_owned()),
+            Value::Json(serde_json::json!([1, 2])),
+        ])
+        .expect("build_object");
+        assert_eq!(
+            result,
+            Value::Json(serde_json::json!({
+                "int": 1,
+                "text": "x",
+                "flag": true,
+                "ratio": 1.5,
+                "nothing": null,
+                "nested": {"k": 1},
+                "list": [1, 2],
+            }))
+        );
+    }
+
+    #[test]
+    fn jsonb_build_object_empty_and_duplicate_keys() {
+        assert_eq!(
+            jsonb_build_object_values(&[]).expect("build_object"),
+            Value::Json(serde_json::json!({}))
+        );
+        // Later duplicate keys win, as in PostgreSQL.
+        assert_eq!(
+            jsonb_build_object_values(&[
+                Value::Text("a".to_owned()),
+                Value::Int64(1),
+                Value::Text("a".to_owned()),
+                Value::Int64(2),
+            ])
+            .expect("build_object"),
+            Value::Json(serde_json::json!({"a": 2}))
+        );
+        // Non-text keys are converted to their text form.
+        assert_eq!(
+            jsonb_build_object_values(&[Value::Int64(1), Value::Text("x".to_owned())])
+                .expect("build_object"),
+            Value::Json(serde_json::json!({"1": "x"}))
+        );
+    }
+
+    #[test]
+    fn jsonb_build_object_rejects_odd_argument_count() {
+        let result = jsonb_build_object_values(&[
+            Value::Text("a".to_owned()),
+            Value::Int64(1),
+            Value::Text("b".to_owned()),
+        ]);
+        match result {
+            Err(OpenDbError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "argument list must have an even number of arguments"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jsonb_build_object_rejects_null_key() {
+        let result = jsonb_build_object_values(&[Value::Null, Value::Int64(1)]);
+        match result {
+            Err(OpenDbError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "argument 1: required key parameter must not be null"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let result = jsonb_build_object_values(&[
+            Value::Text("a".to_owned()),
+            Value::Int64(1),
+            Value::Null,
+            Value::Int64(2),
+        ]);
+        match result {
+            Err(OpenDbError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "argument 3: required key parameter must not be null"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jsonb_concat_and_build_object_end_to_end_sql() {
+        let mut engine = SqlEngine::default();
+        let select_one = |engine: &mut SqlEngine, sql: &str| {
+            let result = engine.execute(parse(sql).expect("parse")).expect("execute");
+            let QueryResult::Rows { rows, .. } = result else {
+                panic!("expected Rows for {sql}");
+            };
+            rows[0][0].clone()
+        };
+        // Object merge through SQL, right-hand keys winning.
+        assert_eq!(
+            select_one(
+                &mut engine,
+                r#"SELECT '{"a": 1, "b": 1}'::jsonb || '{"b": 2, "c": 3}'::jsonb"#,
+            ),
+            Value::Json(serde_json::json!({"a": 1, "b": 2, "c": 3}))
+        );
+        // Chained concatenation folds left: ([1,2] || [3]) || 4.
+        assert_eq!(
+            select_one(
+                &mut engine,
+                r#"SELECT '[1, 2]'::jsonb || '[3]'::jsonb || 4"#
+            ),
+            Value::Json(serde_json::json!([1, 2, 3, 4]))
+        );
+        // jsonb_build_object through SQL; a NULL value becomes JSON null.
+        assert_eq!(
+            select_one(
+                &mut engine,
+                "SELECT jsonb_build_object('a', 1, 'b', 'x', 'c', NULL)",
+            ),
+            Value::Json(serde_json::json!({"a": 1, "b": "x", "c": null}))
+        );
+        // NULL propagation through SQL.
+        assert_eq!(
+            select_one(&mut engine, r#"SELECT NULL::jsonb || '{"a": 1}'::jsonb"#),
+            Value::Null
+        );
+        // PostgreSQL error messages surface through SQL execution.
+        let odd = engine.execute(parse("SELECT jsonb_build_object('a')").expect("parse"));
+        match odd {
+            Err(OpenDbError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "argument list must have an even number of arguments"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let null_key = engine.execute(parse("SELECT jsonb_build_object(NULL, 1)").expect("parse"));
+        match null_key {
+            Err(OpenDbError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "argument 1: required key parameter must not be null"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        // End to end through a JSONB column: build_object || object in INSERT.
+        engine
+            .execute(parse("CREATE TABLE t (id INT PRIMARY KEY, data JSONB)").expect("parse"))
+            .expect("create");
+        engine
+            .execute(
+                parse(
+                    r#"INSERT INTO t (id, data) VALUES (1, jsonb_build_object('a', 1) || '{"b": 2}'::jsonb)"#,
+                )
+                .expect("parse"),
+            )
+            .expect("insert");
+        let result = engine
+            .execute(parse("SELECT * FROM t").expect("parse"))
+            .expect("select");
+        let QueryResult::Rows { columns, rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        let data_index = columns
+            .iter()
+            .position(|name| name == "data")
+            .expect("data column");
+        assert_eq!(
+            rows[0][data_index],
+            Value::Json(serde_json::json!({"a": 1, "b": 2}))
+        );
     }
 
     #[test]
