@@ -57,6 +57,19 @@ export interface CheckConfig {
   sql: string;
 }
 
+/**
+ * One binary the runner executes: where its bytes are and the digest they must have (branch
+ * `feat/recovery-binary-binding`). `sha256` is the pin an image needs, since a tenant image ships no
+ * `tools/admission/binaries.json`; `platform` defaults to the running one.
+ */
+export interface BinaryConfig {
+  path?: string;
+  sha256?: string;
+  platform?: string;
+}
+
+export type BinariesConfig = Record<string, BinaryConfig>;
+
 export interface RecoveryConfig {
   tenant: string;
   cluster: string;
@@ -67,6 +80,8 @@ export interface RecoveryConfig {
   schedule: ScheduleConfig;
   retention: { baseBackups: number };
   checks: CheckConfig[];
+  /** Empty unless the operator pins the binaries the runner spawns. */
+  binaries: BinariesConfig;
 }
 
 /** Thresholds per profile: RPO and base-backup interval in minutes (design §5, §8). */
@@ -97,6 +112,10 @@ const OBJECT_NAME = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
  * plain absolute path may appear there: no quote, no `%` placeholder, no shell metacharacter, no `..`.
  */
 const SHELL_PATH = /^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9/_.-]+$/;
+/** An executable name the runner is allowed to bind: no separator, so a config entry names a binary. */
+const BINARY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const PLATFORM = /^[a-z0-9]+\/[a-z0-9]+$/;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -355,6 +374,8 @@ export function parseConfig(input: unknown): RecoveryConfig {
     }
   }
 
+  const binaries = parseBinaries(errors, input.binaries);
+
   if (errors.length) throw new ConfigError(errors);
 
   return {
@@ -367,7 +388,64 @@ export function parseConfig(input: unknown): RecoveryConfig {
     schedule,
     retention,
     checks,
+    binaries,
   };
+}
+
+/**
+ * Validate `binaries`. The block is optional (the register then supplies the pins), but an entry is strict:
+ * a path that is not absolute, a digest that is not 64 lower-case hex, a platform that is not `os/arch` or a
+ * field this build does not read are all refused, so a typo cannot silently weaken the binding.
+ */
+function parseBinaries(errors: string[], value: unknown): BinariesConfig {
+  const binaries: BinariesConfig = {};
+  if (value === undefined) return binaries;
+  if (!isObject(value)) {
+    errors.push("binaries must be an object");
+    return binaries;
+  }
+  for (const [name, raw] of Object.entries(value)) {
+    const path = `binaries.${name}`;
+    if (!BINARY_NAME.test(name)) {
+      errors.push(`binaries: ${name} is not a valid binary name`);
+      continue;
+    }
+    if (!isObject(raw)) {
+      errors.push(`${path} must be an object`);
+      continue;
+    }
+    for (const field of Object.keys(raw)) {
+      if (field !== "path" && field !== "sha256" && field !== "platform") {
+        errors.push(`${path}.${field} is not a recognised field`);
+      }
+    }
+    const entry: BinaryConfig = {};
+    if (raw.path !== undefined) {
+      if (typeof raw.path !== "string" || raw.path.length === 0) {
+        errors.push(`${path}.path is required`);
+      } else if (!isAbsolute(raw.path)) {
+        errors.push(`${path}.path must be an absolute path`);
+      } else {
+        entry.path = raw.path;
+      }
+    }
+    if (raw.sha256 !== undefined) {
+      if (typeof raw.sha256 !== "string" || !HEX64.test(raw.sha256)) {
+        errors.push(`${path}.sha256 must be 64 lowercase hex digits`);
+      } else {
+        entry.sha256 = raw.sha256;
+      }
+    }
+    if (raw.platform !== undefined) {
+      if (typeof raw.platform !== "string" || !PLATFORM.test(raw.platform)) {
+        errors.push(`${path}.platform must be written os/arch, for example linux/amd64`);
+      } else {
+        entry.platform = raw.platform;
+      }
+    }
+    binaries[name] = entry;
+  }
+  return binaries;
 }
 
 /** The credential role a command is allowed to read; a command reads only its own role (design §3.5). */

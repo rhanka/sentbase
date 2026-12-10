@@ -238,7 +238,44 @@ export {
   RUNNER_NAME,
 } from "./render.js";
 
-export { doctor, MIN_NODE, type DoctorFinding, type DoctorInput, type DoctorReport } from "./doctor.js";
+export { doctor, MIN_NODE, type DoctorBinding, type DoctorFinding, type DoctorInput, type DoctorReport } from "./doctor.js";
+
+export {
+  BinaryBindingError,
+  BindingRegistryError,
+  FileBinaryResolver,
+  MODE_ENV,
+  NO_REGISTRY,
+  REGISTRY_FROM_ROOT,
+  RUNNER_IMAGE_BINARIES,
+  RUNNER_IMAGE_BIN_DIR,
+  RUNNER_IMAGE_MANIFEST,
+  assertImmutable,
+  bindingFor,
+  hashFile,
+  isIntegrityFailure,
+  loadRegistry,
+  mountOf,
+  parseMode,
+  pinFor,
+  readBakedManifest,
+  readBinaryRegistry,
+  checkBinding,
+  bindOrRefuse,
+  runningPlatform,
+  type BakedManifest,
+  type BinaryBinding,
+  type BinaryConfigEntry,
+  type BinaryMode,
+  type BinaryRegistry,
+  type BindingErrorKind,
+  type BoundBinary,
+  type FileDigest,
+  type ImmutabilityProbe,
+  type ManifestEntry,
+  type RefusedBinary,
+  type RegistryEntry,
+} from "./binding.js";
 
 export { planPrune, pruneCandidates, type PrunePlan } from "./prune.js";
 

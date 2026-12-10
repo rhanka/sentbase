@@ -282,3 +282,41 @@ describe("config validation", () => {
     );
   });
 });
+
+describe("binaries configuration", () => {
+  it("accepts an absent block and an empty one", () => {
+    expect(parseConfig(minimalConfig()).binaries).toEqual({});
+    expect(parseConfig(minimalConfig({ binaries: {} })).binaries).toEqual({});
+  });
+
+  it("reads the path, the explicit digest and the platform of one binary", () => {
+    const digest = "a".repeat(64);
+    const config = parseConfig(
+      minimalConfig({
+        binaries: {
+          s5cmd: { path: "/opt/sentbase/bin/s5cmd", sha256: digest, platform: "linux/arm64" },
+        },
+      }),
+    );
+    expect(config.binaries.s5cmd).toEqual({ path: "/opt/sentbase/bin/s5cmd", sha256: digest, platform: "linux/arm64" });
+  });
+
+  it("refuses a relative path, a digest that is not hex and an unknown field", () => {
+    const errors = errorsOf(
+      minimalConfig({
+        binaries: {
+          s5cmd: { path: "bin/s5cmd", sha256: "not-a-digest", platform: "linux/amd64", url: "https://x.test" },
+        },
+      }),
+    );
+    expect(errors).toContain("binaries.s5cmd.path must be an absolute path");
+    expect(errors).toContain("binaries.s5cmd.sha256 must be 64 lowercase hex digits");
+    expect(errors).toContain("binaries.s5cmd.url is not a recognised field");
+  });
+
+  it("refuses a binary name that is not an executable name", () => {
+    expect(errorsOf(minimalConfig({ binaries: { "../s5cmd": { sha256: "b".repeat(64) } } }))).toContain(
+      "binaries: ../s5cmd is not a valid binary name",
+    );
+  });
+});
