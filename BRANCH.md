@@ -46,6 +46,10 @@ Port `tools/pgbench-runner.sh` to TypeScript under `tools/` (Node 24 built-ins o
   - [x] Add unit tests in `tests/tools/pgbench-runner.test.ts` covering argument parsing, command construction and result parsing, with pgbench mocked.
   - [x] Remove `tools/pgbench-runner.sh` and update references in `handover.md`, `docs/bench/pgbench-phase-a-2026-05-22.md` and `docs/roadmap/perf-vs-transactional-2026-05-22.md`.
   - [x] Lot gate: `make lint` + `make check-ts` + `make vitest MAXWORKERS=2` + `make check-no-python` + `make scope-check`
+- [x] **Lot 2 — Review round 1 (DeepSeek review, verdict CHANGES → fixed)**
+  - [x] P1: SIGINT/SIGTERM now run the former `trap cleanup EXIT` (PG container, opendb-node child, data dir) and exit 130/143; the opendb-node child carries an `error` listener.
+  - [x] P2: empty inline values rejected, `--skip-pg=0|false` honoured, numeric env accepted like Bash, dead `parsePgbenchLog` removed, unspawnable docker is rc 127, plus the listed test gaps.
+  - [x] Lot gate: `make lint` + `make check-ts` + `make vitest MAXWORKERS=2` + `make check-no-python` + `make scope-check`.
 - [x] **Lot N — Final validation**
   - [x] Gates green (see `.h2a/REPORT.md`); conductor commits per the commit plan there.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.

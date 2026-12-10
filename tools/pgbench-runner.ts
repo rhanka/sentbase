@@ -20,7 +20,9 @@
 // Output: writes opendb / pg run logs into docs/bench/, plus an
 // overall report file. Exit code: 0 once the summary is printed (even
 // when a pgbench phase failed, as in the Bash script), 2 on a usage
-// error, 1 on a fatal startup failure.
+// error, 1 on a fatal startup failure, 130/143 on SIGINT/SIGTERM once
+// the cleanup removed the PG container, the opendb-node child and its
+// data dir (the former Bash `trap cleanup EXIT`).
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -66,21 +68,26 @@ export type PgbenchLogPaths = {
   pgInitLog: string;
 };
 
-export type PgbenchBenchResult = {
-  transactionsProcessed?: number;
-  tps?: number;
-  latencyAverageMs?: number;
-  scalingFactor?: number;
-  clients?: number;
-  threads?: number;
-  durationSeconds?: number;
-  queryMode?: string;
-};
-
 export type OpenDbProcess = {
   pid: number;
   terminate: () => Promise<void>;
 };
+
+export type InterruptSignal = "SIGINT" | "SIGTERM";
+
+export class InterruptedError extends Error {
+  readonly signal: InterruptSignal;
+
+  constructor(signal: InterruptSignal) {
+    super(`interrupted by ${signal}`);
+    this.name = "InterruptedError";
+    this.signal = signal;
+  }
+}
+
+export function signalExitCode(signal: InterruptSignal): number {
+  return signal === "SIGTERM" ? 143 : 130;
+}
 
 export type PgbenchRunnerDeps = {
   ensureDirs: () => Promise<void>;
@@ -95,6 +102,8 @@ export type PgbenchRunnerDeps = {
   now: () => Date;
   pid: () => number;
   log: (line: string) => void;
+  onSignal: (handler: (signal: InterruptSignal) => void) => () => void;
+  exit: (code: number) => void;
 };
 
 export const USAGE = `Usage: tsx tools/pgbench-runner.ts [options]
@@ -111,7 +120,7 @@ Options (each overrides the matching env var):
   --duration <n>      pgbench -T seconds (DURATION, default 20)
   --mode <mode>       pgbench -M mode (MODE, default simple)
   --init-steps <steps> pgbench -I steps (INIT_STEPS, default dtGvp)
-  --skip-pg           only bench opendb (SKIP_PG=1)
+  --skip-pg[=0|1]     only bench opendb (SKIP_PG=1)
   -h, --help          show this help`;
 
 export function parsePgbenchArgs(
@@ -121,10 +130,10 @@ export function parsePgbenchArgs(
   const config: PgbenchRunnerConfig = {
     opendbPort: envPositiveInt(env, "OPENDB_PORT", 15432),
     pgPort: envPositiveInt(env, "PG_PORT", 15433),
-    scale: envPositiveInt(env, "SCALE", 1),
-    clients: envPositiveInt(env, "CLIENTS", 1),
-    threads: envPositiveInt(env, "THREADS", 1),
-    duration: envPositiveInt(env, "DURATION", 20),
+    scale: envPositiveNumber(env, "SCALE", 1),
+    clients: envPositiveNumber(env, "CLIENTS", 1),
+    threads: envPositiveNumber(env, "THREADS", 1),
+    duration: envPositiveNumber(env, "DURATION", 20),
     mode: envString(env, "MODE", "simple"),
     skipPg: envString(env, "SKIP_PG", "0") === "1",
     initSteps: envString(env, "INIT_STEPS", "dtGvp")
@@ -137,7 +146,11 @@ export function parsePgbenchArgs(
     const arg = eq >= 0 ? rawArg.slice(0, eq) : rawArg;
     const inlineValue = eq >= 0 ? rawArg.slice(eq + 1) : undefined;
     const value = (option: string): string => {
-      if (inlineValue !== undefined && inlineValue.length > 0) {
+      if (inlineValue !== undefined) {
+        // An explicit `--flag=` is a missing value, never the next token.
+        if (inlineValue.length === 0) {
+          throw new Error(`${option} requires a value`);
+        }
         return inlineValue;
       }
       const next = args[index + 1];
@@ -159,16 +172,16 @@ export function parsePgbenchArgs(
         config.pgPort = parsePositiveInt(value(arg), arg);
         break;
       case "--scale":
-        config.scale = parsePositiveInt(value(arg), arg);
+        config.scale = parsePositiveNumber(value(arg), arg);
         break;
       case "--clients":
-        config.clients = parsePositiveInt(value(arg), arg);
+        config.clients = parsePositiveNumber(value(arg), arg);
         break;
       case "--threads":
-        config.threads = parsePositiveInt(value(arg), arg);
+        config.threads = parsePositiveNumber(value(arg), arg);
         break;
       case "--duration":
-        config.duration = parsePositiveInt(value(arg), arg);
+        config.duration = parsePositiveNumber(value(arg), arg);
         break;
       case "--mode":
         config.mode = value(arg);
@@ -177,7 +190,7 @@ export function parsePgbenchArgs(
         config.initSteps = value(arg);
         break;
       case "--skip-pg":
-        config.skipPg = true;
+        config.skipPg = inlineValue === undefined ? true : parseBoolean(inlineValue, arg);
         break;
       default:
         throw new Error(`unknown argument: ${rawArg}`);
@@ -317,43 +330,6 @@ export function buildPgbenchBenchCommand(
   return { command: "docker", args };
 }
 
-export function parsePgbenchLog(text: string): PgbenchBenchResult {
-  const result: PgbenchBenchResult = {};
-  const transactions = /number of transactions actually processed:\s*(\d+)/u.exec(text);
-  if (transactions?.[1] !== undefined) {
-    result.transactionsProcessed = Number.parseInt(transactions[1], 10);
-  }
-  const tps = /(?:^|\n)tps\s*=\s*([0-9]+(?:\.[0-9]+)?)/u.exec(text);
-  if (tps?.[1] !== undefined) {
-    result.tps = Number.parseFloat(tps[1]);
-  }
-  const latency = /latency average\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms/u.exec(text);
-  if (latency?.[1] !== undefined) {
-    result.latencyAverageMs = Number.parseFloat(latency[1]);
-  }
-  const scaling = /scaling factor:\s*integer\s+(\d+)/u.exec(text);
-  if (scaling?.[1] !== undefined) {
-    result.scalingFactor = Number.parseInt(scaling[1], 10);
-  }
-  const clients = /number of clients:\s*(\d+)/u.exec(text);
-  if (clients?.[1] !== undefined) {
-    result.clients = Number.parseInt(clients[1], 10);
-  }
-  const threads = /number of threads:\s*(\d+)/u.exec(text);
-  if (threads?.[1] !== undefined) {
-    result.threads = Number.parseInt(threads[1], 10);
-  }
-  const duration = /duration:\s*(\d+)\s*s/u.exec(text);
-  if (duration?.[1] !== undefined) {
-    result.durationSeconds = Number.parseInt(duration[1], 10);
-  }
-  const mode = /query mode:\s*(\S+)/u.exec(text);
-  if (mode?.[1] !== undefined) {
-    result.queryMode = mode[1];
-  }
-  return result;
-}
-
 export function formatSummary(
   config: PgbenchRunnerConfig,
   results: PgbenchRunnerResults
@@ -378,37 +354,72 @@ export async function runPgbenchRunner(
   deps: PgbenchRunnerDeps = defaultDeps()
 ): Promise<PgbenchRunnerResults> {
   const paths = pgbenchLogPaths(config, formatDateStamp(deps.now()));
-  await deps.ensureDirs();
 
   let openDbProcess: OpenDbProcess | undefined;
   let openDbData: string | undefined;
   let pgContainer: string | undefined;
-  const cleanup = async (): Promise<void> => {
-    if (openDbProcess !== undefined) {
-      await openDbProcess.terminate().catch(() => undefined);
-      openDbProcess = undefined;
-    }
-    if (pgContainer !== undefined) {
-      await deps.runCommand(buildPgContainerRemoveCommand(pgContainer)).catch(() => undefined);
-      pgContainer = undefined;
-    }
-    if (openDbData !== undefined) {
-      await deps.removeDir(openDbData).catch(() => undefined);
-      openDbData = undefined;
-    }
+  let interrupt: InterruptSignal | undefined;
+  let cleaning: Promise<void> | undefined;
+
+  // Runs once per resource, whichever path gets there first (signal or catch):
+  // the resource field is cleared before the first await so a concurrent call
+  // cannot act on it twice.
+  const cleanup = (): Promise<void> => {
+    cleaning ??= (async () => {
+      if (openDbProcess !== undefined) {
+        const process_ = openDbProcess;
+        openDbProcess = undefined;
+        await process_.terminate().catch(() => undefined);
+      }
+      if (pgContainer !== undefined) {
+        const container = pgContainer;
+        pgContainer = undefined;
+        await deps.runCommand(buildPgContainerRemoveCommand(container)).catch(() => undefined);
+      }
+      if (openDbData !== undefined) {
+        const dataDir = openDbData;
+        openDbData = undefined;
+        await deps.removeDir(dataDir).catch(() => undefined);
+      }
+    })();
+    return cleaning;
   };
 
+  const throwIfInterrupted = (): void => {
+    const signal = interrupt;
+    if (signal !== undefined) {
+      throw new InterruptedError(signal);
+    }
+  };
+  const wait = async <T>(pending: Promise<T>): Promise<T> => {
+    const value = await pending;
+    throwIfInterrupted();
+    return value;
+  };
+
+  // The former Bash script had `trap cleanup EXIT`: Ctrl-C during the PG phase
+  // had to leave no container behind, or the next run died on docker run 125.
+  const unregister = deps.onSignal((signal) => {
+    if (interrupt !== undefined) {
+      return;
+    }
+    interrupt = signal;
+    void cleanup().then(() => {
+      deps.exit(signalExitCode(signal));
+    });
+  });
+
   try {
-    openDbData = await deps.makeDataDir();
+    await wait(deps.ensureDirs());
+    openDbData = await wait(deps.makeDataDir());
     deps.log(`[opendb] starting on ${config.opendbPort}, data=${openDbData}`);
     openDbProcess = deps.startOpenDb(config, openDbData);
-    await deps.waitForTcp(config.opendbPort);
+    await wait(deps.waitForTcp(config.opendbPort));
     deps.log(`[opendb] pid=${openDbProcess.pid} port=${config.opendbPort} ready`);
 
     deps.log(`[opendb] running pgbench -i -s ${config.scale} ...`);
-    const opendbInitRc = await deps.runToLog(
-      buildPgbenchInitCommand("opendb", config),
-      paths.opendbInitLog
+    const opendbInitRc = await wait(
+      deps.runToLog(buildPgbenchInitCommand("opendb", config), paths.opendbInitLog)
     );
     deps.log(`[opendb] pgbench -i rc=${opendbInitRc} (log: ${paths.opendbInitLog})`);
 
@@ -417,9 +428,8 @@ export async function runPgbenchRunner(
       deps.log(
         `[opendb] running pgbench -c ${config.clients} -j ${config.threads} -T ${config.duration} -M ${config.mode} ...`
       );
-      opendbBenchRc = await deps.runToLog(
-        buildPgbenchBenchCommand("opendb", config),
-        paths.opendbLog
+      opendbBenchRc = await wait(
+        deps.runToLog(buildPgbenchBenchCommand("opendb", config), paths.opendbLog)
       );
       deps.log(`[opendb] pgbench bench rc=${opendbBenchRc} (log: ${paths.opendbLog})`);
     } else {
@@ -431,28 +441,31 @@ export async function runPgbenchRunner(
     openDbProcess = undefined;
     await deps.removeDir(openDbData).catch(() => undefined);
     openDbData = undefined;
+    throwIfInterrupted();
 
     const results: PgbenchRunnerResults = { opendbInitRc, opendbBenchRc };
 
     if (!config.skipPg) {
       pgContainer = buildPgContainerName(deps.pid());
       deps.log(`[pg] starting postgres:16-alpine on ${config.pgPort} (container=${pgContainer})`);
-      const startRc = await deps.runCommand(buildPgContainerStartCommand(config, pgContainer));
+      const startRc = await wait(deps.runCommand(buildPgContainerStartCommand(config, pgContainer)));
       if (startRc !== 0) {
         throw new Error(`${pgContainer} failed to start: docker run exited with ${startRc}`);
       }
-      await deps.waitForPgReady(pgContainer);
+      await wait(deps.waitForPgReady(pgContainer));
       deps.log("[pg] ready");
 
       deps.log(`[pg] running pgbench -i -s ${config.scale} ...`);
-      const pgInitRc = await deps.runToLog(buildPgbenchInitCommand("pg", config), paths.pgInitLog);
+      const pgInitRc = await wait(
+        deps.runToLog(buildPgbenchInitCommand("pg", config), paths.pgInitLog)
+      );
       results.pgInitRc = pgInitRc;
 
       if (pgInitRc === 0) {
         deps.log(
           `[pg] running pgbench -c ${config.clients} -j ${config.threads} -T ${config.duration} -M ${config.mode} ...`
         );
-        const pgBenchRc = await deps.runToLog(buildPgbenchBenchCommand("pg", config), paths.pgLog);
+        const pgBenchRc = await wait(deps.runToLog(buildPgbenchBenchCommand("pg", config), paths.pgLog));
         results.pgBenchRc = pgBenchRc;
         deps.log(`[pg] pgbench bench rc=${pgBenchRc} (log: ${paths.pgLog})`);
       } else {
@@ -470,7 +483,24 @@ export async function runPgbenchRunner(
   } catch (error) {
     await cleanup();
     throw error;
+  } finally {
+    unregister();
   }
+}
+
+export function startOpenDbProcess(spec: CommandSpec, cwd: string): OpenDbProcess {
+  const child = spawn(spec.command, spec.args, {
+    cwd,
+    stdio: ["ignore", "ignore", "ignore"]
+  });
+  // Without a listener a missing target/release/opendb-node is an unhandled
+  // 'error' event that takes the runner down; the Bash script survived it and
+  // printed the summary, with the pgbench phase failing instead.
+  child.once("error", () => undefined);
+  return {
+    pid: child.pid ?? -1,
+    terminate: () => terminateChild(child)
+  };
 }
 
 export function defaultDeps(): PgbenchRunnerDeps {
@@ -481,17 +511,8 @@ export function defaultDeps(): PgbenchRunnerDeps {
     },
     makeDataDir: () => mkdtemp(join(repoRoot, tempDir, "pgbench-")),
     removeDir: (path: string) => rm(path, { recursive: true, force: true }),
-    startOpenDb: (config, dataDir) => {
-      const spec = buildOpenDbStartCommand(config, dataDir);
-      const child = spawn(spec.command, spec.args, {
-        cwd: repoRoot,
-        stdio: ["ignore", "ignore", "ignore"]
-      });
-      return {
-        pid: child.pid ?? -1,
-        terminate: () => terminateChild(child)
-      };
-    },
+    startOpenDb: (config, dataDir) =>
+      startOpenDbProcess(buildOpenDbStartCommand(config, dataDir), repoRoot),
     waitForTcp: (port) => waitForTcp(port),
     runToLog: (spec, logPath) => runToLog(spec, join(repoRoot, logPath)),
     runCommand: (spec) => runCommand(spec, { stdout: "ignore" }),
@@ -510,22 +531,43 @@ export function defaultDeps(): PgbenchRunnerDeps {
     sleep: delay,
     now: () => new Date(),
     pid: () => process.pid,
-    log: (line) => console.log(line)
+    log: (line) => console.log(line),
+    onSignal: (handler) => {
+      const listeners: [InterruptSignal, () => void][] = [
+        ["SIGINT", () => handler("SIGINT")],
+        ["SIGTERM", () => handler("SIGTERM")]
+      ];
+      for (const [signal, listener] of listeners) {
+        process.on(signal, listener);
+      }
+      return () => {
+        for (const [signal, listener] of listeners) {
+          process.off(signal, listener);
+        }
+      };
+    },
+    exit: (code) => {
+      process.exit(code);
+    }
   };
 }
 
 async function terminateChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  // A failed spawn has no pid and never emits 'exit'; there is nothing to kill.
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
   child.kill("SIGTERM");
-  await Promise.race([exited, delay(1000)]);
-  if (child.exitCode === null && child.signalCode === null) {
+  const graceful = await Promise.race([
+    exited.then(() => true),
+    delay(1000).then(() => false)
+  ]);
+  if (!graceful) {
     child.kill("SIGKILL");
-    await exited.catch(() => undefined);
+    await Promise.race([exited, delay(1000)]);
   }
 }
 
@@ -550,39 +592,51 @@ async function waitForTcp(port: number): Promise<void> {
   }
 }
 
-function runToLog(spec: CommandSpec, absoluteLogPath: string): Promise<number> {
-  return new Promise((resolve, reject) => {
+export function runToLog(spec: CommandSpec, absoluteLogPath: string): Promise<number> {
+  return new Promise((resolve) => {
     const stream = createWriteStream(absoluteLogPath);
+    // rc is reported once the log is on disk, like the Bash redirect: a caller
+    // that reads the log right after the rc would otherwise race the flush.
+    const closeLog = (rc: number): void => {
+      stream.end(() => resolve(rc));
+    };
+    // A log that cannot be opened must not surface as an unhandled 'error'
+    // event, nor leave the caller waiting for an rc that never arrives.
+    stream.on("error", () => resolve(COMMAND_NOT_FOUND_RC));
     const child = spawn(spec.command, spec.args, {
       cwd: repoRoot,
       stdio: ["ignore", "pipe", "pipe"]
     });
     child.stdout.pipe(stream, { end: false });
     child.stderr.pipe(stream, { end: false });
+    // A command that cannot be spawned is rc 127 in a shell. The Bash runner
+    // recorded that rc, kept going and printed the summary; throwing here left
+    // a docker-less host with a stack and exit 1.
     child.once("error", (error) => {
-      stream.end();
-      reject(error);
+      stream.write(`${spec.command}: ${error.message}\n`);
+      closeLog(COMMAND_NOT_FOUND_RC);
     });
     child.once("close", (code) => {
-      stream.end();
-      resolve(code ?? -1);
+      closeLog(code ?? -1);
     });
   });
 }
 
-function runCommand(
+export function runCommand(
   spec: CommandSpec,
   stdio: { stdout: "ignore" | "pipe"; stderr?: "ignore" | "pipe" }
 ): Promise<number> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const child = spawn(spec.command, spec.args, {
       cwd: repoRoot,
       stdio: ["ignore", stdio.stdout, stdio.stderr ?? "inherit"]
     });
-    child.once("error", reject);
+    child.once("error", () => resolve(COMMAND_NOT_FOUND_RC));
     child.once("close", (code) => resolve(code ?? -1));
   });
 }
+
+const COMMAND_NOT_FOUND_RC = 127;
 
 function envString(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
   const value = env[name];
@@ -594,12 +648,37 @@ function envPositiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number):
   return value === undefined || value.length === 0 ? fallback : parsePositiveInt(value, name);
 }
 
+function envPositiveNumber(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const value = env[name];
+  return value === undefined || value.length === 0 ? fallback : parsePositiveNumber(value, name);
+}
+
 function parsePositiveInt(value: string, context: string): number {
   const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== value.trim()) {
+  if (!/^[0-9]+$/u.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`${context} must be a positive integer, got ${JSON.stringify(value)}`);
   }
   return parsed;
+}
+
+// The Bash runner forwarded the numeric options unvalidated, so CLIENTS=01,
+// DURATION=20.5 and SCALE=010 must not be a usage error here: pgbench parsed
+// each of those spellings as the value kept below.
+function parsePositiveNumber(value: string, context: string): number {
+  if (!/^[0-9]+(?:\.[0-9]+)?$/u.test(value) || Number(value) <= 0) {
+    throw new Error(`${context} must be a positive number, got ${JSON.stringify(value)}`);
+  }
+  return Number(value);
+}
+
+function parseBoolean(value: string, context: string): boolean {
+  if (value === "1" || value === "true") {
+    return true;
+  }
+  if (value === "0" || value === "false") {
+    return false;
+  }
+  throw new Error(`${context} expects 1, 0, true or false, got ${JSON.stringify(value)}`);
 }
 
 function delay(ms: number): Promise<void> {
@@ -621,7 +700,14 @@ async function main(): Promise<number> {
     console.log(USAGE);
     return 0;
   }
-  await runPgbenchRunner(parsed.config);
+  try {
+    await runPgbenchRunner(parsed.config);
+  } catch (error) {
+    if (error instanceof InterruptedError) {
+      return signalExitCode(error.signal);
+    }
+    throw error;
+  }
   return 0;
 }
 

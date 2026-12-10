@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildOpenDbStartCommand,
@@ -7,13 +10,19 @@ import {
   buildPgIsReadyCommand,
   buildPgbenchBenchCommand,
   buildPgbenchInitCommand,
+  defaultDeps,
   formatDateStamp,
   formatSummary,
+  InterruptedError,
   parsePgbenchArgs,
-  parsePgbenchLog,
   pgbenchLogPaths,
+  runCommand,
   runPgbenchRunner,
+  runToLog,
+  signalExitCode,
+  startOpenDbProcess,
   type CommandSpec,
+  type InterruptSignal,
   type PgbenchRunnerConfig,
   type PgbenchRunnerDeps
 } from "../../tools/pgbench-runner.js";
@@ -29,6 +38,8 @@ const baseConfig: PgbenchRunnerConfig = {
   skipPg: false,
   initSteps: "dtGvp"
 };
+
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 
 describe("argument parsing", () => {
   it("uses the Bash defaults when no env or flag is set", () => {
@@ -64,12 +75,72 @@ describe("argument parsing", () => {
     });
   });
 
+  it("forwards the numeric env values the Bash script accepted", () => {
+    const { config } = parsePgbenchArgs([], { CLIENTS: "01", DURATION: "20.5", SCALE: "010" });
+    expect(config).toMatchObject({ clients: 1, duration: 20.5, scale: 10 });
+    expect(buildPgbenchBenchCommand("opendb", config).args.slice(-8)).toEqual([
+      "-c", "1", "-j", "1", "-T", "20.5", "-M", "simple"
+    ]);
+    expect(parsePgbenchArgs(["--duration", "20.5", "--scale", "010"], {}).config).toMatchObject({
+      duration: 20.5,
+      scale: 10
+    });
+  });
+
   it("lets CLI flags override env vars, in both space and equals forms", () => {
     const { config } = parsePgbenchArgs(
       ["--scale", "9", "--clients=16", "--mode", "extended", "--skip-pg"],
       { SCALE: "5", CLIENTS: "4", MODE: "prepared" }
     );
     expect(config).toMatchObject({ scale: 9, clients: 16, mode: "extended", skipPg: true });
+  });
+
+  it("honours every port and pgbench flag in both forms", () => {
+    const { config } = parsePgbenchArgs(
+      [
+        "--opendb-port", "16432",
+        "--pg-port=16433",
+        "--threads", "3",
+        "--duration=45",
+        "--init-steps", "dtG",
+        "--scale=7",
+        "--clients", "5"
+      ],
+      {}
+    );
+    expect(config).toMatchObject({
+      opendbPort: 16432,
+      pgPort: 16433,
+      threads: 3,
+      duration: 45,
+      initSteps: "dtG",
+      scale: 7,
+      clients: 5
+    });
+    expect(buildOpenDbStartCommand(config, "d").args).toContain("127.0.0.1:16435");
+    expect(buildPgContainerStartCommand(config, "c1").args).toContain("16433:5432");
+  });
+
+  it("treats an empty inline value as a missing value, never as the next token", () => {
+    expect(() => parsePgbenchArgs(["--mode=", "--clients", "4"], {})).toThrow(
+      "--mode requires a value"
+    );
+    expect(() => parsePgbenchArgs(["--init-steps="], {})).toThrow("--init-steps requires a value");
+    expect(() => parsePgbenchArgs(["--scale=", "4"], {})).toThrow("--scale requires a value");
+  });
+
+  it("reads --skip-pg=1|0|true|false and rejects any other inline value", () => {
+    expect(parsePgbenchArgs(["--skip-pg"], {}).config.skipPg).toBe(true);
+    expect(parsePgbenchArgs(["--skip-pg=1"], {}).config.skipPg).toBe(true);
+    expect(parsePgbenchArgs(["--skip-pg=true"], {}).config.skipPg).toBe(true);
+    expect(parsePgbenchArgs(["--skip-pg=0"], { SKIP_PG: "1" }).config.skipPg).toBe(false);
+    expect(parsePgbenchArgs(["--skip-pg=false"], { SKIP_PG: "1" }).config.skipPg).toBe(false);
+    expect(() => parsePgbenchArgs(["--skip-pg=yes"], {})).toThrow(
+      "--skip-pg expects 1, 0, true or false"
+    );
+    expect(() => parsePgbenchArgs(["--skip-pg="], {})).toThrow(
+      "--skip-pg expects 1, 0, true or false"
+    );
   });
 
   it("reports --help without changing the config", () => {
@@ -80,9 +151,15 @@ describe("argument parsing", () => {
   it("rejects unknown flags, missing values and non-positive numbers", () => {
     expect(() => parsePgbenchArgs(["--bogus"], {})).toThrow("unknown argument: --bogus");
     expect(() => parsePgbenchArgs(["--scale"], {})).toThrow("--scale requires a value");
-    expect(() => parsePgbenchArgs(["--scale", "0"], {})).toThrow("must be a positive integer");
-    expect(() => parsePgbenchArgs(["--clients", "abc"], {})).toThrow("must be a positive integer");
-    expect(() => parsePgbenchArgs([], { DURATION: "-1" })).toThrow("must be a positive integer");
+    expect(() => parsePgbenchArgs(["--opendb-port", "0"], {})).toThrow(
+      "must be a positive integer"
+    );
+    expect(() => parsePgbenchArgs([], { PG_PORT: "15433.5" })).toThrow(
+      "must be a positive integer"
+    );
+    expect(() => parsePgbenchArgs(["--scale", "0"], {})).toThrow("must be a positive number");
+    expect(() => parsePgbenchArgs(["--clients", "abc"], {})).toThrow("must be a positive number");
+    expect(() => parsePgbenchArgs([], { DURATION: "-1" })).toThrow("must be a positive number");
   });
 });
 
@@ -129,6 +206,15 @@ describe("command construction", () => {
     });
   });
 
+  it("keeps a value that contains spaces as one argv element", () => {
+    const { config } = parsePgbenchArgs(["--mode=prepared mode", "--init-steps", "dt G"], {});
+    expect(config.mode).toBe("prepared mode");
+    expect(buildPgbenchBenchCommand("pg", config).args.slice(-2)).toEqual(["-M", "prepared mode"]);
+    expect(buildPgbenchInitCommand("opendb", config).args.slice(-5)).toEqual([
+      "-i", "-I", "dt G", "-s", "1"
+    ]);
+  });
+
   it("builds bench commands and PG container commands exactly like the Bash script", () => {
     const config = { ...baseConfig, clients: 16, threads: 4, duration: 60, mode: "prepared" };
     expect(buildPgbenchBenchCommand("pg", config).args.slice(-8)).toEqual([
@@ -164,39 +250,7 @@ describe("command construction", () => {
   });
 });
 
-describe("result parsing", () => {
-  it("parses a pgbench bench log", () => {
-    const log = [
-      "pgbench (16.3)",
-      "starting vacuum...end.",
-      "transaction type: <builtin: select only>",
-      "scaling factor: integer 1",
-      "query mode: simple",
-      "number of clients: 4",
-      "number of threads: 2",
-      "duration: 20 s",
-      "number of transactions actually processed: 8123",
-      "latency average = 9.876 ms",
-      "initial connection time = 12.345 ms",
-      "tps = 405.123456 (without initial connection time)"
-    ].join("\n");
-    expect(parsePgbenchLog(log)).toEqual({
-      transactionsProcessed: 8123,
-      tps: 405.123456,
-      latencyAverageMs: 9.876,
-      scalingFactor: 1,
-      clients: 4,
-      threads: 2,
-      durationSeconds: 20,
-      queryMode: "simple"
-    });
-  });
-
-  it("returns an empty result for an init log or empty text", () => {
-    expect(parsePgbenchLog("creating tables...\ndone.")).toEqual({});
-    expect(parsePgbenchLog("")).toEqual({});
-  });
-
+describe("summaries and signals", () => {
   it("formats the summary block exactly like the Bash script", () => {
     expect(
       formatSummary(baseConfig, { opendbInitRc: 0, opendbBenchRc: 0, pgInitRc: 0, pgBenchRc: 1 })
@@ -214,17 +268,77 @@ describe("result parsing", () => {
       formatSummary({ ...baseConfig, skipPg: true }, { opendbInitRc: 1, opendbBenchRc: -1 })
     ).not.toContain("PG     init rc: skipped");
   });
+
+  it("maps SIGINT/SIGTERM to the shell exit codes", () => {
+    expect(signalExitCode("SIGINT")).toBe(130);
+    expect(signalExitCode("SIGTERM")).toBe(143);
+  });
+
+  it("registers and removes the SIGINT/SIGTERM listeners in defaultDeps", () => {
+    const before = {
+      sigint: process.listenerCount("SIGINT"),
+      sigterm: process.listenerCount("SIGTERM")
+    };
+    const unregister = defaultDeps().onSignal(() => undefined);
+    expect(process.listenerCount("SIGINT")).toBe(before.sigint + 1);
+    expect(process.listenerCount("SIGTERM")).toBe(before.sigterm + 1);
+    unregister();
+    expect(process.listenerCount("SIGINT")).toBe(before.sigint);
+    expect(process.listenerCount("SIGTERM")).toBe(before.sigterm);
+  });
+});
+
+describe("command spawning", () => {
+  it("returns rc 127 and records why when the command cannot be spawned", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pgbench-runner-"));
+    try {
+      await expect(
+        runToLog({ command: "pgbench-does-not-exist", args: ["-i"] }, join(dir, "init.log"))
+      ).resolves.toBe(127);
+      expect(await readFile(join(dir, "init.log"), "utf8")).toContain("pgbench-does-not-exist");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns rc 127 for a plain command that cannot be spawned", async () => {
+    await expect(
+      runCommand({ command: "docker-does-not-exist", args: ["run"] }, {
+        stdout: "ignore",
+        stderr: "ignore"
+      })
+    ).resolves.toBe(127);
+  });
+
+  it("survives a missing opendb-node and terminates without hanging", async () => {
+    const process_ = startOpenDbProcess(
+      { command: "opendb-node-does-not-exist", args: [] },
+      process.cwd()
+    );
+    expect(process_.pid).toBe(-1);
+    await tick();
+    await expect(process_.terminate()).resolves.toBeUndefined();
+  });
 });
 
 function fakeDeps(runToLogRcs: number[], runCommandRc = 0) {
-  const calls: { ranToLog: { spec: CommandSpec; logPath: string }[]; commands: CommandSpec[]; lines: string[]; removed: string[]; terminated: number } = {
+  const calls: {
+    ranToLog: { spec: CommandSpec; logPath: string }[];
+    commands: CommandSpec[];
+    lines: string[];
+    removed: string[];
+    terminated: number;
+    exits: number[];
+  } = {
     ranToLog: [],
     commands: [],
     lines: [],
     removed: [],
-    terminated: 0
+    terminated: 0,
+    exits: []
   };
   let rcIndex = 0;
+  const signalHandlers: ((signal: InterruptSignal) => void)[] = [];
   const deps: PgbenchRunnerDeps = {
     ensureDirs: async () => undefined,
     makeDataDir: async () => ".worktrees/.tmp-claude/pgbench-test",
@@ -254,10 +368,30 @@ function fakeDeps(runToLogRcs: number[], runCommandRc = 0) {
     pid: () => 4242,
     log: (line) => {
       calls.lines.push(line);
+    },
+    onSignal: (handler) => {
+      signalHandlers.push(handler);
+      return () => {
+        const index = signalHandlers.indexOf(handler);
+        if (index >= 0) {
+          signalHandlers.splice(index, 1);
+        }
+      };
+    },
+    exit: (code) => {
+      calls.exits.push(code);
     }
   };
-  return { calls, deps };
+  const fireSignal = (signal: InterruptSignal): void => {
+    for (const handler of [...signalHandlers]) {
+      handler(signal);
+    }
+  };
+  return { calls, deps, fireSignal };
 }
+
+const summaryOf = (lines: string[]): string[] =>
+  lines.slice(lines.indexOf("================ Phase A summary ================"));
 
 describe("orchestration with pgbench mocked", () => {
   it("runs init and bench against both targets and prints the summary", async () => {
@@ -276,8 +410,9 @@ describe("orchestration with pgbench mocked", () => {
     ]);
     expect(calls.terminated).toBe(1);
     expect(calls.lines).toContain("[opendb] pid=777 port=15432 ready");
-    expect(calls.lines).toContain("================ Phase A summary ================");
-    expect(calls.lines).toContain("PG     bench rc: 0");
+    expect(summaryOf(calls.lines)).toContain("================ Phase A summary ================");
+    expect(summaryOf(calls.lines)).toContain("PG     bench rc: 0");
+    expect(calls.exits).toEqual([]);
   });
 
   it("skips the bench (rc -1) when opendb init fails and still cleans up", async () => {
@@ -289,16 +424,106 @@ describe("orchestration with pgbench mocked", () => {
     expect(calls.removed).toContain(".worktrees/.tmp-claude/pgbench-test");
   });
 
-  it("sets pg bench rc -1 and prints skipped values when SKIP_PG", async () => {
+  it("keeps the PG lines out of the summary when SKIP_PG", async () => {
     const { calls, deps } = fakeDeps([0, 3]);
     const results = await runPgbenchRunner({ ...baseConfig, skipPg: true }, deps);
     expect(results).toEqual({ opendbInitRc: 0, opendbBenchRc: 3 });
     expect(calls.commands).toEqual([]);
-    expect(calls.lines).not.toContain("PG     init rc: skipped");
+    const summary = summaryOf(calls.lines);
+    expect(summary).toContain("OpenDB bench rc: 3");
+    expect(summary.some((line) => line.startsWith("PG"))).toBe(false);
+  });
 
-    const pgFail = fakeDeps([0, 0, 1]);
-    const failed = await runPgbenchRunner(baseConfig, pgFail.deps);
-    expect(failed.pgBenchRc).toBe(-1);
+  it("keeps the PG lines in the summary and sets pg bench rc -1 when the pg init fails", async () => {
+    const { calls, deps } = fakeDeps([0, 0, 1]);
+    const results = await runPgbenchRunner(baseConfig, deps);
+    expect(results).toMatchObject({ pgInitRc: 1, pgBenchRc: -1 });
+    const summary = summaryOf(calls.lines);
+    expect(summary).toContain("PG     init rc: 1");
+    expect(summary).toContain("PG     bench rc: -1");
+  });
+
+  it("prints the summary and returns when docker cannot be spawned (rc 127)", async () => {
+    const { calls, deps } = fakeDeps([127, 127]);
+    const results = await runPgbenchRunner({ ...baseConfig, skipPg: true }, deps);
+    expect(results).toEqual({ opendbInitRc: 127, opendbBenchRc: -1 });
+    expect(calls.lines).toContain("[opendb] init failed, skipping bench");
+    expect(summaryOf(calls.lines)).toContain("OpenDB init rc: 127");
+    expect(calls.exits).toEqual([]);
+  });
+
+  it("cleans the opendb child and data dir when the opendb phase throws", async () => {
+    const { calls, deps } = fakeDeps([]);
+    deps.runToLog = async () => {
+      throw new Error("pgbench exploded");
+    };
+    await expect(runPgbenchRunner(baseConfig, deps)).rejects.toThrow("pgbench exploded");
+    expect(calls.terminated).toBe(1);
+    expect(calls.removed).toContain(".worktrees/.tmp-claude/pgbench-test");
+    expect(calls.exits).toEqual([]);
+  });
+
+  it("cleans the opendb child and data dir on SIGINT, then exits 130", async () => {
+    const { calls, deps, fireSignal } = fakeDeps([0, 0, 0, 0]);
+    const inner = deps.runToLog;
+    let fired = false;
+    deps.runToLog = async (spec, logPath) => {
+      if (!fired) {
+        fired = true;
+        fireSignal("SIGINT");
+        await tick();
+      }
+      return inner(spec, logPath);
+    };
+    await expect(runPgbenchRunner(baseConfig, deps)).rejects.toBeInstanceOf(InterruptedError);
+    expect(calls.terminated).toBe(1);
+    expect(calls.removed).toContain(".worktrees/.tmp-claude/pgbench-test");
+    expect(calls.exits).toEqual([130]);
+  });
+
+  it("removes the PG container on SIGTERM, then exits 143 once", async () => {
+    const { calls, deps, fireSignal } = fakeDeps([0, 0, 0, 0]);
+    deps.waitForPgReady = async () => {
+      fireSignal("SIGTERM");
+      fireSignal("SIGTERM");
+      await tick();
+    };
+    const failed = runPgbenchRunner(baseConfig, deps);
+    await expect(failed).rejects.toThrow("interrupted by SIGTERM");
+    expect(calls.commands.map((c) => c.args.slice(0, 3))).toContainEqual([
+      "rm",
+      "-f",
+      "opendb-pgbench-pg-4242"
+    ]);
+    expect(calls.exits).toEqual([143]);
+  });
+
+  it("removes the PG container when the PG phase throws", async () => {
+    const { calls, deps } = fakeDeps([0, 0, 0]);
+    const inner = deps.runToLog;
+    let seen = 0;
+    deps.runToLog = async (spec, logPath) => {
+      seen += 1;
+      if (seen === 3) {
+        throw new Error("pgbench init exploded");
+      }
+      return inner(spec, logPath);
+    };
+    await expect(runPgbenchRunner(baseConfig, deps)).rejects.toThrow("pgbench init exploded");
+    expect(calls.commands.map((c) => c.args.slice(0, 3))).toContainEqual([
+      "rm",
+      "-f",
+      "opendb-pgbench-pg-4242"
+    ]);
+    expect(calls.exits).toEqual([]);
+  });
+
+  it("unregisters its signal handlers once the run is over", async () => {
+    const { calls, deps, fireSignal } = fakeDeps([0, 0, 0, 0]);
+    await runPgbenchRunner(baseConfig, deps);
+    fireSignal("SIGINT");
+    await tick();
+    expect(calls.exits).toEqual([]);
   });
 
   it("fails when the PG container cannot start, after cleaning up opendb", async () => {
