@@ -8,7 +8,8 @@ import { checkReceipt, rtoMinutes } from "../src/receipt.js";
 import { parseTargetConfig } from "../src/restore.js";
 import { runRestore } from "../src/restore-live.js";
 import { S3Client } from "../src/s3.js";
-import { stubBinding, stubPath } from "./support/stub-binding.js";
+import { BinaryBindingError } from "../src/binding.js";
+import { stubBinding, stubPath, stubSha256 } from "./support/stub-binding.js";
 import { encrypt, generateKeyPair, kidOf } from "../src/sbenc.js";
 import { ExecTransport } from "../src/transport.js";
 import type { BaseBackupRecord } from "../src/verify.js";
@@ -1115,6 +1116,117 @@ describe("live restore end-to-end", () => {
     expect(res.error).toContain("upload-time upper bound");
     expect(res.lastContiguousSegment).toBe("000000010000000000000002");
     expect(res.lastContiguousSegmentUploadedAt).toMatch(/^2026-12-07T/);
+    expect(h.pgCtlStarts).toBe(0);
+  });
+
+  it("fails terminally when the heartbeat read is refused for integrity, instead of restoring without it", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        transport: targetConfig.transport,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:03:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => {
+        const client = new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() });
+        const get = client.get.bind(client);
+        client.get = async (key: string): Promise<Buffer> => {
+          if (key.includes("archiver.json")) {
+            throw new BinaryBindingError(
+              `binary s5cmd at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+              "integrity",
+            );
+          }
+          return get(key);
+        };
+        return client;
+      },
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/does not match the pin/);
+    expect(res.receipt).toBeNull();
+    expect(h.tarReceived).toEqual([]);
+  });
+
+  it("fails terminally when a replay-phase transport call is refused for integrity", async () => {
+    const keys = generateKeyPair();
+    const config = makeConfig(keys.publicKey);
+    const targetConfig = parseTargetConfig(
+      {
+        transport: "docker",
+        container: "pg-restore",
+        pgdata: "/var/lib/postgresql/restore/pgdata",
+        stagingDir: "/var/lib/postgresql/restore/staging",
+      },
+      config.source,
+    );
+    const { bucket } = seedArchive(keys);
+    const h = makeTargetHarness(bucket);
+    const targetTransport = new ExecTransport({
+      execFile: h.execFile,
+      spawn: h.spawn,
+      source: {
+        ...config.source,
+        transport: targetConfig.transport,
+        container: targetConfig.container,
+        pgdata: targetConfig.pgdata,
+        spool: targetConfig.stagingDir,
+      },
+    });
+    const run = targetTransport.run.bind(targetTransport);
+    targetTransport.run = async (
+      argv: readonly string[],
+      options: { input?: string; timeoutMs?: number } = {},
+    ): Promise<{ stdout: string; stderr: string; code: number }> => {
+      if (argv[0] === "rm" && argv.some((arg) => arg.endsWith("/postgres.log"))) {
+        throw new BinaryBindingError(
+          `binary docker at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+          "integrity",
+        );
+      }
+      return run(argv, options);
+    };
+    const res = await runRestore({
+      config,
+      targetConfig,
+      targetTime: "2026-12-07T10:03:00Z",
+      allowEarlier: false,
+      privateKeys: [keys.privateKey],
+      targetTransport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
+      pollIntervalMs: 1,
+      synthetic: true,
+    });
+    // The log-truncation refusal at the head of `startPg` is terminal: exit 3, no receipt, no continued replay.
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/does not match the pin/);
+    expect(res.receipt).toBeNull();
     expect(h.pgCtlStarts).toBe(0);
   });
 });

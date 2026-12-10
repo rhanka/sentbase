@@ -1,5 +1,6 @@
 import { zstdDecompressSync } from "node:zlib";
 import { contiguity, formatMissingRanges, formatSegment, parseSegment } from "./analysis.js";
+import { isIntegrityRefusal } from "./binding.js";
 import { heartbeatKey } from "./archive.js";
 import { parseRecord, selectBase, type BaseCandidate } from "./backup.js";
 import type { CredentialRole, RecoveryConfig, TargetConfig } from "./config.js";
@@ -297,7 +298,9 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     if (allEntries.some((e) => e.key === beatKey)) {
       try {
         heartbeat = parseHeartbeat(JSON.parse((await reader.get(beatKey)).toString("utf8")));
-      } catch {
+      } catch (error) {
+        // A refused binary is not a missing heartbeat: it is terminal and the outer catch fails the restore.
+        if (isIntegrityRefusal(error)) throw error;
         heartbeat = null;
       }
     }
@@ -623,7 +626,11 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   const startPg = async (): Promise<{ code: number; stderr: string; postmasterAlive: boolean }> => {
     // Classify only the current attempt's log: drop the previous attempt's lines first, so a retry
     // is never routed by the first attempt's "recovery ended before configured recovery target".
-    await targetTransport.run(commandArgv.rm(`${targetConfig.stagingDir}/postgres.log`)).catch(() => {});
+    try {
+      await targetTransport.run(commandArgv.rm(`${targetConfig.stagingDir}/postgres.log`));
+    } catch (error) {
+      if (isIntegrityRefusal(error)) throw error;
+    }
     const argv = commandArgv.pgCtl(
       targetConfig.pgdata,
       "-l",
@@ -636,15 +643,17 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     );
     try {
       const res = await targetTransport.run(argv, { timeoutMs: replayTimeoutMs });
-      if (res.code !== 0 && (await postmasterAlive().catch(() => false))) {
+      if (res.code !== 0 && (await aliveOrFallback(false))) {
         // `pg_ctl -w` timed out but the postmaster is recovering: unknown state, not a refusal.
         pgStarted = true;
         return { code: res.code, stderr: res.stderr, postmasterAlive: true };
       }
       return { code: res.code, stderr: res.stderr, postmasterAlive: false };
     } catch (error) {
+      // An integrity refusal is terminal even when the postmaster happens to be alive.
+      if (isIntegrityRefusal(error)) throw error;
       // The exec itself failed (deadline, transport): the postmaster may still have been launched.
-      if (await postmasterAlive().catch(() => false)) {
+      if (await aliveOrFallback(false)) {
         pgStarted = true;
         return { code: -1, stderr: error instanceof Error ? error.message : String(error), postmasterAlive: true };
       }
@@ -662,6 +671,30 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
   };
 
   /**
+   * The replay handlers' shared rule: a transport answer that could not be obtained falls back to the
+   * caller's conservative default, but an integrity refusal is rethrown before that fallback — the binary
+   * that would answer the next probe is the refused one, so processing must not continue on a guess.
+   */
+  const aliveOrFallback = async (fallback: boolean): Promise<boolean> => {
+    try {
+      return await postmasterAlive();
+    } catch (error) {
+      if (isIntegrityRefusal(error)) throw error;
+      return fallback;
+    }
+  };
+
+  /** The log tail when it can be read, empty when it cannot — except that an integrity refusal propagates. */
+  const tailOrEmpty = async (): Promise<string> => {
+    try {
+      return await targetTransport.readLogTail();
+    } catch (error) {
+      if (isIntegrityRefusal(error)) throw error;
+      return "";
+    }
+  };
+
+  /**
    * Confirmed shutdown: `pg_ctl -m fast -t <budget> stop` must exit 0 and the postmaster must be
    * gone before the volume is handed over. Returns ok=false with the log tail when the server
    * cannot be confirmed down; callers then refuse with exit 3 and no receipt.
@@ -675,22 +708,22 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     if (stopRes.code !== 0) {
       // `pg_ctl stop` exits non-zero when the postmaster already exited on its own (a FATAL end of
       // recovery): that is a confirmed stop, provided `pg_ctl status` agrees it is down.
-      if (!(await postmasterAlive().catch(() => true))) {
+      if (!(await aliveOrFallback(true))) {
         pgStarted = false;
         return { ok: true };
       }
-      const tail = await targetTransport.readLogTail().catch(() => "");
+      const tail = await tailOrEmpty();
       return { ok: false, logTail: tail || stopRes.stderr.trim() || undefined };
     }
     const confirmDeadline = Date.now() + Math.min(30_000, replayTimeoutMs);
     while (Date.now() < confirmDeadline) {
-      if (!(await postmasterAlive().catch(() => true))) {
+      if (!(await aliveOrFallback(true))) {
         pgStarted = false;
         return { ok: true };
       }
       await sleep(pollIntervalMs);
     }
-    const tail = await targetTransport.readLogTail().catch(() => "");
+    const tail = await tailOrEmpty();
     return { ok: false, logTail: tail || undefined };
   };
 
@@ -1064,9 +1097,32 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
       diskPreflight: preflightResult,
     };
   } catch (error) {
-    const logTail = await targetTransport.readLogTail().catch(() => "");
-    await stopPg().catch(() => undefined);
-    return fail(error instanceof Error ? error.message : String(error), {
+    const message = error instanceof Error ? error.message : String(error);
+    // An integrity refusal is terminal here too: no cleanup probe may downgrade it, and no receipt follows.
+    if (isIntegrityRefusal(error)) {
+      return fail(message, { diskPreflight: preflightResult });
+    }
+    let logTail = "";
+    try {
+      logTail = await tailOrEmpty();
+    } catch (tailError) {
+      if (isIntegrityRefusal(tailError)) {
+        return fail(tailError instanceof Error ? tailError.message : String(tailError), {
+          diskPreflight: preflightResult,
+        });
+      }
+    }
+    try {
+      await stopPg();
+    } catch (stopError) {
+      if (isIntegrityRefusal(stopError)) {
+        return fail(stopError instanceof Error ? stopError.message : String(stopError), {
+          diskPreflight: preflightResult,
+          logTail: logTail || undefined,
+        });
+      }
+    }
+    return fail(message, {
       diskPreflight: preflightResult,
       logTail: logTail || undefined,
     });

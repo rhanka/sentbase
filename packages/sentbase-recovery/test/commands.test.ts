@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { makeRunCommand, runCommand } from "../src/commands.js";
 import type { ExecFileImpl } from "../src/exec.js";
-import { FileBinaryResolver, NO_REGISTRY } from "../src/binding.js";
+import { BinaryBindingError, FileBinaryResolver, isIntegrityRefusal, NO_REGISTRY } from "../src/binding.js";
 import { RECEIPT_SCHEMA } from "../src/receipt.js";
 import { encrypt, generateKeyPair } from "../src/sbenc.js";
 import { serializeRecord, sha256 } from "../src/backup.js";
@@ -680,6 +680,96 @@ describe("default wired commands", () => {
     expect(parsedBeatReport.targets[0]!.findings.some((f) => f.check === "heartbeat" && f.level === 3)).toBe(true);
   });
 
+  it("does not downgrade an integrity refusal in verify to unreachable, heartbeat or manifest findings", async () => {
+    // ChatGPT review round 2, P1: the refusal must be terminal in the listing, heartbeat and manifest reads
+    // alike. `afterHash` counts the hashes: bind is one, the first listing is the second, and the read under
+    // test is the third — with `allowHashes: 2` exactly that read refuses.
+    const driftingResolver = (allowHashes: number): FileBinaryResolver => {
+      let hashes = 0;
+      return new FileBinaryResolver({
+        mode: "lab",
+        binaries: {
+          s5cmd: { path: stubBin, sha256: stubSha256 },
+          kubectl: { path: stubBin, sha256: stubSha256 },
+        },
+        registry: NO_REGISTRY,
+        platform: "linux/amd64",
+        options: {
+          afterHash: () => {
+            hashes += 1;
+            if (hashes > allowHashes) {
+              throw new BinaryBindingError(
+                `binary s5cmd at ${stubBin} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+                "integrity",
+              );
+            }
+          },
+        },
+      });
+    };
+    const fence = { body: Buffer.from("ok"), lastModified: "2026-12-06T09:00:00Z" };
+    const nowMs = Date.parse("2026-12-06T12:00:00Z");
+    const expectTerminal = async (attempt: Promise<unknown>): Promise<void> => {
+      await expect(attempt).rejects.toThrow(/does not match the pin/);
+      await attempt.catch((error: unknown) => {
+        if (!isIntegrityRefusal(error)) throw new Error("the refusal was downgraded");
+      });
+    };
+
+    // Listing an absent optional target: before the fix this became a level-2 "unreachable" report.
+    {
+      const dir = workspace({ "config.json": twoTargetConfig });
+      const buckets = {
+        "acme-offsite": new Map([["acme/prod/v1/fence/7716262232635494419-00000001", fence]]),
+        "acme-second": new Map([["acme/prod/v1/fence/7716262232635494419-00000001", fence]]),
+      };
+      const run = makeRunCommand({
+        resolver: driftingResolver(2),
+        execFile: makeFakeS3(buckets).execFile,
+        env: { ...env, W2_KEY: "w2-ak", W2_SECRET: "w2-sk", R2_KEY: "r2-ak", R2_SECRET: "r2-sk", P2_KEY: "p2-ak", P2_SECRET: "p2-sk" },
+        now: () => nowMs,
+      });
+      await expectTerminal(run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } }));
+    }
+
+    // Heartbeat read: before the fix this became a heartbeat finding on a report.
+    {
+      const dir = workspace({ "config.json": config });
+      const buckets = {
+        "acme-offsite": new Map([
+          ["acme/prod/v1/fence/7716262232635494419-00000001", fence],
+          ["acme/prod/v1/status/archiver.json", { body: Buffer.from("{}"), lastModified: "2026-12-06T11:59:00Z" }],
+        ]),
+      };
+      const run = makeRunCommand({
+        resolver: driftingResolver(2),
+        execFile: makeFakeS3(buckets).execFile,
+        env,
+        now: () => nowMs,
+      });
+      await expectTerminal(run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } }));
+    }
+
+    // Cleartext manifest read: before the fix this became a missing-manifest finding.
+    {
+      const dir = workspace({ "config.json": config });
+      const buckets = {
+        "acme-offsite": new Map([
+          ["acme/prod/v1/fence/7716262232635494419-00000001", fence],
+          ["acme/prod/v1/base/20261206T100000Z-1a2b/backup.json", { body: Buffer.from("{}"), lastModified: "2026-12-06T10:05:00Z" }],
+          ["acme/prod/v1/base/20261206T100000Z-1a2b/backup.json.sbenc", { body: Buffer.from("sealed"), lastModified: "2026-12-06T10:05:01Z" }],
+        ]),
+      };
+      const run = makeRunCommand({
+        resolver: driftingResolver(2),
+        execFile: makeFakeS3(buckets).execFile,
+        env,
+        now: () => nowMs,
+      });
+      await expectTerminal(run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } }));
+    }
+  });
+
   it("wires prune dry-run and --apply with pruner credentials for list/delete", async () => {
     const dir = workspace({ "config.json": config });
     const oldProbe = "acme/prod/v1/probes/2026-11-01-old";
@@ -923,6 +1013,72 @@ describe("execution binding", () => {
     const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
     expect(result.exitCode).toBe(3);
     expect(refusal?.detail).toContain("does not match the pin");
+  });
+
+  it("refuses the docker transport in image mode: doctor reports it and never probes with it, backup spawns nothing", async () => {
+    // ChatGPT review round 2, P0: `docker` is the lab baseline only. An image-mode resolver (manifest pins,
+    // injected storage probe) over a docker-sourced config must refuse before any spawn.
+    const dir = workspace({ "config.json": config });
+    const manifestPath = join(dir, "baked-digests.json");
+    const stubFile = (name: string): { path: string; sha256: string } => {
+      const path = join(dir, name);
+      writeFileSync(path, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+    };
+    const boundS5cmd = stubFile("bound-s5cmd");
+    const boundKubectl = stubFile("bound-kubectl");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        platform: "linux/amd64",
+        binaries: {
+          s5cmd: { sha256: boundS5cmd.sha256, path: boundS5cmd.path },
+          kubectl: { sha256: boundKubectl.sha256, path: boundKubectl.path },
+        },
+      }),
+    );
+    const imageResolver = new FileBinaryResolver({
+      mode: "image",
+      registry: NO_REGISTRY,
+      platform: "linux/amd64",
+      manifestPath,
+      immutable: {
+        uid: () => 1000,
+        stat: () => ({ mode: 0o555, uid: 0 }),
+        mountinfo: () => ["1 0 0:1 / / ro,relatime - overlay overlay ro,lowerdir=/lower"],
+      },
+    });
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({
+      resolver: imageResolver,
+      execFile,
+      env,
+      now: () => 0,
+      nodeVersion: "22.15.0",
+      hasBinary: () => true,
+    });
+    const doctorResult = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    expect(doctorResult.exitCode).toBe(3);
+    expect(doctorResult.stdout).toContain("docker transport is refused in image mode");
+    expect(calls.some((call) => call.file === "docker")).toBe(false);
+
+    const spawned: string[] = [];
+    const backupRun = makeRunCommand({
+      resolver: imageResolver,
+      execFile: async (file, args, options) => {
+        spawned.push(file);
+        return execFile(file, args, options);
+      },
+      env,
+      now: () => 0,
+    });
+    const attempt = backupRun({ command: ["backup", "run"], options: { config: join(dir, "config.json") } });
+    await expect(attempt).rejects.toThrow(/docker transport is refused in image mode/);
+    await attempt.catch((error: unknown) => {
+      if (!isIntegrityRefusal(error)) throw new Error("the docker refusal was not kind integrity");
+    });
+    expect(spawned).toEqual([]);
   });
 });
 

@@ -582,4 +582,41 @@ describe("integrity refusal is terminal", () => {
     const b = h.buckets["acme-offsite"]!;
     expect([...b.keys()].some((k) => k.includes("/wal/"))).toBe(false);
   });
+
+  it("stops at once when the optional heartbeat write is refused for integrity, instead of degrading the target", async () => {
+    const config = makeConfig();
+    const h = makeHarness();
+    h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x11));
+    const transport = new ExecTransport({
+      execFile: h.execFile,
+      execFileBytes: h.execFileBytes,
+      spawn: h.spawn,
+      source: config.source,
+    });
+    const res = await runArchive({
+      config,
+      once: true,
+      transport,
+      makeS3: (target, role, prefix) => {
+        const client = new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() });
+        if (target.name !== "second") return client;
+        const put = client.put.bind(client);
+        client.put = async (key: string, bytes: Buffer): Promise<void> => {
+          if (key.includes("archiver.json")) {
+            throw new BinaryBindingError(
+              `binary s5cmd at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+              "integrity",
+            );
+          }
+          return put(key, bytes);
+        };
+        return client;
+      },
+      now: () => Date.parse("2026-12-07T12:00:00Z"),
+    });
+    // Terminal: exit 3 with the binding's message; the optional target is not merely degraded past.
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/does not match the pin/);
+    expect(res.degradedTargets).not.toContain("second");
+  });
 });

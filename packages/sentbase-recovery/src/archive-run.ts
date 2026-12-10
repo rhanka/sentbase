@@ -1,5 +1,5 @@
 import { classifySpoolName, parseLsn, parseSegment } from "./analysis.js";
-import { isIntegrityFailure } from "./binding.js";
+import { isIntegrityRefusal } from "./binding.js";
 import {
   buildHeartbeat,
   checkSegmentSize,
@@ -185,7 +185,7 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
     const message = error instanceof Error ? error.message : String(error);
     emit({ event: "error", detail: message });
     return {
-      exitCode: error instanceof AdvisoryLockError ? 1 : 1,
+      exitCode: isIntegrityRefusal(error) ? 3 : 1,
       lines,
       archived,
       degradedTargets: [],
@@ -250,7 +250,7 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
           }
         } catch (error) {
           // An integrity refusal is not an unreachable target: the next poll would spawn the same refused bytes.
-          if (isIntegrityFailure(error)) throw error;
+          if (isIntegrityRefusal(error)) throw error;
           const detail = error instanceof Error ? error.message : String(error);
           if (target.required) {
             emit({ event: "fence-refusal", target: target.name, detail });
@@ -325,7 +325,7 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
           } catch (error) {
             // An integrity refusal is not a target failure: the bytes on disk are not the pinned ones, so a
             // retry or the next spool file would execute them again. It leaves this loop at once.
-            if (isIntegrityFailure(error)) throw error;
+            if (isIntegrityRefusal(error)) throw error;
             const detail = error instanceof Error ? error.message : String(error);
             if (target.required) {
               emit({ event: "error", target: target.name, file: file.name, detail });
@@ -448,6 +448,9 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
           try {
             await writer.put(beatKey, beatBytes);
           } catch (error) {
+            // An integrity refusal during this optional write is terminal like any other: the outer catch
+            // reports it as exit 3 with the binding's own message instead of a degraded-target warning.
+            if (isIntegrityRefusal(error)) throw error;
             const detail = error instanceof Error ? error.message : String(error);
             if (target.required) {
               emit({ event: "error", target: target.name, detail: `heartbeat write failed: ${detail}` });
@@ -497,7 +500,7 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
     // further spawn can be trusted. It reports 3 like the other refusals, and its own message — never a
     // reformatted source-loss detail — because it names the binary and both digests.
     const raw = error instanceof Error ? error.message : String(error);
-    const integrity = isIntegrityFailure(error);
+    const integrity = isIntegrityRefusal(error);
     const detail = integrity ? raw : lostSourceDetail(raw);
     try {
       emit({ event: "error", detail });

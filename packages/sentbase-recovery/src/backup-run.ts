@@ -1,6 +1,6 @@
 import { formatSegment } from "./analysis.js";
 import { decideUpload, sealObject } from "./archive.js";
-import { isIntegrityFailure } from "./binding.js";
+import { isIntegrityRefusal } from "./binding.js";
 import {
   baseKey,
   buildBackupRecord,
@@ -131,7 +131,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     lock = await acquireAdvisoryLock(transport, config.source.role, BACKUP_LOCK_KEY, options.lockTimeoutMs);
   } catch (error) {
     return {
-      exitCode: 1,
+      exitCode: isIntegrityRefusal(error) ? 3 : 1,
       backupId: null,
       record: null,
       durationMs: Math.max(0, now() - startedWall),
@@ -195,7 +195,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
         }
       } catch (error) {
         // An integrity refusal is not a target failure: the next part would spawn the same refused bytes.
-        if (isIntegrityFailure(error)) throw error;
+        if (isIntegrityRefusal(error)) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         if (target.required) {
           return {
@@ -322,7 +322,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
           }
         } catch (error) {
           // An integrity refusal is not a target failure: the next part would spawn the same refused bytes.
-          if (isIntegrityFailure(error)) throw error;
+          if (isIntegrityRefusal(error)) throw error;
           if (target.required) throw error;
           degraded.add(target.name);
         }
@@ -371,7 +371,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       proc.kill("SIGTERM");
       await proc.exit.catch(() => {});
       return {
-        exitCode: isIntegrityFailure(error) ? 3 : 1,
+        exitCode: isIntegrityRefusal(error) ? 3 : 1,
         backupId,
         record: null,
         durationMs: Math.max(0, now() - startedWall),
@@ -511,6 +511,9 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
           }
         }
       } catch (error) {
+        // An integrity refusal while publishing the completion marker is terminal even on an optional
+        // target: the outer catch reports exit 3, never a degraded success with exit 0.
+        if (isIntegrityRefusal(error)) throw error;
         if (target.required) {
           return {
             exitCode: 1,
@@ -548,13 +551,13 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       await proc.exit.catch(() => {});
     }
     return {
-      exitCode: isIntegrityFailure(error) ? 3 : 1,
+      exitCode: isIntegrityRefusal(error) ? 3 : 1,
       backupId,
       record: null,
       durationMs: Math.max(0, now() - startedWall),
       ciphertextBytes: totalCiphertextBytes,
       degradedTargets: [...degraded].sort(),
-      error: isIntegrityFailure(error) ? raw : lostSourceDetail(raw),
+      error: isIntegrityRefusal(error) ? raw : lostSourceDetail(raw),
     };
   } finally {
     await lock.release().catch(() => {

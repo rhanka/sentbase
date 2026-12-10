@@ -594,4 +594,70 @@ describe("integrity refusal is terminal", () => {
     // Not degraded: the refusal is the run's own outcome, not a per-target warning to carry on past.
     expect(res.degradedTargets).toEqual([]);
   });
+
+  it("does not degrade an optional target when the refusal happens publishing the completion marker", async () => {
+    const keys = generateKeyPair();
+    const valid = makeConfig(keys.publicKey);
+    const config: RecoveryConfig = {
+      ...valid,
+      targets: [
+        valid.targets[0]!,
+        {
+          name: "optional",
+          bucket: "acme-optional",
+          endpoint: "https://s3-optional.example.invalid",
+          region: "eu-west-1",
+          failureDomain: "eu-central",
+          required: false,
+          credentialsEnv: {
+            writer: { accessKey: "W_KEY", secretKey: "W_SECRET" },
+            reader: { accessKey: "R_KEY", secretKey: "R_SECRET" },
+            pruner: { accessKey: "P_KEY", secretKey: "P_SECRET" },
+          },
+        },
+      ],
+    };
+    const h = makeHarness({
+      tarBytes: makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]),
+      walSegments: ["000000010000000000000002", "000000010000000000000003"],
+    });
+    const transport = new ExecTransport({ execFile: h.execFile, spawn: h.spawn, source: config.source });
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) => {
+        const client = new S3Client({
+          target,
+          role,
+          prefix,
+          env: ENV,
+          execFile: h.execFile,
+          binding: stubBinding(),
+        });
+        if (target.name !== "optional") return client;
+        // The harness shares one bucket between targets, so the required target's marker would make the
+        // optional head decide "skip" and never reach `put`: report the marker keys absent on this target.
+        const head = client.head.bind(client);
+        client.head = async (key: string) => (key.includes("backup.json") ? null : head(key));
+        const put = client.put.bind(client);
+        client.put = async (key: string, bytes: Buffer): Promise<void> => {
+          if (key.endsWith("backup.json.sbenc")) {
+            throw new BinaryBindingError(
+              `binary s5cmd at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+              "integrity",
+            );
+          }
+          return put(key, bytes);
+        };
+        return client;
+      },
+      walWaitTimeoutMs: 2000,
+      walWaitPollMs: 10,
+    });
+    // The marker phase must not fold the refusal into degradedTargets with exit 0.
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/does not match the pin/);
+    expect(res.degradedTargets).toEqual([]);
+    expect(res.record).toBeNull();
+  });
 });
