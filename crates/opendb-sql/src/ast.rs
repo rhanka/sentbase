@@ -292,6 +292,13 @@ pub struct SelectExprItem {
 pub enum SelectExpr {
     Literal(Value),
     Function(SelectFunction),
+    /// PostgreSQL `jsonb || jsonb` concatenation. Operands fold left, so
+    /// `a || b || c` is `JsonbConcat(JsonbConcat(a, b), c)`.
+    JsonbConcat(Box<SelectExpr>, Box<SelectExpr>),
+    /// PostgreSQL `jsonb_build_object(...)`: variadic key/value argument
+    /// pairs as sub-expressions. Even count and non-NULL keys are enforced
+    /// at evaluation time, matching PostgreSQL's runtime errors.
+    JsonbBuildObject(Vec<SelectExpr>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

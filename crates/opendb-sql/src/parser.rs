@@ -1640,11 +1640,16 @@ fn split_values(raw: &str) -> OpenDbResult<Vec<&str>> {
     let mut values = Vec::new();
     let mut start = 0;
     let mut in_quote = false;
+    // Track parenthesis depth so commas inside a call such as
+    // `jsonb_build_object('a', 1)` stay within a single VALUES slot.
+    let mut depth: i32 = 0;
 
     for (index, ch) in raw.char_indices() {
         match ch {
             '\'' => in_quote = !in_quote,
-            ',' if !in_quote => {
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => depth = (depth - 1).max(0),
+            ',' if !in_quote && depth == 0 => {
                 values.push(raw[start..index].trim());
                 start = index + ch.len_utf8();
             }
@@ -1660,7 +1665,23 @@ fn split_values(raw: &str) -> OpenDbResult<Vec<&str>> {
     Ok(values)
 }
 
+/// Parse a literal value. Constant-foldable jsonb expressions
+/// (`a || b`, `jsonb_build_object(...)`) are evaluated here so they can
+/// appear wherever a literal is accepted (VALUES, SET, WHERE, defaults);
+/// everything else goes through `parse_literal_value`.
 fn parse_value(value: &str) -> OpenDbResult<Value> {
+    let trimmed = value.trim();
+    if split_top_level_concat(trimmed).is_some() || jsonb_build_object_args(trimmed).is_some() {
+        let expr = parse_select_expr(trimmed)?;
+        return crate::executor::eval_select_expr(&expr);
+    }
+    if trimmed.starts_with('(') && matching_paren_close(trimmed, 0) == Some(trimmed.len() - 1) {
+        return parse_value(trimmed[1..trimmed.len() - 1].trim());
+    }
+    parse_literal_value(value)
+}
+
+fn parse_literal_value(value: &str) -> OpenDbResult<Value> {
     let trimmed = strip_cast_suffix(value.trim());
     if trimmed.eq_ignore_ascii_case("NULL") {
         return Ok(Value::Null);
@@ -2104,7 +2125,35 @@ fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
 }
 
 fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
-    let upper = raw.to_ascii_uppercase();
+    let trimmed = raw.trim();
+    // PostgreSQL `jsonb || jsonb`: split at top-level `||` operators
+    // (outside quotes and parentheses) and fold left.
+    if let Some(parts) = split_top_level_concat(trimmed) {
+        let mut parts = parts.into_iter();
+        let first = parse_select_expr(parts.next().unwrap_or_default())?;
+        return parts.try_fold(first, |acc, part| {
+            Ok(SelectExpr::JsonbConcat(
+                Box::new(acc),
+                Box::new(parse_select_expr(part)?),
+            ))
+        });
+    }
+    // Fully parenthesized expression: unwrap and reparse the inside.
+    if trimmed.starts_with('(') && matching_paren_close(trimmed, 0) == Some(trimmed.len() - 1) {
+        return parse_select_expr(trimmed[1..trimmed.len() - 1].trim());
+    }
+    // PostgreSQL `jsonb_build_object(key, value, ...)`.
+    if let Some(inner) = jsonb_build_object_args(trimmed) {
+        if inner.trim().is_empty() {
+            return Ok(SelectExpr::JsonbBuildObject(Vec::new()));
+        }
+        let args = split_top_level_commas(inner)?
+            .into_iter()
+            .map(parse_select_expr)
+            .collect::<OpenDbResult<Vec<SelectExpr>>>()?;
+        return Ok(SelectExpr::JsonbBuildObject(args));
+    }
+    let upper = trimmed.to_ascii_uppercase();
     if upper == "VERSION()" {
         return Ok(SelectExpr::Function(SelectFunction::Version));
     }
@@ -2114,10 +2163,84 @@ fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
     if upper == "CURRENT_TIMESTAMP" || upper == "CURRENT_TIMESTAMP()" {
         return Ok(SelectExpr::Function(SelectFunction::CurrentTimestamp));
     }
-    // Fallback: any literal accepted by parse_value (int / float / 'text' /
-    // TRUE / FALSE / NULL).
-    let value = parse_value(raw)?;
+    // Fallback: any literal accepted by parse_literal_value (int / float /
+    // 'text' / TRUE / FALSE / NULL). Jsonb expressions are handled above,
+    // so this cannot recurse back into expression folding.
+    let value = parse_literal_value(trimmed)?;
     Ok(SelectExpr::Literal(value))
+}
+
+/// Split `raw` at top-level `||` operators (outside quotes and parentheses).
+/// Returns `None` when there is no top-level operator.
+fn split_top_level_concat(raw: &str) -> Option<Vec<&str>> {
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => depth -= 1,
+            b'|' if !in_quote && depth == 0 && bytes.get(i + 1) == Some(&b'|') => {
+                parts.push(raw[start..i].trim());
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push(raw[start..].trim());
+        Some(parts)
+    }
+}
+
+/// Byte index of the `)` matching the `(` at `open`, respecting quoted
+/// literals. `None` when the parentheses are unbalanced.
+fn matching_paren_close(raw: &str, open: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut in_quote = false;
+    let mut depth: i32 = 0;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If `raw` is exactly a `jsonb_build_object(...)` call, return the text
+/// between its outer parentheses.
+fn jsonb_build_object_args(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let after_name = trimmed
+        .strip_prefix("jsonb_build_object")
+        .or_else(|| trimmed.strip_prefix("JSONB_BUILD_OBJECT"))?;
+    let after_name = after_name.trim_start();
+    after_name.strip_prefix('(')?;
+    let open_index = trimmed.find('(')?;
+    let close = matching_paren_close(trimmed, open_index)?;
+    if close == trimmed.len() - 1 {
+        Some(&trimmed[open_index + 1..close])
+    } else {
+        None
+    }
 }
 
 /// Split a comma-separated list at the top level (respecting quoted text
@@ -3397,6 +3520,68 @@ mod tests {
         assert_eq!(
             values,
             vec![Value::Int64(1), Value::Text("{\"k\":\"v\"}".to_owned()),]
+        );
+    }
+
+    #[test]
+    fn parses_jsonb_concat_select_expr() {
+        let stmt = parse(r#"SELECT '{"a": 1}'::jsonb || '{"b": 2}'::jsonb"#).expect("select");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::JsonbConcat(
+                Box::new(SelectExpr::Literal(Value::Text("{\"a\": 1}".to_owned()))),
+                Box::new(SelectExpr::Literal(Value::Text("{\"b\": 2}".to_owned()))),
+            )
+        );
+    }
+
+    #[test]
+    fn parses_jsonb_build_object_select_expr() {
+        let stmt = parse("SELECT jsonb_build_object('a', 1, 'b', 'x')").expect("select");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::JsonbBuildObject(vec![
+                SelectExpr::Literal(Value::Text("a".to_owned())),
+                SelectExpr::Literal(Value::Int64(1)),
+                SelectExpr::Literal(Value::Text("b".to_owned())),
+                SelectExpr::Literal(Value::Text("x".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_jsonb_concat_and_build_object_in_insert_values() {
+        let stmt =
+            parse(r#"INSERT INTO t (id, data) VALUES (1, '{"a": 1}'::jsonb || '{"b": 2}'::jsonb)"#)
+                .expect("insert concat");
+        let Statement::Insert { values, .. } = stmt else {
+            panic!("expected Insert");
+        };
+        assert_eq!(
+            values,
+            vec![
+                Value::Int64(1),
+                Value::Json(serde_json::json!({"a": 1, "b": 2})),
+            ]
+        );
+
+        let stmt = parse("INSERT INTO t (id, data) VALUES (1, jsonb_build_object('a', 1, 'b', 2))")
+            .expect("insert build_object");
+        let Statement::Insert { values, .. } = stmt else {
+            panic!("expected Insert");
+        };
+        assert_eq!(
+            values,
+            vec![
+                Value::Int64(1),
+                Value::Json(serde_json::json!({"a": 1, "b": 2})),
+            ]
         );
     }
 
