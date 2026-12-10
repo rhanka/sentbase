@@ -12,12 +12,25 @@ use opendb_storage::commit_stream::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Predicate {
+    /// Plain column name for the simple `col op lit` shape. Empty when
+    /// `lhs_expr` carries an expression LHS (for example a `||` chain).
     pub column: String,
     pub value: Value,
     /// Sprint 14: comparison operator. Defaults to `Eq` to keep legacy
     /// `WHERE col = lit` callers unchanged.
     #[doc(hidden)]
     pub op: WhereOp,
+    /// Deferred LHS expression (supports column references, casts, and
+    /// `||`). Evaluated per row by the executor; `column` is empty then.
+    #[doc(hidden)]
+    pub lhs_expr: Option<SelectExpr>,
+    /// Deferred RHS expression (constant-foldable `||` /
+    /// `jsonb_build_object` / `::jsonb` cast). Evaluated by the executor
+    /// after relation resolution so runtime errors (odd argument count,
+    /// invalid JSON input) do not mask missing-table errors at parse
+    /// time. `value` is a placeholder (`Null`) while this is `Some`.
+    #[doc(hidden)]
+    pub value_expr: Option<SelectExpr>,
 }
 
 impl Predicate {
@@ -26,6 +39,8 @@ impl Predicate {
             column,
             value,
             op: WhereOp::Eq,
+            lhs_expr: None,
+            value_expr: None,
         }
     }
 }
@@ -75,6 +90,13 @@ pub enum Statement {
         table: String,
         columns: Option<Vec<String>>,
         values: Vec<Value>,
+        /// Parallel to `values`: deferred expression for slots that carry
+        /// a constant-foldable `||` / `jsonb_build_object` / `::jsonb`
+        /// cast. `None` keeps the plain literal in `values`; `Some`
+        /// replaces a `Null` placeholder and is evaluated by the executor
+        /// after the target table is resolved.
+        #[doc(hidden)]
+        value_exprs: Vec<Option<SelectExpr>>,
         /// Sprint 16.A: optional `RETURNING ...` clause. `None` keeps the
         /// legacy command-tag-only behavior.
         returning: Option<ReturningClause>,
@@ -292,13 +314,23 @@ pub struct SelectExprItem {
 pub enum SelectExpr {
     Literal(Value),
     Function(SelectFunction),
-    /// PostgreSQL `jsonb || jsonb` concatenation. Operands fold left, so
-    /// `a || b || c` is `JsonbConcat(JsonbConcat(a, b), c)`.
-    JsonbConcat(Box<SelectExpr>, Box<SelectExpr>),
+    /// PostgreSQL `||` chain, operands in source order, folded left at
+    /// evaluation. The step kind is decided per operand: a step is jsonb
+    /// concatenation when any operand so far is typed jsonb (a `::jsonb`
+    /// cast, a `jsonb_build_object` result, or a jsonb value); otherwise
+    /// it is text concatenation.
+    Concat(Vec<SelectExpr>),
     /// PostgreSQL `jsonb_build_object(...)`: variadic key/value argument
     /// pairs as sub-expressions. Even count and non-NULL keys are enforced
     /// at evaluation time, matching PostgreSQL's runtime errors.
     JsonbBuildObject(Vec<SelectExpr>),
+    /// PostgreSQL `expr::jsonb` / `expr::json` cast. Text input is parsed
+    /// as JSON at evaluation (SQLSTATE 22P02 on invalid input); scalars
+    /// become the matching JSON scalar.
+    CastJson(Box<SelectExpr>),
+    /// Bare column reference. Only produced in WHERE predicate
+    /// expressions, where the executor supplies the current row.
+    Column(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
