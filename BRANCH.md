@@ -57,10 +57,18 @@ under `docs/` and `plan/` with a vitest test.
   - [x] Move `docs/superpowers/audits/*.md` to `docs/audits/` (dated audit kept as a dated doc).
   - [x] Move `handover.md` to `docs/handover-2026-06-15.md`.
   - [x] Record the rename list for the conductor in `.h2a/REPORT.md`.
+  - [x] Note: `f355f51` touches 21 files and stays as is as a single move
+    commit (with the one wording edit declared in Lot 2); the 10-15 file
+    guidance in `rules/MASTER.md` is recorded here as exceeded for it.
 - [x] **Lot 2 — Verify SHAs and update inbound references**
   - [x] Check every cited commit SHA in the moved documents with `git cat-file -e`; replace by subject or mark `unverified (opendb SHA)` when missing. All cited SHAs exist in this repository, so none needed replacement.
   - [x] Update every inbound path reference to the old locations (repository grep, excluding `.track/`).
   - [x] Fix the one pre-existing broken relative link under `docs/` (outside-repository target in `docs/studies/cloudnative-boundary-and-packages-2026-11.md`).
+  - [x] Declare the wording edit in
+    `docs/audits/2026-05-14-sentropic-substitution-gap.md` (line 95,
+    included in `f355f51`): a single-adjective change that accompanied
+    the move, recorded here as an editorial edit rather than a
+    rename-only change.
 - [x] **Lot 3 — Markdown link guard**
   - [x] Add `tests/tools/markdown-links.test.ts` failing on broken relative markdown links under `docs/` and `plan/`.
 - [x] **Lot 4 — Final validation**
@@ -71,3 +79,21 @@ under `docs/` and `plan/` with a vitest test.
   - [x] `make scope-check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## Review round 1 (DeepSeek)
+- [x] P1 `docs/handover-2026-06-15.md`: replaced the quoted push-log block
+  with a pointer to `git log --oneline 912a841~9..912a841`;
+  `docs/bench/bench-concurrent-2026-06-04.md` untouched.
+- [x] P2 audit wording: declared in Lot 2 above.
+- [x] P2 `stripCode`: indented fences are stripped, and only closed fence
+  blocks are removed so the tail after an unclosed fence stays checked;
+  fixture tests added for unclosed and indented fences.
+- [x] P2 out-of-root destinations: policy stated in a comment in
+  `tests/tools/markdown-links.test.ts` and pinned by a fixture test;
+  angle-bracket and reference-definition forms also pinned by fixtures.
+- [x] P2 guard reach: the test is renamed to state that it checks
+  markdown link destinations only, not code-span citations.
+- [x] P2 process: the 21-file commit `f355f51` stays as is and is noted
+  in Lot 1; the earlier checkboxes landing together in `497038a` are
+  noted here, and this fix carries its `BRANCH.md` updates in the same
+  commit as the work they record.
