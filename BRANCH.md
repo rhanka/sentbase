@@ -104,10 +104,16 @@ Added: GitHub read commands (`gh pr view|list|diff|checks`, `gh run view|list`, 
 - [x] **Lot 2 — Guard test**
   - [x] `tests/tools/agent-settings.test.ts`: every deny entry present, no allow entry matching a forbidden
     pattern, every `git add` allow entry names a path, no duplicate entries.
-- [ ] **Lot 3 — Documentation**
-  - [ ] `docs/agent-permissions.md`: the allow model, the kept broad entries, the deny table, and the
+- [x] **Lot 3 — Documentation**
+  - [x] `docs/agent-permissions.md`: the allow model, the kept broad entries, the deny table, and the
     residual limits of prefix matching.
-- [ ] **Lot 4 — Final validation**
-  - [ ] `make lint`, `make check-ts`, `make vitest MAXWORKERS=2`, `make check-no-python`, `make scope-check`.
-  - [ ] Atomic commits via `make commit`; nothing pushed.
+- [x] **Lot 4 — Final validation**
+  - [x] `make lint` (fmt-check + clippy, clean), `make check-ts` (5 tsc projects, exit 0),
+    `make check-no-python` ("No Python files found").
+  - [x] `make vitest MAXWORKERS=2`: 78 files / 1376 tests passed. The first attempt died with 66
+    `Worker exited unexpectedly` fork errors while the host ran at load ~27 and only 12 of 78 files had
+    started; the immediate rerun was clean and ran `tests/tools/agent-settings.test.ts` with its 7 tests
+    passing. Environment flake, not a test failure.
+  - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
+  - [x] Atomic commits via `make commit`; nothing pushed.
   - [ ] Owner review; `BRANCH.md` removed in the last commit before merge.
