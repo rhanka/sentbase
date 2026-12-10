@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { accessSync, constants, createReadStream, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, createReadStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, normalize, sep } from "node:path";
 
 /**
@@ -39,11 +39,39 @@ export type BinaryMode = "image" | "lab";
 export const MODE_ENV = "SENTBASE_RECOVERY_MODE";
 
 /**
+ * The baked production marker of the runner image: a root-owned, read-only file the image installs beside the
+ * manifest. Its presence is what makes the packaged CLI a production CLI, so no argv flag or environment
+ * variable a tenant controls can select `lab` inside it. A checkout has no such file, which is exactly where
+ * `lab` remains available.
+ */
+export const RUNNER_IMAGE_PRODUCTION_MARKER = "/usr/local/lib/sentbase-recovery/production.json";
+
+/** How a caller (a test) supplies the baked-marker check; production reads the real filesystem. */
+export interface ProductionMarkerOptions {
+  /** The marker path to look for; defaults to `RUNNER_IMAGE_PRODUCTION_MARKER`. */
+  productionMarkerPath?: string;
+  /** Whether the marker is present at a path; defaults to a filesystem existence check. */
+  productionMarkerPresent?: (path: string) => boolean;
+}
+
+/** True when the baked production marker is present: this process runs in the packaged runner image. */
+export function productionMarkerPresent(path: string = RUNNER_IMAGE_PRODUCTION_MARKER): boolean {
+  return existsSync(path);
+}
+
+/**
  * The mode of this process. `--lab` and `SENTBASE_RECOVERY_MODE=lab` both select `lab`; an unknown value is an
  * error rather than a fallback, and a flag that contradicts the environment is an error rather than a guess.
  * An absent value is `image`, so a runner that nobody configured gets the strict contract.
+ *
+ * Under the baked production marker an explicit `lab` selection is a terminal integrity refusal, never a
+ * downgrade: the packaged image cannot be talked into the weaker contract by its own invocation.
  */
-export function parseMode(argv: readonly string[], env: NodeJS.ProcessEnv): BinaryMode {
+export function parseMode(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv,
+  marker: ProductionMarkerOptions = {},
+): BinaryMode {
   const flag = argv.includes("--lab");
   const raw = env[MODE_ENV];
   const fromEnv = raw === undefined || raw === "" ? null : raw;
@@ -53,7 +81,16 @@ export function parseMode(argv: readonly string[], env: NodeJS.ProcessEnv): Bina
   if (flag && fromEnv === "image") {
     throw new BinaryBindingError(`binary mode refused: --lab contradicts ${MODE_ENV}=image`);
   }
-  return flag || fromEnv === "lab" ? "lab" : "image";
+  const selected: BinaryMode = flag || fromEnv === "lab" ? "lab" : "image";
+  const markerPath = marker.productionMarkerPath ?? RUNNER_IMAGE_PRODUCTION_MARKER;
+  const present = marker.productionMarkerPresent ?? productionMarkerPresent;
+  if (selected === "lab" && present(markerPath)) {
+    throw new BinaryBindingError(
+      `binary mode refused: lab mode is not available in the sentbase runner image, whose baked production marker at ${markerPath} fixes image mode`,
+      "integrity",
+    );
+  }
+  return selected;
 }
 
 /** The digest of one file, as the binding reports it. */
@@ -105,9 +142,30 @@ export class BinaryBindingError extends Error {
   }
 }
 
-/** True for a binding refusal that is about the file itself, which no retry can repair. */
-export function isIntegrityFailure(error: unknown): boolean {
+/**
+ * True for a binding refusal that is about the file itself, which no retry can repair. This is the one shared
+ * predicate every phase checks before it may downgrade an error to a warning, a degraded target or an
+ * availability finding: an integrity refusal is terminal everywhere.
+ */
+export function isIntegrityRefusal(error: unknown): boolean {
   return error instanceof BinaryBindingError && error.kind === "integrity";
+}
+
+/** The same predicate under its earlier name, kept for callers that already import it. */
+export const isIntegrityFailure = isIntegrityRefusal;
+
+/**
+ * The `docker` transport is the lab baseline: the client is found on `PATH` and pinned by the digest found
+ * there, which is not an admission provenance. Image mode therefore refuses it with an integrity-kind error
+ * before anything spawns; only `lab` mode may use it.
+ */
+export function assertDockerTransportAllowed(mode: BinaryMode, transport: string): void {
+  if (mode === "image" && transport === "docker") {
+    throw new BinaryBindingError(
+      "binary binding refused: the docker transport is refused in image mode, because its client would run unbound; only lab mode may use the docker transport",
+      "integrity",
+    );
+  }
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -378,6 +436,8 @@ export interface ImmutabilityProbe {
 const S_IWGRP = 0o020;
 const S_IWOTH = 0o002;
 const S_IWUSR = 0o200;
+const S_IFMT = 0o170000;
+const S_IFLNK = 0o120000;
 
 /**
  * The mount a path lives on and whether it is read-only, from `/proc/self/mountinfo`: the longest mount point
@@ -457,6 +517,15 @@ export function assertImmutable(path: string, probe: ImmutabilityProbe = default
     } catch {
       throw new BinaryBindingError(`binary at ${entry} refused: the path cannot be inspected`, "integrity");
     }
+    // A symlink at any component (the file itself checked through its configured path, or a directory above
+    // it) is a directory entry the running user could re-point at other bytes, so the storage contract refuses
+    // it outright — for the manifest exactly as for an executable.
+    if ((stats.mode & S_IFMT) === S_IFLNK) {
+      throw new BinaryBindingError(
+        `${entry} refused: image mode requires real files and directories, and this path is a symbolic link`,
+        "integrity",
+      );
+    }
     if (stats.uid !== 0) {
       throw new BinaryBindingError(
         `binary at ${entry} refused: image mode requires root-owned files, and this one is owned by uid ${stats.uid}`,
@@ -520,25 +589,27 @@ export function bindingFor(
         `binary ${name} refused: ${configuredPath} must be an absolute path, and image mode takes it from the baked manifest`,
       );
     }
+    // A missing, unreadable or non-executable bound file is an integrity refusal, never a config problem: the
+    // bytes that were admitted are not there to run, so every terminal-error handler must see `kind: integrity`.
     let resolved: string;
     try {
       resolved = realpathSync(configuredPath);
     } catch {
-      throw new BinaryBindingError(`binary ${name} at ${configuredPath} refused: the path cannot be read`);
+      throw new BinaryBindingError(`binary ${name} at ${configuredPath} refused: the path cannot be read`, "integrity");
     }
     try {
       const stats = statSync(resolved);
       if (!stats.isFile()) {
-        throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the path is not a regular file`);
+        throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the path is not a regular file`, "integrity");
       }
     } catch (error) {
       if (error instanceof BinaryBindingError) throw error;
-      throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the path cannot be read`);
+      throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the path cannot be read`, "integrity");
     }
     try {
       accessSync(resolved, constants.X_OK);
     } catch {
-      throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the file is not executable`);
+      throw new BinaryBindingError(`binary ${name} at ${resolved} refused: the file is not executable`, "integrity");
     }
     return resolved;
   };
@@ -555,12 +626,25 @@ export function bindingFor(
     async file(): Promise<string> {
       const current = resolve();
       if (mode === "image") {
-        // Immutability is a precondition on the storage, so it is checked before the bytes are trusted.
-        assertImmutable(current, config.immutable ?? defaultProbe);
+        // Immutability is a precondition on the storage, so it is checked before the bytes are trusted. It runs
+        // on the configured path, so a symlink at the file or at any directory above it is refused by its own
+        // `lstat` instead of being resolved away first.
+        assertImmutable(configuredPath, config.immutable ?? defaultProbe);
       }
       // Hashed before every spawn in both modes: image mode because the file is immutable and the hash is the
-      // proof the bytes are the admitted ones, lab mode because nothing makes the file immutable there.
-      const digest = await hashFile(current);
+      // proof the bytes are the admitted ones, lab mode because nothing makes the file immutable there. A file
+      // that vanishes or becomes unreadable between the resolve above and this read is the same integrity
+      // refusal as a missing one, never a raw IO error a caller could retry.
+      let digest: FileDigest;
+      try {
+        digest = await hashFile(current);
+      } catch (error) {
+        if (error instanceof BinaryBindingError) throw error;
+        throw new BinaryBindingError(
+          `binary ${name} at ${current} refused: the file cannot be read (${error instanceof Error ? error.message : String(error)})`,
+          "integrity",
+        );
+      }
       options.afterHash?.(name, digest);
       if (!equalDigest(digest.sha256, pin)) {
         throw new BinaryBindingError(
@@ -627,8 +711,15 @@ function canonicalAbsolute(value: string): boolean {
 /**
  * Read the manifest an image baked. Every problem is named with the file and the field, so an operator sees
  * which of the six rules failed rather than "the binary could not be bound".
+ *
+ * When a probe is supplied, the manifest's own storage is held to the same contract as an executable's before
+ * a single digest is accepted: root-owned, writable by no one, no symlink at any component, on a read-only
+ * mount in image mode (`assertImmutable`). A manifest reached through a writable mount would otherwise be a
+ * pin source a tenant can rewrite. `FileBinaryResolver` in image mode always supplies its probe (or the real
+ * one); a probe-less call is the parse-only form.
  */
-export function readBakedManifest(path: string = RUNNER_IMAGE_MANIFEST): BakedManifest {
+export function readBakedManifest(path: string = RUNNER_IMAGE_MANIFEST, probe?: ImmutabilityProbe): BakedManifest {
+  if (probe !== undefined) assertImmutable(path, probe);
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
@@ -706,6 +797,10 @@ export interface ResolverOptions {
   options?: BindingOptions;
   /** Tests inject the filesystem preconditions; production reads `/proc/self/mountinfo` and the real uid. */
   immutable?: ImmutabilityProbe;
+  /** The baked production marker path; defaults to `RUNNER_IMAGE_PRODUCTION_MARKER`. */
+  productionMarkerPath?: string;
+  /** Whether the baked production marker is present; defaults to the real filesystem check. */
+  productionMarkerPresent?: (path: string) => boolean;
 }
 
 /**
@@ -728,6 +823,18 @@ export class FileBinaryResolver {
 
   constructor(input: ResolverOptions) {
     this.mode = input.mode ?? "image";
+    // The packaged image fixes the mode by its baked marker, not by what a caller asks for: a `lab` resolver
+    // constructed under the marker is the same terminal refusal `parseMode` gives the CLI entry point.
+    if (this.mode === "lab") {
+      const markerPath = input.productionMarkerPath ?? RUNNER_IMAGE_PRODUCTION_MARKER;
+      const present = input.productionMarkerPresent ?? productionMarkerPresent;
+      if (present(markerPath)) {
+        throw new BinaryBindingError(
+          `binary mode refused: lab mode is not available in the sentbase runner image, whose baked production marker at ${markerPath} fixes image mode`,
+          "integrity",
+        );
+      }
+    }
     this.binaries = input.binaries ?? {};
     this.baseline = input.baseline ?? {};
     this.registry = input.registry ?? NO_REGISTRY;
@@ -756,6 +863,11 @@ export class FileBinaryResolver {
         `binary binding refused: ${this.manifestPath ?? RUNNER_IMAGE_MANIFEST} was baked for ${this.manifest.platform}, and this runner is ${this.platform}`,
       );
     }
+    // The manifest carries the pins, so its storage gets the executables' contract before any digest from it
+    // is accepted: root-owned, writable by no one, no symlink at any component, on a read-only mount. The
+    // check runs after the parse and platform refusal above (so a missing or foreign manifest keeps its own
+    // message) and on every lookup, so a manifest swapped in after the first read is re-judged.
+    assertImmutable(this.manifestPath ?? RUNNER_IMAGE_MANIFEST, this.immutable ?? defaultProbe);
     return this.manifest.binaries;
   }
 

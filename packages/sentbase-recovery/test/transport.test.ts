@@ -285,6 +285,22 @@ describe("privilege prefix wiring", () => {
     expect(() => new ExecTransport({ execFile: recorder().execFile, source: docker })).not.toThrow();
   });
 
+  it("refuses a docker transport in image mode with kind integrity, and allows it in lab mode", () => {
+    expect(() => new ExecTransport({ execFile: recorder().execFile, source: docker, mode: "image" })).toThrow(
+      /docker transport is refused in image mode/,
+    );
+    try {
+      new ExecTransport({ execFile: recorder().execFile, source: docker, mode: "image" });
+      throw new Error("expected a refusal");
+    } catch (error) {
+      expect(error).toMatchObject({ kind: "integrity" });
+    }
+    expect(() => new ExecTransport({ execFile: recorder().execFile, source: docker, mode: "lab" })).not.toThrow();
+    expect(() =>
+      new ExecTransport({ execFile: recorder().execFile, source: kubectl, binding: kubectlBindingForTests, mode: "image" }),
+    ).not.toThrow();
+  });
+
   it("refuses an unprivileged uid that is not postgres", () => {
     const transport = new ExecTransport({ execFile: recorder().execFile, source: kubectl, binding: kubectlBindingForTests });
     expect(() => transport.setPrivilegePrefix({ uid: 1000, postgresUid: 999, available: ["gosu"] })).toThrow(

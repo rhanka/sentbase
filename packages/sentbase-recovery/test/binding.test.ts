@@ -5,12 +5,15 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BinaryBindingError,
+  assertDockerTransportAllowed,
   bindingFor,
   BindingRegistryError,
   FileBinaryResolver,
   hashFile,
+  isIntegrityRefusal,
   NO_REGISTRY,
   parseMode,
+  readBakedManifest,
   readBinaryRegistry,
   runningPlatform,
   type BinaryRegistry,
@@ -174,6 +177,29 @@ describe("bindingFor", () => {
     writeFileSync(plain, "not executable", { mode: 0o644 });
     const notExecutable = bindingFor({ mode: "lab", name: "s5cmd", path: plain, platform: "linux/amd64", sha256: digestOf(plain) }, NO_REGISTRY);
     await expect(notExecutable.file()).rejects.toThrow(/is not executable/);
+  });
+
+  it("gives a missing, non-regular or non-executable bound file kind integrity, so terminal handlers see it", async () => {
+    const dir = workspace();
+    const path = fakeBinary(dir);
+    const absent = bindingFor({ mode: "lab", name: "s5cmd", path: join(dir, "absent"), platform: "linux/amd64", sha256: digestOf(path) }, NO_REGISTRY);
+    const absentAttempt = absent.file();
+    await expect(absentAttempt).rejects.toMatchObject({ kind: "integrity" });
+    await expect(
+      absentAttempt.catch((error: unknown) => {
+        if (!isIntegrityRefusal(error)) throw new Error("not an integrity refusal");
+      }),
+    ).resolves.toBeUndefined();
+
+    const plain = join(dir, "plain");
+    writeFileSync(plain, "not executable", { mode: 0o644 });
+    const notExecutable = bindingFor({ mode: "lab", name: "s5cmd", path: plain, platform: "linux/amd64", sha256: digestOf(plain) }, NO_REGISTRY);
+    await expect(notExecutable.file()).rejects.toMatchObject({ kind: "integrity" });
+
+    const directory = bindingFor({ mode: "lab", name: "s5cmd", path: dir, platform: "linux/amd64", sha256: digestOf(path) }, NO_REGISTRY);
+    const directoryAttempt = directory.file();
+    await expect(directoryAttempt).rejects.toThrow(/not a regular file/);
+    await expect(directoryAttempt).rejects.toMatchObject({ kind: "integrity" });
   });
 
   it("refuses a swapped target behind a symlink after the first binding", async () => {
@@ -490,6 +516,48 @@ describe("FileBinaryResolver: image mode", () => {
     await expect(attempt).rejects.toThrow(new RegExp(`sha256:${digestOfBytes(s5cmdBytes)}`));
     await expect(attempt).rejects.toThrow(`sha256:${"1".repeat(64)}`);
   });
+
+  it("holds the manifest to the executables' storage contract before accepting any digest from it", () => {
+    // ChatGPT review round 2, P0: the manifest is a pin source, so a writable, non-root-owned, symlinked or
+    // writable-mounted manifest refuses exactly like a binary would.
+    const layout = imageLayout();
+    writeManifest(layout, {
+      s5cmd: { sha256: digestOfBytes(s5cmdBytes), path: layout.paths.get("s5cmd")! },
+      kubectl: { sha256: digestOfBytes(kubectlBytes), path: layout.paths.get("kubectl")! },
+    });
+    const isManifest = (path: string): boolean => path === layout.manifest;
+
+    const writable = imageResolver(layout, {
+      immutable: writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o575, uid: 0 } : { mode: 0o555, uid: 0 }) }),
+    });
+    expect(() => writable.binding("s5cmd")).toThrow(/baked-digests\.json.*writable by its group/);
+    expect(() => writable.binding("s5cmd")).toThrow(BinaryBindingError);
+
+    const foreignOwned = imageResolver(layout, {
+      immutable: writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o555, uid: 1000 } : { mode: 0o555, uid: 0 }) }),
+    });
+    expect(() => foreignOwned.binding("s5cmd")).toThrow(/root-owned files, and this one is owned by uid 1000/);
+
+    const symlinked = imageResolver(layout, {
+      immutable: writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o120777, uid: 0 } : { mode: 0o555, uid: 0 }) }),
+    });
+    expect(() => symlinked.binding("s5cmd")).toThrow(/symbolic link/);
+
+    const writableMount = imageResolver(layout, {
+      immutable: writableProbe({
+        mountinfo: () => ["1 0 0:1 / / rw,relatime - overlay overlay rw,upperdir=/upper,workdir=/work"],
+      }),
+    });
+    expect(() => writableMount.binding("s5cmd")).toThrow(/read-only mount, and \/ is writable/);
+
+    // The direct reader with a probe refuses the same storage before parsing a digest.
+    expect(() =>
+      readBakedManifest(
+        layout.manifest,
+        writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o575, uid: 0 } : { mode: 0o555, uid: 0 }) }),
+      ),
+    ).toThrow(/writable by its group/);
+  });
 });
 
 /**
@@ -538,6 +606,32 @@ describe("FileBinaryResolver: lab mode", () => {
     const resolver = new FileBinaryResolver({ mode: "lab", binaries: {}, registry: NO_REGISTRY, platform: "linux/amd64" });
     expect(() => resolver.binding("s5cmd")).toThrow(/no pin for platform linux\/amd64/);
   });
+
+  it("refuses a lab resolver constructed under the baked production marker", () => {
+    expect(
+      () =>
+        new FileBinaryResolver({
+          mode: "lab",
+          binaries: {},
+          registry: NO_REGISTRY,
+          platform: "linux/amd64",
+          productionMarkerPresent: () => true,
+        }),
+    ).toThrow(/lab mode is not available in the sentbase runner image/);
+    try {
+      new FileBinaryResolver({
+        mode: "lab",
+        binaries: {},
+        registry: NO_REGISTRY,
+        platform: "linux/amd64",
+        productionMarkerPresent: () => true,
+      });
+      throw new Error("expected a refusal");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BinaryBindingError);
+      expect(isIntegrityRefusal(error)).toBe(true);
+    }
+  });
 });
 
 describe("parseMode", () => {
@@ -555,6 +649,35 @@ describe("parseMode", () => {
 
   it("refuses a flag and an environment that disagree", () => {
     expect(() => parseMode(["--lab"], { SENTBASE_RECOVERY_MODE: "image" })).toThrow(/--lab/);
+  });
+
+  it("refuses an explicit lab selection under the baked production marker, with kind integrity", () => {
+    const marker = { productionMarkerPresent: () => true };
+    expect(() => parseMode(["--lab"], {}, marker)).toThrow(/lab mode is not available in the sentbase runner image/);
+    expect(() => parseMode([], { SENTBASE_RECOVERY_MODE: "lab" }, marker)).toThrow(/production marker/);
+    try {
+      parseMode(["--lab"], {}, marker);
+      throw new Error("expected a refusal");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BinaryBindingError);
+      expect(isIntegrityRefusal(error)).toBe(true);
+    }
+    // No marker, no refusal: a checkout keeps its lab mode, and image mode is unaffected by the marker.
+    expect(parseMode(["--lab"], {}, { productionMarkerPresent: () => false })).toBe("lab");
+    expect(parseMode([], {}, marker)).toBe("image");
+    expect(parseMode([], { SENTBASE_RECOVERY_MODE: "image" }, marker)).toBe("image");
+  });
+
+  it("refuses the docker transport in image mode with kind integrity, and allows it in lab mode", () => {
+    expect(() => assertDockerTransportAllowed("image", "docker")).toThrow(/docker transport is refused in image mode/);
+    try {
+      assertDockerTransportAllowed("image", "docker");
+      throw new Error("expected a refusal");
+    } catch (error) {
+      expect(isIntegrityRefusal(error)).toBe(true);
+    }
+    expect(() => assertDockerTransportAllowed("lab", "docker")).not.toThrow();
+    expect(() => assertDockerTransportAllowed("image", "kubectl")).not.toThrow();
   });
 });
 
@@ -658,6 +781,16 @@ describe("image mode: immutability preconditions", () => {
       }),
     ).file();
     await expect(attempt).rejects.toThrow(/refused.*writable by everyone/);
+  });
+
+  it("refuses a binary reached through a symlink component in image mode", async () => {
+    const attempt = imageBinding(
+      probe({
+        stat: (path) => (path.endsWith("/s5cmd") ? { mode: 0o120777, uid: 0 } : { mode: 0o555, uid: 0 }),
+      }),
+    ).file();
+    await expect(attempt).rejects.toThrow(/symbolic link/);
+    await expect(attempt).rejects.toMatchObject({ kind: "integrity" });
   });
 
   it("refuses a binary on a writable mount", async () => {

@@ -1,5 +1,5 @@
 import type { SourceConfig } from "./config.js";
-import type { BinaryBinding } from "./binding.js";
+import { assertDockerTransportAllowed, type BinaryBinding, type BinaryMode } from "./binding.js";
 import { isValidPostgresOptionsString, POSTGRES_OPTION_RE } from "./restore.js";
 
 export type { ExecFileImpl, ExecFileImplBytes, ExecResult, SpawnImpl, SpawnedProcess } from "./exec.js";
@@ -53,6 +53,13 @@ export class ExecTransport {
     privilegePrefix?: string[];
     /** `kubectl`'s binding; required for every transport but `docker`, whose runtime is the lab baseline. */
     binding?: BinaryBinding | null;
+    /**
+     * The run's binary mode. In `image` mode a `docker` transport is refused here with an integrity-kind
+     * error, because the client it would spawn from `PATH` is unbound; omitted (the lab callers) keeps the
+     * lab baseline. The commands pass their resolver's mode, so the refusal cannot be bypassed by building
+     * a transport directly.
+     */
+    mode?: BinaryMode;
     /** Short default deadline for probes and control queries (default: 30 s). */
     defaultTimeoutMs?: number;
     /** Longer budget for WAL/backup transfers (default: 15 min). */
@@ -63,6 +70,7 @@ export class ExecTransport {
     this.spawnImpl = options.spawn ?? defaultSpawn;
     this.source = options.source;
     this.binding = options.binding ?? null;
+    if (options.mode !== undefined) assertDockerTransportAllowed(options.mode, options.source.transport);
     if (options.source.transport !== "docker" && this.binding === null) {
       throw new Error(
         `refusing a ${options.source.transport} transport without a binary binding: the runner will not spawn a client it cannot hash`,
