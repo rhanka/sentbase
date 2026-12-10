@@ -34,6 +34,7 @@ import {
   docker,
   labExecFile,
   labExecFileBytes,
+  labResolver,
   labSpawn,
   preflight,
   primary,
@@ -135,12 +136,16 @@ export function makeContext(
 
 const CLOCK_SQL = "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')";
 
+/** The binding every lab child runs under: the docker client and s5cmd pinned by the bytes on disk. */
+const resolver = labResolver();
+
 function makeTransport(config: RecoveryConfig): ExecTransport {
   return new ExecTransport({
     execFile: labExecFile,
     execFileBytes: labExecFileBytes,
     spawn: labSpawn,
     source: config.source,
+    binding: resolver.binding("docker"),
   });
 }
 
@@ -159,12 +164,13 @@ function makeTargetTransport(
       pgdata: target.pgdata,
       spool: target.stagingDir,
     },
+    binding: resolver.binding("docker"),
   });
 }
 
 function makeS3Factory(env: NodeJS.ProcessEnv) {
   return (target: TargetConfig, role: CredentialRole, prefix: string) =>
-    new S3Client({ target, role, prefix, env, execFile: labExecFile });
+    new S3Client({ target, role, prefix, env, execFile: labExecFile, binding: resolver.binding("s5cmd") });
 }
 
 async function listSpool(container = primary): Promise<string[]> {
@@ -304,7 +310,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s1.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
 
       const doc = await cli({ command: ["doctor"], options: { config: cfgPath } });
       if (doc.exitCode !== 0) throw new Error(`S1 doctor failed (${doc.exitCode}): ${doc.stdout}`);
@@ -397,7 +403,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s2.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);
@@ -559,7 +565,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s3.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);
@@ -588,7 +594,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       }
 
       // Check freshness past RPO (15 min) while runner is stopped (clock advanced 20 min).
-      const cliPastRpo = makeRunCommand({ env, now: () => Date.now() + 20 * 60_000 });
+      const cliPastRpo = makeRunCommand({ env, resolver, now: () => Date.now() + 20 * 60_000 });
       const staleVerify = await cliPastRpo({ command: ["verify"], options: { config: cfgPath, deep: false } });
       if (staleVerify.exitCode !== 3 || !staleVerify.stdout.includes("freshness")) {
         throw new Error(`S3 verify past RPO expected exit 3 freshness, got ${staleVerify.exitCode}: ${staleVerify.stdout}`);
@@ -672,7 +678,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s4.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);
@@ -908,7 +914,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       const rawCfg = buildLabConfig(state, { cluster: "s7", publicKey: keys.publicKey });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s7.json", rawCfg);
-      const cli = makeRunCommand({ env: { ...env, S7_KEY: keys.privateKey } });
+      const cli = makeRunCommand({ env: { ...env, S7_KEY: keys.privateKey }, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);
@@ -1039,7 +1045,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       const rawCfg1 = buildLabConfig(state, { cluster: "s8", publicKey: k1.publicKey, checks });
       const cfg1 = parseConfig(rawCfg1);
       const cfg1Path = await writeConfigFile("s8-k1.json", rawCfg1);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfg1Path } });
 
       let tBetween = "";
@@ -1219,7 +1225,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s11.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);
@@ -1418,13 +1424,13 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
         OFFSITE_W_AK: state.offsite.creds.writer.accessKeyId,
         OFFSITE_W_SK: state.offsite.creds.writer.secretAccessKey,
       };
-      const doc = await makeRunCommand({ env: writerOnlyEnv })({
+      const doc = await makeRunCommand({ env: writerOnlyEnv, resolver })({
         command: ["doctor"],
         options: { config: cfgPath },
       });
       if (doc.exitCode !== 0) throw new Error(`S13 writer-only doctor failed (${doc.exitCode}): ${doc.stdout}`);
 
-      const initRes = await makeRunCommand({ env: writerOnlyEnv })({
+      const initRes = await makeRunCommand({ env: writerOnlyEnv, resolver })({
         command: ["init"],
         options: { config: cfgPath },
       });
@@ -1586,7 +1592,7 @@ export function liveImplementations(state: LabState, sha: string): Record<Scenar
       });
       const config = parseConfig(rawCfg);
       const cfgPath = await writeConfigFile("s15.json", rawCfg);
-      const cli = makeRunCommand({ env });
+      const cli = makeRunCommand({ env, resolver });
       await cli({ command: ["init"], options: { config: cfgPath } });
 
       const archiver = startBackgroundArchiver(config, env);

@@ -24,6 +24,24 @@ describe("recovery lab pins", () => {
     expect(pins.s5cmd.admission).toBe("pending-lot-0.2-closure");
   });
 
+  // The archive the lab downloads and the executable inside it have different digests. The runner hashes the
+  // file it spawns, so a pin that carried the archive digest would refuse every honest lab run.
+  it("pins the s5cmd executable digest separately from the archive digest", () => {
+    const pins = JSON.parse(readFileSync(join(root, PINS_FILE), "utf8")) as RecoveryPins;
+    expect(pins.s5cmd.executableSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(pins.s5cmd.executableSha256).not.toBe(pins.s5cmd.sha256);
+  });
+
+  it("refuses an executable digest that is missing or malformed", () => {
+    const recorded = JSON.parse(readFileSync(join(root, PINS_FILE), "utf8")) as RecoveryPins;
+    const noExecutable = { ...recorded, s5cmd: { ...recorded.s5cmd, executableSha256: undefined } };
+    expect(() => validateRecoveryPins(noExecutable as unknown as RecoveryPins)).toThrow(/executable sha256/);
+    const uppercase = { ...recorded, s5cmd: { ...recorded.s5cmd, executableSha256: "A".repeat(64) } };
+    expect(() => validateRecoveryPins(uppercase)).toThrow(/executable sha256/);
+    const sameAsArchive = { ...recorded, s5cmd: { ...recorded.s5cmd, executableSha256: recorded.s5cmd.sha256 } };
+    expect(() => validateRecoveryPins(sameAsArchive)).toThrow(/executable sha256/);
+  });
+
   it("does not duplicate the image digests it reads from the CNPG lab", () => {
     const pins = JSON.parse(readFileSync(join(root, PINS_FILE), "utf8")) as RecoveryPins;
     expect(pins.imagesFrom).toBe("tools/cnpg-lab/versions.json");

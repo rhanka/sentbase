@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { binDir, dir, labExecFile, labExecFileBytes, labSpawn } from "../../tools/recovery-lab/common.js";
+import { bindingFor } from "../../packages/sentbase-recovery/src/binding.js";
 import type { TargetConfig } from "../../packages/sentbase-recovery/src/config.js";
 import { S3Client } from "../../packages/sentbase-recovery/src/s3.js";
 
@@ -85,6 +88,14 @@ describe("P1-1 lab env forwarding", () => {
         ].join("\n"),
       );
       await chmod(fake, 0o755);
+      // The runner refuses a client it cannot hash: pin the fake with its own digest, in lab mode.
+      const binding = bindingFor({
+        name: "s5cmd",
+        path: fake,
+        sha256: createHash("sha256").update(await readFile(fake)).digest("hex"),
+        platform: "linux/amd64",
+        mode: "lab",
+      });
       const target: TargetConfig = {
         name: "offsite",
         bucket: "lab-offsite",
@@ -117,7 +128,7 @@ describe("P1-1 lab env forwarding", () => {
         prefix: "lab/v1/",
         env: constructionEnv,
         execFile: labExecFile,
-        binary: fake,
+        binding,
       });
       const text = (await client.get("lab/v1/status/archiver.json")).toString("utf8");
       const byKey = new Map(
@@ -134,6 +145,39 @@ describe("P1-1 lab env forwarding", () => {
       expect(byKey.get("DOCKER_HOST")).toBe("");
       expect(byKey.get("DOCKER_CONTEXT")).toBe("");
       expect(byKey.get("KUBECONFIG")).toBe("");
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("lab binding", () => {
+  // The lab downloads an archive and runs the executable inside it: the runner hashes the executable, so the
+  // lab resolver must pin `binDir/s5cmd` by the executable digest and never by the archive's.
+  it("binds s5cmd to the lab bin directory with the executable digest, not the archive digest", async () => {
+    const { binDir, labResolver, pins } = await import("../../tools/recovery-lab/common.js");
+    const recorded = await pins();
+    const resolver = labResolver();
+    const binding = resolver.binding("s5cmd");
+    expect(binding.configuredPath).toBe(join(binDir, "s5cmd"));
+    expect(binding.pin).toBe(recorded.s5cmd.executableSha256);
+    expect(binding.pin).not.toBe(recorded.s5cmd.sha256);
+  });
+
+  it("refuses an s5cmd file that is not the pinned executable", async () => {
+    const work = await mkdtemp(join(tmpdir(), "lab-bind-"));
+    try {
+      const fake = join(work, "s5cmd");
+      await writeFile(fake, "#!/bin/sh\nexit 0\n");
+      await chmod(fake, 0o755);
+      const { FileBinaryResolver, NO_REGISTRY } = await import("../../packages/sentbase-recovery/src/binding.js");
+      const resolver = new FileBinaryResolver({
+        mode: "lab",
+        binaries: { s5cmd: { path: fake, sha256: "0".repeat(64) } },
+        registry: NO_REGISTRY,
+        platform: "linux/amd64",
+      });
+      await expect(resolver.binding("s5cmd").file()).rejects.toThrow(/sha256:/);
     } finally {
       await rm(work, { recursive: true, force: true });
     }

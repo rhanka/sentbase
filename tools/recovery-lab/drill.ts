@@ -24,6 +24,7 @@ import {
   docker,
   labExecFile,
   labExecFileBytes,
+  labResolver,
   labSpawn,
   preflight,
   primary,
@@ -109,8 +110,10 @@ async function runDrill(sizeGb: number): Promise<void> {
   const state = await readLabState();
   const sha = await gitSha();
   const env = buildLabEnv(state);
+  // The drill runs the same bound bytes as a tenant: docker and s5cmd pinned by the files on disk.
+  const resolver = labResolver();
   const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string) =>
-    new S3Client({ target, role, prefix, env, execFile: labExecFile });
+    new S3Client({ target, role, prefix, env, execFile: labExecFile, binding: resolver.binding("s5cmd") });
 
   // Design §9: timed runs use archive_timeout = 300.
   await recreatePrimary(300);
@@ -129,7 +132,7 @@ async function runDrill(sizeGb: number): Promise<void> {
   const cfgPath = join(cfgDir, "s10.json");
   await writeFile(cfgPath, JSON.stringify(rawCfg, null, 2) + "\n", { mode: 0o600 });
 
-  const cli = makeRunCommand({ env });
+  const cli = makeRunCommand({ env, resolver });
   const initRes = await cli({ command: ["init"], options: { config: cfgPath } });
   if (initRes.exitCode !== 0) throw new Error(`S10 init failed: ${initRes.stdout}`);
 
@@ -149,6 +152,7 @@ async function runDrill(sizeGb: number): Promise<void> {
     execFileBytes: labExecFileBytes,
     spawn: labSpawn,
     source: config.source,
+    binding: resolver.binding("docker"),
   });
 
   const ac = new AbortController();
@@ -194,6 +198,7 @@ async function runDrill(sizeGb: number): Promise<void> {
       pgdata: targetConfig.pgdata,
       spool: targetConfig.stagingDir,
     },
+    binding: resolver.binding("docker"),
   });
 
   const restoreRes = await runRestore({

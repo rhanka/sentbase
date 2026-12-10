@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, statfs, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as zlibModule from "node:zlib";
+import { FileBinaryResolver, NO_REGISTRY } from "../../packages/sentbase-recovery/src/binding.js";
 import {
   defaultExecFile,
   defaultExecFileBytes,
@@ -56,7 +58,14 @@ export const RESTORE_STAGING = "/var/lib/postgresql/data/staging";
 export interface RecoveryPins {
   platform: string;
   imagesFrom: string;
-  s5cmd: { version: string; url: string; sha256: string; license: string; admission: string };
+  s5cmd: {
+    version: string;
+    url: string;
+    sha256: string;
+    executableSha256: string;
+    license: string;
+    admission: string;
+  };
   versitygw: { image: string; tag: string; license: string; admission: string };
 }
 
@@ -81,6 +90,14 @@ export function validateRecoveryPins(pins: RecoveryPins): RecoveryPins {
   if (!/^v\d+\.\d+\.\d+$/.test(pins.s5cmd.version)) throw new Error("s5cmd version must be a release tag");
   if (!ASSET_URL.test(pins.s5cmd.url)) throw new Error("s5cmd url must be a GitHub release asset");
   if (!/^[0-9a-f]{64}$/.test(pins.s5cmd.sha256)) throw new Error("s5cmd sha256 must be 64 lowercase hex digits");
+  // The runner hashes the file it spawns, never the archive it came from: an archive digest here would refuse
+  // every lab run, and an equal pair would mean one of the two fields is not what it claims to be.
+  if (!/^[0-9a-f]{64}$/.test(pins.s5cmd.executableSha256)) {
+    throw new Error("s5cmd executable sha256 must be 64 lowercase hex digits");
+  }
+  if (pins.s5cmd.executableSha256 === pins.s5cmd.sha256) {
+    throw new Error("s5cmd executable sha256 must differ from the archive sha256");
+  }
   for (const [name, asset] of [["s5cmd", pins.s5cmd], ["versitygw", pins.versitygw]] as const) {
     if (!ALLOWED_LICENCES.includes(asset.license)) {
       throw new Error(`${name} licence ${asset.license} is outside the D-A policy`);
@@ -215,6 +232,40 @@ export const labExecFileBytes: ExecFileImplBytes = (file, args, options = {}) =>
 
 export const labSpawn: SpawnImpl = (file, args, options = {}) =>
   defaultSpawn(file, args, { ...options, env: labChildEnv(options.env) });
+
+/**
+ * The binding the lab hands to every recovery command, so a scenario runs the same bytes the runner would
+ * run in a tenant: `s5cmd` is the file `downloadS5cmd` unpacked into `bin/`, pinned by its own executable
+ * digest, and the container client is `docker` resolved once from `PATH` and pinned by the digest of the
+ * binary found there. A script-based docker wrapper would carry the script's digest, which is exactly the
+ * point: the lab proves what the binding refuses as well as what it accepts.
+ */
+export function labResolver(): FileBinaryResolver {
+  const recorded = readFileSync(join(root, PINS_FILE), "utf8");
+  const pins = validateRecoveryPins(JSON.parse(recorded) as RecoveryPins);
+  const dockerPath = whichOnPath("docker");
+  const binaries: Record<string, { path: string; sha256: string }> = {
+    s5cmd: { path: join(binDir, "s5cmd"), sha256: pins.s5cmd.executableSha256 },
+    ...(dockerPath === null ? {} : { docker: { path: dockerPath, sha256: hash(readFileSync(dockerPath)) } }),
+  };
+  // The lab is the explicit mode: it honours the recorded config pins and the `docker` baseline, which image
+  // mode does not read at all (BRANCH.md "Two modes, and only two").
+  return new FileBinaryResolver({ mode: "lab", binaries, registry: NO_REGISTRY, platform: pins.platform });
+}
+
+function whichOnPath(name: string): string | null {
+  for (const entry of (process.env.PATH ?? "").split(":")) {
+    if (entry === "") continue;
+    const candidate = join(entry, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 export async function run(binary: string, args: string[], timeoutMs = 600_000, input?: string): Promise<string> {
   const result = await promisify(execFile)(binary, args, {
