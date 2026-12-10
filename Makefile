@@ -446,18 +446,26 @@ db-status: ## Check whether the local opendb-node is up
 
 # ----- Audit (cross-repo grep helpers) --------------------------------------
 
-SENTROPIC_ROOT ?= /home/antoinefa/src/sentropic/api
+# SENTROPIC_ROOT points at a checkout of the sentropic API repository. It has no
+# default: its location is machine-specific, so set it in the environment or on
+# the command line (see README.md, "Make variables"). The audit targets below
+# refuse to run with a clear message when it is unset or not a directory.
+SENTROPIC_ROOT ?=
+SENTROPIC_ROOT_CHECK = test -n "$(SENTROPIC_ROOT)" || { echo 'SENTROPIC_ROOT is required: set it to a sentropic API checkout, e.g. make audit-sentropic-tables SENTROPIC_ROOT=/path/to/sentropic/api' >&2; exit 1; }; test -d "$(SENTROPIC_ROOT)" || { echo "SENTROPIC_ROOT is not a directory: $(SENTROPIC_ROOT)" >&2; exit 1; }
 
 .PHONY: audit-sentropic-tables
 audit-sentropic-tables: ## Count Drizzle pgTable() declarations in sentropic
+	@$(SENTROPIC_ROOT_CHECK)
 	@grep -cE "pgTable\(" $(SENTROPIC_ROOT)/src/db/schema.ts
 
 .PHONY: audit-sentropic-types
 audit-sentropic-types: ## Histogram of column types declared in sentropic migrations
+	@$(SENTROPIC_ROOT_CHECK)
 	@grep -ohE '\b(text|timestamp|jsonb|boolean|integer|bigint|uuid|varchar|numeric|serial|date|interval|bytea)\b' $(SENTROPIC_ROOT)/drizzle/*.sql | sort | uniq -c | sort -rn
 
 .PHONY: audit-sentropic-verbs
 audit-sentropic-verbs: ## Drizzle verb usage histogram in sentropic src/
+	@$(SENTROPIC_ROOT_CHECK)
 	@printf "%-20s %5d\n" ".select(" "$$(grep -rE '\.select\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
 	@printf "%-20s %5d\n" ".update(" "$$(grep -rE '\.update\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
 	@printf "%-20s %5d\n" ".delete(" "$$(grep -rE '\.delete\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
@@ -472,6 +480,7 @@ audit-sentropic-verbs: ## Drizzle verb usage histogram in sentropic src/
 .PHONY: audit-sentropic-grep
 override export PATTERN := $(value PATTERN)
 audit-sentropic-grep: ## Generic grep over sentropic src: PATTERN="..."
+	@$(SENTROPIC_ROOT_CHECK)
 	@test -n "$$PATTERN" || { echo 'PATTERN is required'; exit 1; }
 	@grep -rE --include='*.ts' -- "$$PATTERN" "$(SENTROPIC_ROOT)/src" | head -50
 
