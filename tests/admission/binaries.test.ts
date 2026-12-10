@@ -47,6 +47,9 @@ const POLICY: Policy = {
 };
 
 const SHA_A = "a".repeat(64);
+// The archive `sha256` and the executable digest are two different files: an entry whose two fields
+// are equal claims the archive is the executable, which is exactly the confusion the runner refuses.
+const SHA_EXE = "b".repeat(64);
 const nowDay = Date.UTC(2026, 11, 8) / 86_400_000;
 
 const ENTRY = {
@@ -56,6 +59,7 @@ const ENTRY = {
   version: "v2.3.0",
   url: "https://example.org/s5cmd.tar.gz",
   sha256: SHA_A,
+  executableSha256: SHA_EXE,
   license: "MIT",
   checksumSource: "https://example.org/s5cmd_checksums.txt",
   referencePatterns: ["\\bs5cmd\\b"],
@@ -141,9 +145,66 @@ describe("binary registry: fail closed", () => {
   });
 
   it("refuses a duplicate id, so one binary cannot shadow another", () => {
-    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY, { ...ENTRY, sha256: "b".repeat(64) }] });
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY, { ...ENTRY, sha256: "c".repeat(64) }] });
     expect(readBinaryRegistry(root).problems).toContain("entry:s5cmd:duplicate-id");
     archived(root);
+  });
+
+  // The runner image bakes each binary and binds the *executable* digest before every spawn, so the
+  // register has to publish that digest next to the release artefact's. An entry that omitted it, or
+  // that repeated the archive digest there, would let the build and the binding disagree on the bytes.
+  it("reads the executable digest next to the release digest", () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY] });
+    expect(readBinaryRegistry(root).binaries[0]).toMatchObject({ sha256: SHA_A, executableSha256: SHA_EXE });
+    archived(root);
+  });
+
+  it("refuses an entry without an executable digest, or with a malformed one", () => {
+    // Both digests are read in one normal form, so a `sha256:` prefix or upper case is a spelling, not a
+    // problem: what a register must not do is leave the field out or put a non-digest there.
+    for (const value of [undefined, "", "deadbeef", `sha256:${SHA_EXE.toUpperCase()}z`]) {
+      const root = registryTree({ platform: "linux/amd64", binaries: [{ ...ENTRY, executableSha256: value }] });
+      expect(readBinaryRegistry(root).problems).toContain("entry:s5cmd:executableSha256");
+      archived(root);
+    }
+  });
+
+  it("normalizes both digests, so the same digest spelled two ways is one value", () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [{ ...ENTRY, sha256: SHA_A.toUpperCase(), executableSha256: `sha256:${SHA_EXE}` }] });
+    const registry = readBinaryRegistry(root);
+    expect(registry.problems).toEqual([]);
+    expect(registry.binaries[0]).toMatchObject({ sha256: SHA_A, executableSha256: SHA_EXE });
+    archived(root);
+  });
+
+  it("requires one digest for a bare executable and two for an archive", () => {
+    // A bare artefact is its own executable: a register that records two digests for it describes two files
+    // and pins neither.
+    const bare = { ...ENTRY, id: "kubectl", url: "https://example.org/kubectl", sha256: SHA_A, executableSha256: SHA_EXE };
+    const bareRoot = registryTree({ platform: "linux/amd64", binaries: [bare] });
+    expect(readBinaryRegistry(bareRoot).problems).toContain("entry:kubectl:executableSha256-differs-sha256");
+    archived(bareRoot);
+    // The archive's own digest covers the wrapper, never the file inside it.
+    const archiveRoot = registryTree({ platform: "linux/amd64", binaries: [{ ...ENTRY, executableSha256: `sha256:${SHA_A}` }] });
+    expect(readBinaryRegistry(archiveRoot).problems).toContain("entry:s5cmd:executableSha256-equals-sha256");
+    archived(archiveRoot);
+  });
+
+  it("refuses an entry whose executable digest is its archive digest", () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [{ ...ENTRY, executableSha256: SHA_A }] });
+    expect(readBinaryRegistry(root).problems).toContain("entry:s5cmd:executableSha256-equals-sha256");
+    archived(root);
+  });
+
+  it("records the executable digests of the committed register", () => {
+    // Recorded once, from the release artefacts themselves (the archive for s5cmd, the bare binary
+    // for kubectl); the runner image build and the binding both read these two values.
+    const registry = readBinaryRegistry(process.cwd());
+    expect(registry.problems).toEqual([]);
+    expect(registry.binaries.map((entry) => [entry.id, entry.executableSha256])).toEqual([
+      ["s5cmd", "672299fea8941281702bd52a4e51c330a4e39c1540f4bdfc3b4e737823ac2878"],
+      ["kubectl", "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"],
+    ]);
   });
 });
 
@@ -534,6 +595,7 @@ describe("rule RS: a binary is admitted only through its registered artifact", (
     version: "v2.3.0",
     url: URL,
     sha256: SHA,
+    executableSha256: "8".repeat(64),
     license: "MIT",
     checksumSource: "https://example.org/s5cmd_checksums.txt",
     referencePatterns: ["\\bs5cmd\\b"],
@@ -723,9 +785,60 @@ describe("binary pin provenance", () => {
     expect(pinsToCheck(root)).toEqual([{
       id: "s5cmd",
       sha256: SHA_A,
+      executableSha256: SHA_EXE,
       checksumSource: "https://example.org/s5cmd_checksums.txt",
       url: "https://example.org/s5cmd.tar.gz",
     }]);
+    archived(root);
+  });
+
+  // The archive check is not the executable check. `s5cmd` ships a `.tar.gz` whose digest covers the
+  // wrapper; the runner executes the file inside it. The publisher's checksum file names the archive
+  // only (no per-file line for the executable inside it), so this step confirms the archive digest,
+  // bound to its filename; the executable digest is derived from that verified archive and checked
+  // against the extracted file by the image build and the lab pin.
+  it("confirms the archive digest the publisher names, without a per-file executable line", async () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY] });
+    const requested: string[] = [];
+    const result = await runBinaryPins({ root, fetcher: async (url: string) => {
+      requested.push(url);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `${SHA_A}  s5cmd.tar.gz\n`,
+      };
+    } });
+    expect(result.exitCode).toBe(0);
+    expect(result.confirmed).toBe(1);
+    expect(requested).toEqual(["https://example.org/s5cmd_checksums.txt"]);
+    archived(root);
+  });
+
+  it("refuses a checksum source that does not publish the archive digest for its filename", async () => {
+    const root = registryTree({ platform: "linux/amd64", binaries: [ENTRY] });
+    const result = await runBinaryPins({ root, fetcher: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => `${SHA_EXE}  s5cmd.tar.gz\n`,
+    }) });
+    expect(result.exitCode).toBe(1);
+    expect(result.confirmed).toBe(0);
+    expect(result.errors.join(" ")).toContain(`does not publish ${SHA_A} for s5cmd.tar.gz`);
+    archived(root);
+  });
+
+  it("confirms a bare artefact whose executable digest is its own digest", async () => {
+    // `kubectl` is published as a bare binary: one artefact, one digest, and the executable digest is
+    // that same value. The publisher's document names `kubectl` once.
+    const kubectl = { ...ENTRY, id: "kubectl", url: "https://example.org/kubectl", sha256: SHA_EXE, executableSha256: SHA_EXE };
+    const root = registryTree({ platform: "linux/amd64", binaries: [kubectl] });
+    const result = await runBinaryPins({ root, fetcher: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => `${SHA_EXE}  kubectl\n`,
+    }) });
+    expect(result.exitCode).toBe(0);
+    expect(result.confirmed).toBe(1);
     archived(root);
   });
 

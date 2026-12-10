@@ -30,6 +30,12 @@ export interface BinaryEntry {
   version: string;
   url: string;
   sha256: string;
+  /**
+   * The digest of the file the runner executes, next to `sha256` (the release artefact's). Equal to
+   * `sha256` when the artefact is the executable itself, different when it is an archive: the runner
+   * image build verifies both, and the runtime binding compares against this one.
+   */
+  executableSha256: string;
   license: string;
   checksumSource: string;
   referencePatterns: string[];
@@ -162,8 +168,20 @@ export function allArtifactPins(root = ROOT): ArtifactPin[] {
  * is empty only for a registry every entry of which passed validation.
  */
 export interface BinaryRegistry {
+  /**
+   * The platform every entry's URL downloads for, as `linux/amd64`: the runner image bakes it into its manifest,
+   * and image mode refuses a manifest baked for another one. Empty when the document does not record it.
+   */
+  platform: string;
   binaries: BinaryEntry[];
   problems: string[];
+}
+
+/** The 64 lowercase hex digits of a digest, wherever it is spelled with a `sha256:` prefix or uppercase. */
+function hexOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const hex = value.replace(/^sha256:/i, "").toLowerCase();
+  return HEX64.test(hex) ? hex : null;
 }
 
 const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
@@ -183,6 +201,9 @@ function regexpValid(pattern: string): boolean {
   }
 }
 
+/** A release URL the publisher ships several builds of: its own digest never describes the executable. */
+const ARCHIVE_URL = /\.(?:tar|tar\.gz|tgz|tar\.xz|txz|tar\.bz2|zip|gz|xz|bz2)$/i;
+
 /** One entry, as problems: a pin without url, sha256, id, version, licence or patterns never counts. */
 function binaryEntryProblems(entry: unknown, index: number): { problems: string[]; id: string } {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -198,8 +219,24 @@ function binaryEntryProblems(entry: unknown, index: number): { problems: string[
   if (!nonEmptyString(value.url)) problems.push(`entry:${id}:url`);
   if (!nonEmptyString(value.license)) problems.push(`entry:${id}:license`);
   if (!nonEmptyString(value.checksumSource)) problems.push(`entry:${id}:checksumSource`);
-  if (!nonEmptyString(value.sha256) || !HEX64.test(value.sha256.replace(/^sha256:/, "").toLowerCase())) {
-    problems.push(`entry:${id}:sha256`);
+  // Both digests are compared in the one normal form (`sha256:` prefix and case folded, as
+  // `readBinaryRegistry` normalises them), so the two rules below cannot be dodged by spelling the same
+  // digest two ways (cross review round 1, P1).
+  const archive = hexOrNull(value.sha256);
+  const executable = hexOrNull(value.executableSha256);
+  if (archive === null) problems.push(`entry:${id}:sha256`);
+  // The executable digest is what the runner binds before every spawn: an entry without one would bake a
+  // binary nobody pinned. A publisher ships a bare executable as itself, so its two digests are one value;
+  // an archive's digest covers the wrapper, never the file inside it, so the two must differ.
+  if (executable === null) {
+    problems.push(`entry:${id}:executableSha256`);
+  } else if (nonEmptyString(value.url) && archive !== null) {
+    if (ARCHIVE_URL.test(value.url) && executable === archive) {
+      problems.push(`entry:${id}:executableSha256-equals-sha256`);
+    }
+    if (!ARCHIVE_URL.test(value.url) && executable !== archive) {
+      problems.push(`entry:${id}:executableSha256-differs-sha256`);
+    }
   }
   if (!Array.isArray(value.referencePatterns) || value.referencePatterns.length === 0) {
     problems.push(`entry:${id}:referencePatterns`);
@@ -209,29 +246,37 @@ function binaryEntryProblems(entry: unknown, index: number): { problems: string[
   return { problems, id };
 }
 
+/** The platform form the registry records and the runner image bakes: `<os>/<arch>`, lowercase. */
+const PLATFORM = /^[a-z0-9]+\/[a-z0-9]+$/;
+
 /**
  * Reads `tools/admission/binaries.json` strictly. A missing file, malformed JSON, a non-object
- * document, a missing `binaries` array or one malformed entry yields a problem; the caller turns
- * problems into register drift, so an unreadable registry can never mean "no binaries".
+ * document, a missing `binaries` array, a missing or malformed `platform`, or one malformed entry yields a
+ * problem; the caller turns problems into register drift, so an unreadable registry can never mean "no
+ * binaries" — and a registry that does not say which platform its URLs download for can never be baked
+ * into a runner image whose manifest names one.
  */
 export function readBinaryRegistry(root = ROOT): BinaryRegistry {
   const path = join(root, BINARIES_FILE);
-  if (!existsSync(path)) return { binaries: [], problems: [`missing:${BINARIES_FILE}`] };
+  if (!existsSync(path)) return { platform: "", binaries: [], problems: [`missing:${BINARIES_FILE}`] };
   const text = readFileSync(path, "utf8");
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { binaries: [], problems: [`invalid-json:${BINARIES_FILE}`] };
+    return { platform: "", binaries: [], problems: [`invalid-json:${BINARIES_FILE}`] };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { binaries: [], problems: ["registry:not-object"] };
+    return { platform: "", binaries: [], problems: ["registry:not-object"] };
   }
+  const authored = (parsed as { platform?: unknown }).platform;
+  const platform = typeof authored === "string" ? authored : "";
+  const platformProblems = PLATFORM.test(platform) ? [] : ["registry:platform"];
   const list = (parsed as { binaries?: unknown }).binaries;
-  if (!Array.isArray(list)) return { binaries: [], problems: ["registry:binaries"] };
-  if (list.length === 0) return { binaries: [], problems: ["registry:empty"] };
+  if (!Array.isArray(list)) return { platform, binaries: [], problems: [...platformProblems, "registry:binaries"] };
+  if (list.length === 0) return { platform, binaries: [], problems: [...platformProblems, "registry:empty"] };
 
-  const problems: string[] = [];
+  const problems: string[] = [...platformProblems];
   const binaries: BinaryEntry[] = [];
   const seen = new Set<string>();
   for (const [index, entry] of list.entries()) {
@@ -244,9 +289,13 @@ export function readBinaryRegistry(root = ROOT): BinaryRegistry {
     seen.add(checked.id);
     if (checked.problems.length > 0) continue;
     const value = entry as BinaryEntry;
-    binaries.push({ ...value, sha256: value.sha256.replace(/^sha256:/, "").toLowerCase() });
+    binaries.push({
+      ...value,
+      sha256: value.sha256.replace(/^sha256:/, "").toLowerCase(),
+      executableSha256: value.executableSha256.replace(/^sha256:/i, "").toLowerCase(),
+    });
   }
-  return { binaries, problems };
+  return { platform, binaries, problems };
 }
 
 /** The RS reference patterns of the registry entries, in registry order. */

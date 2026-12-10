@@ -8,10 +8,11 @@
       "version": "v2.3.0",
       "url": "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-64bit.tar.gz",
       "sha256": "de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4",
+      "executableSha256": "672299fea8941281702bd52a4e51c330a4e39c1540f4bdfc3b4e737823ac2878",
       "license": "MIT",
       "checksumSource": "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_checksums.txt",
       "referencePatterns": ["\\bs5cmd\\b"],
-      "note": "S3 transport of packages/sentbase-recovery against the tenant bucket; same release as the recovery lab pin in tools/recovery-lab/versions.json."
+      "note": "S3 transport of packages/sentbase-recovery against the tenant bucket. sha256 is the release archive, executableSha256 the s5cmd file inside it: Dockerfile.recovery-runner verifies both and the runner binds the executable."
     },
     {
       "id": "kubectl",
@@ -20,10 +21,11 @@
       "version": "v1.37.3",
       "url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl",
       "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
+      "executableSha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c",
       "license": "Apache-2.0",
       "checksumSource": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256",
       "referencePatterns": ["(?i)[A-Za-z0-9_$]*kubectl[A-Za-z0-9_$]*"],
-      "note": "Cluster transport of packages/sentbase-recovery (exec into the tenant pod). The pattern is case-insensitive and spans the whole identifier, so it covers the embedded `guardKubectlCommand` as well as the quoted name: a pattern bounded by `\\b` reaches only the whole word and leaves the embedded reference uncovered."
+      "note": "Cluster transport of packages/sentbase-recovery (exec into the tenant pod). Published as a bare binary, so its artefact digest is its executable digest. The pattern is case-insensitive and spans the whole identifier, so it covers the embedded `guardKubectlCommand` as well as the quoted name: a pattern bounded by `\\b` reaches only the whole word and leaves the embedded reference uncovered."
     }
   ]
 }

@@ -14,6 +14,8 @@ import type { BinaryEntry } from "./pins.js";
 export interface CheckedPin {
   id: string;
   sha256: string;
+  /** The digest of the file the runner executes: what the image build and the binding both compare. */
+  executableSha256: string;
   checksumSource: string;
   /** The download URL the pin was recorded for: its artefact filename binds the checksum to it. */
   url: string;
@@ -32,6 +34,7 @@ export function pinsToCheck(root?: string): CheckedPin[] {
   return registry.binaries.map((entry: BinaryEntry) => ({
     id: entry.id,
     sha256: entry.sha256,
+    executableSha256: entry.executableSha256,
     checksumSource: entry.checksumSource,
     url: entry.url,
   }));
@@ -46,6 +49,19 @@ export interface BinaryPinsResult {
 
 /** The one network call the step makes, injectable so a test can prove it is never reached. */
 export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
+
+/**
+ * What the publisher has to confirm for one entry: the release artefact (its filename is the one the
+ * download `url` names). The executable digest of an archived binary is derived from that verified
+ * archive — `s5cmd`'s `s5cmd_checksums.txt` covers the archive it names and publishes no per-file
+ * checksum for the `s5cmd` inside it — so a publisher per-file line is not a precondition of the
+ * register; the image build and the lab pin verify the extracted executable against
+ * `executableSha256` instead (BRANCH.md, "The one source of truth for the digests"). A bare artefact
+ * (`kubectl`) has one digest, so that single publisher check confirms its executable too.
+ */
+export function expectedDigests(pin: CheckedPin): { digest: string; label: string }[] {
+  return [{ digest: pin.sha256, label: artifactName(pin.url) || pin.url }];
+}
 
 /**
  * Resolves every pin against its publisher. The registry is validated first: a registry problem
@@ -65,6 +81,7 @@ export async function runBinaryPins(
   }
   if (pins.length === 0) return { exitCode: 1, confirmed: 0, total: 0, errors: ["the binary registry declares no pin"] };
   const fetcher: Fetcher = options.fetcher ?? ((url) => fetch(url, { redirect: "follow" }));
+  const expected = pins.flatMap(expectedDigests);
   let confirmed = 0;
   for (const pin of pins) {
     let text: string;
@@ -79,15 +96,21 @@ export async function runBinaryPins(
       errors.push(`${pin.id}: ${pin.checksumSource} unreachable (${(error as Error).message})`);
       continue;
     }
-    if (!confirmsPin(text, pin.sha256, pin.url, pin.checksumSource)) {
-      errors.push(`${pin.id}: ${pin.checksumSource} does not publish ${pin.sha256} for ${artifactName(pin.url) || pin.url}`);
-      continue;
+    // Main's filename-bound and URL-bound binding is kept: the artefact digest is bound to the
+    // download URL (and, for a bare single-digest document, to `<url>.sha256`). See expectedDigests
+    // for why an archived executable's digest is not publisher-confirmed here.
+    for (const digest of expectedDigests(pin)) {
+      const boundTo = pin.url;
+      if (!confirmsPin(text, digest.digest, boundTo, pin.checksumSource)) {
+        errors.push(`${pin.id}: ${pin.checksumSource} does not publish ${digest.digest} for ${digest.label}`);
+        continue;
+      }
+      confirmed += 1;
+      log(`check-binary-pins: ${pin.id}: ${digest.digest} confirmed by ${pin.checksumSource} (${digest.label})`);
     }
-    confirmed += 1;
-    log(`check-binary-pins: ${pin.id}: ${pin.sha256} confirmed by ${pin.checksumSource}`);
   }
-  log(`check-binary-pins: ${confirmed}/${pins.length} pins confirmed`);
-  return { exitCode: errors.length === 0 ? 0 : 1, confirmed, total: pins.length, errors };
+  log(`check-binary-pins: ${confirmed}/${expected.length} digests confirmed`);
+  return { exitCode: errors.length === 0 ? 0 : 1, confirmed, total: expected.length, errors };
 }
 
 /** The last path segment of a URL, without a query string or fragment. */
