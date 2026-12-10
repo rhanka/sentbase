@@ -1,0 +1,174 @@
+# The sentbase recovery runner image (owner decision 2026-12-08: "Image sentbase dédiée").
+#
+# It carries the recovery CLI, s5cmd and kubectl, so a tenant pins nothing and the runner needs no
+# network at start-up. `make runner-image` builds it; `make runner-image-test` runs it offline and
+# proves `doctor` binds both binaries and refuses a tampered one.
+#
+# Where the digests come from (cross review round 1, P0). Nothing here is passed by hand: `make
+# runner-image` writes the validated register (`binaries.verified.json`) and the manifest derived from it
+# (`runner-image-manifest.json`) into the build context, and every check below reads one of those two
+# files. A caller cannot build this image with digests the register does not carry, and a register entry
+# that moved to another release without its `ADD` line being updated refuses the build before the first
+# download (`make runner-image-inputs`). The build needs no interpreter beyond the base's own shell,
+# `grep`, `sed` and `sha256sum`, so a context with a missing file fails early and visibly.
+#
+# Stages:
+#   nodedist   the pinned Node image, source of the Node binary;
+#   base       the pinned Debian runtime, with Node and the home of uid 1000;
+#   trust      the only stage that installs a package: the trust store, from the pinned Debian archive;
+#   *-archive  one download per binary, each with its `ADD --checksum` where the artefact is bare;
+#   verify-*   the strict checks: the register's artefact digest, then the digest of the file this image
+#              executes, both with `sha256sum -c`. Only what passed leaves these stages;
+#   runtime    copies the two verified files and the manifest, and contains no download of any kind.
+#
+# Licences: Debian base image (Debian licence set: this stage contains GPL components such as coreutils
+# and tar, which the admission gate's OS-base treatment covers at publication — an owner follow-up
+# recorded in BRANCH.md), Node 26 (MIT), s5cmd v2.3.0 (MIT), kubectl v1.37.3 (Apache-2.0), the recovery
+# package (MIT). No npm package is installed.
+
+# Node runtime source: the pinned slim Node image, copied from its digest so no Node archive is
+# downloaded here. Only the Node binary and the one library it links beyond the base (`libatomic1`,
+# which plain bookworm-slim lacks) are taken from it.
+FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS nodedist
+# `libatomic1` ships the real library and a SONAME symlink the loader looks for; both travel
+# together, in one directory the runtime stage copies with a single `COPY`.
+RUN mkdir -p /nodedist/lib /nodedist/bin \
+ && cp -p /usr/local/bin/node /nodedist/bin/node \
+ && cp -p /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 /usr/lib/x86_64-linux-gnu/libatomic.so.1 /nodedist/lib/
+
+# The trust store (review round 1, P1). Debian slim images carry no `/etc/ssl/certs`, and a runner that
+# speaks HTTPS to an endpoint, or reaches a cluster through `kubectl`, needs one: without it every
+# handshake fails on an unknown issuer. It is the distribution's own package set, installed from a pinned
+# snapshot of the Debian archive rather than extracted from another image or taken from a moving mirror:
+# the snapshot date is exactly the one the base's own `sources.list` names in its comment, so the image
+# resolves Debian at the moment its base was built.
+FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f AS trust
+ARG SENTBASE_DEBIAN_SNAPSHOT
+RUN rm -f /etc/apt/sources.list.d/* \
+ && printf 'deb [check-valid-until=no trusted=yes] http://snapshot.debian.org/archive/debian/%s/ bookworm main\n' \
+      "$SENTBASE_DEBIAN_SNAPSHOT" > /etc/apt/sources.list \
+ && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      -o Acquire::AllowInsecureRepositories=true ca-certificates \
+ && test -s /etc/ssl/certs/ca-certificates.crt \
+ && test "$(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)" -ge 50 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Runtime base: Debian bookworm slim. `tar`, `gzip` and `sha256sum` come from the base; zstd is taken
+# from `node:zlib`, which the base's Node 26 supplies (design §2), not from a `zstd` executable.
+FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f AS base
+# `/usr` and `/usr/local` are left writable by the base and are closed by the `RUN` below, after the `COPY`
+# instructions that create their entries: a `COPY` into a directory needs that directory writable at the time of
+# the copy, so the order is the contract, not a style choice. They are the last two directories on the chain from
+# `/` to the two binaries that ship writable, and `assertImmutable` refuses anything it cannot prove no one can
+# write; the image source is where that proof belongs (ASSUMPTIONS.md U10).
+COPY --from=nodedist /nodedist/bin/node /usr/local/bin/node
+COPY --from=nodedist /nodedist/lib/ /usr/lib/x86_64-linux-gnu/
+COPY --from=trust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=trust /etc/ssl/certs/ /etc/ssl/certs/
+COPY --from=trust /usr/share/ca-certificates/ /usr/share/ca-certificates/
+COPY --from=trust /etc/ca-certificates.conf /etc/ca-certificates.conf
+# uid 1000 owns the only directory a runner may write under `/` besides its `--tmpfs /tmp`, and `HOME`
+# names it: `kubectl` writes its cache and discovery files there, and a process with no home fails on
+# the first write instead of at the command that needed it (review round 1, P1).
+RUN groupadd --gid 1000 sentbase \
+ && useradd --uid 1000 --gid 1000 --home-dir /home/sentbase --shell /usr/sbin/nologin sentbase \
+ && mkdir -p /home/sentbase \
+ && chmod 0555 /usr /usr/local \
+ && chown -R 0:0 /usr /usr/local /opt \
+ && chmod -R a+rX /etc/ssl/certs \
+ && chown -R 1000:1000 /home/sentbase
+ENV HOME=/home/sentbase \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs \
+    PATH=/usr/local/bin:/usr/bin:/bin
+
+# The binaries, and the only stage that reaches the network.
+#
+# One `ADD` per release artefact, at the URL, version and platform the register pins; the `--checksum`
+# pin is the digest the register records for that exact file (`make runner-image-inputs` refuses a
+# Dockerfile whose pins drifted). The `RUN` that follows is the half a download cannot do:
+#   1. the artefact digest from the register (`sha256`), verified again with a strict `sha256sum -c`;
+#   2. the digest of the file this image will execute (`executableSha256`, which the pin step derives
+#      from this same archive for a publisher who does not publish it), verified the same way after the
+#      `tar -x`;
+#   3. each verified file installed under `/out`, the only directory the runtime stage copies.
+# A bare artefact (`kubectl`) is installed from itself; an archive (`s5cmd`) is unpacked first and only
+# the named member is taken, so nothing else the publisher ships can reach the image.
+FROM base AS s5cmd-archive
+ADD https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-64bit.tar.gz /in/artefacts/s5cmd.tar.gz
+# The register is read by the Node binary this image already carries: one JSON parser, the one image mode
+# reads the manifest with, so the build and the runner cannot interpret a digest differently. `argv[1]` is
+# the field to read, and a missing or malformed digest prints nothing and leaves the shell to refuse.
+FROM base AS verify-s5cmd
+ARG S5CMD_CHECKSUM
+COPY --from=s5cmd-archive /in/artefacts/s5cmd.tar.gz /in/s5cmd.tar.gz
+COPY binaries.verified.json /in/binaries.verified.json
+RUN read_digest='const e = require("/in/binaries.verified.json").binaries.find((b) => b.id === process.argv[1]); if (!e) process.exit(2); process.stdout.write(e[process.argv[2]] ?? "")' \
+ && archive=$(/usr/local/bin/node -e "$read_digest" s5cmd sha256) \
+ && executable=$(/usr/local/bin/node -e "$read_digest" s5cmd executableSha256) \
+ && test -n "$archive" && test -n "$executable" && test "$executable" = "$S5CMD_CHECKSUM" \
+ && install -d -m 0755 /tmp/bin && install -d -m 0555 /out \
+ && printf '%s  %s\n' "$archive" /in/s5cmd.tar.gz > /tmp/archive.lines \
+ && printf '%s  %s\n' "$executable" /tmp/bin/s5cmd > /tmp/executable.lines \
+ && sha256sum -c --strict /tmp/archive.lines \
+ && tar -xzf /in/s5cmd.tar.gz -C /tmp/bin --no-same-owner s5cmd \
+ && sha256sum -c --strict /tmp/executable.lines \
+ && install -m 0555 /tmp/bin/s5cmd /out/s5cmd
+FROM base AS kubectl-artefact
+ADD --checksum=sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl /in/kubectl
+# Published bare, so its artefact digest is its executable digest: the register must agree, and the file is
+# verified once against it before it is installed.
+FROM base AS verify-kubectl
+ARG KUBECTL_CHECKSUM
+COPY --from=kubectl-artefact /in/kubectl /in/kubectl
+COPY binaries.verified.json /in/binaries.verified.json
+RUN read_digest='const e = require("/in/binaries.verified.json").binaries.find((b) => b.id === process.argv[1]); if (!e) process.exit(2); process.stdout.write(e[process.argv[2]] ?? "")' \
+ && archive=$(/usr/local/bin/node -e "$read_digest" kubectl sha256) \
+ && executable=$(/usr/local/bin/node -e "$read_digest" kubectl executableSha256) \
+ && test -n "$archive" && test "$archive" = "$executable" && test "$executable" = "$KUBECTL_CHECKSUM" \
+ && install -d -m 0555 /out \
+ && printf '%s  %s\n' "$archive" /in/kubectl > /tmp/kubectl.lines \
+ && sha256sum -c --strict /tmp/kubectl.lines \
+ && install -m 0555 /in/kubectl /out/kubectl
+
+# The runtime stage: the verified binaries, the manifest they were verified against, the CLI and the
+# Node runtime — and no network instruction at all.
+FROM base AS runtime
+WORKDIR /opt/sentbase-recovery
+COPY --from=verify-s5cmd /out/s5cmd /usr/local/bin/s5cmd
+COPY --from=verify-kubectl /out/kubectl /usr/local/bin/kubectl
+# The manifest states what is in this image, not what a build argument said: it was produced from the
+# register by `make runner-image` and is the file `readBakedManifest` reads, so the image and the runner
+# cannot disagree about a digest. `make runner-image-test` proves the two agree.
+COPY runner-image-manifest.json /usr/local/lib/sentbase-recovery/baked-digests.json
+COPY packages/sentbase-recovery/dist/ /opt/sentbase-recovery/dist/
+COPY packages/sentbase-recovery/bin/ /opt/sentbase-recovery/bin/
+COPY packages/sentbase-recovery/package.json /opt/sentbase-recovery/package.json
+# The immutability contract of image mode (ASSUMPTIONS.md U10) is that the binary and **every parent
+# directory** are root-owned and writable by no one, so the runner can prove the bytes it hashed are the bytes
+# the kernel execs. `/` is where that contract starts, and **this build does not get to state it**: the storage
+# driver materialises a container's root directory at run time, and a `chmod 0555 /` is discarded — verified on
+# this host, where `RUN chmod 0555 /` produces a running container whose `/` is still 0755. The image test
+# therefore runs every container with `--read-only`, and the deliverable to a cluster carries that as an enforced
+# field (BRANCH.md, Lot 5: read-only root filesystem and `readOnlyRootFilesystem: true`). The directories below
+# `/` that the binaries pass through are stated here, explicitly, beside the files they hold: `/usr` and
+# `/usr/local` for the two binaries, `/usr/local/lib` and `/usr/local/lib/sentbase-recovery` for the manifest,
+# `/opt` and `/opt/sentbase-recovery` for the CLI. Inheritance is not relied on, and the owner is set explicitly
+# because a `COPY` gives its files the build context's uid, which is whatever runs the build.
+RUN printf '%s\n' '#!/bin/sh' \
+      'exec /usr/local/bin/node /opt/sentbase-recovery/bin/sentbase-recovery.mjs "$@"' \
+      > /usr/local/bin/sentbase-recovery \
+ && chmod 0555 /usr/local/bin /usr/local/bin/sentbase-recovery \
+ && chmod 0555 /usr/local/lib /usr/local/lib/sentbase-recovery \
+ && chmod 0555 /usr/local/lib/sentbase-recovery/baked-digests.json \
+ && chmod -R a-w /opt/sentbase-recovery \
+ && chmod 0555 /opt \
+ && chown -R 0:0 /usr/local/bin /usr/local/lib/sentbase-recovery /opt/sentbase-recovery
+
+# No tenant, cluster or credential is baked in: the rendered pod mounts `config.json` and passes the
+# credential environment. Nothing is written under `/` at run time except `HOME`, so
+# `--read-only --tmpfs /tmp` runs the CLI unchanged; `/tmp` and `/home/sentbase` are the writable paths.
+USER 1000:1000
+ENTRYPOINT ["sentbase-recovery"]
+CMD ["--help"]

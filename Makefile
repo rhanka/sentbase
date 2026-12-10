@@ -258,6 +258,64 @@ lab-recovery-prove: npm-ci ## Run the recovery scenario suite and write one rece
 lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_GB=n (default 1)
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
+# ----- Recovery runner image (BR19-EX1/EX2) --------------------------------
+# The image carries the recovery CLI, s5cmd and kubectl. Everything the build verifies comes from
+# tools/admission/binaries.json, copied into the build context as the validated register, together with
+# the manifest derived from it: no digest reaches the build as a free argument, and runner-image-inputs
+# refuses a Dockerfile whose ADD lines no longer name the release URLs the register pins. The image and
+# the register therefore cannot drift apart silently (cross review round 1, P0).
+
+RUNNER_IMAGE_TAG ?= sentbase-recovery-runner:$(ENV)
+RUNNER_IMAGE_DIST := packages/sentbase-recovery/dist
+# The build context: a directory, so the register and the manifest are context files the Dockerfile COPYs.
+RUNNER_IMAGE_CONTEXT := tmp/ci/runner-image-context
+# The manifest the image bakes beside its binaries, as the register records each executable digest.
+RUNNER_IMAGE_DIGESTS := tmp/ci/runner-image-digests.json
+
+# The validated register and the manifest derived from it, written into the build context, and the CLI
+# copied beside them: the context is a directory because the Dockerfile reads three of its files.
+define runner_image_context
+	@mkdir -p "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)"
+	@cp tools/admission/binaries.json "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/binaries.verified.json"
+	@$(DOCKER_RUN) $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/runner-image-inputs.ts --manifest \
+	  > "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/runner-image-manifest.json"
+	@rm -rf "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/$(RUNNER_IMAGE_DIST)" \
+	  "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/packages/sentbase-recovery/bin" \
+	  "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/packages/sentbase-recovery/package.json"
+	@mkdir -p "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/packages/sentbase-recovery"
+	@cp -R "$(WORKTREE)/$(RUNNER_IMAGE_DIST)" "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/$(RUNNER_IMAGE_DIST)"
+	@cp -R "$(WORKTREE)/packages/sentbase-recovery/bin" "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/packages/sentbase-recovery/bin"
+	@cp "$(WORKTREE)/packages/sentbase-recovery/package.json" "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/packages/sentbase-recovery/package.json"
+endef
+
+.PHONY: runner-image-inputs
+runner-image-inputs: npm-ci ## Check the runner image build inputs against the binary register
+	$(TOOLCHAIN_RUN) node_modules/.bin/tsx tools/admission/runner-image-inputs.ts --build-args
+
+.PHONY: runner-image
+runner-image: npm-ci runner-image-inputs ## Build the digest-pinned recovery runner image (offline test: runner-image-test)
+	$(TOOLCHAIN_RUN) $(NPM) run build --prefix packages/sentbase-recovery
+	@mkdir -p "$(WORKTREE)/tmp/ci"
+	$(runner_image_context)
+	@mapfile -t args < <($(DOCKER_RUN) $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/runner-image-inputs.ts --build-arg); \
+	  set -o pipefail; cp "$(WORKTREE)/Dockerfile.recovery-runner" "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)/Dockerfile" && \
+	  tar -C "$(WORKTREE)/$(RUNNER_IMAGE_CONTEXT)" --sort=name --owner=0 --group=0 --numeric-owner \
+	  --mtime='UTC 1970-01-01' -cf - Dockerfile binaries.verified.json runner-image-manifest.json \
+	  $(RUNNER_IMAGE_DIST) packages/sentbase-recovery/bin packages/sentbase-recovery/package.json | \
+	  docker build --platform linux/amd64 --provenance=false -t $(RUNNER_IMAGE_TAG) $${args[@]} \
+	  --metadata-file "$(WORKTREE)/tmp/ci/runner-image-metadata.json" -f Dockerfile -
+	@docker image inspect $(RUNNER_IMAGE_TAG) --format '{{.Id}}' > "$(WORKTREE)/tmp/ci/runner-image-id"
+	@$(DOCKER_RUN) $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/runner-image-inputs.ts --manifest > "$(WORKTREE)/$(RUNNER_IMAGE_DIGESTS)"
+
+# The network mode the image test may use for its HTTPS step. This host resolves no network from inside a
+# build, so the default keeps the run offline and the test proves the CA bundle instead; a host with egress
+# passes RUNNER_IMAGE_TEST_NETWORK=bridge and the test reaches an HTTPS host from inside the image.
+RUNNER_IMAGE_TEST_NETWORK ?= none
+
+.PHONY: runner-image-test
+runner-image-test: runner-image ## Run the built image: doctor binds s5cmd and kubectl, a tampered binary is refused
+	@bash tools/recovery-image-test.sh "$$(cat $(WORKTREE)/tmp/ci/runner-image-id)" "$(WORKTREE)/$(RUNNER_IMAGE_DIGESTS)" "$(RUNNER_IMAGE_TEST_NETWORK)"
+
 .PHONY: check
 check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
