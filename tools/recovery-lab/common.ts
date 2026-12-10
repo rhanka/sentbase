@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as zlibModule from "node:zlib";
-import { FileBinaryResolver, NO_REGISTRY } from "../../packages/sentbase-recovery/src/binding.js";
+import { FileBinaryResolver, NO_REGISTRY, readBinaryRegistry } from "../../packages/sentbase-recovery/src/binding.js";
 import {
   defaultExecFile,
   defaultExecFileBytes,
@@ -27,6 +27,8 @@ export const binDir = join(dir, "bin");
 export const receiptsPath = join(dir, "receipts");
 export const stateFile = join(dir, "state.json");
 export const PINS_FILE = "tools/recovery-lab/versions.json";
+/** The admission register the lab derives the `s5cmd` executable digest from at run time: no second copy. */
+export const ADMISSION_BINARIES_FILE = "tools/admission/binaries.json";
 export const cnpgVersionsFile = "tools/cnpg-lab/versions.json";
 
 export const labPrefix = "sentbase-recovery-lab";
@@ -62,7 +64,6 @@ export interface RecoveryPins {
     version: string;
     url: string;
     sha256: string;
-    executableSha256: string;
     license: string;
     admission: string;
   };
@@ -90,14 +91,9 @@ export function validateRecoveryPins(pins: RecoveryPins): RecoveryPins {
   if (!/^v\d+\.\d+\.\d+$/.test(pins.s5cmd.version)) throw new Error("s5cmd version must be a release tag");
   if (!ASSET_URL.test(pins.s5cmd.url)) throw new Error("s5cmd url must be a GitHub release asset");
   if (!/^[0-9a-f]{64}$/.test(pins.s5cmd.sha256)) throw new Error("s5cmd sha256 must be 64 lowercase hex digits");
-  // The runner hashes the file it spawns, never the archive it came from: an archive digest here would refuse
-  // every lab run, and an equal pair would mean one of the two fields is not what it claims to be.
-  if (!/^[0-9a-f]{64}$/.test(pins.s5cmd.executableSha256)) {
-    throw new Error("s5cmd executable sha256 must be 64 lowercase hex digits");
-  }
-  if (pins.s5cmd.executableSha256 === pins.s5cmd.sha256) {
-    throw new Error("s5cmd executable sha256 must differ from the archive sha256");
-  }
+  // No executable digest lives here: the runner hashes the file it spawns, and that digest is derived from
+  // `tools/admission/binaries.json` at run time (`labResolver`), so the lab pin file holds the archive only
+  // and a stale second copy cannot drift from the register.
   for (const [name, asset] of [["s5cmd", pins.s5cmd], ["versitygw", pins.versitygw]] as const) {
     if (!ALLOWED_LICENCES.includes(asset.license)) {
       throw new Error(`${name} licence ${asset.license} is outside the D-A policy`);
@@ -243,9 +239,21 @@ export const labSpawn: SpawnImpl = (file, args, options = {}) =>
 export function labResolver(): FileBinaryResolver {
   const recorded = readFileSync(join(root, PINS_FILE), "utf8");
   const pins = validateRecoveryPins(JSON.parse(recorded) as RecoveryPins);
+  // The executable digest comes from the admission register at run time, never from a second copy in the lab
+  // pin file: an updated register therefore updates the lab binding in the same change.
+  const registry = readBinaryRegistry(join(root, ADMISSION_BINARIES_FILE));
+  const admitted = registry.entries.find((entry) => entry.id === "s5cmd" && entry.scope === "release");
+  if (admitted === undefined || admitted.executableSha256 === null) {
+    throw new Error(`the admission register ${ADMISSION_BINARIES_FILE} pins no s5cmd executable digest for the lab`);
+  }
+  if (admitted.url !== pins.s5cmd.url || admitted.sha256 !== pins.s5cmd.sha256) {
+    throw new Error(
+      "the lab s5cmd archive does not match the admission register: the lab downloads the registered release archive",
+    );
+  }
   const dockerPath = whichOnPath("docker");
   const binaries: Record<string, { path: string; sha256: string }> = {
-    s5cmd: { path: join(binDir, "s5cmd"), sha256: pins.s5cmd.executableSha256 },
+    s5cmd: { path: join(binDir, "s5cmd"), sha256: admitted.executableSha256 },
     ...(dockerPath === null ? {} : { docker: { path: dockerPath, sha256: hash(readFileSync(dockerPath)) } }),
   };
   // The lab is the explicit mode: it honours the recorded config pins and the `docker` baseline, which image

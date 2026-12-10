@@ -154,13 +154,17 @@ describe("P1-1 lab env forwarding", () => {
 describe("lab binding", () => {
   // The lab downloads an archive and runs the executable inside it: the runner hashes the executable, so the
   // lab resolver must pin `binDir/s5cmd` by the executable digest and never by the archive's.
-  it("binds s5cmd to the lab bin directory with the executable digest, not the archive digest", async () => {
-    const { binDir, labResolver, pins } = await import("../../tools/recovery-lab/common.js");
+  it("binds s5cmd to the lab bin directory with the executable digest derived from the admission register", async () => {
+    const { binDir, labResolver, pins, root } = await import("../../tools/recovery-lab/common.js");
+    const { readBinaryRegistry } = await import("../../packages/sentbase-recovery/src/binding.js");
     const recorded = await pins();
+    const admitted = readBinaryRegistry(join(root, "tools/admission/binaries.json")).entries.find(
+      (entry) => entry.id === "s5cmd",
+    )!;
     const resolver = labResolver();
     const binding = resolver.binding("s5cmd");
     expect(binding.configuredPath).toBe(join(binDir, "s5cmd"));
-    expect(binding.pin).toBe(recorded.s5cmd.executableSha256);
+    expect(binding.pin).toBe(admitted.executableSha256);
     expect(binding.pin).not.toBe(recorded.s5cmd.sha256);
   });
 
