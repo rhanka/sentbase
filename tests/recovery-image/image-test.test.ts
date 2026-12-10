@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 // rather than a review.
 
 const script = readFileSync("tools/recovery-image-test.sh", "utf8");
+const makefile = readFileSync("Makefile", "utf8");
 
 /** The script without its comments: the header documents what the steps prove, and must never satisfy a rule. */
 const code = script
@@ -21,6 +22,11 @@ const body = (name: string): string => new RegExp(`^${name}\\(\\) \\{([\\s\\S]*?
 describe("the image test starts from the exact image ID", () => {
   it("requires the ID it was given to be the ID of the image it inspects", () => {
     expect(code).toMatch(/docker image inspect "\$image" --format '\{\{\.Id\}\}'\)" = "\$image"/);
+  });
+
+  it("captures the built image ID from the build itself with --iidfile, never by inspecting the tag after", () => {
+    expect(makefile).toMatch(/--iidfile "\$\(WORKTREE\)\/tmp\/ci\/runner-image-id"/);
+    expect(makefile).not.toMatch(/docker image inspect \$\(RUNNER_IMAGE_TAG\)/);
   });
 
   it("keeps the ID for every container it starts, and never builds a container over the tag", () => {
@@ -44,11 +50,11 @@ describe("the image test starts from the exact image ID", () => {
 
   it("checks every container option before the image name", () => {
     // `docker run` reads its options up to the image name and everything after as the command, so an option
-    // written after the image is silently a command. There are two `docker run` forms: `image_run`, the
-    // read-only runner every step but one uses, and the tampering container, which is writable for its one
-    // purpose and removed before its commit is used. Each caller puts its options before the ID — the ID is
-    // what ends the option list in both forms.
-    expect(code.match(/docker run/g)).toHaveLength(2);
+    // written after the image is silently a command. There are three `docker run` forms: `image_run`, the
+    // read-only runner every step but the derivations uses, and the tampering containers, which are writable
+    // for their one purpose and removed before their commits are used. Each caller puts its options before
+    // the ID — the ID is what ends the option list in each form.
+    expect(code.match(/docker run/g)).toHaveLength(3);
     expect(body("image_run")).toMatch(/--read-only --tmpfs \/tmp --network "\$network"/);
     const callers = [...code.matchAll(/^(\S*\(\)).*--entrypoint (\S+) "\$(?:image|derived_image)" ?(.*)$/gm)];
     expect(callers.length).toBeGreaterThanOrEqual(2);
@@ -120,6 +126,22 @@ describe("the image test tampers with the installed binaries themselves", () => 
   });
 });
 
+describe("the image test proves production mode and manifest integrity", () => {
+  it("refuses lab selection under the baked production marker", () => {
+    expect(code).toMatch(/stat -c %u:%a \/usr\/local\/lib\/sentbase-recovery\/production\.json/);
+    expect(code).toMatch(/SENTBASE_RECOVERY_MODE=lab/);
+    expect(code).toMatch(/lab mode is not available in the sentbase runner image/);
+    expect(code).toMatch(/test "\$status" != 0/);
+  });
+
+  it("refuses a group-writable baked manifest in a derived image, naming path and bit", () => {
+    expect(code).toMatch(/chmod 0664 \/usr\/local\/lib\/sentbase-recovery\/baked-digests\.json/);
+    expect(code).toMatch(/manifest_image=\$\(docker commit "\$manifest_cid"\)/);
+    expect(code).toMatch(/writable by its group/);
+    expect(code).toMatch(/test "\$status" = 3/);
+  });
+});
+
 describe("the image test proves the image contract it stands for", () => {
   it("proves the CA bundle is a real bundle", () => {
     expect(code).toMatch(/BEGIN CERTIFICATE/);
@@ -143,6 +165,8 @@ describe("the image test proves the image contract it stands for", () => {
       "refuses-tampered-copies",
       "refused-binary-never-runs",
       "doctor-reports-refusal",
+      "refuses-lab-selection",
+      "manifest-storage-refused",
       "image-intact",
     ]) {
       expect(code.slice(writer), check).toContain(`"${check}"`);
@@ -153,6 +177,8 @@ describe("the image test proves the image contract it stands for", () => {
       'BEGIN CERTIFICATE',
       "docker commit",
       "/tmp/ran-s5cmd",
+      "production.json",
+      "chmod 0664",
     ]) {
       expect(code.indexOf(anchor), anchor).toBeLessThan(writer);
     }

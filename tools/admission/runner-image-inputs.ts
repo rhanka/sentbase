@@ -25,13 +25,6 @@ const RUNNER_BINARIES = ["s5cmd", "kubectl"] as const;
  */
 const RUNNER_IMAGE_INSTALL_DIR = "/usr/local/bin";
 
-/**
- * The Debian snapshot the trust store is installed from. It is the one the base image's own `sources.list`
- * names, so the runtime resolves Debian at the instant its base was built rather than from a moving mirror;
- * a change of base image is a change of this value, and `make runner-image` passes both together.
- */
-const DEBIAN_SNAPSHOT = "20261123T000000Z";
-
 /** The release URL of a register entry, and the filename its last path segment gives it. */
 function artifactOf(entry: BinaryEntry): { url: string; name: string } {
   let name: string;
@@ -54,15 +47,12 @@ export class RunnerImageInputsError extends Error {
 /**
  * The build arguments the Dockerfile reads. They carry no digest: the digests reach the build through the
  * register and the manifest it produced, so an argument cannot override them. What is left is what a build
- * needs and the register does not hold — the platform the manifest is baked for, the Debian snapshot the trust
- * store is installed from, and the `ADD --checksum` of each bare artefact, which is the URL-level pin Docker
- * understands.
+ * needs and the register does not hold — the platform the manifest is baked for, and the `ADD --checksum`
+ * of each bare artefact, which is the URL-level pin Docker understands. The CA bundle travels from the
+ * digest-pinned Node stage, so no snapshot argument exists any more.
  */
-export function buildArgs(binaries: readonly BinaryEntry[], platform: string, snapshot = DEBIAN_SNAPSHOT): string[] {
-  const args = [
-    `--build-arg=SENTBASE_RUNNER_PLATFORM=${platform}`,
-    `--build-arg=SENTBASE_DEBIAN_SNAPSHOT=${snapshot}`,
-  ];
+export function buildArgs(binaries: readonly BinaryEntry[], platform: string): string[] {
+  const args = [`--build-arg=SENTBASE_RUNNER_PLATFORM=${platform}`];
   for (const entry of binaries) {
     const { name } = artifactOf(entry);
     // A bare artefact is its own executable, so its checksum pin is the registered digest. An archive is

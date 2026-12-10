@@ -236,6 +236,33 @@ JS
 docker image rm "$derived_image" > /dev/null
 derived_image=""
 
+# 5b. The packaged CLI cannot select lab mode. The image bakes a root-owned read-only production marker
+# beside the manifest, and an explicit lab selection under it is a terminal refusal at start-up: the CLI
+# exits non-zero naming the marker, before any command runs (ChatGPT review round 2, P0/P2).
+test "$(shell 'stat -c %u:%a /usr/local/lib/sentbase-recovery/production.json')" = "0:555" ||
+  fail 'the production marker is not root-owned mode 0555'
+status=0
+lab_out=$(image_run -e SENTBASE_RECOVERY_MODE=lab "${creds[@]}" -v "$work/script:/script:ro" "$image" doctor --config /script/config.json 2>&1) || status=$?
+test "$status" != 0 || fail 'doctor accepted lab mode inside the runner image and exited 0'
+printf '%s' "$lab_out" | grep -q 'lab mode is not available in the sentbase runner image' ||
+  fail "doctor did not refuse lab mode under the production marker: $lab_out"
+
+# 5c. The manifest's own storage is held to the executables' contract. A derived image whose baked manifest
+# is group-writable (root-owned, everything else intact) is refused by production `doctor` under the
+# default configuration, naming the manifest path and the write bit (ChatGPT review round 2, P0).
+manifest_cid=$(docker run -d --network none --entrypoint /bin/sh "$image" -c 'sleep 600') || fail 'the manifest-tampering container could not be created from the inspected image ID'
+docker exec --user 0:0 "$manifest_cid" chmod 0664 /usr/local/lib/sentbase-recovery/baked-digests.json || fail 'the baked manifest could not be made group-writable in the tampering container'
+manifest_image=$(docker commit "$manifest_cid") || fail 'the manifest-tampering container could not be committed to a derived image'
+docker rm -f "$manifest_cid" > /dev/null
+status=0
+manifest_out=$(image_run "${creds[@]}" -v "$work/script:/script:ro" "$manifest_image" doctor --config /script/config.json 2>&1) || status=$?
+docker image rm "$manifest_image" > /dev/null
+test "$status" = 3 || fail "doctor exited $status on a group-writable manifest, and its contract is 3 when it reports a level-3 finding"
+printf '%s' "$manifest_out" | grep -q '/usr/local/lib/sentbase-recovery/baked-digests.json' ||
+  fail "doctor did not name the baked manifest path for the writable manifest: $manifest_out"
+printf '%s' "$manifest_out" | grep -q 'writable by its group' ||
+  fail "doctor did not refuse the manifest for its group-write bit: $manifest_out"
+
 # 6. The image reaches an HTTPS host with the CA bundle it bakes and no extra certificate. An offline run cannot
 #    reach a host, so it proves the bundle is there instead, and the report says which of the two it proved.
 if [ "$network" = none ]; then
@@ -282,6 +309,8 @@ writeFileSync(path, JSON.stringify({
     "refuses-tampered-copies",
     "refused-binary-never-runs",
     "doctor-reports-refusal",
+    "refuses-lab-selection",
+    "manifest-storage-refused",
     network === "none" ? "ca-bundle" : "https",
     "image-intact",
   ],

@@ -13,9 +13,8 @@
 # `grep`, `sed` and `sha256sum`, so a context with a missing file fails early and visibly.
 #
 # Stages:
-#   nodedist   the pinned Node image, source of the Node binary;
+#   nodedist   the pinned Node image, source of the Node binary and of the CA bundle;
 #   base       the pinned Debian runtime, with Node and the home of uid 1000;
-#   trust      the only stage that installs a package: the trust store, from the pinned Debian archive;
 #   *-archive  one download per binary, each with its `ADD --checksum` where the artefact is bare;
 #   verify-*   the strict checks: the register's artefact digest, then the digest of the file this image
 #              executes, both with `sha256sum -c`. Only what passed leaves these stages;
@@ -32,27 +31,18 @@
 FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS nodedist
 # `libatomic1` ships the real library and a SONAME symlink the loader looks for; both travel
 # together, in one directory the runtime stage copies with a single `COPY`.
-RUN mkdir -p /nodedist/lib /nodedist/bin \
+RUN mkdir -p /nodedist/lib /nodedist/bin /nodedist/etc/ssl/certs \
  && cp -p /usr/local/bin/node /nodedist/bin/node \
- && cp -p /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 /usr/lib/x86_64-linux-gnu/libatomic.so.1 /nodedist/lib/
+ && cp -p /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 /usr/lib/x86_64-linux-gnu/libatomic.so.1 /nodedist/lib/ \
+ && cp -p /etc/ssl/certs/ca-certificates.crt /nodedist/etc/ssl/certs/ca-certificates.crt \
+ && test -s /nodedist/etc/ssl/certs/ca-certificates.crt \
+ && test "$(grep -c 'BEGIN CERTIFICATE' /nodedist/etc/ssl/certs/ca-certificates.crt)" -ge 50
 
-# The trust store (review round 1, P1). Debian slim images carry no `/etc/ssl/certs`, and a runner that
-# speaks HTTPS to an endpoint, or reaches a cluster through `kubectl`, needs one: without it every
-# handshake fails on an unknown issuer. It is the distribution's own package set, installed from a pinned
-# snapshot of the Debian archive rather than extracted from another image or taken from a moving mirror:
-# the snapshot date is exactly the one the base's own `sources.list` names in its comment, so the image
-# resolves Debian at the moment its base was built.
-FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f AS trust
-ARG SENTBASE_DEBIAN_SNAPSHOT
-RUN rm -f /etc/apt/sources.list.d/* \
- && printf 'deb [check-valid-until=no trusted=yes] http://snapshot.debian.org/archive/debian/%s/ bookworm main\n' \
-      "$SENTBASE_DEBIAN_SNAPSHOT" > /etc/apt/sources.list \
- && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      -o Acquire::AllowInsecureRepositories=true ca-certificates \
- && test -s /etc/ssl/certs/ca-certificates.crt \
- && test "$(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)" -ge 50 \
- && rm -rf /var/lib/apt/lists/*
+# The trust store (ChatGPT review round 2, P1). Debian slim images carry no `/etc/ssl/certs`, and a runner
+# that speaks HTTPS to an endpoint, or reaches a cluster through `kubectl`, needs one: without it every
+# handshake fails on an unknown issuer. The bundle is copied from the digest-pinned Node image above, so
+# this build installs no package and disables no repository authentication: there is no `apt` step left to
+# authenticate, and no download whose signature a compromised mirror could forge.
 
 # Runtime base: Debian bookworm slim. `tar`, `gzip` and `sha256sum` come from the base; zstd is taken
 # from `node:zlib`, which the base's Node 26 supplies (design §2), not from a `zstd` executable.
@@ -64,10 +54,7 @@ FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db
 # write; the image source is where that proof belongs (ASSUMPTIONS.md U10).
 COPY --from=nodedist /nodedist/bin/node /usr/local/bin/node
 COPY --from=nodedist /nodedist/lib/ /usr/lib/x86_64-linux-gnu/
-COPY --from=trust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=trust /etc/ssl/certs/ /etc/ssl/certs/
-COPY --from=trust /usr/share/ca-certificates/ /usr/share/ca-certificates/
-COPY --from=trust /etc/ca-certificates.conf /etc/ca-certificates.conf
+COPY --from=nodedist /nodedist/etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # uid 1000 owns the only directory a runner may write under `/` besides its `--tmpfs /tmp`, and `HOME`
 # names it: `kubectl` writes its cache and discovery files there, and a process with no home fails on
 # the first write instead of at the command that needed it (review round 1, P1).
@@ -155,13 +142,17 @@ COPY packages/sentbase-recovery/package.json /opt/sentbase-recovery/package.json
 # `/` that the binaries pass through are stated here, explicitly, beside the files they hold: `/usr` and
 # `/usr/local` for the two binaries, `/usr/local/lib` and `/usr/local/lib/sentbase-recovery` for the manifest,
 # `/opt` and `/opt/sentbase-recovery` for the CLI. Inheritance is not relied on, and the owner is set explicitly
-# because a `COPY` gives its files the build context's uid, which is whatever runs the build.
+# because a `COPY` gives its files the build context's uid, which is whatever runs the build. The same `RUN`
+# bakes the production marker beside the manifest: a root-owned read-only file the packaged CLI checks at
+# start-up, so an explicit `lab` selection inside this image is a terminal refusal, not a weaker contract.
 RUN printf '%s\n' '#!/bin/sh' \
       'exec /usr/local/bin/node /opt/sentbase-recovery/bin/sentbase-recovery.mjs "$@"' \
       > /usr/local/bin/sentbase-recovery \
+ && printf '%s\n' '{"mode":"image"}' > /usr/local/lib/sentbase-recovery/production.json \
  && chmod 0555 /usr/local/bin /usr/local/bin/sentbase-recovery \
  && chmod 0555 /usr/local/lib /usr/local/lib/sentbase-recovery \
  && chmod 0555 /usr/local/lib/sentbase-recovery/baked-digests.json \
+ && chmod 0555 /usr/local/lib/sentbase-recovery/production.json \
  && chmod -R a-w /opt/sentbase-recovery \
  && chmod 0555 /opt \
  && chown -R 0:0 /usr/local/bin /usr/local/lib/sentbase-recovery /opt/sentbase-recovery

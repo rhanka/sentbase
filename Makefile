@@ -303,8 +303,8 @@ runner-image: npm-ci runner-image-inputs ## Build the digest-pinned recovery run
 	  --mtime='UTC 1970-01-01' -cf - Dockerfile binaries.verified.json runner-image-manifest.json \
 	  $(RUNNER_IMAGE_DIST) packages/sentbase-recovery/bin packages/sentbase-recovery/package.json | \
 	  docker build --platform linux/amd64 --provenance=false -t $(RUNNER_IMAGE_TAG) $${args[@]} \
+	  --iidfile "$(WORKTREE)/tmp/ci/runner-image-id" \
 	  --metadata-file "$(WORKTREE)/tmp/ci/runner-image-metadata.json" -f Dockerfile -
-	@docker image inspect $(RUNNER_IMAGE_TAG) --format '{{.Id}}' > "$(WORKTREE)/tmp/ci/runner-image-id"
 	@$(DOCKER_RUN) $(TOOLCHAIN_IMAGE) node_modules/.bin/tsx tools/admission/runner-image-inputs.ts --manifest > "$(WORKTREE)/$(RUNNER_IMAGE_DIGESTS)"
 
 # The network mode the image test may use for its HTTPS step. This host resolves no network from inside a

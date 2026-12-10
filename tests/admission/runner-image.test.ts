@@ -164,12 +164,25 @@ describe("runner image inputs: from the register", () => {
     // register the build context carries, not against a value a caller could pass.
     expect(args).toEqual([
       `--build-arg=SENTBASE_RUNNER_PLATFORM=${RUNNING_PLATFORM}`,
-      "--build-arg=SENTBASE_DEBIAN_SNAPSHOT=20261123T000000Z",
       `--build-arg=S5CMD_CHECKSUM=${SHA_EXE}`,
       `--build-arg=KUBECTL_CHECKSUM=${SHA_EXE}`,
     ]);
     expect(args.some((arg) => arg.includes(SHA_ARCHIVE))).toBe(false);
     drop(tree());
+  });
+
+  it("keeps APT authentication on and bakes the production marker in the committed Dockerfile", () => {
+    // ChatGPT review round 2, P1/P0: no insecure repository handling anywhere in the build, the CA bundle
+    // travels from the digest-pinned Node stage, and the root-owned read-only production marker is baked.
+    const dockerfile = readFileSync(join(process.cwd(), "Dockerfile.recovery-runner"), "utf8");
+    expect(dockerfile).not.toMatch(/trusted=yes/);
+    expect(dockerfile).not.toMatch(/AllowInsecureRepositories/);
+    expect(dockerfile).not.toMatch(/allow-insecure/);
+    expect(dockerfile).not.toMatch(/apt-get/);
+    expect(dockerfile).toMatch(/COPY --from=nodedist \/nodedist\/etc\/ssl\/certs\/ca-certificates\.crt \/etc\/ssl\/certs\/ca-certificates\.crt/);
+    expect(dockerfile).toMatch(/production\.json/);
+    expect(dockerfile).toMatch(/chmod 0555 \/usr\/local\/lib\/sentbase-recovery\/production\.json/);
+    expect(dockerfile).toMatch(/chown -R 0:0 \/usr\/local\/bin \/usr\/local\/lib\/sentbase-recovery \/opt\/sentbase-recovery/);
   });
 
   it("reads the committed register, so the image under test is the one this repository pins", () => {
