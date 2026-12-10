@@ -612,13 +612,50 @@ fn format_timestamp_micros(micros: i64) -> String {
 
 async fn write_error_response(stream: &mut TcpStream, message: &str) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
-    push_error_response_with_sqlstate(&mut buffer, "XX000", message)?;
+    push_error_response_with_sqlstate(&mut buffer, "XX000", message, None)?;
     stream.write_all(&buffer).await?;
     Ok(())
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
-    push_error_response_with_sqlstate(buffer, sqlstate(error), &error.to_string())
+    let (code, message, hint) = error_code_message_hint(error);
+    push_error_response_with_sqlstate(buffer, code, &message, hint.as_deref())
+}
+
+/// Decode an error into its wire SQLSTATE, message, and optional HINT.
+///
+/// The SQL layer may prefix a message with `<SQLSTATE>: ` (for codes the
+/// coarse variant mapping below cannot express, such as 54001, 22P02,
+/// and 42883); the prefix is consumed here and the remainder is sent as
+/// the clean PostgreSQL message. A `\nHINT:  ` suffix likewise becomes
+/// the protocol HINT field instead of part of the message. Errors
+/// without a prefix keep the variant mapping and the rendered text.
+fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option<String>) {
+    let rendered = error.to_string();
+    let inner = [
+        "invalid input: ",
+        "sql error: ",
+        "not found: ",
+        "storage error: ",
+    ]
+    .iter()
+    .find_map(|prefix| rendered.strip_prefix(prefix))
+    .unwrap_or(&rendered);
+    for code in ["54001", "22P02", "42883"] {
+        if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
+            let (message, hint) = split_hint(rest);
+            return (code, message.to_owned(), hint);
+        }
+    }
+    let (message, hint) = split_hint(&rendered);
+    (sqlstate(error), message.to_owned(), hint)
+}
+
+fn split_hint(message: &str) -> (&str, Option<String>) {
+    match message.split_once("\nHINT:  ") {
+        Some((head, hint)) => (head, Some(hint.to_owned())),
+        None => (message, None),
+    }
 }
 
 fn sqlstate(error: &OpenDbError) -> &'static str {
@@ -635,6 +672,7 @@ fn push_error_response_with_sqlstate(
     buffer: &mut Vec<u8>,
     sqlstate: &str,
     message: &str,
+    hint: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
     payload.push(b'S');
@@ -646,6 +684,11 @@ fn push_error_response_with_sqlstate(
     payload.push(b'M');
     payload.extend_from_slice(message.as_bytes());
     payload.push(0);
+    if let Some(hint) = hint {
+        payload.push(b'H');
+        payload.extend_from_slice(hint.as_bytes());
+        payload.push(0);
+    }
     payload.push(0);
     push_message(buffer, b'E', &payload)
 }
@@ -816,6 +859,48 @@ mod tests {
             sqlstate(&OpenDbError::Sql("bad query".to_string())),
             "42601"
         );
+    }
+
+    #[test]
+    fn prefixed_sqlstate_messages_decode_to_wire_code_and_message() {
+        let (code, message, hint) = error_code_message_hint(&OpenDbError::Sql(
+            "54001: statement too complex: stack depth limit exceeded".to_string(),
+        ));
+        assert_eq!(code, "54001");
+        assert_eq!(message, "statement too complex: stack depth limit exceeded");
+        assert_eq!(hint, None);
+
+        let (code, message, hint) = error_code_message_hint(&OpenDbError::Sql(
+            "22P02: invalid input syntax for type json".to_string(),
+        ));
+        assert_eq!(code, "22P02");
+        assert_eq!(message, "invalid input syntax for type json");
+        assert_eq!(hint, None);
+    }
+
+    #[test]
+    fn hint_suffix_decodes_to_hint_field() {
+        let (code, message, hint) = error_code_message_hint(&OpenDbError::InvalidInput(
+            "argument list must have even number of elements\nHINT:  The arguments of jsonb_build_object() must consist of alternating keys and values.".to_string(),
+        ));
+        assert_eq!(code, "22023");
+        assert_eq!(
+            message,
+            "invalid input: argument list must have even number of elements"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some(
+                "The arguments of jsonb_build_object() must consist of alternating keys and values."
+            )
+        );
+
+        let (code, message, hint) = error_code_message_hint(&OpenDbError::Sql(
+            "42883: operator does not exist: integer || integer\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.".to_string(),
+        ));
+        assert_eq!(code, "42883");
+        assert_eq!(message, "operator does not exist: integer || integer");
+        assert!(hint.is_some());
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
