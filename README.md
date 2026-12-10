@@ -28,8 +28,9 @@ path from one developer's machine.
 
 - `SENTROPIC_ROOT` — required by the `audit-sentropic-*` targets only (`audit-sentropic-tables`,
   `audit-sentropic-types`, `audit-sentropic-verbs`, `audit-sentropic-grep`). It must point at a checkout of the
-  sentropic API repository. It has no default; when it is unset or is not a directory the target stops with an
-  explicit message. Example: `make audit-sentropic-tables SENTROPIC_ROOT=/path/to/sentropic/api`.
+  sentropic API repository. It has no default; when it is unset, is not a directory, or does not contain the
+  files the target reads (`src/db/schema.ts`, `drizzle/*.sql`, `src/`) the target stops with an explicit message
+  naming the problem. Example: `make audit-sentropic-tables SENTROPIC_ROOT=/path/to/sentropic/api`.
 - `ENV` — environment name used in default image and container names (default: `test-harness-adopt`).
 - `IMAGE_TAG` — runtime image tag (default: `opendb-node:$(ENV)`).
 - `OPENDB_PGWIRE_PORT` / `OPENDB_HEALTH_PORT` — loopback ports for `make db-up` (defaults: `25432` / `28080`).

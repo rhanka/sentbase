@@ -449,38 +449,47 @@ db-status: ## Check whether the local opendb-node is up
 # SENTROPIC_ROOT points at a checkout of the sentropic API repository. It has no
 # default: its location is machine-specific, so set it in the environment or on
 # the command line (see README.md, "Make variables"). The audit targets below
-# refuse to run with a clear message when it is unset or not a directory.
+# refuse to run with a clear message when it is unset, is not a directory, or
+# does not contain the files the target reads. Every use is quoted, so a value
+# containing spaces stays one path.
 SENTROPIC_ROOT ?=
 SENTROPIC_ROOT_CHECK = test -n "$(SENTROPIC_ROOT)" || { echo 'SENTROPIC_ROOT is required: set it to a sentropic API checkout, e.g. make audit-sentropic-tables SENTROPIC_ROOT=/path/to/sentropic/api' >&2; exit 1; }; test -d "$(SENTROPIC_ROOT)" || { echo "SENTROPIC_ROOT is not a directory: $(SENTROPIC_ROOT)" >&2; exit 1; }
+SENTROPIC_ROOT_CHECK_SCHEMA = test -f "$(SENTROPIC_ROOT)/src/db/schema.ts" || { echo "SENTROPIC_ROOT does not contain src/db/schema.ts: $(SENTROPIC_ROOT)" >&2; exit 1; }
+SENTROPIC_ROOT_CHECK_DRIZZLE = test -d "$(SENTROPIC_ROOT)/drizzle" || { echo "SENTROPIC_ROOT does not contain a drizzle/ directory: $(SENTROPIC_ROOT)" >&2; exit 1; }; ls "$(SENTROPIC_ROOT)/drizzle"/*.sql >/dev/null 2>&1 || { echo "SENTROPIC_ROOT drizzle/ contains no .sql file: $(SENTROPIC_ROOT)" >&2; exit 1; }
+SENTROPIC_ROOT_CHECK_SRC = test -d "$(SENTROPIC_ROOT)/src" || { echo "SENTROPIC_ROOT does not contain a src/ directory: $(SENTROPIC_ROOT)" >&2; exit 1; }; test -n "$$(find "$(SENTROPIC_ROOT)/src" -name '*.ts' -print 2>/dev/null | head -n 1)" || { echo "SENTROPIC_ROOT src/ contains no .ts file: $(SENTROPIC_ROOT)" >&2; exit 1; }
 
 .PHONY: audit-sentropic-tables
 audit-sentropic-tables: ## Count Drizzle pgTable() declarations in sentropic
 	@$(SENTROPIC_ROOT_CHECK)
-	@grep -cE "pgTable\(" $(SENTROPIC_ROOT)/src/db/schema.ts
+	@$(SENTROPIC_ROOT_CHECK_SCHEMA)
+	@grep -cE "pgTable\(" "$(SENTROPIC_ROOT)/src/db/schema.ts"
 
 .PHONY: audit-sentropic-types
 audit-sentropic-types: ## Histogram of column types declared in sentropic migrations
 	@$(SENTROPIC_ROOT_CHECK)
-	@grep -ohE '\b(text|timestamp|jsonb|boolean|integer|bigint|uuid|varchar|numeric|serial|date|interval|bytea)\b' $(SENTROPIC_ROOT)/drizzle/*.sql | sort | uniq -c | sort -rn
+	@$(SENTROPIC_ROOT_CHECK_DRIZZLE)
+	@grep -ohE '\b(text|timestamp|jsonb|boolean|integer|bigint|uuid|varchar|numeric|serial|date|interval|bytea)\b' "$(SENTROPIC_ROOT)/drizzle"/*.sql | sort | uniq -c | sort -rn
 
 .PHONY: audit-sentropic-verbs
 audit-sentropic-verbs: ## Drizzle verb usage histogram in sentropic src/
 	@$(SENTROPIC_ROOT_CHECK)
-	@printf "%-20s %5d\n" ".select(" "$$(grep -rE '\.select\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".update(" "$$(grep -rE '\.update\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".delete(" "$$(grep -rE '\.delete\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".insert(" "$$(grep -rE '\.insert\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".where(and(" "$$(grep -rE '\.where\(and\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".where(or(" "$$(grep -rE '\.where\(or\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".where(eq(" "$$(grep -rE '\.where\(eq\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" ".returning(" "$$(grep -rE '\.returning\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" "db.transaction(" "$$(grep -rE 'db\.transaction\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
-	@printf "%-20s %5d\n" "groupBy/agg" "$$(grep -rE '\.groupBy\(|\.having\(|count\(|sum\(|max\(|min\(|avg\(' $(SENTROPIC_ROOT)/src --include='*.ts' 2>/dev/null | wc -l)"
+	@$(SENTROPIC_ROOT_CHECK_SRC)
+	@printf "%-20s %5d\n" ".select(" "$$(grep -rE '\.select\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".update(" "$$(grep -rE '\.update\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".delete(" "$$(grep -rE '\.delete\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".insert(" "$$(grep -rE '\.insert\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".where(and(" "$$(grep -rE '\.where\(and\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".where(or(" "$$(grep -rE '\.where\(or\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".where(eq(" "$$(grep -rE '\.where\(eq\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" ".returning(" "$$(grep -rE '\.returning\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" "db.transaction(" "$$(grep -rE 'db\.transaction\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
+	@printf "%-20s %5d\n" "groupBy/agg" "$$(grep -rE '\.groupBy\(|\.having\(|count\(|sum\(|max\(|min\(|avg\(' "$(SENTROPIC_ROOT)/src" --include='*.ts' 2>/dev/null | wc -l)"
 
 .PHONY: audit-sentropic-grep
 override export PATTERN := $(value PATTERN)
 audit-sentropic-grep: ## Generic grep over sentropic src: PATTERN="..."
 	@$(SENTROPIC_ROOT_CHECK)
+	@$(SENTROPIC_ROOT_CHECK_SRC)
 	@test -n "$$PATTERN" || { echo 'PATTERN is required'; exit 1; }
 	@grep -rE --include='*.ts' -- "$$PATTERN" "$(SENTROPIC_ROOT)/src" | head -50
 
