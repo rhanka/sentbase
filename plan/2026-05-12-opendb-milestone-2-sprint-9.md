@@ -4,7 +4,7 @@ Date: 2026-05-12
 
 ## Source Spec
 
-`docs/superpowers/specs/2026-05-12-opendb-milestone-2-sprint-9-design.md`.
+`docs/specs/2026-05-12-opendb-milestone-2-sprint-9-design.md`.
 
 ## Tasks
 

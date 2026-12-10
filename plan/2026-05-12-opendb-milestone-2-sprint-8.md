@@ -5,7 +5,7 @@ Sprint: Milestone 2 Sprint 8
 
 ## Source Spec
 
-`docs/superpowers/specs/2026-05-12-opendb-milestone-2-sprint-8-design.md`.
+`docs/specs/2026-05-12-opendb-milestone-2-sprint-8-design.md`.
 
 ## Tasks
 

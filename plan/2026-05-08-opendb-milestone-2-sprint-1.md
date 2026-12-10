@@ -129,7 +129,7 @@ npm test
 Commit:
 
 ```bash
-git add crates/opendb-storage/src/commit_stream.rs crates/opendb-storage/src/row_projection.rs crates/opendb-sql/src/ast.rs crates/opendb-sql/src/parser.rs crates/opendb-sql/src/executor.rs crates/opendb-node/src/database.rs tools/pgwire-smoke.ts tests/parity/sql-smoke.test.ts docs/superpowers/plans/2026-05-08-opendb-milestone-2-sprint-1.md
+git add crates/opendb-storage/src/commit_stream.rs crates/opendb-storage/src/row_projection.rs crates/opendb-sql/src/ast.rs crates/opendb-sql/src/parser.rs crates/opendb-sql/src/executor.rs crates/opendb-node/src/database.rs tools/pgwire-smoke.ts tests/parity/sql-smoke.test.ts plan/2026-05-08-opendb-milestone-2-sprint-1.md
 git commit -m "feat: add typed primary key schema"
 git push origin main
 ```
