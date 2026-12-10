@@ -12,7 +12,7 @@
 
 ## Scope Check
 
-This plan implements only Milestone 1 from `docs/superpowers/specs/2026-05-05-opendb-design.md`.
+This plan implements only Milestone 1 from `docs/specs/2026-05-05-opendb-design.md`.
 
 It does not implement multi-range routing, range split/merge, cross-range transactions, columnar projections, GIS, Supabase-like platform APIs, object archival, or deep PostgreSQL dialect compatibility. It creates interfaces that do not block those later phases.
 
@@ -581,7 +581,7 @@ Expected: PASS.
 Run:
 
 ```bash
-git add crates Cargo.toml docs/superpowers/plans/2026-05-05-opendb-milestone-1.md
+git add crates Cargo.toml plan/2026-05-05-opendb-milestone-1.md
 git commit -m "chore: add rust crate skeletons"
 ```
 
