@@ -1,7 +1,7 @@
 # OpenDB Milestone 2 Sprint 13 Design — UPDATE
 
 Status: active (2026-05-14). Triaged from
-`docs/superpowers/audits/2026-05-14-sentropic-substitution-gap.md`
+`docs/audits/2026-05-14-sentropic-substitution-gap.md`
 (126 `.update(...)` sites in sentropic, blocks ~25 % of HTTP routes).
 
 ## Goal

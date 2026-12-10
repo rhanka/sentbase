@@ -107,9 +107,9 @@ those numbers translate to roughly:
 ## Tracking
 
 Per-sprint spec + plan files land under
-`docs/superpowers/specs/YYYY-MM-DD-opendb-milestone-2-sprint-N-design.md`
+`docs/specs/YYYY-MM-DD-opendb-milestone-2-sprint-N-design.md`
 and
-`docs/superpowers/plans/YYYY-MM-DD-opendb-milestone-2-sprint-N.md`,
+`plan/YYYY-MM-DD-opendb-milestone-2-sprint-N.md`,
 following the format used since Sprint 1. The first sentropic-parity
 vitest file will live at `tests/parity/sentropic-mini.test.ts` and grow
 across sprints 13-15.

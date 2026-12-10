@@ -92,7 +92,7 @@ types, JOINs simples, INSERT/DELETE de base, pgwire Extended). Les
 - Sprint 20 — Migration full replay + UAT sentropic HTTP end-to-end
   + bench vs PostgreSQL.
 
-Estimation honnête : **8 sprints, ~30-50 jours-homme actifs** à la
+Estimation factuelle : **8 sprints, ~30-50 jours-homme actifs** à la
 cadence du drumbeat précédent. Le checkpoint utilisateur Sprint 18
 (POC read-only sentropic sur HTTP réel) est l'étape qui mérite une
 validation interactive avant Sprint 19.
