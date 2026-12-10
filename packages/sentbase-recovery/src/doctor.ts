@@ -1,3 +1,4 @@
+import type { BinaryMode, RefusedBinary } from "./binding.js";
 import type { VerifyLevel } from "./verify.js";
 
 /**
@@ -16,10 +17,40 @@ export interface DoctorReport {
   exitCode: 0 | 2 | 3;
 }
 
+/** One binary the runner executed or refused: the resolved path and the digest it was checked against. */
+export interface DoctorBinding {
+  name: string;
+  path: string;
+  sha256: string;
+  bytes: number;
+  /** The pin the digest was compared with, so the report shows both. */
+  pin: string;
+}
+
 export interface DoctorInput {
   nodeVersion: string;
   hasZstd: boolean;
   binaries: Record<string, boolean>;
+  /** The binding mode this run decided: `image` (pins from the baked manifest) or `lab` (explicit, weaker). */
+  mode: BinaryMode;
+  /**
+   * True when the bindings enforce the immutability preconditions, which only image mode does. The report says
+   * which guarantee the operator actually has, instead of implying the stronger one in both modes.
+   */
+  immutability: boolean;
+  /**
+   * What the execution binding proved about each binary the runner spawns (branch
+   * `feat/recovery-binary-binding`): the configured path was hashed and matched the pin. A binary listed here
+   * needs no `binaries` entry: its presence is decided by the hash, not by `PATH`.
+   */
+  bindings?: DoctorBinding[];
+  /**
+   * A binary whose bytes were not the pinned ones (branch `feat/recovery-runner-image`): reported as a level-3
+   * finding rather than thrown, so the report shows the refusal beside the checks that passed.
+   */
+  refused?: RefusedBinary[];
+  /** Why the register could not be read, when it could not: the operator then relies on the config pins. */
+  registerError?: string | null;
   /** `id -u` inside the database container. */
   execUid: number;
   /** `id -u postgres` inside the container: Alpine 70, Debian 999, CloudNativePG 26. */
@@ -52,6 +83,16 @@ function atLeast(actual: string, minimum: string): boolean {
 export function doctor(input: DoctorInput): DoctorReport {
   const findings: DoctorFinding[] = [];
 
+  // The mode first: every binding finding below is read under one contract or the other, so the operator must
+  // see which one this run is in before reading any of them.
+  findings.push({
+    check: "binary-mode",
+    level: 0,
+    detail: input.immutability
+      ? `mode ${input.mode}: pins come from the baked manifest, and each binary is hashed on root-owned storage on a read-only mount before every spawn`
+      : `mode ${input.mode}: pins come from the config and the register, and each binary is hashed before every spawn; the immutability guarantee does not hold in this mode`,
+  });
+
   if (!atLeast(input.nodeVersion, MIN_NODE)) {
     findings.push({
       check: "node",
@@ -63,11 +104,37 @@ export function doctor(input: DoctorInput): DoctorReport {
     findings.push({ check: "zstd", level: 3, detail: "node:zlib has no zstd; there is no gzip fallback" });
   }
 
+  const bound = new Set((input.bindings ?? []).map((binding) => binding.name));
   const missing = Object.entries(input.binaries)
-    .filter(([, present]) => !present)
+    .filter(([name, present]) => !present && !bound.has(name))
     .map(([name]) => name);
   if (missing.length) {
     findings.push({ check: "binaries", level: 3, detail: `missing on PATH: ${missing.join(", ")}` });
+  }
+
+  // A binding is a level-0 finding with both digests: the operator sees which bytes this runner will run.
+  for (const binding of input.bindings ?? []) {
+    findings.push({
+      check: "binary-binding",
+      level: 0,
+      detail: `${binding.name} ${binding.path} sha256:${binding.sha256} (${binding.bytes} bytes) matches the pin sha256:${binding.pin}`,
+    });
+  }
+  // A binary the runner refuses is a level-3 finding: a tampered file with both digests, or, when there is no
+  // pin to compare against, the resolver's own refusal — which already names the binary and the reason.
+  for (const refusal of input.refused ?? []) {
+    const detail =
+      refusal.kind === "pin-missing"
+        ? refusal.message
+        : `${refusal.name} refused at ${refusal.paths.join(" and ")}: ${refusal.actual === null ? "the file could not be read" : `digest sha256:${refusal.actual}`} does not match the pin sha256:${refusal.pin}`;
+    findings.push({ check: "binary-binding", level: 3, detail });
+  }
+  if (input.registerError) {
+    findings.push({
+      check: "binary-register",
+      level: 2,
+      detail: `the admission register could not be read, so only the config pins apply: ${input.registerError}`,
+    });
   }
 
   const postgresUid = input.postgresUid === undefined || input.postgresUid === null ? 70 : input.postgresUid;

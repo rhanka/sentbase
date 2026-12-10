@@ -8,6 +8,7 @@ import { checkReceipt, rtoMinutes } from "../src/receipt.js";
 import { parseTargetConfig } from "../src/restore.js";
 import { runRestore } from "../src/restore-live.js";
 import { S3Client } from "../src/s3.js";
+import { stubBinding, stubPath } from "./support/stub-binding.js";
 import { encrypt, generateKeyPair, kidOf } from "../src/sbenc.js";
 import { ExecTransport } from "../src/transport.js";
 import type { BaseBackupRecord } from "../src/verify.js";
@@ -228,7 +229,7 @@ function makeTargetHarness(
   let s3Calls: { env: NodeJS.ProcessEnv; sub: string }[] = [];
 
   const execFile: ExecFileImpl = async (file, args, options = {}) => {
-    if (file === "s5cmd") {
+    if (file === stubPath) {
       const sub = args.includes("--json") ? args[args.indexOf("--json") + 1]! : args[2]!;
       s3Calls.push({ env: options.env ?? {}, sub });
       const url = args[args.length - 1]!;
@@ -451,7 +452,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -508,7 +509,7 @@ describe("live restore end-to-end", () => {
         allowEarlier: false,
         privateKeys: suppliedKeys,
         targetTransport,
-        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
         pollIntervalMs: 1,
       });
       expect(res.exitCode).toBe(3);
@@ -551,7 +552,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -592,7 +593,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -635,7 +636,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       replayTimeoutMs: 5_000,
       synthetic: true,
@@ -680,7 +681,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       replayTimeoutMs: 5_000,
       synthetic: true,
@@ -722,7 +723,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: true,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -770,7 +771,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: true,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -816,7 +817,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       walWindowSlackMs: 0,
       synthetic: true,
@@ -880,7 +881,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });
@@ -929,7 +930,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       walWindowSlackMs: 0,
       synthetic: true,
@@ -975,7 +976,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       replayTimeoutMs: 5_000,
       synthetic: true,
@@ -1020,7 +1021,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       replayTimeoutMs: 5_000,
       synthetic: true,
@@ -1062,7 +1063,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       replayTimeoutMs: 5_000,
       synthetic: true,
@@ -1103,7 +1104,7 @@ describe("live restore end-to-end", () => {
       allowEarlier: false,
       privateKeys: [keys.privateKey],
       targetTransport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       pollIntervalMs: 1,
       synthetic: true,
     });

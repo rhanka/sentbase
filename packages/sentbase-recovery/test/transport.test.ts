@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { bindingFor, type BinaryBinding } from "../src/binding.js";
 import {
   commandArgv,
   ExecTransport,
@@ -6,6 +11,19 @@ import {
   type ExecFileImpl,
   type ExecFileImplBytes,
 } from "../src/transport.js";
+
+/**
+ * A real `kubectl`-shaped file, pinned to its own digest: a `kubectl` transport spawns only a binding, so
+ * these tests must hand it one. The file is created once per process, before the suites build transports.
+ */
+let kubectlBindingForTests: BinaryBinding;
+beforeAll(() => {
+  const dir = mkdtempSync(join(tmpdir(), "sentbase-transport-"));
+  const path = join(dir, "kubectl");
+  writeFileSync(path, Buffer.from("#!/bin/sh\nexit 0\n", "utf8"), { mode: 0o755 });
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  kubectlBindingForTests = bindingFor({ name: "kubectl", path, sha256, platform: "linux/amd64", mode: "lab" });
+});
 
 type Call = { file: string; args: string[]; input?: string };
 
@@ -66,9 +84,10 @@ describe("ExecTransport argv rendering", () => {
         ...base,
       },
       privilegePrefix: ["su-exec", "postgres"],
+      binding: kubectlBindingForTests,
     });
     await transport.run(["pg_verifybackup", "-n", "/var/lib/postgresql/data/pgdata/staging"]);
-    expect(calls[0]!.file).toBe("kubectl");
+    expect(calls[0]!.file).toBe(await kubectlBindingForTests.file());
     expect(calls[0]!.args).toEqual([
       "exec",
       "-i",
@@ -235,7 +254,7 @@ describe("privilege prefix wiring", () => {
 
   it("refuses to run a kubectl exec before the container user is probed", async () => {
     const { calls, execFile } = recorder();
-    const transport = new ExecTransport({ execFile, source: kubectl });
+    const transport = new ExecTransport({ execFile, source: kubectl, binding: kubectlBindingForTests });
     expect(transport.probed).toBe(false);
     await expect(transport.run(["id", "-u"])).rejects.toThrow(/no privilege decision yet/);
     expect(calls).toHaveLength(0);
@@ -251,14 +270,23 @@ describe("privilege prefix wiring", () => {
 
   it("runs a kubectl exec under the helper once probed", async () => {
     const { calls, execFile } = recorder();
-    const transport = new ExecTransport({ execFile, source: kubectl });
+    const transport = new ExecTransport({ execFile, source: kubectl, binding: kubectlBindingForTests });
     transport.setPrivilegePrefix({ uid: 0, postgresUid: 999, available: ["gosu"] });
     await transport.run(["id", "-u"]);
     expect(calls[0]!.args.slice(8)).toEqual(["gosu", "postgres", "id", "-u"]);
   });
 
+  it("refuses to exist without a binding on a transport that spawns kubectl", () => {
+    // No transport, so no argv can ever reach `PATH`: the refusal is at construction, before any child.
+    expect(() => new ExecTransport({ execFile: recorder().execFile, source: kubectl })).toThrow(
+      /refusing a kubectl transport without a binary binding/,
+    );
+    // The docker runtime is the lab baseline, not an admitted binary: it still needs no binding.
+    expect(() => new ExecTransport({ execFile: recorder().execFile, source: docker })).not.toThrow();
+  });
+
   it("refuses an unprivileged uid that is not postgres", () => {
-    const transport = new ExecTransport({ execFile: recorder().execFile, source: kubectl });
+    const transport = new ExecTransport({ execFile: recorder().execFile, source: kubectl, binding: kubectlBindingForTests });
     expect(() => transport.setPrivilegePrefix({ uid: 1000, postgresUid: 999, available: ["gosu"] })).toThrow(
       /refusing to run database commands/,
     );
@@ -388,12 +416,13 @@ describe("ExecTransport cat", () => {
       execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
       execFileBytes,
       source: kube,
+      binding: kubectlBindingForTests,
     });
     await expect(transport.cat("000000010000000000000001", 1024)).rejects.toThrow(/no privilege decision yet/);
     transport.setPrivilegePrefix({ uid: 0, postgresUid: 999, available: ["su-exec"] });
     const bytes = await transport.cat("000000010000000000000001", 1024);
     expect(bytes).toEqual(Buffer.from([0xde, 0xad]));
-    expect(calls[0]!.file).toBe("kubectl");
+    expect(calls[0]!.file).toBe(await kubectlBindingForTests.file());
     expect(calls[0]!.args).toEqual([
       "exec",
       "-i",

@@ -35,7 +35,7 @@ export async function acquireAdvisoryLock(
   if (!VALID_LOCK_KEY.test(lockKey)) {
     throw new AdvisoryLockError(`invalid advisory lock key ${lockKey}`, 1);
   }
-  const proc = transport.spawn(commandArgv.psqlSession(role));
+  const proc = await transport.spawn(commandArgv.psqlSession(role));
   let isAlive = true;
   const stderrChunks: Buffer[] = [];
   proc.stderr.on("data", (chunk: Buffer) => stderrChunks.push(Buffer.from(chunk)));

@@ -1,4 +1,5 @@
 import type { SourceConfig } from "./config.js";
+import type { BinaryBinding } from "./binding.js";
 import { isValidPostgresOptionsString, POSTGRES_OPTION_RE } from "./restore.js";
 
 export type { ExecFileImpl, ExecFileImplBytes, ExecResult, SpawnImpl, SpawnedProcess } from "./exec.js";
@@ -34,6 +35,11 @@ export class ExecTransport {
   /** Streaming channel for `pg_basebackup`, `tar -xf -`, long-lived `psql` lock sessions, and file writes. */
   private readonly spawnImpl: SpawnImpl;
   private readonly source: SourceConfig;
+  /**
+   * The binding of the container client (`kubectl`), when the caller configured one. It is the only source of
+   * that executable; the docker transport keeps the container runtime from `PATH`.
+   */
+  private readonly binding: BinaryBinding | null;
   /** null means "not probed yet": a kubectl exec must be probed once, a docker exec already drops. */
   private prefix: string[] | null;
   readonly defaultTimeoutMs: number;
@@ -45,6 +51,8 @@ export class ExecTransport {
     spawn?: SpawnImpl;
     source: SourceConfig;
     privilegePrefix?: string[];
+    /** `kubectl`'s binding; required for every transport but `docker`, whose runtime is the lab baseline. */
+    binding?: BinaryBinding | null;
     /** Short default deadline for probes and control queries (default: 30 s). */
     defaultTimeoutMs?: number;
     /** Longer budget for WAL/backup transfers (default: 15 min). */
@@ -54,6 +62,12 @@ export class ExecTransport {
     this.execFileBytes = options.execFileBytes ?? (options.execFile as unknown as ExecFileImplBytes);
     this.spawnImpl = options.spawn ?? defaultSpawn;
     this.source = options.source;
+    this.binding = options.binding ?? null;
+    if (options.source.transport !== "docker" && this.binding === null) {
+      throw new Error(
+        `refusing a ${options.source.transport} transport without a binary binding: the runner will not spawn a client it cannot hash`,
+      );
+    }
     this.prefix =
       options.privilegePrefix ?? (options.source.transport === "docker" ? [] : null);
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
@@ -109,6 +123,18 @@ export class ExecTransport {
     return (index === 2 || index === 3 || index === 4) && argv.length === 5;
   }
 
+  /**
+   * The executable that carries the database-side commands: the pinned file, hashed before the spawn.
+   *
+   * A `docker` transport may run without one — the container runtime is the lab baseline, not an admitted
+   * binary. Any other transport spawns `kubectl`, so a transport without its binding refuses to exist rather
+   * than fall back to the name on `PATH`: the constructor is where that refusal belongs, before any child.
+   */
+  private async executable(): Promise<string> {
+    if (this.binding !== null) return this.binding.file();
+    return "docker";
+  }
+
   /** Run one argv inside the database container; never builds a shell string. */
   async run(argv: readonly string[], options: { input?: string; timeoutMs?: number } = {}): Promise<ExecResult> {
     if (argv.length === 0) throw new Error("empty argv");
@@ -120,13 +146,14 @@ export class ExecTransport {
     const inner = [...this.prefix, ...argv];
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     if (source.transport === "docker") {
-      return this.execFile("docker", ["exec", "-i", "-u", "postgres", "--", source.container, ...inner], {
-        input: options.input,
-        timeoutMs,
-      });
+      return this.execFile(
+        await this.executable(),
+        ["exec", "-i", "-u", "postgres", "--", source.container, ...inner],
+        { input: options.input, timeoutMs },
+      );
     }
     return this.execFile(
-      "kubectl",
+      await this.executable(),
       [
         "exec",
         "-i",
@@ -168,7 +195,7 @@ export class ExecTransport {
     if (this.prefix === null) {
       throw new Error("transport has no privilege decision yet: probe the container user first");
     }
-    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const binary = await this.executable();
     const inside = this.reserve([...this.prefix, "cat", `${this.source.spool}/${name}`]);
     const result = await this.execFileBytes(binary, inside, {
       maxBuffer: cap,
@@ -197,7 +224,7 @@ export class ExecTransport {
       throw new Error("transport has no privilege decision yet: probe the container user first");
     }
     const name = `${timeline.toString(16).toUpperCase().padStart(8, "0")}.history`;
-    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const binary = await this.executable();
     const inside = this.reserve([...this.prefix, "cat", `${this.source.pgdata}/pg_wal/${name}`]);
     const result = await this.execFileBytes(binary, inside, {
       maxBuffer: cap,
@@ -213,13 +240,13 @@ export class ExecTransport {
   }
 
   /** Spawn a streaming child process inside the database container with an explicit validated argv. */
-  spawn(argv: readonly string[]): SpawnedProcess {
+  async spawn(argv: readonly string[]): Promise<SpawnedProcess> {
     if (argv.length === 0) throw new Error("empty argv");
     if (this.prefix === null) {
       throw new Error("transport has no privilege decision yet: probe the container user first");
     }
     for (let index = 0; index < argv.length; index++) this.assertArgument(argv, index);
-    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const binary = await this.executable();
     const inside = this.reserve([...this.prefix, ...argv]);
     return this.spawnImpl(binary, inside);
   }
@@ -228,11 +255,10 @@ export class ExecTransport {
     if (this.prefix === null) {
       throw new Error("transport has no privilege decision yet: probe the container user first");
     }
-    const binary = this.source.transport === "docker" ? "docker" : "kubectl";
+    const binary = await this.executable();
     // Constant POSIX sh redirection script: the destination path is passed strictly as $1 after validation.
     const inside = this.reserve([...this.prefix, "sh", "-c", 'cat > "$1"', "sh", targetPath]);
-    const proc = this.spawnImpl(binary, inside);
-    const errChunks: Buffer[] = [];
+    const proc = this.spawnImpl(binary, inside);    const errChunks: Buffer[] = [];
     proc.stderr.on("data", (chunk: Buffer) => errChunks.push(Buffer.from(chunk)));
     proc.stdout.resume();
     await new Promise<void>((resolve, reject) => {

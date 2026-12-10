@@ -46,6 +46,7 @@ const config: RecoveryConfig = {
   schedule: { pollSeconds: 30, heartbeatSeconds: 60, baseBackup: "daily" },
   retention: { baseBackups: 7 },
   checks: [],
+  binaries: {},
 };
 
 describe("postgresql settings", () => {

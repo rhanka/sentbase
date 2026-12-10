@@ -1,12 +1,14 @@
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { runArchive } from "../src/archive-run.js";
+import { BinaryBindingError, type BinaryBinding } from "../src/binding.js";
 import { parseConfig, type RecoveryConfig } from "../src/config.js";
 import type { ExecFileImpl, ExecFileImplBytes, SpawnImpl, SpawnedProcess } from "../src/exec.js";
 import { planReplicate } from "../src/replicate.js";
 import { S3Client } from "../src/s3.js";
 import { generateKeyPair } from "../src/sbenc.js";
 import { ExecTransport } from "../src/transport.js";
+import { stubBinding, stubPath, stubSha256 } from "./support/stub-binding.js";
 
 const SEG_SIZE = 1024 * 1024; // 1 MiB for fast unit tests (power of two)
 
@@ -109,7 +111,7 @@ function makeHarness(opts: HarnessOptions = {}) {
   const systemId = opts.systemId ?? "7411";
 
   const execFile: ExecFileImpl = async (file, args, options = {}) => {
-    if (file === "s5cmd") {
+    if (file === stubPath) {
       const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[2];
       const url = args[args.length - 1]!;
       const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
@@ -247,7 +249,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       now: () => Date.parse("2026-12-07T12:00:00Z"),
     });
 
@@ -287,7 +289,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(1);
     expect(res.error).toMatch(/advisory lock/i);
@@ -301,7 +303,7 @@ describe("live archive once / archive run", () => {
       h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x66));
       let puts = 0;
       const countingExecFile: ExecFileImpl = async (file, args, options = {}) => {
-        if (file === "s5cmd" && args.includes("pipe")) puts += 1;
+        if (file === stubPath && args.includes("pipe")) puts += 1;
         return h.execFile(file, args, options);
       };
       const transport = new ExecTransport({
@@ -315,7 +317,7 @@ describe("live archive once / archive run", () => {
         once: true,
         transport,
         makeS3: (target, role, prefix) =>
-          new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile }),
+          new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile, binding: stubBinding() }),
       });
       expect(res.exitCode).toBe(3);
       expect(res.error).toMatch(/public key/i);
@@ -345,7 +347,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(3);
     expect(h.spool.has("000000020000000000000001")).toBe(true);
@@ -371,7 +373,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(1);
     expect(h.spool.has("000000010000000000000001")).toBe(true);
@@ -397,7 +399,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       now: () => Date.parse("2026-12-07T12:00:00Z"),
     });
     expect(res.exitCode).toBe(0);
@@ -420,7 +422,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(1);
     expect(res.error).toMatch(/bytes/i);
@@ -457,7 +459,7 @@ describe("live archive once / archive run", () => {
       once: true,
       transport,
       makeS3: (target, role, prefix) =>
-        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(1);
     expect(res.error).toMatch(/source container lost.*128/i);
@@ -478,7 +480,7 @@ describe("live archive once / archive run", () => {
       config,
       once: true,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(1);
     expect(res.error).toMatch(/advisory lock session/i);
@@ -499,5 +501,85 @@ describe("live archive once / archive run", () => {
     expect(plan.conflicts).toEqual([]);
     expect(plan.copies).toContain("acme/prod/v1/status/archiver.json");
     expect(plan.copies).toContain("acme/prod/v1/wal/00000001/000000010000000000000001.zst.sbenc");
+  });
+});
+
+/**
+ * Group D (BRANCH.md lot 10): an integrity refusal is terminal. The bytes on disk are not the pinned ones, so
+ * every later spawn would execute them again — the run stops at once instead of degrading a target, retrying,
+ * or continuing with the next spool file.
+ */
+describe("integrity refusal is terminal", () => {
+  /** A binding over the stub that starts refusing once `failAfter` successful checks have happened. */
+  function driftingBinding(failAfter: number, counter: { calls: number; refused: number }): BinaryBinding {
+    const real = stubBinding();
+    return {
+      ...real,
+      get name() {
+        return real.name;
+      },
+      get pin() {
+        return real.pin;
+      },
+      get platform() {
+        return real.platform;
+      },
+      get mode() {
+        return real.mode;
+      },
+      get configuredPath() {
+        return real.configuredPath;
+      },
+      candidates: () => real.candidates(),
+      bound: () => real.bound(),
+      async file() {
+        counter.calls += 1;
+        if (counter.calls > failAfter) {
+          counter.refused += 1;
+          throw new BinaryBindingError(
+            `binary s5cmd at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+            "integrity",
+          );
+        }
+        return real.file();
+      },
+    };
+  }
+
+  it("stops the archive on the first integrity failure, without a retry or a second spawn", async () => {
+    const config = makeConfig();
+    const h = makeHarness();
+    // Three spool files: a run that kept going would attempt all three.
+    h.spool.set("000000010000000000000001", Buffer.alloc(SEG_SIZE, 0x11));
+    h.spool.set("000000010000000000000002", Buffer.alloc(SEG_SIZE, 0x22));
+    h.spool.set("000000010000000000000003", Buffer.alloc(SEG_SIZE, 0x33));
+    const transport = new ExecTransport({
+      execFile: h.execFile,
+      execFileBytes: h.execFileBytes,
+      spawn: h.spawn,
+      source: config.source,
+    });
+    const counter = { calls: 0, refused: 0 };
+    const binding = driftingBinding(1, counter);
+    const res = await runArchive({
+      config,
+      once: false,
+      maxLoops: 5,
+      transport,
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding }),
+      now: () => Date.parse("2026-12-07T12:00:00Z"),
+    });
+    // Terminal: exit 3 (refused), not 1 (a target failure), and the message names the binary, not the bucket.
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/s5cmd/);
+    expect(res.error).toMatch(/does not match the pin/);
+    expect(res.error).not.toMatch(/target .*: /);
+    // The refusals all come from the one failed head; no later loop or spool file re-attempted the binary.
+    expect(counter.refused).toBeGreaterThan(0);
+    // Nothing was archived or removed, and no loop beyond the failing one ran.
+    expect(res.archived).toEqual([]);
+    expect(h.removed).toEqual([]);
+    const b = h.buckets["acme-offsite"]!;
+    expect([...b.keys()].some((k) => k.includes("/wal/"))).toBe(false);
   });
 });

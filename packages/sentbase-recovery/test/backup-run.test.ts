@@ -1,5 +1,6 @@
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { BinaryBindingError, type BinaryBinding } from "../src/binding.js";
 import { parseRecord } from "../src/backup.js";
 import { runBackup } from "../src/backup-run.js";
 import { parseConfig, type RecoveryConfig } from "../src/config.js";
@@ -9,6 +10,7 @@ import { S3Client } from "../src/s3.js";
 import { generateKeyPair, kidOf } from "../src/sbenc.js";
 import { TAR_BLOCK } from "../src/tar.js";
 import { ExecTransport } from "../src/transport.js";
+import { stubBinding, stubPath, stubSha256 } from "./support/stub-binding.js";
 
 function makeTar(entries: { name: string; body: Buffer }[]): Buffer {
   const chunks: Buffer[] = [];
@@ -106,7 +108,7 @@ function makeHarness(opts: {
 
   let clockCalls = 0;
   const execFile: ExecFileImpl = async (file, args, options = {}) => {
-    if (file === "s5cmd") {
+    if (file === stubPath) {
       const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[2];
       const url = args[args.length - 1]!;
       const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
@@ -226,7 +228,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       partBytes: 2048,
       now: () => Date.parse("2026-12-07T10:00:00Z"),
       walWaitTimeoutMs: 2000,
@@ -249,6 +251,7 @@ describe("live backup run", () => {
       prefix: "acme/prod/v1/",
       env: ENV,
       execFile: h.execFile,
+      binding: stubBinding(),
     });
     const loaded = await loadBase({
       source: reader,
@@ -272,7 +275,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
     });
     expect(res.exitCode).toBe(3);
     expect([...h.bucket.keys()].some((k) => k.includes("/base/"))).toBe(false);
@@ -289,7 +292,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       walWaitTimeoutMs: 50,
       walWaitPollMs: 10,
     });
@@ -307,14 +310,14 @@ describe("live backup run", () => {
       const h = makeHarness({ tarBytes });
       let puts = 0;
       const countingExecFile: ExecFileImpl = async (file, args, options = {}) => {
-        if (file === "s5cmd" && args.includes("pipe")) puts += 1;
+        if (file === stubPath && args.includes("pipe")) puts += 1;
         return h.execFile(file, args, options);
       };
       const transport = new ExecTransport({ execFile: countingExecFile, spawn: h.spawn, source: config.source });
       const res = await runBackup({
         config,
         transport,
-        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile }),
+        makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: countingExecFile, binding: stubBinding() }),
       });
       expect(res.exitCode).toBe(3);
       expect(res.error).toMatch(/public key/i);
@@ -331,7 +334,7 @@ describe("live backup run", () => {
     });
     // Every id candidate collides: the guard must regenerate and then refuse, before pg_basebackup runs.
     const collidingExecFile: ExecFileImpl = async (file, args, options = {}) => {
-      if (file === "s5cmd") {
+      if (file === stubPath) {
         const url = args[args.length - 1]!;
         if (typeof url === "string" && /\/base\/[^/]+\/\*$/.test(url)) {
           return {
@@ -347,7 +350,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: collidingExecFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: collidingExecFile, binding: stubBinding() }),
       walWaitTimeoutMs: 50,
       walWaitPollMs: 10,
     });
@@ -371,7 +374,7 @@ describe("live backup run", () => {
     h.bucket.set(partKey, { body: stale, lastModified: "2026-12-07T09:00:00Z" });
     // The prefix guard is blind to the stale part (race simulation); the per-part head check must stop.
     const guardedExecFile: ExecFileImpl = async (file, args, options = {}) => {
-      if (file === "s5cmd") {
+      if (file === stubPath) {
         const url = args[args.length - 1]!;
         if (typeof url === "string" && url.endsWith(`/base/${id}/*`)) {
           return { stdout: "", stderr: "ERROR no object found", code: 1 };
@@ -383,7 +386,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: guardedExecFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: guardedExecFile, binding: stubBinding() }),
       partBytes: 2048,
       backupId: id,
       now: () => Date.parse("2026-12-07T10:00:00Z"),
@@ -419,7 +422,7 @@ describe("live backup run", () => {
     const res = await runBackup({
       config,
       transport,
-      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile }),
+      makeS3: (target, role, prefix) => new S3Client({ target, role, prefix, env: ENV, execFile: h.execFile, binding: stubBinding() }),
       walWaitTimeoutMs: 50,
       walWaitPollMs: 10,
     });
@@ -435,7 +438,7 @@ describe("live backup run", () => {
     const tarBytes = makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]);
     const h = makeHarness({ tarBytes });
     const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
-      if (file === "s5cmd") {
+      if (file === stubPath) {
         const url = args[args.length - 1]!;
         if (typeof url === "string" && /\/base\//.test(url)) {
           return { stdout: "", stderr: "ERROR connection refused", code: 1 };
@@ -448,7 +451,7 @@ describe("live backup run", () => {
       config,
       transport,
       makeS3: (target, role, prefix) =>
-        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile, binding: stubBinding() }),
       walWaitTimeoutMs: 50,
       walWaitPollMs: 10,
     });
@@ -470,7 +473,7 @@ describe("live backup run", () => {
       walSegments: ["000000010000000000000002", "000000010000000000000003"],
     });
     const failingExecFile: ExecFileImpl = async (file, args, options = {}) => {
-      if (file === "s5cmd") {
+      if (file === stubPath) {
         const url = args[args.length - 1]!;
         if (typeof url === "string" && /\/wal\//.test(url)) {
           return { stdout: "", stderr: "ERROR connection refused", code: 1 };
@@ -483,7 +486,7 @@ describe("live backup run", () => {
       config,
       transport,
       makeS3: (target, role, prefix) =>
-        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile }),
+        new S3Client({ target, role, prefix, env: ENV, execFile: failingExecFile, binding: stubBinding() }),
       partBytes: 2048,
       walWaitTimeoutMs: 2000,
       walWaitPollMs: 10,
@@ -492,5 +495,103 @@ describe("live backup run", () => {
     expect(res.record).toBeNull();
     expect(res.error).toMatch(/\/wal\//i);
     expect([...h.bucket.keys()].some((k) => k.endsWith("backup.json.sbenc"))).toBe(false);
+  });
+});
+
+/**
+ * Group D (BRANCH.md lot 10): an integrity refusal ends the backup run. On an optional target it must not be
+ * folded into `degradedTargets` — the next part would spawn the same refused bytes — and the result reports 3
+ * with the binding's own message, never a reformatted source-loss detail.
+ */
+describe("integrity refusal is terminal", () => {
+  const manifestJson = JSON.stringify({
+    "PostgreSQL-Backup-Manifest-Version": 1,
+    "WAL-Ranges": [{ Timeline: 1, "Start-LSN": "0/2000028", "End-LSN": "0/3000100" }],
+  });
+
+  /** A binding over the stub that refuses once `allow` successful checks have happened. */
+  function driftingBinding(allow: number, counter: { calls: number }): BinaryBinding {
+    const real = stubBinding();
+    return {
+      ...real,
+      get name() {
+        return real.name;
+      },
+      get pin() {
+        return real.pin;
+      },
+      get platform() {
+        return real.platform;
+      },
+      get mode() {
+        return real.mode;
+      },
+      get configuredPath() {
+        return real.configuredPath;
+      },
+      candidates: () => real.candidates(),
+      bound: () => real.bound(),
+      async file() {
+        counter.calls += 1;
+        if (counter.calls > allow) {
+          throw new BinaryBindingError(
+            `binary s5cmd at ${stubPath} refused: digest sha256:${"0".repeat(64)} does not match the pinned sha256:${stubSha256}`,
+            "integrity",
+          );
+        }
+        return real.file();
+      },
+    };
+  }
+
+  it("does not degrade an optional target: the run ends with exit 3 and the binding's message", async () => {
+    const keys = generateKeyPair();
+    const valid = makeConfig(keys.publicKey);
+    // A second, optional target: the path that used to swallow any error into `degradedTargets`.
+    const config: RecoveryConfig = {
+      ...valid,
+      targets: [
+        valid.targets[0]!,
+        {
+          name: "optional",
+          bucket: "acme-optional",
+          endpoint: "https://s3-optional.example.invalid",
+          region: "eu-west-1",
+          failureDomain: "eu-central",
+          required: false,
+          credentialsEnv: {
+            writer: { accessKey: "W_KEY", secretKey: "W_SECRET" },
+            reader: { accessKey: "R_KEY", secretKey: "R_SECRET" },
+            pruner: { accessKey: "P_KEY", secretKey: "P_SECRET" },
+          },
+        },
+      ],
+    };
+    const h = makeHarness({ tarBytes: makeTar([{ name: "backup_manifest", body: Buffer.from(manifestJson) }]) });
+    const transport = new ExecTransport({ execFile: h.execFile, spawn: h.spawn, source: config.source });
+    // Only the optional target is refused: the required one binds, so the run reaches the optional upload
+    // path — the branch that used to fold any error into `degradedTargets` and carry on.
+    const counter = { calls: 0 };
+    const res = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) =>
+        new S3Client({
+          target,
+          role,
+          prefix,
+          env: ENV,
+          execFile: h.execFile,
+          binding: target.name === "optional" ? driftingBinding(0, counter) : stubBinding(),
+        }),
+      walWaitTimeoutMs: 50,
+      walWaitPollMs: 10,
+    });
+    process.stderr.write(`PROBE ${JSON.stringify({ exit: res.exitCode, err: res.error, degraded: res.degradedTargets })}\n`);
+    expect(res.exitCode).toBe(3);
+    expect(res.error).toMatch(/s5cmd/);
+    expect(res.error).toMatch(/does not match the pin/);
+    // Not degraded: the refusal is the run's own outcome, not a per-target warning to carry on past.
+    expect(res.degradedTargets).toEqual([]);
   });
 });

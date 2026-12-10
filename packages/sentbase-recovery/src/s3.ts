@@ -1,5 +1,6 @@
 import type { CredentialRole, TargetConfig } from "./config.js";
 import { credentialsFor } from "./config.js";
+import type { BinaryBinding } from "./binding.js";
 import type { ExecFileImpl, ExecResult } from "./exec.js";
 
 /**
@@ -56,7 +57,8 @@ export class S3Client {
   private readonly role: CredentialRole;
   private readonly env: NodeJS.ProcessEnv;
   private readonly execFile: S5Exec;
-  private readonly binary: string;
+  /** The only source of the executable: the pinned bytes, never the name on `PATH`. */
+  private readonly binding: BinaryBinding;
   readonly prefix: string;
   readonly timeoutMs: number;
 
@@ -66,20 +68,21 @@ export class S3Client {
     env: NodeJS.ProcessEnv;
     execFile: S5Exec;
     prefix: string;
-    binary?: string;
+    /** Required: a client that cannot name the bytes it will spawn does not exist. */
+    binding: BinaryBinding;
     timeoutMs?: number;
   }) {
     this.target = options.target;
     this.role = options.role;
     this.env = options.env;
     this.execFile = options.execFile;
+    this.binding = options.binding;
     if (typeof options.prefix !== "string" || options.prefix.length === 0 || !options.prefix.endsWith("/")) {
       throw new Error("S3Client requires a non-empty tenant prefix ending with /");
     }
     assertInsideBucket(options.prefix);
     if (/[*?[\]]/.test(options.prefix)) throw new Error("client prefix must not contain glob characters");
     this.prefix = options.prefix;
-    this.binary = options.binary ?? "s5cmd";
     this.timeoutMs = options.timeoutMs ?? 15 * 60_000;
   }
 
@@ -121,8 +124,10 @@ export class S3Client {
   }
 
   private async run(args: string[], input?: string): Promise<ExecResult> {
+    // The binding decides the bytes: its `file()` re-checks the pin before every spawn and refuses on drift.
+    const file = await this.binding.file();
     return this.execFile(
-      this.binary,
+      file,
       ["--endpoint-url", this.target.endpoint, ...args],
       { input, env: this.childEnv(), timeoutMs: this.timeoutMs },
     );

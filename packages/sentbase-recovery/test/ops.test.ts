@@ -33,6 +33,8 @@ function doctorInput(overrides: Partial<DoctorInput> = {}): DoctorInput {
     nodeVersion: "22.15.0",
     hasZstd: true,
     binaries: { s5cmd: true, kubectl: true, pgBasebackup: true },
+    mode: "image",
+    immutability: true,
     execUid: 0,
     privilegeHelpers: ["su-exec", "gosu"],
     walSegmentSize: 16 * 1024 ** 2,
@@ -50,6 +52,18 @@ describe("doctor", () => {
     const report = doctor(doctorInput());
     expect(report.findings.filter((f) => f.level !== 0)).toEqual([]);
     expect(report.exitCode).toBe(0);
+  });
+
+  it("reports the binding mode, and says which of the two guarantees applies", () => {
+    const image = doctor(doctorInput({ mode: "image", immutability: true }));
+    expect(image.findings.find((f) => f.check === "binary-mode")?.detail).toMatch(
+      /^mode image: pins come from the baked manifest.*read-only mount before every spawn$/,
+    );
+    const lab = doctor(doctorInput({ mode: "lab", immutability: false }));
+    const finding = lab.findings.find((f) => f.check === "binary-mode");
+    expect(finding?.level).toBe(0);
+    expect(finding?.detail).toMatch(/^mode lab: pins come from the config and the register/);
+    expect(finding?.detail).toMatch(/immutability guarantee does not hold in this mode/);
   });
 
   it("warns as a structured finding when data_checksums is off", () => {

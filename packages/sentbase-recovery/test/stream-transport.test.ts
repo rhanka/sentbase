@@ -1,9 +1,24 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { bindingFor, type BinaryBinding } from "../src/binding.js";
 import { defaultSpawn, type SpawnImpl, type SpawnedProcess } from "../src/exec.js";
 import { acquireAdvisoryLock, AdvisoryLockError } from "../src/lock.js";
 import { commandArgv, ExecTransport } from "../src/transport.js";
+
+/** A real `kubectl`-shaped file, pinned to its own digest: a kubectl transport spawns only a binding. */
+let kubectl: BinaryBinding;
+beforeAll(() => {
+  const dir = mkdtempSync(join(tmpdir(), "sentbase-stream-"));
+  const path = join(dir, "kubectl");
+  writeFileSync(path, Buffer.from("#!/bin/sh\nexit 0\n", "utf8"), { mode: 0o755 });
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  kubectl = bindingFor({ name: "kubectl", path, sha256, platform: "linux/amd64", mode: "lab" });
+});
 
 const base = {
   pgdata: "/var/lib/postgresql/data/pgdata",
@@ -63,7 +78,7 @@ describe("ExecTransport streaming channel", () => {
       source: { transport: "docker", container: "pg-primary", ...base },
     });
 
-    const child = transport.spawn(commandArgv.pgBasebackup("sentbase_backup", "20261207T100000Z-abcd"));
+    const child = await transport.spawn(commandArgv.pgBasebackup("sentbase_backup", "20261207T100000Z-abcd"));
     expect(calls).toHaveLength(1);
     expect(calls[0]!.file).toBe("docker");
     expect(calls[0]!.args).toEqual([
@@ -96,7 +111,7 @@ describe("ExecTransport streaming channel", () => {
     expect(Buffer.concat(chunks)).toEqual(Buffer.from([0x01, 0x02, 0x03]));
   });
 
-  it("refuses spawn on kubectl before privilege probe and refuses unsafe args", () => {
+  it("refuses spawn on kubectl before privilege probe and refuses unsafe args", async () => {
     const calls: unknown[] = [];
     const transport = new ExecTransport({
       execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
@@ -111,15 +126,16 @@ describe("ExecTransport streaming channel", () => {
         container: "postgres",
         ...base,
       },
+      binding: kubectl,
     });
-    expect(() => transport.spawn(commandArgv.psqlSession("sentbase_archive"))).toThrow(
+    await expect(transport.spawn(commandArgv.psqlSession("sentbase_archive"))).rejects.toThrow(
       /no privilege decision yet/,
     );
     transport.setPrivilegePrefix({ uid: 0, postgresUid: 70, available: ["gosu"] });
-    expect(() => transport.spawn(["cat", "/etc/shadow"])).toThrow(/outside the declared roots/);
+    await expect(transport.spawn(["cat", "/etc/shadow"])).rejects.toThrow(/outside the declared roots/);
     expect(calls).toHaveLength(0);
 
-    const child = transport.spawn(commandArgv.psqlSession("sentbase_archive"));
+    const child = await transport.spawn(commandArgv.psqlSession("sentbase_archive"));
     expect(calls).toHaveLength(1);
     child.kill();
   });

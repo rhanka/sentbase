@@ -7,6 +7,16 @@ import { heartbeatKey, probeKey, sealObject } from "./archive.js";
 import { runBackup } from "./backup-run.js";
 import { parseRecord } from "./backup.js";
 import {
+  bindOrRefuse,
+  FileBinaryResolver,
+  loadRegistry,
+  parseMode,
+  REGISTRY_FROM_ROOT,
+  type BinaryBinding,
+  type BinaryMode,
+  type RefusedBinary,
+} from "./binding.js";
+import {
   isInside,
   parseConfig,
   PROFILES,
@@ -20,7 +30,7 @@ import {
   kidOf,
   type DeepBaseCrossCheck,
 } from "./deep.js";
-import { doctor, type DoctorFinding } from "./doctor.js";
+import { doctor, type DoctorBinding, type DoctorFinding } from "./doctor.js";
 import {
   defaultExecFile,
   defaultExecFileBytes,
@@ -82,6 +92,17 @@ export interface Sources {
   onLine?: (line: string) => void;
   nodeVersion?: string;
   hasBinary?: (name: string) => boolean;
+  /**
+   * `image` (default) or `lab` (BRANCH.md "Two modes"). The entry point passes the mode its argv and environment
+   * select, so the decision is made once; a test passes it directly.
+   */
+  mode?: BinaryMode;
+  /**
+   * The execution binding of `s5cmd` and the container client (branches `feat/recovery-binary-binding` and
+   * `feat/recovery-runner-image`). An injected resolver wins and is the only source; otherwise the run builds one
+   * from the mode. There is no unbound path: a command that needs a binary refuses when its binding refuses.
+   */
+  resolver?: FileBinaryResolver;
   doctor?: (config: RecoveryConfig) => Promise<CliResult>;
   verify?: (invocation: Invocation, config: RecoveryConfig) => Promise<CliResult>;
   init?: (config: RecoveryConfig) => Promise<CliResult>;
@@ -145,17 +166,96 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   const now = sources.now ?? (() => Date.now());
   const nodeVersion = sources.nodeVersion ?? process.versions.node;
   const hasBinary = sources.hasBinary ?? ((name: string) => binaryOnPath(name, env));
+  // The mode is decided once, when the command set is built: it cannot change between a check and a spawn.
+  const mode = sources.mode ?? parseMode(process.argv.slice(2), env);
 
-  const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string): S3Client =>
-    new S3Client({ target, role, prefix, env, execFile });
+  /**
+   * The binding of one command's binaries, in the mode the process runs in (BRANCH.md "Two modes").
+   *
+   * `image` is the production contract: the resolver reads the manifest the image baked and nothing else, so a
+   * tenant's config, the register at `cwd` and `PATH` cannot re-point a baked binary. `lab` is the explicit mode
+   * whose config pins and register this command still honours, for a checkout that runs the CLI directly.
+   */
+  const resolverFor = (config: RecoveryConfig): FileBinaryResolver => {
+    if (sources.resolver) return sources.resolver;
+    if (mode === "image") return new FileBinaryResolver({ mode: "image" });
+    const loaded = loadRegistry(REGISTRY_FROM_ROOT);
+    return new FileBinaryResolver({
+      mode: "lab",
+      binaries: config.binaries,
+      registry: loaded.registry,
+      registryError: loaded.error ?? undefined,
+    });
+  };
 
-  const makeTransport = (config: RecoveryConfig, privilegePrefix?: string[]): ExecTransport =>
-    new ExecTransport({ execFile, execFileBytes, spawn, source: config.source, privilegePrefix });
+  /**
+   * The binding of a binary a command is about to spawn, checked before anything else runs: a missing pin
+   * refuses at construction, a wrong digest refuses here, so no container probe or child process happens
+   * before the runner knows which bytes it will execute.
+   */
+  const bind = async (resolver: FileBinaryResolver, name: string): Promise<BinaryBinding> => {
+    const binding = resolver.binding(name);
+    await binding.file();
+    return binding;
+  };
+
+  const makeS3 = (target: TargetConfig, role: CredentialRole, prefix: string, binding: BinaryBinding): S3Client =>
+    new S3Client({ target, role, prefix, env, execFile, binding });
+
+  /**
+   * A transport over the container client's binding. `docker` needs none (the runtime is the lab baseline);
+   * every other transport spawns `kubectl`, so a caller without its binding gets no transport at all and
+   * nothing can fall back to `PATH`.
+   */
+  const makeTransport = (
+    config: RecoveryConfig,
+    privilegePrefix?: string[],
+    binding: BinaryBinding | null = null,
+  ): ExecTransport =>
+    new ExecTransport({
+      execFile,
+      execFileBytes,
+      spawn,
+      source: config.source,
+      ...(privilegePrefix === undefined ? {} : { privilegePrefix }),
+      ...(binding === null ? {} : { binding }),
+    });
 
   const defaultDoctor = async (config: RecoveryConfig): Promise<CliResult> => {
-    const probeTransport = makeTransport(config, []);
-    const probe = await probeExecUser(probeTransport);
-    const transport = makeTransport(config);
+    const resolver = resolverFor(config);
+    // A binary that does not hash to its pin is a finding, not a throw: `doctor` exists to report every
+    // precondition in one pass, and an image test reads the binding of each binary beside the live checks.
+    // A command that sends bytes to a bucket still refuses through `bind`, before anything runs.
+    const refused: RefusedBinary[] = [];
+    const boundBinary = async (name: string): Promise<BinaryBinding | null> => {
+      const outcome = await bindOrRefuse(resolver, name);
+      if (outcome.refusal !== null) {
+        refused.push(outcome.refusal);
+        return null;
+      }
+      return outcome.binding;
+    };
+    const s5cmd = await boundBinary("s5cmd");
+    const containerClient = config.source.transport === "docker" ? null : await boundBinary(config.source.transport);
+    // A refused container client means there is no binding to spawn with, so no transport is built and the
+    // live side is not probed at all: `doctor` reports the refusal as its own finding instead of running a
+    // client it could not hash. Group C (BRANCH.md lot 9): the binding is mandatory, not best-effort.
+    const transportRefused = config.source.transport !== "docker" && containerClient === null;
+    const unreachable: string[] = [];
+    let probe: { uid: number; postgresUid: number | null; available: string[] } = { uid: -1, postgresUid: null, available: [] };
+    let transport: ExecTransport | null = null;
+    if (!transportRefused) {
+      const probeTransport = makeTransport(config, [], containerClient);
+      // A transport the operator configured but that cannot be reached — a cluster no one started, a container
+      // that is not running — is a finding, not a throw: `doctor` is the command that reports it, and the
+      // binding above is what an image test reads, whatever the live side answers.
+      try {
+        probe = await probeExecUser(probeTransport);
+      } catch (error) {
+        unreachable.push((error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "the source transport failed");
+      }
+      transport = makeTransport(config, undefined, containerClient);
+    }
     let walSegmentSize = 16 * 1024 ** 2;
     let tablespaces = 0;
     let checksums = false;
@@ -163,19 +263,31 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     let inRecovery = false;
     let replicationRoleOk = false;
     const canDrop =
-      config.source.transport === "docker" ||
-      probe.uid === (probe.postgresUid ?? 70) ||
-      (probe.uid === 0 && probe.available.length > 0);
-    if (canDrop) {
-      transport.setPrivilegePrefix(probe);
-      const live = await readLiveDatabase(transport, config.source.role);
-      walSegmentSize = live.walSegmentSize;
-      inRecovery = live.inRecovery;
-      tablespaces = await tablespaceCount(transport, config.source.role);
-      checksums = await dataChecksums(transport, config.source.role);
-      replicationRoleOk = await hasReplicationAttribute(transport, config.source.replicationRole);
-      const df = await transport.run(["df", "-Pk", config.source.spool]);
-      spoolFreeBytes = df.code === 0 ? parseDfAvailableBytes(df.stdout) : 0;
+      transport !== null &&
+      (config.source.transport === "docker" ||
+        probe.uid === (probe.postgresUid ?? 70) ||
+        (probe.uid === 0 && probe.available.length > 0));
+    if (transport !== null && canDrop) {      transport.setPrivilegePrefix(probe);
+      // The live queries are the same kind of answer as the probe: a database that cannot be read is a
+      // finding, so one failed query does not stop the report before the bucket probes and the binding.
+      try {
+        const live = await readLiveDatabase(transport, config.source.role);
+        walSegmentSize = live.walSegmentSize;
+        inRecovery = live.inRecovery;
+        tablespaces = await tablespaceCount(transport, config.source.role);
+        checksums = await dataChecksums(transport, config.source.role);
+        replicationRoleOk = await hasReplicationAttribute(transport, config.source.replicationRole);
+        const df = await transport.run(["df", "-Pk", config.source.spool]);
+        spoolFreeBytes = df.code === 0 ? parseDfAvailableBytes(df.stdout) : 0;
+      } catch (error) {
+        unreachable.push((error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "a live query failed");
+      }
+    }
+    const bindings: DoctorBinding[] = [];
+    for (const binding of [s5cmd, containerClient]) {
+      if (binding === null) continue;
+      const proof = binding.bound();
+      if (proof !== null) bindings.push({ ...proof, pin: binding.pin });
     }
     const baseReport = doctor({
       nodeVersion,
@@ -184,6 +296,11 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         s5cmd: hasBinary("s5cmd"),
         [config.source.transport]: hasBinary(config.source.transport),
       },
+      mode: resolver.mode,
+      bindings,
+      refused,
+      immutability: resolver.mode === "image",
+      registerError: resolver.registryError,
       execUid: probe.uid,
       postgresUid: probe.postgresUid,
       privilegeHelpers: probe.available,
@@ -200,12 +317,25 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     });
 
     const findings: DoctorFinding[] = [...baseReport.findings];
+    for (const detail of unreachable) {
+      findings.push({ check: "source-transport", level: 3, detail: `the live source could not be reached: ${detail}` });
+    }
     const prefix = objectPrefix(config.tenant, config.cluster);
     const payload = Buffer.from("sentbase-recovery-probe\n", "utf8");
     for (const target of config.targets) {
       const level: VerifyLevel = target.required ? 3 : 2;
+      // Without a bound `s5cmd` there is no client to probe with: the refusal is already a finding, and a
+      // writer probe would mean spawning the bytes the binding just refused.
+      if (s5cmd === null) {
+        findings.push({
+          check: "writer-probe",
+          level,
+          detail: `target ${target.name}: not probed, s5cmd is refused and cannot be spawned`,
+        });
+        continue;
+      }
       try {
-        const writer = makeS3(target, "writer", prefix);
+        const writer = makeS3(target, "writer", prefix, s5cmd);
         const key = probeKey(prefix, randomBytes(4).toString("hex"), now());
         await writer.put(key, payload);
         const entries = await writer.ls(`${prefix}probes/`);
@@ -242,9 +372,15 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         throw new Error(`refusing init: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    const probeTransport = makeTransport(config, []);
+    const resolver = resolverFor(config);
+    const s5cmd = await bind(resolver, "s5cmd");
+    const containerClient =
+      config.source.transport === "docker"
+        ? null
+        : await bind(resolver, config.source.transport);
+    const probeTransport = makeTransport(config, [], containerClient);
     const probe = await probeExecUser(probeTransport);
-    const transport = makeTransport(config);
+    const transport = makeTransport(config, undefined, containerClient);
     transport.setPrivilegePrefix(probe);
     const live = await readLiveDatabase(transport, config.source.role);
     if (live.inRecovery) {
@@ -253,7 +389,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const prefix = objectPrefix(config.tenant, config.cluster);
     const fenceDir = fenceKeyFor(prefix);
     const entryKey = `${fenceDir}${fenceEntryName(live.systemIdentifier, live.timeline)}`;
-    const writers = config.targets.map((target) => ({ target, client: makeS3(target, "writer", prefix) }));
+    const writers = config.targets.map((target) => ({ target, client: makeS3(target, "writer", prefix, s5cmd) }));
     for (const { client } of writers) {
       const existing = (await client.ls(fenceDir)).map((entry) => entry.key);
       assertFenceEmpty(existing);
@@ -318,6 +454,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 
   const defaultVerify = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const s5cmd = await bind(resolverFor(config), "s5cmd");
     const prefix = objectPrefix(config.tenant, config.cluster);
     const deep = invocation.options.deep === true;
     const privateKeys: string[] = [];
@@ -336,7 +473,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const reports: TargetReport[] = [];
 
     for (const target of config.targets) {
-      const reader = makeS3(target, "reader", prefix);
+      const reader = makeS3(target, "reader", prefix, s5cmd);
       let s3Entries: ListEntryS3[];
       try {
         s3Entries = await reader.ls(prefix);
@@ -474,18 +611,19 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 
   const defaultPrune = async (invocation: Invocation, config: RecoveryConfig): Promise<CliResult> => {
+    const s5cmd = await bind(resolverFor(config), "s5cmd");
     const prefix = objectPrefix(config.tenant, config.cluster);
     const apply = invocation.options.apply === true;
     const planned: { target: TargetConfig; pruner: S3Client; plan: ReturnType<typeof planPrune> }[] = [];
 
     // Build and validate plans for every target before applying deletions to any target.
     for (const target of config.targets) {
-      const pruner = makeS3(target, "pruner", prefix);
+      const pruner = makeS3(target, "pruner", prefix, s5cmd);
       const objects = (await pruner.ls(prefix)).map(toListEntry);
       const markerBases = pruneCandidates(prefix, objects).bases.filter((base) => base.hasMarker);
       const recordEntries: PruneRecordEntry[] = [];
       if (markerBases.length > 0) {
-        const reader = makeS3(target, "reader", prefix);
+        const reader = makeS3(target, "reader", prefix, s5cmd);
         for (const base of markerBases) {
           if (!base.hasJson) {
             recordEntries.push({
@@ -556,9 +694,10 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
     const toTarget = config.targets.find((target) => target.name === toName);
     if (!toTarget) throw new Error(`unknown --to target: ${toName}`);
 
+    const s5cmd = await bind(resolverFor(config), "s5cmd");
     const prefix = objectPrefix(config.tenant, config.cluster);
-    const reader = makeS3(fromTarget, "reader", prefix);
-    const writer = makeS3(toTarget, "writer", prefix);
+    const reader = makeS3(fromTarget, "reader", prefix, s5cmd);
+    const writer = makeS3(toTarget, "writer", prefix, s5cmd);
     const source = (await reader.ls(prefix)).map(toListEntry);
     const destination = (await writer.ls(prefix)).map(toListEntry);
     const plan = planReplicate({ source, destination, prefix });
@@ -579,9 +718,15 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 
   const defaultArchive = async (once: boolean, config: RecoveryConfig): Promise<CliResult> => {
-    const probeTransport = makeTransport(config, []);
+    const resolver = resolverFor(config);
+    const s5cmd = await bind(resolver, "s5cmd");
+    const containerClient =
+      config.source.transport === "docker"
+        ? null
+        : await bind(resolver, config.source.transport);
+    const probeTransport = makeTransport(config, [], containerClient);
     const probe = await probeExecUser(probeTransport);
-    const transport = makeTransport(config);
+    const transport = makeTransport(config, undefined, containerClient);
     transport.setPrivilegePrefix(probe);
     const controller = sources.signal ? null : new AbortController();
     const onSig = () => controller?.abort();
@@ -594,7 +739,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
         config,
         once,
         transport,
-        makeS3,
+        makeS3: (target, role, prefix) => makeS3(target, role, prefix, s5cmd),
         now,
         signal: sources.signal ?? controller?.signal,
         onLine: sources.onLine ?? (once ? undefined : (line) => process.stdout.write(`${line}\n`)),
@@ -614,11 +759,22 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
   };
 
   const defaultBackup = async (config: RecoveryConfig): Promise<CliResult> => {
-    const probeTransport = makeTransport(config, []);
+    const resolver = resolverFor(config);
+    const s5cmd = await bind(resolver, "s5cmd");
+    const containerClient =
+      config.source.transport === "docker"
+        ? null
+        : await bind(resolver, config.source.transport);
+    const probeTransport = makeTransport(config, [], containerClient);
     const probe = await probeExecUser(probeTransport);
-    const transport = makeTransport(config);
+    const transport = makeTransport(config, undefined, containerClient);
     transport.setPrivilegePrefix(probe);
-    const result = await runBackup({ config, transport, makeS3, now });
+    const result = await runBackup({
+      config,
+      transport,
+      makeS3: (target, role, prefix) => makeS3(target, role, prefix, s5cmd),
+      now,
+    });
     return json(
       {
         backupId: result.backupId,
@@ -667,12 +823,20 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       pgdata: targetConfig.pgdata,
       spool: targetConfig.stagingDir,
     };
+    // The restore reads with `s5cmd` and drives the target with the container client of its own transport.
+    const resolver = resolverFor(config);
+    const s5cmd = await bind(resolver, "s5cmd");
+    const containerClient =
+      targetSource.transport === "docker"
+        ? null
+        : await bind(resolver, targetSource.transport);
     const probeTransport = new ExecTransport({
       execFile,
       execFileBytes,
       spawn,
       source: targetSource,
       privilegePrefix: [],
+      ...(containerClient === null ? {} : { binding: containerClient }),
     });
     const probe = await probeExecUser(probeTransport);
     const targetTransport = new ExecTransport({
@@ -680,6 +844,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       execFileBytes,
       spawn,
       source: targetSource,
+      ...(containerClient === null ? {} : { binding: containerClient }),
     });
     targetTransport.setPrivilegePrefix(probe);
 
@@ -691,7 +856,7 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       ...(replayTimeoutMinutes !== undefined ? { replayTimeoutMinutes } : {}),
       privateKeys,
       targetTransport,
-      makeS3,
+      makeS3: (target, role, prefix) => makeS3(target, role, prefix, s5cmd),
       now,
       toolGitSha: env.SENTBASE_GIT_SHA ?? "unknown",
     });

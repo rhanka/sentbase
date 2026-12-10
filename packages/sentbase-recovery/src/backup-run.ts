@@ -1,5 +1,6 @@
 import { formatSegment } from "./analysis.js";
 import { decideUpload, sealObject } from "./archive.js";
+import { isIntegrityFailure } from "./binding.js";
 import {
   baseKey,
   buildBackupRecord,
@@ -193,6 +194,8 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
           degraded.add(target.name);
         }
       } catch (error) {
+        // An integrity refusal is not a target failure: the next part would spawn the same refused bytes.
+        if (isIntegrityFailure(error)) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         if (target.required) {
           return {
@@ -268,7 +271,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
     const settledId: string = backupId;
     const startTime = await readClockTimestamp(transport, config.source.role);
 
-    proc = transport.spawn(commandArgv.pgBasebackup(config.source.replicationRole, settledId));
+    proc = await transport.spawn(commandArgv.pgBasebackup(config.source.replicationRole, settledId));
     proc.stdin.end();
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
@@ -318,6 +321,8 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
             }
           }
         } catch (error) {
+          // An integrity refusal is not a target failure: the next part would spawn the same refused bytes.
+          if (isIntegrityFailure(error)) throw error;
           if (target.required) throw error;
           degraded.add(target.name);
         }
@@ -366,7 +371,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       proc.kill("SIGTERM");
       await proc.exit.catch(() => {});
       return {
-        exitCode: 1,
+        exitCode: isIntegrityFailure(error) ? 3 : 1,
         backupId,
         record: null,
         durationMs: Math.max(0, now() - startedWall),
@@ -543,13 +548,13 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupRunRes
       await proc.exit.catch(() => {});
     }
     return {
-      exitCode: 1,
+      exitCode: isIntegrityFailure(error) ? 3 : 1,
       backupId,
       record: null,
       durationMs: Math.max(0, now() - startedWall),
       ciphertextBytes: totalCiphertextBytes,
       degradedTargets: [...degraded].sort(),
-      error: lostSourceDetail(raw),
+      error: isIntegrityFailure(error) ? raw : lostSourceDetail(raw),
     };
   } finally {
     await lock.release().catch(() => {

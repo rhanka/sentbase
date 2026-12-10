@@ -1,4 +1,5 @@
 import { classifySpoolName, parseLsn, parseSegment } from "./analysis.js";
+import { isIntegrityFailure } from "./binding.js";
 import {
   buildHeartbeat,
   checkSegmentSize,
@@ -248,6 +249,8 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
             emit({ event: "warning", target: target.name, detail: `optional target fence check failed: ${check.reason}` });
           }
         } catch (error) {
+          // An integrity refusal is not an unreachable target: the next poll would spawn the same refused bytes.
+          if (isIntegrityFailure(error)) throw error;
           const detail = error instanceof Error ? error.message : String(error);
           if (target.required) {
             emit({ event: "fence-refusal", target: target.name, detail });
@@ -320,6 +323,9 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
             }
             confirmed.add(target.name);
           } catch (error) {
+            // An integrity refusal is not a target failure: the bytes on disk are not the pinned ones, so a
+            // retry or the next spool file would execute them again. It leaves this loop at once.
+            if (isIntegrityFailure(error)) throw error;
             const detail = error instanceof Error ? error.message : String(error);
             if (target.required) {
               emit({ event: "error", target: target.name, file: file.name, detail });
@@ -486,15 +492,20 @@ export async function runArchive(options: ArchiveRunOptions): Promise<ArchiveRun
     // P2-6: every failure inside the runner (transport errors, spool listing, lock session end,
     // S3 errors) ends here with exit 1 and one JSON error line instead of rejecting unhandled.
     // Explicit exits above (fence refusals with 3, lock loss with 1) return before this catch.
+    //
+    // An integrity refusal is the exception: the binary the runner spawns is not the one it pinned, so no
+    // further spawn can be trusted. It reports 3 like the other refusals, and its own message — never a
+    // reformatted source-loss detail — because it names the binary and both digests.
     const raw = error instanceof Error ? error.message : String(error);
-    const detail = lostSourceDetail(raw);
+    const integrity = isIntegrityFailure(error);
+    const detail = integrity ? raw : lostSourceDetail(raw);
     try {
       emit({ event: "error", detail });
     } catch {
       // An observer failure must not turn a reported result into a rejection.
     }
     return {
-      exitCode: 1,
+      exitCode: integrity ? 3 : 1,
       lines,
       archived,
       degradedTargets: lastDegraded,

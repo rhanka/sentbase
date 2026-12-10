@@ -503,7 +503,7 @@ export async function runRestore(options: RestoreLiveOptions): Promise<RestoreLi
     baseCiphertextBytes += record.parts[0]!.ciphertextBytes;
     extractPlaintextBytes += firstPartBytes.length;
 
-    const tarProc = targetTransport.spawn(commandArgv.tarExtract(targetConfig.pgdata));
+    const tarProc = await targetTransport.spawn(commandArgv.tarExtract(targetConfig.pgdata));
     const tarErr: Buffer[] = [];
     tarProc.stderr.on("data", (chunk: Buffer) => tarErr.push(Buffer.from(chunk)));
     tarProc.stdout.resume();

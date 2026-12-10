@@ -1,13 +1,18 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { bindingFor, type BinaryBinding } from "../src/binding.js";
 import type { TargetConfig } from "../src/config.js";
 import { S3Client, toUrl, type S5Exec } from "../src/s3.js";
 
-type Call = { args: string[]; input?: string; env: NodeJS.ProcessEnv };
+type Call = { file: string; args: string[]; input?: string; env: NodeJS.ProcessEnv };
 
 function fake(result: { stdout?: string; code?: number; stderr?: string } = {}) {
   const calls: Call[] = [];
-  const execFile: S5Exec = async (_file, args, options = {}) => {
-    calls.push({ args: [...args], input: options.input, env: options.env ?? {} });
+  const execFile: S5Exec = async (file, args, options = {}) => {
+    calls.push({ file, args: [...args], input: options.input, env: options.env ?? {} });
     return { stdout: result.stdout ?? "", stderr: result.stderr ?? "", code: result.code ?? 0 };
   };
   return { calls, execFile };
@@ -36,8 +41,22 @@ const env = {
   SENTBASE_PR_SK: "pruner-secret",
 } as NodeJS.ProcessEnv;
 
+/**
+ * The binding every client in this file spawns with: a real `s5cmd`-shaped file in a throw-away directory,
+ * pinned to its own digest. The runner refuses a client it cannot hash (lot 9), so the fake `execFile`
+ * answers this exact path; `stub` is exported below for the tests that assert the spawn target.
+ */
+let stubDir: string | null = null;
+function stubBinding(): BinaryBinding {
+  stubDir ??= mkdtempSync(join(tmpdir(), "sentbase-s3-"));
+  const path = join(stubDir, "s5cmd");
+  if (!existsSync(path)) writeFileSync(path, Buffer.from("#!/bin/sh\nexit 0\n", "utf8"), { mode: 0o755 });
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  return bindingFor({ name: "s5cmd", path, sha256, platform: "linux/amd64", mode: "lab" });
+}
+
 function client(execFile: S5Exec, role: "writer" | "reader" | "pruner" = "writer") {
-  return new S3Client({ target, role, prefix: "geo/v1/", env, execFile, binary: "s5cmd" });
+  return new S3Client({ target, role, prefix: "geo/v1/", env, execFile, binding: stubBinding() });
 }
 
 describe("url rendering", () => {
@@ -91,12 +110,12 @@ describe("credential roles", () => {
       },
     };
     const withToken = { ...env, CUSTOM_STS_TOK: "explicit-token" } as NodeJS.ProcessEnv;
-    const c = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env: withToken, execFile });
+    const c = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env: withToken, execFile, binding: stubBinding() });
     await c.put("geo/v1/x", Buffer.from("abc"));
     expect(calls[0]!.env.AWS_SESSION_TOKEN).toBe("explicit-token");
 
     // Missing configured sessionToken fails closed.
-    const missingTok = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env, execFile });
+    const missingTok = new S3Client({ target: targetWithToken, role: "writer", prefix: "geo/v1/", env, execFile, binding: stubBinding() });
     await expect(missingTok.put("geo/v1/x", Buffer.from("abc"))).rejects.toThrow(/CUSTOM_STS_TOK/);
 
     // Legacy <secretKey>_SESSION_TOKEN is NOT implicitly read when sessionToken is not configured.
@@ -108,6 +127,7 @@ describe("credential roles", () => {
       prefix: "geo/v1/",
       env: withLegacy,
       execFile: legacyCall.execFile,
+      binding: stubBinding(),
     });
     await legacyClient.put("geo/v1/x", Buffer.from("abc"));
     expect(legacyCall.calls[0]!.env.AWS_SESSION_TOKEN).toBeUndefined();
@@ -115,7 +135,7 @@ describe("credential roles", () => {
 
   it("refuses when the environment lacks the role's variables", async () => {
     const { execFile } = fake();
-    const c = new S3Client({ target, role: "writer", prefix: "geo/v1/", env: {} as NodeJS.ProcessEnv, execFile });
+    const c = new S3Client({ target, role: "writer", prefix: "geo/v1/", env: {} as NodeJS.ProcessEnv, execFile, binding: stubBinding() });
     await expect(c.put("geo/v1/x", Buffer.from("a"))).rejects.toThrow(/SENTBASE_RW_AK/);
   });
 });
@@ -204,7 +224,7 @@ describe("argv rendering", () => {
       calls.push({ timeoutMs: options.timeoutMs });
       return { stdout: "", stderr: "", code: 0 };
     };
-    const c = new S3Client({ target, role: "reader", prefix: "geo/v1/", env, execFile, timeoutMs: 1234 });
+    const c = new S3Client({ target, role: "reader", prefix: "geo/v1/", env, execFile, timeoutMs: 1234, binding: stubBinding() });
     await c.ls("geo/v1/");
     expect(calls[0]!.timeoutMs).toBe(1234);
   });
@@ -281,11 +301,39 @@ describe("argv rendering", () => {
   it("requires a tenant prefix and enforces prefix confinement", async () => {
     const { execFile } = fake();
     expect(
-      () => new S3Client({ target, role: "writer", prefix: "" as string, env, execFile }),
+      () => new S3Client({ target, role: "writer", prefix: "" as string, env, execFile, binding: stubBinding() }),
     ).toThrow(/prefix/);
-    const scoped = new S3Client({ target, role: "writer", prefix: "geo/geo-prod/v1/", env, execFile });
+    const scoped = new S3Client({ target, role: "writer", prefix: "geo/geo-prod/v1/", env, execFile, binding: stubBinding() });
     await expect(scoped.put("other/prod/v1/x", Buffer.from("a"))).rejects.toThrow(/outside the configured prefix/);
     await expect(scoped.ls("other/prod/v1/")).rejects.toThrow(/outside the configured prefix/);
     await expect(scoped.put("geo/geo-prod/v1/x", Buffer.from("a"))).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * The client cannot be constructed without a binding, so there is no code path left that spawns the name
+ * `s5cmd` on `PATH`: the executable is the pinned file, and the pin is re-checked before every spawn.
+ */
+describe("mandatory binding", () => {
+  it("spawns the bound path, never the bare name", async () => {
+    const { calls, execFile } = fake();
+    const binding = stubBinding();
+    const bound = realpathSync(await binding.file());
+    const c = new S3Client({ target, role: "reader", prefix: "geo/v1/", env, execFile, binding });
+    await c.ls("geo/v1/");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.file).toBe(bound);
+    expect(calls[0]!.file).not.toBe("s5cmd");
+  });
+
+  it("refuses, before the spawn, when the bound file changed since it was pinned", async () => {
+    const { calls, execFile } = fake();
+    const binding = stubBinding();
+    const path = await binding.file();
+    // Same pathname, different bytes: the next call re-hashes and refuses instead of executing the swap.
+    writeFileSync(path, "#!/bin/sh\necho swapped\n", { mode: 0o755 });
+    const swapped = new S3Client({ target, role: "reader", prefix: "geo/v1/", env, execFile, binding });
+    await expect(swapped.ls("geo/v1/")).rejects.toThrow(/does not match the pin/);
+    expect(calls).toHaveLength(0);
   });
 });

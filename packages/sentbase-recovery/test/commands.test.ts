@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { makeRunCommand, runCommand } from "../src/commands.js";
 import type { ExecFileImpl } from "../src/exec.js";
+import { FileBinaryResolver, NO_REGISTRY } from "../src/binding.js";
 import { RECEIPT_SCHEMA } from "../src/receipt.js";
 import { encrypt, generateKeyPair } from "../src/sbenc.js";
 import { serializeRecord, sha256 } from "../src/backup.js";
@@ -51,6 +53,103 @@ const config = {
   schedule: { pollSeconds: 30, heartbeatSeconds: 60, baseBackup: "daily" },
   retention: { baseBackups: 7 },
 };
+
+/**
+ * An executable this machine definitely has, pinned to its own digest: the binding suites are about which
+ * path gets spawned, not about hashing a release binary. `/bin/true` may be a wrapper script or a symlink to
+ * `gnutrue`, so the digest is always computed from the resolved file and never written as a literal.
+ */
+const stubBin = realpathSync("/bin/true");
+const stubSha256 = createHash("sha256").update(readFileSync(stubBin)).digest("hex");
+/** Binds both binaries of the runner to the stub: `s5cmd` and the container client. */
+const stubResolver = (): FileBinaryResolver =>
+  new FileBinaryResolver({
+    mode: "lab",
+    binaries: {
+      s5cmd: { path: stubBin, sha256: stubSha256 },
+      kubectl: { path: stubBin, sha256: stubSha256 },
+    },
+    registry: NO_REGISTRY,
+    platform: "linux/amd64",
+  });
+/** True for the paths the fake answers whatever their basename: the bound stub, and the ad-hoc shims. */
+const isBoundStub = (file: string): boolean => file === stubBin || file.endsWith("bound-s5cmd");
+
+function makeFakeS3(buckets: Record<string, Map<string, { body: Buffer; lastModified: string }>>): {
+  calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[];
+  execFile: ExecFileImpl;
+} {
+  const calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  const execFile: ExecFileImpl = async (file, args, options = {}) => {
+    calls.push({ file, args: [...args], env: options.env ?? {} });
+    // The runner spawns the bound path, so the fake answers the pinned stub as well as the bare name.
+    if (file === "s5cmd" || isBoundStub(file)) {
+      const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[2];
+      const url = args[args.length - 1]!;
+      const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
+      if (!match) return { stdout: "", stderr: `bad url ${url}`, code: 1 };
+      const [, bucketName, rest] = match;
+      const bucket = buckets[bucketName!];
+      if (!bucket) return { stdout: "", stderr: "ERROR NoSuchBucket", code: 1 };
+      if (sub === "ls") {
+        const prefix = rest!.endsWith("*") ? rest!.slice(0, -1) : rest!;
+        const lines: string[] = [];
+        for (const [key, item] of bucket.entries()) {
+          if (key.startsWith(prefix)) {
+            lines.push(JSON.stringify({ key, size: item.body.length, last_modified: item.lastModified }));
+          }
+        }
+        if (lines.length === 0) return { stdout: "", stderr: "ERROR no object found", code: 1 };
+        return { stdout: lines.join("\n") + "\n", stderr: "", code: 0 };
+      }
+      if (sub === "cat") {
+        const item = bucket.get(rest!);
+        if (!item) return { stdout: "", stderr: "ERROR NoSuchKey", code: 1 };
+        return { stdout: item.body.toString("binary"), stderr: "", code: 0 };
+      }
+      if (sub === "pipe") {
+        bucket.set(rest!, {
+          body: Buffer.from(options.input ?? "", "binary"),
+          lastModified: "2026-12-06T12:00:00Z",
+        });
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      if (sub === "rm") {
+        bucket.delete(rest!);
+        return { stdout: "", stderr: "", code: 0 };
+      }
+    }
+    if (file === "docker" || file === "kubectl") {
+      const sep = args.indexOf("--");
+      const inner = sep === -1 ? [] : args.slice(sep + 1);
+      const cmd = file === "docker" ? inner.slice(1) : inner;
+      if (cmd[0] === "id" && cmd[1] === "-u" && cmd.length === 2) return { stdout: "70\n", stderr: "", code: 0 };
+      if (cmd[0] === "id" && cmd[1] === "-u" && cmd[2] === "postgres") return { stdout: "70\n", stderr: "", code: 0 };
+      if (cmd[0] === "sh" && cmd[1] === "-c") return { stdout: "/usr/local/bin/gosu\n", stderr: "", code: 0 };
+      if (cmd[0] === "df") {
+        return {
+          stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 1048576 1024 1047552 1% /spool\n",
+          stderr: "",
+          code: 0,
+        };
+      }
+      if (cmd[0] === "psql") {
+        const sql = cmd[cmd.indexOf("-c") + 1]!;
+        if (sql.includes("pg_control_system")) return { stdout: "7716262232635494419\n", stderr: "", code: 0 };
+        if (sql.includes("pg_control_checkpoint")) return { stdout: "1\n", stderr: "", code: 0 };
+        if (sql.includes("wal_segment_size")) return { stdout: "16MB\n", stderr: "", code: 0 };
+        if (sql.includes("pg_is_in_recovery")) return { stdout: "f\n", stderr: "", code: 0 };
+        if (sql.includes("pg_current_wal_insert_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
+        if (sql.includes("pg_last_wal_replay_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
+        if (sql.includes("pg_tablespace")) return { stdout: "0\n", stderr: "", code: 0 };
+        if (sql.includes("data_checksums")) return { stdout: "on\n", stderr: "", code: 0 };
+        if (sql.includes("rolreplication")) return { stdout: "t\n", stderr: "", code: 0 };
+      }
+    }
+    return { stdout: "", stderr: `unexpected call ${file} ${args.join(" ")}`, code: 1 };
+  };
+  return { calls, execFile };
+}
 
 describe("command dispatch", () => {
   it("refuses a command without its --config", async () => {
@@ -262,6 +361,8 @@ describe("command dispatch", () => {
 });
 
 describe("default wired commands", () => {
+  // Every child process here is stubbed, so both binaries are bound to the stub the fake layer answers.
+  const resolver = stubResolver();
   const env: NodeJS.ProcessEnv = {
     PATH: "/usr/bin",
     W_KEY: "w-ak",
@@ -298,83 +399,13 @@ describe("default wired commands", () => {
     ],
   };
 
-  function makeFakeS3(buckets: Record<string, Map<string, { body: Buffer; lastModified: string }>>) {
-    const calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
-    const execFile: ExecFileImpl = async (file, args, options = {}) => {
-      calls.push({ file, args: [...args], env: options.env ?? {} });
-      if (file === "s5cmd") {
-        const sub = args.includes("--json") ? args[args.indexOf("--json") + 1] : args[2];
-        const url = args[args.length - 1]!;
-        const match = /^s3:\/\/([^/]+)\/(.*)$/.exec(url);
-        if (!match) return { stdout: "", stderr: `bad url ${url}`, code: 1 };
-        const [, bucketName, rest] = match;
-        const bucket = buckets[bucketName!];
-        if (!bucket) return { stdout: "", stderr: "ERROR NoSuchBucket", code: 1 };
-        if (sub === "ls") {
-          const prefix = rest!.endsWith("*") ? rest!.slice(0, -1) : rest!;
-          const lines: string[] = [];
-          for (const [key, item] of bucket.entries()) {
-            if (key.startsWith(prefix)) {
-              lines.push(JSON.stringify({ key, size: item.body.length, last_modified: item.lastModified }));
-            }
-          }
-          if (lines.length === 0) return { stdout: "", stderr: "ERROR no object found", code: 1 };
-          return { stdout: lines.join("\n") + "\n", stderr: "", code: 0 };
-        }
-        if (sub === "cat") {
-          const item = bucket.get(rest!);
-          if (!item) return { stdout: "", stderr: "ERROR NoSuchKey", code: 1 };
-          return { stdout: item.body.toString("binary"), stderr: "", code: 0 };
-        }
-        if (sub === "pipe") {
-          bucket.set(rest!, {
-            body: Buffer.from(options.input ?? "", "binary"),
-            lastModified: "2026-12-06T12:00:00Z",
-          });
-          return { stdout: "", stderr: "", code: 0 };
-        }
-        if (sub === "rm") {
-          bucket.delete(rest!);
-          return { stdout: "", stderr: "", code: 0 };
-        }
-      }
-      if (file === "docker" || file === "kubectl") {
-        const sep = args.indexOf("--");
-        const inner = sep === -1 ? [] : args.slice(sep + 1);
-        const cmd = file === "docker" ? inner.slice(1) : inner;
-        if (cmd[0] === "id" && cmd[1] === "-u" && cmd.length === 2) return { stdout: "70\n", stderr: "", code: 0 };
-        if (cmd[0] === "id" && cmd[1] === "-u" && cmd[2] === "postgres") return { stdout: "70\n", stderr: "", code: 0 };
-        if (cmd[0] === "sh" && cmd[1] === "-c") return { stdout: "/usr/local/bin/gosu\n", stderr: "", code: 0 };
-        if (cmd[0] === "df") {
-          return {
-            stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 1048576 1024 1047552 1% /spool\n",
-            stderr: "",
-            code: 0,
-          };
-        }
-        if (cmd[0] === "psql") {
-          const sql = cmd[cmd.indexOf("-c") + 1]!;
-          if (sql.includes("pg_control_system")) return { stdout: "7716262232635494419\n", stderr: "", code: 0 };
-          if (sql.includes("pg_control_checkpoint")) return { stdout: "1\n", stderr: "", code: 0 };
-          if (sql.includes("wal_segment_size")) return { stdout: "16MB\n", stderr: "", code: 0 };
-          if (sql.includes("pg_is_in_recovery")) return { stdout: "f\n", stderr: "", code: 0 };
-          if (sql.includes("pg_current_wal_insert_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
-          if (sql.includes("pg_last_wal_replay_lsn")) return { stdout: "0/3000000\n", stderr: "", code: 0 };
-          if (sql.includes("pg_tablespace")) return { stdout: "0\n", stderr: "", code: 0 };
-          if (sql.includes("data_checksums")) return { stdout: "on\n", stderr: "", code: 0 };
-          if (sql.includes("rolreplication")) return { stdout: "t\n", stderr: "", code: 0 };
-        }
-      }
-      return { stdout: "", stderr: `unexpected call ${file} ${args.join(" ")}`, code: 1 };
-    };
-    return { calls, execFile };
-  }
 
   it("wires doctor to ExecTransport and writer-only S3 probe", async () => {
     const dir = workspace({ "config.json": config });
     const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
     const { calls, execFile } = makeFakeS3(buckets);
     const run = makeRunCommand({
+      resolver,
       execFile,
       env,
       now: () => Date.parse("2026-12-06T12:00:00Z"),
@@ -383,7 +414,9 @@ describe("default wired commands", () => {
     });
     const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
     expect(result.exitCode).toBe(0);
-    const s3Calls = calls.filter((c) => c.file === "s5cmd");
+    // The two probe writes run through the bound shim, not through the name on PATH.
+    const s3Calls = calls.filter((c) => isBoundStub(c.file));
+    expect(calls.some((c) => c.file === "s5cmd")).toBe(false);
     expect(s3Calls.length).toBe(2);
     for (const call of s3Calls) {
       expect(call.env.AWS_ACCESS_KEY_ID).toBe("w-ak");
@@ -401,6 +434,7 @@ describe("default wired commands", () => {
       return execFile(file, args, options);
     };
     const standbyDoctor = await makeRunCommand({
+      resolver,
       execFile: standbyExec,
       env,
       now: () => Date.parse("2026-12-06T12:00:00Z"),
@@ -421,7 +455,9 @@ describe("default wired commands", () => {
       return baseInitExec(file, args, options);
     };
     await expect(
-      makeRunCommand({ execFile: standbyInitExec, env })({ command: ["init"], options: { config: join(dir, "config.json") } }),
+      makeRunCommand({
+      resolver,
+      execFile: standbyInitExec, env })({ command: ["init"], options: { config: join(dir, "config.json") } }),
     ).rejects.toThrow(/in recovery/);
   });
 
@@ -429,7 +465,9 @@ describe("default wired commands", () => {
     const dir = workspace({ "config.json": config });
     const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
     const { calls, execFile } = makeFakeS3(buckets);
-    const run = makeRunCommand({ execFile, env });
+    const run = makeRunCommand({
+      resolver,
+      execFile, env });
     const result = await run({ command: ["init"], options: { config: join(dir, "config.json") } });
     expect(result.exitCode).toBe(0);
     const key = "acme/prod/v1/fence/7716262232635494419-00000001";
@@ -460,7 +498,9 @@ describe("default wired commands", () => {
       }
       return { stdout: Buffer.alloc(0), stderr: "No such file", code: 1 };
     };
-    const run = makeRunCommand({ execFile, execFileBytes, env });
+    const run = makeRunCommand({
+      resolver,
+      execFile, execFileBytes, env });
     const res = await run({ command: ["init"], options: { config: join(dir, "config.json") } });
     expect(res.exitCode).toBe(0);
     const histKey = "acme/prod/v1/wal/00000002.history.zst.sbenc";
@@ -477,6 +517,7 @@ describe("default wired commands", () => {
       return baseExec2(file, args, options);
     };
     const missingHist = makeRunCommand({
+      resolver,
       execFile: execFile2,
       execFileBytes: async () => ({ stdout: Buffer.alloc(0), stderr: "No such file", code: 1 }),
       env,
@@ -540,7 +581,9 @@ describe("default wired commands", () => {
       ]),
     };
     const { calls, execFile } = makeFakeS3(buckets);
-    const run = makeRunCommand({ execFile, env: { ...env, RECOVERY_KEY: keys.privateKey }, now: () => nowMs });
+    const run = makeRunCommand({
+      resolver,
+      execFile, env: { ...env, RECOVERY_KEY: keys.privateKey }, now: () => nowMs });
     const shallow = await run({ command: ["verify"], options: { config: join(dir, "config.json"), deep: false } });
     expect(shallow.exitCode).toBe(0);
     const deep = await run({
@@ -566,6 +609,7 @@ describe("default wired commands", () => {
       lastModified: "2026-12-06T10:05:00Z",
     });
     const runTampered = makeRunCommand({
+      resolver,
       execFile: makeFakeS3(tamperedBuckets).execFile,
       env: { ...env, RECOVERY_KEY: keys.privateKey },
       now: () => nowMs,
@@ -596,6 +640,7 @@ describe("default wired commands", () => {
       lastModified: "2026-12-06T10:04:00Z",
     });
     const runSwapped = makeRunCommand({
+      resolver,
       execFile: makeFakeS3(swappedBuckets).execFile,
       env: { ...env, RECOVERY_KEY: keys.privateKey },
       now: () => nowMs,
@@ -619,6 +664,7 @@ describe("default wired commands", () => {
       lastModified: "2026-12-06T11:59:00Z",
     });
     const runBadBeat = makeRunCommand({
+      resolver,
       execFile: makeFakeS3(badBeatBuckets).execFile,
       env,
       now: () => nowMs,
@@ -645,7 +691,9 @@ describe("default wired commands", () => {
       ]),
     };
     const { calls, execFile } = makeFakeS3(buckets);
-    const run = makeRunCommand({ execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
+    const run = makeRunCommand({
+      resolver,
+      execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
     const dry = await run({ command: ["prune"], options: { config: join(dir, "config.json"), apply: false } });
     expect(dry.exitCode).toBe(0);
     expect(buckets["acme-offsite"]!.has(oldProbe)).toBe(true);
@@ -704,7 +752,9 @@ describe("default wired commands", () => {
       ]),
     };
     const { execFile } = makeFakeS3(buckets);
-    const run = makeRunCommand({ execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
+    const run = makeRunCommand({
+      resolver,
+      execFile, env, now: () => Date.parse("2026-12-06T12:00:00Z") });
     const result = await run({ command: ["prune"], options: { config: join(dir, "config.json"), apply: true } });
     expect(result.exitCode).toBe(3);
     // Nothing was deleted on the first target either, because all plans are validated before any deletion.
@@ -723,7 +773,9 @@ describe("default wired commands", () => {
       "acme-second": new Map<string, { body: Buffer; lastModified: string }>(),
     };
     const { calls, execFile } = makeFakeS3(buckets);
-    const run = makeRunCommand({ execFile, env });
+    const run = makeRunCommand({
+      resolver,
+      execFile, env });
     const res = await run({
       command: ["replicate"],
       options: { config: join(dir, "config.json"), from: "offsite", to: "second" },
@@ -747,5 +799,217 @@ describe("default wired commands", () => {
     });
     expect(conflict.exitCode).toBe(3);
     expect(buckets["acme-second"]!.get(partKey)?.body.toString()).toBe("diff");
+  });
+});
+
+describe("execution binding", () => {
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    W_KEY: "w-ak",
+    W_SECRET: "w-sk",
+    R_KEY: "r-ak",
+    R_SECRET: "r-sk",
+    P_KEY: "p-ak",
+    P_SECRET: "p-sk",
+  };
+
+  /** The resolver an injected binding test uses: the config pins, and no register on the machine. */
+  const pinnedResolver = (binaries: Record<string, { path?: string; sha256?: string }>): FileBinaryResolver =>
+    new FileBinaryResolver({ mode: "lab", binaries, registry: NO_REGISTRY, platform: "linux/amd64" });
+
+  /** A real s5cmd-shaped file: the runner must spawn this exact path, not the name on PATH. */
+  function boundBinaries(dir: string): { path: string; sha256: string } {
+    const path = join(dir, "bound-s5cmd");
+    const bytes = Buffer.from("#!/bin/sh\nexit 0\n", "utf8");
+    writeFileSync(path, bytes, { mode: 0o755 });
+    return { path, sha256: createHash("sha256").update(bytes).digest("hex") };
+  }
+
+  it("spawns the bound path, not the name on PATH, and reports it in doctor", async () => {
+    const dir = workspace({ "config.json": config });
+    const bound = boundBinaries(dir);
+    const pinned = { ...config, binaries: { s5cmd: { path: bound.path, sha256: bound.sha256 } } };
+    writeFileSync(join(dir, "config.json"), JSON.stringify(pinned, null, 2));
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { calls, execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({
+      // The container probe answers on the docker transport; only the S3 side of the bind is under test here.
+      execFile: async (file, args, options) =>
+        file === "docker"
+          ? { stdout: "70\n", stderr: "", code: 0 }
+          : execFile(file, args, options),
+      env,
+      now: () => 0,
+      nodeVersion: "22.15.0",
+      hasBinary: () => true,
+      resolver: pinnedResolver({ s5cmd: { path: bound.path, sha256: bound.sha256 } }),
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    const s3Calls = calls.filter((call) => call.file === bound.path);
+    expect(s3Calls.length).toBeGreaterThan(0);
+    expect(calls.some((call) => call.file === "s5cmd")).toBe(false);
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    const binding = report.findings.find((finding) => finding.check === "binary-binding");
+    expect(binding?.level).toBe(0);
+    expect(binding?.detail).toContain(bound.sha256);
+  });
+
+  it("reports a binary whose bytes do not match the pin as a finding, naming both digests", async () => {
+    const dir = workspace({ "config.json": config });
+    const bound = boundBinaries(dir);
+    const wrong = { ...config, binaries: { s5cmd: { path: bound.path, sha256: "1".repeat(64) } } };
+    writeFileSync(join(dir, "config.json"), JSON.stringify(wrong, null, 2));
+    const run = makeRunCommand({
+      execFile: async () => ({ stdout: "", stderr: "", code: 0 }),
+      env,
+      resolver: pinnedResolver({ s5cmd: { path: bound.path, sha256: wrong.binaries.s5cmd.sha256! } }),
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    // `doctor` reports every precondition in one pass: a tampered binary is a level-3 finding carrying both
+    // digests, beside the checks that passed, and the report exits 3.
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
+    expect(result.exitCode).toBe(3);
+    expect(refusal?.detail).toContain("s5cmd refused at");
+    expect(refusal?.detail).toContain(bound.path);
+    expect(refusal?.detail).toContain(`sha256:${bound.sha256}`);
+    expect(refusal?.detail).toContain(`sha256:${"1".repeat(64)}`);
+  });
+
+  it("reports a binary with no pin at all as a finding, and spawns nothing for it", async () => {
+    const dir = workspace({ "config.json": config });
+    const bound = boundBinaries(dir);
+    const unpinned = { ...config, binaries: { s5cmd: { path: bound.path } } };
+    writeFileSync(join(dir, "config.json"), JSON.stringify(unpinned, null, 2));
+    const spawned: string[] = [];
+    const run = makeRunCommand({
+      execFile: async (file) => {
+        spawned.push(file);
+        return { stdout: "", stderr: "", code: 0 };
+      },
+      env,
+      resolver: pinnedResolver({ s5cmd: { path: bound.path } }),
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    // `doctor` reports every refusal in one pass; a command that sends bytes still refuses through `bind`.
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    expect(result.exitCode).toBe(3);
+    const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
+    expect(refusal?.detail).toContain("no pin for platform");
+    // The bound path is never spawned, and neither is the bare name it was configured under.
+    expect(spawned).not.toContain(bound.path);
+    expect(spawned).not.toContain("s5cmd");
+  });
+
+  it("refuses a swap of the bound file between two executions", async () => {    const dir = workspace({ "config.json": config });
+    const bound = boundBinaries(dir);
+    const pinned = { ...config, binaries: { s5cmd: { path: bound.path, sha256: bound.sha256 } } };
+    writeFileSync(join(dir, "config.json"), JSON.stringify(pinned, null, 2));
+    const buckets = { "acme-offsite": new Map<string, { body: Buffer; lastModified: string }>() };
+    const { execFile } = makeFakeS3(buckets);
+    const run = makeRunCommand({
+      execFile,
+      env,
+      now: () => 0,
+      nodeVersion: "22.15.0",
+      resolver: pinnedResolver({ s5cmd: { path: bound.path, sha256: bound.sha256 } }),
+    });
+    await expect(run({ command: ["doctor"], options: { config: join(dir, "config.json") } })).resolves.toBeDefined();
+
+    // Different bytes at the same path: the next report re-hashes, refuses, and says so with both digests.
+    writeFileSync(bound.path, "#!/bin/sh\necho swapped\n", { mode: 0o755 });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
+    expect(result.exitCode).toBe(3);
+    expect(refusal?.detail).toContain("does not match the pin");
+  });
+});
+
+/**
+ * Group C (BRANCH.md lot 9): the binding is mandatory, not best-effort. A binary the runner cannot hash is
+ * never spawned — not by the bucket probe, not by the container probe — and the refusal is still reported.
+ */
+describe("mandatory binding", () => {
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    W_KEY: "w-ak",
+    W_SECRET: "w-sk",
+    R_KEY: "r-ak",
+    R_SECRET: "r-sk",
+    P_KEY: "p-ak",
+    P_SECRET: "p-sk",
+  };
+
+  /** A kubectl source: the one transport that must never fall back to the name on `PATH`. */
+  const kubectlConfig = {
+    ...config,
+    source: {
+      ...config.source,
+      transport: "kubectl",
+      namespace: "geo-prod",
+      pod: "pg-primary-0",
+      container: "postgres",
+    },
+  };
+
+  it("spawns nothing at all when s5cmd is refused, and still reports the refusal", async () => {
+    const dir = workspace({ "config.json": config });
+    const spawned: string[] = [];
+    const run = makeRunCommand({
+      execFile: async (file) => {
+        spawned.push(file);
+        return { stdout: "", stderr: "", code: 0 };
+      },
+      env,
+      nodeVersion: "22.15.0",
+      // No `s5cmd` pin: the resolver refuses, so no client and no probe can exist.
+      resolver: new FileBinaryResolver({ mode: "lab", binaries: {}, registry: NO_REGISTRY, platform: "linux/amd64" }),
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    expect(result.exitCode).toBe(3);
+    const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
+    expect(refusal?.detail).toContain("s5cmd");
+    // The bucket is not probed either: the probe would have spawned the bytes the binding refused. The docker
+    // probe still runs — the container runtime needs no binding — but `s5cmd` never reaches a child process.
+    const probe = report.findings.find((finding) => finding.check === "writer-probe");
+    expect(probe?.detail).toContain("not probed");
+    expect(spawned).not.toContain("s5cmd");
+  });
+
+  it("does not probe the container when the kubectl binding is refused", async () => {
+    const dir = workspace({ "config.json": kubectlConfig });
+    // A real client file, pinned to a digest its bytes do not have: the refusal is the digest, not the path.
+    const boundKubectl = join(dir, "bound-kubectl");
+    writeFileSync(boundKubectl, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const spawned: string[] = [];
+    const run = makeRunCommand({
+      execFile: async (file) => {
+        spawned.push(file);
+        return { stdout: "", stderr: "", code: 0 };
+      },
+      env,
+      nodeVersion: "22.15.0",
+      // `s5cmd` binds; the container client is pinned to a digest its file does not have.
+      resolver: new FileBinaryResolver({
+        mode: "lab",
+        binaries: {
+          s5cmd: { path: stubBin, sha256: stubSha256 },
+          kubectl: { path: boundKubectl, sha256: "2".repeat(64) },
+        },
+        registry: NO_REGISTRY,
+        platform: "linux/amd64",
+      }),
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    expect(result.exitCode).toBe(3);
+    const refusal = report.findings.find((finding) => finding.check === "binary-binding" && finding.level === 3);
+    expect(refusal?.detail).toContain("kubectl refused at");
+    // No `kubectl` exec probe and no live query: the transport was never built. `s5cmd` still binds, so its
+    // own writer probe may run — it is the only binary allowed to reach a child process here.
+    expect(spawned).not.toContain("kubectl");
+    expect(spawned).not.toContain(boundKubectl);
   });
 });
