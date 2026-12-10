@@ -21,7 +21,7 @@ by the tenant on its own host, against its own primary and its own buckets.
 | Item | Where it comes from |
 |---|---|
 | `sentbase-recovery` CLI | this repo; `pip`-free, no runtime npm dependency, Node ≥ 22.15.0 |
-| `s5cmd` | your runner image; version and SHA-256 recorded in `tools/recovery-lab/versions.json` |
+| `s5cmd` | baked into the sentbase runner image (`/usr/local/bin/s5cmd`) and bound by the digest list the image carries (§2); a `lab` run may name its own file in `config.binaries.s5cmd` instead, and the version this branch was proven against is recorded in `tools/recovery-lab/versions.json` |
 | Configuration file | you write it, §2; it holds environment variable **names**, never values |
 | Private recovery key | you generate it with `keygen`, §3; sentbase never holds it |
 
@@ -40,6 +40,42 @@ One JSON file per tenant and cluster. `tenant`, `cluster`, `profile`, `source`, 
   name (no implicit suffix is read; when `writer.sessionToken` is configured, `config render` mounts key
   `sessionToken` from the `<cluster>-<target>-writer` Secret).
 - `checks[]`: your own SQL queries, one row each; `restore` runs them after the write probe.
+- `binaries.<name>`: **`lab` mode only** (see below). Where the tool finds `s5cmd` (and, on the `kubectl`
+  transport, `kubectl`), and the SHA-256 those bytes must have. `{ "path": "/usr/local/bin/s5cmd", "sha256":
+  "<64 hex>", "platform": "linux/amd64" }`; `path` absolute, `platform` optional. **The tool executes the pinned
+  file and nothing else.** A name on `PATH` is not a proof of anything.
+
+### Binary modes
+
+The runner decides once, at start-up, which contract it runs under, and `doctor` reports it as a level-0
+`binary-mode` finding.
+
+- **`image` — the default, and the only mode in the sentbase runner image.** Pins come *only* from the manifest
+  the image baked, `/usr/local/lib/sentbase-recovery/baked-digests.json`, which must name exactly `s5cmd` and
+  `kubectl` for the running platform. A `binaries` block, a register in the working directory and `PATH` are
+  **not read**: nothing a tenant writes can re-point a baked binary, and a missing, partial, malformed or
+  foreign-platform manifest stops the run.
+- **`lab` — explicit only:** `--lab` on the command line, or `SENTBASE_RECOVERY_MODE=lab`. It is the only mode
+  that accepts `binaries.<name>`, the register file and a `docker` digest baseline. Use it on a checkout, never
+  in a tenant pod.
+
+Every spawn is preceded by a hash of the file, in both modes. **What binds the hash to the execution** differs:
+in `image` mode the tool first requires that the running uid is not root, that the binary and every directory
+above it are owned by root and writable by no one, and that the mount is read-only — so the bytes it hashed are
+the bytes the kernel execs. In `lab` mode that guarantee does not hold: a lab runs as a normal user on a
+writable checkout, so the hash is only a check that the file has not changed yet. `ASSUMPTIONS.md` U10 states
+the boundary.
+
+There is no unbound execution path left in either mode. An `S3Client` cannot be constructed without a binding,
+and an `ExecTransport` over `kubectl` refuses at construction without one; only the `docker` client keeps a
+`lab`-only baseline, because the container runtime is not a runner binary. `doctor` therefore never probes a
+binary it has refused: it reports the refusal as a level-3 `binary-binding` finding and skips that side of the
+report.
+
+An integrity refusal mid-run is terminal. When a binary hashes to something other than its pin after the run
+started, `archive`, `backup` and `restore` stop at once and exit 3: the error is never folded into a per-target
+failure, never degrades an optional target, and never triggers another poll, another part or a retry — every
+later spawn would execute the same refused bytes.
 
 Validate before anything else: `sentbase-recovery config render --config config.json`. It prints the
 settings and objects and applies nothing.
@@ -173,7 +209,7 @@ Until R4 exists, only synthetic data may be archived.
 Local Docker lab only — never a real cluster. Run in this order:
 
 ```
-make lab-recovery-pin              # record the s5cmd release URL and SHA-256
+make lab-recovery-pin              # record the s5cmd release URL, archive SHA-256 and executable SHA-256
 make lab-recovery-up               # start pinned postgres:16-alpine + two VersityGW instances
 make lab-recovery-prove            # S1–S9, S11–S15, receipt R1
 make lab-recovery-drill SIZE_GB=n  # S10 timed restore on a synthetic database, receipt R2 (default n=1)

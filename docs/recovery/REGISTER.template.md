@@ -36,6 +36,31 @@ Notes:
 `R4 receipt` is the lot 0.2 evidence that the provider protects earlier versions from the `writer` key.
 Without it, only synthetic data may be archived.
 
+## Runner binaries
+
+In **`image` mode** — the default, and the only mode in the sentbase runner image — the runner executes the two
+binaries the image bakes, at the paths its manifest records, and takes their digests from that manifest only.
+The pinned values below are then exactly what the built image contains, which `make runner-image-test` proves;
+nothing in this table is read by a production runner. In **`lab` mode** (`--lab`), the same table is what
+`config.binaries.<name>` supplies, and the runner hashes the file before every spawn and refuses a digest that
+differs from the pin.
+
+| Binary | `config.binaries.<name>.path` | SHA-256 of the **executable** | Platform | Version | Admitted by | Reviewed on | Next review |
+|---|---|---|---|---|---|---|---|
+| `s5cmd` |  |  | `linux/amd64` |  |  |  |  |
+| `kubectl` |  |  | `linux/amd64` |  |  |  |  |
+
+Notes:
+- Record the digest of the file that runs. A release archive has a different SHA-256 from the executable
+  inside it; `tools/recovery-lab/versions.json` carries both for the version this branch was proven against
+  and is the place to copy an executable digest from.
+- Leaving the digest empty is only meaningful in `lab` mode, where the runner falls back to
+  `tools/admission/binaries.json`. That file pins archives for some entries, so a `s5cmd` downloaded from a
+  release must be pinned here: the runner refuses rather than guess. In `image` mode an empty column changes
+  nothing — the manifest is the only source, and the runner refuses when it is absent.
+- Rotate by re-running `doctor` after the update: the `binary-binding` finding carries both digests, which is
+  the evidence to record above.
+
 ## Drill and proof log
 
 | Date | Receipt | Profile | Size | RTO measured | RPO measured | `targetReached` | Run by |
