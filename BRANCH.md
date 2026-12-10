@@ -177,7 +177,12 @@ Final shape: 76 allow entries, 53 deny entries, 12 guard tests.
   - [x] `df -BG /` before the tests: 53 GB available (49 GB after the suite).
   - [x] `make lint` (fmt-check + clippy, exit 0), `make check-ts` (5 tsc projects, exit 0),
     `make check-no-python` ("No Python files found").
-  - [x] `make vitest MAXWORKERS=2`: 78 files / 1381 tests passed, clean on the first run;
-    `tests/tools/agent-settings.test.ts` runs its 12 tests.
+  - [x] `make vitest MAXWORKERS=2`: 78 files / 1381 tests passed. One intervening run failed
+    `tests/parity/sql-smoke.test.ts` (`timed out waiting for health endpoint: connect ECONNREFUSED
+    127.0.0.1:44499`); the same file, on the same code, then passed in isolation in 91 s and failed again in
+    11 s (`timed out waiting for pgwire data`) with the host at load 23–31. The suite starts the Rust node
+    binary and polls a 10 s readiness window, so this worktree is load-sensitive on that file; the runs
+    before and after it are green. Environment flake, unrelated to the permission change; CI stays the
+    authority for that suite.
   - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
   - [ ] Owner review; `BRANCH.md` removed in the last commit before merge.
