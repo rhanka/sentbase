@@ -178,7 +178,7 @@ These are the load-bearing files codex will touch first.
   doc); MVCC lives in `row_projection.rs`.
 - `tools/sentropic-poc/bench-concurrent.ts` — the multi-client harness
   to measure B.4's win. Has `OPENDB_PERF_TIMING=1` stderr capture.
-- `tools/pgbench-runner.sh` — pgbench runner with the `-I dtGvp`
+- `tools/pgbench-runner.ts` — pgbench runner with the `-I dtGvp`
   workaround. After A.11 COPY ships, switch back to default `-i`.
 
 ## Open user-decision items
