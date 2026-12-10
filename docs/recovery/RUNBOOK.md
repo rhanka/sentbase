@@ -209,7 +209,7 @@ Until R4 exists, only synthetic data may be archived.
 Local Docker lab only — never a real cluster. Run in this order:
 
 ```
-make lab-recovery-pin              # record the s5cmd release URL, archive SHA-256 and executable SHA-256
+make lab-recovery-pin              # record the s5cmd release URL and archive SHA-256 (executable digest from the admission register)
 make lab-recovery-up               # start pinned postgres:16-alpine + two VersityGW instances
 make lab-recovery-prove            # S1–S9, S11–S15, receipt R1
 make lab-recovery-drill SIZE_GB=n  # S10 timed restore on a synthetic database, receipt R2 (default n=1)

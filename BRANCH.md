@@ -407,3 +407,58 @@ commit per finding group.
   - [x] Built test images and `target/` removed; free space above the 50 GB stop line (57 GB after cleanup,
         2026-12-09; the shared toolchain image is kept).
   - [ ] PR body = this `BRANCH.md`; owner sign-off.
+
+### Review round 2 (ChatGPT GPT-6.2 review of `feat/recovery-runner-image-v2`) — applied
+
+Source: `.h2a/REVIEW-RUNIMG2-chatgpt.md` (verdict CHANGES). One test per finding; every guarantee of round 1
+kept. Docker was not reachable from the builder sandbox, so the gates below the findings were run as host
+equivalents and the conductor reruns the `make` forms.
+
+- [x] **P0 — manifest immutability enforced** (`binding.ts`): the baked manifest now gets the executables'
+      storage checks in image mode — root-owned, writable by no one, no symlink at any path component, on a
+      read-only mount — asserted by `FileBinaryResolver` before any digest from it is accepted (and by
+      `readBakedManifest` when given a probe); image mode also refuses a symlinked binary component. Tests:
+      writable, foreign-owned, symlinked and writable-mounted manifests, plus a symlinked binary.
+- [x] **P0 — docker transport refused in image mode** (`binding.ts`, `transport.ts`, `commands.ts`):
+      `assertDockerTransportAllowed` refuses `docker` in image mode with kind `integrity`; `ExecTransport`
+      refuses at construction when given the mode; every command binds its container client through the
+      helper, and `doctor` reports the refusal as a level-3 finding without probing. Allowed in `lab` only.
+      Tests: helper, transport constructor, doctor report and zero-spawn backup.
+- [x] **P0 — production mode enforced in the packaged image** (`binding.ts`, `Dockerfile.recovery-runner`):
+      the image bakes a root-owned read-only production marker (`production.json`, mode 0555) beside the
+      manifest; `parseMode` and a `lab` resolver under the marker refuse terminally with kind `integrity`.
+      Tests: marker-injected `parseMode`/resolver, plus the image test's marker and refusal steps.
+- [x] **P1 — integrity refusals terminal in every phase**: one shared predicate `isIntegrityRefusal`
+      (`isIntegrityFailure` kept as alias) is checked before any downgrade — optional heartbeat writes
+      (`archive-run.ts`), completion-marker publication (`backup-run.ts`), verification listing, heartbeat
+      and manifest reads and prune record reads (`commands.ts`), doctor probes, the init history read, lock
+      acquisition, and the restore heartbeat read and every replay handler (`restore-live.ts`, via
+      `aliveOrFallback`/`tailOrEmpty`). Tests: archive heartbeat, backup marker, verify in all three reads,
+      restore heartbeat and replay log-truncation.
+- [x] **P1 — missing bound files are integrity refusals** (`binding.ts`): missing, non-regular, unreadable
+      and non-executable bound files, and a file that becomes unreadable before hashing, all carry
+      `kind: "integrity"`. Test: all four shapes through `isIntegrityRefusal`.
+- [x] **P1 — lab digest derived from the admission register** (`tools/recovery-lab/common.ts`,
+      `versions.json`): `labResolver()` reads `tools/admission/binaries.json` at run time and refuses if the
+      lab archive no longer matches the registered one; the duplicated `executableSha256` copy is removed
+      from `versions.json` (lab archive aligned to the registered v2.3.0). Tests: no second copy, pin equals
+      the register's digest, archive equality with the register.
+- [x] **P1 — image ID captured from the build** (`Makefile`): `docker build --iidfile` writes
+      `tmp/ci/runner-image-id` directly; the post-build `docker image inspect` of the mutable tag is gone
+      and the image test still runs that exact ID. Test: static assertions on the Makefile.
+- [x] **P1 — APT authentication kept on** (`Dockerfile.recovery-runner`, `runner-image-inputs.ts`): the
+      `trusted=yes` / `AllowInsecureRepositories` snapshot stage is removed; the CA bundle is copied from
+      the digest-pinned Node stage (count asserted at build) and no package is installed. Test: static
+      assertions (no `trusted=yes`, no insecure options, no `apt-get`, bundle `COPY`, marker `chmod`).
+- [x] **P2 — test gaps closed**: manifest-storage tests (P0 above); heartbeat and completion-marker terminal
+      tests in `archive-run.test.ts`/`backup-run.test.ts`; the image test now also proves production-mode
+      refusal and a group-writable-manifest refusal in derived images, with both checks in its report.
+      Lab TOCTOU remains the documented lab limitation, unchanged.
+- [x] **Gates (host equivalents, 2026-12-09; Docker unreachable in the sandbox)** — `cargo fmt --check` and
+      `cargo clippy -- -D warnings` pass; `check-ts` pass; vitest recovery suite 501 pass; full vitest
+      1470 pass with only `protection-probe.test.ts` (20 tests) failing on the host `TMPDIR` inside the
+      worktree (its OUT-under-cwd refusal; passes on a pristine archive outside that layout, and the
+      conductor's in-container run has `TMPDIR` outside the workspace); `check-no-python` pass;
+      `scope-check` OK (44 paths, `SCOPE_RANGE=origin/main...HEAD`); `bash -n` on the image test; disk
+      above the 50 GB stop line before every run (52 GB free at the last check); `target/` created by the
+      host clippy run removed. The conductor reruns the `make` forms, including `runner-image-test`.

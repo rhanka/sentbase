@@ -52,8 +52,8 @@ differs from the pin.
 
 Notes:
 - Record the digest of the file that runs. A release archive has a different SHA-256 from the executable
-  inside it; `tools/recovery-lab/versions.json` carries both for the version this branch was proven against
-  and is the place to copy an executable digest from.
+  inside it; `tools/admission/binaries.json` carries both, and the lab derives the executable digest from
+  that register at run time.
 - Leaving the digest empty is only meaningful in `lab` mode, where the runner falls back to
   `tools/admission/binaries.json`. That file pins archives for some entries, so a `s5cmd` downloaded from a
   release must be pinned here: the runner refuses rather than guess. In `image` mode an empty column changes
