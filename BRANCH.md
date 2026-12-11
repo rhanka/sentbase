@@ -49,11 +49,11 @@ later edit cannot silently widen it again.
 
 | Previous entry | Verdict | Reason |
 | --- | --- | --- |
-| `Bash(make *)` | kept | The single documented entry point: `build`, `test`, `lint`, `check-ts`, `check-no-python`, `vitest`, `scope-check`, `commit`, `push`, lab targets. Kept broad on purpose: the Makefile is the reviewed policy surface (`harness.profile.json` forbids editing it without an exception). |
+| `Bash(make *)` | superseded | Round 1 kept the single documented entry point (`build`, `test`, `lint`, `check-ts`, `check-no-python`, `vitest`, `scope-check`, `commit`, `push`). Review round 2 showed one `*` also matched every goal, every option (`-f`, `-C`, `-E`, `--makefile`, `-i`, `-k`) and every makefile, so it is replaced by 12 exact target entries plus `Bash(make commit MSG=*)` and `Bash(make vitest MAXWORKERS=*)`. |
 | `Bash(rtk make *)` | removed | `rtk` is an undocumented wrapper: no file under `rules/`, `docs/`, `AGENTS.md` or `Makefile` mentions it, and `make` is granted directly. |
 | `Bash(rtk git add *)` | removed | Same wrapper, and it escaped the `git add` deny patterns below (deny matching is on the literal command string). |
-| `Bash(git add *)` | narrowed | Whole-tree staging: `.`, `-A`, `-u`, `--all` and glob spellings all matched, so the guards were spelling games. Replaced by one exact entry per top-level file an agent may stage. Review round 1 dropped the directory globs (`git add docs/*` and the like): `*` also matches the arguments that follow, so those entries also approved `git add docs/x.md -A`, `git add docs/x.md .track/…` and `git add docs/x.md -f .env`. Staging under a directory now prompts. |
-| `Bash(git status*)`, `Bash(git diff*)`, `Bash(git show*)`, `Bash(git log*)`, `Bash(git rev-parse*)`, `Bash(git ls-files*)`, `Bash(git branch --show-current)` | kept | Read-only inspection, needed by the branch/scope discipline; `--show-current` stays exact. |
+| `Bash(git add *)` | narrowed | Whole-tree staging: `.`, `-A`, `-u`, `--all` and glob spellings all matched, so the guards were spelling games. Replaced by one exact entry per top-level file an agent may stage. Review round 1 dropped the directory globs (`git add docs/*` and the like): `*` also matches the arguments that follow, so those entries also approved `git add docs/x.md -A`, `git add docs/x.md .track/…` and `git add docs/x.md -f .env`. Staging under a directory now prompts. Review round 2 added the two files this branch stages (`docs/agent-permissions.md`, `tests/tools/agent-settings.test.ts`), still one exact file per entry. |
+| `Bash(git status*)`, `Bash(git diff*)`, `Bash(git show*)`, `Bash(git log*)`, `Bash(git rev-parse*)`, `Bash(git ls-files*)`, `Bash(git branch --show-current)` | kept | Read-only inspection, needed by the branch/scope discipline; `--show-current` stays exact. Review round 2 dropped the bare duplicate of every `<subcommand> *` entry: a trailing `*` with a space before it also matches the bare command, so `Bash(git log *)` already runs `git log`. |
 | `Agent` | kept | `harness/review` requires at least two independent peer reviewers as subagents. A subagent inherits this same allow/deny policy, so it grants no authority the parent lacks. |
 | `Agent(*)` | removed | Same grant as bare `Agent`, second spelling; no repo agent definitions justify a type glob. |
 | 21 × `mcp__playwright__browser_*` | removed | The only references left in the tree are a `.playwright-mcp/` ignore line, an entry in `tools/no-python.ts` and an archived `docs/superpowers/plans/` plan; no rule, Makefile target, test or current workflow step needs the browser. `browser_click`, `browser_type`, `browser_fill_form`, `browser_file_upload`, `browser_evaluate` and `browser_handle_dialog` drive state outside `make`, which the make-only rule forbids. |
@@ -65,22 +65,23 @@ Added: GitHub read commands (`gh pr view|list|diff|checks`, `gh run view|list`, 
 `decision ls`, `journal status`, `audit`, `validate`, `events-contains`, `workspace-id`) and
 `git remote -v`. Bare `gh api` is deliberately not granted: it can POST, PUT and DELETE.
 
-## Deny list (53 entries)
+## Deny list (63 entries)
 
 | Deny entry | Reason |
 | --- | --- |
-| `Bash(git push --force*)`, `Bash(git push -f*)`, `Bash(git push *--force*)`, `Bash(git push *-f)`, `Bash(git push *-f *)`, `Bash(git push *+*)` | Force-push rewrites shared history; the branch lifecycle forbids it. A flag or a `+ref` refspec can sit anywhere in the argument list, so each position carries its own spelling (review round 1). |
+| `Bash(git push *-f*)`, `Bash(git push *--force*)`, `Bash(git push *+*)` | Force-push rewrites shared history; the branch lifecycle forbids it. Review round 2 collapsed the five position-specific spellings into one `*-f*` entry, which also catches a combined short flag (`git push origin -fu`), and kept the long form for the reader: `--force` already contains `-f`. `git push` has no allow entry at all. |
 | `Bash(git -c*)` | `git -c core.hooksPath=/dev/null commit` neutralises the hook the `commit -n` deny protects (review round 1). |
 | `Bash(git reset --hard*)`, `Bash(git reset --keep*)`, `Bash(git reset --merge*)`, `Bash(git checkout -- .)` | Discards uncommitted work and re-points the branch without a reviewed revert; `--keep`, `--merge` and `git checkout -- .` were the remaining working-tree modes (review round 1). |
-| `Bash(git clean -f*)`, `Bash(git clean *-f*)` | Deletes untracked files, including a `BRANCH.md` not yet committed. Narrowed from `Bash(git clean*)` in review round 1 so a dry run (`git clean -n`) prompts instead of being refused. |
-| `Bash(git add .)`, `Bash(git add -A*)`, `Bash(git add --all*)`, `Bash(git add -u*)` | Whole-tree staging bypasses selective staging (`rules/MASTER.md`). |
-| `Bash(git add *..*)` | A path prefix would otherwise accept `git add docs/../.track/…`. |
-| `Bash(git commit --no-verify*)`, `Bash(git commit -n*)` | The `commit-msg` attribution hook is the enforced no-attribution gate. |
+| `Bash(git clean -*f*)`, `Bash(git clean *-f*)` | Deletes untracked files, including a `BRANCH.md` not yet committed. Widened in review round 2 from `-f*` to `-*f*` so a combined flag (`git clean -df`) is refused; a dry run (`git clean -n`, `git clean --dry-run`) still prompts instead of being refused. |
+| `Bash(git add .)`, `Bash(git add -*)`, `Bash(git add *..*)` | Whole-tree staging bypasses selective staging (`rules/MASTER.md`). Review round 2 folded the four option entries into `Bash(git add -*)`, so `-A`, `-u`, `--all`, `-f` and `git add -- .` are one class, and kept `*..*` for a traversal prefix. |
+| `Bash(git commit *--no-verify*)`, `Bash(git commit -n*)`, `Bash(git commit *-n)` | The `commit-msg` attribution hook is the enforced no-attribution gate. Review round 2 widened `--no-verify*` to any position (`git commit -m x --no-verify`) and added the trailing `-n` spelling. |
 | `Bash(git *--output*)` | `git diff`, `git log` and `git show` accept `--output=<file>`, a write dressed as a read. |
-| `Bash(git show *:*.env*)`, `Read(./.env*)`, `Read(**/.env*)`, `Read(**/*.env)` | Secret files stay unreadable to the agent: the dotfile spelling, a committed `prod.env` (which `.gitignore` does not cover) and the object spelling (review round 1). |
-| `Bash(make -f*)`, `Bash(make *-f *)`, `Bash(make --file*)`, `Bash(make *--file*)` | Review round 1: `make -f` runs a recipe from any makefile, spending the authority `Bash(make *)` delegates on a file no review saw. |
-| `Bash(make -C*)`, `Bash(make *-C *)`, `Bash(make --directory*)`, `Bash(make *--directory*)` | Same, through the working directory; the repository Makefile only runs from the worktree root. |
-| `Bash(make *--eval*)` | `--eval` injects a rule as text on the command line. |
+| `Bash(git show *.env*)`, `Bash(git log -p*)`, `Bash(git log *-p)`, `Bash(git log *-p *)`, `Bash(git log *--patch*)`, `Bash(git log -u*)`, `Bash(git log *-u)`, `Bash(git log *-u *)`, `Bash(git log *--unified*)` | A committed `.env` is printed by a patch or by an object spelling. Review round 2 widened `git show *:*.env*` to any object with an env path, and added the eight `git log` patch spellings: `-p`, `--patch`, `-u` and `--unified`, each in four positions. `Bash(git log *-p*)` is deliberately not used, because it also matches `--pretty` and `--no-patch`. |
+| `Read(./.env*)`, `Read(**/.env*)`, `Read(**/*.env)` | Secret files stay unreadable inside the checkout: the dotfile spellings, and a committed `prod.env` (which `.gitignore` does not cover). |
+| `Read(//**/.env*)`, `Read(//**/*.env)`, `Read(~/**/.env*)`, `Read(~/**/*.env)` | Review round 2: a relative `Read` rule only covers this checkout, so a `.env` under `/srv` or `/etc` stayed readable. `//` anchors at the filesystem root and `~/` at the home directory; both spellings are kept although `//` already spans home. |
+| `Bash(make -f*)`, `Bash(make --file*)`, `Bash(make --makefile*)`, `Bash(make -C*)`, `Bash(make --directory*)` | `make -f` runs a recipe from any makefile and `make -C` from any directory, spending the authority of a make grant on a file no review saw; the repository Makefile only runs from the worktree root. Review round 2 re-anchored every pattern at the first argument, after `Bash(make *-f *)` refused a commit message containing ` -f `. |
+| `Bash(make -E*)`, `Bash(make --eval*)` | `--eval` injects a rule as text on the command line, and `-E` is its short form (review round 2). |
+| `Bash(make -i*)`, `Bash(make --ignore-errors*)`, `Bash(make -k*)`, `Bash(make --keep-going*)` | Review round 2: these relax a failing prerequisite or recipe, which would let `make push` ignore a failed `check-push-attribution`. |
 | `Bash(rm -rf /)`, `Bash(rm -rf --no-preserve-root*)`, `Bash(rm -rf /etc*)`, `Bash(rm -rf /usr*)`, `Bash(rm -rf /bin*)`, `Bash(rm -rf /sbin*)`, `Bash(rm -rf /lib*)`, `Bash(rm -rf /boot*)`, `Bash(rm -rf /var*)`, `Bash(rm -rf /root*)`, `Bash(rm -rf /dev*)`, `Bash(rm -rf /proc*)`, `Bash(rm -rf /sys*)` | Irreversible deletion of the root or a system tree. Narrowed from `Bash(rm -rf /*)` in review round 1: `/tmp` and the workspace roots are absent, so `rm -rf /tmp/build-out` prompts rather than being refused. |
 | `Bash(docker system prune*)` | Destroys the pinned toolchain image and every lab volume on the host. |
 | `Bash(gh repo delete*)`, `Bash(gh repo archive*)` | Repository-level GitHub destruction; owner-only, never an agent action. |
@@ -136,6 +137,47 @@ with no edit needed.
 
 Final shape: 76 allow entries, 53 deny entries, 12 guard tests.
 
+## Review round 2 (ChatGPT)
+
+Verdict CHANGES in `.h2a/REVIEW-gov10-chatgpt.md`: four P1 and three P2. The review judged the policy
+against the permission reference, which this worktree had only reproduced from memory; the four matching
+rules it turns on were read from `code.claude.com/docs/en/permissions` on 2026-12-11 and are now written
+into `docs/agent-permissions.md` and replayed by the guard test.
+
+- [x] **P1-1 — the `Bash(make *)` wildcard.** Replaced by 14 entries: one exact text per granted target
+  (`help`, `lint`, `fmt-check`, `clippy`, `build`, `test`, `check-ts`, `check-no-python`, `vitest`, `check`,
+  `scope-check`, `push`) plus `Bash(make commit MSG=*)` and `Bash(make vitest MAXWORKERS=*)`. One `*` stood
+  for any text, so the wildcard also matched every undocumented goal, every option and every makefile. The
+  guard asserts that no allow entry reaches a make option (`make -f`, `--file`, `--makefile`, `-C`,
+  `--directory`, `-E`, `--eval`, `-i`, `-k`, `--ignore-errors`, `--keep-going`, before or after the goal).
+- [x] **P1-2 — `make push -i`.** `make push` is now an exact entry, so an appended option prompts, and the
+  first-position spellings of `-i`, `-k`, `--ignore-errors` and `--keep-going` are denied: each one relaxes a
+  failing prerequisite, which would let a push skip `check-push-attribution`.
+- [x] **P1-3 — the staging guard.** `stagingViolations` canonicalises the target with `posix.normalize`
+  before any exclusion check, refuses a target whose canonical form differs from its spelling, and refuses
+  anything that is not one regular file in the worktree. `git add docs`, `git add .github`,
+  `git add ./Makefile`, `git add rules/../Makefile` and `git add -- .` are refused, and all five are fixtures
+  of `BROADER_ENTRIES`; the deny list gained `Bash(git add -*)` for the option class.
+- [x] **P1-4 — secrets.** `Bash(git log)` patch spellings are denied in four positions each for `-p`,
+  `--patch`, `-u` and `--unified`; `Bash(git show *:*.env*)` widened to `Bash(git show *.env*)`; and the
+  `Read` deny list gained `Read(//**/.env*)`, `Read(//**/*.env)`, `Read(~/**/.env*)` and `Read(~/**/*.env)`.
+  A matcher test shows a relative rule cannot see `/srv/app/.env` while the absolute one does.
+- [x] **P2-1 — deny spellings.** `Bash(git push *-f*)` covers the combined `-fu` flag, `Bash(git add -*)`
+  covers `git add -- .`, `Bash(git clean -*f*)` covers `git clean -df`, and
+  `Bash(git commit *--no-verify*)` covers the flag after the message. Every one carries a probe.
+- [x] **P2-2 — the commit message false positive.** `Bash(make *-f *)`, `Bash(make *-C *)`,
+  `Bash(make *--file*)`, `Bash(make *--directory*)` and `Bash(make *--eval*)` are gone: they matched the text
+  of `make commit MSG="… -f …"`, the documented way to pass a message. Every make option pattern is anchored
+  at the first argument position, and two probes assert that a message containing ` -f `, `-C` and `-u -p`
+  runs. An option appended after a variable value is left to the prompt and recorded as a residual limit.
+- [x] **P2-3 — the matcher replay.** The guard test now replays the documented rules: a trailing `*` with a
+  space before it also matches the bare command (so the 15 bare duplicates of `<subcommand> *` are dropped),
+  the space is part of the rule, every subcommand of a compound command must pass, and `Read` is a gitignore
+  path pattern anchored by `//`, `~/`, `/` or `./` with a bare name matching at any depth. Six independent
+  tests fix that replay against the reference examples before the policy is judged with it.
+
+Final shape: 71 allow entries, 63 deny entries, 22 tests (6 matcher, 16 policy).
+
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
@@ -147,6 +189,10 @@ Final shape: 76 allow entries, 53 deny entries, 12 guard tests.
   audit found still open. No new scope.
 - 2026-12-09 builder (review round 1): treated the Muse CHANGES verdict as the conductor's list, fixed the
   four P1 and the five P2 that needed an edit, and re-ran the gates. No scope change, no new path.
+- 2026-12-11 builder (review round 2): took the P1/P2 list as the conductor's instruction and read the
+  permission reference the review cites, which is not in the repository; the four matching rules it states
+  are now quoted in `docs/agent-permissions.md` with the read date, so the next round can check them. No
+  scope change: the same four files, no path exception, no Makefile edit.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -184,5 +230,18 @@ Final shape: 76 allow entries, 53 deny entries, 12 guard tests.
     binary and polls a 10 s readiness window, so this worktree is load-sensitive on that file; the runs
     before and after it are green. Environment flake, unrelated to the permission change; CI stays the
     authority for that suite.
+  - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
+- [x] **Lot 6 — Review round 2 (ChatGPT)**
+  - [x] Answer P1-1 to P1-4 and P2-1 to P2-3 (see the section above); every item needed an edit.
+  - [x] Read the permission reference the review cites (`code.claude.com/docs/en/permissions`, absent from the
+    repository) and record the four matching rules it turns on in `docs/agent-permissions.md` with the read
+    date, so the next round checks them against the same text.
+  - [x] `make lint` (fmt-check + clippy, exit 0), `make check-ts` (5 tsc projects, exit 0).
+  - [x] `make vitest MAXWORKERS=2`: 78 files / 1391 tests passed, `tests/tools/agent-settings.test.ts` at
+    22 tests. Two earlier runs failed on files this branch does not touch, at host load 42–53:
+    `tests/cnpg-lab/review.test.ts` timed out twice on a 30 s per-test budget (both green on the next run),
+    and `tests/parity/sql-smoke.test.ts` failed twice on the readiness window — round 1 recorded the same
+    file with the same signature. Environment flake; CI stays the authority for it.
+  - [x] `make check-no-python` ("No Python files found").
   - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
   - [ ] Owner review; `BRANCH.md` removed in the last commit before merge.
