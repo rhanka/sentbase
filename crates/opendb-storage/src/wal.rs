@@ -337,21 +337,22 @@ fn decode_frame(
     payload: &[u8],
     record_index: usize,
 ) -> OpenDbResult<CommitRecord> {
-    let raw_record: serde_json::Value = serde_json::from_slice(payload).map_err(|error| {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: Option<u64>,
+    }
+    let version: Version = serde_json::from_slice(payload).map_err(|error| {
         OpenDbError::Storage(format!(
             "read wal {} record {record_index}: decode json: {error}",
             path.display()
         ))
     })?;
-    let record_version = raw_record
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            OpenDbError::Storage(format!(
-                "read wal {} record {record_index}: missing commit record version",
-                path.display()
-            ))
-        })?;
+    let record_version = version.version.ok_or_else(|| {
+        OpenDbError::Storage(format!(
+            "read wal {} record {record_index}: missing commit record version",
+            path.display()
+        ))
+    })?;
 
     if record_version != u64::from(CommitRecord::VERSION) {
         return Err(OpenDbError::Storage(format!(
@@ -362,15 +363,106 @@ fn decode_frame(
         )));
     }
 
-    let record: CommitRecord = serde_json::from_value(raw_record).map_err(|error| {
+    let decode_error = |error: &dyn std::fmt::Display| {
         OpenDbError::Storage(format!(
             "read wal {} record {record_index}: decode commit record version {}: {error}",
             path.display(),
             CommitRecord::VERSION
         ))
-    })?;
+    };
+    // Decode new records directly. Legacy JSONB and Float64 values can
+    // contain decimal tokens that the workspace JSON parser rounds.
+    if [b"\"Json\"".as_slice(), b"\"Float64\"".as_slice()]
+        .iter()
+        .any(|tag| payload.windows(tag.len()).any(|window| window == *tag))
+    {
+        let text = std::str::from_utf8(payload).map_err(|error| decode_error(&error))?;
+        let mut raw = crate::jsonb::Jsonb::parse_wal(text).map_err(|error| decode_error(&error))?;
+        normalize_legacy_values(&mut raw);
+        serde_json::from_str(&raw.to_string()).map_err(|error| decode_error(&error))
+    } else {
+        serde_json::from_slice(payload).map_err(|error| decode_error(&error))
+    }
+}
 
-    Ok(record)
+fn normalize_legacy_values(record: &mut crate::jsonb::Jsonb) {
+    use crate::jsonb::Jsonb;
+    fn field<'a>(value: &'a mut Jsonb, name: &str) -> Option<&'a mut Jsonb> {
+        match value {
+            Jsonb::Object(fields) => fields.get_mut(name),
+            _ => None,
+        }
+    }
+    fn normalize(value: &mut Jsonb) {
+        let Jsonb::Object(variants) = value else {
+            return;
+        };
+        // Match only typed storage values. JSONB objects may use any of
+        // these strings as ordinary keys.
+        if let Some(value @ Jsonb::Number(_)) = variants.get_mut("Float64") {
+            let number = value.to_string();
+            *value = Jsonb::Scalar(serde_json::Value::String(number));
+        } else if let Some(json) = variants.get("Json") {
+            let text = json.to_string();
+            let canonical = json.canonical_key();
+            if serde_json::from_str(&text)
+                .is_ok_and(|native| crate::row_projection::jsonb_key(&native) == canonical)
+            {
+                return;
+            }
+            variants.remove("Json");
+            variants.insert(
+                "JsonKey".to_owned(),
+                Jsonb::Object(
+                    [
+                        (
+                            "canonical".to_owned(),
+                            Jsonb::Scalar(serde_json::Value::String(canonical)),
+                        ),
+                        (
+                            "json".to_owned(),
+                            Jsonb::Scalar(serde_json::Value::String(text)),
+                        ),
+                    ]
+                    .into(),
+                ),
+            );
+        }
+    }
+    fn normalize_default(column: &mut Jsonb) {
+        if let Some(value) = field(column, "default").and_then(|default| field(default, "Const")) {
+            normalize(value);
+        }
+    }
+    let Some(Jsonb::Array(mutations)) = field(record, "mutations") else {
+        return;
+    };
+    for mutation in mutations {
+        for (variant, column_values) in [("InsertRow", "values"), ("UpdateRow", "assignments")] {
+            if let Some(Jsonb::Array(values)) =
+                field(mutation, variant).and_then(|row| field(row, column_values))
+            {
+                for column in values {
+                    if let Some(value) = field(column, "value") {
+                        normalize(value);
+                    }
+                }
+            }
+        }
+        if let Some(Jsonb::Array(columns)) =
+            field(mutation, "CreateTable").and_then(|table| field(table, "columns"))
+        {
+            for column in columns {
+                normalize_default(column);
+            }
+        }
+        if let Some(column) = field(mutation, "AlterTable")
+            .and_then(|alter| field(alter, "op"))
+            .and_then(|op| field(op, "AddColumn"))
+        {
+            normalize_default(column);
+        }
+    }
 }
 
 fn containing_dir(path: &std::path::Path) -> PathBuf {
@@ -1086,6 +1178,34 @@ mod tests {
         let error = wal.read_all().await.expect_err("reject reserved field");
         assert!(error.to_string().contains("record 0"));
         assert!(error.to_string().contains("invalid reserved header value"));
+    }
+
+    #[tokio::test]
+    async fn wal_replays_legacy_jsonb_objects_and_exact_number_tokens() {
+        use crate::commit_stream::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("commit.wal");
+        let create = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"CreateTable":{"table":"docs","columns":[{"name":"id","data_type":"Json","primary_key":true}]}}]}"#;
+        let insert = br#"{"version":2,"tx_id":2,"range_id":1,"ts":2,"actor":"system","mutations":[{"InsertRow":{"table":"docs","key":"{\"$serde_json::private::Number\":\"1.0\"}","values":[{"column":"id","value":{"Json":{"$serde_json::private::Number":"1.0"}}}]}},{"InsertRow":{"table":"docs","key":"9007199254740993.0","values":[{"column":"id","value":{"Json":9007199254740993.0}}]}}]}"#;
+        let mut frames = encode_raw_payload_frame(create);
+        frames.extend(encode_raw_payload_frame(insert));
+        fs::write(&path, frames).await.unwrap();
+
+        let records = Wal::new(path).read_all().await.unwrap();
+        let projection = crate::row_projection::RowProjection::rebuild(&records).unwrap();
+        let rows = &projection.table("docs").unwrap().rows;
+        let object = &rows[r#"{"$serde_json::private::Number":"1.0"}"#]["id"];
+        assert_eq!(
+            object,
+            &Value::Json(serde_json::json!({"$serde_json::private::Number": "1.0"}))
+        );
+        let number = &rows["9007199254740993.0"]["id"];
+        assert_eq!(
+            number.as_jsonb().unwrap().canonical_key(),
+            "9007199254740993"
+        );
+        // Ordinary workspace consumers still use serde_json's native range.
+        assert!(serde_json::from_str::<serde_json::Number>("1e400").is_err());
     }
 
     #[tokio::test]
