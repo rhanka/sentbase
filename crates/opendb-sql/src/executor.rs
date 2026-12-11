@@ -1,9 +1,10 @@
-use crate::ast::{Predicate, QueryResult, Statement};
+use crate::ast::{ConflictTarget, Predicate, QueryResult, Statement};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, TransactionId};
 use opendb_storage::commit_stream::{
-    ColumnDefinition, ColumnType, ColumnValue, CommitRecord, DefaultExpr, Mutation, Value,
+    ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind, DefaultExpr, Mutation,
+    Value,
 };
-use opendb_storage::row_projection::RowProjection;
+use opendb_storage::row_projection::{RowProjection, Table, values_equal};
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
 
@@ -41,6 +42,15 @@ pub struct SqlEngine {
 
 impl SqlEngine {
     pub fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        if let Statement::InsertBatch(rows) = statement {
+            let mut staged = self.clone();
+            let results = rows
+                .into_iter()
+                .map(|row| staged.execute(row))
+                .collect::<OpenDbResult<Vec<_>>>()?;
+            *self = staged;
+            return Ok(merge_insert_results(results));
+        }
         if let Statement::DoBlock {
             inner,
             swallow_duplicate,
@@ -98,11 +108,16 @@ impl SqlEngine {
                 values,
                 value_exprs,
                 returning,
+                on_conflict,
             } => {
                 let table_state = self
                     .projection
                     .table(&table)
                     .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+                let arbiters = on_conflict
+                    .as_ref()
+                    .map(|target| conflict_arbiters(&table, table_state, target))
+                    .transpose()?;
                 // Deferred VALUES expressions evaluate only after the
                 // target table resolves, so a missing table reports
                 // 42P01 instead of a jsonb runtime error from parse time.
@@ -145,11 +160,25 @@ impl SqlEngine {
                 // Sprint 16.A: build the RETURNING projection from the
                 // freshly-materialized column values (defaults already
                 // applied by `materialize_insert_values`).
-                let returning_result = if let Some(spec) = &returning {
-                    Some(project_returning(&columns, &column_values, spec)?)
-                } else {
-                    None
-                };
+                let returning_result = returning
+                    .as_ref()
+                    .map(|spec| project_returning(&columns, &column_values, spec))
+                    .transpose()?;
+                if arbiters.as_ref().is_some_and(|names| {
+                    table_state.has_insert_conflict(&table, &row_key, &column_values, names)
+                }) {
+                    let mut result = returning_result.unwrap_or_else(|| QueryResult::Command {
+                        tag: "INSERT 0 0".to_owned(),
+                    });
+                    if let QueryResult::Rows {
+                        rows, command_tag, ..
+                    } = &mut result
+                    {
+                        rows.clear();
+                        *command_tag = Some("INSERT 0 0".to_owned());
+                    }
+                    return Ok(PreparedQuery::Read { result, route });
+                }
                 self.prepare_write_with_returning(
                     vec![Mutation::InsertRow {
                         table,
@@ -201,7 +230,7 @@ impl SqlEngine {
                 "CREATE INDEX",
                 RouteIntent::Root,
             ),
-            Statement::DoBlock { .. } => Err(OpenDbError::Sql(
+            Statement::DoBlock { .. } | Statement::InsertBatch(_) => Err(OpenDbError::Sql(
                 "DO blocks must be executed via SqlEngine::execute".to_owned(),
             )),
             Statement::DeleteRow {
@@ -713,6 +742,7 @@ impl SqlEngine {
             QueryResult::Rows {
                 columns: column_names,
                 column_types: Vec::new(),
+                command_tag: None,
                 rows: final_rows,
             },
             route,
@@ -964,6 +994,7 @@ impl SqlEngine {
             QueryResult::Rows {
                 columns: column_names,
                 column_types: Vec::new(),
+                command_tag: None,
                 rows: final_rows,
             },
             RouteIntent::Scan {
@@ -1154,6 +1185,7 @@ fn finish_joined(
         QueryResult::Rows {
             columns,
             column_types: Vec::new(),
+            command_tag: None,
             rows: final_rows,
         },
         RouteIntent::Scan { table: left_table },
@@ -1849,6 +1881,7 @@ impl SqlEngine {
         Ok(QueryResult::Rows {
             columns: column_names,
             column_types: Vec::new(),
+            command_tag: None,
             rows: vec![row],
         })
     }
@@ -2094,6 +2127,7 @@ impl SqlEngine {
             QueryResult::Rows {
                 columns: output_columns,
                 column_types: Vec::new(),
+                command_tag: None,
                 rows: final_rows,
             },
             route,
@@ -2180,13 +2214,13 @@ fn evaluate_predicate(
     };
     let ordering = compare_values(&lhs, &rhs);
     Ok(match &predicate.op {
-        WhereOp::Eq => lhs == rhs,
-        WhereOp::NotEq => lhs != rhs,
+        WhereOp::Eq => values_equal(&lhs, &rhs),
+        WhereOp::NotEq => !values_equal(&lhs, &rhs),
         WhereOp::Lt => ordering == std::cmp::Ordering::Less,
         WhereOp::Lte => ordering != std::cmp::Ordering::Greater,
         WhereOp::Gt => ordering == std::cmp::Ordering::Greater,
         WhereOp::Gte => ordering != std::cmp::Ordering::Less,
-        WhereOp::In(values) => values.iter().any(|v| v == &lhs),
+        WhereOp::In(values) => values.iter().any(|value| values_equal(value, &lhs)),
         WhereOp::IsNull => matches!(lhs, Value::Null),
         WhereOp::IsNotNull => !matches!(lhs, Value::Null),
     })
@@ -2349,6 +2383,90 @@ fn parse_text_to_timestamp(text: &str) -> Option<i64> {
     None
 }
 
+fn not_null_violation(table: &str, column: &ColumnDefinition) -> OpenDbError {
+    OpenDbError::NotNullViolation {
+        table: table.to_owned(),
+        column: column.name.clone(),
+    }
+}
+
+fn conflict_arbiters(
+    table: &str,
+    state: &Table,
+    target: &ConflictTarget,
+) -> OpenDbResult<Vec<String>> {
+    let primary_name = state.primary_key_name(table);
+    let primary_columns = state.primary_key_columns();
+    let candidates = std::iter::once((
+        primary_name.as_str(),
+        primary_columns
+            .iter()
+            .map(|(_, column)| column.name.as_str())
+            .collect::<Vec<_>>(),
+    ))
+    .chain(state.constraints.iter().filter_map(|constraint| {
+        let ConstraintKind::Unique { columns } = &constraint.kind else {
+            return None;
+        };
+        Some((
+            constraint.name.as_str(),
+            columns.iter().map(String::as_str).collect(),
+        ))
+    }));
+    let matching = candidates
+        .filter(|(name, columns)| match target {
+            ConflictTarget::Any => true,
+            ConflictTarget::Columns(target) => {
+                let columns: std::collections::BTreeSet<_> = columns.iter().copied().collect();
+                columns == target.iter().map(String::as_str).collect()
+            }
+            ConflictTarget::Constraint(target) => *name == target,
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return Err(match target {
+            ConflictTarget::Constraint(name) => OpenDbError::Sql(format!(
+                "42704: constraint \"{name}\" for table \"{table}\" does not exist or is not unique"
+            )),
+            _ => OpenDbError::InvalidConflictTarget,
+        });
+    }
+    Ok(matching)
+}
+
+/// Combine the per-row results of one VALUES statement.
+pub fn merge_insert_results(results: Vec<QueryResult>) -> QueryResult {
+    let mut count = 0;
+    let mut returning = None;
+    for result in results {
+        match result {
+            QueryResult::Command { tag } => count += usize::from(tag == "INSERT 0 1"),
+            QueryResult::Rows {
+                columns,
+                column_types,
+                mut rows,
+                ..
+            } => {
+                count += rows.len();
+                let (_, _, collected) =
+                    returning.get_or_insert_with(|| (columns, column_types, Vec::new()));
+                collected.append(&mut rows);
+            }
+        }
+    }
+    let tag = format!("INSERT 0 {count}");
+    match returning {
+        Some((columns, column_types, rows)) => QueryResult::Rows {
+            columns,
+            column_types,
+            rows,
+            command_tag: Some(tag),
+        },
+        None => QueryResult::Command { tag },
+    }
+}
+
 fn materialize_insert_values(
     table: &str,
     schema: &[ColumnDefinition],
@@ -2369,10 +2487,7 @@ fn materialize_insert_values(
             for (column, value) in schema.iter().zip(values) {
                 let value = coerce_value(value, &column.data_type);
                 if value.is_null() && !column.nullable {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "column {} on table {table} is NOT NULL",
-                        column.name
-                    )));
+                    return Err(not_null_violation(table, column));
                 }
                 if !value.is_null() && !value_matches_type(&value, &column.data_type) {
                     return Err(OpenDbError::InvalidInput(format!(
@@ -2418,10 +2533,7 @@ fn materialize_insert_values(
                         let value = coerce_value(value.clone(), &column.data_type);
                         if value.is_null() {
                             if !column.nullable {
-                                return Err(OpenDbError::InvalidInput(format!(
-                                    "column {} on table {table} is NOT NULL",
-                                    column.name
-                                )));
+                                return Err(not_null_violation(table, column));
                             }
                             value
                         } else {
@@ -2464,8 +2576,19 @@ fn project_returning(
         .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
         .collect();
     Ok(QueryResult::Rows {
+        column_types: column_names
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .find(|column| &column.name == name)
+                    .expect("resolved RETURNING column")
+                    .data_type
+                    .clone()
+            })
+            .collect(),
         columns: column_names,
-        column_types: Vec::new(),
+        command_tag: Some("INSERT 0 1".to_owned()),
         rows: vec![row_values],
     })
 }
@@ -2490,6 +2613,7 @@ fn project_returning_rows(
     Ok(QueryResult::Rows {
         columns: column_names,
         column_types: Vec::new(),
+        command_tag: None,
         rows: materialized,
     })
 }
@@ -2506,15 +2630,15 @@ fn column_names_for_returning(
             let mut resolved = Vec::with_capacity(names.len());
             for name in names {
                 let bare = column_basename(name);
-                let exists = columns
+                let column = columns
                     .iter()
-                    .any(|c| c.name == name.as_str() || c.name == bare);
-                if !exists {
+                    .find(|c| c.name == name.as_str() || c.name == bare);
+                let Some(column) = column else {
                     return Err(OpenDbError::Sql(format!(
                         "RETURNING column {name} not in table"
                     )));
-                }
-                resolved.push(bare.to_owned());
+                };
+                resolved.push(column.name.clone());
             }
             Ok(resolved)
         }
@@ -2560,10 +2684,7 @@ fn default_value_for_column(
     match &column.default {
         Some(DefaultExpr::Const(value)) => {
             if value.is_null() && !column.nullable {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL but DEFAULT NULL",
-                    column.name
-                )));
+                return Err(not_null_violation(table, column));
             }
             let coerced = coerce_value(value.clone(), &column.data_type);
             if !coerced.is_null() && !value_matches_type(&coerced, &column.data_type) {
@@ -2596,10 +2717,7 @@ fn default_value_for_column(
             if column.nullable {
                 Ok(Value::Null)
             } else {
-                Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL and has no DEFAULT; INSERT must provide a value",
-                    column.name
-                )))
+                Err(not_null_violation(table, column))
             }
         }
     }
@@ -2651,6 +2769,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );
@@ -2677,6 +2796,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(2), Value::Text("Grace".to_owned())]],
             }
         );
@@ -2687,6 +2807,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: Vec::new(),
             }
         );
@@ -3140,6 +3261,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["token".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![
                     Value::Text("a=b".to_owned()),
                     Value::Text("Ada".to_owned())
@@ -3165,6 +3287,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![
                     Value::Int64(1),
                     Value::Text("Ada, Lovelace".to_owned())
@@ -3218,6 +3341,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![
                     vec![Value::Int64(1), Value::Text("Ada".to_owned())],
                     vec![Value::Int64(2), Value::Text("Grace".to_owned())],
@@ -3249,6 +3373,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );
@@ -3292,6 +3417,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: Vec::new(),
             }
         );
@@ -3316,6 +3442,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );
@@ -3368,7 +3495,7 @@ mod tests {
         let duplicate =
             engine.execute(parse("INSERT INTO accounts VALUES ('Grace', 1)").expect("parse"));
 
-        assert!(matches!(duplicate, Err(OpenDbError::InvalidInput(_))));
+        assert!(matches!(duplicate, Err(OpenDbError::DuplicateKey { .. })));
         assert_eq!(engine.commits().len(), 2);
     }
 
@@ -3540,6 +3667,82 @@ mod tests {
     }
 
     #[test]
+    fn composite_jsonb_keys_use_exact_numeric_equality_through_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(
+            &mut engine,
+            "CREATE TABLE documents (data JSONB, id INT, PRIMARY KEY (data, id))",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "INSERT INTO documents VALUES ('1.00'::jsonb, 1)",
+        )
+        .unwrap();
+        exec(&mut engine, r#"INSERT INTO documents VALUES ('{"b":[-0.0,1e1],"a":9007199254740993.001}'::jsonb, 1)"#).unwrap();
+
+        let mut commits = engine.commits().to_vec();
+        let Mutation::InsertRow { key, .. } = &mut commits[1].mutations[0] else {
+            panic!("expected an INSERT");
+        };
+        // WAL records written before canonicalization used the JSON spelling.
+        *key = "4:1.001:1".to_owned();
+        let persisted = serde_json::to_vec(&commits).unwrap();
+        let mut reopened =
+            SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
+        for sql in [
+            "INSERT INTO documents VALUES ('1.0'::jsonb, 1)",
+            r#"INSERT INTO documents VALUES ('{"a":9007199254740993001e-3,"b":[0,10.0]}'::jsonb, 1)"#,
+        ] {
+            assert!(
+                matches!(
+                    exec(&mut reopened, sql),
+                    Err(OpenDbError::DuplicateKey { .. })
+                ),
+                "{sql}"
+            );
+        }
+        exec(
+            &mut reopened,
+            r#"INSERT INTO documents VALUES ('{"a":9007199254740993.002,"b":[0,10]}'::jsonb, 1)"#,
+        )
+        .unwrap();
+        let found = exec(
+            &mut reopened,
+            "SELECT * FROM documents WHERE data = '1.00'::jsonb AND id = 1",
+        )
+        .unwrap();
+        assert!(matches!(found, QueryResult::Rows { rows, .. } if rows.len() == 1));
+    }
+
+    #[test]
+    fn targeted_conflict_skips_only_a_matching_unique_constraint() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, label TEXT, PRIMARY KEY (a,b))",
+            "ALTER TABLE pairs ADD CONSTRAINT unique_label UNIQUE (label)",
+            "INSERT INTO pairs VALUES (1, 2, 'kept')",
+        ] {
+            exec(&mut engine, sql).unwrap();
+        }
+        let wrong = exec(
+            &mut engine,
+            "INSERT INTO pairs VALUES (2, 3, 'kept') ON CONFLICT (a,b) DO NOTHING",
+        );
+        assert!(
+            matches!(wrong, Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "unique_label")
+        );
+        let matched = exec(
+            &mut engine,
+            "INSERT INTO pairs VALUES (1, 2, 'kept') ON CONFLICT (label) DO NOTHING",
+        )
+        .unwrap();
+        assert!(matches!(matched, QueryResult::Command { tag } if tag == "INSERT 0 0"));
+    }
+
+    #[test]
     fn create_table_prepare_returns_root_route_intent() {
         let engine = SqlEngine::default();
 
@@ -3614,6 +3817,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "status".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("completed".to_owned())]],
             }
         );
@@ -3673,7 +3877,7 @@ mod tests {
             .expect("create");
 
         let result = engine.execute(parse("INSERT INTO t (id) VALUES (1)").expect("parse"));
-        assert!(matches!(result, Err(OpenDbError::InvalidInput(_))));
+        assert!(matches!(result, Err(OpenDbError::NotNullViolation { .. })));
     }
 
     #[test]
@@ -3698,7 +3902,7 @@ mod tests {
             .expect("create");
 
         let result = engine.execute(parse("INSERT INTO t VALUES (1, NULL)").expect("parse"));
-        assert!(matches!(result, Err(OpenDbError::InvalidInput(_))));
+        assert!(matches!(result, Err(OpenDbError::NotNullViolation { .. })));
     }
 
     #[test]

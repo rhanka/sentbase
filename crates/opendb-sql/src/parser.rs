@@ -1,8 +1,8 @@
 use crate::ast::{
     AggregateArg, AggregateExpr, AggregateFunction, AggregateOrColumn, AggregateProjection,
-    AggregateSelectItem, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy, JoinedPredicate,
-    OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns, SelectExpr, SelectExprItem,
-    SelectFunction, Statement, WhereOp,
+    AggregateSelectItem, ConflictTarget, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy,
+    JoinedPredicate, OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns,
+    SelectExpr, SelectExprItem, SelectFunction, Statement, WhereOp,
 };
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::{
@@ -1023,7 +1023,7 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
             "multiple primary keys for table".to_owned(),
         ));
     }
-    if let Some(key) = table_primary_key {
+    if let Some((constraint, key)) = table_primary_key {
         let composite = key.len() > 1;
         for (position, name) in key.into_iter().enumerate() {
             let column = columns
@@ -1041,6 +1041,9 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
             }
             column.primary_key = true;
             column.primary_key_position = composite.then_some(position);
+            if position == 0 {
+                column.primary_key_name = constraint.clone();
+            }
             column.nullable = false;
         }
     } else if inline_keys == 0 {
@@ -1070,20 +1073,19 @@ fn find_matching_close_paren(input: &str, open_index: usize) -> OpenDbResult<usi
     }
     let mut depth: usize = 0;
     let mut i = open_index;
-    let mut in_single_quote = false;
+    let mut quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            in_single_quote = !in_single_quote;
-        } else if !in_single_quote {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
+        match bytes[i] {
+            byte if quote == Some(byte) => quote = None,
+            byte @ (b'\'' | b'"') if quote.is_none() => quote = Some(byte),
+            b'(' if quote.is_none() => depth += 1,
+            b')' if quote.is_none() => {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(i);
                 }
             }
+            _ => {}
         }
         i += 1;
     }
@@ -1135,10 +1137,15 @@ fn strip_if_exists(rest: &str) -> (&str, bool) {
     }
 }
 
-fn parse_table_primary_key(entry: &str) -> OpenDbResult<Option<Vec<String>>> {
-    let clause = match keyword_tail(entry, "CONSTRAINT") {
-        Some(rest) => split_first_word(rest)?.1,
-        None => entry,
+type TablePrimaryKey = (Option<String>, Vec<String>);
+
+fn parse_table_primary_key(entry: &str) -> OpenDbResult<Option<TablePrimaryKey>> {
+    let (name, clause) = match keyword_tail(entry, "CONSTRAINT") {
+        Some(rest) => {
+            let (name, clause) = split_first_word(rest)?;
+            (Some(unquote_identifier(name)), clause)
+        }
+        None => (None, entry),
     };
     let Some(rest) = keyword_tail(clause, "PRIMARY").and_then(|rest| keyword_tail(rest, "KEY"))
     else {
@@ -1159,7 +1166,7 @@ fn parse_table_primary_key(entry: &str) -> OpenDbResult<Option<Vec<String>>> {
     if columns.iter().any(String::is_empty) {
         return Err(invalid());
     }
-    Ok(Some(columns))
+    Ok(Some((name, columns)))
 }
 
 fn keyword_tail<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
@@ -1316,6 +1323,7 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
             data_type,
             primary_key: false,
             primary_key_position: None,
+            primary_key_name: None,
             nullable: !not_null,
             default,
         }
@@ -1469,62 +1477,25 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
     // so the rest of the parser keeps its strict "trailing input is an error"
     // contract.
     let (values_part, returning) = split_off_returning(values_part)?;
-    // Sprint 18.B: also peel an optional `ON CONFLICT ... DO NOTHING` /
-    // `ON CONFLICT ... DO UPDATE SET ...` suffix. opendb does not yet
-    // implement upsert semantics; we ignore the clause and let the
-    // underlying INSERT either succeed (no duplicate) or fail at the PK
-    // uniqueness check. Drizzle migrations use `DO NOTHING` to seed default
-    // rows idempotently — wrap the parsed INSERT in a DoBlock with
-    // swallow_duplicate so a re-run is a no-op.
-    let (values_part, swallow_conflict) = split_off_on_conflict(values_part);
-    let values_part = values_part.trim();
-    // Sprint 18.B: support multi-row INSERT `VALUES (a,b),(c,d),...`.
-    // Drizzle uses this any time `db.insert(t).values([...])` is called with
-    // an array. Extract each top-level `(...)` tuple as a separate row.
-    let row_tuples = extract_value_tuples(values_part)?;
-    if row_tuples.is_empty() {
-        return Err(OpenDbError::Sql("missing values open paren".to_owned()));
-    }
-    // Single-row path keeps the legacy behaviour. Multi-row path emits a
-    // DoBlock of single-row Inserts so the downstream pipeline (which
-    // assumes one statement / one mutation per `Insert`) works unchanged.
-    if row_tuples.len() > 1 {
-        let mut inner: Vec<Statement> = Vec::with_capacity(row_tuples.len());
-        for tuple in &row_tuples {
-            let raw_values = split_values(tuple)?;
-            let (filtered_values, filtered_exprs, filtered_columns) =
-                filter_default_columns(&raw_values, columns.as_ref())?;
-            inner.push(Statement::Insert {
-                table: table.clone(),
-                columns: filtered_columns,
-                values: filtered_values,
-                value_exprs: filtered_exprs,
-                returning: returning.clone(),
-            });
-        }
-        return Ok(Statement::DoBlock {
-            inner,
-            swallow_duplicate: swallow_conflict,
+    let (row_tuples, on_conflict) = extract_value_tuples(values_part)?;
+    let mut rows = Vec::with_capacity(row_tuples.len());
+    for tuple in row_tuples {
+        let raw_values = split_values(tuple)?;
+        let (values, value_exprs, filtered_columns) =
+            filter_default_columns(&raw_values, columns.as_ref())?;
+        rows.push(Statement::Insert {
+            table: table.clone(),
+            columns: filtered_columns.or_else(|| columns.clone()),
+            values,
+            value_exprs,
+            returning: returning.clone(),
+            on_conflict: on_conflict.clone(),
         });
     }
-    let raw_values = split_values(row_tuples[0])?;
-    let (values, value_exprs, filtered_columns) =
-        filter_default_columns(&raw_values, columns.as_ref())?;
-    let columns = filtered_columns.or(columns);
-    let inner = Statement::Insert {
-        table,
-        columns,
-        values,
-        value_exprs,
-        returning,
-    };
-    if swallow_conflict {
-        Ok(Statement::DoBlock {
-            inner: vec![inner],
-            swallow_duplicate: true,
-        })
-    } else {
-        Ok(inner)
+    match rows.len() {
+        0 => Err(OpenDbError::Sql("missing values open paren".to_owned())),
+        1 => Ok(rows.pop().expect("one INSERT row")),
+        _ => Ok(Statement::InsertBatch(rows)),
     }
 }
 
@@ -1568,88 +1539,80 @@ fn filter_default_columns(
     Ok((filtered_values, filtered_exprs, filtered_columns))
 }
 
-/// Sprint 18.B: parse the VALUES tail into individual row tuples. Accepts
-/// `(a,b)`, `(a,b),(c,d)`, optional whitespace between tuples, and returns
-/// each tuple's interior content (without the surrounding parens). The
-/// caller is responsible for further parsing each tuple via `split_values`.
-fn extract_value_tuples(input: &str) -> OpenDbResult<Vec<&str>> {
-    let trimmed = input.trim();
-    let bytes = trimmed.as_bytes();
-    let mut tuples: Vec<&str> = Vec::new();
-    let mut i = 0usize;
-    let mut in_quote = false;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
-            i += 1;
+/// Split INSERT VALUES into row tuples and its optional conflict clause.
+fn extract_value_tuples(input: &str) -> OpenDbResult<(Vec<&str>, Option<ConflictTarget>)> {
+    let mut rest = input.trim_start();
+    let mut tuples = Vec::new();
+    loop {
+        let close = find_matching_close_paren(rest, 0)?;
+        tuples.push(&rest[1..close]);
+        rest = rest[close + 1..].trim_start();
+        if rest.is_empty() {
+            return Ok((tuples, None));
         }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] != b'(' {
+        if let Some(tail) = rest.strip_prefix(',') {
+            rest = tail.trim_start();
+        } else if let Some(conflict) =
+            keyword_tail(rest, "ON").and_then(|tail| keyword_tail(tail, "CONFLICT"))
+        {
+            return Ok((tuples, Some(parse_conflict_clause(conflict)?)));
+        } else {
             return Err(OpenDbError::Sql(format!(
-                "trailing input after INSERT VALUES tuples: {}",
-                &trimmed[i..]
+                "trailing input after INSERT VALUES tuples: {rest}"
             )));
         }
-        let start = i + 1;
-        i += 1;
-        let mut depth = 1i32;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b'\'' => in_quote = !in_quote,
-                b'(' if !in_quote => depth += 1,
-                b')' if !in_quote => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        if depth != 0 {
-            return Err(OpenDbError::Sql(
-                "unterminated VALUES tuple (unbalanced parens)".to_owned(),
-            ));
-        }
-        let end = i - 1;
-        tuples.push(&trimmed[start..end]);
     }
-    if in_quote {
-        return Err(OpenDbError::Sql(
-            "unterminated quoted literal in VALUES".to_owned(),
-        ));
-    }
-    Ok(tuples)
 }
 
-/// Sprint 18.B: split an SQL fragment on a trailing `ON CONFLICT ...` clause
-/// (case-insensitive, outside quotes/parens). Treats both `DO NOTHING` and
-/// `DO UPDATE SET ...` forms as a single boolean flag — we don't actually
-/// upsert, we just swallow duplicate-key errors at execute time.
-fn split_off_on_conflict(input: &str) -> (&str, bool) {
-    let upper = input.to_ascii_uppercase();
-    let bytes = upper.as_bytes();
-    let mut depth: i32 = 0;
-    let mut in_quote = false;
-    let needle = b" ON CONFLICT";
-    let mut found: Option<usize> = None;
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'\'' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth -= 1,
-            _ => {}
-        }
-        if !in_quote
-            && depth == 0
-            && i + needle.len() <= bytes.len()
-            && &bytes[i..i + needle.len()] == needle
-        {
-            found = Some(i);
-            break;
-        }
+fn parse_conflict_clause(input: &str) -> OpenDbResult<ConflictTarget> {
+    let unsupported = || {
+        OpenDbError::Sql(
+            "0A000: ON CONFLICT supports DO NOTHING with a column list or named constraint"
+                .to_owned(),
+        )
+    };
+    let (target, action) = if input.starts_with('(') {
+        let close = find_matching_close_paren(input, 0)?;
+        let columns = split_top_level_commas(&input[1..close])?
+            .into_iter()
+            .map(|column| parse_conflict_identifier(column).ok_or_else(unsupported))
+            .collect::<OpenDbResult<_>>()?;
+        (
+            ConflictTarget::Columns(columns),
+            input[close + 1..].trim_start(),
+        )
+    } else if let Some(rest) =
+        keyword_tail(input, "ON").and_then(|tail| keyword_tail(tail, "CONSTRAINT"))
+    {
+        let (name, action) = split_first_word(rest)?;
+        let name = parse_conflict_identifier(name).ok_or_else(unsupported)?;
+        (ConflictTarget::Constraint(name), action)
+    } else {
+        (ConflictTarget::Any, input)
+    };
+    if keyword_tail(action, "DO")
+        .and_then(|tail| keyword_tail(tail, "NOTHING"))
+        .is_some_and(str::is_empty)
+    {
+        Ok(target)
+    } else {
+        Err(unsupported())
     }
-    match found {
-        Some(pos) => (&input[..pos], true),
-        None => (input, false),
+}
+
+fn parse_conflict_identifier(input: &str) -> Option<String> {
+    if let Some((name, "")) = strip_quoted_segment(input) {
+        return (!name.is_empty()).then(|| name.to_owned());
     }
+    let mut chars = input.chars();
+    if chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+    {
+        return Some(input.to_owned());
+    }
+    None
 }
 
 /// Sprint 16.A: split an SQL fragment on the trailing `RETURNING ...` clause
@@ -1657,34 +1620,33 @@ fn split_off_on_conflict(input: &str) -> (&str, bool) {
 /// `RETURNING` is present. The returned `rest` is left un-trimmed because
 /// callers reuse their own trim/strip semantics.
 fn split_off_returning(input: &str) -> OpenDbResult<(&str, Option<ReturningClause>)> {
-    let upper = input.to_ascii_uppercase();
-    // Look for ` RETURNING ` outside quotes/parens; scan right-to-left so we
-    // pick the actual top-level clause if a literal contains the substring.
-    let bytes = upper.as_bytes();
-    let mut depth: i32 = 0;
-    let mut in_quote = false;
-    let mut found: Option<usize> = None;
-    let needle = b" RETURNING ";
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'\'' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth -= 1,
+    let mut depth = 0;
+    let mut quote = None;
+    let mut previous_whitespace = false;
+    let mut found = None;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            ch if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '(' if quote.is_none() => depth += 1,
+            ')' if quote.is_none() => depth -= 1,
             _ => {}
         }
-        if !in_quote
+        if quote.is_none()
             && depth == 0
-            && i + needle.len() <= bytes.len()
-            && &bytes[i..i + needle.len()] == needle
+            && previous_whitespace
+            && let Some(tail) = strip_keyword_prefix(&input[index..], "RETURNING")
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
         {
-            found = Some(i);
+            found = Some((index, tail.trim()));
+            break;
         }
+        previous_whitespace = ch.is_whitespace();
     }
-    let Some(pos) = found else {
+    let Some((pos, tail)) = found else {
         return Ok((input, None));
     };
     let head = &input[..pos];
-    let tail = input[pos + needle.len()..].trim();
     if tail.is_empty() {
         return Err(OpenDbError::Sql(
             "RETURNING requires at least one column or *".to_owned(),
@@ -1809,6 +1771,11 @@ fn parse_literal_value(value: &str) -> OpenDbResult<Value> {
         return Ok(Value::Int64(int_value));
     }
     if let Ok(float_value) = trimmed.parse::<f64>() {
+        if !float_value.is_finite() {
+            return Err(OpenDbError::Sql(format!(
+                "22003: value {trimmed} is out of range for double precision"
+            )));
+        }
         return Ok(Value::Float64(float_value));
     }
     Err(OpenDbError::Sql(format!("unsupported literal: {trimmed}")))
@@ -2412,21 +2379,22 @@ fn jsonb_build_object_args(raw: &str) -> Option<&str> {
 fn split_top_level_commas(raw: &str) -> OpenDbResult<Vec<&str>> {
     let mut tokens = Vec::new();
     let mut start = 0;
-    let mut in_quote = false;
+    let mut quote = None;
     let mut paren_depth: i32 = 0;
     for (index, ch) in raw.char_indices() {
         match ch {
-            '\'' => in_quote = !in_quote,
-            '(' if !in_quote => paren_depth += 1,
-            ')' if !in_quote => paren_depth -= 1,
-            ',' if !in_quote && paren_depth == 0 => {
+            ch if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '(' if quote.is_none() => paren_depth += 1,
+            ')' if quote.is_none() => paren_depth -= 1,
+            ',' if quote.is_none() && paren_depth == 0 => {
                 tokens.push(raw[start..index].trim());
                 start = index + ch.len_utf8();
             }
             _ => {}
         }
     }
-    if in_quote {
+    if quote.is_some() {
         return Err(OpenDbError::Sql("unterminated quoted literal".to_owned()));
     }
     tokens.push(raw[start..].trim());
@@ -3158,6 +3126,7 @@ mod tests {
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
                 value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
         assert_eq!(
@@ -3188,6 +3157,7 @@ mod tests {
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
                 value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
         assert_eq!(
@@ -3206,6 +3176,7 @@ mod tests {
                 values: vec![Value::Int64(1), Value::Text("Ada, Lovelace".to_owned())],
                 value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
     }
@@ -3449,6 +3420,7 @@ mod tests {
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
                 value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
     }
