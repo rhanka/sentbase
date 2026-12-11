@@ -2,7 +2,11 @@ use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
 use opendb_sql::{
-    ast::{QueryResult, ReturningClause, SelectColumns, Statement},
+    ast::{
+        AggregateArg, AggregateFunction, AggregateOrColumn, AggregateProjection, QueryResult,
+        ReturningClause, SelectColumns, Statement,
+    },
+    executor::aggregate_item_default_name,
     parser::parse,
 };
 use opendb_storage::commit_stream::{ColumnType, Value};
@@ -85,11 +89,37 @@ struct PreparedStatement {
     sql: String,
     /// Parameter type OIDs (0 = unspecified), one per parameter.
     param_oids: Vec<i32>,
+    /// Result shape promised by a statement Describe, kept by every portal
+    /// bound afterwards.
+    described: Option<Described>,
 }
 
 impl PreparedStatement {
     fn retained_bytes(&self) -> usize {
-        64 + self.sql.len() + self.param_oids.len() * std::mem::size_of::<i32>()
+        64 + self.sql.len()
+            + self.param_oids.len() * std::mem::size_of::<i32>()
+            + self.described.as_ref().map_or(0, Described::retained_bytes)
+    }
+}
+
+/// Result shape of a statement: column names with their wire type OIDs, which
+/// are independent of the storage types (INT4, FLOAT4, UUID and BYTEA stay what
+/// the client declared).
+#[derive(Clone, Debug, PartialEq)]
+struct Described {
+    columns: Vec<(String, i32)>,
+    /// Names come straight from the catalog, so Execute can compare them with
+    /// the promised ones (other shapes compare the column count only).
+    exact_names: bool,
+}
+
+impl Described {
+    fn retained_bytes(&self) -> usize {
+        self.columns.iter().map(|(name, _)| name.len() + 32).sum()
+    }
+
+    fn oids(&self) -> Vec<i32> {
+        self.columns.iter().map(|(_, oid)| *oid).collect()
     }
 }
 
@@ -101,9 +131,14 @@ struct BoundPortal {
     /// Result-column format codes from Bind (0 = text, 1 = binary).
     result_formats: Vec<u16>,
     tag: TagKind,
-    /// Column types announced by a Describe; rows are encoded against them so
-    /// a binary column always matches its advertised OID.
-    described: Option<Vec<ColumnType>>,
+    /// Result shape promised by a Describe (statement or portal): rows are
+    /// encoded against its wire OIDs, and Execute fails with 0A000 when the
+    /// executed shape no longer matches (PostgreSQL "cached plan must not
+    /// change result type").
+    described: Option<Described>,
+    /// Declared OID of the result columns that are a bare parameter
+    /// (`SELECT $1`), so they keep the parameter's type end to end.
+    param_columns: Vec<Option<i32>>,
     state: PortalState,
 }
 
@@ -111,10 +146,8 @@ impl BoundPortal {
     fn retained_bytes(&self) -> usize {
         64 + self.statement.len()
             + self.result_formats.len() * std::mem::size_of::<u16>()
-            + self
-                .described
-                .as_ref()
-                .map_or(0, |types| types.len() * std::mem::size_of::<ColumnType>())
+            + self.described.as_ref().map_or(0, Described::retained_bytes)
+            + self.param_columns.len() * std::mem::size_of::<Option<i32>>()
             + match &self.state {
                 PortalState::Fresh(sql) => sql.len(),
                 PortalState::Rows { bytes, .. } => *bytes,
@@ -153,22 +186,6 @@ impl TagKind {
     }
 }
 
-/// Whether a statement produces a result set (so Describe can answer with a
-/// RowDescription instead of NoData).
-fn returns_rows(statement: &Statement) -> bool {
-    match statement {
-        Statement::SelectAll { .. } | Statement::Select { .. } | Statement::SelectExpr { .. } => {
-            true
-        }
-        Statement::Insert { returning, .. }
-        | Statement::UpdateRow { returning, .. }
-        | Statement::UpdateWhere { returning, .. }
-        | Statement::DeleteRow { returning, .. }
-        | Statement::DeleteWhere { returning, .. } => returning.is_some(),
-        _ => false,
-    }
-}
-
 /// Execution progress of a portal. The statement runs once, on the first
 /// Execute (or Describe, which needs the column list); a row-limited Execute
 /// then drains the buffered rows in chunks.
@@ -179,7 +196,7 @@ enum PortalState {
     Fresh(String),
     Rows {
         columns: Vec<String>,
-        types: Vec<ColumnType>,
+        types: Vec<i32>,
         rows: Vec<Vec<Value>>,
         next: usize,
         bytes: usize,
@@ -357,7 +374,7 @@ async fn handle_connection(
                 }
                 continue;
             }
-            b'P' => handle_parse(&mut stream, &mut session, &payload).await,
+            b'P' => handle_parse(&mut stream, &database, &mut session, &payload).await,
             b'B' => handle_bind(&mut stream, &database, &mut session, &payload).await,
             b'D' => handle_describe(&mut stream, &mut database, &mut session, &payload).await,
             b'E' => handle_execute(&mut stream, &mut database, &mut session, &payload).await,
@@ -511,6 +528,7 @@ async fn ensure_transaction(
 
 async fn handle_parse(
     stream: &mut TcpStream,
+    database: &Session,
     session: &mut ExtendedSession,
     payload: &[u8],
 ) -> anyhow::Result<Flow> {
@@ -534,13 +552,19 @@ async fn handle_parse(
     let placeholders = scan_placeholders(sql)?;
     let count = statement_param_count(&placeholders, usize::from(declared));
     param_oids.resize(count, 0);
-    // Syntactic validation: the statement must parse (with placeholder
-    // stand-ins), so invalid SQL fails at Parse as in PostgreSQL.
-    parse_with_dummies(sql, &param_oids)?;
+    // Syntactic and semantic validation: the statement must parse (with
+    // placeholder stand-ins) and its relations and columns must exist, so
+    // invalid SQL fails at Parse as in PostgreSQL.
+    let parsed = parse_with_dummies(sql, &param_oids)?;
+    let described = match analyze(database, &parsed)? {
+        Shape::Known(described) => Some(described),
+        Shape::NoRows | Shape::Constant(_) => None,
+    };
 
     let prepared = PreparedStatement {
         sql: sql.to_owned(),
         param_oids,
+        described,
     };
     let replaced = session
         .statements
@@ -708,8 +732,12 @@ async fn handle_bind(
     }
     let sql_substituted =
         substitute_parameters(&statement.sql, &values, &formats, &statement.param_oids)?;
-    let parsed = match parse(&sql_substituted) {
-        Ok(parsed) => parsed,
+    let analyzed = parse(&sql_substituted).and_then(|parsed| {
+        let shape = analyze(database, &parsed)?;
+        Ok((parsed, shape))
+    });
+    let (parsed, shape) = match analyzed {
+        Ok(analyzed) => analyzed,
         Err(error) => {
             let mut buffer = Vec::new();
             push_open_db_error_response(&mut buffer, &error)?;
@@ -717,16 +745,31 @@ async fn handle_bind(
             return Ok(Flow::Failed);
         }
     };
+    // The shape promised at Parse or Describe must still hold (PostgreSQL:
+    // "cached plan must not change result type").
+    if let (Some(promised), Shape::Known(current)) = (&statement.described, &shape)
+        && promised.columns != current.columns
+    {
+        return Err(protocol_error(
+            "0A000",
+            "cached plan must not change result type",
+        ));
+    }
     // PostgreSQL checks the result-format count at Bind, against the columns
     // of the statement (statements without a result set ignore the codes).
-    if let Some(columns) = catalog_columns(database, &parsed) {
-        check_result_formats(&result_formats, columns.len())?;
+    if let Some(columns) = shape.arity() {
+        check_result_formats(&result_formats, columns)?;
     }
+    let param_columns = match shape {
+        Shape::Constant(arity) => param_column_oids(&statement.sql, &statement.param_oids, arity),
+        _ => Vec::new(),
+    };
     let portal = BoundPortal {
         statement: statement_name,
         result_formats,
         tag: TagKind::of(&parsed),
-        described: None,
+        described: statement.described.clone(),
+        param_columns,
         state: PortalState::Fresh(sql_substituted),
     };
     if session.retained_bytes() - replaced + portal_name.len() + portal.retained_bytes()
@@ -775,9 +818,8 @@ fn rows_bytes(columns: &[String], rows: &[Vec<Value>]) -> usize {
 
 /// Runs a portal's statement once and buffers its outcome. Everything runs
 /// inside the pipeline's transaction, so an error found after execution (the
-/// result-format count) aborts it before anything can commit. The engine
-/// materializes the whole result before the quota can be applied, so peak
-/// allocation is bounded by the engine, not by this session quota (partial).
+/// promised result shape no longer matching) aborts it before anything can
+/// commit.
 async fn materialize(
     database: &mut Session,
     session: &mut ExtendedSession,
@@ -797,8 +839,23 @@ async fn materialize(
             column_types,
             rows,
         } => {
+            if let Some(promised) = &portal.described {
+                let renamed = promised.exact_names
+                    && promised
+                        .columns
+                        .iter()
+                        .map(|(name, _)| name)
+                        .ne(columns.iter());
+                if promised.columns.len() != columns.len() || renamed {
+                    session.note_error();
+                    return Err(OpenDbError::Sql(
+                        "0A000: cached plan must not change result type".to_owned(),
+                    ));
+                }
+            }
             let formats = &portal.result_formats;
             if formats.len() > 1 && formats.len() != columns.len() {
+                session.note_error();
                 return Err(OpenDbError::Sql(format!(
                     "08P01: bind message has {} result formats but query has {} columns",
                     formats.len(),
@@ -813,8 +870,16 @@ async fn materialize(
                 )));
             }
             let types = match &portal.described {
-                Some(described) if described.len() == columns.len() => described.clone(),
-                _ => resolve_row_description_types(&columns, &column_types, &rows),
+                Some(described) => described.oids(),
+                None => {
+                    let mut oids = derive_oids(&resolve_row_description_types(
+                        &columns,
+                        &column_types,
+                        &rows,
+                    ));
+                    apply_param_oids(&mut oids, &portal.param_columns);
+                    oids
+                }
             };
             portal.state = PortalState::Rows {
                 columns,
@@ -828,137 +893,427 @@ async fn materialize(
     Ok(())
 }
 
-type DescribedColumns = Vec<(String, ColumnType)>;
+fn derive_oids(types: &[ColumnType]) -> Vec<i32> {
+    types.iter().map(oid_for_column_type).collect()
+}
 
-/// Column list a statement would produce, from the catalog alone (nothing is
-/// executed). `None` when the statement has no result set or the shape needs
-/// execution to be known (joins, aggregates, expressions).
-fn catalog_columns(database: &Session, statement: &Statement) -> Option<DescribedColumns> {
-    let lookup = |table: &str, names: &[String]| -> Option<DescribedColumns> {
-        let all = database.table_columns(table)?;
-        names
+fn apply_param_oids(oids: &mut [i32], param_columns: &[Option<i32>]) {
+    for (slot, declared) in oids.iter_mut().zip(param_columns) {
+        if let Some(declared) = declared {
+            *slot = *declared;
+        }
+    }
+}
+
+/// What a statement returns, from semantic analysis alone (nothing runs).
+enum Shape {
+    /// No result set.
+    NoRows,
+    /// Columns and wire types known from the catalog.
+    Known(Described),
+    /// A table-less `SELECT <expr>, ...`: only the column count is static;
+    /// types come from the (constant, side-effect-free) evaluation.
+    Constant(usize),
+}
+
+impl Shape {
+    fn arity(&self) -> Option<usize> {
+        match self {
+            Self::NoRows => None,
+            Self::Known(described) => Some(described.columns.len()),
+            Self::Constant(count) => Some(*count),
+        }
+    }
+}
+
+type Catalog = Vec<(String, ColumnType)>;
+
+fn sql_error(code: &str, message: String) -> OpenDbError {
+    OpenDbError::Sql(format!("{code}: {message}"))
+}
+
+fn catalog_table(database: &Session, table: &str) -> Result<Catalog, OpenDbError> {
+    database
+        .table_columns(table)
+        .ok_or_else(|| sql_error("42P01", format!("relation \"{table}\" does not exist")))
+}
+
+fn bare_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn catalog_column<'a>(
+    catalog: &'a Catalog,
+    name: &str,
+) -> Result<&'a (String, ColumnType), OpenDbError> {
+    let bare = bare_name(name);
+    catalog
+        .iter()
+        .find(|(column, _)| column == bare)
+        .ok_or_else(|| sql_error("42703", format!("column \"{bare}\" does not exist")))
+}
+
+/// Checks a column name that is neither empty (expression) nor an ordinal.
+fn require_column(catalog: &Catalog, name: &str) -> Result<(), OpenDbError> {
+    if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(());
+    }
+    catalog_column(catalog, name).map(|_| ())
+}
+
+fn returning_shape(
+    catalog: &Catalog,
+    clause: &Option<ReturningClause>,
+) -> Result<Shape, OpenDbError> {
+    let columns = match clause {
+        None => return Ok(Shape::NoRows),
+        Some(ReturningClause::Star) => catalog
+            .iter()
+            .map(|(name, ty)| (name.clone(), oid_for_column_type(ty)))
+            .collect(),
+        Some(ReturningClause::Columns(names)) => names
             .iter()
             .map(|name| {
-                let bare = name.rsplit('.').next().unwrap_or(name);
-                all.iter().find(|(column, _)| column == bare).cloned()
+                catalog_column(catalog, name)
+                    .map(|(column, ty)| (column.clone(), oid_for_column_type(ty)))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?,
     };
-    let returning = |table: &str, clause: &Option<ReturningClause>| match clause {
-        Some(ReturningClause::Star) => database.table_columns(table),
-        Some(ReturningClause::Columns(names)) => lookup(table, names),
-        None => None,
-    };
-    match statement {
-        Statement::SelectAll { table, columns, .. } => match columns {
-            SelectColumns::Star => database.table_columns(table),
-            SelectColumns::Explicit(names) => lookup(table, names),
-            SelectColumns::Aggregated(_) => None,
+    Ok(Shape::Known(Described {
+        columns,
+        exact_names: true,
+    }))
+}
+
+/// Wire type of an aggregate item over the given column lookup.
+fn aggregate_oid(
+    item: &AggregateOrColumn,
+    lookup: &dyn Fn(&str) -> Result<i32, OpenDbError>,
+) -> Result<i32, OpenDbError> {
+    match item {
+        AggregateOrColumn::Column(name) => lookup(name),
+        AggregateOrColumn::Aggregate(expr) => match (&expr.func, &expr.arg) {
+            (AggregateFunction::Count, arg) => {
+                if let AggregateArg::Column(name) = arg {
+                    lookup(name)?;
+                }
+                Ok(OID_INT8)
+            }
+            (AggregateFunction::Avg, AggregateArg::Column(name)) => {
+                lookup(name)?;
+                Ok(OID_FLOAT8)
+            }
+            (_, AggregateArg::Column(name)) => lookup(name),
+            (_, AggregateArg::Star) => Ok(OID_INT8),
         },
+    }
+}
+
+fn aggregated_columns(
+    projection: &AggregateProjection,
+    lookup: &dyn Fn(&str) -> Result<i32, OpenDbError>,
+) -> Result<Vec<(String, i32)>, OpenDbError> {
+    projection
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            Ok((
+                aggregate_item_default_name(item, index),
+                aggregate_oid(&item.expr, lookup)?,
+            ))
+        })
+        .collect()
+}
+
+/// Semantic analysis shared by Parse, Bind and Describe: relations and
+/// columns must exist, and the result shape comes from the catalog. Nothing is
+/// executed, so it costs nothing against the session quotas.
+fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbError> {
+    match statement {
+        Statement::SelectAll {
+            table,
+            predicate,
+            order_by,
+            columns,
+            group_by,
+            ..
+        } => {
+            let catalog = catalog_table(database, table)?;
+            for predicate in predicate {
+                require_column(&catalog, &predicate.column)?;
+            }
+            if let Some(order_by) = order_by {
+                require_column(&catalog, &order_by.column)?;
+            }
+            for column in group_by {
+                require_column(&catalog, column)?;
+            }
+            let (columns, exact_names) = match columns {
+                SelectColumns::Star => (
+                    catalog
+                        .iter()
+                        .map(|(name, ty)| (name.clone(), oid_for_column_type(ty)))
+                        .collect(),
+                    true,
+                ),
+                SelectColumns::Explicit(names) => (
+                    names
+                        .iter()
+                        .map(|name| {
+                            catalog_column(&catalog, name)
+                                .map(|(column, ty)| (column.clone(), oid_for_column_type(ty)))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    true,
+                ),
+                SelectColumns::Aggregated(projection) => (
+                    aggregated_columns(projection, &|name| {
+                        catalog_column(&catalog, name).map(|(_, ty)| oid_for_column_type(ty))
+                    })?,
+                    false,
+                ),
+            };
+            Ok(Shape::Known(Described {
+                columns,
+                exact_names,
+            }))
+        }
+        Statement::Select {
+            left,
+            joins,
+            columns,
+            ..
+        } => {
+            let mut tables = vec![(left.clone(), catalog_table(database, left)?)];
+            for join in joins {
+                tables.push((join.right.clone(), catalog_table(database, &join.right)?));
+            }
+            // A qualified name resolves in its table, a bare one in the first
+            // table that has it.
+            let lookup = |name: &str| -> Result<i32, OpenDbError> {
+                let bare = bare_name(name);
+                let qualifier = name.rsplit_once('.').map(|(qualifier, _)| qualifier);
+                let scoped = tables
+                    .iter()
+                    .filter(|(table, _)| qualifier.is_none_or(|qualifier| qualifier == table));
+                for (_, catalog) in scoped {
+                    if let Some((_, ty)) = catalog.iter().find(|(column, _)| column == bare) {
+                        return Ok(oid_for_column_type(ty));
+                    }
+                }
+                Err(sql_error(
+                    "42703",
+                    format!("column \"{name}\" does not exist"),
+                ))
+            };
+            let columns = match columns {
+                SelectColumns::Star => tables
+                    .iter()
+                    .flat_map(|(table, catalog)| {
+                        catalog.iter().map(move |(name, ty)| {
+                            (format!("{table}.{name}"), oid_for_column_type(ty))
+                        })
+                    })
+                    .collect(),
+                SelectColumns::Explicit(names) => names
+                    .iter()
+                    .map(|name| Ok((bare_name(name).to_owned(), lookup(name)?)))
+                    .collect::<Result<Vec<_>, OpenDbError>>()?,
+                SelectColumns::Aggregated(projection) => aggregated_columns(projection, &lookup)?,
+            };
+            Ok(Shape::Known(Described {
+                columns,
+                exact_names: false,
+            }))
+        }
+        Statement::SelectExpr { items } => Ok(Shape::Constant(items.len())),
         Statement::Insert {
             table,
-            returning: r,
-            ..
-        }
-        | Statement::UpdateRow {
-            table,
-            returning: r,
-            ..
-        }
-        | Statement::UpdateWhere {
-            table,
-            returning: r,
-            ..
-        }
-        | Statement::DeleteRow {
-            table,
-            returning: r,
-            ..
-        }
-        | Statement::DeleteWhere {
-            table,
-            returning: r,
-            ..
-        } => returning(table, r),
-        _ => None,
-    }
-}
-
-fn is_write(statement: &Statement) -> bool {
-    matches!(
-        statement,
-        Statement::Insert { .. }
-            | Statement::UpdateRow { .. }
-            | Statement::UpdateWhere { .. }
-            | Statement::DeleteRow { .. }
-            | Statement::DeleteWhere { .. }
-    )
-}
-
-/// Column list of a statement for Describe. Never executes a write: columns
-/// come from the catalog. Read-only shapes the catalog cannot answer (joins,
-/// aggregates, expressions) run a one-row read-only probe, which has no side
-/// effect and is refused inside an aborted transaction.
-async fn describe_columns(
-    database: &mut Session,
-    session: &ExtendedSession,
-    statement: &Statement,
-) -> Result<Option<DescribedColumns>, OpenDbError> {
-    if !returns_rows(statement) {
-        return Ok(None);
-    }
-    if let Some(columns) = catalog_columns(database, statement) {
-        return Ok(Some(columns));
-    }
-    if is_write(statement) {
-        // RETURNING on a missing table or column: report it without running.
-        return Err(OpenDbError::Sql(
-            "42703: RETURNING references an unknown table or column".to_owned(),
-        ));
-    }
-    if session.txn == TxnState::Failed {
-        return Err(OpenDbError::Sql(
-            "25P02: current transaction is aborted, commands ignored until end of transaction block"
-                .to_owned(),
-        ));
-    }
-    let mut probe = statement.clone();
-    match &mut probe {
-        Statement::SelectAll { limit, .. } | Statement::Select { limit, .. } => {
-            *limit = Some(limit.map_or(1, |limit| limit.min(1)));
-        }
-        _ => {}
-    }
-    match database.execute(probe).await? {
-        QueryResult::Rows {
             columns,
-            column_types,
-            rows,
+            returning,
+            ..
         } => {
-            let types = resolve_row_description_types(&columns, &column_types, &rows);
-            Ok(Some(columns.into_iter().zip(types).collect()))
+            let catalog = catalog_table(database, table)?;
+            for column in columns.iter().flatten() {
+                require_column(&catalog, column)?;
+            }
+            returning_shape(&catalog, returning)
         }
-        QueryResult::Command { .. } => Ok(None),
+        Statement::UpdateRow {
+            table,
+            assignments,
+            returning,
+            ..
+        } => {
+            let catalog = catalog_table(database, table)?;
+            for (column, _) in assignments {
+                require_column(&catalog, column)?;
+            }
+            returning_shape(&catalog, returning)
+        }
+        Statement::UpdateWhere {
+            table,
+            predicate,
+            assignments,
+            returning,
+        } => {
+            let catalog = catalog_table(database, table)?;
+            for (column, _) in assignments {
+                require_column(&catalog, column)?;
+            }
+            for predicate in predicate {
+                require_column(&catalog, &predicate.column)?;
+            }
+            returning_shape(&catalog, returning)
+        }
+        Statement::DeleteRow {
+            table, returning, ..
+        } => returning_shape(&catalog_table(database, table)?, returning),
+        Statement::DeleteWhere {
+            table,
+            predicate,
+            returning,
+        } => {
+            let catalog = catalog_table(database, table)?;
+            for predicate in predicate {
+                require_column(&catalog, &predicate.column)?;
+            }
+            returning_shape(&catalog, returning)
+        }
+        _ => Ok(Shape::NoRows),
+    }
+}
+
+/// Splits the select list of `SELECT a, b AS c, ...` at top-level commas and
+/// reports, per item, the parameter number when the item is a bare `$n`
+/// (optionally aliased). Anything else, including `$1 || 'x AS y'`, is `None`.
+fn select_list_params(sql: &str) -> Vec<Option<usize>> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let Some(prefix) = text.get(..6) else {
+        return Vec::new();
+    };
+    if !prefix.eq_ignore_ascii_case("select") || !text[6..].starts_with(char::is_whitespace) {
+        return Vec::new();
+    }
+    let list = &text[6..];
+    let mut items = Vec::new();
+    let (mut start, mut depth, mut quote) = (0usize, 0i32, None::<char>);
+    for (index, ch) in list.char_indices() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push(&list[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    items.push(&list[start..]);
+    items.into_iter().map(param_only_item).collect()
+}
+
+fn param_only_item(item: &str) -> Option<usize> {
+    let rest = item.trim().strip_prefix('$')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = rest[digits.len()..].trim_start();
+    if !after.is_empty() {
+        let keyword = after.get(..2)?;
+        if !keyword.eq_ignore_ascii_case("as") || !after[2..].starts_with(char::is_whitespace) {
+            return None;
+        }
+    }
+    digits.parse().ok()
+}
+
+/// Declared wire OID of the result columns of `SELECT $1, ...` (an unspecified
+/// parameter resolves to text, as PostgreSQL does).
+fn param_column_oids(sql: &str, param_oids: &[i32], arity: usize) -> Vec<Option<i32>> {
+    let items = select_list_params(sql);
+    if items.len() != arity {
+        return Vec::new();
+    }
+    items
+        .into_iter()
+        .map(|number| {
+            let index = number?.checked_sub(1)?;
+            Some(match param_oids.get(index).copied().unwrap_or(0) {
+                0 => OID_TEXT,
+                oid => oid,
+            })
+        })
+        .collect()
+}
+
+/// Result shape for Describe: catalog shapes need no execution; the only
+/// probe left is a table-less constant SELECT, which touches no table.
+async fn describe_shape(
+    database: &mut Session,
+    txn: TxnState,
+    statement: &Statement,
+    param_columns: &[Option<i32>],
+) -> Result<Option<Described>, OpenDbError> {
+    match analyze(database, statement)? {
+        Shape::NoRows => Ok(None),
+        Shape::Known(described) => Ok(Some(described)),
+        Shape::Constant(_) => {
+            if txn == TxnState::Failed {
+                return Err(OpenDbError::Sql(
+                    "25P02: current transaction is aborted, commands ignored until end of transaction block"
+                        .to_owned(),
+                ));
+            }
+            match database.execute(statement.clone()).await? {
+                QueryResult::Rows {
+                    columns,
+                    column_types,
+                    rows,
+                } => {
+                    let mut oids = derive_oids(&resolve_row_description_types(
+                        &columns,
+                        &column_types,
+                        &rows,
+                    ));
+                    apply_param_oids(&mut oids, param_columns);
+                    Ok(Some(Described {
+                        columns: columns.into_iter().zip(oids).collect(),
+                        exact_names: false,
+                    }))
+                }
+                QueryResult::Command { .. } => Ok(None),
+            }
+        }
     }
 }
 
 fn push_described(
     buffer: &mut Vec<u8>,
-    described: Option<&DescribedColumns>,
+    described: Option<&Described>,
     formats: &[u16],
 ) -> anyhow::Result<()> {
     match described {
-        Some(columns) => {
-            let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
-            let types: Vec<ColumnType> = columns.iter().map(|(_, ty)| ty.clone()).collect();
-            push_row_description(buffer, &names, &types, formats)
+        Some(described) => {
+            let names: Vec<String> = described.columns.iter().map(|(n, _)| n.clone()).collect();
+            push_row_description(buffer, &names, &described.oids(), formats)
         }
         None => push_message(buffer, b'n', &[]),
     }
 }
 
 /// Describe never executes a statement: it reports parameter types and the
-/// result columns derived from the catalog (or a read-only probe for SELECT).
+/// result columns derived from the catalog (declared parameter OIDs are kept).
 async fn handle_describe(
     stream: &mut TcpStream,
     database: &mut Session,
@@ -980,15 +1335,31 @@ async fn handle_describe(
                     format!("prepared statement \"{name}\" does not exist"),
                 )
             })?;
-            let (sql, oids) = (statement.sql.clone(), statement.param_oids.clone());
+            let (sql, oids, promised) = (
+                statement.sql.clone(),
+                statement.param_oids.clone(),
+                statement.described.clone(),
+            );
             let mut body = Vec::new();
             body.extend_from_slice(&(oids.len() as u16).to_be_bytes());
             for oid in &oids {
                 body.extend_from_slice(&oid.to_be_bytes());
             }
             push_message(&mut buffer, b't', &body)?;
-            let parsed = parse_with_dummies(&sql, &oids)?;
-            let described = describe_columns(database, session, &parsed).await?;
+            let described = match promised {
+                Some(described) => Some(described),
+                None => {
+                    let parsed = parse_with_dummies(&sql, &oids)?;
+                    let arity = analyze(database, &parsed)?.arity().unwrap_or(0);
+                    let param_columns = param_column_oids(&sql, &oids, arity);
+                    describe_shape(database, session.txn, &parsed, &param_columns).await?
+                }
+            };
+            if let (Some(described), Some(statement)) =
+                (&described, session.statements.get_mut(&name))
+            {
+                statement.described = Some(described.clone());
+            }
             // Statement Describe reports text format for every column.
             push_described(&mut buffer, described.as_ref(), &[])?;
         }
@@ -996,30 +1367,28 @@ async fn handle_describe(
             let portal = session.portals.get(&name).ok_or_else(|| {
                 protocol_error("34000", format!("portal \"{name}\" does not exist"))
             })?;
-            let described = match &portal.state {
-                PortalState::Fresh(sql) => {
+            let described = match (&portal.described, &portal.state) {
+                (Some(described), _) => Some(described.clone()),
+                (None, PortalState::Fresh(sql)) => {
                     let parsed = parse(&sql.clone())?;
-                    describe_columns(database, session, &parsed).await?
+                    let param_columns = portal.param_columns.clone();
+                    describe_shape(database, session.txn, &parsed, &param_columns).await?
                 }
-                PortalState::Rows { columns, types, .. } => Some(
-                    columns
-                        .iter()
-                        .cloned()
-                        .zip(types.iter().cloned())
-                        .collect::<DescribedColumns>(),
-                ),
-                PortalState::Done { .. } => None,
+                (None, PortalState::Rows { columns, types, .. }) => Some(Described {
+                    columns: columns.iter().cloned().zip(types.iter().copied()).collect(),
+                    exact_names: false,
+                }),
+                (None, PortalState::Done { .. }) => None,
             };
             let portal = session
                 .portals
                 .get_mut(&name)
                 .expect("portal checked above");
-            if let Some(columns) = &described {
-                check_result_formats(&portal.result_formats, columns.len())?;
-                portal.described =
-                    Some(columns.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>());
+            if let Some(described) = &described {
+                check_result_formats(&portal.result_formats, described.columns.len())?;
+                portal.described = Some(described.clone());
             }
-            let formats: Vec<u16> = (0..described.as_ref().map_or(0, Vec::len))
+            let formats: Vec<u16> = (0..described.as_ref().map_or(0, |d| d.columns.len()))
                 .map(|index| format_for(&portal.result_formats, index))
                 .collect();
             push_described(&mut buffer, described.as_ref(), &formats)?;
@@ -1820,7 +2189,7 @@ fn push_command_complete(buffer: &mut Vec<u8>, tag: &str) -> anyhow::Result<()> 
 fn push_row_description(
     buffer: &mut Vec<u8>,
     columns: &[String],
-    column_types: &[ColumnType],
+    oids: &[i32],
     formats: &[u16],
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
@@ -1834,10 +2203,7 @@ fn push_row_description(
         payload.push(0);
         payload.extend_from_slice(&0_i32.to_be_bytes());
         payload.extend_from_slice(&0_i16.to_be_bytes());
-        let oid = column_types
-            .get(index)
-            .map(oid_for_column_type)
-            .unwrap_or(25);
+        let oid = oids.get(index).copied().unwrap_or(OID_TEXT);
         payload.extend_from_slice(&oid.to_be_bytes());
         payload.extend_from_slice(&(-1_i16).to_be_bytes());
         payload.extend_from_slice(&(-1_i32).to_be_bytes());
@@ -1888,7 +2254,7 @@ fn push_data_row(
     buffer: &mut Vec<u8>,
     row: &[Value],
     formats: &[u16],
-    types: &[ColumnType],
+    types: &[i32],
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
     payload.extend_from_slice(
@@ -1906,9 +2272,9 @@ fn push_data_row(
             continue;
         }
         let field = if format_for(formats, index) == 1 {
-            value_to_binary(value, types.get(index))?
+            value_to_binary(value, types.get(index).copied())?
         } else {
-            value_to_text(value)?.into_bytes()
+            value_to_text_as(value, types.get(index).copied())?.into_bytes()
         };
         payload.extend_from_slice(
             &i32::try_from(field.len())
@@ -1920,53 +2286,119 @@ fn push_data_row(
     push_message(buffer, b'D', &payload)
 }
 
-/// Binary (format code 1) encoding of a result value, matching the OID reported
-/// in the RowDescription: int8, bool, float8, timestamp (microseconds since
-/// 2000-01-01), jsonb (version byte 1 followed by the JSON text), text.
-fn value_to_binary(value: &Value, announced: Option<&ColumnType>) -> anyhow::Result<Vec<u8>> {
-    let matches_announced = matches!(
-        (value, announced),
-        (_, None)
-            | (Value::Null, _)
-            | (Value::Int64(_), Some(ColumnType::Int64))
-            | (Value::Text(_), Some(ColumnType::Text))
-            | (Value::Bool(_), Some(ColumnType::Bool))
-            | (Value::Float64(_), Some(ColumnType::Float64))
-            | (Value::Timestamp(_), Some(ColumnType::Timestamp))
-            | (Value::Json(_), Some(ColumnType::Json))
-    );
-    if !matches_announced {
-        // The announced type wins: a text column carries the text rendering of
-        // any value, every other mismatch is refused rather than mis-encoded.
-        return match announced {
-            Some(ColumnType::Text) => Ok(value_to_text(value)?.into_bytes()),
-            _ => Err(protocol_error(
-                "42804",
-                "result value does not match the column type announced by Describe",
-            )),
-        };
-    }
-    Ok(match value {
-        Value::Int64(value) => value.to_be_bytes().to_vec(),
-        Value::Text(value) => value.as_bytes().to_vec(),
-        Value::Bool(value) => vec![u8::from(*value)],
-        Value::Float64(value) => value.to_be_bytes().to_vec(),
-        Value::Timestamp(value) => value
-            .checked_sub(PG_EPOCH_OFFSET_MICROS)
-            .ok_or_else(timestamp_out_of_range)?
+/// Binary (format code 1) encoding of a result value against the wire OID
+/// announced in the RowDescription (`None` = the engine's own type): the value
+/// is converted from its storage type to what the OID promises, so INT4 is four
+/// bytes, FLOAT4 four bytes, UUID sixteen and BYTEA raw, whatever the engine
+/// stores. A value that cannot become the announced type is refused rather
+/// than mis-encoded.
+fn value_to_binary(value: &Value, announced: Option<i32>) -> anyhow::Result<Vec<u8>> {
+    let mismatch = || {
+        protocol_error(
+            "42804",
+            "result value does not match the column type announced by Describe",
+        )
+    };
+    let Some(oid) = announced else {
+        return Ok(match value {
+            Value::Int64(value) => value.to_be_bytes().to_vec(),
+            Value::Text(value) => value.as_bytes().to_vec(),
+            Value::Bool(value) => vec![u8::from(*value)],
+            Value::Float64(value) => value.to_be_bytes().to_vec(),
+            Value::Timestamp(value) => timestamp_to_pg(*value)?,
+            Value::Json(value) => jsonb_bytes(value),
+            Value::Null => Vec::new(),
+        });
+    };
+    Ok(match (oid, value) {
+        (_, Value::Null) => Vec::new(),
+        (OID_INT8, Value::Int64(value)) => value.to_be_bytes().to_vec(),
+        (OID_INT4, Value::Int64(value)) => i32::try_from(*value)
+            .map_err(|_| protocol_error("22003", "integer out of range"))?
             .to_be_bytes()
             .to_vec(),
-        Value::Json(value) => {
-            let mut out = vec![1_u8];
-            out.extend_from_slice(
-                serde_json::to_string(value)
-                    .unwrap_or_else(|_| "null".to_string())
-                    .as_bytes(),
-            );
-            out
+        (OID_INT2, Value::Int64(value)) => i16::try_from(*value)
+            .map_err(|_| protocol_error("22003", "smallint out of range"))?
+            .to_be_bytes()
+            .to_vec(),
+        (OID_FLOAT8, Value::Float64(value)) => value.to_be_bytes().to_vec(),
+        (OID_FLOAT4, Value::Float64(value)) => (*value as f32).to_be_bytes().to_vec(),
+        (OID_BOOL, Value::Bool(value)) => vec![u8::from(*value)],
+        (OID_TEXT | OID_VARCHAR | OID_CHAR | OID_NAME, value) => value_to_text(value)?.into_bytes(),
+        (OID_BYTEA, Value::Text(text)) => match text.strip_prefix("\\x") {
+            Some(digits) => unhex(digits).ok_or_else(mismatch)?,
+            None => text.as_bytes().to_vec(),
+        },
+        (OID_UUID, Value::Text(text)) => parse_uuid(text)
+            .ok_or_else(|| {
+                protocol_error(
+                    "22P02",
+                    format!("invalid input syntax for type uuid: \"{text}\""),
+                )
+            })?
+            .to_vec(),
+        (OID_TIMESTAMP | OID_TIMESTAMPTZ, Value::Timestamp(value)) => timestamp_to_pg(*value)?,
+        (OID_TIMESTAMP | OID_TIMESTAMPTZ, Value::Text(text)) => {
+            timestamp_to_pg(parse_timestamp_text(text).ok_or_else(|| {
+                protocol_error(
+                    "22007",
+                    format!("invalid input syntax for type timestamp: \"{text}\""),
+                )
+            })?)?
         }
-        Value::Null => Vec::new(),
+        (OID_JSONB, Value::Json(value)) => jsonb_bytes(value),
+        (OID_JSON, Value::Json(value)) => json_text(value).into_bytes(),
+        _ => return Err(mismatch()),
     })
+}
+
+fn timestamp_to_pg(unix_micros: i64) -> anyhow::Result<Vec<u8>> {
+    Ok(unix_micros
+        .checked_sub(PG_EPOCH_OFFSET_MICROS)
+        .ok_or_else(timestamp_out_of_range)?
+        .to_be_bytes()
+        .to_vec())
+}
+
+fn json_text(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+fn jsonb_bytes(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = vec![1_u8];
+    out.extend_from_slice(json_text(value).as_bytes());
+    out
+}
+
+fn unhex(digits: &str) -> Option<Vec<u8>> {
+    if !digits.len().is_multiple_of(2) || !digits.is_ascii() {
+        return None;
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&digits[index..index + 2], 16).ok())
+        .collect()
+}
+
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let compact: String = text.chars().filter(|c| *c != '-').collect();
+    if compact.len() != 32 {
+        return None;
+    }
+    unhex(&compact)?.try_into().ok()
+}
+
+/// Microseconds since 1970-01-01 of a timestamp rendered as text (the form
+/// `format_timestamp_micros` produces, or ISO 8601).
+fn parse_timestamp_text(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(parsed.timestamp_micros());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(text, format).ok())
+        .map(|naive| naive.and_utc().timestamp_micros())
 }
 
 fn value_to_text(value: &Value) -> anyhow::Result<String> {
@@ -1977,9 +2409,18 @@ fn value_to_text(value: &Value) -> anyhow::Result<String> {
         Value::Bool(false) => "f".to_string(),
         Value::Float64(value) => format!("{value}"),
         Value::Timestamp(value) => format_timestamp_micros(*value)?,
-        Value::Json(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()),
+        Value::Json(value) => json_text(value),
         Value::Null => String::new(),
     })
+}
+
+/// Text rendering against the announced OID: a FLOAT4 column prints the
+/// shortest `f32` digits, not the widened `f64` ones.
+fn value_to_text_as(value: &Value, announced: Option<i32>) -> anyhow::Result<String> {
+    match (announced, value) {
+        (Some(OID_FLOAT4), Value::Float64(value)) => Ok(format!("{}", *value as f32)),
+        _ => value_to_text(value),
+    }
 }
 
 fn timestamp_out_of_range() -> anyhow::Error {
@@ -2021,7 +2462,7 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "22P02", "42883", "25P02", "08P01", "54000", "22008", "0A000", "42703",
+        "54001", "22P02", "42883", "25P02", "08P01", "54000", "22008", "0A000", "42703", "42P01",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -2121,9 +2562,10 @@ async fn write_query_result(
         }) => {
             let row_count = rows.len();
             let resolved_types = resolve_row_description_types(&columns, &column_types, &rows);
-            push_row_description(&mut buffer, &columns, &resolved_types, &[])?;
+            let oids = derive_oids(&resolved_types);
+            push_row_description(&mut buffer, &columns, &oids, &[])?;
             for row in rows {
-                push_data_row(&mut buffer, &row, &[], &resolved_types)?;
+                push_data_row(&mut buffer, &row, &[], &oids)?;
             }
             push_command_complete(&mut buffer, &tag.tag(row_count))?;
         }
@@ -3951,6 +4393,7 @@ mod tests {
     async fn parse_rejects_invalid_sql_before_bind() {
         let (addr, _guard) = start_server().await;
         let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE t (id INT PRIMARY KEY)").await;
         let frames = roundtrip(
             &mut stream,
             vec![parse_msg("bad", "SELEKT nothing FROM", &[])],
@@ -4044,10 +4487,232 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(row_description_oids(&frames), vec![20]);
+        // The declared INT4 identity survives (no widening to INT8).
+        assert_eq!(row_description_oids(&frames), vec![23]);
         assert_eq!(rows_of(&frames), vec![vec![some(b"12")]]);
     }
 
+    /// Frames of a Describe(statement) for `sql` declared with `oids`.
+    async fn statement_oids(
+        stream: &mut TcpStream,
+        name: &str,
+        sql: &str,
+        oids: &[i32],
+    ) -> Vec<i32> {
+        let frames = roundtrip(
+            stream,
+            vec![parse_msg(name, sql, oids), describe_msg(b'S', name)],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "", "{sql}");
+        row_description_oids(&frames)
+    }
+
+    fn error_code_or_empty(frames: &Frames) -> String {
+        frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, payload)| error_message_code(payload))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn statement_describe_reports_declared_parameter_types() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        for (oid, expected) in [
+            (OID_INT8, 20),
+            (OID_INT4, 23),
+            (OID_FLOAT4, 700),
+            (OID_UUID, 2950),
+            (OID_BYTEA, 17),
+            (OID_TEXT, 25),
+            (OID_BOOL, 16),
+            (0, 25),
+        ] {
+            let got = statement_oids(&mut stream, "s", "SELECT $1", &[oid]).await;
+            assert_eq!(got, vec![expected], "declared {oid}");
+            roundtrip(&mut stream, vec![close_msg(b'S', "s")]).await;
+        }
+        // Only a bare parameter keeps the declared type.
+        let got = statement_oids(
+            &mut stream,
+            "m",
+            "SELECT $1, 7 AS k, $2 AS v",
+            &[OID_INT4, 0],
+        )
+        .await;
+        assert_eq!(got.len(), 3);
+        assert_eq!((got[0], got[2]), (23, 25));
+    }
+
+    #[tokio::test]
+    async fn declared_wire_types_survive_binary_results() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let uuid: Vec<u8> = (1..=16).collect();
+        let cases: Vec<(i32, Vec<u8>)> = vec![
+            (OID_INT4, 7_i32.to_be_bytes().to_vec()),
+            (OID_FLOAT4, 0.5_f32.to_be_bytes().to_vec()),
+            (OID_UUID, uuid),
+            (OID_BYTEA, vec![0xde, 0xad, 0x00, 0xbe]),
+            (OID_INT2, 9_i16.to_be_bytes().to_vec()),
+        ];
+        for (index, (oid, bytes)) in cases.into_iter().enumerate() {
+            let statement = format!("w{index}");
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    parse_msg(&statement, "SELECT $1", &[oid]),
+                    describe_msg(b'S', &statement),
+                    bind_msg("p", &statement, &[1], &[Some(bytes.clone())], &[1]),
+                    describe_msg(b'P', "p"),
+                    execute_msg("p", 0),
+                    close_msg(b'S', &statement),
+                ],
+            )
+            .await;
+            assert_eq!(error_code_or_empty(&frames), "", "oid {oid}");
+            assert_eq!(rows_of(&frames), vec![vec![Some(bytes)]], "oid {oid}");
+            // Statement and portal Describe agree, and name the declared OID.
+            let all: Vec<i32> = frames
+                .iter()
+                .filter(|(tag, _)| *tag == b'T')
+                .map(|(_, payload)| {
+                    let mut cursor = 0usize;
+                    read_u16_at(payload, &mut cursor).expect("count");
+                    read_cstring_from(payload, &mut cursor).expect("name");
+                    cursor += 6;
+                    read_i32_at(payload, &mut cursor).expect("oid")
+                })
+                .collect();
+            assert_eq!(all, vec![oid, oid], "oid {oid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn result_format_arity_is_checked_at_bind_for_every_shape() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE ra (id INT PRIMARY KEY, v TEXT)").await;
+        table(&mut stream, "CREATE TABLE rb2 (id INT PRIMARY KEY, w TEXT)").await;
+        for (sql, columns) in [
+            ("SELECT 1", 1),
+            ("SELECT 1, 2", 2),
+            ("SELECT * FROM ra", 2),
+            ("SELECT id FROM ra", 1),
+            ("SELECT COUNT(*) FROM ra", 1),
+            ("SELECT ra.id, rb2.w FROM ra JOIN rb2 ON ra.id = rb2.id", 2),
+            ("INSERT INTO ra VALUES (1, 'a') RETURNING *", 2),
+        ] {
+            let wrong = vec![1_u16; columns + 1];
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    parse_msg("a", sql, &[]),
+                    bind_msg("p", "a", &[], &[], &wrong),
+                ],
+            )
+            .await;
+            assert_eq!(tags(&frames), "1EZ", "{sql}");
+            assert_eq!(error_code(&frames), "08P01", "{sql}");
+            roundtrip(&mut stream, vec![close_msg(b'S', "a")]).await;
+            let right = vec![0_u16; columns];
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    parse_msg("a", sql, &[]),
+                    bind_msg("p", "a", &[], &[], &right),
+                    close_msg(b'S', "a"),
+                ],
+            )
+            .await;
+            assert_eq!(tags(&frames), "123Z", "{sql}");
+        }
+        // The failed Bind created no portal.
+        let frames = roundtrip(&mut stream, vec![execute_msg("p", 0)]).await;
+        assert_eq!(error_code(&frames), "34000");
+    }
+
+    #[tokio::test]
+    async fn parse_rejects_missing_relations_and_columns() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE pv (id INT PRIMARY KEY, v TEXT)").await;
+        for (sql, code) in [
+            ("SELECT nope FROM pv", "42703"),
+            ("SELECT * FROM missing_table", "42P01"),
+            ("SELECT id FROM pv WHERE ghost = $1", "42703"),
+            ("INSERT INTO missing_table VALUES ($1)", "42P01"),
+            ("INSERT INTO pv (id, ghost) VALUES ($1, $2)", "42703"),
+            ("UPDATE pv SET ghost = $1 WHERE id = 1", "42703"),
+            ("DELETE FROM pv WHERE ghost = $1", "42703"),
+            ("INSERT INTO pv VALUES (1, 'a') RETURNING ghost", "42703"),
+        ] {
+            let frames = roundtrip(&mut stream, vec![parse_msg("x", sql, &[])]).await;
+            assert_eq!(tags(&frames), "EZ", "{sql}");
+            assert_eq!(error_code(&frames), code, "{sql}");
+        }
+        let frames = roundtrip(
+            &mut stream,
+            vec![parse_msg("ok", "SELECT id, v FROM pv WHERE id = $1", &[])],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1Z");
+    }
+
+    #[tokio::test]
+    async fn promised_result_shape_cannot_change_after_describe() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE cs (id INT PRIMARY KEY, v TEXT)").await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT * FROM cs", &[]),
+                describe_msg(b'S', "s"),
+            ],
+        )
+        .await;
+        assert_eq!(row_description_names(&frames), vec!["id", "v"]);
+        // A concurrent schema change after the shape was promised.
+        table(&mut stream, "ALTER TABLE cs ADD COLUMN extra TEXT").await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![bind_msg("p", "s", &[], &[], &[]), execute_msg("p", 0)],
+        )
+        .await;
+        assert_eq!(error_code(&frames), "0A000");
+        assert!(!tags(&frames).contains('D'));
+        // Re-preparing yields the new shape.
+        roundtrip(&mut stream, vec![close_msg(b'S', "s")]).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT * FROM cs", &[]),
+                describe_msg(b'S', "s"),
+            ],
+        )
+        .await;
+        assert_eq!(row_description_names(&frames), vec!["id", "v", "extra"]);
+    }
+
+    #[tokio::test]
+    async fn bound_text_containing_as_is_a_plain_string() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("a", "SELECT $1", &[OID_TEXT]),
+                bind_msg("p", "a", &[0], &[some(b"x AS y, z")], &[]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(rows_of(&frames), vec![vec![some(b"x AS y, z")]]);
+    }
     #[tokio::test]
     async fn repeated_begin_is_a_warning_not_an_abort() {
         let (addr, _guard) = start_server().await;
@@ -4145,6 +4810,7 @@ mod tests {
             PreparedStatement {
                 sql: "SELECT 1".to_owned(),
                 param_oids: vec![0; 1000],
+                described: None,
             },
         );
         session.portals.insert(
@@ -4154,6 +4820,7 @@ mod tests {
                 result_formats: vec![1; 1000],
                 tag: TagKind::Select,
                 described: None,
+                param_columns: Vec::new(),
                 state: PortalState::Fresh("SELECT 1".to_owned()),
             },
         );
