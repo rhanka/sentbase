@@ -94,7 +94,7 @@ enum End {
     Delimiter,
     /// A record terminator of the given byte length.
     Terminator(usize),
-    EndOfData,
+    Eof,
 }
 
 struct Reader<'a> {
@@ -234,7 +234,7 @@ impl Reader<'_> {
                 match end {
                     End::Delimiter => field_start = field_end + 1,
                     End::Terminator(width) => break (field_end, field_end + width),
-                    End::EndOfData => break (len, len),
+                    End::Eof => break (len, len),
                 }
             };
             let last_line = line + count_newlines(&self.bytes[index..record_end]);
@@ -299,7 +299,7 @@ impl Reader<'_> {
             }
             index += 1;
         }
-        Ok((len, End::EndOfData))
+        Ok((len, End::Eof))
     }
 
     fn read_csv(&mut self, options: &CopyOptions, max_rows: usize) -> OpenDbResult<Vec<CopyRow>> {
@@ -329,7 +329,7 @@ impl Reader<'_> {
                 match end {
                     End::Delimiter => field_start = field_end + 1,
                     End::Terminator(width) => break (field_end, field_end + width),
-                    End::EndOfData => break (len, len),
+                    End::Eof => break (len, len),
                 }
             };
             let last_line = line + count_newlines(&self.bytes[index..record_end]);
@@ -379,7 +379,7 @@ impl Reader<'_> {
                         None,
                     ));
                 }
-                break (len, End::EndOfData);
+                break (len, End::Eof);
             };
             if in_quote {
                 if byte == quote {
