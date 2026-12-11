@@ -62,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnDefinition {
@@ -268,6 +272,9 @@ pub struct CommitRecord {
     pub range_id: RangeId,
     pub ts: LogicalTimestamp,
     pub actor: String,
+    /// Unmarked WAL records retain the original constraint comparisons.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub semantic_jsonb_keys: bool,
     pub mutations: Vec<Mutation>,
 }
 
@@ -295,12 +302,27 @@ impl CommitRecord {
         actor: impl Into<String>,
         mutations: Vec<Mutation>,
     ) -> Self {
+        let semantic_jsonb_keys = mutations.iter().any(|mutation| match mutation {
+            // INSERT carries every column, so its key comparisons can only
+            // involve JSONB when one of the supplied values is JSON.
+            Mutation::InsertRow { values, .. } => values
+                .iter()
+                .any(|column| matches!(column.value, Value::Json(_))),
+            Mutation::UpdateRow { .. }
+            | Mutation::DeleteRow { .. }
+            | Mutation::AlterTable {
+                op: AlterTableOp::AddConstraint(_),
+                ..
+            } => true,
+            _ => false,
+        });
         Self {
             version: Self::VERSION,
             tx_id,
             range_id,
             ts,
             actor: actor.into(),
+            semantic_jsonb_keys,
             mutations,
         }
     }
