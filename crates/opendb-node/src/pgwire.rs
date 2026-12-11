@@ -830,7 +830,13 @@ async fn materialize(
     else {
         return Ok(());
     };
-    let statement = parse(&sql)?;
+    let mut statement = parse(&sql)?;
+    // A read never materializes more rows than the session quota could hold:
+    // the engine stops at the cap, and a result that reaches it overflows the
+    // quota below (54000) exactly as the full result would have.
+    let remaining =
+        MAX_RETAINED_BYTES.saturating_sub(session.retained_bytes() + portal.retained_bytes());
+    bound_read(&mut statement, remaining / MIN_BUFFERED_ROW_BYTES);
     ensure_transaction(database, session).await?;
     match run_statement(database, session, statement).await? {
         QueryResult::Command { tag } => portal.state = PortalState::Done { tag },
@@ -891,6 +897,21 @@ async fn materialize(
         }
     }
     Ok(())
+}
+
+/// Smallest footprint `rows_bytes` charges for a buffered row (one value).
+const MIN_BUFFERED_ROW_BYTES: usize = 48;
+
+/// Caps the LIMIT of a read so the engine produces at most `cap + 1` rows.
+/// Writes (RETURNING) are never altered.
+fn bound_read(statement: &mut Statement, cap: usize) {
+    let bound = u64::try_from(cap).map_or(u64::MAX, |cap| cap.saturating_add(1));
+    match statement {
+        Statement::SelectAll { limit, .. } | Statement::Select { limit, .. } => {
+            *limit = Some(limit.map_or(bound, |limit| limit.min(bound)));
+        }
+        _ => {}
+    }
 }
 
 fn derive_oids(types: &[ColumnType]) -> Vec<i32> {
@@ -4712,6 +4733,30 @@ mod tests {
         .await;
         assert_eq!(error_code_or_empty(&frames), "");
         assert_eq!(rows_of(&frames), vec![vec![some(b"x AS y, z")]]);
+    }
+
+    #[test]
+    fn reads_are_bounded_by_the_remaining_quota_and_writes_untouched() {
+        let limit_of = |sql: &str, cap: usize| {
+            let mut statement = parse(sql).expect("parse");
+            bound_read(&mut statement, cap);
+            match statement {
+                Statement::SelectAll { limit, .. } | Statement::Select { limit, .. } => limit,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(limit_of("SELECT * FROM t", 10), Some(11));
+        assert_eq!(limit_of("SELECT * FROM t LIMIT 3", 10), Some(3));
+        assert_eq!(limit_of("SELECT * FROM t LIMIT 50", 10), Some(11));
+        assert_eq!(limit_of("SELECT * FROM t LIMIT 5 OFFSET 2", 0), Some(1));
+        assert_eq!(
+            limit_of("SELECT a.x FROM a JOIN b ON a.id = b.id", 4),
+            Some(5)
+        );
+        let mut write = parse("DELETE FROM t WHERE id = 1 RETURNING *").expect("parse");
+        let before = write.clone();
+        bound_read(&mut write, 0);
+        assert_eq!(write, before);
     }
     #[tokio::test]
     async fn repeated_begin_is_a_warning_not_an_abort() {
