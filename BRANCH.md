@@ -20,6 +20,8 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
   - `crates/opendb-storage/src/commit_stream.rs`
   - `crates/opendb-storage/src/row_projection.rs`
   - `crates/opendb-storage/tests/wal_golden.rs`
+  - `Cargo.lock`
+  - `crates/opendb-storage/Cargo.toml`
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `.github/workflows/**`
@@ -33,7 +35,8 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
   - Declare a `BR24-EXn` with rationale, impact, and rollback before changing restricted paths.
 
 ## Feedback Loop
-- [x] BR24-EX1 allows `Cargo.toml` for the existing serde_json dependency's arbitrary-precision feature. It preserves decimal digits for JSONB key equality through parsing and replay. Rollback: revert the feature together with JSONB key canonicalization.
+- [x] BR24-EX1 withdrawn. Restore the workspace's original serde_json declaration.
+- [x] BR24-EX2 activates the existing MIT-licensed workspace `rust_decimal` declaration in storage and records the resolved graph in `Cargo.lock`. Storage enables serde_json's float round-trip parser to retain native numeric values across WAL decoding. Rollback: revert this manifest and lockfile change together with the JSONB key and WAL changes.
 - [x] Git index is read-only in this workspace; the delivery report records the commit plan.
 
 ## Plan / Todo (lot-based)
@@ -59,3 +62,14 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 - [x] P2: Persist explicitly named primary keys and report their names in duplicate diagnostics. The regression checks the wire response after replay.
 - [x] P2: Report `23502` when an inserted key component is NULL or omitted. The pgwire regression covers both.
 - [x] P2: Exercise durable composite rekeying after reopen, ignore a torn frame, and append on the recovered WAL.
+
+## Review round 2 (ChatGPT)
+
+- [x] P0: Preserve the original constraint comparisons and physical primary keys when replaying unmarked records. A legacy WAL containing UNIQUE JSONB values `1` and `1.0` keeps both rows. Marked writes check against both historical and new rows with semantic equality. This allows recovery without losing rows or admitting new duplicates.
+- [x] P1: Restrict the write sequencer to the autocommit statement or durable COMMIT. The commit worker validates buffered writes atomically against the live WAL. If a concurrent duplicate invalidates a transaction that already returned an INSERT result, COMMIT returns retryable SQLSTATE `40001`. The regression exercises unrelated writes and atomic rollback after a late conflict.
+- [x] P1: Use one exact decimal comparison over serde_json's native number representation for single and composite primary keys, UNIQUE, and conflict arbitration. Cover legacy primary key aliases, out-of-range textual fallback, and new writes after replay.
+- [x] P1: Reject a UNIQUE constraint that shares the primary key name with SQLSTATE `42P07`. Resolve conflict targets by constraint identity.
+- [x] P1: Use the same JSONB equality for foreign key lookup and referential actions, including after replay.
+- [x] P2: Group equal JSONB numbers together and sort numbers by numeric value. Remove arbitrary-precision serde_json storage and verify that native numbers round-trip through the WAL.
+
+The WAL marker is optional for reads and absent from legacy records. Readers from this branch replay both formats. Older binaries cannot read marked records. Decimal comparisons use the number text available after serde_json parsing, so precision already rounded by that representation is unavailable to comparison.

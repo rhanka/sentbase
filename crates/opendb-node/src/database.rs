@@ -818,19 +818,11 @@ impl Database {
     ///
     /// The session projection is NOT touched: an error returned here always
     /// means nothing landed, and a success means the transaction is durable.
-    async fn commit_transaction_records(
-        &mut self,
-        records: Vec<CommitRecord>,
-        sequencer: Option<&OwnedMutexGuard<()>>,
-    ) -> OpenDbResult<()> {
+    async fn commit_transaction_records(&mut self, records: Vec<CommitRecord>) -> OpenDbResult<()> {
         if records.is_empty() {
             return Ok(());
         }
-        match sequencer {
-            Some(sequencer) => self.shared.append_sequenced(records, true, sequencer).await,
-            None => self.shared.append(records, true).await,
-        }
-        .map(|_| ())
+        self.shared.append(records, true).await.map(|_| ())
     }
 
     async fn refresh_transaction_for_conflict(
@@ -919,9 +911,9 @@ struct TransactionBuffer {
     /// applied to the engine immediately (so subsequent SELECTs see them)
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
-    // Hold the same sequencer through COMMIT once an ON CONFLICT statement
-    // inserts rows. Other writers cannot invalidate the result returned to the client.
-    conflict_sequencer: Option<OwnedMutexGuard<()>>,
+    // COMMIT validates the buffered writes against the current durable state.
+    // If a competing write won after RETURNING, the transaction must retry.
+    has_conflict_writes: bool,
 }
 
 impl Session {
@@ -950,21 +942,15 @@ impl Session {
         let Some(buffer) = self.transaction.as_mut() else {
             return self.database.execute(statement).await;
         };
-        let sequencer =
-            if statement.has_insert_conflict_clause() && buffer.conflict_sequencer.is_none() {
-                let guard = Arc::clone(&self.database.shared.write_sequencer)
-                    .lock_owned()
-                    .await;
-                self.database.ensure_leader_for_client_query().await?;
-                buffer.opener = Some(
-                    self.database
-                        .refresh_transaction_for_conflict(&buffer.pending_records)
-                        .await?,
-                );
-                Some(guard)
-            } else {
-                None
-            };
+        let handles_conflict = statement.has_insert_conflict_clause();
+        if handles_conflict && !buffer.has_conflict_writes {
+            self.database.ensure_leader_for_client_query().await?;
+            buffer.opener = Some(
+                self.database
+                    .refresh_transaction_for_conflict(&buffer.pending_records)
+                    .await?,
+            );
+        }
         // One resync per transaction, at its first statement: replay the commit
         // stream so mutations a sibling session committed between BEGIN and now
         // are visible. The view captured here is also the rollback point, so a
@@ -974,9 +960,7 @@ impl Session {
             buffer.opener = Some(self.database.transaction_opener());
         }
         let (result, mut records) = self.database.execute_in_transaction(statement).await?;
-        if !records.is_empty() && sequencer.is_some() {
-            buffer.conflict_sequencer = sequencer;
-        }
+        buffer.has_conflict_writes |= handles_conflict && !records.is_empty();
         buffer.pending_records.append(&mut records);
         Ok(result)
     }
@@ -1016,7 +1000,7 @@ impl Session {
         self.transaction = Some(TransactionBuffer {
             opener: None,
             pending_records: Vec::new(),
-            conflict_sequencer: None,
+            has_conflict_writes: false,
         });
         Ok(QueryResult::Command {
             tag: "BEGIN".to_owned(),
@@ -1041,7 +1025,7 @@ impl Session {
         let TransactionBuffer {
             opener,
             pending_records,
-            conflict_sequencer,
+            has_conflict_writes,
         } = buffer;
         // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
         // to flush and no reason to replay the whole stream afterwards.
@@ -1052,11 +1036,16 @@ impl Session {
         }
         if let Err(error) = self
             .database
-            .commit_transaction_records(pending_records, conflict_sequencer.as_ref())
+            .commit_transaction_records(pending_records)
             .await
         {
             if let Some(opener) = opener {
                 self.database.restore_opener(opener);
+            }
+            if has_conflict_writes && matches!(error, OpenDbError::DuplicateKey { .. }) {
+                return Err(OpenDbError::Sql(format!(
+                    "40001: could not serialize transaction due to a concurrent write: {error}"
+                )));
             }
             return Err(error);
         }
@@ -1162,14 +1151,53 @@ mod tests {
         let insert =
             parse("INSERT INTO pairs VALUES (3, 4) ON CONFLICT DO NOTHING RETURNING *").unwrap();
         assert_eq!(count(first.execute(insert.clone()).await), 1);
-        let (skipped, committed) =
-            tokio::join!(second.execute(insert), first.execute(Statement::Commit));
-        committed.unwrap();
-        assert_eq!(count(skipped), 0);
+        first.execute(Statement::Commit).await.unwrap();
+        assert_eq!(count(second.execute(insert).await), 0);
         assert_eq!(
             root.replay_with_wal_len().await.unwrap().0.len(),
             before + 2
         );
+    }
+
+    #[tokio::test]
+    async fn open_conflict_transaction_allows_unrelated_writes_and_retries_a_late_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootRange::new(directory.path());
+        let shared = SharedDatabase::open_with_root_range(root.clone())
+            .await
+            .unwrap();
+        let mut first = Session::open(shared.clone()).await.unwrap();
+        let mut second = Session::open(shared).await.unwrap();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE notes (id INT PRIMARY KEY)",
+            "BEGIN",
+            "INSERT INTO notes VALUES (1)",
+            "INSERT INTO pairs VALUES (1, 2) ON CONFLICT DO NOTHING RETURNING *",
+        ] {
+            first.execute(parse(sql).unwrap()).await.unwrap();
+        }
+        // The first session stays open while the second writes to both tables.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for sql in [
+                "INSERT INTO notes VALUES (2)",
+                "INSERT INTO pairs VALUES (1, 2)",
+            ] {
+                second.execute(parse(sql).unwrap()).await.unwrap();
+            }
+        })
+        .await
+        .expect("unrelated writers must progress before COMMIT");
+        let before_commit = root.replay_with_wal_len().await.unwrap().1;
+        assert!(matches!(
+            first.execute(Statement::Commit).await,
+            Err(OpenDbError::Sql(message)) if message.starts_with("40001: ")
+        ));
+        assert_eq!(root.replay_with_wal_len().await.unwrap().1, before_commit);
+        assert!(matches!(
+            first.execute(parse("SELECT * FROM notes").unwrap()).await,
+            Ok(QueryResult::Rows { rows, .. }) if rows == [vec![Value::Int64(2)]]
+        ));
     }
 
     #[tokio::test]
