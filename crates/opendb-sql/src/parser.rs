@@ -361,9 +361,7 @@ fn parse_update(sql: &str) -> OpenDbResult<Statement> {
         return Err(OpenDbError::Sql("UPDATE requires table".to_owned()));
     }
     let after_set = &rest[set_pos + " SET ".len()..];
-    let upper_after_set = after_set.to_ascii_uppercase();
-    let where_pos = upper_after_set
-        .find(" WHERE ")
+    let where_pos = find_keyword_outside_quotes(after_set, " WHERE ")
         .ok_or_else(|| OpenDbError::Sql("UPDATE requires WHERE".to_owned()))?;
     let assignments_text = after_set[..where_pos].trim();
     let predicate_text = after_set[where_pos + " WHERE ".len()..].trim();
@@ -416,17 +414,17 @@ fn parse_delete(sql: &str) -> OpenDbResult<Statement> {
     // Sprint 16.B: peel off optional `RETURNING ...` before any other parsing.
     let (rest, returning) = split_off_returning(rest)?;
     let rest = rest.trim();
-    let upper_rest = rest.to_ascii_uppercase();
     // Sprint 16.B: support `DELETE FROM t RETURNING ...` (no WHERE) — Drizzle
     // emits this for `db.delete(t).returning()` to wipe + return all rows.
-    let (table_text, predicate_text) = if let Some(where_pos) = upper_rest.find(" WHERE ") {
-        (
-            rest[..where_pos].trim(),
-            Some(rest[where_pos + " WHERE ".len()..].trim()),
-        )
-    } else {
-        (rest, None)
-    };
+    let (table_text, predicate_text) =
+        if let Some(where_pos) = find_keyword_outside_quotes(rest, " WHERE ") {
+            (
+                rest[..where_pos].trim(),
+                Some(rest[where_pos + " WHERE ".len()..].trim()),
+            )
+        } else {
+            (rest, None)
+        };
     if table_text.is_empty() {
         return Err(OpenDbError::Sql("DELETE requires a table".to_owned()));
     }
@@ -1800,8 +1798,8 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
     // Sprint 15: extract optional GROUP BY clause sitting between WHERE and HAVING.
     let (rest, group_by_text) = take_trailing_keyword(&rest, " GROUP BY ");
 
-    let upper_rest = rest.to_ascii_uppercase();
-    let (table, predicates) = if let Some(where_pos) = upper_rest.find(" WHERE ") {
+    let (table, predicates) = if let Some(where_pos) = find_keyword_outside_quotes(&rest, " WHERE ")
+    {
         let table = rest[..where_pos].trim();
         let predicate_text = rest[where_pos + " WHERE ".len()..].trim();
         let predicates = parse_predicate_conjunction(predicate_text)?;
@@ -2383,7 +2381,7 @@ fn find_keyword_outside_quotes(raw: &str, keyword: &str) -> Option<usize> {
         if ch == b'\'' {
             in_quote = !in_quote;
         }
-        if !in_quote && upper[index..].starts_with(keyword) {
+        if !in_quote && upper.as_bytes()[index..].starts_with(keyword.as_bytes()) {
             return Some(index);
         }
         index += 1;
@@ -2401,8 +2399,7 @@ fn parse_select_with_join(rest: &str) -> OpenDbResult<Statement> {
     // joined SELECT (same grammar as the simple SELECT path).
     let (rest, having_text) = take_trailing_keyword(&rest, " HAVING ");
     let (rest, group_by_text) = take_trailing_keyword(&rest, " GROUP BY ");
-    let upper_rest = rest.to_ascii_uppercase();
-    let (rest, where_text) = if let Some(pos) = upper_rest.find(" WHERE ") {
+    let (rest, where_text) = if let Some(pos) = find_keyword_outside_quotes(&rest, " WHERE ") {
         let head = rest[..pos].trim_end().to_owned();
         let tail = rest[pos + " WHERE ".len()..].trim().to_owned();
         (head, Some(tail))
@@ -2716,9 +2713,26 @@ fn parse_joined_order_by(raw: &str) -> OpenDbResult<JoinedOrderBy> {
     })
 }
 
+/// Last occurrence of `keyword` (upper-case, ASCII) outside single-quoted
+/// literals, so bound text such as `'x LIMIT 5'` never splits a clause.
+fn rfind_keyword_outside_quotes(raw: &str, keyword: &str) -> Option<usize> {
+    let upper = raw.to_ascii_uppercase();
+    let bytes = raw.as_bytes();
+    let mut in_quote = false;
+    let mut found = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\'' {
+            in_quote = !in_quote;
+        }
+        if !in_quote && upper.as_bytes()[index..].starts_with(keyword.as_bytes()) {
+            found = Some(index);
+        }
+    }
+    found
+}
+
 fn take_trailing_keyword(input: &str, keyword: &str) -> (String, Option<String>) {
-    let upper = input.to_ascii_uppercase();
-    if let Some(pos) = upper.rfind(keyword) {
+    if let Some(pos) = rfind_keyword_outside_quotes(input, keyword) {
         let head = input[..pos].trim_end().to_owned();
         let tail = input[pos + keyword.len()..].trim().to_owned();
         return (head, Some(tail));
@@ -3817,5 +3831,41 @@ mod tests {
                 )),
             )
         );
+    }
+
+    #[test]
+    fn quoted_keywords_do_not_split_clauses() {
+        // `UPDATE ... SET col = '<text containing WHERE>' WHERE id = 1`.
+        let statement = parse("UPDATE t SET note = 'a WHERE id = 2' WHERE id = 1").expect("update");
+        let Statement::UpdateWhere {
+            predicate,
+            assignments,
+            ..
+        } = statement
+        else {
+            panic!("expected UpdateWhere");
+        };
+        assert_eq!(
+            assignments,
+            vec![("note".to_owned(), Value::Text("a WHERE id = 2".to_owned()))]
+        );
+        assert_eq!(predicate.len(), 1);
+        assert_eq!(predicate[0].column, "id");
+        // Trailing-clause keywords inside a literal stay part of the literal,
+        // including with multibyte characters before them.
+        for text in ["é x LIMIT 5", "y ORDER BY id", "z OFFSET 3", "w GROUP BY a"] {
+            let statement =
+                parse(&format!("SELECT * FROM t WHERE note = '{text}'")).expect("select");
+            let Statement::SelectAll {
+                predicate, limit, ..
+            } = statement
+            else {
+                panic!("expected SelectAll");
+            };
+            assert_eq!(limit, None, "{text}");
+            assert_eq!(predicate[0].value, Value::Text(text.to_owned()), "{text}");
+        }
+        let statement = parse("DELETE FROM t WHERE note = 'q WHERE id = 1'").expect("delete");
+        assert!(matches!(statement, Statement::DeleteWhere { .. }));
     }
 }
