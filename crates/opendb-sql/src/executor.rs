@@ -46,6 +46,9 @@ impl SqlEngine {
             swallow_duplicate,
         } = statement
         {
+            let projection = self.projection.clone();
+            let next_tx = self.next_tx;
+            let commit_count = self.commits.len();
             for inner_statement in inner {
                 match self.execute(inner_statement) {
                     Ok(_) => {}
@@ -53,6 +56,9 @@ impl SqlEngine {
                         if swallow_duplicate && is_duplicate_object_error(&error) {
                             continue;
                         }
+                        self.projection = projection;
+                        self.next_tx = next_tx;
+                        self.commits.truncate(commit_count);
                         return Err(error);
                     }
                 }
@@ -120,29 +126,18 @@ impl SqlEngine {
                     now_microseconds,
                 )?;
 
-                let primary_key_index = table_state.primary_key_index().ok_or_else(|| {
-                    OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                })?;
-                let primary_key_column = columns.get(primary_key_index).ok_or_else(|| {
-                    OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                })?;
-                let primary_key_value = column_values
-                    .get(primary_key_index)
-                    .map(|v| &v.value)
-                    .ok_or_else(|| OpenDbError::Sql("INSERT requires a primary key".to_owned()))?;
-                if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "value for primary key column {} on table {} does not match {:?}",
-                        primary_key_column.name, table, primary_key_column.data_type
-                    )));
-                }
-                if primary_key_value.is_null() {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "primary key column {} on table {table} must not be NULL",
-                        primary_key_column.name
-                    )));
-                }
-                let row_key = value_to_key(primary_key_value);
+                let row_key = table_state
+                    .row_key(|index, _| {
+                        column_values
+                            .get(index)
+                            .map(|value| &value.value)
+                            .filter(|value| !value.is_null())
+                    })
+                    .ok_or_else(|| {
+                        OpenDbError::InvalidInput(format!(
+                            "primary key on table {table} must not contain NULL"
+                        ))
+                    })?;
                 let route = RouteIntent::Key {
                     table: table.clone(),
                     key: route_key(&table, &row_key),
@@ -378,9 +373,6 @@ impl SqlEngine {
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         // Validate column references early.
         validate_where_predicates(&table, &table_state.columns, &predicates)?;
-        let primary_key = table_state.primary_key_column().ok_or_else(|| {
-            OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-        })?;
         // Sprint 16.B: capture the matching pre-mutation rows so DELETE
         // RETURNING can echo them. We materialize the lookup once and reuse
         // it for both the mutation list and the RETURNING projection.
@@ -390,7 +382,6 @@ impl SqlEngine {
                 matching.push((key.clone(), row.clone()));
             }
         }
-        let _ = primary_key;
         let row_count = matching.len();
         let returning_result = if let Some(spec) = &returning {
             let rows: Vec<_> = matching.iter().map(|(_, row)| row.clone()).collect();
@@ -656,35 +647,38 @@ impl SqlEngine {
                 },
             )
         } else {
-            // Sprint 14: a conjunction of predicates is filtered with a full-table
-            // scan unless one of the predicates is a PK-equality (then we fast-path
-            // the routing intent while still running the conjunction).
-            let primary_key = table_state.primary_key_column().ok_or_else(|| {
-                OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-            })?;
             validate_where_predicates(table, &table_state.columns, predicates)?;
-            let pk_eq = predicates.iter().find(|p| {
-                p.lhs_expr.is_none()
-                    && p.value_expr.is_none()
-                    && p.column == primary_key.name
-                    && matches!(p.op, crate::ast::WhereOp::Eq)
+            let lookup_key = table_state.row_key(|_, column| {
+                predicates
+                    .iter()
+                    .find(|p| {
+                        p.lhs_expr.is_none()
+                            && p.value_expr.is_none()
+                            && p.column == column.name
+                            && matches!(p.op, crate::ast::WhereOp::Eq)
+                    })
+                    .map(|p| &p.value)
             });
-            let route = match pk_eq {
-                Some(p) => RouteIntent::Key {
+            let route = match &lookup_key {
+                Some(key) => RouteIntent::Key {
                     table: table.to_owned(),
-                    key: route_key(table, &value_to_key(&p.value)),
+                    key: route_key(table, key),
                 },
                 None => RouteIntent::Scan {
                     table: table.to_owned(),
                 },
             };
+            use std::ops::Bound::{Included, Unbounded};
+            let bounds = match lookup_key.as_ref().filter(|_| table_state.is_composite()) {
+                Some(key) => (Included(key), Included(key)),
+                None => (Unbounded, Unbounded),
+            };
             let mut rows = Vec::new();
-            for row in table_state.rows.values() {
+            for (_, row) in table_state.rows.range::<String, _>(bounds) {
                 if predicates_match(row, predicates)? {
                     rows.push(project_row(table, &column_names, row)?);
                 }
             }
-            let rows = rows;
             (rows, route)
         };
         let mut rows = rows;
@@ -2285,6 +2279,7 @@ fn is_duplicate_object_error(error: &OpenDbError) -> bool {
 
 pub fn is_duplicate_object_error_for_do_block(error: &OpenDbError) -> bool {
     let message = match error {
+        OpenDbError::DuplicateKey { .. } => return true,
         OpenDbError::InvalidInput(message) => message,
         OpenDbError::Sql(message) => message,
         OpenDbError::NotFound(message) => message,
@@ -2607,18 +2602,6 @@ fn default_value_for_column(
                 )))
             }
         }
-    }
-}
-
-fn value_to_key(value: &Value) -> String {
-    match value {
-        Value::Int64(value) => value.to_string(),
-        Value::Text(value) => value.clone(),
-        Value::Bool(value) => value.to_string(),
-        Value::Float64(value) => value.to_string(),
-        Value::Timestamp(value) => value.to_string(),
-        Value::Json(value) => value.to_string(),
-        Value::Null => "null".to_string(),
     }
 }
 
@@ -3427,6 +3410,133 @@ mod tests {
                 ..
             } if table == "accounts" && key == "accounts/7"
         ));
+    }
+
+    #[test]
+    fn composite_primary_key_selects_and_routes_by_the_full_tuple() {
+        let mut engine = SqlEngine::default();
+        let execute = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).expect("parse SQL"));
+        execute(
+            &mut engine,
+            "CREATE TABLE pairs (a TEXT, b TEXT, PRIMARY KEY (b, a))",
+        )
+        .unwrap();
+        execute(
+            &mut engine,
+            "INSERT INTO pairs VALUES ('x:y', 'z'), ('y', 'z:x'), ('x', 'y:z'), ('x', 'z')",
+        )
+        .unwrap();
+        let PreparedQuery::Read { route, result } = engine
+            .prepare(parse("SELECT * FROM pairs WHERE a = 'x' AND b = 'y:z'").unwrap())
+            .unwrap()
+        else {
+            panic!("expected read");
+        };
+        assert_eq!(
+            route,
+            RouteIntent::Key {
+                table: "pairs".to_owned(),
+                key: "pairs/3:y:z1:x".to_owned()
+            }
+        );
+        assert!(matches!(result, QueryResult::Rows { rows, .. }
+            if rows == [vec![Value::Text("x".to_owned()), Value::Text("y:z".to_owned())]]));
+        let partial = engine
+            .prepare(parse("SELECT * FROM pairs WHERE a = 'x'").unwrap())
+            .unwrap();
+        assert!(
+            matches!(partial, PreparedQuery::Read { route: RouteIntent::Scan { .. },
+            result: QueryResult::Rows { rows, .. } } if rows.len() == 2)
+        );
+        let extra = execute(
+            &mut engine,
+            "SELECT * FROM pairs WHERE a = 'x' AND b = 'z' AND a = 'other'",
+        )
+        .unwrap();
+        assert!(matches!(extra, QueryResult::Rows { rows, .. } if rows.is_empty()));
+    }
+
+    #[test]
+    fn composite_primary_key_inserts_require_each_column_and_only_conflict_on_the_tuple() {
+        let mut engine = SqlEngine::default();
+        let execute = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).expect("parse SQL"));
+        execute(
+            &mut engine,
+            "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (b, a))",
+        )
+        .unwrap();
+        execute(&mut engine, "INSERT INTO pairs (b, a) VALUES (2, 1)").unwrap();
+        let duplicate = execute(&mut engine, "INSERT INTO pairs VALUES (1, 2)").unwrap_err();
+        assert!(
+            matches!(duplicate, OpenDbError::DuplicateKey { constraint, detail }
+            if constraint == "pairs_pkey" && detail == "Key (b, a)=(2, 1) already exists.")
+        );
+        assert!(matches!(
+            execute(&mut engine, "INSERT INTO pairs VALUES (9, 9), (1, 2)"),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+        for sql in [
+            "INSERT INTO pairs VALUES (NULL, 2)",
+            "INSERT INTO pairs VALUES (1, NULL)",
+            "INSERT INTO pairs (a) VALUES (1)",
+            "INSERT INTO pairs (b) VALUES (2)",
+        ] {
+            assert!(
+                execute(&mut engine, sql)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("NOT NULL")
+            );
+        }
+        execute(
+            &mut engine,
+            "INSERT INTO pairs VALUES (1, 2), (1, 3), (2, 2) ON CONFLICT (b, a) DO NOTHING",
+        )
+        .unwrap();
+        let result = execute(&mut engine, "SELECT * FROM pairs").unwrap();
+        assert!(matches!(result, QueryResult::Rows { rows, .. } if rows.len() == 3));
+    }
+
+    #[test]
+    fn composite_primary_key_updates_and_deletes_keep_the_row_index_consistent() {
+        let mut engine = SqlEngine::default();
+        let execute = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).expect("parse SQL"));
+        execute(
+            &mut engine,
+            "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a, b))",
+        )
+        .unwrap();
+        execute(&mut engine, "INSERT INTO pairs VALUES (1, 2), (1, 3)").unwrap();
+        assert!(matches!(
+            execute(&mut engine, "UPDATE pairs SET b = 3 WHERE a = 1 AND b = 2"),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+        assert!(
+            execute(
+                &mut engine,
+                "UPDATE pairs SET a = NULL WHERE a = 1 AND b = 2"
+            )
+            .is_err()
+        );
+        let updated = execute(
+            &mut engine,
+            "UPDATE pairs SET a = 4, b = 5 WHERE a = 1 AND b = 2 RETURNING *",
+        )
+        .unwrap();
+        assert!(matches!(&updated, QueryResult::Rows { rows, .. }
+            if rows.as_slice() == [vec![Value::Int64(4), Value::Int64(5)]]));
+        let old = execute(&mut engine, "SELECT * FROM pairs WHERE a = 1 AND b = 2").unwrap();
+        assert!(matches!(old, QueryResult::Rows { rows, .. } if rows.is_empty()));
+        let deleted = execute(
+            &mut engine,
+            "DELETE FROM pairs WHERE b = 5 AND a = 4 RETURNING *",
+        )
+        .unwrap();
+        assert_eq!(deleted, updated);
+        execute(&mut engine, "INSERT INTO pairs VALUES (4, 5)").unwrap();
+        let result = execute(&mut engine, "SELECT * FROM pairs WHERE a = 1").unwrap();
+        assert!(matches!(result, QueryResult::Rows { rows, .. }
+            if rows == [vec![Value::Int64(1), Value::Int64(3)]]));
     }
 
     #[test]
