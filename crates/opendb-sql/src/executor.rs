@@ -6,7 +6,8 @@ use opendb_storage::commit_stream::{
 };
 use opendb_storage::jsonb::Jsonb;
 use opendb_storage::row_projection::{
-    ConflictArbiter, RowProjection, Table, WriteKey, compare_jsonb, jsonb_key, values_equal,
+    ConflictArbiter, ReserveUpdateKeys, RowProjection, Table, WriteKey, compare_jsonb, jsonb_key,
+    values_equal,
 };
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
@@ -116,14 +117,24 @@ impl SqlEngine {
     pub fn prepare_with_reservation(
         &self,
         statement: Statement,
-        reserve: impl FnOnce(Vec<WriteKey>) -> OpenDbResult<()>,
+        mut reserve: impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<PreparedQuery> {
         match statement {
-            Statement::CreateTable { table, columns } => self.prepare_write(
-                vec![Mutation::CreateTable { table, columns }],
-                "CREATE TABLE",
-                RouteIntent::Root,
-            ),
+            Statement::CreateTable { table, mut columns } => {
+                if columns
+                    .iter()
+                    .all(|column| column.primary_key_name.is_none())
+                    && let Some(column) = columns.iter_mut().find(|column| column.primary_key)
+                {
+                    column.primary_key_name =
+                        Some(self.projection.allocate_primary_key_name(&table));
+                }
+                self.prepare_write(
+                    vec![Mutation::CreateTable { table, columns }],
+                    "CREATE TABLE",
+                    RouteIntent::Root,
+                )
+            }
             Statement::Insert {
                 table,
                 columns: named_columns,
@@ -217,6 +228,7 @@ impl SqlEngine {
                     "INSERT 0 1",
                     route,
                     returning_result,
+                    None,
                 )
             }
             Statement::SelectAll {
@@ -315,10 +327,7 @@ impl SqlEngine {
                         value: coerce_value(value, &column.data_type)?,
                     });
                 }
-                if let Some(row) = table_state.rows.get(&key) {
-                    reserve(table_state.update_keys(&table, row, &coerced))?;
-                }
-                self.prepare_write(
+                self.prepare_write_with_returning(
                     vec![Mutation::UpdateRow {
                         table: table.clone(),
                         key,
@@ -329,6 +338,8 @@ impl SqlEngine {
                         table,
                         key: route_key_value,
                     },
+                    None,
+                    Some(&mut reserve),
                 )
             }
             Statement::Select {
@@ -410,6 +421,7 @@ impl SqlEngine {
                     "DROP TABLE",
                     RouteIntent::Root,
                     None,
+                    None,
                 )
             }
             Statement::TruncateTable { table } => {
@@ -420,6 +432,7 @@ impl SqlEngine {
                     vec![Mutation::TruncateTable { table }],
                     "TRUNCATE TABLE",
                     RouteIntent::Root,
+                    None,
                     None,
                 )
             }
@@ -492,6 +505,7 @@ impl SqlEngine {
                 table: table.clone(),
             },
             returning_result,
+            None,
         )
     }
 
@@ -502,7 +516,7 @@ impl SqlEngine {
         predicates: Vec<Predicate>,
         assignments: Vec<(String, Value)>,
         returning: Option<crate::ast::ReturningClause>,
-        reserve: impl FnOnce(Vec<WriteKey>) -> OpenDbResult<()>,
+        mut reserve: impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<PreparedQuery> {
         let table_state = self
             .projection
@@ -533,12 +547,6 @@ impl SqlEngine {
                 matching.push((key.clone(), row.clone()));
             }
         }
-        reserve(
-            matching
-                .iter()
-                .flat_map(|(_, row)| table_state.update_keys(&table, row, &coerced_assignments))
-                .collect(),
-        )?;
         let row_count = matching.len();
         // Sprint 16.B: synthesize the post-update row by overlaying the
         // assignments on top of the captured pre-update row. UPDATE
@@ -592,6 +600,7 @@ impl SqlEngine {
                 table: table.clone(),
             },
             returning_result,
+            Some(&mut reserve),
         )
     }
 
@@ -643,7 +652,7 @@ impl SqlEngine {
         tag: &str,
         route: RouteIntent,
     ) -> OpenDbResult<PreparedQuery> {
-        self.prepare_write_with_returning(mutations, tag, route, None)
+        self.prepare_write_with_returning(mutations, tag, route, None, None)
     }
 
     /// Sprint 16.A: prepare a write whose result is the projected RETURNING
@@ -656,10 +665,11 @@ impl SqlEngine {
         tag: &str,
         route: RouteIntent,
         returning_result: Option<QueryResult>,
+        reserve: Option<&mut ReserveUpdateKeys<'_>>,
     ) -> OpenDbResult<PreparedQuery> {
         let record = self.build_next_record(mutations);
         let mut validated_projection = self.projection.clone();
-        validated_projection.apply(&record)?;
+        validated_projection.apply_with_update_reservations(&record, reserve)?;
         Ok(PreparedQuery::Write {
             record,
             tag: tag.to_owned(),
@@ -1760,21 +1770,28 @@ fn eval_concat(
 }
 
 /// A text argument becomes a JSON string unless the caller casts it explicitly.
-fn value_to_json(value: &Value) -> Jsonb {
-    if let Some(json) = value.as_jsonb() {
-        return json;
-    }
-    Jsonb::Scalar(match value {
+fn value_to_json(value: &Value) -> OpenDbResult<Jsonb> {
+    Ok(Jsonb::Scalar(match value {
         Value::Null => serde_json::Value::Null,
         Value::Text(text) => serde_json::Value::String(text.clone()),
-        Value::Int64(number) => return Jsonb::Number(number.to_string()),
-        Value::Float64(number) => return Jsonb::Number(number.to_string()),
+        Value::Int64(number) => return Ok(Jsonb::Number(number.to_string())),
+        Value::Float64(number) if number.is_finite() => {
+            return Ok(Jsonb::Number(number.to_string()));
+        }
+        Value::Float64(number) => serde_json::Value::String(match *number {
+            f64::INFINITY => "Infinity".to_owned(),
+            f64::NEG_INFINITY => "-Infinity".to_owned(),
+            _ => "NaN".to_owned(),
+        }),
         Value::Bool(flag) => serde_json::Value::Bool(*flag),
         Value::Timestamp(micros) => {
             serde_json::Value::String(format_timestamp_json_micros(*micros))
         }
-        Value::Json(_) | Value::JsonKey { .. } => unreachable!("stored JSONB must be valid"),
-    })
+        Value::Json(json) => return Ok(Jsonb::from(json)),
+        Value::JsonKey { canonical, json } => {
+            return Jsonb::parse(json.as_ref().unwrap_or(canonical));
+        }
+    }))
 }
 
 fn format_timestamp_micros(micros: i64) -> String {
@@ -1802,7 +1819,7 @@ fn format_timestamp_json_micros(micros: i64) -> String {
 fn concat_operand_to_json(value: &Value) -> OpenDbResult<Jsonb> {
     match value {
         Value::Text(text) => Jsonb::parse(text),
-        _ => Ok(value_to_json(value)),
+        _ => value_to_json(value),
     }
 }
 
@@ -1874,7 +1891,7 @@ fn jsonb_concat_values(left: &Value, right: &Value) -> OpenDbResult<Value> {
         }
         (a, b) => Jsonb::Array(vec![a, b]),
     };
-    Ok(merged.into_value())
+    merged.try_into_value()
 }
 
 /// PostgreSQL `jsonb_build_object(...)` over already-evaluated arguments.
@@ -1900,8 +1917,8 @@ fn jsonb_build_object_values(args: &[Value]) -> OpenDbResult<Value> {
             Value::Text(text) => text.clone(),
             Value::Json(serde_json::Value::String(text)) => text.clone(),
             Value::Json(json) => json.to_string(),
-            value @ Value::JsonKey { .. } => match value.as_jsonb() {
-                Some(Jsonb::Scalar(serde_json::Value::String(text))) => text,
+            value @ Value::JsonKey { .. } => match value_to_json(value)? {
+                Jsonb::Scalar(serde_json::Value::String(text)) => text,
                 _ => value_to_concat_text(value),
             },
             Value::Int64(number) => number.to_string(),
@@ -1909,10 +1926,10 @@ fn jsonb_build_object_values(args: &[Value]) -> OpenDbResult<Value> {
             Value::Bool(flag) => flag.to_string(),
             Value::Timestamp(micros) => format_timestamp_micros(*micros),
         };
-        let value = value_to_json(&pair[1]);
+        let value = value_to_json(&pair[1])?;
         object.insert(key, value);
     }
-    Ok(Jsonb::Object(object).into_value())
+    Jsonb::Object(object).try_into_value()
 }
 
 impl SqlEngine {
@@ -2248,7 +2265,12 @@ fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
         (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (a, b) if a.is_json() && b.is_json() => compare_jsonb(&value_to_json(a), &value_to_json(b)),
+        (a, b) if a.is_json() && b.is_json() => match (a.as_jsonb(), b.as_jsonb()) {
+            (Some(a), Some(b)) => compare_jsonb(&a, &b),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => value_to_concat_text(a).cmp(&value_to_concat_text(b)),
+        },
         (a, b) => format!("{a:?}").cmp(&format!("{b:?}")),
     }
 }
@@ -3883,6 +3905,74 @@ mod tests {
     }
 
     #[test]
+    fn table_rename_preserves_implicit_key_and_index_names_on_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE a (id INT PRIMARY KEY, token INT)",
+            "CREATE INDEX a_token ON a (token)",
+            "CREATE TABLE b_pkey (id INT PRIMARY KEY)",
+            "ALTER TABLE a RENAME TO b",
+            "INSERT INTO b VALUES (1, 2)",
+        ] {
+            exec(&mut engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let mut replayed = SqlEngine::from_commits(engine.commits().to_vec()).unwrap();
+        assert!(matches!(
+            exec(&mut replayed, "INSERT INTO b VALUES (1, 3)"),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "a_pkey"
+        ));
+        assert!(matches!(
+            exec(&mut replayed, "INSERT INTO b VALUES (1, 3) ON CONFLICT ON CONSTRAINT a_pkey DO NOTHING"),
+            Ok(QueryResult::Command { tag }) if tag == "INSERT 0 0"
+        ));
+        assert!(matches!(
+            exec(&mut replayed, "CREATE TABLE a_token (id INT PRIMARY KEY)"),
+            Err(OpenDbError::Sql(message)) if message.starts_with("42P07:")
+        ));
+    }
+
+    #[test]
+    fn table_rename_preserves_the_key_name_from_a_legacy_catalog() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE original (id INT PRIMARY KEY)").unwrap())
+            .unwrap();
+        let mut records = engine.commits().to_vec();
+        let Mutation::CreateTable { columns, .. } = &mut records[0].mutations[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        columns[0].primary_key_name = None;
+        let mut replayed = SqlEngine::from_commits(records).unwrap();
+        replayed
+            .execute(parse("ALTER TABLE original RENAME TO renamed").unwrap())
+            .unwrap();
+        let replayed = SqlEngine::from_commits(replayed.commits().to_vec()).unwrap();
+        let renamed = replayed.projection.table("renamed").unwrap();
+        assert_eq!(renamed.primary_key_name("renamed"), "original_pkey");
+    }
+
+    #[test]
+    fn implicit_primary_key_uses_the_first_available_relation_name() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE items_pkey (id INT PRIMARY KEY)",
+            "CREATE INDEX items_pkey1 ON items_pkey (id)",
+            "CREATE TABLE items (a INT, b INT, PRIMARY KEY (a,b))",
+            "INSERT INTO items VALUES (1, 2)",
+            "DROP TABLE items_pkey",
+        ] {
+            exec(&mut engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let mut replayed = SqlEngine::from_commits(engine.commits().to_vec()).unwrap();
+        assert!(matches!(
+            exec(&mut replayed, "INSERT INTO items VALUES (1, 2)"),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "items_pkey2"
+        ));
+    }
+
+    #[test]
     fn composite_self_reference_checks_the_new_row_during_rekey() {
         let mut engine = SqlEngine::default();
         let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
@@ -4652,6 +4742,42 @@ mod tests {
     }
 
     #[test]
+    fn jsonb_construction_rejects_depth_overflow_in_objects_and_arrays() {
+        let mut engine = SqlEngine::default();
+        let nested = format!("{}0{}", "[".repeat(127), "]".repeat(127));
+        let wrapped = format!("SELECT jsonb_build_object('k', '{nested}'::jsonb)");
+        let shallower = format!("{}0{}", "[".repeat(126), "]".repeat(126));
+        let object = format!(r#"{{"k":{shallower}}}"#);
+        for sql in [
+            wrapped,
+            format!("SELECT '{object}'::jsonb || '0'::jsonb"),
+            format!("SELECT jsonb_build_object('k', jsonb_build_object('k', '{nested}'::jsonb))"),
+        ] {
+            assert!(
+                matches!(
+                    engine.execute(parse(&sql).unwrap()),
+                    Err(OpenDbError::Sql(message)) if message.starts_with("22P02:")
+                ),
+                "{sql}"
+            );
+        }
+        let valid = format!("SELECT jsonb_build_object('k', '{shallower}'::jsonb)");
+        assert!(matches!(
+            engine.execute(parse(&valid).unwrap()).unwrap(),
+            QueryResult::Rows { rows, .. } if rows[0][0].as_jsonb().is_some()
+        ));
+    }
+
+    #[test]
+    fn jsonb_construction_rechecks_numeric_bounds_on_stored_values() {
+        let number = Value::json_key("1e-16384".to_owned(), "1e-16384".to_owned());
+        assert!(matches!(
+            jsonb_build_object_values(&[Value::Text("k".to_owned()), number]),
+            Err(OpenDbError::Sql(message)) if message.starts_with("22003:")
+        ));
+    }
+
+    #[test]
     fn timestamp_json_rendering_uses_iso_t_separator() {
         let micros = chrono::NaiveDateTime::parse_from_str(
             "2024-05-06 07:08:09.123456",
@@ -4661,7 +4787,9 @@ mod tests {
         .and_utc()
         .timestamp_micros();
         assert_eq!(
-            value_to_json(&Value::Timestamp(micros)).into_value(),
+            value_to_json(&Value::Timestamp(micros))
+                .unwrap()
+                .into_value(),
             Value::Json(serde_json::json!("2024-05-06T07:08:09.123456"))
         );
         assert_eq!(

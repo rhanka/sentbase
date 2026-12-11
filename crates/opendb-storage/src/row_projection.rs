@@ -19,11 +19,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 
 type RowUpdate = ((String, String), Vec<ColumnValue>);
+pub type ReserveUpdateKeys<'a> = dyn FnMut(Vec<WriteKey>) -> OpenDbResult<()> + 'a;
 
 #[derive(Default)]
-struct CascadingUpdate {
+struct CascadingUpdate<'a, 'reserve> {
     changed: Vec<(String, String)>,
     pending: VecDeque<RowUpdate>,
+    reserve: Option<&'a mut ReserveUpdateKeys<'reserve>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -144,23 +146,6 @@ impl Table {
                 keys.push((table.to_owned(), constraint.name.clone(), key));
             }
         }
-        keys
-    }
-
-    pub fn update_keys(
-        &self,
-        table: &str,
-        row: &BTreeMap<String, Value>,
-        assignments: &[ColumnValue],
-    ) -> Vec<WriteKey> {
-        let mut keys = self.write_keys(table, |name| row.get(name));
-        keys.extend(self.write_keys(table, |name| {
-            assignments
-                .iter()
-                .find(|column| column.column == name)
-                .map(|column| &column.value)
-                .or_else(|| row.get(name))
-        }));
         keys
     }
 
@@ -335,13 +320,25 @@ impl RowProjection {
     }
 
     pub fn apply(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+        self.apply_with_update_reservations(record, None)
+    }
+
+    pub fn apply_with_update_reservations(
+        &mut self,
+        record: &CommitRecord,
+        mut reserve: Option<&mut ReserveUpdateKeys<'_>>,
+    ) -> OpenDbResult<()> {
         let mut next = self.clone();
-        next.apply_inner(record)?;
+        next.apply_inner(record, &mut reserve)?;
         *self = next;
         Ok(())
     }
 
-    fn apply_inner(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+    fn apply_inner(
+        &mut self,
+        record: &CommitRecord,
+        reserve: &mut Option<&mut ReserveUpdateKeys<'_>>,
+    ) -> OpenDbResult<()> {
         let semantic_keys = record.semantic_jsonb_keys;
         let equal: KeyEquality = if semantic_keys {
             values_equal
@@ -529,7 +526,11 @@ impl RowProjection {
                     assignments,
                 } => {
                     let key = self.replay_key(table, key, semantic_keys);
-                    self.apply_update_row(table, &key, assignments, semantic_keys, equal)?;
+                    let cascade = CascadingUpdate {
+                        reserve: reserve.as_deref_mut(),
+                        ..CascadingUpdate::default()
+                    };
+                    self.apply_update_row(table, &key, assignments, semantic_keys, equal, cascade)?;
                 }
                 Mutation::DropTable { table } => {
                     if self.tables.remove(table).is_none() {
@@ -555,8 +556,8 @@ impl RowProjection {
         assignments: &[crate::commit_stream::ColumnValue],
         semantic_keys: bool,
         equal: KeyEquality,
+        mut cascade: CascadingUpdate<'_, '_>,
     ) -> OpenDbResult<()> {
-        let mut cascade = CascadingUpdate::default();
         self.stage_row_update(table, key, assignments, semantic_keys, equal, &mut cascade)?;
         while let Some(((table, key), assignments)) = cascade.pending.pop_front() {
             self.stage_row_update(
@@ -584,7 +585,7 @@ impl RowProjection {
         assignments: &[ColumnValue],
         semantic_keys: bool,
         equal: KeyEquality,
-        cascade: &mut CascadingUpdate,
+        cascade: &mut CascadingUpdate<'_, '_>,
     ) -> OpenDbResult<()> {
         let cascading = !cascade.changed.is_empty();
         let updated_row = {
@@ -632,11 +633,17 @@ impl RowProjection {
             }
             next
         };
-        // Re-run UNIQUE / FK enforcement on the candidate row.
+        // Reserve the keys of the updated row, including cascades, before checking
+        // for a conflict. A reservation wait discards this staged projection.
         let table_ref = self
             .tables
             .get(table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+        if let Some(reserve) = &mut cascade.reserve {
+            let mut keys = table_ref.write_keys(table, |column| table_ref.rows[key].get(column));
+            keys.extend(table_ref.write_keys(table, |column| updated_row.get(column)));
+            reserve(keys)?;
+        }
         let next_key = if table_ref.is_composite() || cascading {
             let next_key = table_ref
                 .row_key(|_, column| updated_row.get(&column.name))
@@ -1023,7 +1030,11 @@ impl RowProjection {
     ) -> OpenDbResult<()> {
         // Sprint 18.A.1.6: RenameTable mutates the tables map itself, so it
         // can't be handled inside the per-table mutable borrow below.
-        if let AlterTableOp::RenameTable { to } = op {
+        if let AlterTableOp::RenameTable {
+            to,
+            preserve_primary_key_name,
+        } = op
+        {
             if to.trim().is_empty() {
                 return Err(OpenDbError::InvalidInput(
                     "ALTER TABLE RENAME TO requires a target name".to_owned(),
@@ -1034,10 +1045,19 @@ impl RowProjection {
                     "table {to} already exists; cannot RENAME TO it"
                 )));
             }
-            let state = self
+            let mut state = self
                 .tables
                 .remove(table)
                 .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+            if *preserve_primary_key_name
+                && state
+                    .columns
+                    .iter()
+                    .all(|column| column.primary_key_name.is_none())
+                && let Some(column) = state.columns.iter_mut().find(|column| column.primary_key)
+            {
+                column.primary_key_name = Some(format!("{table}_pkey"));
+            }
             self.tables.insert(to.clone(), state);
             return Ok(());
         }
@@ -1200,9 +1220,13 @@ impl RowProjection {
                     name,
                     kind: ConstraintKind::Unique { .. },
                 }) => self.ensure_relation_name_available(name)?,
-                AlterTableOp::RenameTable { to } => {
+                AlterTableOp::RenameTable {
+                    to,
+                    preserve_primary_key_name,
+                } => {
                     self.ensure_relation_name_available(to)?;
-                    if let Some(state) = self.tables.get(table)
+                    if !preserve_primary_key_name
+                        && let Some(state) = self.tables.get(table)
                         && state
                             .columns
                             .iter()
@@ -1223,6 +1247,21 @@ impl RowProjection {
             return Err(relation_exists(name));
         }
         Ok(())
+    }
+
+    pub fn allocate_primary_key_name(&self, table: &str) -> String {
+        const MAX_IDENTIFIER_BYTES: usize = 63;
+        let mut suffix = "_pkey".to_owned();
+        let mut counter = 1;
+        loop {
+            let end = table.floor_char_boundary(MAX_IDENTIFIER_BYTES - suffix.len());
+            let name = format!("{}{suffix}", &table[..end]);
+            if name != table && !self.relation_name_exists(&name) {
+                return name;
+            }
+            suffix = format!("_pkey{counter}");
+            counter += 1;
+        }
     }
 
     fn relation_name_exists(&self, name: &str) -> bool {
