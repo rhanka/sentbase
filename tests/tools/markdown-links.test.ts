@@ -58,13 +58,91 @@ function stripCode(text: string): string {
   return kept.join("\n").replace(/`[^`\n]*`/g, "");
 }
 
-function linkDestinations(text: string): string[] {
-  const destinations: string[] = [];
-  const inline = /!?\[[^\]]*\]\(\s*(<[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
-  for (const match of text.matchAll(inline)) {
-    const raw = match[1];
-    if (raw) destinations.push(raw);
+function skipWhitespace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index] ?? "")) index += 1;
+  return index;
+}
+
+// Parse one destination at `start`: the angle-bracket form (kept with its
+// brackets, so the caller strips them) or a bare run that stops at unescaped
+// whitespace. Parentheses inside a bare destination must balance, so
+// `./missing(a(b)).md` is one destination and needs a depth counter rather than
+// a pattern. Backslash escapes are honoured only to find where the destination
+// ends; escaped characters stay verbatim in the returned text.
+function parseDestination(text: string, start: number): { raw: string; next: number } | null {
+  if (text[start] === "<") {
+    let index = start + 1;
+    while (index < text.length) {
+      const char = text[index] ?? "";
+      if (char === "\\") index += 2;
+      else if (char === ">") return { raw: text.slice(start, index + 1), next: index + 1 };
+      else if (char === "<" || char === "\n") return null;
+      else index += 1;
+    }
+    return null;
   }
+  let depth = 0;
+  let index = start;
+  while (index < text.length) {
+    const char = text[index] ?? "";
+    if (char === "\\") {
+      index += 2;
+      continue;
+    }
+    if (/\s/.test(char)) break;
+    if (char === "<") return null;
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      if (depth === 0) break;
+      depth -= 1;
+    }
+    index += 1;
+  }
+  if (index === start || depth !== 0) return null;
+  return { raw: text.slice(start, index), next: index };
+}
+
+// Parse the optional title after a destination: `"..."`, `'...'` or `(...)`.
+// An escaped delimiter stays inside the title, so `'It\'s missing'` is one
+// title instead of a truncated one that would stop matching the whole link.
+function parseTitle(text: string, start: number): number | null {
+  const opener = text[start] ?? "";
+  const closer = opener === "(" ? ")" : opener;
+  if (opener !== '"' && opener !== "'" && opener !== "(") return null;
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index] ?? "";
+    if (char === "\\") index += 2;
+    else if (char === closer) return index + 1;
+    else index += 1;
+  }
+  return null;
+}
+
+function inlineDestinations(text: string): string[] {
+  const destinations: string[] = [];
+  let cursor = text.indexOf("](");
+  while (cursor !== -1) {
+    let index = skipWhitespace(text, cursor + 2);
+    const destination = parseDestination(text, index);
+    if (destination) {
+      index = skipWhitespace(text, destination.next);
+      if (text[index] === ")") {
+        destinations.push(destination.raw);
+      } else {
+        const afterTitle = parseTitle(text, index);
+        const closing = afterTitle === null ? -1 : skipWhitespace(text, afterTitle);
+        if (closing !== -1 && text[closing] === ")") destinations.push(destination.raw);
+      }
+    }
+    cursor = text.indexOf("](", cursor + 2);
+  }
+  return destinations;
+}
+
+function linkDestinations(text: string): string[] {
+  const destinations = inlineDestinations(text);
   const reference = /^\s*\[[^\]]+\]:\s*(<[^>\n]+>|\S+)/gm;
   for (const match of text.matchAll(reference)) {
     const raw = match[1];
@@ -113,6 +191,7 @@ function brokenLinksFor(content: string): string[] {
     const root = join(dir, "repo");
     mkdirSync(join(root, "docs"), { recursive: true });
     writeFileSync(join(root, "docs", "target.md"), "# Target\n");
+    writeFileSync(join(root, "docs", "target(a(b)).md"), "# Nested\n");
     writeFileSync(join(root, "docs", "index.md"), content);
     return findBrokenLinks(root, [join(root, "docs", "index.md")]);
   } finally {
@@ -194,6 +273,26 @@ describe("markdown link destinations only under docs/ and plan/ (not code-span c
     expect(brokenLinksFor("# Index\n\n[bad](./missing(1).md)\n\n[bad2](./missing(a)(b).md \"T\")\n")).toEqual([
       "docs/index.md -> ./missing(1).md",
       "docs/index.md -> ./missing(a)(b).md",
+    ]);
+  });
+
+  it("checks destinations with nested parentheses", () => {
+    expect(
+      brokenLinksFor(
+        "# Index\n\n[ok](./target(a(b)).md)\n\n[bad](./missing(a(b)).md)\n\n[bad2](./missing(a(b)c).md \"T\")\n",
+      ),
+    ).toEqual(["docs/index.md -> ./missing(a(b)).md", "docs/index.md -> ./missing(a(b)c).md"]);
+  });
+
+  it("keeps an escaped apostrophe inside a single-quoted title", () => {
+    expect(brokenLinksFor("# Index\n\n[ok](./target.md 'It\\'s fine')\n\n[bad](./missing.md 'It\\'s missing')\n")).toEqual([
+      "docs/index.md -> ./missing.md",
+    ]);
+  });
+
+  it("keeps an escaped double quote inside a double-quoted title", () => {
+    expect(brokenLinksFor('# Index\n\n[ok](./target.md "a \\"quoted\\" word")\n\n[bad](./missing.md "a \\"quoted\\" word")\n')).toEqual([
+      "docs/index.md -> ./missing.md",
     ]);
   });
 
