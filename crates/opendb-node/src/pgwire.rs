@@ -650,7 +650,9 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .iter()
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
-    for code in ["54001", "22P02", "42883", "22003", "0A000", "42704"] {
+    for code in [
+        "54001", "22P02", "42883", "22003", "0A000", "42704", "42P07", "40001",
+    ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
             return (code, message.to_owned(), hint);
@@ -961,6 +963,10 @@ mod tests {
         );
         let before = root.replay_with_wal_len().await.unwrap().1;
         for (sql, code) in [
+            (
+                "ALTER TABLE pairs ADD CONSTRAINT pairs_pkey UNIQUE (b)",
+                "42P07",
+            ),
             (
                 "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a) DO NOTHING",
                 "42P10",
