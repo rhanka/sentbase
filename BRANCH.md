@@ -99,3 +99,12 @@ The WAL marker is optional for reads and absent from legacy records. Older binar
 - [x] P1: Enforce PostgreSQL JSONB numeric range with SQLSTATE `22003` and persist exact canonical keys.
 - [x] P2: Emit deadlock SQLSTATE `40P01` over pgwire.
 - [x] P2: Withdraw BR24-EX3, restore the original serde_json features and retain legacy WAL compatibility.
+
+## Review round 5 (ChatGPT)
+
+- [x] **P1** Reserve the old and new keys of staged cascading updates before uniqueness checks. A concurrent DELETE regression verifies that the waiting transaction refreshes its view and commits the cascade.
+- [x] **P1** Preserve primary key and index names through table rename and WAL replay. Regressions cover the namespace, named conflict handling, and tables created by earlier writers.
+- [x] **P1** Bound JSONB object and array construction by parser depth and PostgreSQL numeric limits. Regressions cover depth overflow and SQLSTATE `22003` for numbers already stored by older writers.
+- [x] **P2** Allocate the first available PostgreSQL-style implicit primary key name in the shared namespace and persist it in the CREATE TABLE record.
+
+The new rename WAL field defaults to historical behavior when replaying an older record. Readers need the updated binary to replay records containing the new field.

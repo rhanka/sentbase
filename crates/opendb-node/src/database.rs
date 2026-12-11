@@ -1962,6 +1962,56 @@ mod session_txn {
     }
 
     #[tokio::test]
+    async fn cascade_waits_for_a_conflicting_child_unique_value_to_be_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = open_shared(&RootRange::new(directory.path())).await;
+        let mut deleting = open_session(&shared).await;
+        let mut updating = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE parent (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE child (id INT PRIMARY KEY, a INT, b INT)",
+            "ALTER TABLE child ADD CONSTRAINT child_a UNIQUE (a)",
+            "ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (a,b) REFERENCES parent (a,b) ON UPDATE CASCADE",
+            "INSERT INTO parent VALUES (1, 2), (3, 5)",
+            "INSERT INTO child VALUES (1, 1, 2), (2, 3, 5)",
+            "BEGIN",
+            "DELETE FROM child WHERE id = 2",
+        ] {
+            deleting.execute(statement(sql)).await.unwrap();
+        }
+        updating.execute(Statement::Begin).await.unwrap();
+        let mut update = Box::pin(updating.execute(statement(
+            "UPDATE parent SET a = 3, b = 4 WHERE a = 1 AND b = 2",
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut update => panic!("UPDATE returned before DELETE committed: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            deleting.execute(Statement::Commit).await.unwrap();
+            update.await.unwrap();
+        })
+        .await
+        .expect("UPDATE must resume after the deleting transaction commits");
+        updating.execute(Statement::Commit).await.unwrap();
+        let mut reopened = open_session(&shared).await;
+        assert_eq!(
+            rows_of(
+                reopened
+                    .execute(statement("SELECT * FROM child"))
+                    .await
+                    .unwrap()
+            ),
+            [vec![Value::Int64(1), Value::Int64(3), Value::Int64(4)]]
+        );
+    }
+
+    #[tokio::test]
     async fn deadlock_discards_pending_writes_and_keeps_session_aborted_until_rollback() {
         let directory = tempfile::tempdir().unwrap();
         let shared = open_shared(&RootRange::new(directory.path())).await;
