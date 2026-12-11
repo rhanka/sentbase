@@ -1,15 +1,21 @@
 //! Decoders for the `COPY ... FROM STDIN` payload (Phase A.11).
 //!
-//! The wire layer buffers the `CopyData` stream and hands the whole payload to
-//! the engine, so the decoders here work on a complete `&str` and report the
-//! first malformed record as PostgreSQL `22P04` (bad copy file format). Two
-//! encodings are supported, matching `COPY` in text and CSV format:
+//! The wire layer buffers the `CopyData` stream (bounded, see the node's
+//! `OPENDB_COPY_MAX_BYTES`) and hands the whole payload to the engine, so the
+//! decoders here work on a complete `&str` and report the first malformed
+//! record as PostgreSQL `22P04` (bad copy file format) with a `CONTEXT` line
+//! naming the physical input line. Two encodings are supported, matching `COPY`
+//! in text and CSV format:
 //!
 //! - text: tab-delimited by default, `\N` for NULL, backslash escapes,
-//!   `\.` on a line of its own as the end-of-data marker;
-//! - CSV: comma-delimited by default, `"` quoting with doubled quotes, an
-//!   unquoted empty field as NULL, embedded newlines inside quoted fields and
-//!   an optional header record to skip.
+//!   `\.` alone on a line as the end-of-data marker;
+//! - CSV: comma-delimited by default, `"` quoting (a quote may open anywhere in
+//!   a field, whitespace around it is data), doubled quotes, an unquoted empty
+//!   field as NULL, embedded newlines inside quotes and an optional header.
+//!
+//! Both formats fix the record terminator (LF, CRLF or CR) at the first
+//! unescaped, unquoted line end and reject any later terminator of another
+//! style, as PostgreSQL does.
 //!
 //! Field typing belongs to the executor: a decoder only reports `None` for a
 //! NULL field and the field text otherwise.
@@ -17,90 +23,406 @@
 use crate::ast::{CopyFormat, CopyOptions};
 use opendb_common::{OpenDbError, OpenDbResult};
 
-/// One decoded record: `None` is SQL NULL, `Some(text)` carries the field text.
-pub type CopyRecord = Vec<Option<String>>;
+/// One decoded record: its physical input line (the last line of the record
+/// when it spans several, header lines included) and its fields, where `None`
+/// is SQL NULL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyRow {
+    pub line: usize,
+    pub fields: Vec<Option<String>>,
+}
+
+/// Builds an error carrying an explicit SQLSTATE prefix. pgwire decodes the
+/// prefix, following the convention already used for `22P02` / `54001` /
+/// `42883`; `\nDETAIL:  `, `\nHINT:  ` and `\nCONTEXT:  ` suffixes become the
+/// matching protocol fields.
+pub(crate) fn copy_error(code: &str, message: impl std::fmt::Display) -> OpenDbError {
+    OpenDbError::InvalidInput(format!("{code}: {message}"))
+}
 
 /// Reports a malformed payload as PostgreSQL `22P04`
-/// (`bad_copy_file_format`). pgwire decodes the SQLSTATE prefix, following the
-/// convention already used for `22P02` / `54001` / `42883`.
+/// (`bad_copy_file_format`).
 pub(crate) fn bad_copy_data(message: impl std::fmt::Display) -> OpenDbError {
-    OpenDbError::InvalidInput(format!("22P04: {message}"))
+    copy_error("22P04", message)
 }
 
-/// Decodes a `COPY ... FROM STDIN` payload into records, in wire order.
-pub fn parse_records(options: &CopyOptions, data: &str) -> OpenDbResult<Vec<CopyRecord>> {
+/// PostgreSQL's `CONTEXT` text for a COPY input line.
+pub(crate) fn copy_context(table: &str, line: usize) -> String {
+    format!("COPY {table}, line {line}")
+}
+
+/// Appends a `CONTEXT:` suffix to an error message, keeping its variant.
+pub(crate) fn append_context(error: OpenDbError, context: &str) -> OpenDbError {
+    let suffix = |message: String| format!("{message}\nCONTEXT:  {context}");
+    match error {
+        OpenDbError::InvalidInput(message) => OpenDbError::InvalidInput(suffix(message)),
+        OpenDbError::Sql(message) => OpenDbError::Sql(suffix(message)),
+        OpenDbError::NotFound(message) => OpenDbError::NotFound(suffix(message)),
+        other => other,
+    }
+}
+
+/// Decodes a `COPY ... FROM STDIN` payload into records, in wire order. More
+/// than `max_rows` data records fail with `54000` before they are buffered.
+pub fn parse_records(
+    options: &CopyOptions,
+    data: &str,
+    table: &str,
+    max_rows: usize,
+) -> OpenDbResult<Vec<CopyRow>> {
+    let mut reader = Reader {
+        data,
+        bytes: data.as_bytes(),
+        table,
+        eol: None,
+    };
     match options.format {
-        CopyFormat::Text => parse_text_records(options, data),
-        CopyFormat::Csv => parse_csv_records(options, data),
+        CopyFormat::Text => reader.read_text(options, max_rows),
+        CopyFormat::Csv => reader.read_csv(options, max_rows),
     }
 }
 
-/// `\.` alone on a line ends the payload. PostgreSQL applies the same marker to
-/// both text and CSV input, and a client that also terminates with `CopyDone`
-/// simply never reaches it.
-fn is_end_marker(data: &str, index: usize) -> bool {
-    let Some(rest) = data.get(index..) else {
-        return false;
-    };
-    let Some(after) = rest.strip_prefix("\\.") else {
-        return false;
-    };
-    after.is_empty() || after.starts_with('\n') || after.starts_with('\r')
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eol {
+    Lf,
+    CrLf,
+    Cr,
 }
 
-fn parse_text_records(options: &CopyOptions, data: &str) -> OpenDbResult<Vec<CopyRecord>> {
-    let delimiter = options.delimiter();
-    let null_marker = options.null_marker();
-    let mut records: Vec<CopyRecord> = Vec::new();
-    let mut record: CopyRecord = Vec::new();
-    let mut index = 0usize;
-    while index < data.len() {
-        if is_end_marker(data, index) {
-            return Ok(records);
-        }
-        let (raw, next, ends_line) = scan_text_field(data, index, delimiter);
-        record.push(if raw == null_marker {
-            None
-        } else {
-            Some(decode_text_field(raw)?)
-        });
-        index = next;
-        if ends_line {
-            records.push(std::mem::take(&mut record));
-        }
-    }
-    // A payload without a trailing newline still ends its last record.
-    if !record.is_empty() {
-        records.push(record);
-    }
-    Ok(records)
+/// How a field scan stopped.
+enum End {
+    Delimiter,
+    /// A record terminator of the given byte length.
+    Terminator(usize),
+    EndOfData,
 }
 
-/// Scans one text-format field: returns the raw (still escaped) slice, the
-/// offset just past its terminator, and whether that terminator ended the
-/// record. A backslash shields the next byte, so an escaped delimiter or
-/// newline stays inside the field.
-fn scan_text_field(data: &str, start: usize, delimiter: u8) -> (&str, usize, bool) {
-    let bytes = data.as_bytes();
-    let mut index = start;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'\\' {
-            index += 2;
-            continue;
+struct Reader<'a> {
+    data: &'a str,
+    bytes: &'a [u8],
+    table: &'a str,
+    /// Record terminator style, fixed by the first one met.
+    eol: Option<Eol>,
+}
+
+/// Physical lines spanned by `bytes`: one per LF, plus one per lone CR.
+fn count_newlines(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n')) {
+            count += 1;
         }
-        if byte == delimiter {
-            return (&data[start..index], index + 1, false);
+    }
+    count
+}
+
+impl Reader<'_> {
+    fn terminator_at(&self, index: usize) -> Option<(Eol, usize)> {
+        match self.bytes.get(index) {
+            Some(b'\n') => Some((Eol::Lf, 1)),
+            Some(b'\r') if self.bytes.get(index + 1) == Some(&b'\n') => Some((Eol::CrLf, 2)),
+            Some(b'\r') => Some((Eol::Cr, 1)),
+            _ => None,
         }
-        if byte == b'\n' || byte == b'\r' {
-            let mut next = index + 1;
-            if byte == b'\r' && bytes.get(next) == Some(&b'\n') {
-                next += 1;
+    }
+
+    /// Error carrying the physical line `at` falls on, for a record that
+    /// started at `record_start` on line `first_line`.
+    fn fail(
+        &self,
+        (record_start, first_line): (usize, usize),
+        at: usize,
+        code: &str,
+        message: &str,
+        hint: Option<&str>,
+    ) -> OpenDbError {
+        let end = at.min(self.bytes.len());
+        let line = first_line + count_newlines(&self.bytes[record_start.min(end)..end]);
+        let mut text = message.to_owned();
+        if let Some(hint) = hint {
+            text.push_str("\nHINT:  ");
+            text.push_str(hint);
+        }
+        text.push_str("\nCONTEXT:  ");
+        text.push_str(&copy_context(self.table, line));
+        copy_error(code, text)
+    }
+
+    /// Fixes the terminator style on first use and rejects a different one
+    /// afterwards. `quoted_context` is the CSV wording ("unquoted ...").
+    fn check_eol(
+        &mut self,
+        kind: Eol,
+        record: (usize, usize),
+        at: usize,
+        csv: bool,
+    ) -> OpenDbResult<()> {
+        match self.eol {
+            None => {
+                self.eol = Some(kind);
+                Ok(())
             }
-            return (&data[start..index], next, true);
+            Some(style) if style == kind => Ok(()),
+            Some(_) => {
+                let (what, escape) = if kind == Eol::Lf {
+                    ("newline", "\\n")
+                } else {
+                    ("carriage return", "\\r")
+                };
+                let (message, hint) = if csv {
+                    (
+                        format!("unquoted {what} found in data"),
+                        format!("Use quoted CSV field to represent {what}."),
+                    )
+                } else {
+                    (
+                        format!("literal {what} found in data"),
+                        format!("Use \"{escape}\" to represent {what}."),
+                    )
+                };
+                Err(self.fail(record, at, "22P04", &message, Some(&hint)))
+            }
         }
-        index += 1;
     }
-    (&data[start..], bytes.len(), false)
+
+    /// `\.` followed by a record terminator or the end of the data.
+    fn dot_marker_at(&self, index: usize) -> bool {
+        self.bytes.get(index) == Some(&b'\\')
+            && self.bytes.get(index + 1) == Some(&b'.')
+            && (index + 2 >= self.bytes.len() || self.terminator_at(index + 2).is_some())
+    }
+
+    /// The end-of-data marker is only recognised at a record boundary, where it
+    /// must stand alone on its line.
+    fn at_end_marker(&mut self, record: (usize, usize), csv: bool) -> OpenDbResult<bool> {
+        let index = record.0;
+        if !self.dot_marker_at(index) {
+            return Ok(false);
+        }
+        if let Some((kind, _)) = self.terminator_at(index + 2) {
+            self.check_eol(kind, record, index + 2, csv)?;
+        }
+        Ok(true)
+    }
+
+    fn read_text(&mut self, options: &CopyOptions, max_rows: usize) -> OpenDbResult<Vec<CopyRow>> {
+        let delimiter = options.delimiter();
+        let null_marker = options.null_marker();
+        let len = self.bytes.len();
+        let mut rows: Vec<CopyRow> = Vec::new();
+        let mut skip_header = options.header;
+        let mut index = 0usize;
+        let mut line = 1usize;
+        while index < len {
+            let record = (index, line);
+            if self.at_end_marker(record, false)? {
+                break;
+            }
+            let mut fields: Vec<Option<String>> = Vec::new();
+            let mut field_start = index;
+            let (record_end, next) = loop {
+                let (field_end, end) = self.scan_text_field(field_start, delimiter, record)?;
+                let raw = &self.data[field_start..field_end];
+                fields.push(if raw == null_marker {
+                    None
+                } else {
+                    Some(
+                        decode_text_field(raw)
+                            .map_err(|error| self.relocate(error, record, field_end))?,
+                    )
+                });
+                match end {
+                    End::Delimiter => field_start = field_end + 1,
+                    End::Terminator(width) => break (field_end, field_end + width),
+                    End::EndOfData => break (len, len),
+                }
+            };
+            let last_line = line + count_newlines(&self.bytes[index..record_end]);
+            index = next;
+            line = last_line + 1;
+            if skip_header {
+                skip_header = false;
+                continue;
+            }
+            if rows.len() >= max_rows {
+                return Err(row_limit_error(max_rows));
+            }
+            rows.push(CopyRow {
+                line: last_line,
+                fields,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Adds the CONTEXT line to an escape-decoding error.
+    fn relocate(&self, error: OpenDbError, record: (usize, usize), at: usize) -> OpenDbError {
+        let end = at.min(self.bytes.len());
+        let line = record.1 + count_newlines(&self.bytes[record.0.min(end)..end]);
+        append_context(error, &copy_context(self.table, line))
+    }
+
+    /// Scans one text-format field and reports what ended it. A backslash
+    /// shields the next byte, so an escaped delimiter or newline stays inside
+    /// the field; an unescaped `\.` followed by a line end outside a record
+    /// start is a corrupt end marker.
+    fn scan_text_field(
+        &mut self,
+        start: usize,
+        delimiter: u8,
+        record: (usize, usize),
+    ) -> OpenDbResult<(usize, End)> {
+        let len = self.bytes.len();
+        let mut index = start;
+        while let Some(&byte) = self.bytes.get(index) {
+            if byte == b'\\' {
+                if self.dot_marker_at(index) {
+                    return Err(self.fail(
+                        record,
+                        index,
+                        "22P04",
+                        "end-of-copy marker corrupt",
+                        None,
+                    ));
+                }
+                let escaped_crlf = self.bytes.get(index + 1) == Some(&b'\r')
+                    && self.bytes.get(index + 2) == Some(&b'\n');
+                index = (index + if escaped_crlf { 3 } else { 2 }).min(len);
+                continue;
+            }
+            if byte == delimiter {
+                return Ok((index, End::Delimiter));
+            }
+            if let Some((kind, width)) = self.terminator_at(index) {
+                self.check_eol(kind, record, index, false)?;
+                return Ok((index, End::Terminator(width)));
+            }
+            index += 1;
+        }
+        Ok((len, End::EndOfData))
+    }
+
+    fn read_csv(&mut self, options: &CopyOptions, max_rows: usize) -> OpenDbResult<Vec<CopyRow>> {
+        let delimiter = options.delimiter();
+        let quote = options.quote();
+        let null_marker = options.null_marker();
+        let len = self.bytes.len();
+        let mut rows: Vec<CopyRow> = Vec::new();
+        let mut skip_header = options.header;
+        let mut index = 0usize;
+        let mut line = 1usize;
+        while index < len {
+            let record = (index, line);
+            if self.at_end_marker(record, true)? {
+                break;
+            }
+            let mut fields: Vec<Option<String>> = Vec::new();
+            let mut field_start = index;
+            let (record_end, next) = loop {
+                let (value, quoted, field_end, end) =
+                    self.scan_csv_field(field_start, delimiter, quote, record)?;
+                fields.push(if !quoted && value == null_marker {
+                    None
+                } else {
+                    Some(value)
+                });
+                match end {
+                    End::Delimiter => field_start = field_end + 1,
+                    End::Terminator(width) => break (field_end, field_end + width),
+                    End::EndOfData => break (len, len),
+                }
+            };
+            let last_line = line + count_newlines(&self.bytes[index..record_end]);
+            index = next;
+            line = last_line + 1;
+            if skip_header {
+                skip_header = false;
+                continue;
+            }
+            if rows.len() >= max_rows {
+                return Err(row_limit_error(max_rows));
+            }
+            rows.push(CopyRow {
+                line: last_line,
+                fields,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Scans one CSV field. A quote opens or closes a quoted section anywhere in
+    /// the field (PostgreSQL keeps the bytes around it, whitespace included), a
+    /// doubled quote inside a quoted section is one literal quote, and a line
+    /// end inside quotes is data. Returns the value, whether any quote was seen
+    /// (a quoted value is never NULL), the offset of the terminator and what
+    /// ended the field.
+    fn scan_csv_field(
+        &mut self,
+        start: usize,
+        delimiter: u8,
+        quote: u8,
+        record: (usize, usize),
+    ) -> OpenDbResult<(String, bool, usize, End)> {
+        let len = self.bytes.len();
+        let mut index = start;
+        let mut value: Vec<u8> = Vec::new();
+        let mut in_quote = false;
+        let mut quoted = false;
+        let (field_end, end) = loop {
+            let Some(&byte) = self.bytes.get(index) else {
+                if in_quote {
+                    return Err(self.fail(
+                        record,
+                        len,
+                        "22P04",
+                        "unterminated CSV quoted field",
+                        None,
+                    ));
+                }
+                break (len, End::EndOfData);
+            };
+            if in_quote {
+                if byte == quote {
+                    if self.bytes.get(index + 1) == Some(&quote) {
+                        value.push(quote);
+                        index += 2;
+                    } else {
+                        in_quote = false;
+                        index += 1;
+                    }
+                } else {
+                    value.push(byte);
+                    index += 1;
+                }
+                continue;
+            }
+            if byte == quote {
+                in_quote = true;
+                quoted = true;
+                index += 1;
+            } else if byte == delimiter {
+                break (index, End::Delimiter);
+            } else if let Some((kind, width)) = self.terminator_at(index) {
+                self.check_eol(kind, record, index, true)?;
+                break (index, End::Terminator(width));
+            } else {
+                value.push(byte);
+                index += 1;
+            }
+        };
+        let value =
+            String::from_utf8(value).map_err(|_| bad_copy_data("field is not valid UTF-8"))?;
+        Ok((value, quoted, field_end, end))
+    }
+}
+
+fn row_limit_error(max_rows: usize) -> OpenDbError {
+    copy_error(
+        "54000",
+        format!(
+            "COPY row limit exceeded: more than {max_rows} rows\nHINT:  Split the input or raise OPENDB_COPY_MAX_ROWS."
+        ),
+    )
 }
 
 /// Decodes the backslash escapes of one text-format field: `\b \f \n \r \t
@@ -174,120 +496,11 @@ fn decode_text_field(raw: &str) -> OpenDbResult<String> {
         .map_err(|_| bad_copy_data("field is not valid UTF-8 after unescaping"))
 }
 
-fn parse_csv_records(options: &CopyOptions, data: &str) -> OpenDbResult<Vec<CopyRecord>> {
-    let delimiter = options.delimiter();
-    let quote = options.quote();
-    let null_marker = options.null_marker();
-    let mut records: Vec<CopyRecord> = Vec::new();
-    let mut skip_header = options.header;
-    let mut index = 0usize;
-    while index < data.len() {
-        if is_end_marker(data, index) {
-            return Ok(records);
-        }
-        let (record, next) = scan_csv_record(data, index, delimiter, quote, null_marker)?;
-        index = next;
-        if skip_header {
-            skip_header = false;
-            continue;
-        }
-        records.push(record);
-    }
-    Ok(records)
-}
-
-/// Scans one CSV record. A field is quoted when it starts with the quote
-/// character; an unquoted field equal to the NULL marker is NULL, which keeps
-/// `""` (an empty string) distinct from an empty unquoted field.
-fn scan_csv_record(
-    data: &str,
-    start: usize,
-    delimiter: u8,
-    quote: u8,
-    null_marker: &str,
-) -> OpenDbResult<(CopyRecord, usize)> {
-    let bytes = data.as_bytes();
-    let mut index = start;
-    let mut record: CopyRecord = Vec::new();
-    loop {
-        if bytes.get(index) == Some(&quote) {
-            let (value, next) = scan_csv_quoted_field(data, index, quote)?;
-            record.push(Some(value));
-            index = next;
-        } else {
-            let (raw, next) = scan_csv_bare_field(data, index, delimiter);
-            record.push(if raw == null_marker {
-                None
-            } else {
-                Some(raw.to_owned())
-            });
-            index = next;
-        }
-        match bytes.get(index) {
-            None => return Ok((record, index)),
-            Some(&byte) if byte == delimiter => index += 1,
-            Some(&b'\n') => return Ok((record, index + 1)),
-            Some(&b'\r') => {
-                index += 1;
-                if bytes.get(index) == Some(&b'\n') {
-                    index += 1;
-                }
-                return Ok((record, index));
-            }
-            Some(&byte) => {
-                return Err(bad_copy_data(format!(
-                    "unexpected character '{}' after a quoted field",
-                    char::from(byte)
-                )));
-            }
-        }
-    }
-}
-
-fn scan_csv_bare_field(data: &str, start: usize, delimiter: u8) -> (&str, usize) {
-    let bytes = data.as_bytes();
-    let mut index = start;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == delimiter || byte == b'\n' || byte == b'\r' {
-            break;
-        }
-        index += 1;
-    }
-    (&data[start..index], index)
-}
-
-/// Scans one quoted CSV field, where a doubled quote stands for one literal
-/// quote and a newline inside the quotes is part of the value.
-fn scan_csv_quoted_field(data: &str, start: usize, quote: u8) -> OpenDbResult<(String, usize)> {
-    let bytes = data.as_bytes();
-    let mut index = start + 1;
-    let mut value = String::new();
-    loop {
-        match bytes.get(index) {
-            None => return Err(bad_copy_data("unterminated quoted CSV field")),
-            Some(&byte) if byte == quote => {
-                if bytes.get(index + 1) == Some(&quote) {
-                    value.push(char::from(quote));
-                    index += 2;
-                } else {
-                    return Ok((value, index + 1));
-                }
-            }
-            Some(_) => {
-                let character = data[index..]
-                    .chars()
-                    .next()
-                    .expect("index always sits on a character boundary");
-                value.push(character);
-                index += character.len_utf8();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type CopyRecord = Vec<Option<String>>;
 
     fn text_options() -> CopyOptions {
         CopyOptions::default()
@@ -301,6 +514,16 @@ mod tests {
 
     fn field(value: &str) -> Option<String> {
         Some(value.to_owned())
+    }
+
+    /// Fields only, no row limit: the shape most decoder tests assert on.
+    fn parse_records(options: &CopyOptions, data: &str) -> OpenDbResult<Vec<CopyRecord>> {
+        super::parse_records(options, data, "t", usize::MAX)
+            .map(|rows| rows.into_iter().map(|row| row.fields).collect())
+    }
+
+    fn rows(options: &CopyOptions, data: &str) -> Vec<CopyRow> {
+        super::parse_records(options, data, "t", usize::MAX).expect("decode")
     }
 
     #[test]
@@ -321,6 +544,23 @@ mod tests {
         let records = parse_records(&text_options(), "1\tAda").expect("decode");
 
         assert_eq!(records, vec![vec![field("1"), field("Ada")]]);
+    }
+
+    #[test]
+    fn text_decoder_keeps_a_final_empty_field_without_a_trailing_newline() {
+        let records = parse_records(&text_options(), "1\t").expect("decode");
+        assert_eq!(records, vec![vec![field("1"), field("")]]);
+
+        let records = parse_records(&text_options(), "1\t\n2\t").expect("decode");
+        assert_eq!(
+            records,
+            vec![vec![field("1"), field("")], vec![field("2"), field("")]]
+        );
+
+        let mut options = text_options();
+        options.set_null_marker(String::new());
+        let records = parse_records(&options, "1\t").expect("decode");
+        assert_eq!(records, vec![vec![field("1"), None]]);
     }
 
     #[test]
@@ -375,6 +615,33 @@ mod tests {
     }
 
     #[test]
+    fn text_decoder_rejects_an_end_marker_outside_a_record_start() {
+        // Review P0: `\.` in a later column used to end the import silently.
+        for payload in ["1\t\\.\n", "1\t\\.", "1\tx\n2\t\\.\n", "\\.\t1\n\\.\n"] {
+            let result = parse_records(&text_options(), payload);
+            if payload.starts_with("\\.\t") {
+                // `\.` followed by a delimiter at a record start is a literal dot.
+                assert_eq!(
+                    result.expect("literal dot"),
+                    vec![vec![field("."), field("1")]]
+                );
+                continue;
+            }
+            let error = result.expect_err("a stray end marker is malformed data");
+            let text = error.to_string();
+            assert!(text.contains("22P04"), "{text}");
+            assert!(text.contains("end-of-copy marker corrupt"), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_decoder_keeps_a_backslash_dot_followed_by_data_as_a_literal_dot() {
+        let records = parse_records(&text_options(), "a\\.b\tc\\.\\.d\n").expect("decode");
+
+        assert_eq!(records, vec![vec![field("a.b"), field("c..d")]]);
+    }
+
+    #[test]
     fn text_decoder_keeps_an_escaped_newline_inside_the_field() {
         let records = parse_records(&text_options(), "1\tAda\\\nLovelace\n").expect("decode");
 
@@ -387,6 +654,95 @@ mod tests {
 
         assert!(error.to_string().contains("22P04"));
         assert!(error.to_string().contains("escape"));
+    }
+
+    #[test]
+    fn text_decoder_rejects_mixed_line_endings() {
+        for (payload, expected) in [
+            ("1\t2\n3\t4\r\n", "literal carriage return"),
+            ("1\t2\r\n3\t4\n", "literal newline"),
+            ("1\t2\n3\t4\r5\t6\n", "literal carriage return"),
+            ("1\t2\r3\t4\n", "literal newline"),
+        ] {
+            let error = parse_records(&text_options(), payload).expect_err(payload);
+            let text = error.to_string();
+            assert!(text.contains("22P04"), "{text}");
+            assert!(text.contains(expected), "{payload:?}: {text}");
+            assert!(text.contains("HINT:"), "{text}");
+        }
+        // A consistent style, whichever it is, is accepted.
+        assert_eq!(
+            parse_records(&text_options(), "1\r2\r").expect("lone CR"),
+            vec![vec![field("1")], vec![field("2")]]
+        );
+    }
+
+    #[test]
+    fn text_decoder_skips_a_header_record_when_asked() {
+        let mut options = text_options();
+        options.header = true;
+
+        assert_eq!(
+            rows(&options, "id\tname\n1\tAda\n"),
+            vec![CopyRow {
+                line: 2,
+                fields: vec![field("1"), field("Ada")]
+            }]
+        );
+    }
+
+    #[test]
+    fn decoders_report_the_physical_line_of_each_record() {
+        let mut options = csv_options();
+        options.header = true;
+        let decoded = rows(&options, "id,note\n1,\"a\nb\"\n2,x\n");
+
+        assert_eq!(
+            decoded.iter().map(|row| row.line).collect::<Vec<_>>(),
+            vec![3, 4],
+            "header counts, a multi-line record reports its last line"
+        );
+    }
+
+    #[test]
+    fn decoder_errors_name_the_physical_line() {
+        let error = parse_records(&text_options(), "1\tx\n2\ty\\").expect_err("dangling escape");
+        assert!(
+            error.to_string().contains("CONTEXT:  COPY t, line 2"),
+            "{error}"
+        );
+
+        let mut options = csv_options();
+        options.header = true;
+        let error = parse_records(&options, "id,name\n1,\"open\n").expect_err("unterminated");
+        assert!(
+            error.to_string().contains("CONTEXT:  COPY t, line 3"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn decoders_enforce_the_row_limit_before_buffering_more_rows() {
+        let error = super::parse_records(&text_options(), "1\n2\n3\n", "t", 2)
+            .expect_err("three rows over a limit of two");
+        let text = error.to_string();
+        assert!(text.contains("54000"), "{text}");
+        assert!(text.contains("OPENDB_COPY_MAX_ROWS"), "{text}");
+
+        assert_eq!(
+            super::parse_records(&text_options(), "1\n2\n", "t", 2)
+                .expect("at the limit")
+                .len(),
+            2
+        );
+        let mut options = csv_options();
+        options.header = true;
+        assert_eq!(
+            super::parse_records(&options, "h\n1\n2\n", "t", 2)
+                .expect("the header does not count")
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -424,6 +780,67 @@ mod tests {
     }
 
     #[test]
+    fn csv_decoder_preserves_whitespace_around_quoted_values() {
+        let records = parse_records(&csv_options(), "1, \"Ada\" \n2,  x  \n").expect("decode");
+
+        assert_eq!(
+            records,
+            vec![
+                vec![field("1"), field(" Ada ")],
+                vec![field("2"), field("  x  ")]
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_decoder_accepts_quotes_in_the_middle_of_a_field() {
+        let records = parse_records(&csv_options(), "a\"b,c\"d,\"Ada\"x\n").expect("decode");
+
+        assert_eq!(records, vec![vec![field("ab,cd"), field("Adax")]]);
+    }
+
+    #[test]
+    fn csv_decoder_never_reads_a_quoted_null_marker_as_null() {
+        let mut options = csv_options();
+        options.set_null_marker("NULL".to_owned());
+        let records = parse_records(&options, "NULL,\"NULL\"\n").expect("decode");
+
+        assert_eq!(records, vec![vec![None, field("NULL")]]);
+    }
+
+    #[test]
+    fn csv_decoder_treats_a_quoted_end_marker_and_a_mid_record_one_as_data() {
+        let records =
+            parse_records(&csv_options(), "\"\\.\",x\n1,\\.\n\\.\n9,9\n").expect("decode");
+
+        assert_eq!(
+            records,
+            vec![
+                vec![field("\\."), field("x")],
+                vec![field("1"), field("\\.")]
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_decoder_rejects_mixed_unquoted_line_endings_only() {
+        let error = parse_records(&csv_options(), "a,b\nc,d\r\n").expect_err("mixed");
+        let text = error.to_string();
+        assert!(text.contains("22P04"), "{text}");
+        assert!(text.contains("unquoted carriage return"), "{text}");
+
+        // A quoted CRLF inside an LF file is data, not a terminator.
+        let records = parse_records(&csv_options(), "a,\"x\r\ny\"\nc,d\n").expect("decode");
+        assert_eq!(
+            records,
+            vec![
+                vec![field("a"), field("x\r\ny")],
+                vec![field("c"), field("d")]
+            ]
+        );
+    }
+
+    #[test]
     fn csv_decoder_skips_the_header_record() {
         let mut options = csv_options();
         options.header = true;
@@ -457,13 +874,6 @@ mod tests {
 
         assert!(error.to_string().contains("22P04"));
         assert!(error.to_string().contains("unterminated"));
-    }
-
-    #[test]
-    fn csv_decoder_rejects_text_after_a_closing_quote() {
-        let error = parse_records(&csv_options(), "1,\"Ada\"x\n").expect_err("trailing text");
-
-        assert!(error.to_string().contains("22P04"));
     }
 
     #[test]
