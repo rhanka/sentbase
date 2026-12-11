@@ -46,6 +46,20 @@ pub(crate) fn bad_copy_data(message: impl std::fmt::Display) -> OpenDbError {
     copy_error("22P04", message)
 }
 
+/// PostgreSQL `22021` (`character_not_in_repertoire`) for a decoded field
+/// that is not valid UTF-8, naming the first offending byte.
+pub(crate) fn invalid_encoding_error(byte: u8) -> OpenDbError {
+    copy_error(
+        "22021",
+        format!("invalid byte sequence for encoding \"UTF8\": 0x{byte:02x}"),
+    )
+}
+
+/// The `22021` message for an embedded NUL, NUL being the `0x00` case.
+fn nul_message() -> String {
+    "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned()
+}
+
 /// PostgreSQL's `CONTEXT` text for a COPY input line.
 pub(crate) fn copy_context(table: &str, line: usize) -> String {
     format!("COPY {table}, line {line}")
@@ -410,8 +424,23 @@ impl Reader<'_> {
                 index += 1;
             }
         };
-        let value =
-            String::from_utf8(value).map_err(|_| bad_copy_data("field is not valid UTF-8"))?;
+        // A field holding an embedded NUL is not storable text, and bytes
+        // that are not valid UTF-8 are PostgreSQL `22021`, in both cases with
+        // the record's CONTEXT.
+        if value.contains(&0) {
+            return Err(self.fail(record, field_end, "22021", &nul_message(), None));
+        }
+        let value = String::from_utf8(value).map_err(|error| {
+            let valid = error.utf8_error().valid_up_to();
+            let byte = error.as_bytes().get(valid).copied().unwrap_or(0);
+            self.fail(
+                record,
+                field_end,
+                "22021",
+                &format!("invalid byte sequence for encoding \"UTF8\": 0x{byte:02x}"),
+                None,
+            )
+        })?;
         Ok((value, quoted, field_end, end))
     }
 }
@@ -430,6 +459,10 @@ fn row_limit_error(max_rows: usize) -> OpenDbError {
 /// for itself" (so `\\` is a literal backslash and `\.` a literal dot).
 fn decode_text_field(raw: &str) -> OpenDbResult<String> {
     if !raw.contains('\\') {
+        // Even an unescaped field must not carry an embedded NUL.
+        if raw.contains('\0') {
+            return Err(invalid_encoding_error(0));
+        }
         return Ok(raw.to_owned());
     }
     let bytes = raw.as_bytes();
@@ -491,9 +524,25 @@ fn decode_text_field(raw: &str) -> OpenDbResult<String> {
     }
     // Escaped octets form the field's bytes, so non-ASCII characters written as
     // octal or hex escapes (`\303\251` for `é`, the way pg_dump emits them)
-    // decode here rather than one byte at a time.
-    String::from_utf8(decoded)
-        .map_err(|_| bad_copy_data("field is not valid UTF-8 after unescaping"))
+    // decode here rather than one byte at a time. Bytes that are not valid
+    // UTF-8, and an embedded NUL however it was spelled, are PostgreSQL
+    // `22021`, not bad-copy-format `22P04`: the escapes were well formed, the
+    // resulting encoding is not.
+    let nul_at = decoded.iter().position(|&byte| byte == 0);
+    let text = String::from_utf8(decoded).map_err(|error| {
+        let valid = error.utf8_error().valid_up_to();
+        // Whichever offence comes first in the field is the one reported.
+        let byte = if nul_at.is_some_and(|at| at < valid) {
+            0
+        } else {
+            error.as_bytes().get(valid).copied().unwrap_or(0)
+        };
+        invalid_encoding_error(byte)
+    })?;
+    if nul_at.is_some() {
+        return Err(invalid_encoding_error(0));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -590,6 +639,37 @@ mod tests {
         let records = parse_records(&text_options(), "\\303\\251\t\\x41\\x42\n").expect("decode");
 
         assert_eq!(records, vec![vec![field("é"), field("AB")]]);
+    }
+
+    /// Review round 2: escapes that decode to invalid UTF-8 are `22021`,
+    /// not the `22P04` bad-copy-format catch-all.
+    #[test]
+    fn text_decoder_reports_escape_decoded_invalid_utf8_as_22021() {
+        for (payload, byte) in [("\\xFF\tx\n", "0xff"), ("\\303x\tx\n", "0xc3")] {
+            let error = parse_records(&text_options(), payload).expect_err(payload);
+            let text = error.to_string();
+            assert!(text.contains("22021"), "{payload:?}: {text}");
+            assert!(text.contains(byte), "{payload:?}: {text}");
+            assert!(text.contains("CONTEXT:  COPY t, line 1"), "{text}");
+        }
+    }
+
+    /// Review round 2: an embedded NUL, however spelled, is never stored.
+    #[test]
+    fn decoders_reject_an_embedded_nul_as_22021() {
+        for (options, payload) in [
+            (text_options(), "1\t\\000\n"),
+            (text_options(), "1\t\\x00\n"),
+            (text_options(), "1\tA\0B\n"),
+            (csv_options(), "1,A\0B\n"),
+            (csv_options(), "1,\"A\0B\"\n"),
+        ] {
+            let error = parse_records(&options, payload).expect_err("embedded NUL");
+            let text = error.to_string();
+            assert!(text.contains("22021"), "{payload:?}: {text}");
+            assert!(text.contains("0x00"), "{payload:?}: {text}");
+            assert!(text.contains("CONTEXT:  COPY t, line 1"), "{text}");
+        }
     }
 
     #[test]

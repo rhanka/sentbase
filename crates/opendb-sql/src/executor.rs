@@ -2750,7 +2750,18 @@ fn copy_field_value(raw: Option<&str>, column: &ColumnDefinition) -> Result<Valu
     };
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
     match column.data_type {
-        ColumnType::Text => Ok(Value::Text(text.to_owned())),
+        // The decoder already refuses an embedded NUL; this keeps the typed
+        // path safe on its own (`22021`, like PostgreSQL's UTF8 validation).
+        ColumnType::Text => {
+            if text.contains('\0') {
+                Err(fail(
+                    "22021",
+                    "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+                ))
+            } else {
+                Ok(Value::Text(text.to_owned()))
+            }
+        }
         ColumnType::Int64 => trimmed.parse::<i64>().map(Value::Int64).map_err(|error| {
             use std::num::IntErrorKind::{NegOverflow, PosOverflow};
             if matches!(error.kind(), PosOverflow | NegOverflow) {
@@ -5186,6 +5197,28 @@ mod tests {
             1,
             "a failed copy applies nothing"
         );
+    }
+
+    /// Review round 2: invalid UTF-8 from escape decoding is `22021` with
+    /// COPY context, and an embedded NUL is refused instead of stored.
+    #[test]
+    fn copy_reports_invalid_encoding_from_escapes_as_22021() {
+        let mut engine = engine_with_accounts();
+
+        let invalid = copy_into(&mut engine, "COPY accounts FROM STDIN", "\\xFF\tx\n")
+            .expect_err("invalid UTF-8 from a hex escape");
+        let text = invalid.to_string();
+        assert!(text.contains("22021"), "{text}");
+        assert!(text.contains("0xff"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 1"), "{text}");
+
+        let nul = copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tA\\000B\n")
+            .expect_err("embedded NUL");
+        let text = nul.to_string();
+        assert!(text.contains("22021"), "{text}");
+        assert!(text.contains("0x00"), "{text}");
+
+        assert!(select_rows(&mut engine, "SELECT * FROM accounts").is_empty());
     }
 
     /// Review P1: the column list is validated whatever the payload holds.
