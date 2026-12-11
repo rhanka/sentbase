@@ -79,12 +79,75 @@ impl Table {
             }
             let part = match value {
                 Value::Float64(value) if *value == 0.0 => "0".to_owned(),
+                Value::Json(value) => jsonb_key(value),
                 value => value_to_key(value),
             };
             // Length-prefix each value so separators inside text cannot collide.
             write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
         }
         Some(key)
+    }
+
+    pub fn primary_key_name(&self, table: &str) -> String {
+        self.columns
+            .iter()
+            .find_map(|column| column.primary_key_name.clone())
+            .unwrap_or_else(|| format!("{table}_pkey"))
+    }
+
+    pub fn has_insert_conflict(
+        &self,
+        table: &str,
+        key: &str,
+        values: &[crate::commit_stream::ColumnValue],
+        arbiters: &[String],
+    ) -> bool {
+        (self.rows.contains_key(key) && arbiters.contains(&self.primary_key_name(table)))
+            || self.constraints.iter().any(|constraint| {
+                if !arbiters.contains(&constraint.name) {
+                    return false;
+                }
+                let ConstraintKind::Unique { columns } = &constraint.kind else {
+                    return false;
+                };
+                let candidate = columns
+                    .iter()
+                    .map(|name| {
+                        values
+                            .iter()
+                            .find(|cv| &cv.column == name)
+                            .map_or(&Value::Null, |cv| &cv.value)
+                    })
+                    .collect::<Vec<_>>();
+                has_unique_conflict(&self.rows, None, columns, &candidate)
+            })
+    }
+
+    /// Translate composite keys written before JSON numbers were canonicalized.
+    fn normalize_stored_key(&self, mut stored: &str) -> Option<String> {
+        if !self.is_composite()
+            || !self
+                .columns
+                .iter()
+                .any(|column| column.primary_key && column.data_type == ColumnType::Json)
+        {
+            return None;
+        }
+        let mut key = String::new();
+        for (_, column) in self.primary_key_columns() {
+            let (len, rest) = stored.split_once(':')?;
+            let (part, tail) = rest.split_at_checked(len.parse().ok()?)?;
+            stored = tail;
+            if column.data_type == ColumnType::Json {
+                let value = serde_json::from_str(part).ok()?;
+                let mut canonical = String::new();
+                write_json_key(&value, &mut canonical);
+                write!(&mut key, "{}:{canonical}", canonical.len()).expect("writing to String");
+            } else {
+                write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
+            }
+        }
+        stored.is_empty().then_some(key)
     }
 
     fn duplicate_key(&self, table: &str, row: &BTreeMap<String, Value>) -> OpenDbError {
@@ -94,7 +157,7 @@ impl Table {
             .map(|(_, column)| (column.name.as_str(), value_to_key(&row[&column.name])))
             .unzip();
         OpenDbError::DuplicateKey {
-            constraint: format!("{table}_pkey"),
+            constraint: self.primary_key_name(table),
             detail: format!(
                 "Key ({})=({}) already exists.",
                 names.join(", "),
@@ -110,6 +173,16 @@ pub struct RowProjection {
 }
 
 impl RowProjection {
+    fn replay_key<'a>(&self, table: &str, key: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some(table) = self.table(table)
+            && !table.rows.contains_key(key)
+            && let Some(normalized) = table.normalize_stored_key(key)
+        {
+            return normalized.into();
+        }
+        key.into()
+    }
+
     pub fn apply(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
         let mut next = self.clone();
         next.apply_inner(record)?;
@@ -183,11 +256,6 @@ impl RowProjection {
                     let table_state = self.tables.get_mut(table).ok_or_else(|| {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
-                    if !table_state.is_composite() && table_state.rows.contains_key(key) {
-                        return Err(OpenDbError::InvalidInput(format!(
-                            "row already exists: {table}/{key}"
-                        )));
-                    }
                     if values.len() != table_state.columns.len() {
                         return Err(OpenDbError::InvalidInput(format!(
                             "column set does not match table {table}"
@@ -222,11 +290,20 @@ impl RowProjection {
                         }
                     }
                     for column in &table_state.columns {
-                        if !row.contains_key(&column.name) {
-                            return Err(OpenDbError::InvalidInput(format!(
-                                "missing column {} on table {table}",
-                                column.name
-                            )));
+                        match row.get(&column.name) {
+                            None => {
+                                return Err(OpenDbError::InvalidInput(format!(
+                                    "missing column {} on table {table}",
+                                    column.name
+                                )));
+                            }
+                            Some(Value::Null) if column.primary_key || !column.nullable => {
+                                return Err(OpenDbError::NotNullViolation {
+                                    table: table.clone(),
+                                    column: column.name.clone(),
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     let projected_key = table_state
@@ -236,12 +313,14 @@ impl RowProjection {
                                 "primary key on table {table} must not contain NULL"
                             ))
                         })?;
-                    if projected_key != *key {
+                    if projected_key != *key
+                        && table_state.normalize_stored_key(key).as_deref() != Some(&projected_key)
+                    {
                         return Err(OpenDbError::InvalidInput(format!(
                             "row key {key} does not match primary key on table {table}"
                         )));
                     }
-                    if table_state.rows.contains_key(key) {
+                    if table_state.rows.contains_key(&projected_key) {
                         return Err(table_state.duplicate_key(table, &row));
                     }
                     // Enforce UNIQUE / FK constraints before insertion.
@@ -249,11 +328,11 @@ impl RowProjection {
                         let table_ref = self.tables.get(table).ok_or_else(|| {
                             OpenDbError::NotFound(format!("table not found: {table}"))
                         })?;
-                        self.enforce_unique_constraints(table_ref, key, &row)?;
+                        self.enforce_unique_constraints(table_ref, &projected_key, &row)?;
                         self.enforce_fk_constraints(table_ref, &row)?;
                     }
                     let table_state = self.tables.get_mut(table).expect("table existed above");
-                    table_state.rows.insert(key.clone(), row);
+                    table_state.rows.insert(projected_key, row);
                 }
                 Mutation::PutRangeDescriptor { .. }
                 | Mutation::SplitRange { .. }
@@ -264,14 +343,16 @@ impl RowProjection {
                     self.apply_alter_table(table, op)?;
                 }
                 Mutation::DeleteRow { table, key } => {
-                    self.apply_delete_row(table, key)?;
+                    let key = self.replay_key(table, key);
+                    self.apply_delete_row(table, &key)?;
                 }
                 Mutation::UpdateRow {
                     table,
                     key,
                     assignments,
                 } => {
-                    self.apply_update_row(table, key, assignments)?;
+                    let key = self.replay_key(table, key);
+                    self.apply_update_row(table, &key, assignments)?;
                 }
                 Mutation::DropTable { table } => {
                     if self.tables.remove(table).is_none() {
@@ -323,10 +404,10 @@ impl RowProjection {
                     )));
                 }
                 if (column.primary_key || !column.nullable) && assignment.value.is_null() {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "column {} on table {table} is NOT NULL",
-                        column.name
-                    )));
+                    return Err(OpenDbError::NotNullViolation {
+                        table: table.to_owned(),
+                        column: column.name.clone(),
+                    });
                 }
                 if !matches!(assignment.value, Value::Null)
                     && !value_matches_type(&assignment.value, &column.data_type)
@@ -573,23 +654,19 @@ impl RowProjection {
                 .iter()
                 .map(|column| row.get(column).unwrap_or(&Value::Null))
                 .collect();
-            if candidate.iter().all(|value| matches!(value, Value::Null)) {
-                continue;
-            }
-            for (existing_key, existing_row) in &table_state.rows {
-                if existing_key == key {
-                    continue;
-                }
-                let existing: Vec<&Value> = columns
-                    .iter()
-                    .map(|column| existing_row.get(column).unwrap_or(&Value::Null))
-                    .collect();
-                if candidate == existing {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "UNIQUE constraint {} violated on table",
-                        constraint.name
-                    )));
-                }
+            if has_unique_conflict(&table_state.rows, Some(key), columns, &candidate) {
+                return Err(OpenDbError::DuplicateKey {
+                    constraint: constraint.name.clone(),
+                    detail: format!(
+                        "Key ({})=({}) already exists.",
+                        columns.join(", "),
+                        candidate
+                            .into_iter()
+                            .map(value_to_key)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
             }
         }
         Ok(())
@@ -827,6 +904,92 @@ fn value_to_key(value: &Value) -> String {
         Value::Timestamp(value) => value.to_string(),
         Value::Json(value) => value.to_string(),
         Value::Null => "null".to_string(),
+    }
+}
+
+fn has_unique_conflict(
+    rows: &BTreeMap<String, BTreeMap<String, Value>>,
+    excluded_key: Option<&str>,
+    columns: &[String],
+    candidate: &[&Value],
+) -> bool {
+    !candidate.iter().any(|value| value.is_null())
+        && rows.iter().any(|(key, row)| {
+            Some(key.as_str()) != excluded_key
+                && columns.iter().zip(candidate).all(|(column, value)| {
+                    values_equal(row.get(column).unwrap_or(&Value::Null), value)
+                })
+        })
+}
+
+pub fn values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Json(a), Value::Json(b)) => a == b || jsonb_key(a) == jsonb_key(b),
+        _ => left == right,
+    }
+}
+
+fn jsonb_key(value: &serde_json::Value) -> String {
+    let mut key = String::new();
+    write_json_key(value, &mut key);
+    key
+}
+
+fn write_json_key(value: &serde_json::Value, key: &mut String) {
+    use serde_json::Value as Json;
+
+    match value {
+        Json::Number(number) => {
+            let text = number.to_string();
+            key.push_str(&canonical_json_number(&text).unwrap_or(text));
+        }
+        Json::Array(values) => {
+            key.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                write_json_key(value, key);
+            }
+            key.push(']');
+        }
+        Json::Object(entries) => {
+            key.push('{');
+            for (index, (name, value)) in entries.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                key.push_str(&serde_json::to_string(name).expect("serializing JSON string"));
+                key.push(':');
+                write_json_key(value, key);
+            }
+            key.push('}');
+        }
+        _ => key.push_str(&value.to_string()),
+    }
+}
+
+fn canonical_json_number(text: &str) -> Option<String> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (sign, unsigned) = match mantissa.strip_prefix('-') {
+        Some(unsigned) => ("-", unsigned),
+        None => ("", mantissa),
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_matches('0');
+    if significant.is_empty() {
+        return Some("0".to_owned());
+    }
+    let trailing_zeros = digits.len() - digits.trim_end_matches('0').len();
+    let exponent = exponent.checked_add(trailing_zeros as i64 - fraction.len() as i64)?;
+    if exponent == 0 {
+        Some(format!("{sign}{significant}"))
+    } else {
+        Some(format!("{sign}{significant}e{exponent}"))
     }
 }
 
@@ -1451,7 +1614,7 @@ mod tests {
         ]);
         assert!(matches!(
             projection_result,
-            Err(OpenDbError::InvalidInput(_))
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "accounts_name_unique"
         ));
     }
 

@@ -9,10 +9,22 @@ pub enum Value {
     Int64(i64),
     Text(String),
     Bool(bool),
-    Float64(f64),
+    Float64(#[serde(serialize_with = "serialize_finite_float")] f64),
     Timestamp(i64),
     Json(serde_json::Value),
     Null,
+}
+
+fn serialize_finite_float<S: serde::Serializer>(
+    value: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !value.is_finite() {
+        return Err(serde::ser::Error::custom(
+            "non-finite Float64 cannot be persisted",
+        ));
+    }
+    serializer.serialize_f64(*value)
 }
 
 impl Value {
@@ -59,6 +71,9 @@ pub struct ColumnDefinition {
     /// Position in a composite primary key. Legacy single-column keys omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key_position: Option<usize>,
+    /// Explicit name of a table-level primary key, stored on its first column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_name: Option<String>,
     #[serde(default = "default_true")]
     pub nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +87,7 @@ impl ColumnDefinition {
             data_type,
             primary_key: false,
             primary_key_position: None,
+            primary_key_name: None,
             nullable: true,
             default: None,
         }
@@ -83,6 +99,7 @@ impl ColumnDefinition {
             data_type,
             primary_key: true,
             primary_key_position: None,
+            primary_key_name: None,
             nullable: false,
             default: None,
         }

@@ -4,6 +4,12 @@ pub enum OpenDbError {
     InvalidInput(String),
     #[error("duplicate key value violates unique constraint \"{constraint}\"")]
     DuplicateKey { constraint: String, detail: String },
+    #[error("there is no unique or exclusion constraint matching the ON CONFLICT specification")]
+    InvalidConflictTarget,
+    #[error(
+        "null value in column \"{column}\" of relation \"{table}\" violates NOT NULL constraint"
+    )]
+    NotNullViolation { table: String, column: String },
     #[error("not leader for root range: leader_id={leader_id:?}, leader_addr={leader_addr:?}")]
     NotLeader {
         leader_id: Option<u64>,
