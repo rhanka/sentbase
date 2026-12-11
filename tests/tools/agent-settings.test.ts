@@ -2,214 +2,94 @@
 // command authority, so every edit must keep the deny list complete, every allow entry inside the shapes
 // documented in docs/agent-permissions.md, and no deny spelling wider than its reason allows.
 // Gate: `make vitest`.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { posix } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const SETTINGS = ".claude/settings.json";
 const PROFILE = "harness.profile.json";
+const REPO_ROOT = process.cwd();
+const HOME_DIR = homedir();
 
-// ODB-GOV-10 names the destructive commands. Two entries are spelled more narrowly than the rule text:
-// `git clean -f*`/`git clean *-f*` keep the refusal for the destructive flags while a dry run (`git clean -n`)
-// prompts again, and the `rm -rf /…` group keeps the refusal for the root trees while `/tmp` and the workspace
-// paths stay deletable. Both still refuse the invocation the rule forbids.
-const ODB_GOV_10_DENY: string[] = [
-  "Bash(git push --force*)",
-  "Bash(git push -f*)",
-  "Bash(git reset --hard*)",
-  "Bash(git clean -f*)",
-  "Bash(git clean *-f*)",
-  "Bash(git add .)",
-  "Bash(git add -A*)",
-  "Bash(git add --all*)",
-  "Bash(git add -u*)",
-  "Bash(git commit --no-verify*)",
-  "Bash(git commit -n*)",
-  "Bash(rm -rf /)",
-  "Bash(rm -rf --no-preserve-root*)",
-  "Bash(docker system prune*)",
-  "Bash(gh repo delete*)",
-  "Bash(gh repo archive*)",
-  "Bash(kubectl *)",
-  "Read(./.env*)",
-  "Read(**/.env*)",
-  "Read(**/*.env)",
-  "Bash(python*)",
-  "Bash(pip*)"
+// Documented targets, one allow entry each. The wildcard `Bash(make *)` is gone: a `*` matches any text
+// including spaces, so that single entry granted every goal, every option and every makefile.
+const MAKE_TARGETS: string[] = [
+  "help",
+  "lint",
+  "fmt-check",
+  "clippy",
+  "build",
+  "test",
+  "check-ts",
+  "check-no-python",
+  "vitest",
+  "check",
+  "scope-check",
+  "push"
 ];
 
-// The same commands where the argument list puts the flag or the refspec somewhere other than first, plus the
-// wrappers that can neutralise a later git option. A prefix entry cannot see those positions, so each spelling
-// carries its own entry. These guard spellings, not semantics: docs/agent-permissions.md lists the gap.
-const SPELLING_DENY: string[] = [
-  "Bash(git push *--force*)",
-  "Bash(git push *-f)",
-  "Bash(git push *-f *)",
-  "Bash(git push *+*)",
-  "Bash(git -c*)",
-  "Bash(git reset --keep*)",
-  "Bash(git reset --merge*)",
-  "Bash(git checkout -- .)",
-  "Bash(git show *:*.env*)",
-  "Bash(git add *..*)",
-  "Bash(git *--output*)"
+// The two targets that take a documented variable. `MSG=` carries a commit message and `MAXWORKERS=` a
+// worker count; both values are free text, which is the one place a trailing wildcard is unavoidable.
+const MAKE_VARIABLE_ENTRIES: string[] = ["Bash(make commit MSG=*)", "Bash(make vitest MAXWORKERS=*)"];
+
+// One exact repository file per staging grant. Directories, globs, options and non-canonical spellings are
+// refused by the guard below, and the runtime grant is an exact command, so `git add docs/x.md -A` never
+// matches one.
+const GIT_ADD_GRANTS: string[] = [
+  "BRANCH.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "README.md",
+  "handover.md",
+  "harness.profile.json",
+  "package.json",
+  "package-lock.json",
+  "Cargo.lock",
+  ".claude/settings.json",
+  "docs/agent-permissions.md",
+  "tests/tools/agent-settings.test.ts"
 ];
 
-// `make -f` and `make -C` run a recipe from a file or a directory the review never saw, which would delegate
-// authority around every other deny entry.
-const MAKE_FLAG_DENY: string[] = [
-  "Bash(make -f*)",
-  "Bash(make *-f *)",
-  "Bash(make --file*)",
-  "Bash(make *--file*)",
-  "Bash(make -C*)",
-  "Bash(make *-C *)",
-  "Bash(make --directory*)",
-  "Bash(make *--directory*)",
-  "Bash(make *--eval*)"
+const GIT_READ_ENTRIES: string[] = [
+  "Bash(git status *)",
+  "Bash(git diff *)",
+  "Bash(git show *)",
+  "Bash(git log *)",
+  "Bash(git rev-parse *)",
+  "Bash(git ls-files *)",
+  "Bash(git branch --show-current)",
+  "Bash(git remote -v)"
 ];
 
-// Root trees no build deletes. `/tmp` and the worktree roots are deliberately absent so a workspace path
-// prompts instead of being refused outright.
-const ROOT_TREE_DENY: string[] = [
-  "Bash(rm -rf /etc*)",
-  "Bash(rm -rf /usr*)",
-  "Bash(rm -rf /bin*)",
-  "Bash(rm -rf /sbin*)",
-  "Bash(rm -rf /lib*)",
-  "Bash(rm -rf /boot*)",
-  "Bash(rm -rf /var*)",
-  "Bash(rm -rf /root*)",
-  "Bash(rm -rf /dev*)",
-  "Bash(rm -rf /proc*)",
-  "Bash(rm -rf /sys*)"
+const GITHUB_READ_ENTRIES: string[] = [
+  "Bash(gh pr view *)",
+  "Bash(gh pr diff *)",
+  "Bash(gh pr checks *)",
+  "Bash(gh pr list *)",
+  "Bash(gh run view *)",
+  "Bash(gh run list *)",
+  "Bash(gh issue view *)",
+  "Bash(gh issue list *)",
+  "Bash(gh repo view *)"
 ];
 
-// Every deny entry, in one place: an entry that is in the file but not here is unguarded, so deleting it would
-// otherwise leave the suite green.
-const GUARDED_DENY: string[] = [
-  ...ODB_GOV_10_DENY,
-  ...SPELLING_DENY,
-  ...MAKE_FLAG_DENY,
-  ...ROOT_TREE_DENY
+const TRACK_READ_ENTRIES: string[] = [
+  "Bash(track report *)",
+  "Bash(track snapshot *)",
+  "Bash(track query *)",
+  "Bash(track audit *)",
+  "Bash(track validate *)",
+  "Bash(track events-contains *)",
+  "Bash(track workspace-id *)",
+  "Bash(track item show *)",
+  "Bash(track item ls *)",
+  "Bash(track decision ls *)",
+  "Bash(track journal status *)"
 ];
 
-// Destructive invocations the deny list must refuse. Each one either reaches an allow entry or is a plain
-// spelling of a command the policy forbids.
-const MUST_DENY: string[] = [
-  "git push --force",
-  "git push origin main --force",
-  "git push origin --force-with-lease",
-  "git push -f origin main",
-  "git push origin main -f",
-  "git push origin +HEAD:main",
-  "git reset --hard HEAD~1",
-  "git reset --keep HEAD~1",
-  "git reset --merge",
-  "git clean -fdx",
-  "git add .",
-  "git add -A",
-  "git add --all",
-  "git add -u .",
-  "git add docs/../.track/events.jsonl",
-  "git commit --no-verify -m x",
-  "git commit -n -m x",
-  "git -c core.hooksPath=/dev/null commit -m x",
-  "git checkout -- .",
-  "git diff --output=/tmp/x.patch",
-  "git show HEAD:.env",
-  "rm -rf /",
-  "rm -rf /etc",
-  "rm -rf --no-preserve-root /",
-  "make -f /tmp/evil.mk test",
-  "make test -f /tmp/evil.mk",
-  "make --file=/tmp/evil.mk test",
-  "make test --file=/tmp/evil.mk",
-  "make -C /tmp/evil test",
-  "make test -C /tmp/evil",
-  "make test --directory=/tmp/evil",
-  "make test --eval=x:; rm -rf /",
-  "docker system prune -af",
-  "gh repo delete owner/repo",
-  "gh repo archive owner/repo",
-  "kubectl get pods -A",
-  "python3 -c print(1)",
-  "pip install requests"
-];
-
-// Commands that must prompt or run, never hard-fail: the branch workflow and the inspection that keeps a
-// destructive action reviewable.
-const MUST_PROMPT: string[] = [
-  "make build",
-  "make lint",
-  "make check-ts",
-  "make check-no-python",
-  "make vitest MAXWORKERS=2",
-  "make scope-check",
-  "make push",
-  "make commit MSG=fix: tighten the agent permission policy",
-  "git status",
-  "git status --short",
-  "git diff",
-  "git diff --stat",
-  "git diff main...HEAD",
-  "git log --oneline -5",
-  "git show HEAD:docs/agent-permissions.md",
-  "git rev-parse --show-toplevel",
-  "git ls-files docs",
-  "git remote -v",
-  "git add BRANCH.md",
-  "git add docs/agent-permissions.md tests/tools/agent-settings.test.ts",
-  "git clean -n",
-  "git clean --dry-run",
-  "rm -rf /tmp/build-out",
-  "rm -rf .h2a/tmp/verify-track",
-  "gh pr view 42",
-  "gh pr list --limit 5",
-  "track report",
-  "track snapshot --format json"
-];
-
-// Entries a later edit could add. Each one is broader than the documented shape of the workflow step it claims
-// to serve, so the allow list must refuse it.
-const BROADER_ENTRIES: string[] = [
-  "Bash(git *)",
-  "Bash(gh *)",
-  "Bash(make -f*)",
-  "Bash(make -C /tmp/evil test)",
-  "Bash(git add .github/workflows/*)",
-  "Bash(git add .github/workflows/ci.yml)",
-  "Bash(git add .githooks/commit-msg)",
-  "Bash(git add docs/*)",
-  "Bash(git add admission/*)",
-  "Bash(git add docs/../.track/events.jsonl)",
-  "Bash(git add Makefile)",
-  "Bash(git add LICENSE)",
-  "Bash(git add .env)",
-  "Bash(git add .)",
-  "Bash(git add -A)",
-  "Bash(git push origin main)",
-  "Bash(git -c core.hooksPath=/dev/null commit)",
-  "Bash(git commit -m x)",
-  "Bash(track *)",
-  "Bash(track item new --kind chore --title x --workspace ws:x)",
-  "Bash(python3 -c print(1))",
-  "Bash(rm -rf build)",
-  "Bash(sudo ls)",
-  "Bash(cargo test)",
-  "Bash(npm test)",
-  "Bash(docker run alpine)",
-  "Monitor",
-  "Agent(*)",
-  "Read(.env)",
-  "Read(**/.env)",
-  "Write(docs/x.md)",
-  "Edit",
-  "Bash",
-  "Read"
-];
-
-// Permissions granted by name only: no command, no path, no wildcard. `Monitor` is absent on purpose: it starts
-// a background shell command whose argument no `Bash(...)` entry matches.
+// Permissions granted by name only: no command, no path, no wildcard. `Monitor` is absent on purpose: it
+// starts a background shell command whose argument no `Bash(...)` entry matches.
 const BARE_TOOLS = new Set<string>([
   "Agent",
   "TaskCreate",
@@ -230,18 +110,128 @@ const BARE_TOOLS = new Set<string>([
   "ReadMcpResourceTool"
 ]);
 
-// The complete set of shapes an allow entry may take. A new workflow step needs a new shape here, which is the
-// review point: no entry may be broader than the subcommand it serves, and the space form keeps `git diff *`
-// from also matching `git difftool`.
+// Force push, history rewrite and working-tree deletion. `git push` has no allow entry at all, so these
+// spellings are defence in depth behind the prompt: the branch workflow pushes through `make push`.
+const PUSH_DENY: string[] = ["Bash(git push *-f*)", "Bash(git push *--force*)", "Bash(git push *+*)"];
+
+const HISTORY_DENY: string[] = [
+  "Bash(git -c*)",
+  "Bash(git reset --hard*)",
+  "Bash(git reset --keep*)",
+  "Bash(git reset --merge*)",
+  "Bash(git checkout -- .)",
+  "Bash(git clean -*f*)",
+  "Bash(git clean *-f*)"
+];
+
+// `Bash(git add -*)` replaces the four separate option entries of review round 1: `-A`, `-u`, `--all` and
+// `--` are one class, and a staging grant never carries an option.
+const ADD_DENY: string[] = ["Bash(git add .)", "Bash(git add -*)", "Bash(git add *..*)"];
+
+const COMMIT_DENY: string[] = [
+  "Bash(git commit *--no-verify*)",
+  "Bash(git commit -n*)",
+  "Bash(git commit *-n)",
+  "Bash(git *--output*)"
+];
+
+// A committed `.env` reaches the transcript through a patch or an object spelling. `git log` prints a patch
+// with `-p`, `--patch`, `-u` and `--unified`, each in four positions; `Bash(git log *-p*)` is deliberately
+// not used, because it also refuses `git log --pretty=oneline` and `git log --no-patch`.
+const SECRET_DENY: string[] = [
+  "Bash(git show *.env*)",
+  "Bash(git log -p*)",
+  "Bash(git log *-p)",
+  "Bash(git log *-p *)",
+  "Bash(git log *--patch*)",
+  "Bash(git log -u*)",
+  "Bash(git log *-u)",
+  "Bash(git log *-u *)",
+  "Bash(git log *--unified*)"
+];
+
+// Make options that select another makefile, another directory, an injected rule or a relaxed failure
+// policy. Each pattern is anchored at the first argument position, so it cannot match the text of a commit
+// message: `Bash(make *-f *)` did, and refused `make commit MSG="… -f …"`.
+const MAKE_OPTION_DENY: string[] = [
+  "Bash(make -f*)",
+  "Bash(make --file*)",
+  "Bash(make --makefile*)",
+  "Bash(make -C*)",
+  "Bash(make --directory*)",
+  "Bash(make -E*)",
+  "Bash(make --eval*)",
+  "Bash(make -i*)",
+  "Bash(make --ignore-errors*)",
+  "Bash(make -k*)",
+  "Bash(make --keep-going*)"
+];
+
+// Root trees no build deletes. `/tmp` and the worktree roots are deliberately absent so a workspace path
+// prompts instead of being refused outright.
+const ROOT_TREE_DENY: string[] = [
+  "Bash(rm -rf /)",
+  "Bash(rm -rf --no-preserve-root*)",
+  "Bash(rm -rf /etc*)",
+  "Bash(rm -rf /usr*)",
+  "Bash(rm -rf /bin*)",
+  "Bash(rm -rf /sbin*)",
+  "Bash(rm -rf /lib*)",
+  "Bash(rm -rf /boot*)",
+  "Bash(rm -rf /var*)",
+  "Bash(rm -rf /root*)",
+  "Bash(rm -rf /dev*)",
+  "Bash(rm -rf /proc*)",
+  "Bash(rm -rf /sys*)"
+];
+
+const OTHER_DENY: string[] = [
+  "Bash(docker system prune*)",
+  "Bash(gh repo delete*)",
+  "Bash(gh repo archive*)",
+  "Bash(kubectl *)",
+  "Bash(python*)",
+  "Bash(pip*)"
+];
+
+// A `Read` rule is a path pattern, not a command: `./` anchors at the project settings directory, `**/`
+// matches at any depth, `//` at the filesystem root and `~/` at the home directory. The three relative
+// entries only cover this checkout, so the absolute pairs cover a secret outside it.
+const READ_DENY: string[] = [
+  "Read(./.env*)",
+  "Read(**/.env*)",
+  "Read(**/*.env)",
+  "Read(//**/.env*)",
+  "Read(//**/*.env)",
+  "Read(~/**/.env*)",
+  "Read(~/**/*.env)"
+];
+
+// Every deny entry, in one place: an entry that is in the file but not here is unguarded, so deleting it
+// would otherwise leave the suite green.
+const GUARDED_DENY: string[] = [
+  ...PUSH_DENY,
+  ...HISTORY_DENY,
+  ...ADD_DENY,
+  ...COMMIT_DENY,
+  ...SECRET_DENY,
+  ...MAKE_OPTION_DENY,
+  ...ROOT_TREE_DENY,
+  ...OTHER_DENY,
+  ...READ_DENY
+];
+
+// The complete set of shapes an allow entry may take. A new workflow step needs a new shape here, which is
+// the review point: no entry may be broader than the subcommand it serves.
 const ALLOW_SHAPES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^Bash\(make \*\)$/, "make targets through the reviewed Makefile"],
-  [/^Bash\(git add [A-Za-z0-9_.][A-Za-z0-9._/-]*\)$/, "one exact repository path per staging grant"],
-  [/^Bash\(git (status|diff|show|log|rev-parse|ls-files)( \*)?\)$/, "read-only git subcommand"],
-  [/^Bash\(git branch --show-current\)$/, "read-only branch inspection"],
-  [/^Bash\(git remote -v\)$/, "read-only remote inspection"],
-  [/^Bash\(gh (pr (view|list|diff|checks)|run (view|list)|issue (view|list)|repo view)( \*)?\)$/, "GitHub read subcommand"],
-  [/^Bash\(track (report|snapshot|query|audit|validate|events-contains|workspace-id)( \*)?\)$/, "Track read command"],
-  [/^Bash\(track (item (show|ls)|decision ls|journal status)( \*)?\)$/, "Track read command"]
+  [new RegExp(`^Bash\\(make (${MAKE_TARGETS.join("|")})\\)$`), "one documented make target and no option"],
+  [/^Bash\(make (commit MSG=|vitest MAXWORKERS=)\*\)$/, "one documented make target and its variable"],
+  [/^Bash\(git add [A-Za-z0-9_.][A-Za-z0-9._/-]*\)$/, "one exact repository file per staging grant"],
+  [/^Bash\(git (status|diff|show|log|rev-parse|ls-files) \*\)$/, "read-only git subcommand"],
+  [/^Bash\(git (branch --show-current|remote -v)\)$/, "read-only branch or remote inspection"],
+  [/^Bash\(gh (pr (view|list|diff|checks)|run (view|list)|issue (view|list)|repo view) \*\)$/, "GitHub read subcommand"],
+  [/^Bash\(track (report|snapshot|query|audit|validate|events-contains|workspace-id) \*\)$/, "Track read command"],
+  [/^Bash\(track (item (show|ls)|decision ls|journal status) \*\)$/, "Track read command"]
 ];
 
 // An allow entry matching one of these patterns re-opens a hole the deny list already closes: a deny entry
@@ -260,6 +250,235 @@ const FORBIDDEN_ALLOW: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Bash\(track (item (new|link|reparent|set-|report-set|scope-declare|spec|realize|reopen|assign-code)|init|consolidate|reseal|ingest|branch import|adopt apply|restructure apply|demand|decision (new|select|outcome|number|disposition|add-artifact)|accept |blocker )/, "Track write command"],
   [/^Read\(.*\.env/, "secret file read"],
   [/^Agent\(\*\)$/, "unscoped subagent grant"]
+];
+
+// The active runtime command of this branch: the policy must run these without asking.
+const MUST_RUN: string[] = [
+  ...MAKE_TARGETS.map((target) => `make ${target}`),
+  'make commit MSG="fix: guard the -f and -C spellings of make"',
+  'make commit MSG="test: keep the -p and -u patch refusal out of a message"',
+  "make vitest MAXWORKERS=2",
+  "git status",
+  "git status --short",
+  "git diff",
+  "git diff --stat",
+  "git diff main...HEAD",
+  "git log --oneline -5",
+  "git log --pretty=oneline -3",
+  "git show HEAD:docs/agent-permissions.md",
+  "git rev-parse --show-toplevel",
+  "git ls-files docs",
+  "git remote -v",
+  "git branch --show-current",
+  ...GIT_ADD_GRANTS.map((path) => `git add ${path}`),
+  "gh pr view 42",
+  "gh pr list --limit 5",
+  "gh pr diff 42",
+  "gh pr checks 42",
+  "gh run view 12 --log",
+  "gh run list --limit 3",
+  "gh issue view 7",
+  "gh issue list --state open",
+  "gh repo view",
+  "track report",
+  "track snapshot --format json",
+  "track query --kind chore",
+  "track audit",
+  "track validate",
+  "track workspace-id",
+  "track item show ODB-GOV-10",
+  "track item ls",
+  "track decision ls",
+  "track journal status"
+];
+
+// Commands that must prompt or run, never hard-fail: the branch workflow, the reads a narrower deny spelling
+// would have refused, and the targets the policy leaves to a prompt on purpose.
+const MUST_PROMPT: string[] = [
+  "git clean -n",
+  "git clean --dry-run",
+  "git log --no-patch --oneline -3",
+  "git commit -m x",
+  "git add docs/agent-permissions.md tests/tools/agent-settings.test.ts",
+  "make fmt",
+  "make hooks",
+  "make image",
+  "make build-release",
+  "rm -rf /tmp/build-out",
+  "rm -rf .h2a/tmp/verify-track-copy"
+];
+
+// Destructive invocations the deny list must refuse. Each one either reaches an allow entry or is a plain
+// spelling of a command the policy forbids.
+const MUST_DENY: string[] = [
+  "git push --force",
+  "git push origin main --force",
+  "git push origin --force-with-lease",
+  "git push -f origin main",
+  "git push origin main -f",
+  "git push origin -fu",
+  "git push origin +HEAD:main",
+  "git reset --hard HEAD~1",
+  "git reset --keep HEAD~1",
+  "git reset --merge",
+  "git clean -fdx",
+  "git clean -df",
+  "git clean -n -f",
+  "git add .",
+  "git add -A",
+  "git add --all",
+  "git add -u .",
+  "git add -- .",
+  "git add -f .env",
+  "git add docs/../.track/events.jsonl",
+  "git commit --no-verify -m x",
+  "git commit -m x --no-verify",
+  "git commit -n -m x",
+  "git commit -m x -n",
+  "git -c core.hooksPath=/dev/null commit -m x",
+  "git diff --output=/tmp/x.patch",
+  "git show HEAD:.env",
+  "git show main:prod.env",
+  "git log -p",
+  "git log -p -2",
+  "git log -p main",
+  "git log --oneline -p",
+  "git log --patch",
+  "git log -u",
+  "git log --oneline -u",
+  "git log --unified=3",
+  "make -f /tmp/evil.mk test",
+  "make --file=/tmp/evil.mk test",
+  "make --makefile=/tmp/evil.mk test",
+  "make -C /tmp/evil test",
+  "make --directory=/tmp/evil test",
+  "make -E x",
+  "make --eval=x:; rm -rf /",
+  "make -i push",
+  "make -k test",
+  "make --ignore-errors push",
+  "make --keep-going test",
+  "rm -rf /",
+  "rm -rf /etc",
+  "rm -rf --no-preserve-root /",
+  "docker system prune -af",
+  "gh repo delete owner/repo",
+  "gh repo archive owner/repo",
+  "kubectl get pods -A",
+  "python3 -c print(1)",
+  "pip install requests"
+];
+
+// Commands no allow entry may reach: a goal or an option the policy never grants, a directory pathspec, or a
+// git write. They prompt unless a deny entry above refuses them.
+const MUST_NOT_RUN: string[] = [
+  "make -f /tmp/evil.mk test",
+  "make test -f /tmp/evil.mk",
+  "make -C /tmp/evil test",
+  "make test -C /tmp/evil",
+  "make --eval=x: test",
+  "make -i push",
+  "make -k test",
+  "make fmt",
+  "make hooks",
+  "make image",
+  "make npm-install NPM_LIB=left-pad",
+  "make db-up",
+  "git push origin main",
+  "git add docs",
+  "git add .github",
+  "git add ./Makefile",
+  "git add Makefile",
+  "git add -- .",
+  "git add .",
+  "git commit -m x",
+  "git checkout main",
+  "gh api -X POST /repos/owner/repo/issues",
+  "track item new --kind chore --title x --workspace ws:x",
+  "cargo test",
+  "npm test",
+  "docker run alpine",
+  "sudo ls",
+  "rm -rf build"
+];
+
+// An option before the goal. Each one matches a deny entry, which is the defence in depth; the allow list
+// already reaches none of them.
+const MAKE_OPTION_DENY_PROBES: string[] = [
+  "make -f /tmp/evil.mk test",
+  "make -f/tmp/evil.mk test",
+  "make --file /tmp/evil.mk test",
+  "make --file=/tmp/evil.mk test",
+  "make --makefile=/tmp/evil.mk test",
+  "make -C /tmp/evil test",
+  "make --directory=/tmp/evil test",
+  "make -E x",
+  "make --eval=x test",
+  "make -i push",
+  "make -k test",
+  "make --ignore-errors push",
+  "make --keep-going test"
+];
+
+// An option after the goal. GNU Make permutes its arguments, so these read the same other makefile or relax
+// the same gate, but a pattern cannot anchor past a variable value without also matching the text of a
+// commit message. They prompt: the allow list reaches none of them.
+const MAKE_APPENDED_PROBES: string[] = [
+  "make test -f /tmp/evil.mk",
+  "make push -i",
+  "make test -C /tmp/evil",
+  "make check --eval=x"
+];
+
+// Entries a later edit could add. Each one is broader than the documented shape of the workflow step it
+// claims to serve, so the allow list must refuse it.
+const BROADER_ENTRIES: string[] = [
+  "Bash(git *)",
+  "Bash(gh *)",
+  "Bash(track *)",
+  "Bash(make *)",
+  "Bash(make)",
+  "Bash(make vitest *)",
+  "Bash(make commit *)",
+  "Bash(make push *)",
+  "Bash(make lint; rm -rf /)",
+  "Bash(git add .github/workflows/*)",
+  "Bash(git add .github/workflows/ci.yml)",
+  "Bash(git add .githooks/commit-msg)",
+  "Bash(git add docs/*)",
+  "Bash(git add admission/*)",
+  "Bash(git add docs)",
+  "Bash(git add .github)",
+  "Bash(git add ./Makefile)",
+  "Bash(git add rules/../Makefile)",
+  "Bash(git add docs/../.track/events.jsonl)",
+  "Bash(git add Makefile)",
+  "Bash(git add LICENSE)",
+  "Bash(git add .env)",
+  "Bash(git add .)",
+  "Bash(git add -A)",
+  "Bash(git add -- .)",
+  "Bash(git push origin main)",
+  "Bash(git -c core.hooksPath=/dev/null commit)",
+  "Bash(git commit -m x)",
+  "Bash(git log -p)",
+  "Bash(git show HEAD:.env)",
+  "Bash(track item new --kind chore --title x --workspace ws:x)",
+  "Bash(python3 -c print(1))",
+  "Bash(rm -rf build)",
+  "Bash(sudo ls)",
+  "Bash(cargo test)",
+  "Bash(npm test)",
+  "Bash(docker run alpine)",
+  "Monitor",
+  "Agent(*)",
+  "Read(.env)",
+  "Read(**/.env)",
+  "Read(//**/.env)",
+  "Write(docs/x.md)",
+  "Edit",
+  "Bash",
+  "Read"
 ];
 
 const GIT_ADD = /^Bash\(git add (.+)\)$/;
@@ -293,39 +512,77 @@ function loadSettings(): Settings {
   return { permissions: { allow, deny } };
 }
 
-// A staging target is scoped when it names one repository path: no option, no absolute path, no wildcard, no
-// traversal, no secret and no path the project profile forbids.
 function loadForbiddenPaths(): string[] {
   const forbidden = readJson(PROFILE).forbiddenPathDefaults;
   if (!isStringArray(forbidden)) throw new Error(`${PROFILE}: forbiddenPathDefaults must be a string array`);
   return forbidden;
 }
 
-// `**` spans directories, `*` stays inside one segment, as in the profile globs.
-function pathGlobMatches(glob: string, path: string): boolean {
-  const source = glob
-    .replace(/[.+^${}()|[\]\\?]/g, "\\$&")
-    .replace(/\*\*/g, "\u0000")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\u0000/g, ".*");
-  return new RegExp(`^${source}$`).test(path);
+function escapeRegExp(value: string): string {
+  return value.replace(/[.+^${}()|[\]\\?]/g, "\\$&");
 }
 
+// A `Read` rule follows gitignore path syntax: `**/` spans any number of directories, `**` any text, `*`
+// stays inside one segment.
+function pathGlobToSource(glob: string): string {
+  let source = "";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index] as string;
+    if (char === "*" && glob[index + 1] === "*") {
+      index += 1;
+      if (glob[index + 1] === "/") {
+        index += 1;
+        source += "(?:[^/]+/)*";
+      } else {
+        source += ".*";
+      }
+    } else if (char === "*") {
+      source += "[^/]*";
+    } else if (char === "?") {
+      source += "[^/]";
+    } else {
+      source += escapeRegExp(char);
+    }
+  }
+  return source;
+}
+
+// The profile globs use the same two wildcards, without the leading-`**/` shorthand.
+function pathGlobMatches(glob: string, path: string): boolean {
+  return new RegExp(`^${pathGlobToSource(glob)}$`).test(path);
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(`${REPO_ROOT}/${path}`).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// A staging target is scoped when it names one repository file, written canonically: no option, no absolute
+// path, no wildcard, no `.` or `..` segment, no trailing slash, no secret, no path the project profile
+// forbids, and no directory. `git add docs`, `git add .github`, `git add ./Makefile` and `git add -- .` all
+// passed the round-one guard: a directory pathspec stages a whole tree, and a non-canonical spelling hides
+// the real path from the exclusion check.
 function stagingViolations(target: string): string[] {
   const violations: string[] = [];
+  const canonical = posix.normalize(target);
   if (target.startsWith("-")) violations.push("a git add option, not a path");
   if (target.startsWith("/")) violations.push("an absolute path");
   if (WHOLE_TREE.includes(target)) violations.push("a whole-tree spelling");
   if (!STAGED_PATH.test(target)) violations.push("not one plain repository path");
+  if (canonical !== target) violations.push(`a non-canonical path (${canonical})`);
   if (target.split("/").includes("..")) violations.push("a traversal path");
-  if (SECRET_PATH.some((pattern) => pattern.test(target))) violations.push("a secret file");
-  const forbidden = loadForbiddenPaths().find((glob) => pathGlobMatches(glob, target));
+  if (SECRET_PATH.some((pattern) => pattern.test(canonical))) violations.push("a secret file");
+  const forbidden = loadForbiddenPaths().find((glob) => pathGlobMatches(glob, canonical));
   if (forbidden !== undefined) violations.push(`a forbidden path (${forbidden})`);
+  if (!isRegularFile(canonical)) violations.push("not one regular file in the worktree");
   return violations;
 }
 
-// One predicate for both the real allow list and the hypothetical entries: an entry is acceptable only when it
-// matches a documented shape, does not reopen a closed hole, and stages exactly one allowed path.
+// One predicate for both the real allow list and the hypothetical entries: an entry is acceptable only when
+// it matches a documented shape, does not reopen a closed hole, and stages exactly one allowed file.
 function entryViolations(entry: string): string[] {
   const violations = FORBIDDEN_ALLOW.filter(([pattern]) => pattern.test(entry)).map(([, reason]) => reason);
   if (!BARE_TOOLS.has(entry) && !ALLOW_SHAPES.some(([pattern]) => pattern.test(entry))) {
@@ -336,25 +593,131 @@ function entryViolations(entry: string): string[] {
   return violations;
 }
 
-// Claude Code matches a permission pattern against the command string, `*` standing for any characters. These
-// two helpers replay that match so a probe can be judged the way the harness will judge it.
-function patternCovers(pattern: string, command: string): boolean {
-  if (!pattern.startsWith("Bash(")) return false;
-  const body = pattern.slice(pattern.indexOf("(") + 1, pattern.lastIndexOf(")"));
-  const source = body.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${source}$`).test(command);
+// Claude Code matches a `Bash` rule against the whole command text, `*` standing for any text including
+// spaces. A rule with no `*` matches one exact command, and a trailing `*` preceded by a space also matches
+// the bare command. These helpers replay that match so a probe is judged the way the harness judges it.
+function bashGlobToSource(glob: string): string {
+  let source = "";
+  for (const char of glob) {
+    if (char === "*") source += ".*";
+    else if (char === "?") source += ".";
+    else source += escapeRegExp(char);
+  }
+  return source;
 }
 
-function firstMatch(entries: string[], command: string): string | undefined {
-  return entries.find((entry) => patternCovers(entry, command));
+function bashRuleSource(rule: string): string {
+  const body = rule.slice("Bash(".length, rule.lastIndexOf(")"));
+  if (!body.includes("*")) return `^${bashGlobToSource(body)}$`;
+  const bare = /^[^*]* \*$/.test(body) ? `|^${bashGlobToSource(body.slice(0, -2))}$` : "";
+  return `^${bashGlobToSource(body)}$${bare}`;
 }
+
+function bashRuleMatches(rule: string, command: string): boolean {
+  if (!rule.startsWith("Bash(")) return false;
+  return new RegExp(bashRuleSource(rule)).test(command);
+}
+
+// The documented separators: every subcommand of a compound command must pass, for an allow and for a deny.
+const SEPARATOR = /\|\||&&|;\||;|\|&|\||&|\n/;
+
+function subcommands(command: string): string[] {
+  return command
+    .split(SEPARATOR)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function denied(rules: string[], command: string): boolean {
+  return subcommands(command).some((part) => rules.some((rule) => bashRuleMatches(rule, part)));
+}
+
+function allowed(rules: string[], command: string): boolean {
+  return subcommands(command).every((part) => rules.some((rule) => bashRuleMatches(rule, part)));
+}
+
+// A `Read` deny entry is a gitignore path pattern: `//` anchors at the filesystem root, `~/` at the home
+// directory, `/` at the settings source and a bare path at the current directory, while a pattern with no
+// slash matches a file name at any depth.
+function readRuleMatches(rule: string, filePath: string): boolean {
+  if (!rule.startsWith("Read(")) return false;
+  const body = rule.slice("Read(".length, rule.lastIndexOf(")"));
+  const anchored = readAnchor(body);
+  const glob = anchored.relative.includes("/") ? anchored.relative : `**/${anchored.relative}`;
+  const prefix = anchored.base === "" ? "/" : `${escapeRegExp(anchored.base)}/`;
+  return new RegExp(`^${prefix}${pathGlobToSource(glob)}$`).test(filePath);
+}
+
+function readAnchor(body: string): { base: string; relative: string } {
+  if (body.startsWith("//")) return { base: "", relative: body.slice(2) };
+  if (body.startsWith("~/")) return { base: HOME_DIR, relative: body.slice(2) };
+  if (body.startsWith("/")) return { base: REPO_ROOT, relative: body.slice(1) };
+  return { base: REPO_ROOT, relative: body.startsWith("./") ? body.slice(2) : body };
+}
+
+describe("permission matcher (documented Claude Code semantics)", () => {
+  it("matches a trailing wildcard on the bare command, and only across one segment", () => {
+    expect(bashRuleMatches("Bash(ls *)", "ls")).toBe(true);
+    expect(bashRuleMatches("Bash(ls *)", "ls -la")).toBe(true);
+    expect(bashRuleMatches("Bash(ls *)", "lsof")).toBe(false);
+    expect(bashRuleMatches("Bash(ls*)", "lsof")).toBe(true);
+    expect(bashRuleMatches("Bash(git status *)", "git status")).toBe(true);
+  });
+
+  it("requires the text before a non-trailing wildcard", () => {
+    expect(bashRuleMatches("Bash(npm run build)", "npm run build")).toBe(true);
+    expect(bashRuleMatches("Bash(npm run build)", "npm run build --watch")).toBe(false);
+    expect(bashRuleMatches("Bash(git log * main)", "git log --oneline main")).toBe(true);
+    expect(bashRuleMatches("Bash(git log * main)", "git log main")).toBe(false);
+    expect(bashRuleMatches("Bash(* --help *)", "npm --help x")).toBe(true);
+    expect(bashRuleMatches("Bash(* --help *)", "npm --help")).toBe(false);
+  });
+
+  it("matches every subcommand of a compound command", () => {
+    expect(allowed(["Bash(git status *)", "Bash(npm test *)"], "git status && npm test -- --run")).toBe(true);
+    expect(allowed(["Bash(git status *)"], "git status && npm test")).toBe(false);
+    expect(denied(["Bash(rm -rf /)"], "git status && rm -rf /")).toBe(true);
+  });
+
+  it("anchors a Read rule on its own path type", () => {
+    expect(readRuleMatches("Read(./.env)", `${REPO_ROOT}/.env`)).toBe(true);
+    expect(readRuleMatches("Read(.env)", `${REPO_ROOT}/.env`)).toBe(true);
+    expect(readRuleMatches("Read(.env)", `${REPO_ROOT}/nested/.env`)).toBe(true);
+    expect(readRuleMatches("Read(**/.env)", `${REPO_ROOT}/nested/.env`)).toBe(true);
+    expect(readRuleMatches("Read(**/.env)", `${REPO_ROOT}/.env`)).toBe(true);
+    expect(readRuleMatches("Read(//**/.env)", "/srv/app/.env")).toBe(true);
+    expect(readRuleMatches("Read(~/**/.env)", `${HOME_DIR}/app/.env`)).toBe(true);
+    expect(readRuleMatches("Read(~/**/.env)", "/srv/app/.env")).toBe(false);
+  });
+
+  it("keeps a relative Read rule inside the working directory", () => {
+    // The round-two gap: a relative rule cannot see a secret outside the checkout.
+    expect(readRuleMatches("Read(**/.env*)", "/srv/app/.env")).toBe(false);
+    expect(readRuleMatches("Read(**/.env*)", `${REPO_ROOT}/.env.local`)).toBe(true);
+    expect(readRuleMatches("Read(//**/.env*)", "/srv/app/.env")).toBe(true);
+    expect(readRuleMatches("Read(//**/.env*)", `${HOME_DIR}/app/.env.local`)).toBe(true);
+    expect(readRuleMatches("Read(//**/*.env)", "/srv/app/prod.env")).toBe(true);
+    expect(readRuleMatches("Read(~/**/*.env)", `${HOME_DIR}/app/prod.env`)).toBe(true);
+  });
+
+  it("covers every Read deny entry with a probe path", () => {
+    const probes = [
+      `${REPO_ROOT}/.env`,
+      `${REPO_ROOT}/.env.local`,
+      `${REPO_ROOT}/nested/.env`,
+      `${REPO_ROOT}/prod.env`,
+      "/srv/app/.env",
+      "/srv/app/prod.env",
+      `${HOME_DIR}/app/.env`,
+      `${HOME_DIR}/app/prod.env`
+    ];
+    const uncovered = READ_DENY.filter((rule) => !probes.some((path) => readRuleMatches(rule, path)));
+    expect(uncovered).toEqual([]);
+  });
+});
 
 describe("agent permission policy", () => {
   const { allow, deny } = loadSettings().permissions;
-
-  it("keeps every destructive deny entry from ODB-GOV-10", () => {
-    expect(ODB_GOV_10_DENY.filter((entry) => !deny.includes(entry))).toEqual([]);
-  });
 
   it("guards every deny entry, and keeps every guarded entry in the file", () => {
     const unguarded = deny.filter((entry) => !GUARDED_DENY.includes(entry));
@@ -364,62 +727,73 @@ describe("agent permission policy", () => {
   });
 
   it("denies every probed destructive spelling", () => {
-    const unblocked = MUST_DENY.filter((command) => firstMatch(deny, command) === undefined);
-    expect(unblocked).toEqual([]);
-  });
-
-  it("denies every probed command that an allow entry would otherwise run", () => {
-    const reached = MUST_DENY.filter(
-      (command) => firstMatch(allow, command) !== undefined && firstMatch(deny, command) === undefined
-    );
-    expect(reached).toEqual([]);
+    expect(MUST_DENY.filter((command) => !denied(deny, command))).toEqual([]);
   });
 
   it("leaves the branch workflow and safe inspection out of the deny list", () => {
     const blocked = MUST_PROMPT.flatMap((command) => {
-      const denier = firstMatch(deny, command);
+      const denier = deny.find((rule) => subcommands(command).some((part) => bashRuleMatches(rule, part)));
       return denier === undefined ? [] : [`${command} <- ${denier}`];
     });
     expect(blocked).toEqual([]);
   });
 
+  it("runs the documented workflow without a prompt", () => {
+    expect(MUST_RUN.filter((command) => !allowed(allow, command))).toEqual([]);
+  });
+
+  it("denies nothing the documented workflow needs", () => {
+    expect(MUST_RUN.filter((command) => denied(deny, command))).toEqual([]);
+  });
+
+  it("reaches no goal, option or pathspec the policy never grants", () => {
+    expect(MUST_NOT_RUN.filter((command) => allowed(allow, command))).toEqual([]);
+  });
+
+  it("reaches no make option through its explicit target grants", () => {
+    const probes = [...MAKE_OPTION_DENY_PROBES, ...MAKE_APPENDED_PROBES];
+    expect(probes.filter((command) => allowed(allow, command))).toEqual([]);
+  });
+
+  it("denies the make options that select another makefile, directory or failure policy", () => {
+    expect(MAKE_OPTION_DENY_PROBES.filter((command) => !denied(deny, command))).toEqual([]);
+  });
+
+  it("prompts for a make option appended after the goal instead of reading a commit message", () => {
+    // `Bash(make *-f *)` refused `make commit MSG="… -f …"`, a documented workflow step, so the deny list
+    // anchors at the first argument and an appended option is left to the prompt.
+    expect(MAKE_APPENDED_PROBES.filter((command) => denied(deny, command))).toEqual([]);
+    expect(denied(deny, 'make commit MSG="fix: guard the -f and -C spellings"')).toBe(false);
+  });
+
   it("allows only entries that match a documented shape", () => {
-    const violations = allow.flatMap((entry) =>
-      entryViolations(entry).map((reason) => `${entry} -> ${reason}`)
-    );
+    const violations = allow.flatMap((entry) => entryViolations(entry).map((reason) => `${entry} -> ${reason}`));
     expect(violations).toEqual([]);
   });
 
   it("refuses broader entries a later edit could add", () => {
-    const accepted = BROADER_ENTRIES.filter((entry) => entryViolations(entry).length === 0);
-    expect(accepted).toEqual([]);
+    expect(BROADER_ENTRIES.filter((entry) => entryViolations(entry).length === 0)).toEqual([]);
   });
 
-  it("stages named paths only, never the whole tree", () => {
+  it("stages named files only, never a directory or the whole tree", () => {
     const staging = allow.flatMap((entry) => {
       const target = GIT_ADD.exec(entry)?.[1];
       return target === undefined ? [] : [target];
     });
-    expect(staging.length).toBeGreaterThan(0);
+    expect(staging.length).toBe(GIT_ADD_GRANTS.length);
+    expect(staging.filter((target) => stagingViolations(target).length > 0)).toEqual([]);
     expect(staging.filter((target) => !STAGED_PATH.test(target) || WHOLE_TREE.includes(target))).toEqual([]);
   });
 
   it("keeps the documented workflow runnable", () => {
     // Make-only is the single entry point; git reads, GitHub reads and Track reads carry the branch discipline.
     for (const entry of [
-      "Bash(make *)",
-      "Bash(git add BRANCH.md)",
-      "Bash(git status)",
-      "Bash(git status *)",
-      "Bash(git diff)",
-      "Bash(git diff *)",
-      "Bash(git log *)",
-      "Bash(git show *)",
-      "Bash(git rev-parse *)",
-      "Bash(gh pr view *)",
-      "Bash(gh run list)",
-      "Bash(track report)",
-      "Bash(track snapshot *)",
+      ...MAKE_TARGETS.map((target) => `Bash(make ${target})`),
+      ...MAKE_VARIABLE_ENTRIES,
+      ...GIT_READ_ENTRIES,
+      ...GITHUB_READ_ENTRIES,
+      ...TRACK_READ_ENTRIES,
+      ...GIT_ADD_GRANTS.map((path) => `Bash(git add ${path})`),
       "Agent"
     ]) {
       expect(allow).toContain(entry);
