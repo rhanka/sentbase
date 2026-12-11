@@ -685,7 +685,16 @@ impl SqlEngine {
             }
             None => DEFAULT_COPY_MAX_ROWS,
         };
-        let records = crate::copy::parse_records(options, data, table, max_rows)?;
+        let records = crate::copy::parse_records(
+            options,
+            data,
+            table,
+            crate::copy::CopyDecodeLimits {
+                max_rows,
+                max_decoded_bytes: crate::copy::DEFAULT_MAX_DECODED_BYTES,
+                expected_columns: Some(&target_columns),
+            },
+        )?;
         let tag = format!("COPY {}", records.len());
         if records.is_empty() {
             // An empty copy writes nothing, so it must not spend a commit
@@ -5124,6 +5133,13 @@ mod tests {
                 .contains("CONTEXT:  COPY accounts, line 2"),
             "constraint failures carry the line: {null_key}"
         );
+
+        let extra =
+            copy_into(&mut engine, "COPY accounts FROM STDIN", "1\ta\tb\n").expect_err("extra");
+        let text = extra.to_string();
+        assert!(text.contains("22P04"), "{text}");
+        assert!(text.contains("extra data after last expected column"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 1"), "{text}");
 
         let missing =
             copy_into(&mut engine, "COPY accounts FROM STDIN", "1\n").expect_err("missing column");

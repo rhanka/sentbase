@@ -76,23 +76,50 @@ pub(crate) fn append_context(error: OpenDbError, context: &str) -> OpenDbError {
     }
 }
 
-/// Decodes a `COPY ... FROM STDIN` payload into records, in wire order. More
-/// than `max_rows` data records fail with `54000` before they are buffered.
+/// Per-field overhead charged against the decoded-memory budget: the
+/// `Option<String>` slot in the row vector plus allocator rounding.
+const FIELD_OVERHEAD_BYTES: usize = 32;
+/// Per-record overhead charged against the decoded-memory budget.
+const ROW_OVERHEAD_BYTES: usize = 32;
+
+/// Default decoded-memory budget in bytes, mirroring the wire layer's
+/// `OPENDB_COPY_MAX_BYTES` default. The wire layer pins its configured value
+/// into the copy binding; this is the bound for payloads decoded without one.
+pub const DEFAULT_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bounds applied while decoding, so a payload is refused as soon as any
+/// bound is crossed instead of after it has been buffered in full.
+pub struct CopyDecodeLimits<'a> {
+    /// More than this many data records fail with `54000`.
+    pub max_rows: usize,
+    /// Decoded-memory budget in bytes: field contents plus per-field and
+    /// per-row overhead. Crossing it fails with `54000`.
+    pub max_decoded_bytes: usize,
+    /// Column names in field order when the target is known; a record with
+    /// more fields fails during decoding (`22P04`), and a short record
+    /// names the first missing column. `None` leaves the count unbounded.
+    pub expected_columns: Option<&'a [String]>,
+}
+
+/// Decodes a `COPY ... FROM STDIN` payload into records, in wire order.
 pub fn parse_records(
     options: &CopyOptions,
     data: &str,
     table: &str,
-    max_rows: usize,
+    limits: CopyDecodeLimits<'_>,
 ) -> OpenDbResult<Vec<CopyRow>> {
     let mut reader = Reader {
         data,
         bytes: data.as_bytes(),
         table,
         eol: None,
+        decoded_bytes: 0,
+        max_decoded_bytes: limits.max_decoded_bytes,
+        expected_columns: limits.expected_columns,
     };
     match options.format {
-        CopyFormat::Text => reader.read_text(options, max_rows),
-        CopyFormat::Csv => reader.read_csv(options, max_rows),
+        CopyFormat::Text => reader.read_text(options, limits.max_rows),
+        CopyFormat::Csv => reader.read_csv(options, limits.max_rows),
     }
 }
 
@@ -117,6 +144,10 @@ struct Reader<'a> {
     table: &'a str,
     /// Record terminator style, fixed by the first one met.
     eol: Option<Eol>,
+    /// Decoded-memory charge accumulated so far, header fields included.
+    decoded_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_columns: Option<&'a [String]>,
 }
 
 /// Physical lines spanned by `bytes`: one per LF, plus one per lone CR.
@@ -160,6 +191,75 @@ impl Reader<'_> {
         text.push_str("\nCONTEXT:  ");
         text.push_str(&copy_context(self.table, line));
         copy_error(code, text)
+    }
+
+    /// Charges `bytes` of decoded memory; crossing the budget fails with
+    /// `54000` before anything further is decoded or retained.
+    fn charge(&mut self, bytes: usize) -> OpenDbResult<()> {
+        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
+        if self.decoded_bytes > self.max_decoded_bytes {
+            return Err(decoded_limit_error(self.max_decoded_bytes));
+        }
+        Ok(())
+    }
+
+    /// Charges one decoded field of `content_len` bytes.
+    fn charge_field(&mut self, content_len: usize) -> OpenDbResult<()> {
+        self.charge(content_len.saturating_add(FIELD_OVERHEAD_BYTES))
+    }
+
+    /// True when charging `bytes` more would cross the decoded budget.
+    fn would_exceed(&self, bytes: usize) -> bool {
+        self.decoded_bytes.saturating_add(bytes) > self.max_decoded_bytes
+    }
+
+    /// Refuses a field beyond the expected column count before it is scanned,
+    /// so an over-wide record is never decoded in full. Header records are
+    /// skipped without a count check, as before.
+    fn check_next_field(
+        &self,
+        fields_len: usize,
+        is_data: bool,
+        record: (usize, usize),
+        at: usize,
+    ) -> OpenDbResult<()> {
+        if is_data
+            && let Some(expected) = self.expected_columns
+            && fields_len >= expected.len()
+        {
+            return Err(self.fail(
+                record,
+                at,
+                "22P04",
+                "extra data after last expected column",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a short record at its end, naming the first missing column.
+    fn check_record_width(
+        &self,
+        fields_len: usize,
+        is_data: bool,
+        record: (usize, usize),
+        record_end: usize,
+    ) -> OpenDbResult<()> {
+        if is_data
+            && let Some(expected) = self.expected_columns
+            && fields_len < expected.len()
+        {
+            let name = &expected[fields_len];
+            return Err(self.fail(
+                record,
+                record_end,
+                "22P04",
+                &format!("missing data for column \"{name}\""),
+                None,
+            ));
+        }
+        Ok(())
     }
 
     /// Fixes the terminator style on first use and rejects a different one
@@ -232,25 +332,36 @@ impl Reader<'_> {
             if self.at_end_marker(record, false)? {
                 break;
             }
+            let is_data = !skip_header;
+            self.charge(ROW_OVERHEAD_BYTES)?;
             let mut fields: Vec<Option<String>> = Vec::new();
             let mut field_start = index;
             let (record_end, next) = loop {
+                self.check_next_field(fields.len(), is_data, record, field_start)?;
                 let (field_end, end) = self.scan_text_field(field_start, delimiter, record)?;
                 let raw = &self.data[field_start..field_end];
-                fields.push(if raw == null_marker {
+                // Decoded text is never longer than its raw field, so the
+                // budget can refuse a field before it is allocated.
+                if self.would_exceed(raw.len().saturating_add(FIELD_OVERHEAD_BYTES)) {
+                    return Err(decoded_limit_error(self.max_decoded_bytes));
+                }
+                let field = if raw == null_marker {
                     None
                 } else {
                     Some(
                         decode_text_field(raw)
                             .map_err(|error| self.relocate(error, record, field_end))?,
                     )
-                });
+                };
+                self.charge_field(field.as_ref().map_or(0, String::len))?;
+                fields.push(field);
                 match end {
                     End::Delimiter => field_start = field_end + 1,
                     End::Terminator(width) => break (field_end, field_end + width),
                     End::Eof => break (len, len),
                 }
             };
+            self.check_record_width(fields.len(), is_data, record, record_end)?;
             let last_line = line + count_newlines(&self.bytes[index..record_end]);
             index = next;
             line = last_line + 1;
@@ -330,22 +441,28 @@ impl Reader<'_> {
             if self.at_end_marker(record, true)? {
                 break;
             }
+            let is_data = !skip_header;
+            self.charge(ROW_OVERHEAD_BYTES)?;
             let mut fields: Vec<Option<String>> = Vec::new();
             let mut field_start = index;
             let (record_end, next) = loop {
+                self.check_next_field(fields.len(), is_data, record, field_start)?;
                 let (value, quoted, field_end, end) =
                     self.scan_csv_field(field_start, delimiter, quote, record)?;
-                fields.push(if !quoted && value == null_marker {
+                let field = if !quoted && value == null_marker {
                     None
                 } else {
                     Some(value)
-                });
+                };
+                self.charge_field(field.as_ref().map_or(0, String::len))?;
+                fields.push(field);
                 match end {
                     End::Delimiter => field_start = field_end + 1,
                     End::Terminator(width) => break (field_end, field_end + width),
                     End::Eof => break (len, len),
                 }
             };
+            self.check_record_width(fields.len(), is_data, record, record_end)?;
             let last_line = line + count_newlines(&self.bytes[index..record_end]);
             index = next;
             line = last_line + 1;
@@ -443,6 +560,15 @@ impl Reader<'_> {
         })?;
         Ok((value, quoted, field_end, end))
     }
+}
+
+fn decoded_limit_error(max_decoded_bytes: usize) -> OpenDbError {
+    copy_error(
+        "54000",
+        format!(
+            "COPY decoded data exceeds the {max_decoded_bytes} byte limit\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES."
+        ),
+    )
 }
 
 fn row_limit_error(max_rows: usize) -> OpenDbError {
@@ -565,14 +691,22 @@ mod tests {
         Some(value.to_owned())
     }
 
+    fn limits(max_rows: usize) -> CopyDecodeLimits<'static> {
+        CopyDecodeLimits {
+            max_rows,
+            max_decoded_bytes: usize::MAX,
+            expected_columns: None,
+        }
+    }
+
     /// Fields only, no row limit: the shape most decoder tests assert on.
     fn parse_records(options: &CopyOptions, data: &str) -> OpenDbResult<Vec<CopyRecord>> {
-        super::parse_records(options, data, "t", usize::MAX)
+        super::parse_records(options, data, "t", limits(usize::MAX))
             .map(|rows| rows.into_iter().map(|row| row.fields).collect())
     }
 
     fn rows(options: &CopyOptions, data: &str) -> Vec<CopyRow> {
-        super::parse_records(options, data, "t", usize::MAX).expect("decode")
+        super::parse_records(options, data, "t", limits(usize::MAX)).expect("decode")
     }
 
     #[test]
@@ -803,14 +937,14 @@ mod tests {
 
     #[test]
     fn decoders_enforce_the_row_limit_before_buffering_more_rows() {
-        let error = super::parse_records(&text_options(), "1\n2\n3\n", "t", 2)
+        let error = super::parse_records(&text_options(), "1\n2\n3\n", "t", limits(2))
             .expect_err("three rows over a limit of two");
         let text = error.to_string();
         assert!(text.contains("54000"), "{text}");
         assert!(text.contains("OPENDB_COPY_MAX_ROWS"), "{text}");
 
         assert_eq!(
-            super::parse_records(&text_options(), "1\n2\n", "t", 2)
+            super::parse_records(&text_options(), "1\n2\n", "t", limits(2))
                 .expect("at the limit")
                 .len(),
             2
@@ -818,10 +952,90 @@ mod tests {
         let mut options = csv_options();
         options.header = true;
         assert_eq!(
-            super::parse_records(&options, "h\n1\n2\n", "t", 2)
+            super::parse_records(&options, "h\n1\n2\n", "t", limits(2))
                 .expect("the header does not count")
                 .len(),
             2
+        );
+    }
+
+    /// Review round 2: the decoded-memory budget bounds retained bytes
+    /// (contents plus per-field overhead), so many tiny fields exhaust it
+    /// long before the raw input does.
+    #[test]
+    fn decoders_enforce_the_decoded_byte_budget() {
+        let columns = vec!["id".to_owned(), "name".to_owned()];
+        // Exactly the charge of one `1\ta` row: row overhead plus two
+        // one-byte fields with their per-field overhead.
+        let one_row = ROW_OVERHEAD_BYTES + 2 * (1 + FIELD_OVERHEAD_BYTES);
+        let bounded = |max_decoded_bytes| CopyDecodeLimits {
+            max_rows: usize::MAX,
+            max_decoded_bytes,
+            expected_columns: Some(&columns),
+        };
+
+        assert_eq!(
+            super::parse_records(&text_options(), "1\ta\n", "t", bounded(one_row))
+                .expect("one row fits the budget exactly")
+                .len(),
+            1
+        );
+
+        let error = super::parse_records(&text_options(), "1\ta\n2\tb\n", "t", bounded(one_row))
+            .expect_err("the second row crosses the decoded budget");
+        let text = error.to_string();
+        assert!(text.contains("54000"), "{text}");
+        assert!(text.contains("OPENDB_COPY_MAX_BYTES"), "{text}");
+
+        // The CSV decoder charges the same way.
+        let error = super::parse_records(&csv_options(), "1,a\n2,b\n", "t", bounded(one_row))
+            .expect_err("csv second row crosses the decoded budget");
+        assert!(error.to_string().contains("54000"), "{error}");
+
+        // A single field larger than the remaining budget is refused before
+        // its decoded copy is allocated (the raw length bounds it).
+        let error = super::parse_records(&text_options(), "1\tway-too-long\n", "t", bounded(40))
+            .expect_err("oversized field");
+        assert!(error.to_string().contains("54000"), "{error}");
+    }
+
+    /// Review round 2: the expected column count is enforced during
+    /// decoding, so an over-wide or short record fails in the decoder with
+    /// PostgreSQL's wording and line, not after the whole payload decoded.
+    #[test]
+    fn decoders_enforce_the_expected_column_count_during_decoding() {
+        let columns = vec!["id".to_owned(), "name".to_owned()];
+        let bounded = |options: &CopyOptions, data: &str| {
+            super::parse_records(
+                options,
+                data,
+                "t",
+                CopyDecodeLimits {
+                    max_rows: usize::MAX,
+                    max_decoded_bytes: usize::MAX,
+                    expected_columns: Some(&columns),
+                },
+            )
+        };
+
+        let extra = bounded(&text_options(), "1\ta\n2\tb\tc\n").expect_err("extra field");
+        let text = extra.to_string();
+        assert!(text.contains("22P04"), "{text}");
+        assert!(text.contains("extra data after last expected column"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY t, line 2"), "{text}");
+
+        let missing = bounded(&csv_options(), "1,a\n2\n").expect_err("missing field");
+        let text = missing.to_string();
+        assert!(text.contains("22P04"), "{text}");
+        assert!(text.contains("missing data for column \"name\""), "{text}");
+        assert!(text.contains("CONTEXT:  COPY t, line 2"), "{text}");
+
+        // The header record is skipped without a width check, as before.
+        let mut options = csv_options();
+        options.header = true;
+        assert_eq!(
+            bounded(&options, "only-one\n1,a\n").expect("header skipped").len(),
+            1
         );
     }
 
