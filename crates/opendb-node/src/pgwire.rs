@@ -612,14 +612,23 @@ fn format_timestamp_micros(micros: i64) -> String {
 
 async fn write_error_response(stream: &mut TcpStream, message: &str) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
-    push_error_response_with_sqlstate(&mut buffer, "XX000", message, None)?;
+    push_error_response_with_sqlstate(&mut buffer, "XX000", message, None, None)?;
     stream.write_all(&buffer).await?;
     Ok(())
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
+    if let OpenDbError::DuplicateKey { detail, .. } = error {
+        return push_error_response_with_sqlstate(
+            buffer,
+            sqlstate(error),
+            &error.to_string(),
+            Some(detail),
+            None,
+        );
+    }
     let (code, message, hint) = error_code_message_hint(error);
-    push_error_response_with_sqlstate(buffer, code, &message, hint.as_deref())
+    push_error_response_with_sqlstate(buffer, code, &message, None, hint.as_deref())
 }
 
 /// Decode an error into its wire SQLSTATE, message, and optional HINT.
@@ -664,6 +673,7 @@ fn sqlstate(error: &OpenDbError) -> &'static str {
         OpenDbError::Sql(_) => "42601",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
+        OpenDbError::DuplicateKey { .. } => "23505",
         OpenDbError::Storage(_) => "XX000",
     }
 }
@@ -672,6 +682,7 @@ fn push_error_response_with_sqlstate(
     buffer: &mut Vec<u8>,
     sqlstate: &str,
     message: &str,
+    detail: Option<&str>,
     hint: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
@@ -684,6 +695,11 @@ fn push_error_response_with_sqlstate(
     payload.push(b'M');
     payload.extend_from_slice(message.as_bytes());
     payload.push(0);
+    if let Some(detail) = detail {
+        payload.push(b'D');
+        payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
     if let Some(hint) = hint {
         payload.push(b'H');
         payload.extend_from_slice(hint.as_bytes());
@@ -858,6 +874,28 @@ mod tests {
         assert_eq!(
             sqlstate(&OpenDbError::Sql("bad query".to_string())),
             "42601"
+        );
+    }
+
+    #[test]
+    fn composite_primary_key_violation_encodes_pgwire_sqlstate_message_and_detail() {
+        let mut engine = opendb_sql::executor::SqlEngine::default();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b TEXT, PRIMARY KEY (a, b))",
+            "INSERT INTO pairs VALUES (1, 'two')",
+        ] {
+            engine
+                .execute(opendb_sql::parser::parse(sql).unwrap())
+                .unwrap();
+        }
+        let insert = opendb_sql::parser::parse("INSERT INTO pairs VALUES (1, 'two')").unwrap();
+        let error = engine.execute(insert).unwrap_err();
+        let mut frame = Vec::new();
+        push_open_db_error_response(&mut frame, &error).unwrap();
+        assert_eq!(frame[0], b'E');
+        assert_eq!(
+            &frame[5..],
+            b"SERROR\0C23505\0Mduplicate key value violates unique constraint \"pairs_pkey\"\0DKey (a, b)=(1, two) already exists.\0\0"
         );
     }
 

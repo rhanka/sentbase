@@ -2,6 +2,8 @@
 pub enum OpenDbError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("duplicate key value violates unique constraint \"{constraint}\"")]
+    DuplicateKey { constraint: String, detail: String },
     #[error("not leader for root range: leader_id={leader_id:?}, leader_addr={leader_addr:?}")]
     NotLeader {
         leader_id: Option<u64>,
