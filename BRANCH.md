@@ -97,3 +97,14 @@ under `docs/` and `plan/` with a vitest test.
   in Lot 1; the earlier checkboxes landing together in `497038a` are
   noted here, and this fix carries its `BRANCH.md` updates in the same
   commit as the work they record.
+
+## Review round 2 (DeepSeek)
+- [x] P1 `docs/handover-2026-06-15.md`: the push log is now stated as
+  historical (`opendb` `main` before the 2026-06 purge, tip `912a841`
+  not published); readers are pointed by SHA only to `2668bb6` and
+  `c258467` with `git show --stat <sha>` (each SHA verified with
+  `git cat-file -e`), with no commit subject quoted.
+- [x] P2 `stripCode` in `tests/tools/markdown-links.test.ts`: CRLF is
+  normalised before splitting, fence opening indent is limited to
+  0-3 spaces, the blockquote-fence policy is stated in the comment,
+  and CRLF and four-space indented-code fixtures are added.

@@ -17,19 +17,26 @@ function markdownFiles(dir: string): string[] {
 }
 
 // Remove fenced code blocks and inline code spans so example links in code
-// are not checked. A fence may be indented (for example inside a list item),
-// and a closing fence must use the same marker and be at least as long as
-// the opening fence. Policy for an unclosed fence: only closed blocks are
-// removed, so the tail after a stray opening fence stays checked instead
-// of being silently skipped to the end of the file.
+// are not checked. Line endings are normalised (CRLF and lone CR become LF)
+// before splitting. A fence opening may be indented by 0-3 spaces (for
+// example inside a list item); 4 or more spaces is an indented code block,
+// not a fence opening, so it does not start a fenced block. A closing fence
+// must use the same marker and be at least as long as the opening fence.
+// Policy for an unclosed fence: only closed blocks are removed, so the
+// tail after a stray opening fence stays checked instead of being silently
+// skipped to the end of the file. Policy for blockquoted fences: a fence
+// prefixed by `> ` does not open a fenced block in this scanner, so links
+// inside a blockquoted fence example stay checked (and are reported when
+// broken) instead of being silently skipped.
 function stripCode(text: string): string {
+  const normalised = text.replace(/\r\n?/g, "\n");
   const kept: string[] = [];
   let fenceMarker: string | null = null;
   let fenceLength = 0;
   let buffered: string[] = [];
-  for (const line of text.split("\n")) {
+  for (const line of normalised.split("\n")) {
     if (fenceMarker === null) {
-      const opening = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
       const marker = opening?.[1];
       if (marker && !(marker.startsWith("`") && (opening?.[2] ?? "").includes("`"))) {
         fenceMarker = marker[0] ?? null;
@@ -140,6 +147,26 @@ describe("markdown link destinations only under docs/ and plan/ (not code-span c
       "",
     ].join("\n");
     expect(brokenLinksFor(content)).toEqual(["docs/index.md -> ./missing-outside.md"]);
+  });
+
+  it("strips a fenced block whose lines end with CRLF", () => {
+    const content =
+      "# Index\r\n\r\n```text\r\n[inside](./missing-inside.md)\r\n```\r\n\r\n[outside](./missing-outside.md)\r\n";
+    expect(brokenLinksFor(content)).toEqual(["docs/index.md -> ./missing-outside.md"]);
+  });
+
+  it("does not open a fence on a line indented by four spaces", () => {
+    const content = [
+      "# Index",
+      "",
+      "    ```text",
+      "[real](./missing-real.md)",
+      "```text",
+      "[inside](./missing-inside.md)",
+      "```",
+      "",
+    ].join("\n");
+    expect(brokenLinksFor(content)).toEqual(["docs/index.md -> ./missing-real.md"]);
   });
 
   it("reports a destination that resolves outside the repository root", () => {
