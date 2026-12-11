@@ -2,10 +2,10 @@ use crate::ast::{ConflictTarget, Predicate, QueryResult, Statement};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, TransactionId};
 use opendb_storage::commit_stream::{
     ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind, DefaultExpr, Mutation,
-    Value,
+    Value, parse_jsonb,
 };
 use opendb_storage::row_projection::{
-    ConflictArbiter, RowProjection, Table, compare_jsonb, jsonb_key, values_equal,
+    ConflictArbiter, RowProjection, Table, WriteKey, compare_jsonb, jsonb_key, values_equal,
 };
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
@@ -22,6 +22,11 @@ pub enum PreparedQuery {
     Read {
         result: QueryResult,
         route: RouteIntent,
+    },
+    SkippedInsert {
+        result: QueryResult,
+        route: RouteIntent,
+        keys: Vec<WriteKey>,
     },
     Write {
         record: CommitRecord,
@@ -43,6 +48,11 @@ pub struct SqlEngine {
 }
 
 impl SqlEngine {
+    pub fn write_keys_since(&self, previous: &Self, records: &[CommitRecord]) -> Vec<WriteKey> {
+        self.projection
+            .write_keys_since(&previous.projection, records)
+    }
+
     pub fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         if let Statement::InsertBatch(rows) = statement {
             let mut staged = self.clone();
@@ -80,7 +90,9 @@ impl SqlEngine {
             });
         }
         match self.prepare(statement)? {
-            PreparedQuery::Read { result, .. } => Ok(result),
+            PreparedQuery::Read { result, .. } | PreparedQuery::SkippedInsert { result, .. } => {
+                Ok(result)
+            }
             PreparedQuery::Write {
                 record,
                 tag,
@@ -166,9 +178,9 @@ impl SqlEngine {
                     .as_ref()
                     .map(|spec| project_returning(&columns, &column_values, spec))
                     .transpose()?;
-                if arbiters.as_ref().is_some_and(|names| {
-                    table_state.has_insert_conflict(&row_key, &column_values, names)
-                }) {
+                if let Some(arbiters) = arbiters.as_ref()
+                    && table_state.has_insert_conflict(&row_key, &column_values, arbiters)
+                {
                     let mut result = returning_result.unwrap_or_else(|| QueryResult::Command {
                         tag: "INSERT 0 0".to_owned(),
                     });
@@ -179,7 +191,27 @@ impl SqlEngine {
                         rows.clear();
                         *command_tag = Some("INSERT 0 0".to_owned());
                     }
-                    return Ok(PreparedQuery::Read { result, route });
+                    let mut keys = table_state.write_keys(&table, |column| {
+                        column_values
+                            .iter()
+                            .find(|value| value.column == column)
+                            .map(|value| &value.value)
+                    });
+                    keys.retain(|(_, name, _)| {
+                        arbiters.iter().any(|arbiter| match arbiter {
+                            ConflictArbiter::PrimaryKey => {
+                                *name == table_state.primary_key_name(&table)
+                            }
+                            ConflictArbiter::Unique(index) => {
+                                *name == table_state.constraints[*index].name
+                            }
+                        })
+                    });
+                    return Ok(PreparedQuery::SkippedInsert {
+                        result,
+                        route,
+                        keys,
+                    });
                 }
                 self.prepare_write_with_returning(
                     vec![Mutation::InsertRow {
@@ -1720,7 +1752,7 @@ fn value_to_json(value: &Value) -> Option<serde_json::Value> {
 /// untyped-literal operand of a jsonb concatenation). Invalid input is
 /// PostgreSQL SQLSTATE 22P02.
 fn text_to_json_value(text: &str) -> OpenDbResult<serde_json::Value> {
-    serde_json::from_str(text).map_err(|_| invalid_json_input_error())
+    parse_jsonb(text).map_err(|_| invalid_json_input_error())
 }
 
 fn format_timestamp_micros(micros: i64) -> String {
@@ -2357,7 +2389,7 @@ fn coerce_value(value: Value, target: &ColumnType) -> Value {
             Some(micros) => Value::Timestamp(micros),
             None => Value::Text(text),
         },
-        (Value::Text(text), ColumnType::Json) => match serde_json::from_str(&text) {
+        (Value::Text(text), ColumnType::Json) => match parse_jsonb(&text) {
             Ok(json) => Value::Json(json),
             Err(_) => Value::Text(text),
         },
@@ -3733,6 +3765,108 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(found, QueryResult::Rows { rows, .. } if rows.len() == 1));
+    }
+
+    #[test]
+    fn composite_jsonb_primary_key_preserves_fractional_precision_on_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE docs (id INT, data JSONB, PRIMARY KEY (id, data))",
+            "INSERT INTO docs VALUES (1, '{\"n\":[9007199254740992.0]}'::jsonb)",
+            "INSERT INTO docs VALUES (1, '{\"n\":[9007199254740993.0]}')",
+        ] {
+            exec(&mut engine, sql).unwrap();
+        }
+        let wal = serde_json::to_vec(engine.commits()).unwrap();
+        let mut replayed = SqlEngine::from_commits(serde_json::from_slice(&wal).unwrap()).unwrap();
+        let rows = exec(&mut replayed, "SELECT data FROM docs ORDER BY data").unwrap();
+        assert!(matches!(rows, QueryResult::Rows { rows, .. }
+            if rows.iter().map(|row| match &row[0] {
+                Value::Json(value) => value.to_string(),
+                other => panic!("expected JSONB, got {other:?}"),
+            }).collect::<Vec<_>>()
+                == [r#"{"n":[9007199254740992.0]}"#, r#"{"n":[9007199254740993.0]}"#]));
+        assert!(matches!(
+            exec(
+                &mut replayed,
+                "INSERT INTO docs VALUES (1, '{\"n\":[90071992547409930e-1]}')"
+            ),
+            Err(OpenDbError::DuplicateKey { .. }),
+        ));
+    }
+
+    #[test]
+    fn jsonb_keeps_object_keys_that_match_serde_number_tokens() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE docs (id JSONB PRIMARY KEY)",
+            r#"INSERT INTO docs VALUES ('{"$serde_json::private::Number":"1.0"}'::jsonb)"#,
+            "INSERT INTO docs VALUES ('1.0'::jsonb)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let wal = serde_json::to_vec(engine.commits()).unwrap();
+        let mut replayed = SqlEngine::from_commits(serde_json::from_slice(&wal).unwrap()).unwrap();
+        let select = parse(
+            r#"SELECT * FROM docs WHERE id = '{"$serde_json::private::Number":"1.0"}'::jsonb"#,
+        )
+        .unwrap();
+        assert!(matches!(replayed.execute(select).unwrap(),
+            QueryResult::Rows { rows, .. } if matches!(rows.as_slice(), [row]
+                if matches!(&row[0], Value::Json(value) if value.is_object()))));
+    }
+
+    #[test]
+    fn explicit_primary_key_names_share_the_relation_namespace() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(
+            &mut engine,
+            "CREATE TABLE first (a INT, b INT, CONSTRAINT shared_key PRIMARY KEY (a,b))",
+        )
+        .unwrap();
+        let mut replayed = SqlEngine::from_commits(engine.commits().to_vec()).unwrap();
+        let create = "CREATE TABLE second (a INT, b INT, CONSTRAINT shared_key PRIMARY KEY (a,b))";
+        assert!(
+            matches!(exec(&mut replayed, create), Err(OpenDbError::Sql(message))
+            if message == "42P07: relation \"shared_key\" already exists")
+        );
+        exec(&mut replayed, "DROP TABLE first").unwrap();
+        exec(&mut replayed, create).unwrap();
+    }
+
+    #[test]
+    fn composite_parent_rekey_cascades_atomically_and_survives_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE parent (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE child (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE guard_child (id INT PRIMARY KEY, a INT, b INT)",
+            "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (a,b) REFERENCES parent (a,b) ON UPDATE CASCADE",
+            "ALTER TABLE guard_child ADD CONSTRAINT guard_fk FOREIGN KEY (a,b) REFERENCES child (a,b) ON UPDATE RESTRICT",
+            "INSERT INTO parent VALUES (1, 2)",
+            "INSERT INTO child VALUES (1, 2)",
+            "INSERT INTO guard_child VALUES (1, 1, 2)",
+        ] {
+            exec(&mut engine, sql).unwrap();
+        }
+        let update = "UPDATE parent SET a = 3, b = 4 WHERE a = 1 AND b = 2";
+        assert!(
+            matches!(exec(&mut engine, update), Err(OpenDbError::InvalidInput(message)) if message.contains("guard_fk"))
+        );
+        assert!(
+            matches!(exec(&mut engine, "SELECT * FROM parent").unwrap(), QueryResult::Rows { rows, .. }
+            if rows == [vec![Value::Int64(1), Value::Int64(2)]])
+        );
+        exec(&mut engine, "DELETE FROM guard_child WHERE id = 1").unwrap();
+        exec(&mut engine, update).unwrap();
+        let mut replayed = SqlEngine::from_commits(engine.commits().to_vec()).unwrap();
+        assert!(
+            matches!(exec(&mut replayed, "SELECT * FROM child WHERE a = 3 AND b = 4").unwrap(),
+            QueryResult::Rows { rows, .. } if rows == [vec![Value::Int64(3), Value::Int64(4)]])
+        );
     }
 
     #[test]
