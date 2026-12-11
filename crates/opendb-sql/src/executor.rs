@@ -1,4 +1,5 @@
 use crate::ast::{Predicate, QueryResult, Statement};
+use crate::copy::{append_context, bad_copy_data, copy_context, copy_error};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, TransactionId};
 use opendb_storage::commit_stream::{
     ColumnDefinition, ColumnType, ColumnValue, CommitRecord, DefaultExpr, Mutation, Value,
@@ -149,7 +150,14 @@ impl SqlEngine {
                 columns,
                 options,
                 data,
-            } => self.prepare_copy_from_stdin(&table, columns.as_deref(), &options, &data),
+                binding,
+            } => self.prepare_copy_from_stdin(
+                &table,
+                columns.as_deref(),
+                &options,
+                &data,
+                binding.as_ref(),
+            ),
             Statement::SelectAll {
                 table,
                 predicate,
@@ -568,10 +576,32 @@ impl SqlEngine {
     /// payload exists, so an unknown table or column is refused up front
     /// instead of failing mid-stream.
     pub fn copy_target_columns(&self, statement: &Statement) -> OpenDbResult<Vec<String>> {
+        self.copy_target_layout(statement)
+            .map(|layout| layout.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// Like `copy_target_columns`, with each column's type: the layout the wire
+    /// layer announces and pins until `CopyDone`.
+    pub fn copy_target_layout(
+        &self,
+        statement: &Statement,
+    ) -> OpenDbResult<Vec<(String, ColumnType)>> {
         match statement {
-            Statement::CopyFromStdin { table, columns, .. } => self
-                .copy_layout(table, columns.as_deref())
-                .map(|(_, names)| names),
+            Statement::CopyFromStdin { table, columns, .. } => {
+                let (table_state, names) = self.copy_layout(table, columns.as_deref())?;
+                Ok(names
+                    .into_iter()
+                    .map(|name| {
+                        let data_type = table_state
+                            .columns
+                            .iter()
+                            .find(|column| column.name == name)
+                            .map(|column| column.data_type.clone())
+                            .expect("copy_layout validated every target column");
+                        (name, data_type)
+                    })
+                    .collect())
+            }
             other => Err(OpenDbError::InvalidInput(format!(
                 "not a COPY ... FROM STDIN statement: {other:?}"
             ))),
@@ -579,7 +609,9 @@ impl SqlEngine {
     }
 
     /// Target table plus the names of the columns the COPY fills, validated
-    /// against the schema so `prepare_copy_from_stdin` can index into it.
+    /// against the schema so `prepare_copy_from_stdin` can index into it. A
+    /// column listed twice is refused here, independently of the row count, so
+    /// an empty COPY fails exactly like a populated one.
     fn copy_layout(
         &self,
         table: &str,
@@ -591,7 +623,7 @@ impl SqlEngine {
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         let names = match columns {
             Some(names) => {
-                for name in names {
+                for (position, name) in names.iter().enumerate() {
                     if !table_state
                         .columns
                         .iter()
@@ -599,6 +631,11 @@ impl SqlEngine {
                     {
                         return Err(OpenDbError::Sql(format!(
                             "unknown column {name} on table {table}"
+                        )));
+                    }
+                    if names[..position].contains(name) {
+                        return Err(OpenDbError::Sql(format!(
+                            "42701: column \"{name}\" specified more than once"
                         )));
                     }
                 }
@@ -620,9 +657,35 @@ impl SqlEngine {
         columns: Option<&[String]>,
         options: &crate::ast::CopyOptions,
         data: &str,
+        binding: Option<&crate::ast::CopyBinding>,
     ) -> OpenDbResult<PreparedQuery> {
         let (table_state, target_columns) = self.copy_layout(table, columns)?;
-        let records = crate::copy::parse_records(options, data)?;
+        let max_rows = match binding {
+            Some(binding) => {
+                let current: Vec<(String, ColumnType)> = target_columns
+                    .iter()
+                    .filter_map(|name| {
+                        table_state
+                            .columns
+                            .iter()
+                            .find(|column| &column.name == name)
+                            .map(|column| (name.clone(), column.data_type.clone()))
+                    })
+                    .collect();
+                if current != binding.columns {
+                    return Err(copy_error(
+                        "55000",
+                        format!(
+                            "COPY target table {table} changed while the copy was in progress; \
+                             the announced columns no longer match"
+                        ),
+                    ));
+                }
+                binding.max_rows
+            }
+            None => DEFAULT_COPY_MAX_ROWS,
+        };
+        let records = crate::copy::parse_records(options, data, table, max_rows)?;
         let tag = format!("COPY {}", records.len());
         if records.is_empty() {
             // An empty copy writes nothing, so it must not spend a commit
@@ -637,31 +700,41 @@ impl SqlEngine {
         let now_microseconds = wall_clock_microseconds();
         let mut mutations = Vec::with_capacity(records.len());
         let mut route: Option<RouteIntent> = None;
-        for (index, record) in records.iter().enumerate() {
-            let row_number = index + 1;
-            if record.len() != target_columns.len() {
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for record in &records {
+            let line = record.line;
+            let row_context = copy_context(table, line);
+            if record.fields.len() != target_columns.len() {
                 return Err(copy_field_count_error(
                     &target_columns,
-                    record.len(),
-                    row_number,
+                    record.fields.len(),
+                    &row_context,
                 ));
             }
-            let mut values = Vec::with_capacity(record.len());
-            for (name, field) in target_columns.iter().zip(record) {
+            let mut values = Vec::with_capacity(record.fields.len());
+            for (name, field) in target_columns.iter().zip(&record.fields) {
                 let column = schema
                     .iter()
                     .find(|column| &column.name == name)
                     .expect("copy_layout validated every target column");
-                values.push(copy_field_value(field.as_deref(), column, row_number)?);
+                values.push(
+                    copy_field_value(field.as_deref(), column)
+                        .map_err(|error| error.into_error(&row_context, field.as_deref()))?,
+                );
             }
-            let column_values = materialize_insert_values(
-                table,
-                &schema,
-                &named_columns,
-                values,
-                now_microseconds,
-            )?;
-            let row_key = row_key_for_insert(table, table_state, &column_values)?;
+            let column_values =
+                materialize_insert_values(table, &schema, &named_columns, values, now_microseconds)
+                    .map_err(|error| append_context(error, &row_context))?;
+            let row_key = row_key_for_insert(table, table_state, &column_values)
+                .map_err(|error| append_context(error, &row_context))?;
+            if table_state.rows.contains_key(&row_key) || !seen_keys.insert(row_key.clone()) {
+                return Err(duplicate_key_error(
+                    table,
+                    table_state,
+                    &row_key,
+                    &row_context,
+                ));
+            }
             if route.is_none() {
                 route = Some(RouteIntent::Key {
                     table: table.to_owned(),
@@ -2588,66 +2661,147 @@ fn row_key_for_insert(
     Ok(value_to_key(primary_key_value))
 }
 
+/// Row bound applied to a COPY executed without a wire-layer binding (the
+/// wire layer passes its configurable `OPENDB_COPY_MAX_ROWS`).
+pub const DEFAULT_COPY_MAX_ROWS: usize = 1_000_000;
+
 /// Reports a record whose field count does not match the target columns, using
 /// PostgreSQL's wording for the two directions.
 fn copy_field_count_error(
     target_columns: &[String],
     field_count: usize,
-    row_number: usize,
+    row_context: &str,
 ) -> OpenDbError {
     let message = match target_columns.get(field_count) {
         Some(name) => format!("missing data for column \"{name}\""),
         None => "extra data after last expected column".to_owned(),
     };
-    crate::copy::bad_copy_data(format!("{message} in COPY row {row_number}"))
+    bad_copy_data(format!("{message}\nCONTEXT:  {row_context}"))
+}
+
+/// PostgreSQL `23505` for a primary key that already exists, or repeats inside
+/// the payload.
+fn duplicate_key_error(
+    table: &str,
+    table_state: &opendb_storage::row_projection::Table,
+    key: &str,
+    row_context: &str,
+) -> OpenDbError {
+    let column = table_state
+        .primary_key_column()
+        .map_or("id", |column| column.name.as_str());
+    copy_error(
+        "23505",
+        format!(
+            "duplicate key value violates unique constraint \"{table}_pkey\"\n\
+             DETAIL:  Key ({column})=({key}) already exists.\n\
+             CONTEXT:  {row_context}"
+        ),
+    )
+}
+
+/// A COPY field PostgreSQL would reject, with the SQLSTATE it uses.
+struct CopyFieldError {
+    code: &'static str,
+    message: String,
+    column: String,
+}
+
+impl CopyFieldError {
+    /// `CONTEXT:  COPY t, line 2, column id: "abc"`, the value truncated to 20
+    /// characters the way PostgreSQL prints it.
+    fn into_error(self, row_context: &str, raw: Option<&str>) -> OpenDbError {
+        let shown = match raw {
+            None => "null input".to_owned(),
+            Some(text) if text.chars().count() > 20 => {
+                format!("\"{}...\"", text.chars().take(20).collect::<String>())
+            }
+            Some(text) => format!("\"{text}\""),
+        };
+        copy_error(
+            self.code,
+            format!(
+                "{}\nCONTEXT:  {row_context}, column {}: {shown}",
+                self.message, self.column
+            ),
+        )
+    }
 }
 
 /// Types one COPY field against its target column. COPY carries text only, so
-/// every non-NULL value is parsed here; a malformed field is a 22P04
-/// bad-copy-data error naming the column and the row.
-fn copy_field_value(
-    raw: Option<&str>,
-    column: &ColumnDefinition,
-    row_number: usize,
-) -> OpenDbResult<Value> {
+/// every non-NULL value is parsed here with PostgreSQL's input rules:
+/// surrounding whitespace is ignored by the numeric and boolean types, integer
+/// overflow is `22003`, a malformed value `22P02` and a malformed timestamp
+/// `22007`.
+fn copy_field_value(raw: Option<&str>, column: &ColumnDefinition) -> Result<Value, CopyFieldError> {
     let Some(text) = raw else {
         return Ok(Value::Null);
     };
-    let invalid = |data_type: &str| {
-        crate::copy::bad_copy_data(format!(
-            "invalid input syntax for type {data_type}: \"{text}\" in column \"{}\" at COPY row {row_number}",
-            column.name
-        ))
+    let fail = |code: &'static str, message: String| CopyFieldError {
+        code,
+        message,
+        column: column.name.clone(),
     };
+    let invalid = |data_type: &str| {
+        fail(
+            "22P02",
+            format!("invalid input syntax for type {data_type}: \"{text}\""),
+        )
+    };
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
     match column.data_type {
         ColumnType::Text => Ok(Value::Text(text.to_owned())),
-        ColumnType::Int64 => text
-            .parse::<i64>()
-            .map(Value::Int64)
-            .map_err(|_| invalid("bigint")),
-        ColumnType::Float64 => text
+        ColumnType::Int64 => trimmed.parse::<i64>().map(Value::Int64).map_err(|error| {
+            use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+            if matches!(error.kind(), PosOverflow | NegOverflow) {
+                fail(
+                    "22003",
+                    format!("value \"{trimmed}\" is out of range for type bigint"),
+                )
+            } else {
+                invalid("bigint")
+            }
+        }),
+        ColumnType::Float64 => trimmed
             .parse::<f64>()
             .map(Value::Float64)
             .map_err(|_| invalid("double precision")),
-        ColumnType::Bool => parse_copy_boolean(text)
+        ColumnType::Bool => parse_copy_boolean(trimmed)
             .map(Value::Bool)
             .ok_or_else(|| invalid("boolean")),
         ColumnType::Timestamp => parse_text_to_timestamp(text)
             .map(Value::Timestamp)
-            .ok_or_else(|| invalid("timestamp")),
+            .ok_or_else(|| {
+                fail(
+                    "22007",
+                    format!("invalid input syntax for type timestamp: \"{text}\""),
+                )
+            }),
         ColumnType::Json => serde_json::from_str::<serde_json::Value>(text)
             .map(Value::Json)
-            .map_err(|_| invalid("jsonb")),
+            .map_err(|_| invalid("json")),
     }
 }
 
-/// PostgreSQL boolean input syntax, as accepted by `COPY ... FROM STDIN`
-/// (`COPY` does not go through the SQL literal parser).
+/// PostgreSQL boolean input syntax (`boolin`): case-insensitive, and any unique
+/// prefix of `true`, `false`, `yes`, `no` is accepted, plus `on`, `off` (from
+/// `of`), `1` and `0`. The caller strips surrounding whitespace.
 fn parse_copy_boolean(text: &str) -> Option<bool> {
-    match text.to_ascii_lowercase().as_str() {
-        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
-        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
-        _ => None,
+    let lower = text.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if "true".starts_with(&lower) || "yes".starts_with(&lower) || lower == "on" || lower == "1" {
+        Some(true)
+    } else if "false".starts_with(&lower)
+        || "no".starts_with(&lower)
+        || lower == "of"
+        || lower == "off"
+        || lower == "0"
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -4876,7 +5030,8 @@ mod tests {
                 .expect("parse")
                 .with_copy_data("1\tAda\n1\tDuplicate\n".to_owned()),
         );
-        assert!(duplicate.is_err(), "a duplicate primary key fails the copy");
+        let duplicate = duplicate.expect_err("a duplicate primary key fails the copy");
+        assert!(duplicate.to_string().contains("23505"), "{duplicate}");
 
         let bad_field = engine.execute(
             parse("COPY accounts FROM STDIN")
@@ -4885,8 +5040,8 @@ mod tests {
         );
         let error = bad_field.expect_err("a mistyped field fails the copy");
         assert!(
-            error.to_string().contains("22P04"),
-            "a bad field is reported as bad copy data: {error}"
+            error.to_string().contains("22P02"),
+            "a malformed integer is invalid_text_representation: {error}"
         );
 
         assert!(
@@ -4923,5 +5078,238 @@ mod tests {
                 .is_err(),
             "an unknown column is refused before any data arrives"
         );
+    }
+
+    fn copy_into(engine: &mut SqlEngine, sql: &str, data: &str) -> OpenDbResult<QueryResult> {
+        engine.execute(parse(sql).expect("parse").with_copy_data(data.to_owned()))
+    }
+
+    /// Review P1: PostgreSQL SQLSTATEs, not the 22P04 catch-all, and a CONTEXT
+    /// line naming the physical input line and the column.
+    #[test]
+    fn copy_reports_postgresql_sqlstates_with_line_and_column_context() {
+        let mut engine = engine_with_accounts();
+
+        let bad_int = copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tAda\nabc\tx\n")
+            .expect_err("malformed integer");
+        let text = bad_int.to_string();
+        assert!(text.contains("22P02"), "{text}");
+        assert!(text.contains("invalid input syntax for type bigint: \"abc\""));
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2, column id: \"abc\""));
+
+        let overflow = copy_into(
+            &mut engine,
+            "COPY accounts FROM STDIN",
+            "99999999999999999999\tx\n",
+        )
+        .expect_err("overflow");
+        assert!(overflow.to_string().contains("22003"), "{overflow}");
+
+        let null_key = copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tAda\n\\N\tx\n")
+            .expect_err("null primary key");
+        assert!(
+            null_key
+                .to_string()
+                .contains("CONTEXT:  COPY accounts, line 2"),
+            "constraint failures carry the line: {null_key}"
+        );
+
+        let missing =
+            copy_into(&mut engine, "COPY accounts FROM STDIN", "1\n").expect_err("missing column");
+        assert!(
+            missing
+                .to_string()
+                .contains("missing data for column \"name\"")
+        );
+        assert!(missing.to_string().contains("COPY accounts, line 1"));
+    }
+
+    #[test]
+    fn copy_line_numbers_count_the_header_and_multi_line_records() {
+        let mut engine = engine_with_accounts();
+
+        let error = copy_into(
+            &mut engine,
+            "COPY accounts FROM STDIN WITH (FORMAT csv, HEADER)",
+            "id,name\n1,\"two\nlines\"\nbad,x\n",
+        )
+        .expect_err("bad id on line 4");
+
+        assert!(
+            error
+                .to_string()
+                .contains("COPY accounts, line 4, column id"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn copy_truncates_long_values_in_the_context_like_postgresql() {
+        let mut engine = engine_with_accounts();
+        let long = "9".repeat(10) + "x" + &"y".repeat(30);
+
+        let error = copy_into(
+            &mut engine,
+            "COPY accounts FROM STDIN",
+            &format!("{long}\tn\n"),
+        )
+        .expect_err("malformed");
+
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("column id: \"{}...\"", &long[..20])),
+            "{error}"
+        );
+    }
+
+    /// Review P1: duplicate keys are `23505`, whether the key is already stored
+    /// or repeats inside the payload.
+    #[test]
+    fn copy_reports_duplicate_keys_as_unique_violations() {
+        let mut engine = engine_with_accounts();
+        copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tAda\n").expect("seed");
+
+        let stored = copy_into(&mut engine, "COPY accounts FROM STDIN", "2\tx\n1\ty\n")
+            .expect_err("stored key");
+        let text = stored.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(text.contains("duplicate key value violates unique constraint \"accounts_pkey\""));
+        assert!(text.contains("DETAIL:  Key (id)=(1) already exists."));
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2"));
+
+        let repeated = copy_into(&mut engine, "COPY accounts FROM STDIN", "5\ta\n5\tb\n")
+            .expect_err("repeated key");
+        assert!(repeated.to_string().contains("23505"), "{repeated}");
+        assert_eq!(
+            select_rows(&mut engine, "SELECT * FROM accounts").len(),
+            1,
+            "a failed copy applies nothing"
+        );
+    }
+
+    /// Review P1: the column list is validated whatever the payload holds.
+    #[test]
+    fn copy_refuses_a_repeated_column_even_for_an_empty_payload() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts (id, id) FROM STDIN").expect("parse");
+
+        let announced = engine
+            .copy_target_columns(&statement)
+            .expect_err("announce time");
+        assert!(announced.to_string().contains("42701"), "{announced}");
+
+        let executed = engine
+            .execute(statement.with_copy_data(String::new()))
+            .expect_err("empty payload");
+        assert!(executed.to_string().contains("42701"), "{executed}");
+    }
+
+    /// Review P2: PostgreSQL boolean input accepts unique prefixes and ignores
+    /// surrounding whitespace.
+    #[test]
+    fn copy_accepts_postgresql_boolean_spellings() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE flags (id INT PRIMARY KEY, on_off BOOL)").expect("parse"))
+            .expect("create");
+        let spellings = [
+            ("tr", true),
+            (" TRUE ", true),
+            ("y", true),
+            ("ye", true),
+            ("on", true),
+            ("1", true),
+            ("f", false),
+            ("fal", false),
+            ("n", false),
+            ("no", false),
+            ("of", false),
+            ("OFF", false),
+            ("0", false),
+        ];
+        let payload: String = spellings
+            .iter()
+            .enumerate()
+            .map(|(index, (text, _))| format!("{index}\t{text}\n"))
+            .collect();
+
+        copy_into(&mut engine, "COPY flags FROM STDIN", &payload).expect("copy");
+
+        let rows = select_rows(&mut engine, "SELECT * FROM flags");
+        assert_eq!(rows.len(), spellings.len());
+        for row in &rows {
+            let Value::Int64(index) = row[0] else {
+                panic!("integer key");
+            };
+            let (text, expected) = spellings[usize::try_from(index).expect("index")];
+            assert_eq!(row[1], Value::Bool(expected), "spelling {text:?}");
+        }
+        for invalid in ["o", "x", "", "truee", "tx"] {
+            let error = copy_into(
+                &mut engine,
+                "COPY flags FROM STDIN",
+                &format!("100\t{invalid}\n"),
+            )
+            .expect_err(invalid);
+            assert!(error.to_string().contains("22P02"), "{invalid}: {error}");
+        }
+    }
+
+    /// Review P1: the layout announced at CopyInResponse is pinned, so a schema
+    /// change before CopyDone fails the copy instead of reinterpreting the data.
+    #[test]
+    fn copy_refuses_a_table_that_changed_after_the_announcement() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let pinned = crate::ast::CopyBinding {
+            columns: layout,
+            max_rows: 10,
+        };
+        engine
+            .execute(parse("ALTER TABLE accounts ADD COLUMN extra TEXT").expect("parse"))
+            .expect("alter");
+
+        let error = engine
+            .execute(
+                statement
+                    .with_copy_binding(pinned)
+                    .with_copy_data("1\tAda\n".to_owned()),
+            )
+            .expect_err("layout changed");
+
+        assert!(error.to_string().contains("55000"), "{error}");
+        assert!(select_rows(&mut engine, "SELECT * FROM accounts").is_empty());
+    }
+
+    /// Review P0: the row bound travels with the binding and fails with 54000.
+    #[test]
+    fn copy_enforces_the_row_bound_of_its_binding() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let bound = |max_rows| crate::ast::CopyBinding {
+            columns: layout.clone(),
+            max_rows,
+        };
+
+        let error = engine
+            .execute(
+                statement
+                    .clone()
+                    .with_copy_binding(bound(2))
+                    .with_copy_data("1\ta\n2\tb\n3\tc\n".to_owned()),
+            )
+            .expect_err("three rows over a bound of two");
+        assert!(error.to_string().contains("54000"), "{error}");
+
+        engine
+            .execute(
+                statement
+                    .with_copy_binding(bound(2))
+                    .with_copy_data("1\ta\n2\tb\n".to_owned()),
+            )
+            .expect("at the bound");
     }
 }

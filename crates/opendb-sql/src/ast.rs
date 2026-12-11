@@ -210,7 +210,20 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         options: CopyOptions,
         data: String,
+        /// Layout and limits pinned by the wire layer at `CopyInResponse`; `None`
+        /// for a statement executed outside the copy sub-protocol.
+        binding: Option<CopyBinding>,
     },
+}
+
+/// What the wire layer announced in `CopyInResponse` and promised the client:
+/// the target columns (name and type, in field order) and the row bound. The
+/// engine refuses the payload when the table no longer has this layout at
+/// `CopyDone`, so a concurrent schema change cannot reinterpret the data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyBinding {
+    pub columns: Vec<(String, ColumnType)>,
+    pub max_rows: usize,
 }
 
 /// Phase A.11: wire-visible `COPY` data format. Binary is rejected at parse
@@ -433,12 +446,35 @@ impl Statement {
                 table,
                 columns,
                 options,
+                binding,
+                data: _,
+            } => Self::CopyFromStdin {
+                table,
+                columns,
+                options,
+                data,
+                binding,
+            },
+            other => other,
+        }
+    }
+
+    /// Pins the layout and row bound announced to the client to a `COPY ...
+    /// FROM STDIN` statement. Any other statement is returned unchanged.
+    pub fn with_copy_binding(self, pinned: CopyBinding) -> Self {
+        match self {
+            Self::CopyFromStdin {
+                table,
+                columns,
+                options,
+                data,
                 ..
             } => Self::CopyFromStdin {
                 table,
                 columns,
                 options,
                 data,
+                binding: Some(pinned),
             },
             other => other,
         }

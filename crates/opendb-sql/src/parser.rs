@@ -286,6 +286,7 @@ fn parse_copy(input: &str) -> OpenDbResult<Statement> {
         columns,
         options,
         data: String::new(),
+        binding: None,
     })
 }
 
@@ -4122,6 +4123,7 @@ mod tests {
                 columns,
                 options,
                 data,
+                binding: _,
             } => {
                 assert!(data.is_empty(), "the parser leaves the payload empty");
                 (table, columns, options)
@@ -4202,7 +4204,9 @@ mod tests {
         ] {
             let error = parse(sql).expect_err(sql);
             assert!(
-                error.to_string().contains("conflicting or redundant options"),
+                error
+                    .to_string()
+                    .contains("conflicting or redundant options"),
                 "{sql}: {error}"
             );
         }
@@ -4213,7 +4217,8 @@ mod tests {
         // An empty NULL marker is legal in both formats, whatever the option order
         // (PostgreSQL accepts `NULL ''` in text format).
         assert!(parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT csv)").is_ok());
-        let text = parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT text)").expect("empty text NULL");
+        let text =
+            parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT text)").expect("empty text NULL");
         let Statement::CopyFromStdin { options, .. } = text else {
             panic!("expected COPY");
         };
