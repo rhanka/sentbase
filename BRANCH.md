@@ -96,7 +96,7 @@ Every item below has a regression test; PostgreSQL behaviour is matched where th
 Every item below has a regression test; PostgreSQL behaviour is matched where the review cites it.
 - [x] **P1 — Encoding**: invalid UTF-8 produced by escape decoding is `22021` (not `22P04`); embedded NUL in a decoded field is rejected (`22021`) instead of stored as text.
 - [x] **P1 — Memory bound**: the expected column count is enforced during decoding, and decoded memory is bounded in bytes (content plus per-field overhead) with `54000`, not only by rows.
-- [ ] **P1 — Target identity**: `CopyBinding` pins a stable table generation (OID-equivalent); a DROP/CREATE with identical columns before `CopyDone` fails `55000` instead of redirecting into the replacement.
+- [x] **P1 — Target identity**: `CopyBinding` pins a stable table generation (OID-equivalent); a DROP/CREATE with identical columns before `CopyDone` fails `55000` instead of redirecting into the replacement.
 - [ ] **P1 — Constraint diagnostics**: NOT NULL violations are `23502`; secondary UNIQUE/FK failures are `23505`/`23503` with COPY line context.
 - [ ] **P1 — Malformed CopyDone**: a `CopyDone` with a body is refused (`08P01`) instead of committing the import.
 - [ ] **P2 — pgwire**: invalid-UTF-8 diagnostics count CR-only record terminators.
