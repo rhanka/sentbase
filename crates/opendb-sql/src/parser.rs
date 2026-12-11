@@ -346,13 +346,18 @@ fn parse_copy_options(text: &str) -> OpenDbResult<CopyOptions> {
             "trailing input after COPY options".to_owned(),
         ));
     }
+    let mut seen: Vec<String> = Vec::new();
     for option in split_top_level_commas(inner)? {
-        apply_copy_option(&mut options, option)?;
+        apply_copy_option(&mut options, option, &mut seen)?;
     }
     validate_copy_options(options)
 }
 
-fn apply_copy_option(options: &mut CopyOptions, raw: &str) -> OpenDbResult<()> {
+fn apply_copy_option(
+    options: &mut CopyOptions,
+    raw: &str,
+    seen: &mut Vec<String>,
+) -> OpenDbResult<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(OpenDbError::Sql("empty COPY option".to_owned()));
@@ -372,7 +377,15 @@ fn apply_copy_option(options: &mut CopyOptions, raw: &str) -> OpenDbResult<()> {
         }
         Some(literal)
     };
-    match key.to_ascii_uppercase().as_str() {
+    // PostgreSQL refuses an option given twice instead of letting the last win.
+    let key_upper = key.to_ascii_uppercase();
+    if seen.contains(&key_upper) {
+        return Err(OpenDbError::Sql(format!(
+            "conflicting or redundant options: {key_upper} specified more than once"
+        )));
+    }
+    seen.push(key_upper.clone());
+    match key_upper.as_str() {
         "FORMAT" => {
             let format =
                 value.ok_or_else(|| OpenDbError::Sql("COPY FORMAT requires a value".to_owned()))?;
@@ -437,11 +450,6 @@ fn validate_copy_options(options: CopyOptions) -> OpenDbResult<CopyOptions> {
     if options.format == CopyFormat::Csv && options.delimiter() == options.quote() {
         return Err(OpenDbError::InvalidInput(
             "COPY delimiter and quote must be different".to_owned(),
-        ));
-    }
-    if options.format == CopyFormat::Text && options.null_marker().is_empty() {
-        return Err(OpenDbError::InvalidInput(
-            "COPY NULL representation cannot be empty".to_owned(),
         ));
     }
     Ok(options)
@@ -4179,17 +4187,37 @@ mod tests {
             "COPY accounts FROM STDIN WITH (FREEZE true)",
             "COPY accounts FROM STDIN WITH (DELIMITER 'ab')",
             "COPY accounts FROM STDIN WITH (FORMAT csv, QUOTE ',')",
-            "COPY accounts FROM STDIN WITH (NULL '')",
         ] {
             assert!(parse(sql).is_err(), "{sql} must be refused");
         }
     }
 
     #[test]
+    fn copy_rejects_an_option_given_twice() {
+        for sql in [
+            "COPY accounts FROM STDIN WITH (FORMAT csv, FORMAT text)",
+            "COPY accounts FROM STDIN WITH (DELIMITER '|', delimiter ';')",
+            "COPY accounts FROM STDIN WITH (NULL 'a', NULL 'b')",
+            "COPY accounts FROM STDIN WITH (FORMAT csv, HEADER, HEADER false)",
+        ] {
+            let error = parse(sql).expect_err(sql);
+            assert!(
+                error.to_string().contains("conflicting or redundant options"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn copy_validates_option_values_against_the_final_format() {
-        // An empty NULL marker is only legal in CSV, whatever the option order.
+        // An empty NULL marker is legal in both formats, whatever the option order
+        // (PostgreSQL accepts `NULL ''` in text format).
         assert!(parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT csv)").is_ok());
-        assert!(parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT text)").is_err());
+        let text = parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT text)").expect("empty text NULL");
+        let Statement::CopyFromStdin { options, .. } = text else {
+            panic!("expected COPY");
+        };
+        assert_eq!(options.null_marker(), "");
 
         assert!(
             parse("COPY accounts FROM STDIN WITH (DELIMITER 'é')").is_err(),
