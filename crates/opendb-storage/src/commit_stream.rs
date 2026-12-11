@@ -2,6 +2,7 @@ use crate::archive_manifest::{ArchiveObjectPointer, RecoveryArtifactPointer};
 use crate::range_catalog::RangeDescriptor;
 use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9,9 +10,15 @@ pub enum Value {
     Int64(i64),
     Text(String),
     Bool(bool),
-    Float64(#[serde(serialize_with = "serialize_finite_float")] f64),
+    Float64(
+        #[serde(
+            serialize_with = "serialize_finite_float",
+            deserialize_with = "deserialize_finite_float"
+        )]
+        f64,
+    ),
     Timestamp(i64),
-    Json(serde_json::Value),
+    Json(#[serde(deserialize_with = "deserialize_jsonb")] serde_json::Value),
     Null,
 }
 
@@ -25,6 +32,53 @@ fn serialize_finite_float<S: serde::Serializer>(
         ));
     }
     serializer.serialize_f64(*value)
+}
+
+fn deserialize_finite_float<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    // Parse the persisted decimal directly, keeping the original binary float
+    // without changing float parsing for unrelated workspace readers.
+    Box::<RawValue>::deserialize(deserializer)?
+        .get()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| serde::de::Error::custom("expected a finite Float64"))
+}
+
+fn deserialize_jsonb<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Value, D::Error> {
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    parse_jsonb(raw.get()).map_err(serde::de::Error::custom)
+}
+
+pub fn parse_jsonb(text: &str) -> serde_json::Result<serde_json::Value> {
+    parse_jsonb_value(text.trim_start_matches([' ', '\t', '\n', '\r']), 0)
+}
+
+fn parse_jsonb_value(text: &str, depth: usize) -> serde_json::Result<serde_json::Value> {
+    use serde_json::Value as Json;
+
+    if depth >= 128 {
+        return Err(serde::de::Error::custom("JSONB nesting exceeds 128 levels"));
+    }
+    // Deserialize containers as typed maps and sequences. A real object key
+    // may have the same spelling as serde_json's internal number token.
+    match text.as_bytes().first() {
+        Some(b'{') => serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(text)?
+            .into_iter()
+            .map(|(key, value)| Ok((key, parse_jsonb_value(value.get(), depth + 1)?)))
+            .collect::<serde_json::Result<_>>()
+            .map(Json::Object),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text)?
+            .into_iter()
+            .map(|value| parse_jsonb_value(value.get(), depth + 1))
+            .collect::<serde_json::Result<_>>()
+            .map(Json::Array),
+        _ => serde_json::from_str(text),
+    }
 }
 
 impl Value {
@@ -303,6 +357,9 @@ impl CommitRecord {
         mutations: Vec<Mutation>,
     ) -> Self {
         let semantic_jsonb_keys = mutations.iter().any(|mutation| match mutation {
+            Mutation::CreateTable { columns, .. } => columns
+                .iter()
+                .any(|column| column.primary_key_name.is_some()),
             // INSERT carries every column, so its key comparisons can only
             // involve JSONB when one of the supplied values is JSON.
             Mutation::InsertRow { values, .. } => values

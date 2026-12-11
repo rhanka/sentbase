@@ -381,6 +381,48 @@ async fn wal_recovers_composite_rekey_before_a_torn_frame() {
 }
 
 #[tokio::test]
+async fn wal_round_trips_binary_float_bits_with_exact_jsonb_parsing() {
+    use opendb_storage::commit_stream::{ColumnValue, Value};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("floats.wal");
+    let numbers = [
+        -0.0,
+        0.8455124082255701,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+    ];
+    let record = CommitRecord::new(
+        TransactionId(1),
+        LogicalTimestamp(1),
+        vec![Mutation::InsertRow {
+            table: "floats".to_owned(),
+            key: "1".to_owned(),
+            values: numbers
+                .iter()
+                .enumerate()
+                .map(|(index, value)| ColumnValue {
+                    column: format!("value_{index}"),
+                    value: Value::Float64(*value),
+                })
+                .collect(),
+        }],
+    );
+    Wal::new(&path).append(&record).await.unwrap();
+    let replayed = Wal::new(&path).read_all().await.unwrap();
+    let Mutation::InsertRow { values, .. } = &replayed[0].mutations[0] else {
+        panic!("expected INSERT");
+    };
+    for (column, expected) in values.iter().zip(numbers) {
+        let Value::Float64(actual) = column.value else {
+            panic!("expected Float64");
+        };
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+}
+
+#[tokio::test]
 async fn wal_rejects_non_finite_values_without_changing_the_durable_prefix() {
     use opendb_storage::commit_stream::{ColumnValue, Value};
     let directory = tempfile::tempdir().unwrap();
