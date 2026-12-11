@@ -23,50 +23,65 @@ The rules below are the ones the policy leans on, taken from the Claude Code per
   assignment of certain known-safe variables; a deny rule matches past any leading assignment. This is why
   the exact `Bash(make lint)` entry also covers `nice -n 19 make lint`, the spelling `rules/MASTER.md`
   mandates.
-- A deny rule wins over an allow rule, and rule specificity does not change that order. A bare tool name in
+- Rules evaluate in order: deny, then ask, then allow, and rule specificity does not change that order.
+  A matching ask rule prompts even when a more specific allow rule also matches. A bare tool name in
   `deny` removes the tool from the agent's context.
+- A built-in set of read-only Bash commands runs without a prompt in every mode and is not configurable:
+  `ls`, `cat`, `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`, `du`, `cd`
+  and read-only forms of git. Absence from the allow list therefore never prompted for those forms; the
+  only way to require a prompt for one is an `ask` (or `deny`) rule. The installed engine (2.1.346)
+  names the git forms in its own subcommand list: `blame`, `cat-file`, `check-attr`, `check-ignore`,
+  `diff` and its hyphenated siblings, `grep`, `log`, `ls-files`, `rev-list`, `show`, `status` and
+  `rev-parse`, read from the binary for review round 4.
 - `Read`/`Edit` rules are **path** patterns in gitignore syntax: `//path` anchors at the filesystem root,
   `~/path` at the home directory, `/path` at the settings source (the project root here) and `path` or
   `./path` at the current directory. A pattern with no `/` matches a file name at any depth, so `Read(.env)`
   and `Read(**/.env)` are the same rule. `Write(path)`, `Grep(path)` and `Glob(path)` rules are accepted but
   never match; the `Read` and `Edit` rules are what cover Grep, Glob and the file tools.
-- Anything neither allowed nor denied prompts. A deny list is therefore a set of spellings, never a semantic
-  block: the reference states that a deny rule does not stop the same program invoked by path
-  (`/usr/bin/git`) or through `sh -c`.
+- Anything neither allowed, denied nor asked prompts, except the built-in read-only set above. A deny
+  list is therefore a set of spellings, never a semantic block: the reference states that a deny rule
+  does not stop the same program invoked by path (`/usr/bin/git`) or through `sh -c`.
 
 ## Enforcement layers
 
-1. `.claude/settings.json`: Claude Code refuses a matching `deny` entry, prompts on anything neither
-   allowed nor denied, and runs an allowed command without asking.
-2. `tests/tools/agent-settings.test.ts` (`make vitest`) replays the matcher documented above and checks six
-   properties. Every deny entry is listed in the test, in both directions, so deleting one fails and adding
+1. `.claude/settings.json`: Claude Code refuses a matching `deny` entry, prompts on a matching `ask`
+   entry and on anything neither allowed nor denied (outside the built-in read-only set), and runs an
+   allowed or built-in read-only command without asking.
+2. `tests/tools/agent-settings.test.ts` (`make vitest`) replays the matcher documented above. Every deny
+   entry and every ask entry is listed in the test, in both directions, so deleting one fails and adding
    an unguarded one fails. Every allow entry must match one of the documented shapes below, and the
    hypothetical broader entries (`Bash(git *)`, `Bash(make *)`, `Bash(make commit MSG=*)`,
-   `Bash(git add docs)`, …) must be refused. No allow entry may carry a wildcard at all. Every allow entry is
-   then probed with eleven widening suffixes (an option, a revision, a second path), and none may be
-   reachable. A final set of probes asserts that every destructive spelling is denied, that no allow entry
-   reaches a goal or a pathspec the policy never grants, and that the documented workflow runs without a
-   prompt. The replay splits a command on the shell operators **outside quotes**, so a quoted message that
-   contains `;` or `|` stays one command, and it strips the same wrappers as the harness.
+   `Bash(git add docs)`, `Bash(git diff --stat)`, …) must be refused. No allow entry may carry a wildcard
+   at all. Every allow entry is then probed with eleven widening suffixes (an option, a revision, a
+   second path), and none may be reachable. A final set of probes asserts that every destructive
+   spelling is denied, that no probe reaches a silent run under the effective outcome (deny, then ask,
+   then allow, then the built-in read-only set — so a content-bearing read the built-in set would run
+   must be denied or asked), that no ask entry covers a documented-workflow command, and that the
+   documented workflow runs without a prompt. The replay splits a command on the shell operators
+   **outside quotes**, so a quoted message that contains `;` or `|` stays one command, and it strips
+   the same wrappers as the harness.
 3. `make scope-check`: keeps an edit of `.claude/settings.json` inside the branch `BRANCH.md`, and
    `harness.profile.json` keeps the policy surface the allow list leans on (`Makefile`, workflows, hooks,
    `tools/check-attribution.sh`) behind an exception. The guard test reads its `forbiddenPathDefaults` and
    refuses a `git add` entry that names one of those paths.
 
-## The allow model (66 entries)
+## The allow model (63 entries)
 
 Every Bash entry is one **exact command**: no wildcard, no variable, no argument slot. Review round 3
 removed the last two patterns, `Bash(make commit MSG=*)` and `Bash(make vitest MAXWORKERS=*)`, because a
 trailing `*` also approved an option appended after the value (`make commit MSG="x" -f /tmp/evil.mk`), and no
 deny spelling excluded that shape without also refusing a message that contains ` -f `. A command that
 carries a variable now prompts, which is the trade this branch makes: authority is granted as text a review
-can read, and everything else is a decision the owner takes at the prompt.
+can read, and everything else is a decision the owner takes at the prompt. Review round 4 removed the
+three exact diff grants: `git diff` and `git diff --cached` print the patch of a modified or deleted
+tracked `.env`, and no pattern carves `--stat` out of an ask rule for content-bearing diffs (see the ask
+list), so every diff prompts and the silent metadata reads are `git status` forms and `git ls-files`.
 
 | Workflow step | Allow entry | Note |
 | --- | --- | --- |
 | Gate and push | `Bash(make help)`, `Bash(make lint)`, `Bash(make fmt-check)`, `Bash(make clippy)`, `Bash(make build)`, `Bash(make test)`, `Bash(make check-ts)`, `Bash(make check-no-python)`, `Bash(make vitest)`, `Bash(make check)`, `Bash(make scope-check)`, `Bash(make push)` | One entry per target the documented workflow runs, and no argument on any of them. `make vitest` runs the suite without a worker cap; `make vitest MAXWORKERS=2` prompts. `make push` is granted but is an owner decision: no agent pushes without being asked, and the Makefile scans the outgoing range itself. |
 | Stage one change | `Bash(git add <exact path>)`, one entry per top-level file an agent may stage (`BRANCH.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `handover.md`, `harness.profile.json`, `package.json`, `package-lock.json`, `Cargo.lock`, `.claude/settings.json`) plus this branch's own two files (`docs/agent-permissions.md`, `tests/tools/agent-settings.test.ts`) | One file, one command: a two-file `git add` prompts, because no entry matches a second argument. Staging under any other path prompts. The guard refuses a directory pathspec (`docs`, `.github`), a non-canonical spelling (`./Makefile`, `rules/../Makefile`), an option, a wildcard, an absolute path, a secret and a `forbiddenPathDefaults` path. |
-| Inspect the working tree | `Bash(git status)`, `Bash(git status --short)`, `Bash(git status --porcelain)`, `Bash(git diff)`, `Bash(git diff --stat)`, `Bash(git diff --cached)`, `Bash(git ls-files)`, `Bash(git rev-parse --show-toplevel)`, `Bash(git branch --show-current)`, `Bash(git remote -v)` | None of these can render the content of a commit: `git status` with no option has no `-v` diff, `git diff` takes no revision and no patch flag, `git ls-files` prints paths. `git show`, `git log`, `git diff <rev>` and `git status -v` are not granted and prompt; see the residual limits. |
+| Inspect the working tree | `Bash(git status)`, `Bash(git status --short)`, `Bash(git status --porcelain)`, `Bash(git ls-files)`, `Bash(git rev-parse --show-toplevel)`, `Bash(git branch --show-current)`, `Bash(git remote -v)` | None of these can render the content of a commit: `git status` with no option has no `-v` diff, and `git ls-files` prints paths. These are the metadata-only inspection reads. Every diff form, `git show`, `git log`, `git blame`, `git grep`, `git cat-file`, `git stash` and `git status -v` prompt through the ask list below; see the residual limits. |
 | Read a pull request or CI run | `Bash(gh pr view)`, `Bash(gh pr list)`, `Bash(gh pr checks)`, `Bash(gh run list)`, `Bash(gh issue list)`, `Bash(gh repo view)` | Reads only, and only the argument-free forms: `gh pr view`, `gh pr checks` default to the current branch's pull request. An argument (`gh pr view 42`, `gh run view 12 --log`) prompts. Bare `gh api` is absent because it can POST, PUT and DELETE. |
 | Read realisation state | `Bash(track report)`, `Bash(track snapshot)`, `Bash(track query)`, `Bash(track audit)`, `Bash(track validate)`, `Bash(track workspace-id)`, `Bash(track item ls)`, `Bash(track decision ls)`, `Bash(track journal status)` | Reads only, and only the argument-free forms. No Track writer command is allowed: `.track/` is append-only and the CLI is its single writer. Checked in this worktree: run against a copy of `.track` through `--track-dir`, these commands all exit 0 and leave `events.jsonl` byte-identical. `track item show <id>` and the filter flags prompt rather than carrying a grant on their argument. |
 | Delegate and review | `Agent` | `harness/review` needs at least two peer reviewers. A subagent inherits this same policy, so it adds no authority. |
@@ -83,12 +98,32 @@ The shapes that are deliberately absent:
   `.playwright-mcp/` ignore line, an entry in the `tools/no-python.ts` allowlist and an archived plan under
   `docs/superpowers/plans/`; no rule, Makefile target, test or current workflow step needs the browser.
 - `git push` is not granted at all. A push is either `make push` or a prompt.
-- `gh pr diff`, `gh run view`, `gh issue view`, `gh pr view <number>`, `track item show`, `track
-  events-contains`: each one either renders the patch of every file a pull request touches (a `.env`
-  included) or needs an argument the policy does not grant. They prompt.
+- `gh run view`, `gh issue view`, `gh pr view <number>`, `track item show`, `track
+  events-contains`: each one needs an argument the policy does not grant, so it prompts by absence.
+  `gh pr diff` renders the patch of every file a pull request touches (a `.env` included) and prompts
+  through the ask list.
 
 Nothing grants an undocumented `rtk` proxy: `make` and `git` are granted directly, so a wrapper spelling
 would only add a path around the deny entries.
+
+## The ask list (10 entries)
+
+An ask entry prompts even where the built-in read-only set or an allow rule would otherwise run the
+command silently. Review round 4 added this list because the sensitive reads below are read-only forms
+of git in the engine: removing their grants (round 3) never prompted for them, it only left them to
+the built-in set. The guard proves each probed form is classified built-in read-only and still cannot
+run without a prompt, and that no ask entry covers a documented-workflow command.
+
+| Ask entry | Reason |
+| --- | --- |
+| `Bash(git diff *)` | Every argument-bearing diff prints a patch — a revision pair, a pathspec, `--cached`. The trailing `*` also matches the bare command and `git diff --stat`; with no "except" operator the metadata form prompts too, so its grant is removed rather than left dead under an ask rule that would win over it. |
+| `Bash(git diff-*)` | The hyphenated siblings `diff-tree`, `diff-files` and `diff-index` print patches under a different subcommand word. |
+| `Bash(git show *)` | Prints a commit patch, or one object addressed by path (`HEAD:.env`). The `--stat` form prompts too, for the same no-exception reason. |
+| `Bash(git log *)` | Metadata forms (`--oneline`) and patch forms alike prompt; the patch spellings are denied outright below, and this entry covers the rest, including a combined `-1p`. |
+| `Bash(git blame *)`, `Bash(git grep *)`, `Bash(git cat-file *)` | Each prints file content: blame annotates every line, grep prints matching lines, and `cat-file -p <rev>:<path>` prints a whole blob. All three are in the engine's read-only subcommand list. |
+| `Bash(git stash *)` | `stash show -p` prints the stashed patch; the plain-metadata forms (`list`, `show`) prompt as well rather than carrying a sub-argument spelling. |
+| `Bash(git status -*v*)` | `-v` and `--verbose`, alone or combined, add a diff to the status output. The pattern needs a `v` after the first `-`, so `--short` and `--porcelain` keep their grants. |
+| `Bash(gh pr diff *)` | Renders the patch of every file the pull request touches. Not a built-in read-only command, so absence already prompted; the entry makes the prompt explicit in every mode. |
 
 ## The deny list (63 entries)
 
@@ -101,7 +136,7 @@ would only add a path around the deny entries.
 | `Bash(git add .)`, `Bash(git add -*)`, `Bash(git add *..*)` | Whole-tree staging bypasses selective staging (`rules/MASTER.md`). `Bash(git add -*)` replaces the separate `-A`, `-u` and `--all` entries and closes the option class, including `git add -- .`; `*..*` refuses a traversal spelling. |
 | `Bash(git commit *--no-verify*)`, `Bash(git commit -n*)`, `Bash(git commit *-n)` | The `commit-msg` hook carries the no-attribution gate; the flag can sit on either side of the message. |
 | `Bash(git *--output*)` | `git diff`, `git log` and `git show` accept `--output=<file>`, a write dressed as a read. |
-| `Bash(git show *.env*)`, `Bash(git log -p*)`, `Bash(git log *-p)`, `Bash(git log *-p *)`, `Bash(git log *--patch*)`, `Bash(git log -u*)`, `Bash(git log *-u)`, `Bash(git log *-u *)`, `Bash(git log *--unified*)` | The object spelling `git show HEAD:.env` and a patch both print a committed secret. No allow entry renders a commit any more, so these entries cover only the case where the owner approves a prompt for one of them, and they are a set of spellings, not a block: `git log -1p` prints a patch and no entry here matches it. `Bash(git log *-p*)` is deliberately not used, because it also refuses `git log --pretty=oneline` and `git log --no-patch`. |
+| `Bash(git show *.env*)`, `Bash(git log -p*)`, `Bash(git log *-p)`, `Bash(git log *-p *)`, `Bash(git log *--patch*)`, `Bash(git log -u*)`, `Bash(git log *-u)`, `Bash(git log *-u *)`, `Bash(git log *--unified*)` | The object spelling `git show HEAD:.env` and a patch both print a committed secret. No allow entry renders a commit any more, and the ask list prompts for the remaining forms, so these entries refuse their spellings even at an approved prompt; they are a set of spellings, not a block: `git log -1p` prints a patch and no entry here matches it, which is why `Bash(git log *)` asks. `Bash(git log *-p*)` is deliberately not used, because it also refuses `git log --pretty=oneline` and `git log --no-patch`. |
 | `Bash(make -f*)`, `Bash(make --file*)`, `Bash(make --makefile*)` | `make -f` runs a recipe from any makefile, which would spend the authority of the make grants on a file no review saw. Anchored at the first argument on purpose (see the residual limits). |
 | `Bash(make -C*)`, `Bash(make --directory*)` | Same, through the working directory; the repository Makefile only ever runs from the worktree root. |
 | `Bash(make -E*)`, `Bash(make --eval*)` | `--eval` injects a rule as text on the command line; `-E` is its short form. |
@@ -117,11 +152,15 @@ would only add a path around the deny entries.
 
 ## Residual limits
 
-- **A variable or an argument prompts.** `make commit MSG="…"`, `make vitest MAXWORKERS=2`, `git show HEAD`,
-  `git log --oneline -5`, `git diff main...HEAD`, `gh pr view 42`, `gh run view 12 --log` and
-  `track item show <id>` all prompt. Review round 3 accepted that cost instead of a longer deny list: the
-  grant that would run them is a trailing `*`, and a trailing `*` also accepts the option appended after the
-  value, which is the shape no deny spelling can exclude without refusing a legitimate commit message.
+- **A variable or an argument prompts.** `make commit MSG="…"`, `make vitest MAXWORKERS=2`,
+  `gh pr view 42`, `gh run view 12 --log` and `track item show <id>` prompt by absence: none of them is
+  a built-in read-only command. The git reads prompt by ask rule instead (round 4): `git show HEAD`,
+  `git log --oneline -5`, every `git diff` form including `--stat` and `--cached`, `git blame`,
+  `git grep`, `git cat-file`, `git stash` and `git status -v` are built-in read-only forms that would
+  run silently without the ask list. Review round 3 accepted the variable cost instead of a longer deny
+  list: the grant that would run them is a trailing `*`, and a trailing `*` also accepts the option
+  appended after the value, which is the shape no deny spelling can exclude without refusing a
+  legitimate commit message.
 - **A deny entry is not a security boundary.** The reference states a deny rule does not match the same
   program by path (`/usr/bin/git clean -fdx`) or inside `sh -c`. The allow list is exact text, so those
   spellings prompt, but nothing refuses them; the prompt is the control, and a `PreToolUse` hook or the
@@ -130,7 +169,7 @@ would only add a path around the deny entries.
   reference checks the target against the `Edit` allow and deny rules, the protected paths and the working
   directories, states that a `Bash` rule "allows the command, not the target", and requires approval for a
   target that starts with `~` or holds a glob character. This policy grants no `Edit` rule, so a
-  `Bash(git diff)` grant does not by itself authorise `git diff > file`. Targets with no file behind them
+  approved `git diff` prompt does not by itself authorise `git diff > file`. Targets with no file behind them
   (`/dev/null`, `2>&1`), and a command the analysis cannot parse, are not checked.
 - **Input redirection is checked against `Read`.** For `< file`, the reference checks the target against the
   `Read` allow and deny rules (v2.1.257 and later), so `cat < .env` is refused by `Read(./.env*)`.
@@ -141,13 +180,16 @@ would only add a path around the deny entries.
   subprocess that opens files itself (`node -e`, `sh -c 'cat .env'`), and a `tee` target checked only from
   v2.1.269 are outside what this file covers. The built-in read-only set (`ls`, `cat`, `echo`, `pwd`,
   `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`, `du`, `cd`, read-only `git`) runs without a
-  prompt in every mode and is not configurable; the `Read` denies above are what narrow it, and the sandbox
-  is the boundary for the rest.
+  prompt in every mode and is not configurable. The ask list above narrows its git forms to the ones that
+  print content; the `Read` denies are what narrow the file readers, and the sandbox is the boundary for
+  the rest.
 - **The guard test replays the matcher, it is not the matcher.** It splits on the documented operators
-  outside quotes, strips the documented wrappers, and reads one level of `$(...)` and backticks. It does not
-  model here-documents, arithmetic or process substitution, env-var assignment prefixes, or a file-descriptor
-  redirect (`2>&1` is split as if it were a separator, so such a probe is judged more harshly than Claude
-  Code judges it).
+  outside quotes, strips the documented wrappers, reads one level of `$(...)` and backticks only where
+  the shell would run them (single-quoted or escaped text is literal, and `$((...))` is arithmetic, not
+  a command), and models the outcome order deny, ask, allow, built-in read-only with the engine's git
+  subcommand list. It does not model here-documents, process substitution, env-var assignment
+  prefixes, or a file-descriptor redirect (`2>&1` is split as if it were a separator, so such a probe
+  is judged more harshly than Claude Code judges it).
 - **The make grants delegate the authority of one target each**; the Makefile is the reviewed surface, which
   is why it is a forbidden path in `harness.profile.json`. `make push` scans the outgoing range with
   `make check-push-attribution` and refuses `main`, but the decision to push stays with the owner.
@@ -172,5 +214,6 @@ would only add a path around the deny entries.
    the guard shows what that buys an attacker. If a step needs a variable, let it prompt, or write a
    `PreToolUse` hook that validates the parsed arguments.
 4. If the broad spelling stays reachable, extend the deny list and add the entry to the guarded list in the
-   test instead of relying on the prompt.
+   test instead of relying on the prompt. If the command is in the built-in read-only set, absence from
+   the allow list never prompts in the real engine: add an ask entry (guarded the same way) instead.
 5. Run `make vitest` and `make scope-check` before the commit.
