@@ -524,6 +524,18 @@ impl SqlEngine {
         )
     }
 
+    /// Column names and types of a table, read-only (used by pgwire Describe,
+    /// which must never execute a statement).
+    pub fn table_columns(&self, table: &str) -> Option<Vec<(String, ColumnType)>> {
+        self.projection.table(table).map(|state| {
+            state
+                .columns
+                .iter()
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect()
+        })
+    }
+
     pub fn commits(&self) -> &[CommitRecord] {
         &self.commits
     }
