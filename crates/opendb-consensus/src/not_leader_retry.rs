@@ -16,8 +16,19 @@
 //! The deadline is configured with `OPENDB_NOT_LEADER_RETRY_MS` (milliseconds,
 //! default 2000). A deadline of 0 disables the wait: one local attempt, then
 //! the `NotLeader` error.
+//!
+//! Forwarding itself is off by default (review round 1, P0): the peer
+//! transport carries no authentication yet (ODB-RAFT-11), so a forwarded
+//! client write is only accepted when the operator explicitly enables it
+//! with `OPENDB_FORWARD_WRITES=on` and attests that the peer network is
+//! authenticated with `OPENDB_PEER_NETWORK_AUTHENTICATED=on`. The node
+//! binary refuses to start when forwarding is on without that attestation.
+//! With forwarding off, a follower runs the bounded unknown-leader retry
+//! below and then fails with `NotLeader` (57P03) carrying the leader hint.
 
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Environment variable that sets the not-leader retry deadline, in
 /// milliseconds.
@@ -25,6 +36,47 @@ pub const NOT_LEADER_RETRY_MS_ENV: &str = "OPENDB_NOT_LEADER_RETRY_MS";
 
 /// Default not-leader retry deadline, in milliseconds.
 pub const DEFAULT_NOT_LEADER_RETRY_MS: u64 = 2000;
+
+/// Environment variable that enables forwarding client writes to the leader.
+/// Off unless set to `on` (see [`parse_on_off`]).
+pub const FORWARD_WRITES_ENV: &str = "OPENDB_FORWARD_WRITES";
+
+/// Environment variable with which the operator attests that the peer
+/// network authenticates nodes (for example a private authenticated mesh).
+/// Forwarding requires it because the peer transport itself is not
+/// authenticated yet (ODB-RAFT-11).
+pub const PEER_NETWORK_AUTHENTICATED_ENV: &str = "OPENDB_PEER_NETWORK_AUTHENTICATED";
+
+/// Default bound on forwarded client writes being handled at once on the
+/// leader. Beyond it, forwards are rejected with a definite not-applied
+/// outcome instead of queueing without bound (review round 1, P1).
+pub const DEFAULT_MAX_IN_FLIGHT_FORWARDED_WRITES: usize = 64;
+
+/// Parses an on/off switch value. `on`, `true`, `1` and `yes` (any case)
+/// mean on; `off`, `false`, `0`, `no` and the empty string mean off.
+/// Anything else returns `None` so the caller can reject it at startup.
+pub fn parse_on_off(value: Option<&str>) -> Option<bool> {
+    match value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("off") | Some("false") | Some("0") | Some("no") => Some(false),
+        Some("on") | Some("true") | Some("1") | Some("yes") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Whether forwarded client writes are enabled in this process: the
+/// forward switch is on and the authenticated-peer-network attestation is
+/// present. Direct library use goes through this so forwarding can never
+/// turn on by accident; the node binary validates the same pair at
+/// startup and fails with a clear error when only the first switch is on.
+pub fn forward_writes_enabled_from_env() -> bool {
+    let forward = std::env::var(FORWARD_WRITES_ENV).ok();
+    let peer_authenticated = std::env::var(PEER_NETWORK_AUTHENTICATED_ENV).ok();
+    parse_on_off(forward.as_deref()) == Some(true)
+        && parse_on_off(peer_authenticated.as_deref()) == Some(true)
+}
 
 const BASE_BACKOFF: Duration = Duration::from_millis(10);
 const MAX_BACKOFF: Duration = Duration::from_millis(250);
@@ -91,6 +143,14 @@ impl NotLeaderRetryPolicy {
     pub fn should_retry(&self, elapsed: Duration) -> bool {
         elapsed < self.deadline
     }
+
+    /// Time left before the deadline. The submit path bounds its lock
+    /// acquisition and each non-leader attempt by this value, so the
+    /// deadline covers validation, locking and `client_write`, not only
+    /// the sleeps between attempts (review round 1, P1).
+    pub fn remaining(&self, elapsed: Duration) -> Duration {
+        self.deadline.saturating_sub(elapsed)
+    }
 }
 
 impl Default for NotLeaderRetryPolicy {
@@ -126,6 +186,81 @@ impl SingleForwardGuard {
         self.forwarded = true;
         true
     }
+}
+
+/// Admission bound for forwarded client writes handled concurrently on the
+/// leader. `try_acquire` never waits: when the bound is reached the caller
+/// rejects the forward at once with a definite not-applied outcome, so a
+/// quorum loss or a forward storm cannot pile up unbounded handler work
+/// (review round 1, P1).
+#[derive(Clone, Debug)]
+pub struct ForwardAdmission {
+    semaphore: Arc<Semaphore>,
+    max_in_flight: usize,
+}
+
+impl ForwardAdmission {
+    pub fn new(max_in_flight: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_in_flight)),
+            max_in_flight,
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    }
+
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    pub fn available(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+}
+
+impl Default for ForwardAdmission {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_IN_FLIGHT_FORWARDED_WRITES)
+    }
+}
+
+/// Leadership identity captured before semantic validation. A proposal may
+/// only reuse that validation while the fence is unchanged: if leadership
+/// (leader id or term) moved in between, the record must be validated
+/// again under the new fence, so a record that failed validation as a
+/// follower can never be proposed as leader on the stale result (review
+/// round 1, P0).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeadershipFence {
+    pub leader_id: Option<u64>,
+    pub term: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FenceDecision {
+    /// Fence unchanged and the validation result may be used.
+    Propose,
+    /// Leadership moved since validation; validate again before proposing.
+    Revalidate,
+    /// This node is the leader and validation failed; reject the write.
+    RejectValidation,
+}
+
+pub fn fence_decision(
+    validated_under: LeadershipFence,
+    current: LeadershipFence,
+    self_id: u64,
+    validation_ok: bool,
+) -> FenceDecision {
+    if validated_under != current {
+        return FenceDecision::Revalidate;
+    }
+    if current.leader_id == Some(self_id) && !validation_ok {
+        return FenceDecision::RejectValidation;
+    }
+    FenceDecision::Propose
 }
 
 #[cfg(test)]
@@ -202,7 +337,10 @@ mod tests {
 
         let disabled = NotLeaderRetryPolicy::from_deadline_ms(0);
         assert!(!disabled.should_retry(Duration::ZERO));
-        assert_eq!(disabled.delay_for_attempt(0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            disabled.delay_for_attempt(0, Duration::ZERO),
+            Duration::ZERO
+        );
     }
 
     #[test]
@@ -212,6 +350,93 @@ mod tests {
             Duration::from_millis(DEFAULT_NOT_LEADER_RETRY_MS)
         );
         assert_eq!(DEFAULT_NOT_LEADER_RETRY_MS, 2000);
+    }
+
+    #[test]
+    fn on_off_parsing_defaults_off_and_rejects_unknown_values() {
+        assert_eq!(parse_on_off(None), Some(false));
+        assert_eq!(parse_on_off(Some("")), Some(false));
+        assert_eq!(parse_on_off(Some("off")), Some(false));
+        assert_eq!(parse_on_off(Some("ON")), Some(true));
+        assert_eq!(parse_on_off(Some(" on ")), Some(true));
+        assert_eq!(parse_on_off(Some("true")), Some(true));
+        assert_eq!(parse_on_off(Some("0")), Some(false));
+        assert_eq!(parse_on_off(Some("enabled")), None);
+    }
+
+    #[test]
+    fn forward_admission_bounds_in_flight_work_without_waiting() {
+        let admission = ForwardAdmission::new(2);
+        assert_eq!(admission.max_in_flight(), 2);
+        let first = admission.try_acquire().expect("first permit");
+        let _second = admission.try_acquire().expect("second permit");
+        assert_eq!(admission.available(), 0);
+        assert!(
+            admission.try_acquire().is_none(),
+            "a full admission bound must reject at once, not queue"
+        );
+        drop(first);
+        assert!(
+            admission.try_acquire().is_some(),
+            "a released permit must admit the next forward"
+        );
+        assert_eq!(
+            ForwardAdmission::default().max_in_flight(),
+            DEFAULT_MAX_IN_FLIGHT_FORWARDED_WRITES
+        );
+    }
+
+    #[test]
+    fn fence_requires_revalidation_when_leadership_moves() {
+        let follower = LeadershipFence {
+            leader_id: Some(1),
+            term: 3,
+        };
+        let self_leader = LeadershipFence {
+            leader_id: Some(0),
+            term: 4,
+        };
+        // Validated (and failed) as follower, leader now: never propose.
+        assert_eq!(
+            fence_decision(follower, self_leader, 0, false),
+            FenceDecision::Revalidate
+        );
+        // Same fence, leader, failed validation: reject.
+        assert_eq!(
+            fence_decision(self_leader, self_leader, 0, false),
+            FenceDecision::RejectValidation
+        );
+        // Same fence, leader, valid: propose.
+        assert_eq!(
+            fence_decision(self_leader, self_leader, 0, true),
+            FenceDecision::Propose
+        );
+        // Same fence, follower, failed validation: the local attempt may
+        // still run so it can yield the leader hint or the forward.
+        assert_eq!(
+            fence_decision(follower, follower, 0, false),
+            FenceDecision::Propose
+        );
+        // Term-only change also fences.
+        let same_leader_next_term = LeadershipFence {
+            leader_id: Some(0),
+            term: 5,
+        };
+        assert_eq!(
+            fence_decision(self_leader, same_leader_next_term, 0, true),
+            FenceDecision::Revalidate
+        );
+    }
+
+    #[test]
+    fn remaining_time_is_bounded_by_the_deadline() {
+        let policy = NotLeaderRetryPolicy::from_deadline_ms(100);
+        assert_eq!(policy.remaining(Duration::ZERO), Duration::from_millis(100));
+        assert_eq!(
+            policy.remaining(Duration::from_millis(40)),
+            Duration::from_millis(60)
+        );
+        assert_eq!(policy.remaining(Duration::from_millis(500)), Duration::ZERO);
     }
 
     #[test]
