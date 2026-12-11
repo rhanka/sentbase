@@ -32,6 +32,7 @@ and Sync-based error recovery.
 - BR26-EX1: `crates/opendb-sql/src/parser.rs` touched by two fixes needed for the ChatGPT review (corrupted strings): `strip_sql_comments` widened every byte to a char (UTF-8 corruption) and the literal parser did not decode a doubled quote. Impact: 2 small hunks, covered by pgwire round-trip tests. Rollback: revert the parser commit.
 - BR26-EX2: round 2 needs a catalog read for Describe (no execution): `SqlEngine::table_columns` (executor.rs) and `Database::/Session::table_columns` (database.rs), plus quote-aware keyword search in `parser.rs` (` WHERE `, trailing ` LIMIT/OFFSET/ORDER BY/HAVING/GROUP BY `) so bound text cannot split a clause. Impact: 2 read-only accessors (no behaviour change) and 5 parser call sites. Rollback: revert the commits tagged BR26-EX2.
   Note: the pgwire fixes cannot rely on typed AST parameters (the SQL layer is textual); substitution is instead lexer-aware and bounded.
+- BR26-EX3: round 3 touches `crates/opendb-sql/src/parser.rs` (select-item ` AS ` searched outside quotes) and `executor.rs` (`aggregate_item_default_name` made pub, new `select_expr_column_name` shared with pgwire Describe). Impact: no behaviour change for valid input. Rollback: revert the commits tagged BR26-EX3.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -94,3 +95,23 @@ Each item is ticked once fixed with a regression test in `pgwire.rs` (module `te
 - [x] Describe test asserted nonconforming behaviour: corrected (`describe_follows_the_protocol`).
 - [x] Malformed frames: Query (no terminator, invalid UTF-8, empty) answers ErrorResponse + ReadyForQuery, Sync/Flush with stray bytes, outer length mutations answered FATAL 08P01 then close, server stays up. Test: `malformed_query_sync_flush_and_outer_lengths_do_not_break_the_server`.
 - [ ] Commit size (partial): round 2 is split into parser (d55a40a), accessors (04418f3), pgwire (7fc3af3, ~1100 lines incl. tests: one coupled file, not splittable without non-compiling commits) and docs; the round-1 commit `0037388` stays as is (history is not rewritten, no owner exception requested).
+
+## Review round 3 — ChatGPT (`.h2a/REVIEW-sql26-chatgpt-r3.md`)
+Each item is ticked once fixed with a regression test in `pgwire.rs` (module `tests`) or `parser.rs`.
+
+### P1
+- [x] Statement Describe derives metadata from the declared parameter types, never from a NULL stand-in: `SELECT $1` with INT8 reports INT8 (catalog analysis, no execution; a bare `$n` select item keeps its declared OID, unspecified resolves to TEXT). Test: `statement_describe_reports_declared_parameter_types`.
+- [x] Parameter type identity: wire OIDs are kept independently of storage types (INT2/INT4/FLOAT4/UUID/BYTEA/JSON/JSONB/timestamps) in RowDescription and binary/text DataRow encoding. Tests: `declared_wire_types_survive_binary_results`, `parameter_type_identity_is_preserved` (now asserts INT4 = 23).
+- [x] Result-format arity is resolved at Bind for every row-returning shape (constant select, star/explicit/aggregated select, joins, RETURNING); the failed Bind creates no portal. Test: `result_format_arity_is_checked_at_bind_for_every_shape`.
+- [x] Parse performs semantic analysis shared with Bind and Describe (`analyze`): unknown relation 42P01, unknown column 42703 for select lists, predicates, ORDER/GROUP BY, INSERT/UPDATE targets, RETURNING. Test: `parse_rejects_missing_relations_and_columns`.
+- [x] Stale catalog metadata: the shape promised at Parse/Describe is kept by the statement and its portals; Bind and Execute reject a changed shape with 0A000 ("cached plan must not change result type"), names compared for catalog-derived shapes. Test: `promised_result_shape_cannot_change_after_describe`. Partial: the in-memory catalog is read without a refresh, so the promise is checked rather than a snapshot taken.
+- [x] Resource exhaustion: Describe no longer executes anything except a table-less constant SELECT (probes of joins/aggregates removed); portal reads are executed with a LIMIT capped by the remaining quota, so the engine never materializes more rows than the session could retain (54000 as before). Test: `reads_are_bounded_by_the_remaining_quota_and_writes_untouched`. Partial: RETURNING writes cannot be capped (they are bounded by the rows they write) and simple Query is unchanged.
+- [x] Textual substitution: select-item ` AS ` is searched outside quoted literals (BR26-EX3). Tests: parser `quoted_as_in_select_items_is_not_an_alias`, pgwire `bound_text_containing_as_is_a_plain_string`. Remaining partial: the SQL layer stays textual.
+- [x] BEGIN inside an aborted block answers 25P02 (the warning is kept for a healthy explicit block). Test: `begin_inside_an_aborted_block_is_rejected`.
+
+### P2
+- [ ] Commit size (partial): the pgwire change of this round is one coupled rewrite of a single file (~870 lines incl. tests); no owner exception requested.
+- [ ] PostgreSQL differential testing: not covered (no PostgreSQL server in the toolchain; source-gap).
+
+### Gates
+- [x] `make lint`, `make test-node` (119 pass), `make test-sql`, `make check-no-python`, `make scope-check`. `make test`: 7 raft/root_range failures in `opendb-storage`, a crate this branch does not touch (unverified on main).
