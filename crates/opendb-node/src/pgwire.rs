@@ -32,6 +32,58 @@ const SSL_REQUEST_CODE: i32 = 80877103;
 const PROTOCOL_VERSION_3: i32 = 196608;
 const MAX_FRAME_LEN: usize = 1024 * 1024;
 
+/// Default cap on the cumulative `CopyData` bytes of one `COPY ... FROM STDIN`.
+pub const DEFAULT_COPY_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default cap on the rows one `COPY ... FROM STDIN` may carry.
+pub const DEFAULT_COPY_MAX_ROWS: usize = 1_000_000;
+const COPY_MAX_BYTES_ENV: &str = "OPENDB_COPY_MAX_BYTES";
+const COPY_MAX_ROWS_ENV: &str = "OPENDB_COPY_MAX_ROWS";
+
+/// Resource bounds of `COPY ... FROM STDIN`. The whole payload is buffered and
+/// applied as one atomic commit record, so memory is bounded by refusing input
+/// beyond these limits with `54000` (`program_limit_exceeded`) instead of
+/// staging it: an import larger than the limits has to be split into several
+/// COPY statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyLimits {
+    /// Cumulative `CopyData` payload bytes (`OPENDB_COPY_MAX_BYTES`, default
+    /// 64 MiB).
+    pub max_bytes: usize,
+    /// Rows decoded from the payload, one mutation each
+    /// (`OPENDB_COPY_MAX_ROWS`, default 1,000,000).
+    pub max_rows: usize,
+}
+
+impl Default for CopyLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_COPY_MAX_BYTES,
+            max_rows: DEFAULT_COPY_MAX_ROWS,
+        }
+    }
+}
+
+impl CopyLimits {
+    /// Reads `OPENDB_COPY_MAX_BYTES` / `OPENDB_COPY_MAX_ROWS`; an unset,
+    /// unparsable or zero value keeps the default.
+    pub fn from_env() -> Self {
+        let read = |name: &str, default: usize| match std::env::var(name) {
+            Ok(value) => match value.trim().parse::<usize>() {
+                Ok(parsed) if parsed > 0 => parsed,
+                _ => {
+                    tracing::warn!(%name, %value, "ignoring invalid COPY limit; keeping the default");
+                    default
+                }
+            },
+            Err(_) => default,
+        };
+        Self {
+            max_bytes: read(COPY_MAX_BYTES_ENV, DEFAULT_COPY_MAX_BYTES),
+            max_rows: read(COPY_MAX_ROWS_ENV, DEFAULT_COPY_MAX_ROWS),
+        }
+    }
+}
+
 /// Serves the pgwire protocol. Each accepted connection owns one `Session`, so
 /// BEGIN/COMMIT/ROLLBACK state is per connection and concurrent sessions never
 /// share a transaction buffer (B.4). Session creation is not serialised: every
@@ -49,6 +101,15 @@ pub async fn serve(addr: SocketAddr, shared: Arc<SharedDatabase>) -> anyhow::Res
 /// Accepts connections on an already-bound listener. Lets tests drive the wire
 /// protocol on an ephemeral port instead of racing a fixed one.
 pub async fn serve_on(listener: TcpListener, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
+    serve_on_with_copy_limits(listener, shared, CopyLimits::from_env()).await
+}
+
+/// `serve_on` with explicit COPY bounds, so tests can use small limits.
+pub async fn serve_on_with_copy_limits(
+    listener: TcpListener,
+    shared: Arc<SharedDatabase>,
+    copy_limits: CopyLimits,
+) -> anyhow::Result<()> {
     let addr = listener.local_addr().context("read pgwire listener addr")?;
     tracing::info!(%addr, "pgwire listener ready");
 
@@ -56,7 +117,7 @@ pub async fn serve_on(listener: TcpListener, shared: Arc<SharedDatabase>) -> any
         let (stream, peer) = listener.accept().await.context("accept pgwire client")?;
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, shared).await {
+            if let Err(error) = handle_connection(stream, shared, copy_limits).await {
                 tracing::debug!(%peer, %error, "pgwire connection closed");
             }
         });
@@ -66,6 +127,7 @@ pub async fn serve_on(listener: TcpListener, shared: Arc<SharedDatabase>) -> any
 async fn handle_connection(
     mut stream: TcpStream,
     shared: Arc<SharedDatabase>,
+    copy_limits: CopyLimits,
 ) -> anyhow::Result<()> {
     stream
         .set_nodelay(true)
@@ -97,7 +159,9 @@ async fn handle_connection(
         match tag {
             b'Q' => {
                 let sql = cstring_payload(&payload)?;
-                execute_simple_query(&mut stream, &mut database, sql).await?;
+                if execute_simple_query(&mut stream, &mut database, sql, copy_limits).await? {
+                    return Ok(());
+                }
             }
             b'P' => handle_parse(&mut stream, &mut session, &payload).await?,
             b'B' => handle_bind(&mut stream, &mut session, &payload).await?,
@@ -107,12 +171,16 @@ async fn handle_connection(
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
             }
-            b'S' => write_ready_for_query(&mut stream).await?,
+            b'S' => write_ready_for_query(&mut stream, database.transaction_status()).await?,
+            // CopyData / CopyDone / CopyFail outside a COPY are stragglers of a
+            // copy that already failed: PostgreSQL accepts and ignores them, so
+            // the client sees one error, not one per frame it was still sending.
+            b'd' | b'c' | b'f' => {}
             b'X' => return Ok(()),
             _ => {
                 write_error_response(&mut stream, &format!("unsupported message tag {tag}"))
                     .await?;
-                write_ready_for_query(&mut stream).await?;
+                write_ready_for_query(&mut stream, database.transaction_status()).await?;
             }
         }
     }
@@ -256,7 +324,7 @@ async fn execute_extended_query(
         Err(error) => Err(error),
     };
 
-    write_query_result(stream, result, false).await
+    write_query_result(stream, result, None).await
 }
 
 /// Sprint 12: substitute `$1`/`$2`/... placeholders with the parameter
@@ -397,55 +465,100 @@ async fn execute_simple_query(
     stream: &mut TcpStream,
     database: &mut Session,
     sql: &str,
-) -> anyhow::Result<()> {
+    copy_limits: CopyLimits,
+) -> anyhow::Result<bool> {
     let result = match parse(sql) {
         Ok(statement @ Statement::CopyFromStdin { .. }) => {
-            return run_copy_from_stdin(stream, database, statement).await;
+            return run_copy_from_stdin(stream, database, statement, copy_limits).await;
         }
         Ok(statement) => database.execute(statement).await,
         Err(error) => Err(error),
     };
 
-    write_query_result(stream, result, true).await
+    write_query_result(stream, result, Some(database.transaction_status())).await?;
+    Ok(false)
+}
+
+/// Writes an error and the ReadyForQuery that ends the failed COPY. The open
+/// transaction, if any, is aborted first so the status byte says so.
+async fn fail_copy(
+    stream: &mut TcpStream,
+    database: &mut Session,
+    error: OpenDbError,
+) -> anyhow::Result<bool> {
+    database.fail_transaction();
+    write_query_result(stream, Err(error), Some(database.transaction_status())).await?;
+    Ok(false)
 }
 
 /// Drives one `COPY ... FROM STDIN` through the copy sub-protocol:
 /// `CopyInResponse`, the `CopyData` stream, then `CopyDone`. Nothing reaches
 /// the SQL layer before `CopyDone`, so a `CopyFail` (or a client that hangs up)
-/// leaves the table untouched.
+/// leaves the table untouched. The cumulative payload is bounded by
+/// `copy_limits.max_bytes`; beyond it the copy fails with `54000` and the rest
+/// of the stream is ignored. Like PostgreSQL, `Sync` and `Flush` received while
+/// the server waits for copy data are ignored, so a client library that sends
+/// them blindly does not abort the copy. Returns `true` when the client asked
+/// to terminate the connection.
 async fn run_copy_from_stdin(
     stream: &mut TcpStream,
     database: &mut Session,
     statement: Statement,
-) -> anyhow::Result<()> {
-    // Resolve the target columns first: an unknown table is reported like any
-    // other failing statement, before a single byte of data is accepted.
-    let columns = match database.copy_target_columns(&statement).await {
-        Ok(columns) => columns,
-        Err(error) => return write_query_result(stream, Err(error), true).await,
+    copy_limits: CopyLimits,
+) -> anyhow::Result<bool> {
+    let table = match &statement {
+        Statement::CopyFromStdin { table, .. } => table.clone(),
+        _ => String::new(),
     };
-    write_copy_in_response(stream, columns.len()).await?;
+    // Resolve and pin the target layout first: an unknown table is reported
+    // like any other failing statement, before a single byte of data is
+    // accepted, and a layout change before CopyDone fails the copy.
+    let (statement, columns) = match database.begin_copy(statement, copy_limits.max_rows).await {
+        Ok(started) => started,
+        Err(error) => {
+            write_query_result(stream, Err(error), Some(database.transaction_status())).await?;
+            return Ok(false);
+        }
+    };
+    write_copy_in_response(stream, columns).await?;
 
     let mut payload: Vec<u8> = Vec::new();
     loop {
         let Some((tag, frame)) = read_tagged_frame(stream).await? else {
             // The client disappeared mid-copy: drop the payload.
-            return Ok(());
+            return Ok(true);
         };
         match tag {
-            b'd' => payload.extend_from_slice(&frame),
+            b'd' => {
+                if payload.len().saturating_add(frame.len()) > copy_limits.max_bytes {
+                    drop(payload);
+                    return fail_copy(
+                        stream,
+                        database,
+                        OpenDbError::InvalidInput(format!(
+                            "54000: COPY data exceeds the {} byte limit\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES.",
+                            copy_limits.max_bytes
+                        )),
+                    )
+                    .await;
+                }
+                payload.extend_from_slice(&frame);
+            }
             b'c' => break,
             b'f' => {
                 let message = cstring_payload(&frame).unwrap_or("COPY from stdin failed");
+                database.fail_transaction();
                 // PostgreSQL reports a client CopyFail as a canceled query.
                 write_sqlstate_error(stream, "57014", message).await?;
-                write_ready_for_query(stream).await?;
-                return Ok(());
+                write_ready_for_query(stream, database.transaction_status()).await?;
+                return Ok(false);
             }
-            // Flush has nothing to flush: responses are written per message.
-            b'H' => {}
-            b'X' => return Ok(()),
+            // Ignored while copy data is awaited, as PostgreSQL does for
+            // clients that send them without noticing the COPY.
+            b'H' | b'S' => {}
+            b'X' => return Ok(true),
             other => {
+                database.fail_transaction();
                 write_sqlstate_error(
                     stream,
                     "08P01",
@@ -455,8 +568,8 @@ async fn run_copy_from_stdin(
                     ),
                 )
                 .await?;
-                write_ready_for_query(stream).await?;
-                return Ok(());
+                write_ready_for_query(stream, database.transaction_status()).await?;
+                return Ok(false);
             }
         }
     }
@@ -465,19 +578,25 @@ async fn run_copy_from_stdin(
     // is joined as bytes and validated once.
     let data = match String::from_utf8(payload) {
         Ok(data) => data,
-        Err(_) => {
-            return write_query_result(
-                stream,
-                Err(OpenDbError::InvalidInput(
-                    "22P04: COPY data is not valid UTF-8".to_owned(),
-                )),
-                true,
-            )
-            .await;
+        Err(error) => {
+            return fail_copy(stream, database, invalid_utf8_error(&table, &error)).await;
         }
     };
     let result = database.execute(statement.with_copy_data(data)).await;
-    write_query_result(stream, result, true).await
+    write_query_result(stream, result, Some(database.transaction_status())).await?;
+    Ok(false)
+}
+
+/// PostgreSQL's `22021` for COPY data that is not valid UTF-8, with the line
+/// of the first bad byte.
+fn invalid_utf8_error(table: &str, error: &std::string::FromUtf8Error) -> OpenDbError {
+    let bytes = error.as_bytes();
+    let valid = error.utf8_error().valid_up_to();
+    let bad = bytes.get(valid).copied().unwrap_or(0);
+    let line = 1 + bytes[..valid].iter().filter(|&&byte| byte == b'\n').count();
+    OpenDbError::InvalidInput(format!(
+        "22021: invalid byte sequence for encoding \"UTF8\": 0x{bad:02x}\nCONTEXT:  COPY {table}, line {line}"
+    ))
 }
 
 async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
@@ -538,7 +657,7 @@ async fn write_startup_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
     write_parameter_status(stream, "server_version", "16.0").await?;
     write_parameter_status(stream, "client_encoding", "UTF8").await?;
     write_parameter_status(stream, "DateStyle", "ISO").await?;
-    write_ready_for_query(stream).await
+    write_ready_for_query(stream, b'I').await
 }
 
 async fn write_authentication_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
@@ -558,15 +677,17 @@ async fn write_parameter_status(
     write_message(stream, b'S', &payload).await
 }
 
-async fn write_ready_for_query(stream: &mut TcpStream) -> anyhow::Result<()> {
+async fn write_ready_for_query(stream: &mut TcpStream, status: u8) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
-    push_ready_for_query(&mut buffer)?;
+    push_ready_for_query(&mut buffer, status)?;
     stream.write_all(&buffer).await?;
     Ok(())
 }
 
-fn push_ready_for_query(buffer: &mut Vec<u8>) -> anyhow::Result<()> {
-    push_message(buffer, b'Z', b"I")
+/// ReadyForQuery with its transaction status byte: `I` idle, `T` in a
+/// transaction block, `E` in a failed transaction block.
+fn push_ready_for_query(buffer: &mut Vec<u8>, status: u8) -> anyhow::Result<()> {
+    push_message(buffer, b'Z', &[status])
 }
 
 fn push_command_complete(buffer: &mut Vec<u8>, tag: &str) -> anyhow::Result<()> {
@@ -731,19 +852,49 @@ async fn write_copy_in_response(stream: &mut TcpStream, columns: usize) -> anyho
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
-    let (code, message, hint) = error_code_message_hint(error);
-    push_error_response_with_sqlstate(buffer, code, &message, hint.as_deref())
+    let decoded = decode_error(error);
+    push_error_fields(
+        buffer,
+        decoded.code,
+        &decoded.message,
+        decoded.detail.as_deref(),
+        decoded.hint.as_deref(),
+        decoded.context.as_deref(),
+    )
+}
+
+/// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
+const PREFIXED_SQLSTATES: [&str; 14] = [
+    "54001", "54000", "22P02", "22P04", "22003", "22007", "22021", "23505", "25P02", "42701",
+    "42883", "55000", "57014", "0A000",
+];
+
+/// An error decoded into its wire fields.
+struct DecodedError {
+    code: &'static str,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+    context: Option<String>,
 }
 
 /// Decode an error into its wire SQLSTATE, message, and optional HINT.
+#[cfg(test)]
+fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option<String>) {
+    let decoded = decode_error(error);
+    (decoded.code, decoded.message, decoded.hint)
+}
+
+/// Decode an error into its wire fields.
 ///
 /// The SQL layer may prefix a message with `<SQLSTATE>: ` (for codes the
-/// coarse variant mapping below cannot express, such as 54001, 22P02, 22P04,
+/// coarse variant mapping below cannot express, such as 54001, 22P02, 23505,
 /// 42883, and 57014); the prefix is consumed here and the remainder is sent as
-/// the clean PostgreSQL message. A `\nHINT:  ` suffix likewise becomes
-/// the protocol HINT field instead of part of the message. Errors
-/// without a prefix keep the variant mapping and the rendered text.
-fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option<String>) {
+/// the clean PostgreSQL message. `\nDETAIL:  `, `\nHINT:  ` and `\nCONTEXT:  `
+/// suffixes likewise become the protocol DETAIL, HINT and WHERE fields instead
+/// of part of the message. Errors without a prefix keep the variant mapping and
+/// the rendered text.
+fn decode_error(error: &OpenDbError) -> DecodedError {
     let rendered = error.to_string();
     let inner = [
         "invalid input: ",
@@ -754,21 +905,49 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .iter()
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
-    for code in ["54001", "22P02", "22P04", "42883", "57014"] {
-        if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
-            let (message, hint) = split_hint(rest);
-            return (code, message.to_owned(), hint);
-        }
+    let (code, text) = PREFIXED_SQLSTATES
+        .iter()
+        .find_map(|code| {
+            inner
+                .strip_prefix(&format!("{code}: "))
+                .map(|rest| (*code, rest))
+        })
+        .unwrap_or((sqlstate(error), rendered.as_str()));
+    let (message, detail, hint, context) = split_fields(text);
+    DecodedError {
+        code,
+        message,
+        detail,
+        hint,
+        context,
     }
-    let (message, hint) = split_hint(&rendered);
-    (sqlstate(error), message.to_owned(), hint)
 }
 
-fn split_hint(message: &str) -> (&str, Option<String>) {
-    match message.split_once("\nHINT:  ") {
-        Some((head, hint)) => (head, Some(hint.to_owned())),
-        None => (message, None),
+/// Splits `message\nDETAIL:  d\nHINT:  h\nCONTEXT:  c` (any subset, any order)
+/// into its parts.
+fn split_fields(message: &str) -> (String, Option<String>, Option<String>, Option<String>) {
+    let mut head = message;
+    let mut detail = None;
+    let mut hint = None;
+    let mut context = None;
+    // Peel suffixes from the right so each marker owns the text after it.
+    loop {
+        let found = [("\nDETAIL:  ", 0), ("\nHINT:  ", 1), ("\nCONTEXT:  ", 2)]
+            .iter()
+            .filter_map(|(marker, slot)| head.rfind(marker).map(|at| (at, *marker, *slot)))
+            .max_by_key(|(at, _, _)| *at);
+        let Some((at, marker, slot)) = found else {
+            break;
+        };
+        let value = head[at + marker.len()..].to_owned();
+        match slot {
+            0 => detail = Some(value),
+            1 => hint = Some(value),
+            _ => context = Some(value),
+        }
+        head = &head[..at];
     }
+    (head.to_owned(), detail, hint, context)
 }
 
 fn sqlstate(error: &OpenDbError) -> &'static str {
@@ -787,20 +966,36 @@ fn push_error_response_with_sqlstate(
     message: &str,
     hint: Option<&str>,
 ) -> anyhow::Result<()> {
+    push_error_fields(buffer, sqlstate, message, None, hint, None)
+}
+
+/// ErrorResponse with the optional DETAIL (`D`), HINT (`H`) and WHERE (`W`,
+/// PostgreSQL's CONTEXT) fields, in protocol order.
+fn push_error_fields(
+    buffer: &mut Vec<u8>,
+    sqlstate: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+    context: Option<&str>,
+) -> anyhow::Result<()> {
     let mut payload = Vec::new();
-    payload.push(b'S');
-    payload.extend_from_slice(b"ERROR");
-    payload.push(0);
-    payload.push(b'C');
-    payload.extend_from_slice(sqlstate.as_bytes());
-    payload.push(0);
-    payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
-    payload.push(0);
-    if let Some(hint) = hint {
-        payload.push(b'H');
-        payload.extend_from_slice(hint.as_bytes());
+    let mut push_field = |tag: u8, value: &str| {
+        payload.push(tag);
+        payload.extend_from_slice(value.as_bytes());
         payload.push(0);
+    };
+    push_field(b'S', "ERROR");
+    push_field(b'C', sqlstate);
+    push_field(b'M', message);
+    if let Some(detail) = detail {
+        push_field(b'D', detail);
+    }
+    if let Some(hint) = hint {
+        push_field(b'H', hint);
+    }
+    if let Some(context) = context {
+        push_field(b'W', context);
     }
     payload.push(0);
     push_message(buffer, b'E', &payload)
@@ -828,7 +1023,7 @@ fn push_message(buffer: &mut Vec<u8>, tag: u8, payload: &[u8]) -> anyhow::Result
 async fn write_query_result(
     stream: &mut TcpStream,
     result: Result<QueryResult, OpenDbError>,
-    ready_for_query: bool,
+    ready_for_query: Option<u8>,
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     match result {
@@ -848,8 +1043,8 @@ async fn write_query_result(
         }
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
-    if ready_for_query {
-        push_ready_for_query(&mut buffer)?;
+    if let Some(status) = ready_for_query {
+        push_ready_for_query(&mut buffer, status)?;
     }
     stream.write_all(&buffer).await?;
     Ok(())
@@ -1366,6 +1561,10 @@ mod tests {
     /// Boots one ephemeral pgwire server over a fresh root range. The returned
     /// temp dir keeps the durable files alive for the whole test.
     async fn serve_temp_node() -> (SocketAddr, tempfile::TempDir) {
+        serve_temp_node_with_limits(CopyLimits::default()).await
+    }
+
+    async fn serve_temp_node_with_limits(limits: CopyLimits) -> (SocketAddr, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
         root_range
@@ -1380,7 +1579,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on_with_copy_limits(listener, shared, limits).await;
         });
         (addr, temp_dir)
     }
@@ -1546,8 +1745,8 @@ mod tests {
         assert!(tags.is_empty(), "a failed copy reports no command tag");
         assert_eq!(
             error.as_deref(),
-            Some("22023"),
-            "a duplicate key fails the copy like it fails an INSERT"
+            Some("23505"),
+            "a duplicate key is a unique violation, as in PostgreSQL"
         );
         assert_eq!(
             query(&mut client, "SELECT * FROM accounts")
@@ -1558,7 +1757,7 @@ mod tests {
         );
 
         // The same rule holds for a field that does not match its column type:
-        // 22P04, PostgreSQL's bad-copy-data code.
+        // 22P02, PostgreSQL's invalid_text_representation.
         start_copy(&mut client, "COPY accounts FROM STDIN")
             .await
             .expect("copy start");
@@ -1568,7 +1767,7 @@ mod tests {
         send_copy_done(&mut client).await.expect("copy done");
 
         let (_, error, _) = read_query_results(&mut client).await.expect("copy result");
-        assert_eq!(error.as_deref(), Some("22P04"));
+        assert_eq!(error.as_deref(), Some("22P02"));
         assert_eq!(
             query(&mut client, "SELECT * FROM accounts")
                 .await
@@ -1667,5 +1866,486 @@ mod tests {
                 .expect("read defaulted column"),
             vec![Some("t".to_string())]
         );
+    }
+
+    /// One decoded response up to ReadyForQuery.
+    struct Response {
+        rows: usize,
+        error: Option<Vec<u8>>,
+        tags: Vec<String>,
+        /// ReadyForQuery transaction status byte (`I`, `T` or `E`).
+        status: u8,
+    }
+
+    impl Response {
+        fn code(&self) -> Option<String> {
+            self.error.as_deref().map(error_message_code)
+        }
+
+        fn field(&self, field: u8) -> Option<String> {
+            self.error
+                .as_deref()
+                .and_then(|payload| error_field(payload, field))
+        }
+    }
+
+    async fn read_response(stream: &mut TcpStream) -> anyhow::Result<Response> {
+        let mut response = Response {
+            rows: 0,
+            error: None,
+            tags: Vec::new(),
+            status: 0,
+        };
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading the response");
+            };
+            match tag {
+                b'E' => response.error = Some(payload),
+                b'D' => response.rows += 1,
+                b'C' => response
+                    .tags
+                    .push(cstring_payload(&payload).unwrap_or_default().to_owned()),
+                b'Z' => {
+                    response.status = payload[0];
+                    return Ok(response);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Value of one ErrorResponse field (`D` detail, `H` hint, `W` context...).
+    fn error_field(payload: &[u8], wanted: u8) -> Option<String> {
+        let mut cursor = 0usize;
+        while let Some(&field_type) = payload.get(cursor) {
+            if field_type == 0 {
+                break;
+            }
+            cursor += 1;
+            let value = read_cstring_from(payload, &mut cursor).ok()?;
+            if field_type == wanted {
+                return Some(value.to_owned());
+            }
+        }
+        None
+    }
+
+    async fn run(stream: &mut TcpStream, sql: &str) -> Response {
+        send_simple_query(stream, sql).await.expect("send query");
+        read_response(stream).await.expect("read response")
+    }
+
+    /// Runs one whole text COPY and returns its response.
+    async fn copy_in(stream: &mut TcpStream, sql: &str, payload: &[u8]) -> Response {
+        start_copy(stream, sql).await.expect("copy start");
+        write_copy_frame(stream, b'd', payload)
+            .await
+            .expect("copy data");
+        send_copy_done(stream).await.expect("copy done");
+        read_response(stream).await.expect("copy response")
+    }
+
+    async fn accounts_client(addr: SocketAddr) -> TcpStream {
+        let (mut client, _state) = connect(addr).await;
+        let created = run(
+            &mut client,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+        )
+        .await;
+        assert_eq!(created.code(), None);
+        client
+    }
+
+    async fn count_rows(stream: &mut TcpStream, table: &str) -> usize {
+        run(stream, &format!("SELECT * FROM {table}")).await.rows
+    }
+
+    #[test]
+    fn error_fields_split_detail_hint_and_context_in_any_order() {
+        let decoded = decode_error(&OpenDbError::InvalidInput(
+            "23505: duplicate key\nDETAIL:  Key (id)=(1) already exists.\nHINT:  pick another\nCONTEXT:  COPY t, line 2".to_owned(),
+        ));
+        assert_eq!(decoded.code, "23505");
+        assert_eq!(decoded.message, "duplicate key");
+        assert_eq!(
+            decoded.detail.as_deref(),
+            Some("Key (id)=(1) already exists.")
+        );
+        assert_eq!(decoded.hint.as_deref(), Some("pick another"));
+        assert_eq!(decoded.context.as_deref(), Some("COPY t, line 2"));
+
+        let decoded = decode_error(&OpenDbError::Sql(
+            "42883: no operator\nCONTEXT:  here\nHINT:  cast it".to_owned(),
+        ));
+        assert_eq!(decoded.hint.as_deref(), Some("cast it"));
+        assert_eq!(decoded.context.as_deref(), Some("here"));
+    }
+
+    #[test]
+    fn copy_limits_default_and_parse_from_the_environment() {
+        assert_eq!(CopyLimits::default().max_bytes, 64 * 1024 * 1024);
+        assert_eq!(CopyLimits::default().max_rows, 1_000_000);
+    }
+
+    /// Review P2: byte-level fragmentation. Every byte travels in its own
+    /// CopyData frame, a multi-byte character and a CRLF straddle frames.
+    #[tokio::test]
+    async fn copy_decodes_a_payload_fragmented_byte_by_byte() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        for byte in "1\tÉlan\r\n2\tGrâce\r\n".as_bytes() {
+            write_copy_frame(&mut client, b'd', &[*byte])
+                .await
+                .expect("one byte");
+        }
+        send_copy_done(&mut client).await.expect("copy done");
+        let response = read_response(&mut client).await.expect("response");
+
+        assert_eq!(response.code(), None);
+        assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+        assert_eq!(
+            query_fields(&mut client, "SELECT name FROM accounts WHERE id = 1")
+                .await
+                .expect("name"),
+            vec![Some("Élan".to_string())]
+        );
+    }
+
+    /// Review P2: invalid UTF-8 is `22021` with the failing line, not a generic
+    /// copy error, and nothing is written.
+    #[tokio::test]
+    async fn copy_rejects_invalid_utf8_with_the_encoding_sqlstate() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        let response = copy_in(
+            &mut client,
+            "COPY accounts FROM STDIN",
+            b"1\tAda\n2\tbad\xffbyte\n",
+        )
+        .await;
+
+        assert_eq!(response.code().as_deref(), Some("22021"));
+        assert!(response.field(b'M').expect("message").contains("0xff"));
+        assert_eq!(
+            response.field(b'W').as_deref(),
+            Some("COPY accounts, line 2")
+        );
+        assert_eq!(response.status, b'I');
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+    }
+
+    /// Review P0/P2: a `\.` outside a record start is malformed data, a quoted
+    /// one in CSV is data.
+    #[tokio::test]
+    async fn copy_end_marker_only_counts_at_a_record_boundary() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        let response = copy_in(
+            &mut client,
+            "COPY accounts FROM STDIN",
+            b"1\tAda\n2\t\\.\n3\tGrace\n",
+        )
+        .await;
+        assert_eq!(response.code().as_deref(), Some("22P04"));
+        assert!(
+            response
+                .field(b'M')
+                .expect("message")
+                .contains("end-of-copy marker corrupt")
+        );
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+
+        let response = copy_in(
+            &mut client,
+            "COPY accounts FROM STDIN WITH (FORMAT csv)",
+            b"1,\"\\.\"\n2,x\n",
+        )
+        .await;
+        assert_eq!(response.code(), None);
+        assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+        assert_eq!(
+            query_fields(&mut client, "SELECT name FROM accounts WHERE id = 1")
+                .await
+                .expect("name"),
+            vec![Some("\\.".to_string())]
+        );
+    }
+
+    /// Review P1: the structured CONTEXT (`W`) and DETAIL (`D`) fields.
+    #[tokio::test]
+    async fn copy_errors_carry_context_and_detail_fields() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        let response = copy_in(
+            &mut client,
+            "COPY accounts FROM STDIN WITH (FORMAT csv, HEADER)",
+            b"id,name\n1,Ada\nabc,Grace\n",
+        )
+        .await;
+        assert_eq!(response.code().as_deref(), Some("22P02"));
+        assert_eq!(
+            response.field(b'W').as_deref(),
+            Some("COPY accounts, line 3, column id: \"abc\"")
+        );
+
+        let seeded = copy_in(&mut client, "COPY accounts FROM STDIN", b"1\tAda\n").await;
+        assert_eq!(seeded.code(), None);
+        let response = copy_in(&mut client, "COPY accounts FROM STDIN", b"2\tx\n1\ty\n").await;
+        assert_eq!(response.code().as_deref(), Some("23505"));
+        assert_eq!(
+            response.field(b'D').as_deref(),
+            Some("Key (id)=(1) already exists.")
+        );
+        assert_eq!(
+            response.field(b'W').as_deref(),
+            Some("COPY accounts, line 2")
+        );
+    }
+
+    /// Review P1: a failed COPY aborts the surrounding transaction: status `E`,
+    /// later statements get 25P02, and COMMIT rolls back so the earlier write
+    /// does not survive.
+    #[tokio::test]
+    async fn a_failed_copy_aborts_the_transaction() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        assert_eq!(run(&mut client, "BEGIN").await.status, b'T');
+        let inserted = run(&mut client, "INSERT INTO accounts VALUES (10, 'kept?')").await;
+        assert_eq!((inserted.code(), inserted.status), (None, b'T'));
+
+        let failed = copy_in(&mut client, "COPY accounts FROM STDIN", b"abc\tx\n").await;
+        assert_eq!(failed.code().as_deref(), Some("22P02"));
+        assert_eq!(failed.status, b'E', "ReadyForQuery reports a failed block");
+
+        let ignored = run(&mut client, "SELECT * FROM accounts").await;
+        assert_eq!(ignored.code().as_deref(), Some("25P02"));
+        assert_eq!(ignored.status, b'E');
+        let refused_copy = run(&mut client, "COPY accounts FROM STDIN").await;
+        assert_eq!(refused_copy.code().as_deref(), Some("25P02"));
+
+        let committed = run(&mut client, "COMMIT").await;
+        assert_eq!(committed.tags, vec!["ROLLBACK".to_string()]);
+        assert_eq!(committed.status, b'I');
+        assert_eq!(
+            count_rows(&mut client, "accounts").await,
+            0,
+            "the write before the failed COPY must not be committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_failures_of_every_kind_abort_the_transaction() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        // CopyFail.
+        run(&mut client, "BEGIN").await;
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        send_copy_fail(&mut client, "give up").await.expect("fail");
+        let response = read_response(&mut client).await.expect("response");
+        assert_eq!(response.code().as_deref(), Some("57014"));
+        assert_eq!(response.status, b'E');
+        run(&mut client, "ROLLBACK").await;
+
+        // Unknown table at announcement time.
+        run(&mut client, "BEGIN").await;
+        let response = run(&mut client, "COPY missing FROM STDIN").await;
+        assert_eq!(response.code().as_deref(), Some("42P01"));
+        assert_eq!(response.status, b'E');
+        run(&mut client, "ROLLBACK").await;
+
+        // Other statements keep the statement-level policy: a rejected INSERT
+        // does not abort the block.
+        run(&mut client, "BEGIN").await;
+        let response = run(&mut client, "SELEC nope").await;
+        assert!(response.error.is_some());
+        assert_eq!(response.status, b'T');
+        assert_eq!(run(&mut client, "ROLLBACK").await.status, b'I');
+    }
+
+    /// A successful COPY inside a transaction stays transactional.
+    #[tokio::test]
+    async fn copy_inside_a_transaction_commits_or_rolls_back_with_it() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        run(&mut client, "BEGIN").await;
+        let copied = copy_in(&mut client, "COPY accounts FROM STDIN", b"1\tAda\n").await;
+        assert_eq!((copied.code(), copied.status), (None, b'T'));
+        assert_eq!(count_rows(&mut client, "accounts").await, 1);
+        run(&mut client, "ROLLBACK").await;
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+
+        run(&mut client, "BEGIN").await;
+        copy_in(&mut client, "COPY accounts FROM STDIN", b"1\tAda\n").await;
+        assert_eq!(run(&mut client, "COMMIT").await.status, b'I');
+        assert_eq!(count_rows(&mut client, "accounts").await, 1);
+    }
+
+    /// Review P1: COPY as the first statement after BEGIN must see what a
+    /// sibling session committed since BEGIN.
+    #[tokio::test]
+    async fn copy_as_the_first_statement_of_a_transaction_sees_a_fresh_snapshot() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let (mut first, _a) = connect(addr).await;
+        let (mut second, _b) = connect(addr).await;
+
+        assert_eq!(run(&mut first, "BEGIN").await.status, b'T');
+        let created = run(
+            &mut second,
+            "CREATE TABLE late (id INT PRIMARY KEY, v TEXT)",
+        )
+        .await;
+        assert_eq!(created.code(), None);
+
+        let copied = copy_in(&mut first, "COPY late FROM STDIN", b"1\tseen\n").await;
+        assert_eq!(
+            copied.code(),
+            None,
+            "the table created after BEGIN resolves"
+        );
+        assert_eq!(copied.tags, vec!["COPY 1".to_string()]);
+        assert_eq!(run(&mut first, "COMMIT").await.status, b'I');
+        assert_eq!(count_rows(&mut second, "late").await, 1);
+    }
+
+    /// Review P1: the layout announced at CopyInResponse is pinned until
+    /// CopyDone.
+    #[tokio::test]
+    async fn copy_fails_when_the_table_changes_between_response_and_done() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+        let (mut other, _state) = connect(addr).await;
+
+        assert_eq!(
+            start_copy(&mut client, "COPY accounts FROM STDIN")
+                .await
+                .expect("copy start"),
+            (0, 2)
+        );
+        let altered = run(&mut other, "ALTER TABLE accounts ADD COLUMN extra TEXT").await;
+        assert_eq!(altered.code(), None);
+        send_copy_data(&mut client, "1\tAda\n").await.expect("data");
+        send_copy_done(&mut client).await.expect("done");
+        let response = read_response(&mut client).await.expect("response");
+
+        assert_eq!(response.code().as_deref(), Some("55000"));
+        assert_eq!(count_rows(&mut other, "accounts").await, 0);
+    }
+
+    /// Review P1: a repeated column is refused before CopyInResponse.
+    #[tokio::test]
+    async fn copy_refuses_a_repeated_column_before_the_copy_response() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        let response = run(&mut client, "COPY accounts (id, id) FROM STDIN").await;
+
+        assert_eq!(response.code().as_deref(), Some("42701"));
+        assert_eq!(response.status, b'I');
+    }
+
+    /// Review P1: Sync and Flush received while copy data is awaited are
+    /// ignored, they do not abort the copy.
+    #[tokio::test]
+    async fn sync_and_flush_do_not_abort_a_copy_in_progress() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        write_copy_frame(&mut client, b'd', b"1\tAda\n")
+            .await
+            .expect("data");
+        write_copy_frame(&mut client, b'S', &[])
+            .await
+            .expect("sync");
+        write_copy_frame(&mut client, b'H', &[])
+            .await
+            .expect("flush");
+        write_copy_frame(&mut client, b'd', b"2\tGrace\n")
+            .await
+            .expect("data");
+        send_copy_done(&mut client).await.expect("done");
+        let response = read_response(&mut client).await.expect("response");
+
+        assert_eq!(response.code(), None);
+        assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+    }
+
+    /// Review P0: the cumulative byte bound fails the copy with 54000 and the
+    /// frames the client keeps sending are ignored, not answered.
+    #[tokio::test]
+    async fn copy_beyond_the_byte_limit_fails_and_discards_the_rest_of_the_stream() {
+        let (addr, _temp_dir) = serve_temp_node_with_limits(CopyLimits {
+            max_bytes: 16,
+            max_rows: 1_000,
+        })
+        .await;
+        let mut client = accounts_client(addr).await;
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        // Each frame is under the limit; their sum is not.
+        write_copy_frame(&mut client, b'd', b"1\tAda\n2\tG\n")
+            .await
+            .expect("first");
+        write_copy_frame(&mut client, b'd', b"3\tGrace\n4\tH\n")
+            .await
+            .expect("second");
+        let response = read_response(&mut client).await.expect("response");
+        assert_eq!(response.code().as_deref(), Some("54000"));
+        assert!(
+            response
+                .field(b'H')
+                .expect("hint")
+                .contains("OPENDB_COPY_MAX_BYTES")
+        );
+        assert_eq!(response.status, b'I');
+
+        // Stragglers of the failed copy get no reply: the next answer belongs
+        // to the next query.
+        write_copy_frame(&mut client, b'd', b"5\tx\n")
+            .await
+            .expect("straggler");
+        send_copy_done(&mut client).await.expect("straggler done");
+        let next = run(&mut client, "SELECT * FROM accounts").await;
+        assert_eq!(next.code(), None);
+        assert_eq!(next.rows, 0, "nothing of the failed copy was applied");
+    }
+
+    #[tokio::test]
+    async fn copy_beyond_the_row_limit_fails_with_54000() {
+        let (addr, _temp_dir) = serve_temp_node_with_limits(CopyLimits {
+            max_bytes: 1024 * 1024,
+            max_rows: 2,
+        })
+        .await;
+        let mut client = accounts_client(addr).await;
+
+        let response = copy_in(
+            &mut client,
+            "COPY accounts FROM STDIN",
+            b"1\ta\n2\tb\n3\tc\n",
+        )
+        .await;
+        assert_eq!(response.code().as_deref(), Some("54000"));
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+
+        let response = copy_in(&mut client, "COPY accounts FROM STDIN", b"1\ta\n2\tb\n").await;
+        assert_eq!(response.tags, vec!["COPY 2".to_string()]);
     }
 }

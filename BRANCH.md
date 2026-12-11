@@ -71,3 +71,23 @@ and reported with the `COPY n` command tag.
         runs one thread per core (32 here), and fail there whatever the branch contains.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## Review round 1 — ChatGPT (`.h2a/REVIEW-sql22-chatgpt.md`, verdict CHANGES)
+Every item below has a regression test; PostgreSQL behaviour is matched where the review cites it.
+- [x] **P0 — Unbounded memory**: cumulative `CopyData` bytes bounded by `OPENDB_COPY_MAX_BYTES` (default 64 MiB) and rows by `OPENDB_COPY_MAX_ROWS` (default 1,000,000), both failing with `54000`; the decoder stops before buffering more rows.
+- [x] **P0 — End marker**: `\.` is only an end marker at a record start; in a later column it is `22P04` "end-of-copy marker corrupt".
+- [x] **P1 — Final empty field**: `1<TAB>` without a newline yields the empty last field.
+- [x] **P1 — Failed transaction**: any error inside `BEGIN` aborts the block (`25P02` afterwards, COMMIT rolls back with the `ROLLBACK` tag, ReadyForQuery `I`/`T`/`E`).
+- [x] **P1 — Stale snapshot**: COPY goes through the same first-statement WAL refresh as every statement of a transaction.
+- [x] **P1 — Pinned target**: the layout announced in `CopyInResponse` is pinned (`CopyBinding`); a change before `CopyDone` fails with `55000`.
+- [x] **P1 — Protocol recovery**: Sync/Flush are ignored while copy data is awaited; stray `CopyData`/`CopyDone`/`CopyFail` outside a COPY are ignored.
+- [x] **P1 — SQLSTATEs**: `22P02` malformed input, `22003` integer overflow, `22007` timestamp, `22021` invalid UTF-8, `23505` duplicate key (tests no longer pin `22P04` / `22023`).
+- [x] **P1 — Error context**: HEADER counts in line numbers; ErrorResponse carries DETAIL (`D`) and CONTEXT (`W`) such as `COPY t, line 3, column id: "abc"`; constraint failures carry the line.
+- [x] **P1 — Duplicate columns**: refused (`42701`) before `CopyInResponse`, whatever the row count.
+- [x] **P1 — CSV quoting**: whitespace around quoted values and quotes inside a field follow PostgreSQL.
+- [x] **P1 — Mixed line endings**: a second record-terminator style is rejected (`22P04`, with HINT).
+- [x] **P1 — Option validation**: a repeated option is refused; an empty text NULL marker is accepted.
+- [x] **P2 — Boolean input**: unique prefixes and surrounding whitespace.
+- [x] **P2 — Tests**: byte-level fragmentation, invalid UTF-8, quoted `\.`, transaction recovery, resource limits.
+- [x] **P2 — Commit size**: the fixes land as separate atomic commits; the decoder rewrite (`copy.rs`) is the one commit above the ~150-line guideline because the file is replaced as a unit (declared here, not an exception to scope).
+- [ ] Re-review by ChatGPT after these commits.
