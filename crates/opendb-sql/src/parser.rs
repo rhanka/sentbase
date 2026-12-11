@@ -991,8 +991,15 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
     // contains commas. We must split at top-level commas only.
     let entries = split_top_level_commas(&rest[open + 1..close])?;
     let mut columns: Vec<ColumnDefinition> = Vec::with_capacity(entries.len());
+    let mut table_primary_key = None;
     for entry in entries {
-        if let Some(column) = parse_table_member(entry)? {
+        if let Some(key) = parse_table_primary_key(entry)? {
+            if table_primary_key.replace(key).is_some() {
+                return Err(OpenDbError::Sql(
+                    "multiple primary keys for table".to_owned(),
+                ));
+            }
+        } else if let Some(column) = parse_table_member(entry)? {
             columns.push(column);
         }
     }
@@ -1003,15 +1010,40 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
     }
     // Phase A 2026-05-22: PG accepts CREATE TABLE without an explicit
     // PRIMARY KEY (heap tables with internal ctid). opendb requires
-    // exactly one PK column, so when the parser sees no PK declared we
+    // a row identity, so when the parser sees no PK declared we
     // inject a synthetic `__opendb_rowid BIGINT NOT NULL PRIMARY KEY
     // DEFAULT <auto>` at the end of the column list. The executor
     // materializes the default from a monotonic atomic counter on
     // INSERT. SELECT * stays unaffected because the column name is
     // unambiguously internal; clients that don't reference it never see
     // it.
-    let has_explicit_pk = columns.iter().any(|c| c.primary_key);
-    if !has_explicit_pk {
+    let inline_keys = columns.iter().filter(|column| column.primary_key).count();
+    if inline_keys > 1 || (inline_keys == 1 && table_primary_key.is_some()) {
+        return Err(OpenDbError::Sql(
+            "multiple primary keys for table".to_owned(),
+        ));
+    }
+    if let Some(key) = table_primary_key {
+        let composite = key.len() > 1;
+        for (position, name) in key.into_iter().enumerate() {
+            let column = columns
+                .iter_mut()
+                .find(|column| column.name == name)
+                .ok_or_else(|| {
+                    OpenDbError::Sql(format!(
+                        "unknown primary key column {name} on table {table}"
+                    ))
+                })?;
+            if column.primary_key {
+                return Err(OpenDbError::Sql(format!(
+                    "duplicate primary key column {name}"
+                )));
+            }
+            column.primary_key = true;
+            column.primary_key_position = composite.then_some(position);
+            column.nullable = false;
+        }
+    } else if inline_keys == 0 {
         let synthetic = ColumnDefinition::primary_key("__opendb_rowid", ColumnType::Int64)
             .with_default(DefaultExpr::AutoRowId);
         columns.push(synthetic);
@@ -1103,12 +1135,44 @@ fn strip_if_exists(rest: &str) -> (&str, bool) {
     }
 }
 
-/// Sprint 18.A.1.3: dispatch a single comma-separated entry from a CREATE
-/// TABLE column list. Returns `None` for table-level CONSTRAINT clauses
-/// (`CONSTRAINT "..." UNIQUE/CHECK/FOREIGN KEY/PRIMARY KEY (...)`) and bare
-/// constraints (`UNIQUE (...)`, `CHECK (...)`, `FOREIGN KEY (...)`,
-/// `PRIMARY KEY (...)`) — opendb does not yet enforce these at the storage
-/// layer, so they're silently dropped to let Drizzle migrations land. The
+fn parse_table_primary_key(entry: &str) -> OpenDbResult<Option<Vec<String>>> {
+    let clause = match keyword_tail(entry, "CONSTRAINT") {
+        Some(rest) => split_first_word(rest)?.1,
+        None => entry,
+    };
+    let Some(rest) = keyword_tail(clause, "PRIMARY").and_then(|rest| keyword_tail(rest, "KEY"))
+    else {
+        return Ok(None);
+    };
+    let invalid = || OpenDbError::Sql("expected PRIMARY KEY (column, ...)".to_owned());
+    if !rest.starts_with('(') {
+        return Err(invalid());
+    }
+    let close = find_matching_close_paren(rest, 0)?;
+    if !rest[close + 1..].trim().is_empty() {
+        return Err(invalid());
+    }
+    let columns: Vec<_> = split_top_level_commas(&rest[1..close])?
+        .into_iter()
+        .map(unquote_identifier)
+        .collect();
+    if columns.iter().any(String::is_empty) {
+        return Err(invalid());
+    }
+    Ok(Some(columns))
+}
+
+fn keyword_tail<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let upper = input.to_ascii_uppercase();
+    let tail = strip_keyword(input, &upper, keyword)?;
+    match tail.chars().next() {
+        None | Some('(' | '"') => Some(tail),
+        Some(first) if first.is_whitespace() => Some(tail.trim_start()),
+        _ => None,
+    }
+}
+
+/// Other table-level constraints are dropped to let Drizzle migrations land. The
 /// FK constraints are typically re-added later via
 /// `ALTER TABLE ADD CONSTRAINT` (which IS supported), so referential
 /// integrity is preserved end-to-end on a full migration replay.
@@ -1125,9 +1189,7 @@ fn parse_table_member(raw: &str) -> OpenDbResult<Option<ColumnDefinition>> {
         || upper.starts_with("CHECK ")
         || upper.starts_with("CHECK(")
         || upper.starts_with("FOREIGN KEY ")
-        || upper.starts_with("FOREIGN KEY(")
-        || upper.starts_with("PRIMARY KEY ")
-        || upper.starts_with("PRIMARY KEY(");
+        || upper.starts_with("FOREIGN KEY(");
     if is_table_constraint {
         return Ok(None);
     }
@@ -1253,6 +1315,7 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
             name: bare_name,
             data_type,
             primary_key: false,
+            primary_key_position: None,
             nullable: !not_null,
             default,
         }
@@ -3278,6 +3341,51 @@ mod tests {
         match parse(sql) {
             Ok(_) => {}
             Err(e) => panic!("parse failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn parses_ordered_table_primary_key_without_reordering_columns() {
+        let Statement::CreateTable { columns, .. } = parse(
+            "CREATE TABLE pairs (PRIMARY\nKEY (\"b\", a, c), a INT, b TEXT DEFAULT 'x', c BOOL, payload TEXT)",
+        )
+        .expect("parse composite key") else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "payload"]
+        );
+        assert_eq!(
+            columns
+                .iter()
+                .map(|c| c.primary_key_position)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(0), Some(2), None]
+        );
+        assert!(columns[..3].iter().all(|c| c.primary_key && !c.nullable));
+        assert_eq!(
+            columns[1].default,
+            Some(DefaultExpr::Const(Value::Text("x".to_owned())))
+        );
+        assert!(columns[3].nullable);
+    }
+
+    #[test]
+    fn rejects_invalid_table_primary_key_declarations() {
+        for clause in [
+            "a INT, b INT, PRIMARY KEY ()",
+            "a INT, b INT, PRIMARY KEY (a,)",
+            "a INT, b INT, PRIMARY KEY (a,a)",
+            "a INT, PRIMARY KEY (a,b)",
+            "a INT, b INT, PRIMARY KEY (a,b), PRIMARY KEY (b)",
+            "a INT PRIMARY KEY, b INT, PRIMARY KEY (a,b)",
+            "a INT PRIMARY KEY, b INT PRIMARY KEY",
+        ] {
+            assert!(
+                parse(&format!("CREATE TABLE pairs ({clause})")).is_err(),
+                "{clause}"
+            );
         }
     }
 
