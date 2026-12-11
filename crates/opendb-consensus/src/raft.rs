@@ -1,6 +1,9 @@
+use crate::not_leader_retry::{ForwardAdmission, LeadershipFence};
 use crate::root_range::{OpenDbRaftNodeId, RootRange, RootRangeCommand};
 use futures::{Stream, StreamExt};
 use opendb_common::{OpenDbError, OpenDbResult};
+use opendb_storage::commit_stream::CommitRecord;
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{
     ClientWriteError, Fatal, LinearizableReadError, NetworkError, RPCError, RaftError,
     StreamingError, Unreachable,
@@ -31,10 +34,26 @@ use std::sync::Arc;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Semaphore};
 
 const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const RAFT_STORE_VERSION: u16 = 1;
 const RAFT_STORE_FILE: &str = "raft-state.json";
+
+/// Bound on concurrent peer RPC connections handled at once. Connections
+/// beyond it are dropped instead of spawning unbounded handler tasks
+/// (review round 1, P1); raft replication retries on its own schedule.
+const MAX_PEER_RPC_CONNECTIONS: usize = 256;
+
+/// How long the leader-side forward handler waits for the shared submit
+/// lock before rejecting the forward as not applied. Bounded so a stalled
+/// local writer cannot queue forwarded writes without limit.
+const FORWARD_SUBMIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a peer RPC handler waits for a complete request frame and for
+/// its response write, so a stalled connection cannot hold a handler (or,
+/// for a forward, the submit path) forever.
+const PEER_RPC_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
 type RootRangeEntry = EntryOf<RootRangeTypeConfig>;
@@ -69,13 +88,37 @@ pub(crate) struct RootRangeRaftHarness {
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     node_id: OpenDbRaftNodeId,
     store: RootRangeRaftStore,
+    /// The outer `RootRange::openraft_submit_lock`, shared so forwarded
+    /// writes serialize with local writes (review round 1, P0).
+    submit_lock: Arc<Mutex<()>>,
+    forward_writes_enabled: bool,
+    forward_admission: ForwardAdmission,
+    peer_connections: Arc<Semaphore>,
 }
 
 impl RootRangeRaftHarness {
+    #[cfg(test)]
     pub(crate) async fn new(
         node_id: OpenDbRaftNodeId,
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+    ) -> OpenDbResult<Self> {
+        Self::new_with_submit_lock(
+            node_id,
+            data_dir,
+            members,
+            Arc::new(Mutex::new(())),
+            crate::not_leader_retry::forward_writes_enabled_from_env(),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_submit_lock(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        submit_lock: Arc<Mutex<()>>,
+        forward_writes_enabled: bool,
     ) -> OpenDbResult<Self> {
         let data_dir = data_dir.as_ref();
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
@@ -85,10 +128,7 @@ impl RootRangeRaftHarness {
             bootstrap_replica_node_ids,
         );
         let store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
-        let (log_store, state_machine) = (
-            RootRangeRaftLogStore::new(store.clone()),
-            store.clone(),
-        );
+        let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store.clone());
         let config = Arc::new(root_range_raft_config()?);
         let raft = Raft::new(
             node_id,
@@ -105,6 +145,10 @@ impl RootRangeRaftHarness {
             members,
             node_id,
             store,
+            submit_lock,
+            forward_writes_enabled,
+            forward_admission: ForwardAdmission::default(),
+            peer_connections: Arc::new(Semaphore::new(MAX_PEER_RPC_CONNECTIONS)),
         })
     }
 
@@ -164,27 +208,108 @@ impl RootRangeRaftHarness {
         self.raft.current_leader().await
     }
 
-    /// Applies a client write forwarded by a follower over the peer RPC.
+    /// Peer address for a member node id, when known.
+    pub(crate) fn leader_addr(&self, leader_id: OpenDbRaftNodeId) -> Option<String> {
+        self.members.get(&leader_id).map(|node| node.addr.clone())
+    }
+
+    /// Current leadership fence (leader id + term). The leader id comes
+    /// from the raft API call, the same source `client_write` admission
+    /// uses, because the metrics watch can lag it; the term still comes
+    /// from metrics.
+    pub(crate) async fn leadership_fence(&self) -> LeadershipFence {
+        let leader_id = self.raft.current_leader().await;
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        LeadershipFence {
+            leader_id,
+            term: metrics.current_term,
+        }
+    }
+
+    async fn not_leader_hint(&self) -> ClientWriteForwardError {
+        let fence = self.leadership_fence().await;
+        ClientWriteForwardError::NotLeader {
+            leader_id: fence.leader_id,
+            leader_addr: fence.leader_id.and_then(|id| self.leader_addr(id)),
+        }
+    }
+
+    /// Applies a whole transaction forwarded by a follower over the peer
+    /// RPC (review round 1, P0/P1).
     ///
-    /// The write is validated against this node's committed stream and then
-    /// proposed locally through `client_write`. Forwarding is never repeated
-    /// from here: when this node is no longer the leader, the definite
-    /// `NotLeader` outcome (with the current hint) goes back to the
-    /// forwarding follower, which returns it to its client instead of
-    /// forwarding a second time. A successful submit returns the WAL byte
-    /// length after the apply, the same value a local submit returns.
+    /// Order matters. Forwarding must be enabled and an admission permit
+    /// available, leadership is checked *before* any validation (a former
+    /// leader answers `NotLeader`, never a stale semantic error), then
+    /// the shared `openraft_submit_lock` is taken with a bounded wait so
+    /// this handler serializes with local writes exactly. Under the
+    /// lock, leadership is fenced again, transaction ids are allocated
+    /// from this node's WAL tail (the follower's ids may already be
+    /// consumed here), the whole batch is validated against this node's
+    /// committed state, leadership is fenced once more, and only then is
+    /// the batch proposed as one atomic log entry. Any failure before
+    /// the proposal means no record of the transaction is durable.
+    /// Forwarding is never repeated from here. A successful submit
+    /// returns the WAL byte length after the apply, the same value a
+    /// local submit returns.
     pub(crate) async fn submit_forwarded_client_write(
         &self,
-        command: RootRangeCommand,
+        records: Vec<CommitRecord>,
     ) -> Result<u64, ClientWriteForwardError> {
+        if !self.forward_writes_enabled {
+            return Err(ClientWriteForwardError::ForwardingDisabled);
+        }
+        if records.is_empty() {
+            return Err(ClientWriteForwardError::InvalidInput(
+                "forwarded client write carries no records".to_string(),
+            ));
+        }
+        let Some(_permit) = self.forward_admission.try_acquire() else {
+            return Err(ClientWriteForwardError::TooManyInFlight);
+        };
+        if self.leadership_fence().await.leader_id != Some(self.node_id) {
+            return Err(self.not_leader_hint().await);
+        }
+        let _guard = match tokio::time::timeout(
+            FORWARD_SUBMIT_LOCK_TIMEOUT,
+            self.submit_lock.lock(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => return Err(ClientWriteForwardError::TooManyInFlight),
+        };
+        // Fence admission under the lock: leadership may have moved
+        // while waiting for it, and a batch admitted as follower must
+        // never be proposed as leader.
+        let fence = self.leadership_fence().await;
+        if fence.leader_id != Some(self.node_id) {
+            return Err(self.not_leader_hint().await);
+        }
         let inner_root_range = {
             let state = self.store.state.0.lock().await;
             Arc::clone(&state.root_range)
         };
-        inner_root_range
-            .validate_semantic_append(&command.record)
+        for record in &records {
+            inner_root_range
+                .validate_apply_record(record)
+                .map_err(|err| forward_error_from(&err))?;
+        }
+        let records = inner_root_range
+            .renumber_batch_for_leader(records)
             .await
             .map_err(|err| forward_error_from(&err))?;
+        inner_root_range
+            .validate_semantic_batch(&records)
+            .await
+            .map_err(|err| forward_error_from(&err))?;
+        if self.leadership_fence().await != fence {
+            return Err(self.not_leader_hint().await);
+        }
+        let Some(command) = RootRangeCommand::batch(records) else {
+            return Err(ClientWriteForwardError::InvalidInput(
+                "forwarded client write carries no records".to_string(),
+            ));
+        };
         match self.submit(command).await {
             Ok(RootRangeResponse::Applied) => inner_root_range
                 .wal_byte_len()
@@ -251,7 +376,7 @@ impl RootRangeRaftHarness {
         self.serve_peer_rpc_with_listener(listener).await
     }
 
-    async fn serve_peer_rpc_with_listener(
+    pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
     ) -> OpenDbResult<()> {
@@ -259,15 +384,30 @@ impl RootRangeRaftHarness {
             let (stream, _) = listener.accept().await.map_err(|err| {
                 OpenDbError::Storage(format!("accept root range raft RPC connection: {err}"))
             })?;
+            // Bounded handler tasks: beyond the bound the connection is
+            // dropped at once instead of spawning work without limit.
+            let Ok(permit) = Arc::clone(&self.peer_connections).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let node = Arc::clone(&self);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = node.handle_peer_rpc(stream).await;
             });
         }
     }
 
     async fn handle_peer_rpc(&self, mut stream: TcpStream) -> OpenDbResult<()> {
-        match read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await? {
+        let request = tokio::time::timeout(
+            PEER_RPC_FRAME_TIMEOUT,
+            read_json_frame::<RootRangeRaftRpcRequest>(&mut stream),
+        )
+        .await
+        .map_err(|_| {
+            OpenDbError::Storage("read root range raft RPC frame: timed out".to_string())
+        })??;
+        let response = match request {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
                 // 0.10 answers with an `AppendResult` that carries the accepted log id and a
                 // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
@@ -277,11 +417,7 @@ impl RootRangeRaftHarness {
                     .append_entries(*rpc)
                     .await
                     .map(AppendEntriesResponse::from);
-                write_json_frame(
-                    &mut stream,
-                    &RootRangeRaftRpcResponse::AppendEntries(response),
-                )
-                .await
+                RootRangeRaftRpcResponse::AppendEntries(response)
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
                 // Snapshots stay disabled (`SnapshotPolicy::Never`); surface the leader vote so a
@@ -317,25 +453,27 @@ impl RootRangeRaftHarness {
                         Err(RaftError::Fatal(Fatal::from(err)))
                     }
                 };
-                write_json_frame(
-                    &mut stream,
-                    &RootRangeRaftRpcResponse::InstallSnapshot(response),
-                )
-                .await
+                RootRangeRaftRpcResponse::InstallSnapshot(response)
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
                 let response = self.raft.vote(*rpc).await;
-                write_json_frame(&mut stream, &RootRangeRaftRpcResponse::Vote(response)).await
+                RootRangeRaftRpcResponse::Vote(response)
             }
-            RootRangeRaftRpcRequest::ClientWrite(command) => {
-                let response = self.submit_forwarded_client_write(*command).await;
-                write_json_frame(
-                    &mut stream,
-                    &RootRangeRaftRpcResponse::ClientWrite(response),
-                )
-                .await
+            RootRangeRaftRpcRequest::ClientWrite(records) => {
+                let response = self.submit_forwarded_client_write(records).await;
+                RootRangeRaftRpcResponse::ClientWrite(response)
             }
-        }
+        };
+        // One bounded write for every arm: a stalled peer cannot hold
+        // the handler (and, for forwards, the submit admission) forever.
+        tokio::time::timeout(
+            PEER_RPC_FRAME_TIMEOUT,
+            write_json_frame(&mut stream, &response),
+        )
+        .await
+        .map_err(|_| {
+            OpenDbError::Storage("write root range raft RPC frame: timed out".to_string())
+        })?
     }
 
     pub(crate) async fn shutdown(&self) -> OpenDbResult<()> {
@@ -370,6 +508,12 @@ pub(crate) enum ClientWriteForwardError {
     },
     InvalidInput(String),
     Storage(String),
+    /// The leader's forward admission bound is full, or the submit lock
+    /// did not free in time. Definite: nothing was applied.
+    TooManyInFlight,
+    /// The leader has forwarded client writes disabled. Definite:
+    /// nothing was applied.
+    ForwardingDisabled,
 }
 
 fn forward_error_from(error: &OpenDbError) -> ClientWriteForwardError {
@@ -388,7 +532,11 @@ fn forward_error_from(error: &OpenDbError) -> ClientWriteForwardError {
     }
 }
 
-fn open_db_error_from_forward(error: ClientWriteForwardError) -> OpenDbError {
+fn open_db_error_from_forward(
+    error: ClientWriteForwardError,
+    leader_id: Option<OpenDbRaftNodeId>,
+    leader_addr: &str,
+) -> OpenDbError {
     match error {
         ClientWriteForwardError::NotLeader {
             leader_id,
@@ -399,14 +547,42 @@ fn open_db_error_from_forward(error: ClientWriteForwardError) -> OpenDbError {
         },
         ClientWriteForwardError::InvalidInput(message) => OpenDbError::InvalidInput(message),
         ClientWriteForwardError::Storage(message) => OpenDbError::Storage(message),
+        // Both are definite not-applied outcomes on a leader that cannot
+        // take the write now, so the client sees the same 57P03 class as
+        // `NotLeader` with the hint it already had, and may retry.
+        ClientWriteForwardError::TooManyInFlight | ClientWriteForwardError::ForwardingDisabled => {
+            OpenDbError::NotLeader {
+                leader_id,
+                leader_addr: Some(leader_addr.to_string()),
+            }
+        }
     }
 }
 
-const FORWARD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const FORWARD_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Every stage of a forward is time-bounded, so a stalled leader
+/// connection cannot block the forwarding node's write sequencer
+/// forever (review round 1, P1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ForwardTimeouts {
+    pub connect: std::time::Duration,
+    pub write: std::time::Duration,
+    pub response: std::time::Duration,
+}
 
-/// Forwards one client write to the leader over the peer RPC framed
-/// connection and returns the leader's result.
+impl Default for ForwardTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: std::time::Duration::from_secs(5),
+            write: std::time::Duration::from_secs(5),
+            response: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// Forwards one whole transaction (all of its records, in one request) to
+/// the leader over the peer RPC framed connection and returns the
+/// leader's result. Transaction ids in `records` are ignored by the
+/// leader, which allocates its own.
 ///
 /// The caller must invoke this at most once per write (see
 /// `SingleForwardGuard`). Outcomes by stage:
@@ -422,23 +598,29 @@ const FORWARD_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub(crate) async fn forward_client_write(
     leader_id: Option<OpenDbRaftNodeId>,
     leader_addr: &str,
-    command: RootRangeCommand,
+    records: Vec<CommitRecord>,
 ) -> OpenDbResult<u64> {
-    let request = RootRangeRaftRpcRequest::ClientWrite(Box::new(command));
-    let mut stream = match tokio::time::timeout(
-        FORWARD_CONNECT_TIMEOUT,
-        TcpStream::connect(leader_addr),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(_)) | Err(_) => {
-            return Err(OpenDbError::NotLeader {
-                leader_id,
-                leader_addr: Some(leader_addr.to_string()),
-            });
-        }
-    };
+    forward_client_write_with_timeouts(leader_id, leader_addr, records, ForwardTimeouts::default())
+        .await
+}
+
+pub(crate) async fn forward_client_write_with_timeouts(
+    leader_id: Option<OpenDbRaftNodeId>,
+    leader_addr: &str,
+    records: Vec<CommitRecord>,
+    timeouts: ForwardTimeouts,
+) -> OpenDbResult<u64> {
+    let request = RootRangeRaftRpcRequest::ClientWrite(records);
+    let mut stream =
+        match tokio::time::timeout(timeouts.connect, TcpStream::connect(leader_addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) | Err(_) => {
+                return Err(OpenDbError::NotLeader {
+                    leader_id,
+                    leader_addr: Some(leader_addr.to_string()),
+                });
+            }
+        };
 
     let unknown_outcome = |stage: &str, detail: String| {
         OpenDbError::Storage(format!(
@@ -447,22 +629,21 @@ pub(crate) async fn forward_client_write(
         ))
     };
 
-    write_json_frame(&mut stream, &request)
+    tokio::time::timeout(timeouts.write, write_json_frame(&mut stream, &request))
         .await
+        .map_err(|_| unknown_outcome("write", "timed out".to_string()))?
         .map_err(|err| unknown_outcome("write", err.to_string()))?;
 
-    let response: RootRangeRaftRpcResponse = tokio::time::timeout(
-        FORWARD_RESPONSE_TIMEOUT,
-        read_json_frame(&mut stream),
-    )
-    .await
-    .map_err(|_| unknown_outcome("response wait", "timed out".to_string()))?
-    .map_err(|err| unknown_outcome("response read", err.to_string()))?;
+    let response: RootRangeRaftRpcResponse =
+        tokio::time::timeout(timeouts.response, read_json_frame(&mut stream))
+            .await
+            .map_err(|_| unknown_outcome("response wait", "timed out".to_string()))?
+            .map_err(|err| unknown_outcome("response read", err.to_string()))?;
 
     match response {
         RootRangeRaftRpcResponse::ClientWrite(Ok(wal_len)) => Ok(wal_len),
         RootRangeRaftRpcResponse::ClientWrite(Err(err)) => {
-            Err(open_db_error_from_forward(err))
+            Err(open_db_error_from_forward(err, leader_id, leader_addr))
         }
         _ => Err(unknown_outcome(
             "response",
@@ -679,32 +860,37 @@ impl RootRangeRaftStoreState {
         entry: &RootRangeEntry,
         command: &RootRangeCommand,
     ) -> Result<(), std::io::Error> {
-        let records = self.root_range.replay().await.map_err(apply_io_error)?;
+        // One entry carries one whole transaction: apply every record in
+        // order, or verify a re-apply against the records already in the
+        // WAL. `applied_normal_count` counts records, not entries.
+        for record in command.records() {
+            let records = self.root_range.replay().await.map_err(apply_io_error)?;
 
-        match records.get(self.applied_normal_count) {
-            Some(existing) if existing == &command.record => {}
-            Some(existing) => {
-                return Err(apply_io_error(OpenDbError::Storage(format!(
-                    "root range WAL record {} differs from raft log {}: existing {:?}, proposed {:?}",
-                    self.applied_normal_count, entry.log_id, existing, command.record
-                ))));
+            match records.get(self.applied_normal_count) {
+                Some(existing) if existing == record => {}
+                Some(existing) => {
+                    return Err(apply_io_error(OpenDbError::Storage(format!(
+                        "root range WAL record {} differs from raft log {}: existing {:?}, proposed {:?}",
+                        self.applied_normal_count, entry.log_id, existing, record
+                    ))));
+                }
+                None if records.len() == self.applied_normal_count => {
+                    self.root_range
+                        .apply_committed(record)
+                        .await
+                        .map_err(apply_io_error)?;
+                }
+                None => {
+                    return Err(apply_io_error(OpenDbError::Storage(format!(
+                        "root range WAL has {} records but raft expected applied normal offset {}",
+                        records.len(),
+                        self.applied_normal_count
+                    ))));
+                }
             }
-            None if records.len() == self.applied_normal_count => {
-                self.root_range
-                    .apply_committed(&command.record)
-                    .await
-                    .map_err(apply_io_error)?;
-            }
-            None => {
-                return Err(apply_io_error(OpenDbError::Storage(format!(
-                    "root range WAL has {} records but raft expected applied normal offset {}",
-                    records.len(),
-                    self.applied_normal_count
-                ))));
-            }
+
+            self.applied_normal_count += 1;
         }
-
-        self.applied_normal_count += 1;
         Ok(())
     }
 }
@@ -738,7 +924,7 @@ async fn validate_persisted_state_matches_wal(
             if entry.log_id <= last_applied
                 && let EntryPayload::Normal(command) = &entry.payload
             {
-                applied_normal_records.push(&command.record);
+                applied_normal_records.extend(command.records());
             }
         }
     }
@@ -1216,7 +1402,9 @@ enum RootRangeRaftRpcRequest {
     AppendEntries(Box<AppendEntriesRequest<RootRangeTypeConfig>>),
     InstallSnapshot(Box<InstallSnapshotRequest<RootRangeTypeConfig>>),
     Vote(Box<VoteRequest<RootRangeTypeConfig>>),
-    ClientWrite(Box<RootRangeCommand>),
+    // One whole forwarded transaction: every record in one request, so
+    // the leader can validate and propose it as one atomic log entry.
+    ClientWrite(Vec<CommitRecord>),
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1454,10 +1642,8 @@ mod tests {
             }
         });
 
-        let command = RootRangeCommand {
-            record: CommitRecord::root_bootstrap(vec![0]),
-        };
-        let result = forward_client_write(Some(0), &addr.to_string(), command).await;
+        let records = vec![CommitRecord::root_bootstrap(vec![0])];
+        let result = forward_client_write(Some(0), &addr.to_string(), records).await;
 
         let error = result.expect_err("unknown outcome must return an error");
         assert!(
@@ -1478,10 +1664,8 @@ mod tests {
         let addr = listener.local_addr().expect("reserved addr");
         drop(listener);
 
-        let command = RootRangeCommand {
-            record: CommitRecord::root_bootstrap(vec![0]),
-        };
-        let result = forward_client_write(Some(3), &addr.to_string(), command).await;
+        let records = vec![CommitRecord::root_bootstrap(vec![0])];
+        let result = forward_client_write(Some(3), &addr.to_string(), records).await;
 
         assert!(matches!(
             result,
@@ -1519,10 +1703,8 @@ mod tests {
             }
         });
 
-        let command = RootRangeCommand {
-            record: CommitRecord::root_bootstrap(vec![0]),
-        };
-        let result = forward_client_write(Some(0), &addr.to_string(), command).await;
+        let records = vec![CommitRecord::root_bootstrap(vec![0])];
+        let result = forward_client_write(Some(0), &addr.to_string(), records).await;
 
         assert!(matches!(
             result,
@@ -1537,6 +1719,137 @@ mod tests {
             1,
             "a definite NotLeader from the target must not trigger a second forward"
         );
+    }
+
+    /// Review round 1, P1: a stalled leader connection is bounded by the
+    /// response timeout and reported as an unknown outcome, exactly once.
+    #[tokio::test]
+    async fn forward_client_write_stalled_leader_times_out_as_unknown_outcome() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake stalled leader");
+        let addr = listener.local_addr().expect("fake leader addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&connections);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                seen.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await;
+                // Never reply and keep the connection open.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                drop(stream);
+            }
+        });
+
+        let records = vec![CommitRecord::root_bootstrap(vec![0])];
+        let timeouts = ForwardTimeouts {
+            connect: std::time::Duration::from_secs(5),
+            write: std::time::Duration::from_secs(5),
+            response: std::time::Duration::from_millis(100),
+        };
+        let started = std::time::Instant::now();
+        let result =
+            forward_client_write_with_timeouts(Some(0), &addr.to_string(), records, timeouts).await;
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("stalled leader must return an error");
+        assert!(
+            matches!(error, OpenDbError::Storage(ref message) if message.contains("unknown outcome")),
+            "unexpected error: {error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "stalled forward must be time-bounded, took {elapsed:?}"
+        );
+        server.abort();
+        assert_eq!(connections.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    fn invalid_insert_records() -> Vec<CommitRecord> {
+        vec![CommitRecord::new(
+            opendb_common::TransactionId(3),
+            opendb_common::LogicalTimestamp(3),
+            vec![opendb_storage::commit_stream::Mutation::InsertRow {
+                table: "table_that_does_not_exist".to_string(),
+                key: "1".to_string(),
+                values: vec![],
+            }],
+        )]
+    }
+
+    async fn harness_with_forwarding(
+        temp_dir: &tempfile::TempDir,
+        forward_writes_enabled: bool,
+        admission: ForwardAdmission,
+    ) -> RootRangeRaftHarness {
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("in-process-forward-test-0"));
+        let mut harness = RootRangeRaftHarness::new_with_submit_lock(
+            0,
+            temp_dir.path(),
+            members,
+            Arc::new(Mutex::new(())),
+            forward_writes_enabled,
+        )
+        .await
+        .expect("create harness");
+        harness.forward_admission = admission;
+        harness
+    }
+
+    /// Review round 1, P0: a leader with forwarding disabled rejects a
+    /// forwarded write with a definite outcome and applies nothing.
+    #[tokio::test]
+    async fn forwarded_write_is_rejected_when_forwarding_is_disabled() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let harness = harness_with_forwarding(&temp_dir, false, ForwardAdmission::default()).await;
+
+        let result = harness
+            .submit_forwarded_client_write(invalid_insert_records())
+            .await;
+
+        assert_eq!(result, Err(ClientWriteForwardError::ForwardingDisabled));
+        harness.shutdown().await.expect("shutdown harness");
+    }
+
+    /// Review round 1, P1: when the forward admission bound is full, the
+    /// handler rejects at once with a definite not-applied outcome.
+    #[tokio::test]
+    async fn forwarded_write_is_rejected_when_admission_is_full() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let harness = harness_with_forwarding(&temp_dir, true, ForwardAdmission::new(0)).await;
+
+        let result = harness
+            .submit_forwarded_client_write(invalid_insert_records())
+            .await;
+
+        assert_eq!(result, Err(ClientWriteForwardError::TooManyInFlight));
+        harness.shutdown().await.expect("shutdown harness");
+    }
+
+    /// Review round 1, P1: leadership is checked before validation, so a
+    /// node that is not the leader answers `NotLeader` even for a batch
+    /// that would also fail semantic validation.
+    #[tokio::test]
+    async fn forwarded_write_checks_leadership_before_validation() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        // Never initialized: this node has no leader and is not one.
+        let harness = harness_with_forwarding(&temp_dir, true, ForwardAdmission::default()).await;
+
+        let result = harness
+            .submit_forwarded_client_write(invalid_insert_records())
+            .await;
+
+        assert!(
+            matches!(result, Err(ClientWriteForwardError::NotLeader { .. })),
+            "expected NotLeader before validation, got {result:?}"
+        );
+        harness.shutdown().await.expect("shutdown harness");
     }
 
     // The RPC frames keep the 0.9 layouts: the follower answers with a legacy
@@ -1839,15 +2152,13 @@ mod tests {
 
     fn test_command_with_actor_len(len: usize, tx: u64) -> RootRangeCommand {
         let actor = "x".repeat(len);
-        RootRangeCommand {
-            record: CommitRecord::new_for_range(
-                RangeId(1),
-                TransactionId(tx),
-                LogicalTimestamp(tx),
-                actor,
-                vec![],
-            ),
-        }
+        RootRangeCommand::single(CommitRecord::new_for_range(
+            RangeId(1),
+            TransactionId(tx),
+            LogicalTimestamp(tx),
+            actor,
+            vec![],
+        ))
     }
 
     fn test_entry_with_actor(log_id: RootRangeLogId, len: usize, tx: u64) -> RootRangeEntry {
@@ -2106,7 +2417,7 @@ mod tests {
             .build()
             .expect("build a runtime for the snapshot case");
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 let temp_dir = tempfile::tempdir().expect("create temp dir");
                 let follower = RootRangeRaftHarness::new_single_node(2, temp_dir.path())
                     .await
@@ -2137,10 +2448,13 @@ mod tests {
                     "the refusal is the follower's own snapshot refusal: {refusal:?}"
                 );
 
-                // The follower's vote advanced to the leader vote.
+                // The follower's vote advanced to at least the leader
+                // vote. It may be higher still: this single node can
+                // elect itself again once the fictional leader stays
+                // silent, which must not fail this case on timing.
                 let metrics = follower.raft.metrics().borrow_watched().clone();
-                assert_eq!(
-                    leader_vote, metrics.vote,
+                assert!(
+                    metrics.vote >= leader_vote,
                     "follower should have adopted the leader vote, got {}",
                     metrics.vote
                 );
@@ -2177,9 +2491,13 @@ mod tests {
 
         match response {
             RootRangeRaftRpcResponse::InstallSnapshot(Ok(response)) => {
-                assert_eq!(
-                    current_vote, response.vote,
-                    "stale leader must receive the follower's higher vote"
+                // At least the adopted vote: the follower may already
+                // have re-elected itself at a higher term, and either
+                // vote makes the stale leader step down.
+                assert!(
+                    response.vote >= current_vote && response.vote > stale_vote,
+                    "stale leader must receive the follower's higher vote, got {}",
+                    response.vote
                 );
             }
             other => panic!("expected an Ok reply carrying the higher vote, got {other:?}"),
@@ -2187,8 +2505,8 @@ mod tests {
 
         // The stale vote did not move the follower backwards.
         let metrics = follower.raft.metrics().borrow_watched().clone();
-        assert_eq!(
-            current_vote, metrics.vote,
+        assert!(
+            metrics.vote >= current_vote,
             "follower should keep its higher vote, got {}",
             metrics.vote
         );

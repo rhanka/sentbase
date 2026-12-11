@@ -1,5 +1,8 @@
-use crate::not_leader_retry::{NotLeaderRetryPolicy, SingleForwardGuard};
-use crate::raft::{forward_client_write, RootRangeRaftHarness, RootRangeResponse};
+use crate::not_leader_retry::{
+    FenceDecision, NotLeaderRetryPolicy, SingleForwardGuard, fence_decision,
+    forward_writes_enabled_from_env,
+};
+use crate::raft::{RootRangeRaftHarness, RootRangeResponse, forward_client_write};
 use opendb_common::perf_timing::PerfCounter;
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 
@@ -32,9 +35,53 @@ use tokio::sync::Mutex;
 // not depend directly on OpenRaft types.
 pub type OpenDbRaftNodeId = u64;
 
+/// One consensus proposal: a whole client transaction as one atomic unit.
+///
+/// The first record keeps the historical `record` field so log entries
+/// persisted before batch commands still decode; `tail_records` defaults to
+/// empty for them. A multi-record transaction replicates as this single
+/// command (review round 1, P1): either the entry commits and every record
+/// applies, or it does not and none does, so a leadership change can never
+/// leave half a transaction durable behind an error.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RootRangeCommand {
     pub record: CommitRecord,
+    #[serde(default)]
+    pub tail_records: Vec<CommitRecord>,
+}
+
+impl RootRangeCommand {
+    pub fn single(record: CommitRecord) -> Self {
+        Self {
+            record,
+            tail_records: Vec::new(),
+        }
+    }
+
+    /// Batch command for `records`; `None` when the batch is empty.
+    pub fn batch(records: Vec<CommitRecord>) -> Option<Self> {
+        let mut records = records.into_iter();
+        let record = records.next()?;
+        Some(Self {
+            record,
+            tail_records: records.collect(),
+        })
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &CommitRecord> {
+        std::iter::once(&self.record).chain(self.tail_records.iter())
+    }
+
+    pub fn record_count(&self) -> usize {
+        1 + self.tail_records.len()
+    }
+
+    pub fn into_records(self) -> Vec<CommitRecord> {
+        let mut records = Vec::with_capacity(self.record_count());
+        records.push(self.record);
+        records.extend(self.tail_records);
+        records
+    }
 }
 
 // openraft 0.10 requires `Display` on the application data type (it summaries log entries in
@@ -43,12 +90,77 @@ impl fmt::Display for RootRangeCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "RootRangeCommand(tx={}, ts={}, range={:?}, mutations={})",
+            "RootRangeCommand(tx={}, ts={}, range={:?}, records={}, mutations={})",
             self.record.tx_id.0,
             self.record.ts.0,
             self.record.range_id,
-            self.record.mutations.len()
+            self.record_count(),
+            self.records()
+                .map(|record| record.mutations.len())
+                .sum::<usize>()
         )
+    }
+}
+
+/// How this node may treat a client write right now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LeaderStatus {
+    Leader,
+    NotLeader {
+        leader_id: Option<OpenDbRaftNodeId>,
+        leader_addr: Option<String>,
+    },
+    Unknown,
+}
+
+impl LeaderStatus {
+    pub fn not_leader_error(&self) -> OpenDbError {
+        match self {
+            Self::NotLeader {
+                leader_id,
+                leader_addr,
+            } => OpenDbError::NotLeader {
+                leader_id: *leader_id,
+                leader_addr: leader_addr.clone(),
+            },
+            Self::Leader | Self::Unknown => OpenDbError::NotLeader {
+                leader_id: None,
+                leader_addr: None,
+            },
+        }
+    }
+}
+
+/// Submit-path options: the not-leader retry policy and whether forwarded
+/// client writes are enabled (off by default; see `not_leader_retry`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RootRangeOptions {
+    pub not_leader_retry: NotLeaderRetryPolicy,
+    pub forward_writes_enabled: bool,
+}
+
+impl RootRangeOptions {
+    pub fn new(not_leader_retry: NotLeaderRetryPolicy, forward_writes_enabled: bool) -> Self {
+        Self {
+            not_leader_retry,
+            forward_writes_enabled,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            not_leader_retry: NotLeaderRetryPolicy::from_env(),
+            forward_writes_enabled: forward_writes_enabled_from_env(),
+        }
+    }
+}
+
+impl From<NotLeaderRetryPolicy> for RootRangeOptions {
+    fn from(not_leader_retry: NotLeaderRetryPolicy) -> Self {
+        Self {
+            not_leader_retry,
+            forward_writes_enabled: forward_writes_enabled_from_env(),
+        }
     }
 }
 
@@ -126,6 +238,7 @@ pub struct RootRange {
     pub(crate) semantic_append_cache: Arc<Mutex<SemanticAppendCache>>,
     openraft_submit_lock: Arc<Mutex<()>>,
     not_leader_retry: NotLeaderRetryPolicy,
+    forward_writes_enabled: bool,
     pub(crate) bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
     #[cfg(test)]
     semantic_validation_rebuild_count: Arc<AtomicUsize>,
@@ -165,11 +278,25 @@ impl RootRange {
         authority: RootRangeAuthority,
         not_leader_retry: NotLeaderRetryPolicy,
     ) -> Arc<Self> {
+        Self::new_with_authority_and_options(
+            data_dir,
+            authority,
+            RootRangeOptions::from(not_leader_retry),
+        )
+    }
+
+    /// Local-path range with explicit submit options, including whether
+    /// forwarded client writes are enabled.
+    pub fn new_with_authority_and_options(
+        data_dir: impl AsRef<Path>,
+        authority: RootRangeAuthority,
+        options: RootRangeOptions,
+    ) -> Arc<Self> {
         Self::new_with_authority_and_bootstrap_replicas_and_retry(
             data_dir,
             authority,
             vec![0],
-            not_leader_retry,
+            options,
         )
     }
 
@@ -182,7 +309,7 @@ impl RootRange {
             data_dir,
             authority,
             bootstrap_replica_node_ids,
-            NotLeaderRetryPolicy::from_env(),
+            RootRangeOptions::from_env(),
         )
     }
 
@@ -190,7 +317,7 @@ impl RootRange {
         data_dir: impl AsRef<Path>,
         authority: RootRangeAuthority,
         mut bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
-        not_leader_retry: NotLeaderRetryPolicy,
+        options: RootRangeOptions,
     ) -> Arc<Self> {
         bootstrap_replica_node_ids.sort_unstable();
         bootstrap_replica_node_ids.dedup();
@@ -204,7 +331,8 @@ impl RootRange {
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
             openraft_submit_lock: Arc::new(Mutex::new(())),
-            not_leader_retry,
+            not_leader_retry: options.not_leader_retry,
+            forward_writes_enabled: options.forward_writes_enabled,
             bootstrap_replica_node_ids,
             #[cfg(test)]
             semantic_validation_rebuild_count: Arc::new(AtomicUsize::new(0)),
@@ -216,13 +344,8 @@ impl RootRange {
         node_id: OpenDbRaftNodeId,
         peers: Vec<RootRangePeer>,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
-        Self::new_raft_backed_with_retry(
-            data_dir,
-            node_id,
-            peers,
-            NotLeaderRetryPolicy::from_env(),
-        )
-        .await
+        Self::new_raft_backed_with_options(data_dir, node_id, peers, RootRangeOptions::from_env())
+            .await
     }
 
     /// Raft-backed range with an explicit not-leader retry policy; see
@@ -232,6 +355,23 @@ impl RootRange {
         node_id: OpenDbRaftNodeId,
         peers: Vec<RootRangePeer>,
         not_leader_retry: NotLeaderRetryPolicy,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::new_raft_backed_with_options(
+            data_dir,
+            node_id,
+            peers,
+            RootRangeOptions::from(not_leader_retry),
+        )
+        .await
+    }
+
+    /// Raft-backed range with explicit submit options, including whether
+    /// forwarded client writes are enabled.
+    pub async fn new_raft_backed_with_options(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        peers: Vec<RootRangePeer>,
+        options: RootRangeOptions,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         let members = peers
             .into_iter()
@@ -248,7 +388,21 @@ impl RootRange {
             )));
         }
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
-        let raft = Arc::new(RootRangeRaftHarness::new(node_id, data_dir.as_ref(), members).await?);
+        // One submit lock shared by local writes and by the leader-side
+        // forwarded-write handler in the harness, so validation and
+        // proposal admission serialize identically whichever path a write
+        // arrived by (review round 1, P0).
+        let submit_lock = Arc::new(Mutex::new(()));
+        let raft = Arc::new(
+            RootRangeRaftHarness::new_with_submit_lock(
+                node_id,
+                data_dir.as_ref(),
+                members,
+                Arc::clone(&submit_lock),
+                options.forward_writes_enabled,
+            )
+            .await?,
+        );
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
         let wal_writer = WalWriter::spawn(wal.clone());
         let root_range = Arc::new(Self {
@@ -258,8 +412,9 @@ impl RootRange {
             proposal_path: RootRangeProposalPath::OpenRaft(Arc::clone(&raft)),
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
-            openraft_submit_lock: Arc::new(Mutex::new(())),
-            not_leader_retry,
+            openraft_submit_lock: submit_lock,
+            not_leader_retry: options.not_leader_retry,
+            forward_writes_enabled: options.forward_writes_enabled,
             bootstrap_replica_node_ids,
             #[cfg(test)]
             semantic_validation_rebuild_count: Arc::new(AtomicUsize::new(0)),
@@ -299,7 +454,7 @@ impl RootRange {
                     None => {
                         self.validate_apply_record(&expected)?;
                         self.validate_replay_sequence(std::slice::from_ref(&expected))?;
-                        let response = raft.submit(RootRangeCommand { record: expected }).await?;
+                        let response = raft.submit(RootRangeCommand::single(expected)).await?;
                         if response == RootRangeResponse::Applied {
                             Ok(())
                         } else {
@@ -458,16 +613,70 @@ impl RootRange {
     /// `wal_byte_len()` round-trip). On the OpenRaft path the returned
     /// length is read from the local WAL after the apply settles; on the
     /// forwarded path it is the leader's WAL length reported in the reply.
+    /// Whether forwarded client writes are enabled on this range.
+    pub fn forward_writes_enabled(&self) -> bool {
+        self.forward_writes_enabled
+    }
+
+    /// Current leadership from the write path's point of view. The node
+    /// layer uses this before preparing a write, so a follower never
+    /// answers from stale local state when a leader hint is available.
+    pub async fn leader_status(&self) -> LeaderStatus {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => match raft.current_leader().await {
+                Some(leader_id) if leader_id == raft.node_id() => LeaderStatus::Leader,
+                Some(leader_id) => LeaderStatus::NotLeader {
+                    leader_id: Some(leader_id),
+                    leader_addr: raft.leader_addr(leader_id),
+                },
+                None => LeaderStatus::Unknown,
+            },
+            RootRangeProposalPath::Local(authority) => match authority {
+                RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
+                    LeaderStatus::Leader
+                }
+                RootRangeAuthority::Follower {
+                    leader_id,
+                    leader_addr,
+                } => LeaderStatus::NotLeader {
+                    leader_id: *leader_id,
+                    leader_addr: leader_addr.clone(),
+                },
+            },
+        }
+    }
+
     pub async fn submit(&self, command: RootRangeCommand) -> OpenDbResult<u64> {
-        self.validate_apply_record(&command.record)?;
+        for record in command.records() {
+            self.validate_apply_record(record)?;
+        }
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => {
-                let _guard = self.openraft_submit_lock.lock().await;
-                self.submit_openraft(raft, command).await
+                // The retry deadline starts here, before the submit lock,
+                // so lock acquisition, validation and `client_write` all
+                // count toward it, not only the sleeps (review round 1,
+                // P1). A node that already knows it is the leader waits
+                // for the lock without the deadline: it is not retrying.
+                let started = std::time::Instant::now();
+                let is_self_leader = raft.current_leader().await == Some(raft.node_id());
+                let _guard = if is_self_leader {
+                    self.openraft_submit_lock.lock().await
+                } else {
+                    let remaining = self.not_leader_retry.remaining(started.elapsed());
+                    match tokio::time::timeout(remaining, self.openraft_submit_lock.lock()).await {
+                        Ok(guard) => guard,
+                        // Nothing was proposed while waiting for the lock,
+                        // so the definite outcome is `NotLeader` with the
+                        // current hint once the deadline is spent.
+                        Err(_) => return Err(self.leader_status().await.not_leader_error()),
+                    }
+                };
+                self.submit_openraft(raft, command, started).await
             }
             RootRangeProposalPath::Local(authority) => match authority {
                 RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
-                    self.apply_committed(&command.record).await
+                    let records = command.into_records();
+                    self.apply_committed_batch(&records).await
                 }
                 RootRangeAuthority::Follower {
                     leader_id,
@@ -482,30 +691,92 @@ impl RootRange {
 
     /// OpenRaft submit with not-leader forwarding and bounded retry.
     ///
-    /// Semantic validation runs before every proposal attempt, under
-    /// `openraft_submit_lock` (held by the caller), so concurrent submits
-    /// stay serialized. The validation result is authoritative only when
-    /// this node is the leader: a follower's local stream may lag the
-    /// leader, so on a follower a validation failure does not block the
-    /// attempt — the local `client_write` yields the leader hint (or the
-    /// unknown-leader retry), and the leader validates again before
-    /// applying, so its result decides.
+    /// Runs under `openraft_submit_lock` (held by the caller), the same
+    /// lock the leader-side forwarded-write handler takes, so local and
+    /// forwarded writes serialize identically. Leadership is captured as
+    /// a fence before validation and re-checked under the lock before
+    /// proposing: if leadership moved, the batch is validated again under
+    /// the new fence, so a record validated as a follower is never
+    /// proposed as leader on the stale result (review round 1, P0). The
+    /// validation result is authoritative only when this node is the
+    /// leader: a follower's local stream may lag the leader, so on a
+    /// follower a validation failure does not block the attempt — the
+    /// local `client_write` yields the leader hint (or the unknown-leader
+    /// retry), and the leader re-validates the whole batch against its
+    /// own state before proposing, so its result decides.
+    ///
+    /// `started` is the submit entry instant: lock acquisition, every
+    /// validation and every non-leader `client_write` attempt count
+    /// toward the retry deadline. A leader proposal already admitted
+    /// under a valid fence is not cut off by the deadline; it is no
+    /// longer retry waiting.
     async fn submit_openraft(
         &self,
         raft: &RootRangeRaftHarness,
         command: RootRangeCommand,
+        started: std::time::Instant,
     ) -> OpenDbResult<u64> {
         let policy = self.not_leader_retry;
-        let started = std::time::Instant::now();
         let mut attempt = 0u32;
         let mut forward_guard = SingleForwardGuard::new();
+        let mut last_hint: (Option<OpenDbRaftNodeId>, Option<String>) = (None, None);
         loop {
-            let validation = self.validate_semantic_append(&command.record).await;
-            let is_self_leader = raft.current_leader().await == Some(raft.node_id());
-            if is_self_leader && let Err(err) = &validation {
-                return Err(err.clone());
+            // Leadership first, then validation: a former leader must not
+            // answer a stale semantic error when the current outcome is
+            // `NotLeader` with a hint (review round 1, P1).
+            let fence_before = raft.leadership_fence().await;
+            let records: Vec<CommitRecord> = command.records().cloned().collect();
+            let validation = self.validate_semantic_batch(&records).await;
+            let fence_now = raft.leadership_fence().await;
+            match fence_decision(fence_before, fence_now, raft.node_id(), validation.is_ok()) {
+                FenceDecision::Revalidate => {
+                    // Revalidation also counts toward the deadline: a
+                    // flapping leadership must not spin past it.
+                    if fence_now.leader_id != Some(raft.node_id())
+                        && !policy.should_retry(started.elapsed())
+                    {
+                        return Err(OpenDbError::NotLeader {
+                            leader_id: last_hint.0.or(fence_now.leader_id),
+                            leader_addr: last_hint.1.clone().or_else(|| {
+                                fence_now.leader_id.and_then(|id| raft.leader_addr(id))
+                            }),
+                        });
+                    }
+                    continue;
+                }
+                FenceDecision::RejectValidation => {
+                    return Err(validation.expect_err("fence rejected a valid batch"));
+                }
+                FenceDecision::Propose => {}
             }
-            match raft.submit(command.clone()).await {
+            let is_self_leader = fence_now.leader_id == Some(raft.node_id());
+            let attempt_result = if is_self_leader {
+                raft.submit(command.clone()).await
+            } else {
+                let remaining = policy.remaining(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(OpenDbError::NotLeader {
+                        leader_id: last_hint.0.or(fence_now.leader_id),
+                        leader_addr: last_hint.1.clone(),
+                    });
+                }
+                // A non-leader attempt normally answers at once with the
+                // hint and proposes nothing. If it overruns the rest of
+                // the deadline instead, its outcome is unknown and must
+                // not be retried.
+                match tokio::time::timeout(remaining, raft.submit(command.clone())).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(OpenDbError::Storage(
+                            "root range client write exceeded the not-leader retry deadline \
+                             and has unknown outcome; the write may have been applied and \
+                             was not retried"
+                                .to_string(),
+                        ));
+                    }
+                }
+            };
+            match attempt_result {
                 Ok(RootRangeResponse::Applied) => return self.wal.byte_len().await,
                 Ok(response) => {
                     return Err(OpenDbError::Storage(format!(
@@ -516,20 +787,24 @@ impl RootRange {
                     leader_id,
                     leader_addr,
                 }) => {
-                    if let Some(addr) =
-                        leader_addr.as_deref().filter(|addr| !addr.is_empty())
+                    last_hint = (leader_id, leader_addr.clone());
+                    if self.forward_writes_enabled
+                        && let Some(addr) = leader_addr.as_deref().filter(|addr| !addr.is_empty())
                     {
-                        // Forward exactly once. A forwarded write is never
-                        // sent again: `forward_client_write` maps an unknown
-                        // outcome to a `Storage` error instead of retrying.
+                        // Forward the whole transaction exactly once. A
+                        // forwarded write is never sent again:
+                        // `forward_client_write` maps an unknown outcome
+                        // to a `Storage` error instead of retrying.
                         if !forward_guard.mark_forwarded() {
                             return Err(OpenDbError::NotLeader {
                                 leader_id,
                                 leader_addr,
                             });
                         }
-                        return forward_client_write(leader_id, addr, command).await;
+                        return forward_client_write(leader_id, addr, command.into_records()).await;
                     }
+                    // Forwarding off or no leader known: bounded retry,
+                    // then `NotLeader` with the latest hint (57P03).
                     let elapsed = started.elapsed();
                     if policy.should_retry(elapsed) {
                         tokio::time::sleep(policy.delay_for_attempt(attempt, elapsed)).await;
@@ -551,20 +826,23 @@ impl RootRange {
         }
     }
 
-    /// Local-follower submit: forward once to the statically configured
-    /// leader, or wait out the not-leader deadline when no leader is known
-    /// and then fail with `NotLeader`. The local WAL is never touched; the
-    /// leader validates and applies the record.
+    /// Local-follower submit. With forwarding enabled, the whole
+    /// transaction forwards once to the statically configured leader.
+    /// With forwarding off (the default) or no leader known, the submit
+    /// waits out the not-leader deadline and then fails with `NotLeader`
+    /// carrying the leader hint. The local WAL is never touched.
     async fn submit_local_follower(
         &self,
         leader_id: Option<OpenDbRaftNodeId>,
         leader_addr: Option<String>,
         command: RootRangeCommand,
     ) -> OpenDbResult<u64> {
-        if let Some(addr) = leader_addr.as_deref().filter(|addr| !addr.is_empty()) {
+        if self.forward_writes_enabled
+            && let Some(addr) = leader_addr.as_deref().filter(|addr| !addr.is_empty())
+        {
             let mut forward_guard = SingleForwardGuard::new();
             debug_assert!(forward_guard.mark_forwarded());
-            return forward_client_write(leader_id, addr, command).await;
+            return forward_client_write(leader_id, addr, command.into_records()).await;
         }
         let policy = self.not_leader_retry;
         let started = std::time::Instant::now();
@@ -582,49 +860,35 @@ impl RootRange {
         }
     }
 
-    /// Submit N commands as a group. On the local (standalone / leader) path
-    /// this dispatches to `apply_committed_batch`, durably committing all
-    /// records with one fsync. The OpenRaft path falls back to per-record
-    /// `submit` because the current raft client API takes one command at a
-    /// time; callers that care about raft can iterate themselves. The local
-    /// follower path likewise forwards one record at a time, so a batch is
-    /// not atomic there: an error mid-batch leaves earlier records applied
-    /// on the leader and is returned to the caller.
+    /// Submit one transaction worth of records as a single atomic unit.
+    ///
+    /// Every record lands or none does, on every path: the local
+    /// standalone/leader path uses one WAL batch append, the OpenRaft
+    /// path proposes one batch command (one log entry), and the follower
+    /// path forwards the whole batch in one request for the leader to
+    /// validate and propose as one entry. A leadership change therefore
+    /// fails the transaction as a whole before any of its records is
+    /// durable (review round 1, P1).
     pub async fn submit_batch(&self, commands: Vec<RootRangeCommand>) -> OpenDbResult<u64> {
         if commands.is_empty() {
             return self.wal.byte_len().await;
         }
-        match &self.proposal_path {
-            RootRangeProposalPath::OpenRaft(_) => {
-                let mut last_len = 0u64;
-                for command in commands {
-                    last_len = self.submit(command).await?;
-                }
-                Ok(last_len)
-            }
-            RootRangeProposalPath::Local(authority) => match authority {
-                RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
-                    let records: Vec<CommitRecord> =
-                        commands.into_iter().map(|c| c.record).collect();
-                    self.apply_committed_batch(&records).await
-                }
-                RootRangeAuthority::Follower {
-                    leader_id,
-                    leader_addr,
-                } => {
-                    let mut last_len = 0u64;
-                    for command in commands {
-                        last_len = self
-                            .submit_local_follower(
-                                *leader_id,
-                                leader_addr.clone(),
-                                command,
-                            )
-                            .await?;
-                    }
-                    Ok(last_len)
-                }
-            },
+        let records: Vec<CommitRecord> = commands
+            .into_iter()
+            .flat_map(|c| c.into_records())
+            .collect();
+        let Some(command) = RootRangeCommand::batch(records) else {
+            return self.wal.byte_len().await;
+        };
+        self.submit(command).await
+    }
+
+    /// Submit records directly as one atomic transaction; see
+    /// [`Self::submit_batch`].
+    pub async fn submit_records(&self, records: Vec<CommitRecord>) -> OpenDbResult<u64> {
+        match RootRangeCommand::batch(records) {
+            Some(command) => self.submit(command).await,
+            None => self.wal.byte_len().await,
         }
     }
 
@@ -734,6 +998,52 @@ impl RootRange {
         let mut snapshot = self.semantic_snapshot_for_append().await?;
         self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
         Ok(snapshot)
+    }
+
+    /// Validate a whole transaction against this node's committed state,
+    /// applying each record to one candidate snapshot in order. Nothing
+    /// is written: the leader runs this on a forwarded batch before
+    /// proposing it, so an invalid record anywhere in the batch rejects
+    /// the whole transaction before any record is durable.
+    pub(crate) async fn validate_semantic_batch(
+        &self,
+        records: &[CommitRecord],
+    ) -> OpenDbResult<()> {
+        let mut snapshot = self.semantic_snapshot_for_append().await?;
+        for record in records {
+            self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
+        }
+        Ok(())
+    }
+
+    /// Re-allocate transaction ids for a batch against this node's WAL
+    /// tail. The leader runs this on forwarded batches, whose ids were
+    /// stamped from a possibly lagging follower tail, so the allocated
+    /// ids are authoritative here (review round 1, P1). Caller must hold
+    /// the submit lock so no other writer can take the same ids.
+    pub(crate) async fn renumber_batch_for_leader(
+        &self,
+        records: Vec<CommitRecord>,
+    ) -> OpenDbResult<Vec<CommitRecord>> {
+        let (tx_base, ts_base) = self
+            .replay()
+            .await?
+            .last()
+            .map(|record| (record.tx_id.0, record.ts.0))
+            .unwrap_or_default();
+        // Both counters must stay strictly increasing against the tail:
+        // a stream whose timestamps run ahead of its tx ids keeps that
+        // offset, otherwise `ts` follows the allocated tx id.
+        let ts_floor = ts_base.max(tx_base);
+        Ok(records
+            .into_iter()
+            .enumerate()
+            .map(|(offset, record)| CommitRecord {
+                tx_id: opendb_common::TransactionId(tx_base + 1 + offset as u64),
+                ts: opendb_common::LogicalTimestamp(ts_floor + 1 + offset as u64),
+                ..record
+            })
+            .collect())
     }
 
     /// Validate and apply one record against an already-fetched semantic
@@ -988,6 +1298,23 @@ impl RootRangePeerServer {
 
     pub async fn serve(&self, addr: SocketAddr) -> OpenDbResult<()> {
         Arc::clone(&self.raft).serve_peer_rpc(addr).await
+    }
+
+    /// Serve on an already-bound listener. Tests bind the listener first
+    /// and keep it, so the peer address is never released and re-reserved
+    /// between reservation and serve (review round 1, P2).
+    pub async fn serve_with_listener(&self, listener: std::net::TcpListener) -> OpenDbResult<()> {
+        listener.set_nonblocking(true).map_err(|err| {
+            OpenDbError::Storage(format!(
+                "set root range raft RPC listener nonblocking: {err}"
+            ))
+        })?;
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|err| {
+            OpenDbError::Storage(format!("adopt root range raft RPC listener: {err}"))
+        })?;
+        Arc::clone(&self.raft)
+            .serve_peer_rpc_with_listener(listener)
+            .await
     }
 
     pub async fn is_leader(&self, node_id: OpenDbRaftNodeId) -> bool {
@@ -1742,9 +2069,7 @@ mod tests {
         forged_record.range_id = RangeId(101);
 
         let result = root_range
-            .submit(RootRangeCommand {
-                record: forged_record,
-            })
+            .submit(RootRangeCommand::single(forged_record))
             .await;
 
         assert!(matches!(
@@ -1768,9 +2093,7 @@ mod tests {
         );
 
         let result = root_range
-            .submit(RootRangeCommand {
-                record: invalid_record,
-            })
+            .submit(RootRangeCommand::single(invalid_record))
             .await;
 
         assert!(matches!(result, Err(OpenDbError::InvalidInput(_))));
@@ -1799,9 +2122,7 @@ mod tests {
         invalid_record.version = CommitRecord::VERSION + 1;
 
         let result = root_range
-            .submit(RootRangeCommand {
-                record: invalid_record,
-            })
+            .submit(RootRangeCommand::single(invalid_record))
             .await;
 
         assert!(matches!(result, Err(OpenDbError::InvalidInput(_))));
@@ -1831,9 +2152,7 @@ mod tests {
         );
 
         root_range
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+            .submit(RootRangeCommand::single(record.clone()))
             .await
             .expect("leader submit");
 
@@ -1861,9 +2180,7 @@ mod tests {
         );
 
         root_range
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+            .submit(RootRangeCommand::single(record.clone()))
             .await
             .expect("submit root command");
 
@@ -1889,7 +2206,7 @@ mod tests {
             }],
         );
 
-        let result = root_range.submit(RootRangeCommand { record }).await;
+        let result = root_range.submit(RootRangeCommand::single(record)).await;
 
         assert!(matches!(
             result,
@@ -1920,14 +2237,12 @@ mod tests {
             .await
             .expect("initialize single-node root range raft");
         harness
-            .wait_for_leader(0, Duration::from_secs(3))
+            .wait_for_leader(0, Duration::from_secs(30))
             .await
             .expect("single node elects itself");
         let bootstrap_record = CommitRecord::root_bootstrap(vec![0]);
         harness
-            .submit(RootRangeCommand {
-                record: bootstrap_record.clone(),
-            })
+            .submit(RootRangeCommand::single(bootstrap_record.clone()))
             .await
             .expect("client_write root bootstrap");
 
@@ -1941,9 +2256,7 @@ mod tests {
         );
 
         let response = harness
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+            .submit(RootRangeCommand::single(record.clone()))
             .await
             .expect("client_write root range command");
 
@@ -1980,7 +2293,7 @@ mod tests {
             .await
             .expect("initialize single-node root range raft");
         peer_server
-            .wait_for_leader(0, Duration::from_secs(3))
+            .wait_for_leader(0, Duration::from_secs(30))
             .await
             .expect("single-node root range leader");
         bootstrap(&root_range).await;
@@ -1995,9 +2308,7 @@ mod tests {
         );
 
         root_range
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+            .submit(RootRangeCommand::single(record.clone()))
             .await
             .expect("submit through raft-backed root range");
 
@@ -2033,7 +2344,7 @@ mod tests {
             .await
             .expect("initialize single-node root range raft");
         peer_server
-            .wait_for_leader(0, Duration::from_secs(3))
+            .wait_for_leader(0, Duration::from_secs(30))
             .await
             .expect("single-node root range leader");
         bootstrap(&root_range).await;
@@ -2058,12 +2369,8 @@ mod tests {
         let right = root_range.clone();
 
         let (left_result, right_result) = tokio::join!(
-            left.submit(RootRangeCommand {
-                record: first.clone(),
-            }),
-            right.submit(RootRangeCommand {
-                record: second.clone(),
-            })
+            left.submit(RootRangeCommand::single(first.clone(),)),
+            right.submit(RootRangeCommand::single(second.clone(),))
         );
 
         let results = [&left_result, &right_result];
@@ -2112,7 +2419,7 @@ mod tests {
             .await
             .expect("initialize single-node root range raft");
         peer_server
-            .wait_for_leader(0, Duration::from_secs(3))
+            .wait_for_leader(0, Duration::from_secs(30))
             .await
             .expect("single-node root range leader");
         bootstrap(&root_range).await;
@@ -2126,9 +2433,7 @@ mod tests {
             }],
         );
         root_range
-            .submit(RootRangeCommand {
-                record: first_record.clone(),
-            })
+            .submit(RootRangeCommand::single(first_record.clone()))
             .await
             .expect("submit first root range command");
         peer_server
@@ -2145,7 +2450,7 @@ mod tests {
             .await
             .expect("restarted bootstrap is idempotent");
         restarted_peer_server
-            .wait_for_leader(0, Duration::from_secs(3))
+            .wait_for_leader(0, Duration::from_secs(30))
             .await
             .expect("restarted single-node root range leader without reinitialize");
 
@@ -2162,9 +2467,7 @@ mod tests {
             }],
         );
         restarted_root_range
-            .submit(RootRangeCommand {
-                record: second_record.clone(),
-            })
+            .submit(RootRangeCommand::single(second_record.clone()))
             .await
             .expect("submit second root range command after restart");
 
@@ -2184,53 +2487,9 @@ mod tests {
 
     #[tokio::test]
     async fn raft_backed_root_range_replicates_writes_over_peer_rpc() {
-        let addr_0 = reserve_loopback_addr();
-        let addr_1 = reserve_loopback_addr();
-        let temp_dir_0 = tempfile::tempdir().expect("create node 0 temp dir");
-        let temp_dir_1 = tempfile::tempdir().expect("create node 1 temp dir");
-        let peers = vec![
-            RootRangePeer {
-                node_id: 0,
-                addr: addr_0.to_string(),
-            },
-            RootRangePeer {
-                node_id: 1,
-                addr: addr_1.to_string(),
-            },
-        ];
-        let (root_range_0, peer_server_0) =
-            RootRange::new_raft_backed(temp_dir_0.path(), 0, peers.clone())
-                .await
-                .expect("create node 0 raft-backed root range");
-        let (root_range_1, peer_server_1) = RootRange::new_raft_backed(temp_dir_1.path(), 1, peers)
-            .await
-            .expect("create node 1 raft-backed root range");
-        let serve_0 = tokio::spawn({
-            let peer_server = peer_server_0.clone();
-            async move { peer_server.serve(addr_0).await }
-        });
-        let serve_1 = tokio::spawn({
-            let peer_server = peer_server_1.clone();
-            async move { peer_server.serve(addr_1).await }
-        });
-        peer_server_0
-            .initialize_cluster()
-            .await
-            .expect("initialize node 0 root range raft");
-        peer_server_1
-            .initialize_cluster()
-            .await
-            .expect("initialize node 1 root range raft");
-        let leader_id = peer_server_0
-            .wait_for_any_leader(Duration::from_secs(5))
-            .await
-            .expect("elect a root range leader");
-        let writer = if leader_id == 0 {
-            &root_range_0
-        } else {
-            &root_range_1
-        };
-        bootstrap(writer).await;
+        let cluster = start_two_node_cluster(RootRangeOptions::default()).await;
+        let writer = cluster.leader_range().clone();
+        bootstrap(&writer).await;
 
         let record = CommitRecord::new(
             TransactionId(18),
@@ -2241,29 +2500,22 @@ mod tests {
             }],
         );
         writer
-            .submit(RootRangeCommand {
-                record: record.clone(),
-            })
+            .submit(RootRangeCommand::single(record.clone()))
             .await
             .expect("submit through elected root range leader");
 
         wait_for_replayed_records(
-            &root_range_0,
-            with_bootstrap(&root_range_0, vec![record.clone()]),
+            &cluster.root_range_0,
+            with_bootstrap(&cluster.root_range_0, vec![record.clone()]),
         )
         .await;
-        wait_for_replayed_records(&root_range_1, with_bootstrap(&root_range_1, vec![record])).await;
+        wait_for_replayed_records(
+            &cluster.root_range_1,
+            with_bootstrap(&cluster.root_range_1, vec![record]),
+        )
+        .await;
 
-        serve_0.abort();
-        serve_1.abort();
-        peer_server_0
-            .shutdown()
-            .await
-            .expect("shutdown node 0 raft");
-        peer_server_1
-            .shutdown()
-            .await
-            .expect("shutdown node 1 raft");
+        cluster.shutdown().await;
     }
 
     #[tokio::test]
@@ -2287,7 +2539,7 @@ mod tests {
         );
 
         let started = std::time::Instant::now();
-        let result = root_range.submit(RootRangeCommand { record }).await;
+        let result = root_range.submit(RootRangeCommand::single(record)).await;
         let elapsed = started.elapsed();
 
         assert!(matches!(
@@ -2306,60 +2558,20 @@ mod tests {
             "submit overshot the retry deadline badly: {elapsed:?}"
         );
         assert_eq!(
-            root_range.replay().await.expect("replay after retry submit"),
+            root_range
+                .replay()
+                .await
+                .expect("replay after retry submit"),
             Vec::new()
         );
     }
 
     #[tokio::test]
     async fn raft_backed_follower_submit_forwards_write_to_leader() {
-        let addr_0 = reserve_loopback_addr();
-        let addr_1 = reserve_loopback_addr();
-        let temp_dir_0 = tempfile::tempdir().expect("create node 0 temp dir");
-        let temp_dir_1 = tempfile::tempdir().expect("create node 1 temp dir");
-        let peers = vec![
-            RootRangePeer {
-                node_id: 0,
-                addr: addr_0.to_string(),
-            },
-            RootRangePeer {
-                node_id: 1,
-                addr: addr_1.to_string(),
-            },
-        ];
-        let (root_range_0, peer_server_0) =
-            RootRange::new_raft_backed(temp_dir_0.path(), 0, peers.clone())
-                .await
-                .expect("create node 0 raft-backed root range");
-        let (root_range_1, peer_server_1) = RootRange::new_raft_backed(temp_dir_1.path(), 1, peers)
-            .await
-            .expect("create node 1 raft-backed root range");
-        let serve_0 = tokio::spawn({
-            let peer_server = peer_server_0.clone();
-            async move { peer_server.serve(addr_0).await }
-        });
-        let serve_1 = tokio::spawn({
-            let peer_server = peer_server_1.clone();
-            async move { peer_server.serve(addr_1).await }
-        });
-        peer_server_0
-            .initialize_cluster()
-            .await
-            .expect("initialize node 0 root range raft");
-        peer_server_1
-            .initialize_cluster()
-            .await
-            .expect("initialize node 1 root range raft");
-        let leader_id = peer_server_0
-            .wait_for_any_leader(Duration::from_secs(5))
-            .await
-            .expect("elect a root range leader");
-        let (leader_range, follower_range) = if leader_id == 0 {
-            (&root_range_0, &root_range_1)
-        } else {
-            (&root_range_1, &root_range_0)
-        };
-        bootstrap(leader_range).await;
+        let cluster = start_two_node_cluster(forward_enabled_options()).await;
+        let leader_range = cluster.leader_range().clone();
+        let follower_range = cluster.follower_range().clone();
+        bootstrap(&leader_range).await;
 
         let create = CommitRecord::new(
             TransactionId(18),
@@ -2370,18 +2582,19 @@ mod tests {
             }],
         );
         leader_range
-            .submit(RootRangeCommand {
-                record: create.clone(),
-            })
+            .submit(RootRangeCommand::single(create.clone()))
             .await
             .expect("create table through leader");
         wait_for_replayed_records(
-            &root_range_0,
-            with_bootstrap(&root_range_0, vec![create.clone()]),
+            &leader_range,
+            with_bootstrap(&leader_range, vec![create.clone()]),
         )
         .await;
-        wait_for_replayed_records(&root_range_1, with_bootstrap(&root_range_1, vec![create.clone()]))
-            .await;
+        wait_for_replayed_records(
+            &follower_range,
+            with_bootstrap(&follower_range, vec![create.clone()]),
+        )
+        .await;
 
         let insert = CommitRecord::new(
             TransactionId(19),
@@ -2398,15 +2611,13 @@ mod tests {
         // Write through the follower: the submit must forward to the leader
         // over the peer RPC and return the leader's result.
         follower_range
-            .submit(RootRangeCommand {
-                record: insert.clone(),
-            })
+            .submit(RootRangeCommand::single(insert.clone()))
             .await
             .expect("submit through follower forwards to leader");
 
-        let expected = with_bootstrap(leader_range, vec![create, insert]);
-        wait_for_replayed_records(leader_range, expected.clone()).await;
-        wait_for_replayed_records(follower_range, expected).await;
+        let expected = with_bootstrap(&leader_range, vec![create, insert]);
+        wait_for_replayed_records(&leader_range, expected.clone()).await;
+        wait_for_replayed_records(&follower_range, expected).await;
 
         // Read the value back from the leader: exactly one forwarded insert,
         // carrying the written value (no double apply).
@@ -2418,32 +2629,323 @@ mod tests {
             .iter()
             .flat_map(|record| record.mutations.iter())
             .filter_map(|mutation| match mutation {
-                Mutation::InsertRow { values, .. } => values.first().and_then(|value| match &value.value {
-                    Value::Int64(number) => Some(*number),
-                    _ => None,
-                }),
+                Mutation::InsertRow { values, .. } => {
+                    values.first().and_then(|value| match &value.value {
+                        Value::Int64(number) => Some(*number),
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(forwarded_values, vec![42]);
 
-        serve_0.abort();
-        serve_1.abort();
-        peer_server_0
-            .shutdown()
+        cluster.shutdown().await;
+    }
+
+    fn insert_row_record(tx: u64, table: &str, id: i64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(tx),
+            vec![Mutation::InsertRow {
+                table: table.to_string(),
+                key: id.to_string(),
+                values: vec![ColumnValue {
+                    column: "id".to_string(),
+                    value: Value::Int64(id),
+                }],
+            }],
+        )
+    }
+
+    /// Review round 1, P0: with forwarding off (the default), a follower
+    /// runs the bounded retry and then returns `NotLeader` with the
+    /// leader hint; nothing reaches the leader.
+    #[tokio::test]
+    async fn forwarding_disabled_follower_submit_retries_then_returns_hint() {
+        let options = RootRangeOptions::new(NotLeaderRetryPolicy::from_deadline_ms(150), false);
+        let cluster = start_two_node_cluster(options).await;
+        let leader_range = cluster.leader_range().clone();
+        let follower_range = cluster.follower_range().clone();
+        bootstrap(&leader_range).await;
+        wait_for_replayed_records(&follower_range, with_bootstrap(&follower_range, vec![])).await;
+
+        let record = CommitRecord::new(
+            TransactionId(18),
+            LogicalTimestamp(22),
+            vec![Mutation::CreateTable {
+                table: "never_forwarded".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        let started = std::time::Instant::now();
+        let result = follower_range
+            .submit(RootRangeCommand::single(record))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                result,
+                Err(OpenDbError::NotLeader {
+                    leader_id: Some(_),
+                    leader_addr: Some(_),
+                })
+            ),
+            "expected NotLeader with a hint, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "submit must wait out the retry deadline, returned after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "submit overshot the retry deadline badly: {elapsed:?}"
+        );
+        assert_eq!(
+            leader_range.replay().await.expect("replay leader").len(),
+            1,
+            "only the bootstrap record may be on the leader"
+        );
+
+        cluster.shutdown().await;
+    }
+
+    /// Review round 1, P1: the retry deadline covers submit-lock
+    /// acquisition. With the follower's submit lock held, a follower
+    /// submit returns `NotLeader` when the deadline is spent instead of
+    /// waiting for the lock without bound.
+    #[tokio::test]
+    async fn follower_submit_lock_wait_is_bounded_by_the_retry_deadline() {
+        let options = RootRangeOptions::new(NotLeaderRetryPolicy::from_deadline_ms(150), true);
+        let cluster = start_two_node_cluster(options).await;
+        let leader_range = cluster.leader_range().clone();
+        let follower_range = cluster.follower_range().clone();
+        bootstrap(&leader_range).await;
+
+        let _held = follower_range.openraft_submit_lock.lock().await;
+        let started = std::time::Instant::now();
+        let result = follower_range
+            .submit(RootRangeCommand::single(insert_row_record(
+                18, "whatever", 1,
+            )))
+            .await;
+        let elapsed = started.elapsed();
+        drop(_held);
+
+        assert!(matches!(result, Err(OpenDbError::NotLeader { .. })));
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "lock wait must count toward the deadline, returned after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "lock wait overshot the deadline badly: {elapsed:?}"
+        );
+
+        cluster.shutdown().await;
+    }
+
+    /// Review round 1, P1: a forwarded transaction is atomic and its
+    /// transaction ids are allocated by the leader. A batch whose second
+    /// record is invalid lands nothing; a valid batch stamped with stale
+    /// follower ids lands with leader-allocated ids.
+    #[tokio::test]
+    async fn forwarded_batch_is_atomic_and_leader_allocates_tx_ids() {
+        let cluster = start_two_node_cluster(forward_enabled_options()).await;
+        let leader_range = cluster.leader_range().clone();
+        let follower_range = cluster.follower_range().clone();
+        bootstrap(&leader_range).await;
+
+        let create = CommitRecord::new(
+            TransactionId(40),
+            LogicalTimestamp(40),
+            vec![Mutation::CreateTable {
+                table: "atomic_events".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        leader_range
+            .submit(RootRangeCommand::single(create.clone()))
             .await
-            .expect("shutdown node 0 raft");
-        peer_server_1
-            .shutdown()
+            .expect("create table through leader");
+        wait_for_replayed_records(
+            &follower_range,
+            with_bootstrap(&follower_range, vec![create.clone()]),
+        )
+        .await;
+
+        // Duplicate primary key inside one transaction: the whole batch
+        // must fail before any record is durable on the leader.
+        let duplicate_batch = vec![
+            insert_row_record(5, "atomic_events", 1),
+            insert_row_record(6, "atomic_events", 1),
+        ];
+        let failed = follower_range.submit_records(duplicate_batch).await;
+        assert!(failed.is_err(), "duplicate batch must fail: {failed:?}");
+        assert_eq!(
+            leader_range.replay().await.expect("replay leader").len(),
+            2,
+            "no record of a failed transaction may land on the leader"
+        );
+
+        // Stale ids 5 and 6 are already below the leader tail (40): the
+        // leader must allocate 41 and 42 instead of rejecting the batch.
+        follower_range
+            .submit_records(vec![
+                insert_row_record(5, "atomic_events", 1),
+                insert_row_record(6, "atomic_events", 2),
+            ])
             .await
-            .expect("shutdown node 1 raft");
+            .expect("forwarded batch with stale ids lands via leader allocation");
+        let leader_records = leader_range.replay().await.expect("replay leader");
+        let tx_ids: Vec<u64> = leader_records.iter().map(|record| record.tx_id.0).collect();
+        assert_eq!(tx_ids.len(), 4);
+        assert_eq!(tx_ids[2], 41);
+        assert_eq!(tx_ids[3], 42);
+
+        cluster.shutdown().await;
+    }
+
+    /// Review round 1, P0/P2: concurrent writers through one follower
+    /// serialize on the shared submit lock and land exactly once each,
+    /// even though every record carries the same stale follower tx id.
+    #[tokio::test]
+    async fn concurrent_forwarded_writers_land_exactly_once() {
+        let cluster = start_two_node_cluster(forward_enabled_options()).await;
+        let leader_range = cluster.leader_range().clone();
+        let follower_range = cluster.follower_range().clone();
+        bootstrap(&leader_range).await;
+
+        let create = CommitRecord::new(
+            TransactionId(40),
+            LogicalTimestamp(40),
+            vec![Mutation::CreateTable {
+                table: "concurrent_events".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        leader_range
+            .submit(RootRangeCommand::single(create.clone()))
+            .await
+            .expect("create table through leader");
+        wait_for_replayed_records(
+            &follower_range,
+            with_bootstrap(&follower_range, vec![create]),
+        )
+        .await;
+
+        let mut handles = Vec::new();
+        for id in 0..8_i64 {
+            let follower = follower_range.clone();
+            handles.push(tokio::spawn(async move {
+                // Every writer starts from the same stale follower tx id.
+                // A definite rejection (nothing applied) is retried with
+                // an id re-derived from the local tail, exactly like the
+                // node write sequencer does; an unknown outcome is never
+                // retried. If leadership flaps to this node mid-test, the
+                // retry then lands locally as leader instead of failing
+                // the case on election timing.
+                let mut tx = 7_u64;
+                loop {
+                    match follower
+                        .submit(RootRangeCommand::single(insert_row_record(
+                            tx,
+                            "concurrent_events",
+                            id,
+                        )))
+                        .await
+                    {
+                        Ok(wal_len) => break Ok(wal_len),
+                        Err(
+                            error @ (OpenDbError::NotLeader { .. } | OpenDbError::InvalidInput(_)),
+                        ) => {
+                            let tail = follower
+                                .replay()
+                                .await
+                                .expect("replay follower tail")
+                                .last()
+                                .map(|record| record.tx_id.0)
+                                .unwrap_or_default();
+                            if tail + 1 == tx {
+                                break Err(error);
+                            }
+                            tx = tail + 1;
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle
+                .await
+                .expect("join forwarded writer")
+                .expect("forwarded writer succeeds");
+        }
+
+        let deadline = tokio::time::Instant::now() + CLUSTER_WAIT;
+        let leader_records = loop {
+            let records = leader_range.replay().await.expect("replay leader");
+            if records.len() == 10 {
+                break records;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "leader holds {} records, expected 10",
+                records.len()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut ids: Vec<i64> = leader_records
+            .iter()
+            .flat_map(|record| record.mutations.iter())
+            .filter_map(|mutation| match mutation {
+                Mutation::InsertRow { key, .. } => key.parse::<i64>().ok(),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
+        let mut tx_ids: Vec<u64> = leader_records.iter().map(|record| record.tx_id.0).collect();
+        tx_ids.sort_unstable();
+        tx_ids.dedup();
+        assert_eq!(tx_ids.len(), 10, "every record must carry a unique tx id");
+
+        cluster.shutdown().await;
+    }
+
+    /// Log entries persisted before batch commands carry only `record`;
+    /// they must still decode, with an empty tail.
+    #[test]
+    fn legacy_single_record_command_json_still_decodes() {
+        let record = insert_row_record(9, "legacy_events", 3);
+        let legacy = serde_json::json!({ "record": record });
+        let command: RootRangeCommand =
+            serde_json::from_value(legacy).expect("decode legacy command");
+        assert_eq!(command.record_count(), 1);
+        assert_eq!(command.record.tx_id.0, 9);
     }
 
     async fn bootstrap(root_range: &RootRange) {
-        root_range
-            .ensure_bootstrapped()
-            .await
-            .expect("bootstrap root range");
+        // Like the node binary's maintenance loop: a leader that steps
+        // down between election and bootstrap answers `NotLeader`, so
+        // retry until the bootstrap is observable instead of assuming
+        // one attempt lands.
+        let deadline = tokio::time::Instant::now() + CLUSTER_WAIT;
+        loop {
+            match root_range.ensure_bootstrapped().await {
+                Ok(()) => return,
+                Err(OpenDbError::NotLeader { .. }) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "bootstrap never landed"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("bootstrap root range: {error}"),
+            }
+        }
     }
 
     fn with_bootstrap(root_range: &RootRange, records: Vec<CommitRecord>) -> Vec<CommitRecord> {
@@ -2452,11 +2954,142 @@ mod tests {
         expected
     }
 
-    fn reserve_loopback_addr() -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-        let addr = listener.local_addr().expect("read reserved loopback addr");
-        drop(listener);
-        addr
+    /// Bind a loopback listener and keep it: the address is never
+    /// released between reservation and serve, so another process
+    /// cannot take the port in between (review round 1, P2).
+    fn bound_loopback_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let addr = listener.local_addr().expect("read bound loopback addr");
+        (listener, addr)
+    }
+
+    /// Generous bound for waits on observable cluster state (an elected
+    /// leader, a replicated WAL). The wait itself polls state, never a
+    /// fixed sleep, so a loaded machine only needs more of the bound.
+    const CLUSTER_WAIT: Duration = Duration::from_secs(60);
+
+    /// At most two in-process clusters run at once. Elections are
+    /// wall-clock sensitive inside openraft, so running every cluster
+    /// test in parallel on a loaded machine starves heartbeat tasks and
+    /// makes even generous bounds flaky; the gate keeps the waits about
+    /// observable state, not about scheduler luck.
+    static CLUSTER_GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+
+    fn cluster_gate() -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(CLUSTER_GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))))
+    }
+
+    struct TwoNodeCluster {
+        root_range_0: Arc<RootRange>,
+        root_range_1: Arc<RootRange>,
+        peer_server_0: RootRangePeerServer,
+        peer_server_1: RootRangePeerServer,
+        serve_0: tokio::task::JoinHandle<OpenDbResult<()>>,
+        serve_1: tokio::task::JoinHandle<OpenDbResult<()>>,
+        leader_id: u64,
+        _temp_dir_0: tempfile::TempDir,
+        _temp_dir_1: tempfile::TempDir,
+        _gate_permit: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    impl TwoNodeCluster {
+        fn leader_range(&self) -> &Arc<RootRange> {
+            if self.leader_id == 0 {
+                &self.root_range_0
+            } else {
+                &self.root_range_1
+            }
+        }
+
+        fn follower_range(&self) -> &Arc<RootRange> {
+            if self.leader_id == 0 {
+                &self.root_range_1
+            } else {
+                &self.root_range_0
+            }
+        }
+
+        async fn shutdown(self) {
+            self.serve_0.abort();
+            self.serve_1.abort();
+            self.peer_server_0
+                .shutdown()
+                .await
+                .expect("shutdown node 0 raft");
+            self.peer_server_1
+                .shutdown()
+                .await
+                .expect("shutdown node 1 raft");
+        }
+    }
+
+    async fn start_two_node_cluster(options: RootRangeOptions) -> TwoNodeCluster {
+        let gate_permit = cluster_gate()
+            .acquire_owned()
+            .await
+            .expect("acquire cluster gate");
+        let (listener_0, addr_0) = bound_loopback_listener();
+        let (listener_1, addr_1) = bound_loopback_listener();
+        let temp_dir_0 = tempfile::tempdir().expect("create node 0 temp dir");
+        let temp_dir_1 = tempfile::tempdir().expect("create node 1 temp dir");
+        let peers = vec![
+            RootRangePeer {
+                node_id: 0,
+                addr: addr_0.to_string(),
+            },
+            RootRangePeer {
+                node_id: 1,
+                addr: addr_1.to_string(),
+            },
+        ];
+        let (root_range_0, peer_server_0) =
+            RootRange::new_raft_backed_with_options(temp_dir_0.path(), 0, peers.clone(), options)
+                .await
+                .expect("create node 0 raft-backed root range");
+        let (root_range_1, peer_server_1) =
+            RootRange::new_raft_backed_with_options(temp_dir_1.path(), 1, peers, options)
+                .await
+                .expect("create node 1 raft-backed root range");
+        let serve_0 = tokio::spawn({
+            let peer_server = peer_server_0.clone();
+            async move { peer_server.serve_with_listener(listener_0).await }
+        });
+        let serve_1 = tokio::spawn({
+            let peer_server = peer_server_1.clone();
+            async move { peer_server.serve_with_listener(listener_1).await }
+        });
+        peer_server_0
+            .initialize_cluster()
+            .await
+            .expect("initialize node 0 root range raft");
+        peer_server_1
+            .initialize_cluster()
+            .await
+            .expect("initialize node 1 root range raft");
+        let leader_id = peer_server_0
+            .wait_for_any_leader(CLUSTER_WAIT)
+            .await
+            .expect("elect a root range leader");
+        TwoNodeCluster {
+            root_range_0,
+            root_range_1,
+            peer_server_0,
+            peer_server_1,
+            serve_0,
+            serve_1,
+            leader_id,
+            _temp_dir_0: temp_dir_0,
+            _temp_dir_1: temp_dir_1,
+            _gate_permit: gate_permit,
+        }
+    }
+
+    fn forward_enabled_options() -> RootRangeOptions {
+        // The deadline covers submit-lock queueing, so concurrent
+        // writers in these tests need a budget that fits the queue on a
+        // loaded machine; the deadline-specific tests set their own.
+        RootRangeOptions::new(NotLeaderRetryPolicy::from_deadline_ms(30_000), true)
     }
 
     fn id_columns() -> Vec<ColumnDefinition> {
@@ -2500,7 +3133,7 @@ mod tests {
     }
 
     async fn wait_for_replayed_records(root_range: &RootRange, expected: Vec<CommitRecord>) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + CLUSTER_WAIT;
         loop {
             if root_range.replay().await.expect("replay root range WAL") == expected {
                 return;

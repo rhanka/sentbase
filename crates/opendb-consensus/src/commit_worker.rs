@@ -35,7 +35,7 @@
 //! a `send` + `await reply` hop (~5 µs) on top of the existing
 //! validate + fsync path — same as E.1's `WalWriter` overhead.
 
-use crate::root_range::{RootRange, RootRangeCommand, RootRangeProposalPathKind};
+use crate::root_range::{RootRange, RootRangeProposalPathKind};
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::CommitRecord;
 use std::sync::Arc;
@@ -86,13 +86,15 @@ impl CommitWorker {
 async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRequest>) {
     while let Some(first) = rx.recv().await {
         // Raft-backed and local-follower ranges propose through
-        // `RootRange::submit` so leadership checks, leader forwarding, and
-        // the bounded not-leader retry apply to every client write. The
-        // coalesced direct-WAL path below stays for the local
-        // standalone/leader path, where there is no peer to replicate to.
-        // On this branch records submit one at a time; a failure mid-batch
-        // leaves earlier records applied (the same semantics as
-        // `RootRange::submit_batch` on the OpenRaft path).
+        // `RootRange::submit_records` so leadership checks, leader
+        // forwarding, and the bounded not-leader retry apply to every
+        // client write. The coalesced direct-WAL path below stays for the
+        // local standalone/leader path, where there is no peer to
+        // replicate to. Each request is one transaction and submits as
+        // one atomic batch (one raft entry, or one forward request), so
+        // a leadership change mid-transaction fails the whole request
+        // before any of its records is durable instead of reporting an
+        // error after a partial commit (review round 1, P1).
         if root_range.proposal_path_kind() != RootRangeProposalPathKind::LocalPath {
             let mut batch: Vec<CommitRequest> = vec![first];
             while let Ok(req) = rx.try_recv() {
@@ -103,13 +105,7 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
                     let _ = req.reply.send(root_range.wal.byte_len().await);
                     continue;
                 }
-                let mut result = Ok(0u64);
-                for record in req.records {
-                    result = root_range.submit(RootRangeCommand { record }).await;
-                    if result.is_err() {
-                        break;
-                    }
-                }
+                let result = root_range.submit_records(req.records).await;
                 let _ = req.reply.send(result);
             }
             continue;
@@ -328,6 +324,35 @@ mod tests {
         let records = root_range.replay().await.expect("replay");
         // Bootstrap + CreateTable + N inserts.
         assert_eq!(records.len() as u64, 2 + n);
+    }
+
+    /// Review round 1, P1: on a follower range the worker submits the
+    /// whole request through the consensus boundary; a failed forward
+    /// applies nothing locally.
+    #[tokio::test]
+    async fn commit_worker_follower_batch_fails_as_one_unit() {
+        use crate::not_leader_retry::NotLeaderRetryPolicy;
+        use crate::root_range::{RootRangeAuthority, RootRangeOptions};
+        use opendb_common::OpenDbError;
+
+        let temp = tempfile::tempdir().expect("temp");
+        let root_range = RootRange::new_with_authority_and_options(
+            temp.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:1".to_string())),
+            RootRangeOptions::new(NotLeaderRetryPolicy::from_deadline_ms(0), true),
+        );
+        let worker = CommitWorker::spawn(root_range.clone());
+
+        let result = worker
+            .commit(vec![user_table_record(), user_row(3, 12, 1, "Ada")])
+            .await;
+
+        assert!(matches!(result, Err(OpenDbError::NotLeader { .. })));
+        assert_eq!(
+            root_range.replay().await.expect("replay follower").len(),
+            0,
+            "a follower batch that fails to forward must apply nothing"
+        );
     }
 
     #[tokio::test]
