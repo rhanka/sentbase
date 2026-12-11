@@ -48,7 +48,7 @@ function stripCode(text: string): string {
       continue;
     }
     buffered.push(line);
-    const closing = /^\s*(`{3,}|~{3,})\s*$/.exec(line)?.[1];
+    const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line)?.[1];
     if (closing && closing[0] === fenceMarker && closing.length >= fenceLength) {
       fenceMarker = null;
       buffered = [];
@@ -60,7 +60,7 @@ function stripCode(text: string): string {
 
 function linkDestinations(text: string): string[] {
   const destinations: string[] = [];
-  const inline = /!?\[[^\]]*\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+"[^"]*")?\s*\)/g;
+  const inline = /!?\[[^\]]*\]\(\s*(<[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
   for (const match of text.matchAll(inline)) {
     const raw = match[1];
     if (raw) destinations.push(raw);
@@ -167,6 +167,34 @@ describe("markdown link destinations only under docs/ and plan/ (not code-span c
       "",
     ].join("\n");
     expect(brokenLinksFor(content)).toEqual(["docs/index.md -> ./missing-real.md"]);
+  });
+
+  it("does not close a fence on a line indented by four spaces", () => {
+    const content = [
+      "# Index",
+      "",
+      "```text",
+      "    ```",
+      "[inside](./missing-inside.md)",
+      "```",
+      "",
+      "[outside](./missing-outside.md)",
+      "",
+    ].join("\n");
+    expect(brokenLinksFor(content)).toEqual(["docs/index.md -> ./missing-outside.md"]);
+  });
+
+  it("checks links with single-quoted titles", () => {
+    expect(brokenLinksFor("# Index\n\n[ok](./target.md 'T')\n\n[bad](./missing-title.md 'T')\n")).toEqual([
+      "docs/index.md -> ./missing-title.md",
+    ]);
+  });
+
+  it("checks destinations with balanced parentheses", () => {
+    expect(brokenLinksFor("# Index\n\n[bad](./missing(1).md)\n\n[bad2](./missing(a)(b).md \"T\")\n")).toEqual([
+      "docs/index.md -> ./missing(1).md",
+      "docs/index.md -> ./missing(a)(b).md",
+    ]);
   });
 
   it("reports a destination that resolves outside the repository root", () => {
