@@ -57,6 +57,7 @@ RUN sha256sum -c /out/s5cmd.sha256
 FROM debian:bookworm-slim@sha256:${"1".repeat(64)} AS download-kubectl
 ADD --checksum=sha256:${SHA_EXE} ${KUBECTL_URL} /out/
 FROM debian:bookworm-slim@sha256:${"2".repeat(64)}
+ARG SENTBASE_RUNNER_PLATFORM
 COPY --from=download-s5cmd /out/s5cmd /usr/local/bin/s5cmd
 COPY --from=download-kubectl /out/kubectl /usr/local/bin/kubectl
 `;
@@ -135,6 +136,14 @@ describe("runner image inputs: instruction structure", () => {
     drop(root);
   });
 
+  it("refuses a Dockerfile that never declares the platform it is passed", () => {
+    // Review round 3, P2: `--build-arg=SENTBASE_RUNNER_PLATFORM=...` with no `ARG` declaration is silently
+    // ignored by the builder, so the baked platform went unchecked.
+    const root = tree({ dockerfile: DOCKERFILE.replace("ARG SENTBASE_RUNNER_PLATFORM\n", "") });
+    expect(runnerImageInputs(root).problems.join(" ")).toMatch(/SENTBASE_RUNNER_PLATFORM.*ARG|ARG.*SENTBASE_RUNNER_PLATFORM/);
+    drop(root);
+  });
+
   it("refuses an ADD whose checksum pin is not the registered executable digest", () => {
     const wrong = DOCKERFILE.replace(`ADD --checksum=sha256:${SHA_EXE}`, `ADD --checksum=sha256:${"c".repeat(64)}`);
     const root = tree({ dockerfile: wrong });
@@ -180,9 +189,29 @@ describe("runner image inputs: from the register", () => {
     expect(dockerfile).not.toMatch(/allow-insecure/);
     expect(dockerfile).not.toMatch(/apt-get/);
     expect(dockerfile).toMatch(/COPY --from=nodedist \/nodedist\/etc\/ssl\/certs\/ca-certificates\.crt \/etc\/ssl\/certs\/ca-certificates\.crt/);
+    // Round 3 build blocker: the pinned slim Node image has no bundle file to copy (the earlier `cp`
+    // failed the build); the bundle is generated from the Node binary's built-in root store instead.
+    expect(dockerfile).toMatch(/rootCertificates\.join/);
+    expect(dockerfile).not.toMatch(/cp -p \/etc\/ssl\/certs\/ca-certificates\.crt/);
     expect(dockerfile).toMatch(/production\.json/);
     expect(dockerfile).toMatch(/chmod 0555 \/usr\/local\/lib\/sentbase-recovery\/production\.json/);
     expect(dockerfile).toMatch(/chown -R 0:0 \/usr\/local\/bin \/usr\/local\/lib\/sentbase-recovery \/opt\/sentbase-recovery/);
+  });
+
+  it("generates the baked manifest during the build from the register copy, and declares the platform argument", () => {
+    // Review round 3, P2: the manifest used to be COPYed pre-generated into the context, so a stale context
+    // manifest built a runner that refused its own binaries. The runtime stage now generates it from the
+    // register copy it already receives, checks the declared platform against the register, and re-checks
+    // both digests against the installed files with `sha256sum -c`; no pre-generated manifest is copied.
+    // The image test then proves the baked manifest equals the register-derived one (`manifestDocument`).
+    const dockerfile = readFileSync(join(process.cwd(), "Dockerfile.recovery-runner"), "utf8");
+    expect(dockerfile).toMatch(/ARG SENTBASE_RUNNER_PLATFORM/);
+    expect(dockerfile).toMatch(/COPY binaries\.verified\.json \/tmp\/binaries\.verified\.json/);
+    expect(dockerfile).toMatch(/reg\.platform !== process\.argv\[2\]/);
+    expect(dockerfile).toMatch(/baked-digests\.json/);
+    expect(dockerfile).toMatch(/sha256sum -c --strict \/tmp\/manifest\.lines/);
+    expect(dockerfile).not.toMatch(/runner-image-manifest\.json/);
+    expect(dockerfile).not.toMatch(/COPY .*baked-digests\.json/);
   });
 
   it("reads the committed register, so the image under test is the one this repository pins", () => {

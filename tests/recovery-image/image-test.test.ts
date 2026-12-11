@@ -29,6 +29,16 @@ describe("the image test starts from the exact image ID", () => {
     expect(makefile).not.toMatch(/docker image inspect \$\(RUNNER_IMAGE_TAG\)/);
   });
 
+  it("puts no pre-generated manifest in the build context, because the build generates it from the register", () => {
+    // Review round 3, P2: a stale `runner-image-manifest.json` in the context built a runner that refused
+    // its own binaries. The context carries the register only; the runtime stage generates the baked
+    // manifest from its copy and re-checks it, and the register-derived copy written after the build is
+    // the comparison document this test's script checks the baked manifest against.
+    expect(makefile).not.toMatch(/runner-image-manifest\.json/);
+    expect(makefile).toMatch(/cp tools\/admission\/binaries\.json .*binaries\.verified\.json/);
+    expect(makefile).toMatch(/runner-image-inputs\.ts --manifest > "\$\(WORKTREE\)\/\$\(RUNNER_IMAGE_DIGESTS\)"/);
+  });
+
   it("keeps the ID for every container it starts, and never builds a container over the tag", () => {
     // A container started from a tag runs whatever that tag names now; a container started from the ID runs the
     // image the test inspected. Every function that starts a container names the ID, so a step cannot reach the

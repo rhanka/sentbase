@@ -3,9 +3,10 @@
 // `Dockerfile.recovery-runner` cannot read `tools/admission/binaries.json` itself, and passing the digests by
 // hand — or as free build arguments — would let the image and the register drift apart silently: a caller
 // could build the image with digests nobody validated. A cross review (round 1, P0) therefore asked the build
-// to *derive* from the register. `make runner-image` copies the validated register and the manifest it prints
-// into the build context, the Dockerfile verifies every download against them, and the runtime stage copies
-// only files a `sha256sum -c` of the download stage approved. This tool is that derivation, and it also
+// to *derive* from the register. `make runner-image` copies the validated register into the build context,
+// the Dockerfile verifies every download against it, the runtime stage generates the baked manifest from its
+// copy of it during the build, and only files a `sha256sum -c` of the download stage approved are copied.
+// This tool is that derivation, and it also
 // refuses a Dockerfile whose own instructions no longer name the registered URLs.
 
 import { createHash } from "node:crypto";
@@ -108,6 +109,13 @@ export interface RunnerImageDocument {
 export function dockerfileProblems(text: string, binaries: readonly BinaryEntry[]): string[] {
   const adds = dockerfileAdds(text);
   const problems: string[] = [];
+  // `buildArgs` always passes the platform the manifest is baked for; a Dockerfile that never declares it
+  // with `ARG` silently ignores the value, and the baked platform would go unchecked (review round 3, P2).
+  if (!/^ARG\s+SENTBASE_RUNNER_PLATFORM(?:\s|=|$)/m.test(text)) {
+    problems.push(
+      "Dockerfile.recovery-runner: SENTBASE_RUNNER_PLATFORM is passed with --build-arg but never declared with ARG, so the build ignores it and the baked platform is unchecked",
+    );
+  }
   for (const entry of binaries) {
     const { url, name } = artifactOf(entry);
     let matching = adds.filter((add) => add.urls.includes(url));

@@ -5,9 +5,10 @@
 # proves `doctor` binds both binaries and refuses a tampered one.
 #
 # Where the digests come from (cross review round 1, P0). Nothing here is passed by hand: `make
-# runner-image` writes the validated register (`binaries.verified.json`) and the manifest derived from it
-# (`runner-image-manifest.json`) into the build context, and every check below reads one of those two
-# files. A caller cannot build this image with digests the register does not carry, and a register entry
+# runner-image` writes the validated register (`binaries.verified.json`) into the build context, every
+# check below reads that file, and the runtime stage generates the baked manifest from its copy of it
+# during the build (review round 3, P2) — no pre-generated manifest travels in the context to go stale.
+# A caller cannot build this image with digests the register does not carry, and a register entry
 # that moved to another release without its `ADD` line being updated refuses the build before the first
 # download (`make runner-image-inputs`). The build needs no interpreter beyond the base's own shell,
 # `grep`, `sed` and `sha256sum`, so a context with a missing file fails early and visibly.
@@ -18,7 +19,8 @@
 #   *-archive  one download per binary, each with its `ADD --checksum` where the artefact is bare;
 #   verify-*   the strict checks: the register's artefact digest, then the digest of the file this image
 #              executes, both with `sha256sum -c`. Only what passed leaves these stages;
-#   runtime    copies the two verified files and the manifest, and contains no download of any kind.
+#   runtime    copies the two verified files, generates the manifest from the register copy and
+#              re-checks it against them with `sha256sum -c`, and contains no download of any kind.
 #
 # Licences: Debian base image (Debian licence set: this stage contains GPL components such as coreutils
 # and tar, which the admission gate's OS-base treatment covers at publication — an owner follow-up
@@ -34,15 +36,18 @@ FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c
 RUN mkdir -p /nodedist/lib /nodedist/bin /nodedist/etc/ssl/certs \
  && cp -p /usr/local/bin/node /nodedist/bin/node \
  && cp -p /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 /usr/lib/x86_64-linux-gnu/libatomic.so.1 /nodedist/lib/ \
- && cp -p /etc/ssl/certs/ca-certificates.crt /nodedist/etc/ssl/certs/ca-certificates.crt \
+ && /usr/local/bin/node -e "process.stdout.write(require('node:tls').rootCertificates.join('\n') + '\n')" > /nodedist/etc/ssl/certs/ca-certificates.crt \
  && test -s /nodedist/etc/ssl/certs/ca-certificates.crt \
  && test "$(grep -c 'BEGIN CERTIFICATE' /nodedist/etc/ssl/certs/ca-certificates.crt)" -ge 50
 
 # The trust store (ChatGPT review round 2, P1). Debian slim images carry no `/etc/ssl/certs`, and a runner
 # that speaks HTTPS to an endpoint, or reaches a cluster through `kubectl`, needs one: without it every
-# handshake fails on an unknown issuer. The bundle is copied from the digest-pinned Node image above, so
-# this build installs no package and disables no repository authentication: there is no `apt` step left to
-# authenticate, and no download whose signature a compromised mirror could forge.
+# handshake fails on an unknown issuer. The bundle is generated in the stage above from the digest-pinned
+# Node binary's built-in Mozilla root store (`node:tls` `rootCertificates`, 118 PEM roots in the pinned slim
+# image): the slim image carries no `/etc/ssl/certs/ca-certificates.crt` file to copy — round 3 found the
+# earlier `cp` of that path failing the build — so this build installs no package and disables no repository
+# authentication: there is no `apt` step left to authenticate, and no download whose signature a compromised
+# mirror could forge. The generated bundle is counted at build (`-ge 50`) before it travels.
 
 # Runtime base: Debian bookworm slim. `tar`, `gzip` and `sha256sum` come from the base; zstd is taken
 # from `node:zlib`, which the base's Node 26 supplies (design §2), not from a `zstd` executable.
@@ -122,13 +127,25 @@ RUN read_digest='const e = require("/in/binaries.verified.json").binaries.find((
 # The runtime stage: the verified binaries, the manifest they were verified against, the CLI and the
 # Node runtime — and no network instruction at all.
 FROM base AS runtime
+# The platform the manifest is baked for (review round 3, P2: sent with `--build-arg`, so it is declared
+# here and checked against the register's platform when the manifest is generated below).
+ARG SENTBASE_RUNNER_PLATFORM
 WORKDIR /opt/sentbase-recovery
 COPY --from=verify-s5cmd /out/s5cmd /usr/local/bin/s5cmd
 COPY --from=verify-kubectl /out/kubectl /usr/local/bin/kubectl
-# The manifest states what is in this image, not what a build argument said: it was produced from the
-# register by `make runner-image` and is the file `readBakedManifest` reads, so the image and the runner
-# cannot disagree about a digest. `make runner-image-test` proves the two agree.
-COPY runner-image-manifest.json /usr/local/lib/sentbase-recovery/baked-digests.json
+COPY binaries.verified.json /tmp/binaries.verified.json
+# The manifest states what is in this image, not what a build argument said: the runtime stage generates
+# it here, during the build, from its copy of the validated register (the same file the verify stages
+# checked the downloads against), requires the register platform to equal the declared build platform,
+# and re-checks both generated digests against the installed files with a strict `sha256sum -c` before
+# the register copy is removed. It is the file `readBakedManifest` reads, so the image and the runner
+# cannot disagree about a digest, and a context carrying a stale pre-generated manifest builds nothing
+# different. `make runner-image-test` proves the baked manifest equals the register-derived one.
+RUN gen_manifest='const fs = require("node:fs"); const reg = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (reg.platform !== process.argv[2]) process.exit(2); const binaries = {}; const lines = []; for (const id of ["kubectl", "s5cmd"]) { const e = reg.binaries.find((b) => b.id === id); if (!e || e.scope !== "release" || !e.executableSha256) process.exit(2); const p = "/usr/local/bin/" + id; binaries[id] = { sha256: e.executableSha256, path: p }; lines.push(e.executableSha256 + "  " + p); } fs.writeFileSync(process.argv[3], JSON.stringify({ platform: reg.platform, binaries }, null, 2) + "\n"); fs.writeFileSync("/tmp/manifest.lines", lines.join("\n") + "\n")' \
+ && install -d -m 0555 /usr/local/lib/sentbase-recovery \
+ && /usr/local/bin/node -e "$gen_manifest" /tmp/binaries.verified.json "$SENTBASE_RUNNER_PLATFORM" /usr/local/lib/sentbase-recovery/baked-digests.json \
+ && sha256sum -c --strict /tmp/manifest.lines \
+ && rm -f /tmp/binaries.verified.json /tmp/manifest.lines
 COPY packages/sentbase-recovery/dist/ /opt/sentbase-recovery/dist/
 COPY packages/sentbase-recovery/bin/ /opt/sentbase-recovery/bin/
 COPY packages/sentbase-recovery/package.json /opt/sentbase-recovery/package.json
