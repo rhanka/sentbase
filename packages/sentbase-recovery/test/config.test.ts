@@ -61,6 +61,23 @@ describe("config validation", () => {
     expect(config.targets[0]!.required).toBe(true);
   });
 
+  it("accepts a digest-pinned runnerImage and refuses a tag, a placeholder and a malformed digest", () => {
+    // Review round 3, P1: `runnerImage` is the render input the tenant pod runs. Absent is accepted at parse
+    // (a lab checkout needs none; the render refuses instead), present must name the image by digest.
+    const image = `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"a".repeat(64)}`;
+    expect(parseConfig(minimalConfig({ runnerImage: image })).runnerImage).toBe(image);
+    expect(parseConfig(minimalConfig()).runnerImage).toBeUndefined();
+    for (const bad of [
+      "ghcr.io/sentropic/sentbase-recovery-runner:latest",
+      "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>",
+      `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"a".repeat(63)}`,
+      `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"A".repeat(64)}`,
+      42,
+    ]) {
+      expect(errorsOf(minimalConfig({ runnerImage: bad })).join(" ")).toMatch(/runnerImage must name the sentbase recovery runner image by digest/);
+    }
+  });
+
   it("refuses a spool equal to pgdata", () => {
     expect(errorsOf(minimalConfig({
       source: {

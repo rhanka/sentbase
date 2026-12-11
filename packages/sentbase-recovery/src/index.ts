@@ -9,6 +9,7 @@ export {
   ConfigError,
   PROFILES,
   isInside,
+  isRunnerImageReference,
   type RecoveryConfig,
   type SourceConfig,
   type TargetConfig,
@@ -234,6 +235,7 @@ export {
   renderDeployment,
   renderCronJob,
   renderServiceAccount,
+  runnerImageFor,
   SA_NAME,
   RUNNER_NAME,
 } from "./render.js";

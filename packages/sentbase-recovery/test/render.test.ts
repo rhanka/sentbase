@@ -12,10 +12,13 @@ import {
 } from "../src/render.js";
 import type { RecoveryConfig } from "../src/config.js";
 
+const RUNNER_IMAGE = `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"a".repeat(64)}`;
+
 const config: RecoveryConfig = {
   tenant: "acme",
   cluster: "prod",
   profile: "standard",
+  runnerImage: RUNNER_IMAGE,
   source: {
     transport: "kubectl",
     namespace: "acme-prod",
@@ -205,9 +208,51 @@ describe("RBAC", () => {
   it("quotes every string so a value carrying a colon stays one scalar", () => {
     const text = renderAll(config);
     expect(text).toContain('apiGroups:\n      - ""');
-    // The image placeholder itself carries `: `, which unquoted YAML reads as a mapping.
-    expect(text).toContain('image: "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>"');
+    // The digest-pinned image reference itself carries a colon, which unquoted YAML could misread.
+    expect(text).toContain(`image: "${RUNNER_IMAGE}"`);
     expect(text).not.toMatch(/^\s*image: </m);
+  });
+
+  it("renders the runner image named by digest into both pod specs, and nothing else", () => {
+    // Review round 3, P1: the rendered tenant pod runs the sentbase recovery runner image by digest. The
+    // old `<tenant runner image: ...>` placeholder is gone: it named no image, and image mode would have
+    // refused every command the pod started with.
+    const deployment = renderDeployment(config);
+    const job = renderCronJob(config);
+    expect(deployment.spec.template.spec.containers[0]!.image).toBe(RUNNER_IMAGE);
+    expect(job.spec.jobTemplate.spec.template.spec.containers[0]!.image).toBe(RUNNER_IMAGE);
+    expect(renderAll(config)).toContain(`image: "${RUNNER_IMAGE}"`);
+    expect(JSON.stringify(deployment)).not.toContain("<tenant runner image");
+    expect(JSON.stringify(job)).not.toContain("<tenant runner image");
+  });
+
+  it("refuses to render a pod without a digest-pinned runnerImage", () => {
+    const without: RecoveryConfig = { ...config, runnerImage: undefined };
+    expect(() => renderDeployment(without)).toThrow(/runnerImage must name the sentbase recovery runner image by digest/);
+    expect(() => renderCronJob(without)).toThrow(/runnerImage/);
+    expect(() => renderAll(without)).toThrow(/runnerImage/);
+    // A tag alone can be re-pointed after review, the placeholder names nothing, and a short or upper-case
+    // digest is not a digest: all three refuse at render, before anything is applied.
+    for (const image of [
+      "ghcr.io/sentropic/sentbase-recovery-runner:latest",
+      "sentbase-recovery-runner",
+      "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>",
+      `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"a".repeat(63)}`,
+      `ghcr.io/sentropic/sentbase-recovery-runner@sha256:${"A".repeat(64)}`,
+    ]) {
+      expect(() => renderDeployment({ ...config, runnerImage: image })).toThrow(/runnerImage/);
+    }
+  });
+
+  it("renders only the settings for a docker source, which needs no runner image", () => {
+    const docker: RecoveryConfig = {
+      ...config,
+      runnerImage: undefined,
+      source: { ...config.source, transport: "docker", namespace: undefined, pod: undefined },
+    };
+    const text = renderAll(docker);
+    expect(text).toContain("archive_timeout = 300");
+    expect(text).not.toContain("kind: Deployment");
   });
 
   it("renders only the settings for a docker source, which has no cluster to grant in", () => {

@@ -27,8 +27,8 @@ by the tenant on its own host, against its own primary and its own buckets.
 
 ## 2. Configuration
 
-One JSON file per tenant and cluster. `tenant`, `cluster`, `profile`, `source`, `targets`, `encryption`,
-`schedule`, `retention`, `checks`.
+One JSON file per tenant and cluster. `tenant`, `cluster`, `profile`, `runnerImage`, `source`, `targets`,
+`encryption`, `schedule`, `retention`, `checks`.
 
 - `profile`: `standard` (RPO 15 min, RTO 2 h) or `geo` (RPO 1 h, RTO 4 h).
 - `source.pgdata` and `source.spool`: absolute paths inside the database container. The spool MUST be
@@ -40,6 +40,11 @@ One JSON file per tenant and cluster. `tenant`, `cluster`, `profile`, `source`, 
   name (no implicit suffix is read; when `writer.sessionToken` is configured, `config render` mounts key
   `sessionToken` from the `<cluster>-<target>-writer` Secret).
 - `checks[]`: your own SQL queries, one row each; `restore` runs them after the write probe.
+- `runnerImage`: the sentbase recovery runner image the rendered tenant pod (Deployment and base-backup
+  CronJob) runs, named **by digest**:
+  `"ghcr.io/<owner>/sentbase-recovery-runner@sha256:<64 lowercase hex>"`. A tag alone is refused — it can be
+  re-pointed after review. `config render` refuses to render a `kubectl` pod without it (there is no
+  placeholder image), so set it before rendering; a `docker` (lab) source renders settings only and needs none.
 - `binaries.<name>`: **`lab` mode only** (see below). Where the tool finds `s5cmd` (and, on the `kubectl`
   transport, `kubectl`), and the SHA-256 those bytes must have. `{ "path": "/usr/local/bin/s5cmd", "sha256":
   "<64 hex>", "platform": "linux/amd64" }`; `path` absolute, `platform` optional. **The tool executes the pinned
@@ -55,9 +60,11 @@ The runner decides once, at start-up, which contract it runs under, and `doctor`
   `kubectl` for the running platform. A `binaries` block, a register in the working directory and `PATH` are
   **not read**: nothing a tenant writes can re-point a baked binary, and a missing, partial, malformed or
   foreign-platform manifest stops the run.
-- **`lab` — explicit only:** `--lab` on the command line, or `SENTBASE_RECOVERY_MODE=lab`. It is the only mode
-  that accepts `binaries.<name>`, the register file and a `docker` digest baseline. Use it on a checkout, never
-  in a tenant pod.
+- **`lab` — explicit only:** `--lab` on the command line (`sentbase-recovery doctor --config config.json --lab`),
+  or `SENTBASE_RECOVERY_MODE=lab`. It is the only mode that accepts `binaries.<name>`, the register file and a
+  `docker` digest baseline. Use it on a checkout, never in a tenant pod: inside the sentbase runner image the
+  baked production marker refuses a `lab` selection outright, and `--lab` contradicting
+  `SENTBASE_RECOVERY_MODE=image` is refused before the command runs.
 
 Every spawn is preceded by a hash of the file, in both modes. **What binds the hash to the execution** differs:
 in `image` mode the tool first requires that the running uid is not root, that the binary and every directory
@@ -78,7 +85,8 @@ failure, never degrades an optional target, and never triggers another poll, ano
 later spawn would execute the same refused bytes.
 
 Validate before anything else: `sentbase-recovery config render --config config.json`. It prints the
-settings and objects and applies nothing.
+settings and objects and applies nothing. For a `kubectl` source the render refuses until `runnerImage` names
+the sentbase recovery runner image by digest (§2), and the rendered Deployment/CronJob carry that reference.
 
 ## 3. Keys
 

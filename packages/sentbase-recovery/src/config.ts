@@ -74,6 +74,13 @@ export interface RecoveryConfig {
   tenant: string;
   cluster: string;
   profile: Profile;
+  /**
+   * The sentbase recovery runner image the rendered tenant pod runs, by digest
+   * (`<name>[:<tag>]@sha256:<64 hex>`). Optional in the file — a `lab` checkout and the pod runtime itself do
+   * not need it — but `renderDeployment`/`renderCronJob` refuse to render a pod without it: there is no
+   * placeholder image a tenant could apply by mistake. Validated whenever present.
+   */
+  runnerImage?: string;
   source: SourceConfig;
   targets: TargetConfig[];
   encryption: EncryptionConfig;
@@ -116,6 +123,17 @@ const SHELL_PATH = /^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9/_.-]+$/;
 const BINARY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const PLATFORM = /^[a-z0-9]+\/[a-z0-9]+$/;
+/**
+ * A digest-pinned image reference: a name (an optional tag is part of it) and an `@sha256:` digest of exactly
+ * 64 lowercase hex digits, nothing else. A bare name, a tag alone and a `<placeholder>` all fail: a tag can be
+ * re-pointed after review, a digest is the bytes that were reviewed.
+ */
+const RUNNER_IMAGE_REFERENCE = /^[A-Za-z0-9][A-Za-z0-9._\-/:]*@sha256:[0-9a-f]{64}$/;
+
+/** True when `value` names an image by digest, the only form `config render` puts into a pod spec. */
+export function isRunnerImageReference(value: string): boolean {
+  return RUNNER_IMAGE_REFERENCE.test(value);
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -376,12 +394,24 @@ export function parseConfig(input: unknown): RecoveryConfig {
 
   const binaries = parseBinaries(errors, input.binaries);
 
+  let runnerImage: string | undefined;
+  if (input.runnerImage !== undefined) {
+    if (typeof input.runnerImage !== "string" || !isRunnerImageReference(input.runnerImage)) {
+      errors.push(
+        "runnerImage must name the sentbase recovery runner image by digest, for example ghcr.io/<owner>/sentbase-recovery-runner@sha256:<64 lowercase hex>",
+      );
+    } else {
+      runnerImage = input.runnerImage;
+    }
+  }
+
   if (errors.length) throw new ConfigError(errors);
 
   return {
     tenant,
     cluster,
     profile: profile as Profile,
+    ...(runnerImage === undefined ? {} : { runnerImage }),
     source,
     targets,
     encryption,

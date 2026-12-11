@@ -1,5 +1,5 @@
 import type { RecoveryConfig, SourceConfig } from "./config.js";
-import { PROFILES } from "./config.js";
+import { isRunnerImageReference, PROFILES } from "./config.js";
 
 /**
  * `config render` of design §3.1, §2 and §8: the tenant applies these, the tool applies nothing. The
@@ -183,7 +183,21 @@ export interface DeploymentDocument extends Namespaced {
   };
 }
 
-const TENANT_IMAGE = "<tenant runner image: Node >= 22.15.0 with s5cmd and kubectl>";
+/**
+ * The image a rendered runner pod runs: the sentbase recovery runner image named by digest in the
+ * configuration. There is no placeholder and no default — a pod rendered without it would run an image whose
+ * baked manifest the binding mode read at start-up refuses, so the render itself refuses, with the field and
+ * the expected form named.
+ */
+export function runnerImageFor(config: RecoveryConfig): string {
+  const image = config.runnerImage;
+  if (image === undefined || !isRunnerImageReference(image)) {
+    throw new Error(
+      "config render refused: runnerImage must name the sentbase recovery runner image by digest (for example ghcr.io/<owner>/sentbase-recovery-runner@sha256:<64 lowercase hex>), because the rendered pod runs that image and its baked binary manifest; set runnerImage in the configuration",
+    );
+  }
+  return image;
+}
 
 /**
  * A runner pod archives and takes base backups, so it gets the writer role only: the reader (read every
@@ -215,6 +229,7 @@ function credentialEnv(config: RecoveryConfig): Container["env"] {
 
 /** One runner pod, `Recreate` so two runners never overlap the advisory lock across a rollout. */
 export function renderDeployment(config: RecoveryConfig): DeploymentDocument {
+  const image = runnerImageFor(config);
   const namespace = namespaceOf(config.source);
   return {
     apiVersion: "apps/v1",
@@ -235,7 +250,7 @@ export function renderDeployment(config: RecoveryConfig): DeploymentDocument {
           containers: [
             {
               name: RUNNER_NAME,
-              image: TENANT_IMAGE,
+              image,
               command: ["sentbase-recovery"],
               args: ["archive", "run", "--config", `${CONFIG_MOUNT_PATH}/config.json`],
               env: credentialEnv(config),
@@ -271,6 +286,7 @@ export interface CronJobDocument extends Namespaced {
 }
 
 export function renderCronJob(config: RecoveryConfig): CronJobDocument {
+  const image = runnerImageFor(config);
   const namespace = namespaceOf(config.source);
   return {
     apiVersion: "batch/v1",
@@ -292,7 +308,7 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
               containers: [
                 {
                   name: `${RUNNER_NAME}-base`,
-                  image: TENANT_IMAGE,
+                  image,
                   command: ["sentbase-recovery"],
                   args: ["backup", "run", "--config", `${CONFIG_MOUNT_PATH}/config.json`],
                   env: credentialEnv(config),
@@ -310,7 +326,8 @@ export function renderCronJob(config: RecoveryConfig): CronJobDocument {
 
 /**
  * A quote-double YAML 1.2 scalar for every string: `JSON.stringify` escapes what YAML would otherwise read
- * as a mapping (`: `), a comment (`#`) or a block indicator, and the image placeholder alone carries a colon.
+ * as a mapping (`: `), a comment (`#`) or a block indicator, and the digest-pinned image reference alone
+ * carries a colon.
  */
 function scalar(value: string): string {
   return JSON.stringify(value);
