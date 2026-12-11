@@ -1,5 +1,6 @@
 use clap::Parser;
 use opendb_common::{OpenDbError, OpenDbResult};
+use opendb_consensus::not_leader_retry::{NotLeaderRetryPolicy, DEFAULT_NOT_LEADER_RETRY_MS};
 use opendb_consensus::root_range::{OpenDbRaftNodeId, RootRangeAuthority, RootRangePeer};
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
@@ -34,11 +35,22 @@ pub struct NodeConfig {
 
     #[arg(long, env = "OPENDB_BOOTSTRAP_NODE_ID", default_value_t = 0)]
     pub bootstrap_node_id: OpenDbRaftNodeId,
+
+    /// How long a client write that reaches a node with no known leader
+    /// waits (with exponential backoff) for a leader before failing with
+    /// `NotLeader` (SQLSTATE 57P03). Writes reaching a node that knows the
+    /// leader are forwarded once instead. Set to 0 to fail immediately.
+    #[arg(long, env = "OPENDB_NOT_LEADER_RETRY_MS", default_value_t = DEFAULT_NOT_LEADER_RETRY_MS)]
+    pub not_leader_retry_ms: u64,
 }
 
 impl NodeConfig {
     pub fn uses_openraft(&self) -> bool {
         !self.initial_peers.0.is_empty()
+    }
+
+    pub fn not_leader_retry_policy(&self) -> NotLeaderRetryPolicy {
+        NotLeaderRetryPolicy::from_deadline_ms(self.not_leader_retry_ms)
     }
 
     pub fn root_range_peers(&self) -> Vec<RootRangePeer> {
@@ -460,6 +472,37 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn not_leader_retry_ms_defaults_to_2000_and_accepts_override() {
+        use opendb_consensus::not_leader_retry::DEFAULT_NOT_LEADER_RETRY_MS;
+        use std::time::Duration;
+
+        let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+        assert_eq!(config.not_leader_retry_ms, 2000);
+        assert_eq!(DEFAULT_NOT_LEADER_RETRY_MS, 2000);
+        assert_eq!(
+            config.not_leader_retry_policy().deadline(),
+            Duration::from_millis(2000)
+        );
+
+        let config = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--not-leader-retry-ms=250",
+        ])
+        .unwrap();
+        assert_eq!(config.not_leader_retry_ms, 250);
+        assert_eq!(
+            config.not_leader_retry_policy().deadline(),
+            Duration::from_millis(250)
+        );
+
+        with_env_var("OPENDB_NOT_LEADER_RETRY_MS", "0", || {
+            let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+            assert_eq!(config.not_leader_retry_ms, 0);
+        });
     }
 
     #[test]

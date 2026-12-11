@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
         internal_addr = %config.internal_addr,
         advertise_addr = %config.advertise_addr,
         bootstrap_node_id = config.bootstrap_node_id,
+        not_leader_retry_ms = config.not_leader_retry_ms,
         "starting opendb node"
     );
     let admin_state = AdminState {
@@ -163,10 +164,14 @@ async fn open_root_range(
         config
             .validate_openraft_runtime()
             .context("validate root range openraft runtime config")?;
-        let (root_range, peer_server) =
-            RootRange::new_raft_backed(&config.data_dir, config.node_id, config.root_range_peers())
-                .await
-                .context("open raft-backed root range")?;
+        let (root_range, peer_server) = RootRange::new_raft_backed_with_retry(
+            &config.data_dir,
+            config.node_id,
+            config.root_range_peers(),
+            config.not_leader_retry_policy(),
+        )
+        .await
+        .context("open raft-backed root range")?;
         peer_server
             .initialize_cluster()
             .await
@@ -175,11 +180,12 @@ async fn open_root_range(
     }
 
     Ok((
-        RootRange::new_with_authority(
+        RootRange::new_with_authority_and_retry(
             &config.data_dir,
             config
                 .root_range_authority()
                 .context("derive root range authority")?,
+            config.not_leader_retry_policy(),
         ),
         None,
     ))

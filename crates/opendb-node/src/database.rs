@@ -385,7 +385,11 @@ impl Database {
                 && inner.len() >= 2
                 && inner.iter().all(|s| matches!(s, Statement::Insert { .. }));
             if try_batch_fast_path {
-                self.ensure_leader_for_client_query().await?;
+                // No upfront leadership gate for writes: the durable append
+                // below goes through consensus, which forwards the batch to
+                // the leader once when known, or retries until the
+                // not-leader deadline when no leader is known (ODB-RAFT-08).
+                // Reads keep the gate in the read branch below.
                 // The whole batch is one unit: if any row cannot be applied the
                 // ones before it must not survive in the projection, and none of
                 // them may reach the WAL.
@@ -528,7 +532,12 @@ impl Database {
                 route,
                 returning_result,
             } => {
-                self.ensure_leader_for_client_query().await?;
+                // No upfront leadership gate for writes (see the DoBlock
+                // fast path): `apply_write` reaches consensus through the
+                // shared append, which forwards to the leader once or
+                // retries until the not-leader deadline. Buffered
+                // (in-transaction) writes only apply in memory here; the
+                // COMMIT append applies the same rules at flush time.
                 record.range_id = self.resolve_route(&route)?;
                 let record = self.apply_write(record, buffered).await?;
                 produced_records.push(record);
@@ -575,7 +584,9 @@ impl Database {
         request: ProposedRangeSplit,
     ) -> OpenDbResult<RangeSplitProposalResult> {
         self.refresh_engine_from_wal().await?;
-        self.ensure_leader_for_client_query().await?;
+        // No upfront leadership gate: `submit_renumbered` reaches consensus,
+        // which forwards to the leader once or retries until the not-leader
+        // deadline (ODB-RAFT-08).
 
         let source = self
             .range_catalog
@@ -661,7 +672,7 @@ impl Database {
         request: ProposedRangeMerge,
     ) -> OpenDbResult<RangeMergeProposalResult> {
         self.refresh_engine_from_wal().await?;
-        self.ensure_leader_for_client_query().await?;
+        // No upfront leadership gate, as in `propose_range_split`.
 
         if request.source_range_ids.len() < 2 {
             return Err(OpenDbError::InvalidInput(
@@ -1576,6 +1587,173 @@ mod tests {
                 leader_addr: Some(addr),
             }) if addr == "opendb-0.opendb-peer:7000"
         ));
+    }
+
+    /// ODB-RAFT-08: a SQL write issued against a follower is forwarded to
+    /// the leader over the peer RPC, and the row reads back from the leader.
+    #[tokio::test]
+    async fn raft_backed_follower_database_write_forwards_and_leader_reads_back() {
+        use opendb_consensus::root_range::RootRangePeer;
+        use opendb_sql::ast::QueryResult;
+        use opendb_storage::commit_stream::Value;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        fn reserve_loopback_addr() -> std::net::SocketAddr {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+            let addr = listener.local_addr().expect("read reserved loopback addr");
+            drop(listener);
+            addr
+        }
+
+        let addr_0 = reserve_loopback_addr();
+        let addr_1 = reserve_loopback_addr();
+        let temp_dir_0 = tempfile::tempdir().expect("create node 0 temp dir");
+        let temp_dir_1 = tempfile::tempdir().expect("create node 1 temp dir");
+        let peers = vec![
+            RootRangePeer {
+                node_id: 0,
+                addr: addr_0.to_string(),
+            },
+            RootRangePeer {
+                node_id: 1,
+                addr: addr_1.to_string(),
+            },
+        ];
+        let (root_range_0, peer_server_0) =
+            RootRange::new_raft_backed(temp_dir_0.path(), 0, peers.clone())
+                .await
+                .expect("create node 0 raft-backed root range");
+        let (root_range_1, peer_server_1) = RootRange::new_raft_backed(temp_dir_1.path(), 1, peers)
+            .await
+            .expect("create node 1 raft-backed root range");
+        let serve_0 = tokio::spawn({
+            let peer_server = peer_server_0.clone();
+            async move { peer_server.serve(addr_0).await }
+        });
+        let serve_1 = tokio::spawn({
+            let peer_server = peer_server_1.clone();
+            async move { peer_server.serve(addr_1).await }
+        });
+        peer_server_0
+            .initialize_cluster()
+            .await
+            .expect("initialize node 0 root range raft");
+        peer_server_1
+            .initialize_cluster()
+            .await
+            .expect("initialize node 1 root range raft");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let leader_id = loop {
+            if peer_server_0.is_leader(0).await {
+                break 0;
+            }
+            if peer_server_1.is_leader(1).await {
+                break 1;
+            }
+            assert!(Instant::now() < deadline, "no root range leader elected");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let (leader_shared, follower_shared, follower_range) = if leader_id == 0 {
+            (
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&root_range_0),
+                    Arc::new(peer_server_0.clone()),
+                )
+                .await
+                .expect("open leader database on node 0"),
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&root_range_1),
+                    Arc::new(peer_server_1.clone()),
+                )
+                .await
+                .expect("open follower database on node 1"),
+                Arc::clone(&root_range_1),
+            )
+        } else {
+            (
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&root_range_1),
+                    Arc::new(peer_server_1.clone()),
+                )
+                .await
+                .expect("open leader database on node 1"),
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&root_range_0),
+                    Arc::new(peer_server_0.clone()),
+                )
+                .await
+                .expect("open follower database on node 0"),
+                Arc::clone(&root_range_0),
+            )
+        };
+
+        let mut leader_db = Database::attach(leader_shared.clone())
+            .await
+            .expect("attach leader database");
+        leader_db
+            .execute(
+                parse("CREATE TABLE forwarded_accounts (id INT PRIMARY KEY, name TEXT)")
+                    .expect("parse create"),
+            )
+            .await
+            .expect("create table on leader");
+
+        // Wait until the create has replicated to the follower WAL
+        // (bootstrap + create), so the follower can prepare the insert.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let records = follower_range.replay().await.expect("replay follower");
+            if records.len() >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "follower did not replicate the create: {records:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let mut follower_db = Database::attach(follower_shared.clone())
+            .await
+            .expect("attach follower database");
+        follower_db
+            .execute(parse("INSERT INTO forwarded_accounts VALUES (7, 'Ada')").expect("parse insert"))
+            .await
+            .expect("insert through follower forwards to leader");
+
+        let result = leader_db
+            .execute(parse("SELECT id, name FROM forwarded_accounts").expect("parse select"))
+            .await
+            .expect("select from leader");
+        match result {
+            QueryResult::Rows { rows, .. } => {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.iter().any(|value| matches!(value, Value::Int64(7)))),
+                    "expected the forwarded row on the leader, got {rows:?}"
+                );
+                assert!(
+                    rows.iter().any(|row| row
+                        .iter()
+                        .any(|value| matches!(value, Value::Text(text) if text == "Ada"))),
+                    "expected the forwarded name on the leader, got {rows:?}"
+                );
+            }
+            other => panic!("expected rows from leader select, got {other:?}"),
+        }
+
+        drop(follower_db);
+        drop(leader_db);
+        drop(follower_shared);
+        drop(leader_shared);
+        serve_0.abort();
+        serve_1.abort();
+        peer_server_0.shutdown().await.expect("shutdown node 0 raft");
+        peer_server_1.shutdown().await.expect("shutdown node 1 raft");
     }
 }
 
