@@ -323,13 +323,24 @@ export async function bindOrRefuse(
     binding = resolver.binding(name);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const configured = resolver.configuredPath(name);
+    // The path lookup must not run in image mode: there it re-reads the baked manifest (and re-judges its
+    // storage), so a manifest that just refused the binding would refuse again here and abort the report
+    // instead of becoming its level-3 finding. The refusal message already names the manifest, and `name`
+    // survived above, so no path is reported in that mode. In lab mode the lookup is a config/baseline map
+    // read only, which cannot re-read a manifest.
+    const paths =
+      resolver.mode === "image"
+        ? []
+        : (() => {
+            const configured = resolver.configuredPath(name);
+            return configured === name ? [] : [configured];
+          })();
     return {
       binding: null,
       refusal: {
         name,
         kind: "pin-missing",
-        paths: configured === name ? [] : [configured],
+        paths,
         actual: null,
         pin: "",
         message,

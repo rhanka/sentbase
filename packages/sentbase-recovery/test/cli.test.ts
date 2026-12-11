@@ -61,6 +61,16 @@ describe("argument parsing", () => {
     expect(parseArgs(["prune"]).options.apply).toBe(false);
   });
 
+  it("parses the documented --lab flag, and defaults lab to false", () => {
+    // Review round 3, P1: RUNBOOK documents `doctor --config c --lab` as the lab selection; the parser
+    // refused it with `unknown option: --lab` (exit 64), so the documented two-mode contract had no flag.
+    const parsed = parseArgs(["doctor", "--config", "c", "--lab"]);
+    expect(parsed.command).toEqual(["doctor"]);
+    expect(parsed.options.config).toBe("c");
+    expect(parsed.options.lab).toBe(true);
+    expect(parseArgs(["doctor", "--config", "c"]).options.lab).toBe(false);
+  });
+
   it("refuses an unknown command and an unknown option", () => {
     expect(() => parseArgs(["frobnicate"])).toThrow(/unknown command/);
     expect(() => parseArgs(["verify", "--verbose"])).toThrow(/unknown option/);
@@ -98,6 +108,44 @@ describe("dispatch", () => {
     const result = await main(["verify", "--config", "c.json"], cli);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ command: ["verify"], options: { config: "c.json" } });
+  });
+
+  it("runs the documented `doctor --config c --lab` line instead of exiting 64", async () => {
+    const { main } = await import("../src/cli.js");
+    const saved = process.env.SENTBASE_RECOVERY_MODE;
+    delete process.env.SENTBASE_RECOVERY_MODE;
+    try {
+      const result = await main(["doctor", "--config", "c", "--lab"], cli);
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ command: ["doctor"], options: { config: "c", lab: true } });
+    } finally {
+      if (saved === undefined) delete process.env.SENTBASE_RECOVERY_MODE;
+      else process.env.SENTBASE_RECOVERY_MODE = saved;
+    }
+  });
+
+  it("refuses --lab contradicting SENTBASE_RECOVERY_MODE=image before the command runs", async () => {
+    // The flag is judged by the same `parseMode` the packaged entry point uses, so the production-marker
+    // refusal (covered in binding.test through `parseMode`, and in the image test inside the image) and
+    // this contradiction share one code path at the CLI layer.
+    const { main } = await import("../src/cli.js");
+    const saved = process.env.SENTBASE_RECOVERY_MODE;
+    process.env.SENTBASE_RECOVERY_MODE = "image";
+    let ran = false;
+    try {
+      const result = await main(["doctor", "--config", "c", "--lab"], {
+        async run() {
+          ran = true;
+          return { exitCode: 0, stdout: "" };
+        },
+      });
+      expect(result.exitCode).toBe(3);
+      expect(result.stderr).toMatch(/--lab contradicts SENTBASE_RECOVERY_MODE=image/);
+      expect(ran).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.SENTBASE_RECOVERY_MODE;
+      else process.env.SENTBASE_RECOVERY_MODE = saved;
+    }
   });
 
   it("maps a usage error to exit 64 without a stack trace", async () => {

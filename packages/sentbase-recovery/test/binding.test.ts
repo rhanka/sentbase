@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   BinaryBindingError,
   assertDockerTransportAllowed,
+  bindOrRefuse,
   bindingFor,
   BindingRegistryError,
   FileBinaryResolver,
@@ -557,6 +558,32 @@ describe("FileBinaryResolver: image mode", () => {
         writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o575, uid: 0 } : { mode: 0o555, uid: 0 }) }),
       ),
     ).toThrow(/writable by its group/);
+  });
+
+  it("bindOrRefuse reports a manifest refusal without re-reading the manifest in its catch", async () => {
+    // Review round 3, P2: the catch used to call `configuredPath`, which in image mode re-reads the baked
+    // manifest and re-judges its storage, so a group-writable manifest threw again there and `doctor`
+    // aborted on the first binary instead of reporting a level-3 finding. The path lookup still refuses
+    // when asked directly; the reporting path must not ask in image mode.
+    const layout = imageLayout();
+    writeManifest(layout, {
+      s5cmd: { sha256: digestOfBytes(s5cmdBytes), path: layout.paths.get("s5cmd")! },
+      kubectl: { sha256: digestOfBytes(kubectlBytes), path: layout.paths.get("kubectl")! },
+    });
+    const isManifest = (path: string): boolean => path === layout.manifest;
+    const resolver = imageResolver(layout, {
+      immutable: writableProbe({ stat: (path) => (isManifest(path) ? { mode: 0o575, uid: 0 } : { mode: 0o555, uid: 0 }) }),
+    });
+    expect(() => resolver.configuredPath("s5cmd")).toThrow(/writable by its group/);
+    const outcome = await bindOrRefuse(resolver, "s5cmd");
+    expect(outcome.binding).toBeNull();
+    expect(outcome.refusal?.name).toBe("s5cmd");
+    expect(outcome.refusal?.kind).toBe("pin-missing");
+    expect(outcome.refusal?.message).toMatch(/baked-digests\.json.*writable by its group/);
+    expect(outcome.refusal?.paths).toEqual([]);
+    const missing = await bindOrRefuse(imageResolver(imageLayout()), "s5cmd");
+    expect(missing.binding).toBeNull();
+    expect(missing.refusal?.message).toMatch(/no manifest|baked-digests\.json/);
   });
 });
 

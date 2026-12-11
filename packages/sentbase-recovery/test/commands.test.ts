@@ -1080,6 +1080,59 @@ describe("execution binding", () => {
     });
     expect(spawned).toEqual([]);
   });
+
+  it("reports a group-writable baked manifest as a level-3 doctor finding instead of aborting", async () => {
+    // Review round 3, P2: `bindOrRefuse` re-read the manifest in its catch through `configuredPath`, so
+    // `doctor` threw on the first binary. It must now resolve with exit 3 and the refusal as a finding,
+    // naming the manifest and the write bit (the image test proves the same in the built image).
+    const dir = workspace({ "config.json": config });
+    const manifestPath = join(dir, "baked-digests.json");
+    const stubFile = (name: string): { path: string; sha256: string } => {
+      const path = join(dir, name);
+      writeFileSync(path, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+    };
+    const boundS5cmd = stubFile("bound-s5cmd");
+    const boundKubectl = stubFile("bound-kubectl");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        platform: "linux/amd64",
+        binaries: {
+          s5cmd: { sha256: boundS5cmd.sha256, path: boundS5cmd.path },
+          kubectl: { sha256: boundKubectl.sha256, path: boundKubectl.path },
+        },
+      }),
+    );
+    const isManifest = (path: string): boolean => path === manifestPath;
+    const imageResolver = new FileBinaryResolver({
+      mode: "image",
+      registry: NO_REGISTRY,
+      platform: "linux/amd64",
+      manifestPath,
+      immutable: {
+        uid: () => 1000,
+        stat: (path) => (isManifest(path) ? { mode: 0o575, uid: 0 } : { mode: 0o555, uid: 0 }),
+        mountinfo: () => ["1 0 0:1 / / ro,relatime - overlay overlay ro,lowerdir=/lower"],
+      },
+    });
+    const { execFile } = makeFakeS3({ "acme-offsite": new Map() });
+    const run = makeRunCommand({
+      resolver: imageResolver,
+      execFile,
+      env,
+      now: () => 0,
+      nodeVersion: "22.15.0",
+      hasBinary: () => true,
+    });
+    const result = await run({ command: ["doctor"], options: { config: join(dir, "config.json") } });
+    expect(result.exitCode).toBe(3);
+    const report = JSON.parse(result.stdout) as { findings: { check: string; level: number; detail: string }[] };
+    const finding = report.findings.find(
+      (entry) => entry.check === "binary-binding" && entry.level === 3 && entry.detail.includes("baked-digests.json"),
+    );
+    expect(finding?.detail).toMatch(/writable by its group/);
+  });
 });
 
 /**

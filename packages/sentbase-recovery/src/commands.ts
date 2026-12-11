@@ -308,7 +308,8 @@ export function makeRunCommand(sources: Sources = {}): Cli["run"] {
       (config.source.transport === "docker" ||
         probe.uid === (probe.postgresUid ?? 70) ||
         (probe.uid === 0 && probe.available.length > 0));
-    if (transport !== null && canDrop) {      transport.setPrivilegePrefix(probe);
+    if (transport !== null && canDrop) {
+      transport.setPrivilegePrefix(probe);
       // The live queries are the same kind of answer as the probe: a database that cannot be read is a
       // finding, so one failed query does not stop the report before the bucket probes and the binding.
       try {

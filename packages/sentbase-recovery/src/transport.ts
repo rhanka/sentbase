@@ -266,7 +266,8 @@ export class ExecTransport {
     const binary = await this.executable();
     // Constant POSIX sh redirection script: the destination path is passed strictly as $1 after validation.
     const inside = this.reserve([...this.prefix, "sh", "-c", 'cat > "$1"', "sh", targetPath]);
-    const proc = this.spawnImpl(binary, inside);    const errChunks: Buffer[] = [];
+    const proc = this.spawnImpl(binary, inside);
+    const errChunks: Buffer[] = [];
     proc.stderr.on("data", (chunk: Buffer) => errChunks.push(Buffer.from(chunk)));
     proc.stdout.resume();
     await new Promise<void>((resolve, reject) => {

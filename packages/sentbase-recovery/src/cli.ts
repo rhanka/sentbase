@@ -2,6 +2,7 @@
  * Command-line surface of design §8: parsing and dispatch only. Each command's behaviour lives in its own
  * module, so the argv contract is testable without a container, a bucket or a key.
  */
+import { parseMode } from "./binding.js";
 
 export interface Invocation {
   command: string[];
@@ -14,6 +15,8 @@ export interface Invocation {
     keyEnv?: string[];
     deep?: boolean;
     apply?: boolean;
+    /** Selects `lab` binary mode (see `parseMode`); refused under the runner image production marker. */
+    lab?: boolean;
     out?: string;
     file?: string;
     from?: string;
@@ -52,6 +55,7 @@ const FLAGS: Record<string, keyof Invocation["options"]> = {
   "--allow-earlier": "allowEarlier",
   "--deep": "deep",
   "--apply": "apply",
+  "--lab": "lab",
 };
 
 function knownCommand(words: string[]): string[] | null {
@@ -67,7 +71,7 @@ export function parseArgs(argv: readonly string[]): Invocation {
   const words: string[] = [];
   // Prune is dry-run unless asked otherwise and verify is shallow unless asked otherwise: both defaults are
   // explicit so no caller has to distinguish "absent" from "false".
-  const options: Invocation["options"] = { apply: false, deep: false, allowEarlier: false };
+  const options: Invocation["options"] = { apply: false, deep: false, allowEarlier: false, lab: false };
   let index = 0;
   while (index < argv.length && !argv[index]!.startsWith("--")) {
     words.push(argv[index]!);
@@ -103,7 +107,7 @@ export function usage(): string {
   return [
     "sentbase-recovery <command> [options]",
     "",
-    "  doctor            --config <file>                       preconditions of the runner",
+    "  doctor            --config <file> [--lab]               preconditions of the runner",
     "  config render     --config <file>                       settings and objects, applied by the tenant",
     "  keygen            --out <file>                          X25519 pair, kid and register line",
     "  init              --config <file>                       write the prefix fence",
@@ -117,6 +121,9 @@ export function usage(): string {
     "  prune             --config <file> [--apply]",
     "  receipt check     --file <receipt.json>",
     "",
+    "  --lab selects lab binary mode on any command (or set SENTBASE_RECOVERY_MODE=lab); refused in the",
+    "  sentbase recovery runner image, whose baked production marker fixes image mode.",
+    "",
   ].join("\n");
 }
 
@@ -124,6 +131,10 @@ export function usage(): string {
 export async function main(argv: readonly string[], cli: Cli): Promise<CliResult> {
   try {
     const invocation = parseArgs(argv);
+    // The documented `--lab` selection is judged here, by the same `parseMode` the packaged entry point and
+    // `makeRunCommand` use: a flag contradicting `SENTBASE_RECOVERY_MODE=image`, and any `lab` selection under
+    // the runner image production marker, refuse before a command runs rather than parsing as a silent downgrade.
+    if (invocation.options.lab) parseMode(argv, process.env);
     const result = await cli.run(invocation);
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: "" };
   } catch (error) {
