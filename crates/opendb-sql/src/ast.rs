@@ -100,7 +100,9 @@ pub enum Statement {
         /// Sprint 16.A: optional `RETURNING ...` clause. `None` keeps the
         /// legacy command-tag-only behavior.
         returning: Option<ReturningClause>,
+        on_conflict: Option<ConflictTarget>,
     },
+    InsertBatch(Vec<Statement>),
     SelectAll {
         table: String,
         /// Sprint 14: conjunctive WHERE clause. Empty vector = no WHERE.
@@ -341,6 +343,16 @@ pub enum SelectFunction {
 }
 
 impl Statement {
+    pub fn has_insert_conflict_clause(&self) -> bool {
+        match self {
+            Self::Insert { on_conflict, .. } => on_conflict.is_some(),
+            Self::InsertBatch(inner) | Self::DoBlock { inner, .. } => {
+                inner.iter().any(Self::has_insert_conflict_clause)
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_read(&self) -> bool {
         matches!(
             self,
@@ -371,6 +383,13 @@ impl Statement {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ConflictTarget {
+    Any,
+    Columns(Vec<String>),
+    Constraint(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueryResult {
     Command {
         tag: String,
@@ -380,5 +399,6 @@ pub enum QueryResult {
         #[doc = "Per-column SQL type. Empty vector means \"unknown\" (legacy callers)."]
         column_types: Vec<ColumnType>,
         rows: Vec<Vec<Value>>,
+        command_tag: Option<String>,
     },
 }
