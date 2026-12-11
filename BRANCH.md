@@ -7,6 +7,7 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 - Limit changes to SQL parsing and execution, row projection, and PostgreSQL error reporting.
 - Use Make in the SQL24 worktree and commit through `make commit`.
 - Keep single-column WAL records compatible. No new dependencies or Python.
+- The storage manifest change restores the exact declaration from `origin/main`.
 
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
@@ -17,11 +18,14 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
   - `crates/opendb-sql/src/ast.rs`
   - `crates/opendb-sql/src/parser.rs`
   - `crates/opendb-sql/src/executor.rs`
+  - `crates/opendb-storage/Cargo.toml`
   - `crates/opendb-storage/src/commit_stream.rs`
   - `crates/opendb-storage/src/row_projection.rs`
   - `crates/opendb-storage/tests/wal_golden.rs`
   - `Cargo.lock`
-  - `crates/opendb-storage/Cargo.toml`
+  - `crates/opendb-storage/src/lib.rs`
+  - `crates/opendb-storage/src/jsonb.rs`
+  - `crates/opendb-storage/src/wal.rs`
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `.github/workflows/**`
@@ -37,7 +41,7 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 ## Feedback Loop
 - [x] BR24-EX1 withdrawn. Restore the workspace's original serde_json declaration.
 - [x] BR24-EX2 activates the existing MIT-licensed workspace `rust_decimal` declaration in storage and records the resolved graph in `Cargo.lock`. Storage enables serde_json's float round-trip parser to retain native numeric values across WAL decoding. Rollback: revert this manifest and lockfile change together with the JSONB key and WAL changes.
-- BR24-EX3 replaces the storage decimal dependency and float parsing feature with serde_json's existing `arbitrary_precision` and `raw_value` features. They preserve exact JSONB numbers, distinguish ordinary object keys from serde's internal number token, and remove the dependency graph introduced by BR24-EX2. Rollback: revert the manifest and lockfile changes with the JSONB parsing and comparison changes.
+- [x] BR24-EX3 withdrawn. Restore the original serde_json declaration and store canonical JSONB keys explicitly.
 - [x] Git index is read-only in this workspace; the delivery report records the commit plan.
 
 ## Plan / Todo (lot-based)
@@ -84,3 +88,14 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 - [x] P2: Remove the storage dependency on `rust_decimal` and replace the workspace-wide `float_roundtrip` feature. The WAL regression checks bit-for-bit round trips for Float64, including negative zero and subnormals.
 
 The WAL marker is optional for reads and absent from legacy records. Older binaries cannot read marked records. Numbers already rounded by older writers retain their persisted value during replay.
+
+## Review round 4 (ChatGPT)
+
+- [x] P0: Validate the commit version and exercise legacy JSONB decoding through real WAL frames, including objects with serde's internal token spelling.
+- [x] P1: Reserve candidate keys before constraint checks and retry against refreshed state when a concurrent delete releases a UNIQUE value.
+- [x] P1: Check table, index and constraint relation names in the same namespace.
+- [x] P1: Evaluate composite self-references against the staged row during rekeying.
+- [x] P1: Discard the deadlock victim's buffered writes and retain SQLSTATE `25P02` until ROLLBACK.
+- [x] P1: Enforce PostgreSQL JSONB numeric range with SQLSTATE `22003` and persist exact canonical keys.
+- [x] P2: Emit deadlock SQLSTATE `40P01` over pgwire.
+- [x] P2: Withdraw BR24-EX3, restore the original serde_json features and retain legacy WAL compatibility.

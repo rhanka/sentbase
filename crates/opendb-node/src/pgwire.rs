@@ -104,12 +104,12 @@ async fn handle_connection(
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
             }
-            b'S' => write_ready_for_query(&mut stream).await?,
+            b'S' => write_ready_for_query(&mut stream, database.transaction_status()).await?,
             b'X' => return Ok(()),
             _ => {
                 write_error_response(&mut stream, &format!("unsupported message tag {tag}"))
                     .await?;
-                write_ready_for_query(&mut stream).await?;
+                write_ready_for_query(&mut stream, database.transaction_status()).await?;
             }
         }
     }
@@ -247,7 +247,7 @@ async fn execute_extended_query(
         Err(error) => Err(error),
     };
 
-    write_query_result(stream, result, false).await
+    write_query_result(stream, result, None).await
 }
 
 /// Sprint 12: substitute `$1`/`$2`/... placeholders with the parameter
@@ -394,7 +394,7 @@ async fn execute_simple_query(
         Err(error) => Err(error),
     };
 
-    write_query_result(stream, result, true).await
+    write_query_result(stream, result, Some(database.transaction_status())).await
 }
 
 async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
@@ -455,7 +455,7 @@ async fn write_startup_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
     write_parameter_status(stream, "server_version", "16.0").await?;
     write_parameter_status(stream, "client_encoding", "UTF8").await?;
     write_parameter_status(stream, "DateStyle", "ISO").await?;
-    write_ready_for_query(stream).await
+    write_ready_for_query(stream, b'I').await
 }
 
 async fn write_authentication_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
@@ -475,15 +475,15 @@ async fn write_parameter_status(
     write_message(stream, b'S', &payload).await
 }
 
-async fn write_ready_for_query(stream: &mut TcpStream) -> anyhow::Result<()> {
+async fn write_ready_for_query(stream: &mut TcpStream, status: u8) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
-    push_ready_for_query(&mut buffer)?;
+    push_ready_for_query(&mut buffer, status)?;
     stream.write_all(&buffer).await?;
     Ok(())
 }
 
-fn push_ready_for_query(buffer: &mut Vec<u8>) -> anyhow::Result<()> {
-    push_message(buffer, b'Z', b"I")
+fn push_ready_for_query(buffer: &mut Vec<u8>, status: u8) -> anyhow::Result<()> {
+    push_message(buffer, b'Z', &[status])
 }
 
 fn push_command_complete(buffer: &mut Vec<u8>, tag: &str) -> anyhow::Result<()> {
@@ -550,7 +550,7 @@ fn resolve_row_description_types(
                 Value::Bool(_) => ColumnType::Bool,
                 Value::Float64(_) => ColumnType::Float64,
                 Value::Timestamp(_) => ColumnType::Timestamp,
-                Value::Json(_) => ColumnType::Json,
+                Value::Json(_) | Value::JsonKey { .. } => ColumnType::Json,
                 Value::Null => ColumnType::Text,
             };
         }
@@ -594,6 +594,7 @@ fn value_to_text(value: &Value) -> String {
         Value::Float64(value) => format!("{value}"),
         Value::Timestamp(value) => format_timestamp_micros(*value),
         Value::Json(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()),
+        Value::JsonKey { canonical, json } => json.as_ref().unwrap_or(canonical).clone(),
         Value::Null => String::new(),
     }
 }
@@ -651,7 +652,7 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "22P02", "42883", "22003", "0A000", "42704", "42P07", "40001",
+        "54001", "22P02", "42883", "22003", "0A000", "42704", "42P07", "40001", "40P01", "25P02",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -735,7 +736,7 @@ fn push_message(buffer: &mut Vec<u8>, tag: u8, payload: &[u8]) -> anyhow::Result
 async fn write_query_result(
     stream: &mut TcpStream,
     result: Result<QueryResult, OpenDbError>,
-    ready_for_query: bool,
+    ready_for_query: Option<u8>,
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     match result {
@@ -757,8 +758,8 @@ async fn write_query_result(
         }
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
-    if ready_for_query {
-        push_ready_for_query(&mut buffer)?;
+    if let Some(status) = ready_for_query {
+        push_ready_for_query(&mut buffer, status)?;
     }
     stream.write_all(&buffer).await?;
     Ok(())
@@ -1061,6 +1062,23 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn deadlock_and_aborted_transaction_errors_use_their_wire_codes() {
+        for (code, message) in [
+            ("40P01", "deadlock detected"),
+            ("25P02", "current transaction is aborted"),
+        ] {
+            let mut response = Vec::new();
+            let error = OpenDbError::Sql(format!("{code}: {message}"));
+            push_open_db_error_response(&mut response, &error).unwrap();
+            assert_eq!(error_message_code(&response[5..]), code);
+            assert_eq!(
+                &response[5..],
+                format!("SERROR\0C{code}\0M{message}\0\0").as_bytes()
+            );
+        }
     }
 
     #[test]
