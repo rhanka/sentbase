@@ -7,9 +7,8 @@ license.workspace = true
 [dependencies]
 opendb-common = { path = "../opendb-common" }
 crc32fast.workspace = true
-rust_decimal.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"] }
 tokio.workspace = true
 
 [dev-dependencies]
