@@ -42,7 +42,7 @@ pub enum DefaultExpr {
     /// `__opendb_rowid` column with this default; the executor populates
     /// it from a global atomic counter at INSERT time so PG-style
     /// "heap table without explicit PK" workloads (pgbench_history etc.)
-    /// don't fail the "exactly one primary key column" check.
+    /// have a row identity.
     AutoRowId,
 }
 
@@ -56,6 +56,9 @@ pub struct ColumnDefinition {
     pub name: String,
     pub data_type: ColumnType,
     pub primary_key: bool,
+    /// Position in a composite primary key. Legacy single-column keys omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_position: Option<usize>,
     #[serde(default = "default_true")]
     pub nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +71,7 @@ impl ColumnDefinition {
             name: name.into(),
             data_type,
             primary_key: false,
+            primary_key_position: None,
             nullable: true,
             default: None,
         }
@@ -78,6 +82,7 @@ impl ColumnDefinition {
             name: name.into(),
             data_type,
             primary_key: true,
+            primary_key_position: None,
             nullable: false,
             default: None,
         }

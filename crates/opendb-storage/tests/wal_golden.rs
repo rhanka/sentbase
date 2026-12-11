@@ -172,3 +172,34 @@ async fn wal_reads_frame_v1_record_v2_typed_defaults_fixture() {
     assert!(matches!(columns[1].data_type, ColumnType::Bool));
     assert!(matches!(columns[2].data_type, ColumnType::Float64));
 }
+
+#[tokio::test]
+async fn wal_replays_legacy_single_column_primary_key_and_row() {
+    use opendb_storage::{commit_stream::Value, row_projection::RowProjection};
+
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("commit.wal");
+    let mut bytes = decode_hex(include_str!(
+        "fixtures/wal/frame-v1-record-v2-typed-defaults.hex"
+    ));
+    // Encode a second frame using the legacy record and scalar row key.
+    let payload = br#"{"version":2,"tx_id":8,"range_id":1,"ts":17,"actor":"system","mutations":[{"InsertRow":{"table":"typed_events","key":"1","values":[{"column":"id","value":{"Int64":1}},{"column":"completed","value":{"Bool":true}},{"column":"ratio","value":{"Float64":0.5}},{"column":"created_at","value":{"Timestamp":1700000000000000}}]}}]}"#;
+    let version_reserved = [1, 0, 0, 0];
+    let len = (payload.len() as u32).to_le_bytes();
+    let checksum = frame_checksum(&version_reserved, &len, payload).to_le_bytes();
+    bytes.extend(b"ODW1");
+    bytes.extend(version_reserved);
+    bytes.extend(len);
+    bytes.extend(checksum);
+    bytes.extend(payload);
+    tokio::fs::write(&path, bytes)
+        .await
+        .expect("write legacy WAL");
+
+    let records = Wal::new(&path).read_all().await.expect("open legacy WAL");
+    let projection = RowProjection::rebuild(&records).expect("replay legacy WAL");
+    let table = projection.table("typed_events").expect("legacy table");
+    assert_eq!(table.rows["1"]["id"], Value::Int64(1));
+    let id = Value::Int64(1);
+    assert_eq!(table.row_key(|_, _| Some(&id)).as_deref(), Some("1"));
+}

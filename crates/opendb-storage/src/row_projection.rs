@@ -13,6 +13,7 @@ struct FkDependent {
 }
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Table {
@@ -37,13 +38,69 @@ impl Table {
             .collect()
     }
 
+    pub fn primary_key_columns(&self) -> Vec<(usize, &ColumnDefinition)> {
+        let mut columns: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.primary_key)
+            .collect();
+        columns.sort_unstable_by_key(|(_, column)| column.primary_key_position);
+        columns
+    }
+
     pub fn primary_key_index(&self) -> Option<usize> {
         self.columns.iter().position(|column| column.primary_key)
     }
 
     pub fn primary_key_column(&self) -> Option<&ColumnDefinition> {
-        self.primary_key_index()
-            .and_then(|index| self.columns.get(index))
+        self.primary_key_index().map(|index| &self.columns[index])
+    }
+
+    pub fn is_composite(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| column.primary_key_position.is_some())
+    }
+
+    pub fn row_key<'a>(
+        &self,
+        mut value_for: impl FnMut(usize, &ColumnDefinition) -> Option<&'a Value>,
+    ) -> Option<String> {
+        if !self.is_composite() {
+            let index = self.primary_key_index()?;
+            return Some(value_to_key(value_for(index, &self.columns[index])?));
+        }
+        let mut key = String::new();
+        for (index, column) in self.primary_key_columns() {
+            let value = value_for(index, column)?;
+            if value.is_null() {
+                return None;
+            }
+            let part = match value {
+                Value::Float64(value) if *value == 0.0 => "0".to_owned(),
+                value => value_to_key(value),
+            };
+            // Length-prefix each value so separators inside text cannot collide.
+            write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
+        }
+        Some(key)
+    }
+
+    fn duplicate_key(&self, table: &str, row: &BTreeMap<String, Value>) -> OpenDbError {
+        let (names, values): (Vec<_>, Vec<_>) = self
+            .primary_key_columns()
+            .into_iter()
+            .map(|(_, column)| (column.name.as_str(), value_to_key(&row[&column.name])))
+            .unzip();
+        OpenDbError::DuplicateKey {
+            constraint: format!("{table}_pkey"),
+            detail: format!(
+                "Key ({})=({}) already exists.",
+                names.join(", "),
+                values.join(", ")
+            ),
+        }
     }
 }
 
@@ -75,7 +132,7 @@ impl RowProjection {
                         )));
                     }
                     let mut seen_columns = BTreeMap::new();
-                    let mut primary_key_count = 0_usize;
+                    let mut positions = Vec::new();
                     for column in columns {
                         if column.name.trim().is_empty() {
                             return Err(OpenDbError::InvalidInput(format!(
@@ -89,12 +146,27 @@ impl RowProjection {
                             )));
                         }
                         if column.primary_key {
-                            primary_key_count += 1;
+                            if column.primary_key_position.is_some() && column.nullable {
+                                return Err(OpenDbError::InvalidInput(format!(
+                                    "primary key column {} on table {table} must be NOT NULL",
+                                    column.name
+                                )));
+                            }
+                            positions.push(column.primary_key_position);
+                        } else if column.primary_key_position.is_some() {
+                            return Err(OpenDbError::InvalidInput(format!(
+                                "non-key column {} on table {table} has a primary key position",
+                                column.name
+                            )));
                         }
                     }
-                    if primary_key_count != 1 {
+                    positions.sort_unstable();
+                    if positions != [None]
+                        && (positions.len() < 2
+                            || positions.iter().copied().ne((0..positions.len()).map(Some)))
+                    {
                         return Err(OpenDbError::InvalidInput(format!(
-                            "table {table} requires exactly one primary key column"
+                            "table {table} requires a valid primary key"
                         )));
                     }
                     self.tables.insert(
@@ -111,7 +183,7 @@ impl RowProjection {
                     let table_state = self.tables.get_mut(table).ok_or_else(|| {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
-                    if table_state.rows.contains_key(key) {
+                    if !table_state.is_composite() && table_state.rows.contains_key(key) {
                         return Err(OpenDbError::InvalidInput(format!(
                             "row already exists: {table}/{key}"
                         )));
@@ -157,20 +229,20 @@ impl RowProjection {
                             )));
                         }
                     }
-                    let primary_key = table_state.primary_key_column().ok_or_else(|| {
-                        OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                    })?;
-                    let projected_key = row.get(&primary_key.name).ok_or_else(|| {
-                        OpenDbError::InvalidInput(format!(
-                            "missing primary key column {} on table {table}",
-                            primary_key.name
-                        ))
-                    })?;
-                    if value_to_key(projected_key) != *key {
+                    let projected_key = table_state
+                        .row_key(|_, column| row.get(&column.name))
+                        .ok_or_else(|| {
+                            OpenDbError::InvalidInput(format!(
+                                "primary key on table {table} must not contain NULL"
+                            ))
+                        })?;
+                    if projected_key != *key {
                         return Err(OpenDbError::InvalidInput(format!(
-                            "row key {key} does not match primary key column {} on table {table}",
-                            primary_key.name
+                            "row key {key} does not match primary key on table {table}"
                         )));
+                    }
+                    if table_state.rows.contains_key(key) {
+                        return Err(table_state.duplicate_key(table, &row));
                     }
                     // Enforce UNIQUE / FK constraints before insertion.
                     {
@@ -233,7 +305,6 @@ impl RowProjection {
                     OpenDbError::NotFound(format!("row not found: {table}/{key}"))
                 })?;
             let mut next = existing;
-            let primary_key_name = table_state.primary_key_column().map(|c| c.name.clone());
             for assignment in assignments {
                 let column = table_state
                     .columns
@@ -245,13 +316,13 @@ impl RowProjection {
                             assignment.column
                         ))
                     })?;
-                if Some(&column.name) == primary_key_name.as_ref() {
+                if column.primary_key && column.primary_key_position.is_none() {
                     return Err(OpenDbError::InvalidInput(format!(
                         "UPDATE cannot change primary key column {}",
                         column.name
                     )));
                 }
-                if !column.nullable && matches!(assignment.value, Value::Null) {
+                if (column.primary_key || !column.nullable) && assignment.value.is_null() {
                     return Err(OpenDbError::InvalidInput(format!(
                         "column {} on table {table} is NOT NULL",
                         column.name
@@ -274,10 +345,38 @@ impl RowProjection {
             .tables
             .get(table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+        let next_key = if table_ref.is_composite() {
+            let next_key = table_ref
+                .row_key(|_, column| updated_row.get(&column.name))
+                .ok_or_else(|| {
+                    OpenDbError::InvalidInput(format!(
+                        "primary key on table {table} must not contain NULL"
+                    ))
+                })?;
+            if next_key != key && table_ref.rows.contains_key(&next_key) {
+                return Err(table_ref.duplicate_key(table, &updated_row));
+            }
+            next_key
+        } else {
+            key.to_owned()
+        };
         self.enforce_unique_constraints(table_ref, key, &updated_row)?;
         self.enforce_fk_constraints(table_ref, &updated_row)?;
+        if next_key != key
+            && let Some(dependent) = self
+                .collect_fk_dependents(table, &table_ref.rows[key], Some(&updated_row))?
+                .first()
+        {
+            return Err(OpenDbError::InvalidInput(format!(
+                "UPDATE on {table}/{key} violates FK {} on table {}",
+                dependent.constraint_name, dependent.table
+            )));
+        }
         let table_state = self.tables.get_mut(table).expect("table existed above");
-        table_state.rows.insert(key.to_owned(), updated_row);
+        if next_key != key {
+            table_state.rows.remove(key);
+        }
+        table_state.rows.insert(next_key, updated_row);
         Ok(())
     }
 
@@ -296,7 +395,7 @@ impl RowProjection {
         // Walk every other table looking for FKs that point at this table.
         // Sprint 9 restricts cascades to one hop and references that map onto
         // the parent's primary key column.
-        let dependents = self.collect_fk_dependents(table, &target_row)?;
+        let dependents = self.collect_fk_dependents(table, &target_row, None)?;
         for dependent in dependents {
             match dependent.action {
                 ReferentialAction::Cascade => {
@@ -328,6 +427,7 @@ impl RowProjection {
         &self,
         parent_table: &str,
         parent_row: &BTreeMap<String, Value>,
+        updated_row: Option<&BTreeMap<String, Value>>,
     ) -> OpenDbResult<Vec<FkDependent>> {
         let mut dependents = Vec::new();
         for (child_table_name, child_table) in &self.tables {
@@ -342,7 +442,13 @@ impl RowProjection {
                 else {
                     continue;
                 };
-                if references_table != parent_table {
+                if references_table != parent_table
+                    || updated_row.is_some_and(|row| {
+                        references_columns
+                            .iter()
+                            .all(|column| row.get(column) == parent_row.get(column))
+                    })
+                {
                     continue;
                 }
                 if columns.len() != references_columns.len() {
@@ -432,6 +538,17 @@ impl RowProjection {
                     )));
                 }
             };
+            if column_def.primary_key_position.is_some()
+                && table_state
+                    .rows
+                    .get(&dependent.key)
+                    .is_some_and(|row| row.get(column_name) != Some(&value))
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "SET DEFAULT cannot change primary key column {} on {}",
+                    column_name, dependent.table
+                )));
+            }
             updates.push((column_name.clone(), value));
         }
         if let Some(row) = table_state.rows.get_mut(&dependent.key) {
@@ -567,7 +684,7 @@ impl RowProjection {
                         column.name
                     )));
                 }
-                if column.primary_key {
+                if column.primary_key || column.primary_key_position.is_some() {
                     return Err(OpenDbError::InvalidInput(format!(
                         "ALTER TABLE {table} cannot add a new primary key column"
                     )));
@@ -998,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn create_table_requires_exactly_one_primary_key() {
+    fn create_table_requires_one_declared_primary_key() {
         let missing_key = CommitRecord::new(
             TransactionId(1),
             LogicalTimestamp(1),
@@ -1024,6 +1141,78 @@ mod tests {
 
         assert!(RowProjection::rebuild(&[missing_key]).is_err());
         assert!(RowProjection::rebuild(&[duplicate_key]).is_err());
+    }
+
+    #[test]
+    fn composite_primary_key_constraints_hold_during_projection_and_rebuild() {
+        let mut columns = vec![
+            ColumnDefinition::primary_key("a", ColumnType::Int64),
+            ColumnDefinition::primary_key("b", ColumnType::Int64),
+        ];
+        columns[0].primary_key_position = Some(1);
+        columns[1].primary_key_position = Some(0);
+        let make_record =
+            |mutations| CommitRecord::new(TransactionId(1), LogicalTimestamp(1), mutations);
+        let create = make_record(vec![Mutation::CreateTable {
+            table: "pairs".to_owned(),
+            columns,
+        }]);
+        let insert = |key: &str, a, b| Mutation::InsertRow {
+            table: "pairs".to_owned(),
+            key: key.to_owned(),
+            values: vec![
+                ColumnValue {
+                    column: "a".to_owned(),
+                    value: a,
+                },
+                ColumnValue {
+                    column: "b".to_owned(),
+                    value: b,
+                },
+            ],
+        };
+        let first = insert("1:21:1", Value::Int64(1), Value::Int64(2));
+        let mut applied = vec![create, make_record(vec![first.clone()])];
+        let mut projection = RowProjection::rebuild(&applied).unwrap();
+        for bad_insert in [
+            insert("1:31:1", Value::Null, Value::Int64(3)),
+            insert("1:21:1", Value::Int64(1), Value::Null),
+            insert("1:21:3", Value::Int64(3), Value::Int64(3)),
+        ] {
+            assert!(projection.apply(&make_record(vec![bad_insert])).is_err());
+        }
+        let second = insert("1:31:1", Value::Int64(1), Value::Int64(3));
+        assert!(matches!(
+            projection.apply(&make_record(vec![second.clone(), first])),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+        assert_eq!(projection.table("pairs").unwrap().rows.len(), 1);
+        let update = Mutation::UpdateRow {
+            table: "pairs".to_owned(),
+            key: "1:21:1".to_owned(),
+            assignments: vec![ColumnValue {
+                column: "a".to_owned(),
+                value: Value::Int64(4),
+            }],
+        };
+        let delete = Mutation::DeleteRow {
+            table: "pairs".to_owned(),
+            key: "1:21:4".to_owned(),
+        };
+        let change = make_record(vec![second, update, delete]);
+        projection.apply(&change).unwrap();
+        applied.push(change);
+        assert_eq!(projection, RowProjection::rebuild(&applied).unwrap());
+        assert_eq!(
+            projection
+                .table("pairs")
+                .unwrap()
+                .rows
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["1:31:1"]
+        );
     }
 
     #[test]
