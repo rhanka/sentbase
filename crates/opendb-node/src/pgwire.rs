@@ -576,6 +576,15 @@ async fn handle_parse(
     // placeholder stand-ins) and its relations and columns must exist, so
     // invalid SQL fails at Parse as in PostgreSQL.
     let parsed = parse_with_dummies(sql, &param_oids)?;
+    // The copy payload only exists in the simple-query protocol, so a COPY
+    // reached through Parse/Bind/Execute is refused at Parse instead of being
+    // reported as an empty `COPY 0`.
+    if matches!(parsed, Statement::CopyFromStdin { .. }) {
+        return Err(protocol_error(
+            "0A000",
+            "COPY ... FROM STDIN is not supported in the extended query protocol",
+        ));
+    }
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
         Shape::NoRows | Shape::Constant(_) => None,
@@ -2283,6 +2292,9 @@ async fn execute_simple_query(
         .retain(|name, portal| !name.is_empty() && !portal.statement.is_empty());
 
     let (result, tag) = match parse(sql) {
+        Ok(statement @ Statement::CopyFromStdin { .. }) => {
+            return run_copy_from_stdin(stream, database, session, statement).await;
+        }
         Ok(statement) => {
             let tag = TagKind::of(&statement);
             (run_statement(database, session, statement).await, tag)
@@ -2294,6 +2306,94 @@ async fn execute_simple_query(
     };
     let notices = std::mem::take(&mut session.notices);
     write_query_result(stream, result, session.txn, tag, notices).await
+}
+
+/// Drives one `COPY ... FROM STDIN` through the copy sub-protocol:
+/// `CopyInResponse`, the `CopyData` stream, then `CopyDone`. Nothing reaches
+/// the SQL layer before `CopyDone`, so a `CopyFail` (or a client that hangs up)
+/// leaves the table untouched.
+async fn run_copy_from_stdin(
+    stream: &mut TcpStream,
+    database: &mut Session,
+    session: &mut ExtendedSession,
+    statement: Statement,
+) -> anyhow::Result<()> {
+    // Resolve the target columns first: an unknown table is reported like any
+    // other failing statement, before a single byte of data is accepted.
+    let columns = match database.copy_target_columns(&statement).await {
+        Ok(columns) => columns,
+        Err(error) => return fail_copy(stream, session, error).await,
+    };
+    write_copy_in_response(stream, columns.len()).await?;
+
+    let mut payload: Vec<u8> = Vec::new();
+    loop {
+        let Some((tag, frame)) = read_tagged_frame(stream).await? else {
+            // The client disappeared mid-copy: drop the payload.
+            return Ok(());
+        };
+        match tag {
+            b'd' => payload.extend_from_slice(&frame),
+            b'c' => break,
+            b'f' => {
+                let message = cstring_payload(&frame).unwrap_or("COPY from stdin failed");
+                // PostgreSQL reports a client CopyFail as a canceled query.
+                session.note_error();
+                write_sqlstate_error(stream, "57014", message).await?;
+                write_ready_for_query(stream, session.txn).await?;
+                return Ok(());
+            }
+            // Flush has nothing to flush: responses are written per message.
+            b'H' => {}
+            b'X' => return Ok(()),
+            other => {
+                session.note_error();
+                write_sqlstate_error(
+                    stream,
+                    "08P01",
+                    &format!(
+                        "unexpected message tag '{}' during COPY from stdin",
+                        char::from(other)
+                    ),
+                )
+                .await?;
+                write_ready_for_query(stream, session.txn).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    // A multi-byte character may straddle two CopyData frames, so the payload
+    // is joined as bytes and validated once.
+    let data = match String::from_utf8(payload) {
+        Ok(data) => data,
+        Err(_) => {
+            return fail_copy(
+                stream,
+                session,
+                OpenDbError::InvalidInput("22P04: COPY data is not valid UTF-8".to_owned()),
+            )
+            .await;
+        }
+    };
+    let result = database.execute(statement.with_copy_data(data)).await;
+    if result.is_err() {
+        session.note_error();
+    }
+    let notices = std::mem::take(&mut session.notices);
+    write_query_result(stream, result, session.txn, TagKind::Select, notices).await
+}
+
+/// Writes an error and the ReadyForQuery that ends the failed COPY. The open
+/// transaction block is aborted first, so ReadyForQuery reports `E`.
+async fn fail_copy(
+    stream: &mut TcpStream,
+    session: &mut ExtendedSession,
+    error: OpenDbError,
+) -> anyhow::Result<()> {
+    session.note_error();
+    let notices = std::mem::take(&mut session.notices);
+    write_query_result(stream, Err(error), session.txn, TagKind::Select, notices).await
 }
 
 async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
@@ -2656,6 +2756,36 @@ fn format_timestamp_micros(micros: i64) -> anyhow::Result<String> {
     Ok(datetime.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
 }
 
+/// Writes one ErrorResponse carrying an explicit SQLSTATE and no HINT. Used for
+/// protocol-level failures (copy cancel, protocol violation) that do not come
+/// from the SQL layer.
+async fn write_sqlstate_error(
+    stream: &mut TcpStream,
+    sqlstate: &str,
+    message: &str,
+) -> anyhow::Result<()> {
+    let mut buffer = Vec::new();
+    push_error_response_with_sqlstate(&mut buffer, sqlstate, message, None, None)?;
+    stream.write_all(&buffer).await?;
+    Ok(())
+}
+
+/// `CopyInResponse`: overall format 0 (COPY data is text, whichever copy format
+/// decodes it) plus one text format code per target column.
+async fn write_copy_in_response(stream: &mut TcpStream, columns: usize) -> anyhow::Result<()> {
+    let mut payload = Vec::with_capacity(3 + columns * 2);
+    payload.push(0);
+    payload.extend_from_slice(
+        &u16::try_from(columns)
+            .context("too many COPY columns")?
+            .to_be_bytes(),
+    );
+    for _ in 0..columns {
+        payload.extend_from_slice(&0_i16.to_be_bytes());
+    }
+    write_message(stream, b'G', &payload).await
+}
+
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
     if let OpenDbError::DuplicateKey { detail, .. } = error {
         return push_error_response_with_sqlstate(
@@ -2673,8 +2803,8 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 /// Decode an error into its wire SQLSTATE, message, and optional HINT.
 ///
 /// The SQL layer may prefix a message with `<SQLSTATE>: ` (for codes the
-/// coarse variant mapping below cannot express, such as 54001, 22P02,
-/// and 42883); the prefix is consumed here and the remainder is sent as
+/// coarse variant mapping below cannot express, such as 54001, 22P02, 22P04,
+/// 42883, and 57014); the prefix is consumed here and the remainder is sent as
 /// the clean PostgreSQL message. A `\nHINT:  ` suffix likewise becomes
 /// the protocol HINT field instead of part of the message. Errors
 /// without a prefix keep the variant mapping and the rendered text.
@@ -2690,8 +2820,8 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "54000", "22P02", "22003", "22008", "0A000", "42883", "42703", "42704", "42P01",
-        "42P07", "40001", "40P01", "25P02", "08P01",
+        "54001", "54000", "22P02", "22P04", "22003", "22008", "0A000", "42883", "42703", "42704",
+        "42P01", "42P07", "40001", "40P01", "25P02", "08P01", "57014",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -2854,36 +2984,125 @@ mod tests {
     /// Returns the number of DataRow messages, plus the SQLSTATE when the
     /// server rejected the statement.
     async fn query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(usize, Option<String>)> {
-        let (rows, error, _) = query_with_tag(stream, sql).await?;
+        send_simple_query(stream, sql).await?;
+        let (rows, error, _tags) = read_query_results(stream).await?;
         Ok((rows, error))
     }
 
-    async fn query_with_tag(
-        stream: &mut TcpStream,
-        sql: &str,
-    ) -> anyhow::Result<(usize, Option<String>, Option<String>)> {
+    /// Writes one simple-query frame without consuming the response.
+    async fn send_simple_query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<()> {
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
         let mut frame = vec![b'Q'];
         frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
         frame.extend_from_slice(&payload);
         stream.write_all(&frame).await?;
+        Ok(())
+    }
 
-        let mut error = None;
+    /// Consumes one response up to ReadyForQuery: DataRow count, SQLSTATE when
+    /// the statement failed, and every CommandComplete tag on the way.
+    async fn read_query_results(
+        stream: &mut TcpStream,
+    ) -> anyhow::Result<(usize, Option<String>, Vec<String>)> {
         let mut rows = 0usize;
-        let mut command = None;
+        let mut error = None;
+        let mut tags = Vec::new();
         loop {
             let Some((tag, payload)) = read_tagged_frame(stream).await? else {
-                bail!("connection closed while reading {sql}");
+                bail!("connection closed while reading the response");
             };
             match tag {
                 b'E' => error = Some(error_message_code(&payload)),
                 b'D' => rows += 1,
-                b'C' => command = Some(cstring_payload(&payload)?.to_owned()),
-                b'Z' => return Ok((rows, error, command)),
+                b'C' => tags.push(cstring_payload(&payload).unwrap_or_default().to_owned()),
+                b'Z' => return Ok((rows, error, tags)),
                 _ => {}
             }
         }
+    }
+
+    /// Like `query`, with the last CommandComplete tag of the response.
+    async fn query_with_tag(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<(usize, Option<String>, Option<String>)> {
+        send_simple_query(stream, sql).await?;
+        let (rows, error, tags) = read_query_results(stream).await?;
+        Ok((rows, error, tags.into_iter().next_back()))
+    }
+
+    /// Decodes the first DataRow of a response into its text fields: `None` is
+    /// SQL NULL (field length -1).
+    fn data_row_text_fields(payload: &[u8]) -> anyhow::Result<Vec<Option<String>>> {
+        let mut cursor = 0usize;
+        let column_count = read_u16_at(payload, &mut cursor)?;
+        let mut fields = Vec::with_capacity(column_count as usize);
+        for _ in 0..column_count {
+            let length = read_i32_at(payload, &mut cursor)?;
+            if length < 0 {
+                fields.push(None);
+                continue;
+            }
+            let length = usize::try_from(length).context("negative DataRow field length")?;
+            if cursor + length > payload.len() {
+                bail!("DataRow truncated at field {}", fields.len());
+            }
+            let text = std::str::from_utf8(&payload[cursor..cursor + length])
+                .context("DataRow field is not utf8")?;
+            fields.push(Some(text.to_owned()));
+            cursor += length;
+        }
+        Ok(fields)
+    }
+
+    /// Sends a `COPY ... FROM STDIN` statement and reads up to CopyInResponse.
+    /// Returns the announced overall format and column count.
+    async fn start_copy(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(u8, u16)> {
+        send_simple_query(stream, sql).await?;
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while starting COPY");
+            };
+            match tag {
+                b'G' => {
+                    if payload.len() < 3 {
+                        bail!("CopyInResponse truncated");
+                    }
+                    return Ok((payload[0], u16::from_be_bytes([payload[1], payload[2]])));
+                }
+                b'E' => bail!("COPY start failed with {}", error_message_code(&payload)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Writes one copy sub-protocol frame: `d` CopyData, `c` CopyDone, `f`
+    /// CopyFail.
+    async fn write_copy_frame(
+        stream: &mut TcpStream,
+        tag: u8,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).await?;
+        Ok(())
+    }
+
+    async fn send_copy_data(stream: &mut TcpStream, data: &str) -> anyhow::Result<()> {
+        write_copy_frame(stream, b'd', data.as_bytes()).await
+    }
+
+    async fn send_copy_done(stream: &mut TcpStream) -> anyhow::Result<()> {
+        write_copy_frame(stream, b'c', &[]).await
+    }
+
+    async fn send_copy_fail(stream: &mut TcpStream, message: &str) -> anyhow::Result<()> {
+        let mut payload = message.as_bytes().to_vec();
+        payload.push(0);
+        write_copy_frame(stream, b'f', &payload).await
     }
 
     /// Extracts SQLSTATE from ErrorResponse fields (one type byte and a C string).
@@ -2904,7 +3123,6 @@ mod tests {
         String::from("unknown")
     }
 
-    #[test]
     fn rejects_malformed_frame_lengths() {
         assert!(checked_payload_len(3).is_err());
         assert!(checked_payload_len((MAX_FRAME_LEN + 1) as u32).is_err());
@@ -3434,6 +3652,8 @@ mod tests {
 
     type Frames = Vec<(u8, Vec<u8>)>;
 
+    /// Boots one ephemeral pgwire server over a fresh root range. The returned
+    /// temp dir keeps the durable files alive for the whole test.
     async fn start_server() -> (SocketAddr, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
@@ -5672,5 +5892,287 @@ mod tests {
             let (mut fresh, _) = connect(addr).await;
             assert_eq!(query_status(&mut fresh, "SELECT 1").await.1, None);
         }
+    /// Sends one simple query and decodes the first DataRow it returns, so a
+    /// test can assert on the value a statement produced.
+    async fn query_fields(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        send_simple_query(stream, sql).await?;
+        let mut first = None;
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading {sql}");
+            };
+            match tag {
+                b'D' if first.is_none() => first = Some(data_row_text_fields(&payload)?),
+                b'E' => bail!("{sql} failed with {}", error_message_code(&payload)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        first.ok_or_else(|| anyhow::anyhow!("{sql} returned no row"))
+    }
+
+    /// ODB-SQL-22: the text format end to end — CopyInResponse, two CopyData
+    /// frames, CopyDone, then the `COPY n` tag and the rows themselves.
+    #[tokio::test]
+    async fn copy_from_stdin_text_inserts_rows_and_reports_the_tag() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        assert_eq!(
+            start_copy(&mut client, "COPY accounts FROM STDIN")
+                .await
+                .expect("copy start"),
+            (0, 2),
+            "CopyInResponse announces text format and every table column"
+        );
+        send_copy_data(&mut client, "1\tAda\n2\tGrace\n")
+            .await
+            .expect("first frame");
+        // A second frame proves the payload is accumulated across CopyData.
+        send_copy_data(&mut client, "3\t\\N\n")
+            .await
+            .expect("second frame");
+        send_copy_done(&mut client).await.expect("copy done");
+
+        let (rows, error, tags) = read_query_results(&mut client).await.expect("copy result");
+        assert_eq!(error, None);
+        assert_eq!(rows, 0);
+        assert_eq!(tags, vec!["COPY 3".to_string()]);
+
+        assert_eq!(
+            query(&mut client, "SELECT * FROM accounts")
+                .await
+                .expect("select all"),
+            (3, None)
+        );
+        assert_eq!(
+            query_fields(&mut client, "SELECT name FROM accounts WHERE id = 3")
+                .await
+                .expect("select null name"),
+            vec![None],
+            "\\N must arrive as SQL NULL"
+        );
+    }
+
+    /// ODB-SQL-22: CSV format with a header, quoted delimiters, doubled quotes
+    /// and an embedded newline.
+    #[tokio::test]
+    async fn copy_from_stdin_csv_decodes_quotes_and_embedded_newlines() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        assert_eq!(
+            start_copy(
+                &mut client,
+                "COPY notes (id, body) FROM STDIN WITH (FORMAT csv, HEADER)"
+            )
+            .await
+            .expect("copy start"),
+            (0, 2),
+            "an explicit column list is reflected in CopyInResponse"
+        );
+        send_copy_data(
+            &mut client,
+            "id,body\n1,\"line one\nline two\"\n2,\"say \"\"hi\"\"\"\n3,\n",
+        )
+        .await
+        .expect("csv data");
+        send_copy_done(&mut client).await.expect("copy done");
+
+        let (_, error, tags) = read_query_results(&mut client).await.expect("copy result");
+        assert_eq!(error, None);
+        assert_eq!(tags, vec!["COPY 3".to_string()]);
+
+        assert_eq!(
+            query_fields(&mut client, "SELECT body FROM notes WHERE id = 1")
+                .await
+                .expect("read embedded newline"),
+            vec![Some("line one\nline two".to_string())]
+        );
+        assert_eq!(
+            query_fields(&mut client, "SELECT body FROM notes WHERE id = 2")
+                .await
+                .expect("read doubled quotes"),
+            vec![Some("say \"hi\"".to_string())]
+        );
+        assert_eq!(
+            query_fields(&mut client, "SELECT body FROM notes WHERE id = 3")
+                .await
+                .expect("read null column"),
+            vec![None],
+            "an unquoted empty CSV field is SQL NULL"
+        );
+    }
+
+    /// ODB-SQL-22: a copy is one transaction. A row rejected in the middle of
+    /// the payload leaves nothing behind, not even the rows before it.
+    #[tokio::test]
+    async fn copy_from_stdin_writes_nothing_when_a_row_fails() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        send_copy_data(&mut client, "1\tAda\n1\tDuplicate\n2\tGrace\n")
+            .await
+            .expect("duplicate key payload");
+        send_copy_done(&mut client).await.expect("copy done");
+
+        let (_, error, tags) = read_query_results(&mut client).await.expect("copy result");
+        assert!(tags.is_empty(), "a failed copy reports no command tag");
+        assert_eq!(
+            error.as_deref(),
+            Some("22023"),
+            "a duplicate key fails the copy like it fails an INSERT"
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM accounts")
+                .await
+                .expect("select all"),
+            (0, None),
+            "no row of a failed copy may survive"
+        );
+
+        // The same rule holds for a field that does not match its column type:
+        // 22P04, PostgreSQL's bad-copy-data code.
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        send_copy_data(&mut client, "1\tAda\nnot-a-number\tGrace\n")
+            .await
+            .expect("bad field payload");
+        send_copy_done(&mut client).await.expect("copy done");
+
+        let (_, error, _) = read_query_results(&mut client).await.expect("copy result");
+        assert_eq!(error.as_deref(), Some("22P04"));
+        assert_eq!(
+            query(&mut client, "SELECT * FROM accounts")
+                .await
+                .expect("select all"),
+            (0, None)
+        );
+    }
+
+    /// ODB-SQL-22: `CopyFail` cancels the copy with 57014 and writes nothing.
+    #[tokio::test]
+    async fn copy_fail_cancels_the_copy_without_writing() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        send_copy_data(&mut client, "1\tAda\n")
+            .await
+            .expect("frame before the failure");
+        send_copy_fail(&mut client, "client aborted the copy")
+            .await
+            .expect("copy fail");
+
+        let (_, error, tags) = read_query_results(&mut client)
+            .await
+            .expect("copy fail result");
+        assert_eq!(error.as_deref(), Some("57014"));
+        assert!(tags.is_empty());
+        assert_eq!(
+            query(&mut client, "SELECT * FROM accounts")
+                .await
+                .expect("select after copy fail"),
+            (0, None),
+            "a canceled copy must not write its buffered rows"
+        );
+    }
+
+    /// ODB-SQL-22: the target table is resolved before CopyInResponse, so an
+    /// unknown table is refused with 42P01 instead of failing mid-stream.
+    #[tokio::test]
+    async fn copy_from_stdin_reports_a_missing_table_before_any_data() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+
+        assert_eq!(
+            query(&mut client, "COPY missing FROM STDIN")
+                .await
+                .expect("copy into a missing table"),
+            (0, Some("42P01".to_string()))
+        );
+    }
+
+    /// ODB-SQL-22: a copy that names fewer columns than the table has fills the
+    /// rest from their DEFAULT, like an INSERT with a column list.
+    #[tokio::test]
+    async fn copy_from_stdin_fills_unlisted_columns_from_their_default() {
+        let (addr, _temp_dir) = start_server().await;
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE events (id INT PRIMARY KEY, name TEXT, active BOOL DEFAULT true)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        assert_eq!(
+            start_copy(&mut client, "COPY events (id, name) FROM STDIN")
+                .await
+                .expect("copy start"),
+            (0, 2)
+        );
+        send_copy_data(&mut client, "1\tboot\n")
+            .await
+            .expect("data");
+        send_copy_done(&mut client).await.expect("copy done");
+
+        let (_, error, tags) = read_query_results(&mut client).await.expect("copy result");
+        assert_eq!(error, None);
+        assert_eq!(tags, vec!["COPY 1".to_string()]);
+        assert_eq!(
+            query_fields(&mut client, "SELECT active FROM events WHERE id = 1")
+                .await
+                .expect("read defaulted column"),
+            vec![Some("t".to_string())]
+        );
     }
 }

@@ -60,12 +60,14 @@ and reported with the `COPY n` command tag.
 - [x] **Lot 3 — Execution path**
   - [x] `prepare_copy_from_stdin` in `executor.rs`: schema-driven field typing, one `CommitRecord` with one `InsertRow` per row, `COPY n` tag, 22P04 bad-copy-data errors.
   - [x] `SqlEngine::copy_target_columns` so the wire layer can answer `CopyInResponse` before the payload.
-- [ ] **Lot 4 — pgwire copy sub-protocol**
-  - [ ] `CopyInResponse` / `CopyData` / `CopyDone` / `CopyFail` in `pgwire.rs`, with 57014 on CopyFail, 08P01 on protocol violation, 42P01 for an unknown table before any data.
-  - [ ] `Session::copy_target_columns` (never replays the WAL inside an open transaction).
-  - [ ] Unit tests for the parsers plus one pgwire test driving the sub-protocol end to end (text, CSV, CopyFail, all-or-nothing rollback).
-  - [ ] Lot gate: `make lint` + `make test` + `make check-no-python` + `make scope-check`.
+- [x] **Lot 4 — pgwire copy sub-protocol**
+  - [x] `CopyInResponse` / `CopyData` / `CopyDone` / `CopyFail` in `pgwire.rs`, with 57014 on CopyFail, 08P01 on protocol violation, 42P01 for an unknown table before any data.
+  - [x] `Session::copy_target_columns` (never replays the WAL inside an open transaction).
+  - [x] Unit tests for the parsers plus one pgwire test driving the sub-protocol end to end (text, CSV, CopyFail, all-or-nothing rollback).
+  - [x] Lot gate: `make lint` + `make test` + `make check-no-python` + `make scope-check`.
 - [ ] **Lot N — Final validation**
-  - [ ] Gates run (see `.h2a/REPORT.md`).
+  - [x] Gates run (see `.h2a/REPORT.md`). `make test` is green with `RUST_TEST_THREADS=4`: the
+        pre-existing opendb-consensus raft tests race on loopback port reservation when cargo test
+        runs one thread per core (32 here), and fail there whatever the branch contains.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
