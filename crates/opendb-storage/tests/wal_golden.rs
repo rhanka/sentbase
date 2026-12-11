@@ -206,6 +206,85 @@ async fn wal_replays_legacy_single_column_primary_key_and_row() {
 }
 
 #[tokio::test]
+async fn wal_keeps_legacy_jsonb_unique_rows_and_checks_new_writes_semantically() {
+    use opendb_common::OpenDbError;
+    use opendb_storage::{
+        commit_stream::{
+            AlterTableOp, ColumnDefinition, ColumnType, ColumnValue, ConstraintKind,
+            NamedConstraint, Value,
+        },
+        row_projection::RowProjection,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let wal = Wal::new(directory.path().join("commit.wal"));
+    let record =
+        |tx, mutation| CommitRecord::new(TransactionId(tx), LogicalTimestamp(tx), vec![mutation]);
+    let create = record(
+        1,
+        Mutation::CreateTable {
+            table: "documents".to_owned(),
+            columns: vec![
+                ColumnDefinition::primary_key("id", ColumnType::Int64),
+                ColumnDefinition::new("data", ColumnType::Json),
+            ],
+        },
+    );
+    let unique = record(
+        2,
+        Mutation::AlterTable {
+            table: "documents".to_owned(),
+            op: AlterTableOp::AddConstraint(NamedConstraint {
+                name: "documents_data_key".to_owned(),
+                kind: ConstraintKind::Unique {
+                    columns: vec!["data".to_owned()],
+                },
+            }),
+        },
+    );
+    let insert = |tx, id: i64, json| {
+        record(
+            tx,
+            Mutation::InsertRow {
+                table: "documents".to_owned(),
+                key: id.to_string(),
+                values: vec![
+                    ColumnValue {
+                        column: "id".to_owned(),
+                        value: Value::Int64(id),
+                    },
+                    ColumnValue {
+                        column: "data".to_owned(),
+                        value: Value::Json(serde_json::from_str(json).unwrap()),
+                    },
+                ],
+            },
+        )
+    };
+    let mut legacy = [create, unique, insert(3, 1, "1"), insert(4, 2, "1.0")];
+    for record in &mut legacy {
+        // Omitting the marker produces the original record-v2 JSON.
+        record.semantic_jsonb_keys = false;
+    }
+    wal.append_many_with_len(&legacy).await.unwrap();
+    let records = wal.read_all().await.unwrap();
+    assert_eq!(records, legacy);
+    let mut projection = RowProjection::rebuild(&records).unwrap();
+    assert_eq!(projection.table("documents").unwrap().rows.len(), 2);
+    assert!(matches!(
+        projection.apply(&insert(5, 3, "1.00")),
+        Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "documents_data_key"
+    ));
+    // This decimal exercises the native float representation across a WAL round trip.
+    let current = insert(5, 3, "0.8455124082255701");
+    projection.apply(&current).unwrap();
+    wal.append(&current).await.unwrap();
+    let records = wal.read_all().await.unwrap();
+    assert_eq!(records.last(), Some(&current));
+    assert_eq!(RowProjection::rebuild(&records).unwrap(), projection);
+}
+
+#[tokio::test]
 async fn wal_recovers_composite_rekey_before_a_torn_frame() {
     use opendb_storage::{
         commit_stream::{ColumnDefinition, ColumnType, ColumnValue, Value},
