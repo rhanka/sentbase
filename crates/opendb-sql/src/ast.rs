@@ -199,6 +199,77 @@ pub enum Statement {
     TruncateTable {
         table: String,
     },
+    /// `COPY <table> [(columns)] FROM STDIN`: the payload is carried by the
+    /// statement so the SQL layer owns format decoding and field typing.
+    /// pgwire leaves `data` empty at parse time and fills it from the copy
+    /// sub-protocol (`CopyData` frames up to `CopyDone`) through
+    /// `Statement::with_copy_data`.
+    CopyFromStdin {
+        table: String,
+        /// `None` fills every table column, in declaration order.
+        columns: Option<Vec<String>>,
+        options: CopyOptions,
+        data: String,
+    },
+}
+
+/// Phase A.11: wire-visible `COPY` data format. Binary is rejected at parse
+/// time, so the engine only ever decodes the two text encodings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyFormat {
+    #[default]
+    Text,
+    Csv,
+}
+
+/// Phase A.11: `COPY ... FROM STDIN` options. `None` fields keep the format
+/// default, resolved by the accessors below so option order never matters
+/// (`FORMAT csv` may come after `NULL 'x'` in the statement).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyOptions {
+    pub format: CopyFormat,
+    /// CSV only: skip the first record as a column header.
+    pub header: bool,
+    delimiter: Option<u8>,
+    null_marker: Option<String>,
+    quote: Option<u8>,
+}
+
+impl CopyOptions {
+    /// Field separator: tab for text format, comma for CSV (PostgreSQL
+    /// defaults).
+    pub fn delimiter(&self) -> u8 {
+        self.delimiter.unwrap_or(match self.format {
+            CopyFormat::Text => b'\t',
+            CopyFormat::Csv => b',',
+        })
+    }
+
+    /// Per-format marker of SQL NULL: `\N` for text format, the empty string
+    /// for CSV (PostgreSQL defaults).
+    pub fn null_marker(&self) -> &str {
+        self.null_marker.as_deref().unwrap_or(match self.format {
+            CopyFormat::Text => "\\N",
+            CopyFormat::Csv => "",
+        })
+    }
+
+    /// CSV quote character.
+    pub fn quote(&self) -> u8 {
+        self.quote.unwrap_or(b'"')
+    }
+
+    pub(crate) fn set_delimiter(&mut self, delimiter: u8) {
+        self.delimiter = Some(delimiter);
+    }
+
+    pub(crate) fn set_null_marker(&mut self, null_marker: String) {
+        self.null_marker = Some(null_marker);
+    }
+
+    pub(crate) fn set_quote(&mut self, quote: u8) {
+        self.quote = Some(quote);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -351,6 +422,26 @@ impl Statement {
                 | Self::Commit
                 | Self::Rollback
         )
+    }
+
+    /// Attaches the payload the wire layer collected between `CopyInResponse`
+    /// and `CopyDone` to a `COPY ... FROM STDIN` statement. Any other
+    /// statement is returned unchanged.
+    pub fn with_copy_data(self, data: String) -> Self {
+        match self {
+            Self::CopyFromStdin {
+                table,
+                columns,
+                options,
+                ..
+            } => Self::CopyFromStdin {
+                table,
+                columns,
+                options,
+                data,
+            },
+            other => other,
+        }
     }
 
     /// Sprint 10: convenience constructor that mirrors the pre-Sprint-10

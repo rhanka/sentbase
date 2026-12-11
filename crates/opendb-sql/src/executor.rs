@@ -120,29 +120,7 @@ impl SqlEngine {
                     now_microseconds,
                 )?;
 
-                let primary_key_index = table_state.primary_key_index().ok_or_else(|| {
-                    OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                })?;
-                let primary_key_column = columns.get(primary_key_index).ok_or_else(|| {
-                    OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                })?;
-                let primary_key_value = column_values
-                    .get(primary_key_index)
-                    .map(|v| &v.value)
-                    .ok_or_else(|| OpenDbError::Sql("INSERT requires a primary key".to_owned()))?;
-                if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "value for primary key column {} on table {} does not match {:?}",
-                        primary_key_column.name, table, primary_key_column.data_type
-                    )));
-                }
-                if primary_key_value.is_null() {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "primary key column {} on table {table} must not be NULL",
-                        primary_key_column.name
-                    )));
-                }
-                let row_key = value_to_key(primary_key_value);
+                let row_key = row_key_for_insert(&table, table_state, &column_values)?;
                 let route = RouteIntent::Key {
                     table: table.clone(),
                     key: route_key(&table, &row_key),
@@ -166,6 +144,12 @@ impl SqlEngine {
                     returning_result,
                 )
             }
+            Statement::CopyFromStdin {
+                table,
+                columns,
+                options,
+                data,
+            } => self.prepare_copy_from_stdin(&table, columns.as_deref(), &options, &data),
             Statement::SelectAll {
                 table,
                 predicate,
@@ -577,6 +561,126 @@ impl SqlEngine {
             route,
             returning_result,
         })
+    }
+
+    /// Resolves the columns a `COPY ... FROM STDIN` fills, in the order the
+    /// incoming fields are laid out. The wire layer calls this before the
+    /// payload exists, so an unknown table or column is refused up front
+    /// instead of failing mid-stream.
+    pub fn copy_target_columns(&self, statement: &Statement) -> OpenDbResult<Vec<String>> {
+        match statement {
+            Statement::CopyFromStdin { table, columns, .. } => self
+                .copy_layout(table, columns.as_deref())
+                .map(|(_, names)| names),
+            other => Err(OpenDbError::InvalidInput(format!(
+                "not a COPY ... FROM STDIN statement: {other:?}"
+            ))),
+        }
+    }
+
+    /// Target table plus the names of the columns the COPY fills, validated
+    /// against the schema so `prepare_copy_from_stdin` can index into it.
+    fn copy_layout(
+        &self,
+        table: &str,
+        columns: Option<&[String]>,
+    ) -> OpenDbResult<(&opendb_storage::row_projection::Table, Vec<String>)> {
+        let table_state = self
+            .projection
+            .table(table)
+            .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+        let names = match columns {
+            Some(names) => {
+                for name in names {
+                    if !table_state
+                        .columns
+                        .iter()
+                        .any(|column| &column.name == name)
+                    {
+                        return Err(OpenDbError::Sql(format!(
+                            "unknown column {name} on table {table}"
+                        )));
+                    }
+                }
+                names.to_vec()
+            }
+            None => table_state.column_names(),
+        };
+        Ok((table_state, names))
+    }
+
+    /// `COPY <table> [(columns)] FROM STDIN`: decode the payload, type every
+    /// field against its target column and emit one record holding one
+    /// `InsertRow` per row. A commit record is this engine's unit of
+    /// atomicity, so the copy is all-or-nothing without opening an explicit
+    /// transaction: a bad row fails before anything reaches the record.
+    fn prepare_copy_from_stdin(
+        &self,
+        table: &str,
+        columns: Option<&[String]>,
+        options: &crate::ast::CopyOptions,
+        data: &str,
+    ) -> OpenDbResult<PreparedQuery> {
+        let (table_state, target_columns) = self.copy_layout(table, columns)?;
+        let records = crate::copy::parse_records(options, data)?;
+        let tag = format!("COPY {}", records.len());
+        if records.is_empty() {
+            // An empty copy writes nothing, so it must not spend a commit
+            // record on the WAL.
+            return Ok(PreparedQuery::Read {
+                result: QueryResult::Command { tag },
+                route: RouteIntent::Root,
+            });
+        }
+        let schema = table_state.columns.clone();
+        let named_columns = Some(target_columns.clone());
+        let now_microseconds = wall_clock_microseconds();
+        let mut mutations = Vec::with_capacity(records.len());
+        let mut route: Option<RouteIntent> = None;
+        for (index, record) in records.iter().enumerate() {
+            let row_number = index + 1;
+            if record.len() != target_columns.len() {
+                return Err(copy_field_count_error(
+                    &target_columns,
+                    record.len(),
+                    row_number,
+                ));
+            }
+            let mut values = Vec::with_capacity(record.len());
+            for (name, field) in target_columns.iter().zip(record) {
+                let column = schema
+                    .iter()
+                    .find(|column| &column.name == name)
+                    .expect("copy_layout validated every target column");
+                values.push(copy_field_value(field.as_deref(), column, row_number)?);
+            }
+            let column_values = materialize_insert_values(
+                table,
+                &schema,
+                &named_columns,
+                values,
+                now_microseconds,
+            )?;
+            let row_key = row_key_for_insert(table, table_state, &column_values)?;
+            if route.is_none() {
+                route = Some(RouteIntent::Key {
+                    table: table.to_owned(),
+                    key: route_key(table, &row_key),
+                });
+            }
+            mutations.push(Mutation::InsertRow {
+                table: table.to_owned(),
+                key: row_key,
+                values: column_values,
+            });
+        }
+        // Routed by the first row's key. The record itself is replayed as a
+        // whole, so the route is a placement hint and never splits a copy.
+        self.prepare_write(
+            mutations,
+            &tag,
+            route.expect("a non-empty copy always routes by its first row"),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2448,6 +2552,102 @@ fn materialize_insert_values(
             }
             Ok(result)
         }
+    }
+}
+
+/// Primary key of a freshly-materialized row, as the storage row key. Shared by
+/// single-row INSERT and COPY so both report the same validation errors.
+fn row_key_for_insert(
+    table: &str,
+    table_state: &opendb_storage::row_projection::Table,
+    column_values: &[ColumnValue],
+) -> OpenDbResult<String> {
+    let primary_key_index = table_state
+        .primary_key_index()
+        .ok_or_else(|| OpenDbError::InvalidInput(format!("table {table} has no primary key")))?;
+    let primary_key_column = table_state
+        .columns
+        .get(primary_key_index)
+        .ok_or_else(|| OpenDbError::InvalidInput(format!("table {table} has no primary key")))?;
+    let primary_key_value = column_values
+        .get(primary_key_index)
+        .map(|value| &value.value)
+        .ok_or_else(|| OpenDbError::Sql("INSERT requires a primary key".to_owned()))?;
+    if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
+        return Err(OpenDbError::InvalidInput(format!(
+            "value for primary key column {} on table {} does not match {:?}",
+            primary_key_column.name, table, primary_key_column.data_type
+        )));
+    }
+    if primary_key_value.is_null() {
+        return Err(OpenDbError::InvalidInput(format!(
+            "primary key column {} on table {table} must not be NULL",
+            primary_key_column.name
+        )));
+    }
+    Ok(value_to_key(primary_key_value))
+}
+
+/// Reports a record whose field count does not match the target columns, using
+/// PostgreSQL's wording for the two directions.
+fn copy_field_count_error(
+    target_columns: &[String],
+    field_count: usize,
+    row_number: usize,
+) -> OpenDbError {
+    let message = match target_columns.get(field_count) {
+        Some(name) => format!("missing data for column \"{name}\""),
+        None => "extra data after last expected column".to_owned(),
+    };
+    crate::copy::bad_copy_data(format!("{message} in COPY row {row_number}"))
+}
+
+/// Types one COPY field against its target column. COPY carries text only, so
+/// every non-NULL value is parsed here; a malformed field is a 22P04
+/// bad-copy-data error naming the column and the row.
+fn copy_field_value(
+    raw: Option<&str>,
+    column: &ColumnDefinition,
+    row_number: usize,
+) -> OpenDbResult<Value> {
+    let Some(text) = raw else {
+        return Ok(Value::Null);
+    };
+    let invalid = |data_type: &str| {
+        crate::copy::bad_copy_data(format!(
+            "invalid input syntax for type {data_type}: \"{text}\" in column \"{}\" at COPY row {row_number}",
+            column.name
+        ))
+    };
+    match column.data_type {
+        ColumnType::Text => Ok(Value::Text(text.to_owned())),
+        ColumnType::Int64 => text
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| invalid("bigint")),
+        ColumnType::Float64 => text
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| invalid("double precision")),
+        ColumnType::Bool => parse_copy_boolean(text)
+            .map(Value::Bool)
+            .ok_or_else(|| invalid("boolean")),
+        ColumnType::Timestamp => parse_text_to_timestamp(text)
+            .map(Value::Timestamp)
+            .ok_or_else(|| invalid("timestamp")),
+        ColumnType::Json => serde_json::from_str::<serde_json::Value>(text)
+            .map(Value::Json)
+            .map_err(|_| invalid("jsonb")),
+    }
+}
+
+/// PostgreSQL boolean input syntax, as accepted by `COPY ... FROM STDIN`
+/// (`COPY` does not go through the SQL literal parser).
+fn parse_copy_boolean(text: &str) -> Option<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -4583,5 +4783,145 @@ mod tests {
         assert_eq!(by_name["done"], Value::Bool(true));
         assert_eq!(by_name["ratio"], Value::Float64(0.5));
         assert_eq!(by_name["at"], Value::Timestamp(42));
+    }
+
+    fn engine_with_accounts() -> SqlEngine {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create");
+        engine
+    }
+
+    fn select_rows(engine: &mut SqlEngine, sql: &str) -> Vec<Vec<Value>> {
+        match engine.execute(parse(sql).expect("parse")).expect("select") {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("expected Rows, got {other:?}"),
+        }
+    }
+
+    /// ODB-SQL-22: a text-format copy lands as one record with one InsertRow
+    /// per row, and reports PostgreSQL's `COPY n` tag.
+    #[test]
+    fn executes_copy_from_stdin_as_a_single_record() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+
+        let result = engine
+            .execute(statement.with_copy_data("1\tAda\n2\t\\N\n".to_owned()))
+            .expect("copy");
+
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "COPY 2".to_owned()
+            }
+        );
+        let last = engine.commits().last().expect("commit");
+        assert_eq!(
+            last.mutations.len(),
+            2,
+            "both rows must share one commit record"
+        );
+        assert_eq!(
+            select_rows(&mut engine, "SELECT * FROM accounts"),
+            vec![
+                vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                vec![Value::Int64(2), Value::Null],
+            ]
+        );
+    }
+
+    /// ODB-SQL-22: a field is typed from its target column, so COPY reaches the
+    /// same stored values an INSERT with matching literals would.
+    #[test]
+    fn copy_types_fields_against_the_target_columns() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(
+                parse(
+                    "CREATE TABLE metrics (id INT PRIMARY KEY, ratio FLOAT8, active BOOL, payload JSONB)",
+                )
+                .expect("parse"),
+            )
+            .expect("create");
+
+        engine
+            .execute(
+                parse("COPY metrics FROM STDIN")
+                    .expect("parse")
+                    .with_copy_data("1\t1.5\tt\t{\"a\":1}\n".to_owned()),
+            )
+            .expect("copy");
+
+        assert_eq!(
+            select_rows(&mut engine, "SELECT * FROM metrics"),
+            vec![vec![
+                Value::Int64(1),
+                Value::Float64(1.5),
+                Value::Bool(true),
+                Value::Json(serde_json::json!({"a": 1})),
+            ]]
+        );
+    }
+
+    /// ODB-SQL-22: a rejected row fails the whole copy, and the rows decoded
+    /// before it never reach the projection.
+    #[test]
+    fn copy_applies_nothing_when_a_row_fails() {
+        let mut engine = engine_with_accounts();
+
+        let duplicate = engine.execute(
+            parse("COPY accounts FROM STDIN")
+                .expect("parse")
+                .with_copy_data("1\tAda\n1\tDuplicate\n".to_owned()),
+        );
+        assert!(duplicate.is_err(), "a duplicate primary key fails the copy");
+
+        let bad_field = engine.execute(
+            parse("COPY accounts FROM STDIN")
+                .expect("parse")
+                .with_copy_data("1\tAda\nnot-a-number\tGrace\n".to_owned()),
+        );
+        let error = bad_field.expect_err("a mistyped field fails the copy");
+        assert!(
+            error.to_string().contains("22P04"),
+            "a bad field is reported as bad copy data: {error}"
+        );
+
+        assert!(
+            select_rows(&mut engine, "SELECT * FROM accounts").is_empty(),
+            "no row of a failed copy may be applied"
+        );
+    }
+
+    /// ODB-SQL-22: the wire layer asks for the target columns before the
+    /// payload, so an unknown table or column must fail here.
+    #[test]
+    fn copy_target_columns_resolves_the_table_and_the_column_list() {
+        let engine = engine_with_accounts();
+
+        assert_eq!(
+            engine
+                .copy_target_columns(&parse("COPY accounts FROM STDIN").expect("parse"))
+                .expect("all columns"),
+            vec!["id".to_owned(), "name".to_owned()]
+        );
+        assert_eq!(
+            engine
+                .copy_target_columns(&parse("COPY accounts (name, id) FROM STDIN").expect("parse"))
+                .expect("listed columns"),
+            vec!["name".to_owned(), "id".to_owned()]
+        );
+        assert!(matches!(
+            engine.copy_target_columns(&parse("COPY missing FROM STDIN").expect("parse")),
+            Err(OpenDbError::NotFound(_))
+        ));
+        assert!(
+            engine
+                .copy_target_columns(&parse("COPY accounts (nope) FROM STDIN").expect("parse"))
+                .is_err(),
+            "an unknown column is refused before any data arrives"
+        );
     }
 }

@@ -1,8 +1,8 @@
 use crate::ast::{
     AggregateArg, AggregateExpr, AggregateFunction, AggregateOrColumn, AggregateProjection,
-    AggregateSelectItem, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy, JoinedPredicate,
-    OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns, SelectExpr, SelectExprItem,
-    SelectFunction, Statement, WhereOp,
+    AggregateSelectItem, CopyFormat, CopyOptions, HavingPredicate, JoinClause, JoinKind,
+    JoinedOrderBy, JoinedPredicate, OrderBy, OrderDirection, Predicate, ReturningClause,
+    SelectColumns, SelectExpr, SelectExprItem, SelectFunction, Statement, WhereOp,
 };
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::{
@@ -81,6 +81,8 @@ pub fn parse(sql: &str) -> OpenDbResult<Statement> {
         parse_drop_table(normalized)
     } else if upper.starts_with("TRUNCATE ") || upper == "TRUNCATE" {
         parse_truncate_table(normalized)
+    } else if upper.starts_with("COPY ") {
+        parse_copy(normalized)
     } else if upper == "VACUUM" || upper.starts_with("VACUUM ") || upper.starts_with("ANALYZE") {
         // Phase A 2026-05-22: pgbench -i calls `vacuum analyze pgbench_*`
         // and PG clients commonly issue ANALYZE. opendb does not maintain
@@ -222,6 +224,293 @@ fn parse_truncate_table(input: &str) -> OpenDbResult<Statement> {
             inner,
             swallow_duplicate: false,
         })
+    }
+}
+
+/// Phase A.11: `COPY <table> [(<columns>)] FROM STDIN [[WITH] (<options>)]`.
+///
+/// Only the client-driven form is supported. `COPY ... TO ...`, a server-side
+/// `FROM '<file>'` and the binary format are rejected with an explicit error so
+/// a caller never sees a half-implemented statement accepted.
+fn parse_copy(input: &str) -> OpenDbResult<Statement> {
+    let rest = strip_keyword_prefix(input, "COPY ")
+        .ok_or_else(|| OpenDbError::Sql("invalid COPY".to_owned()))?
+        .trim();
+    let from_position = find_keyword_outside_quotes(rest, " FROM ")
+        .ok_or_else(|| OpenDbError::Sql("COPY requires FROM STDIN".to_owned()))?;
+    let target = rest[..from_position].trim();
+    if target.is_empty() {
+        return Err(OpenDbError::Sql("COPY requires table".to_owned()));
+    }
+    let (table, columns) = if let Some(open) = target.find('(') {
+        let close = target
+            .rfind(')')
+            .ok_or_else(|| OpenDbError::Sql("missing COPY column list close paren".to_owned()))?;
+        if open >= close {
+            return Err(OpenDbError::Sql("malformed COPY column list".to_owned()));
+        }
+        if !target[close + 1..].trim().is_empty() {
+            return Err(OpenDbError::Sql(
+                "trailing input after COPY column list".to_owned(),
+            ));
+        }
+        let table = unquote_identifier(target[..open].trim());
+        if table.is_empty() {
+            return Err(OpenDbError::Sql("COPY requires table".to_owned()));
+        }
+        (
+            table,
+            Some(parse_copy_column_list(&target[open + 1..close])?),
+        )
+    } else {
+        (unquote_identifier(target), None)
+    };
+    let after_from = rest[from_position + " FROM ".len()..].trim();
+    let upper_after_from = after_from.to_ascii_uppercase();
+    let options_text = if upper_after_from == "STDIN" {
+        ""
+    } else if upper_after_from.starts_with("STDIN ") || upper_after_from.starts_with("STDIN(") {
+        after_from["STDIN".len()..].trim()
+    } else if upper_after_from.starts_with("TO") {
+        return Err(OpenDbError::Sql(
+            "COPY ... TO is not supported (only COPY ... FROM STDIN)".to_owned(),
+        ));
+    } else {
+        return Err(OpenDbError::Sql(
+            "COPY supports only FROM STDIN (server-side files are not supported)".to_owned(),
+        ));
+    };
+    let options = parse_copy_options(options_text)?;
+    Ok(Statement::CopyFromStdin {
+        table,
+        columns,
+        options,
+        data: String::new(),
+    })
+}
+
+fn parse_copy_column_list(raw: &str) -> OpenDbResult<Vec<String>> {
+    let columns = split_top_level_commas(raw)?
+        .into_iter()
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+                return Err(OpenDbError::Sql(format!(
+                    "invalid COPY column name: {trimmed}"
+                )));
+            }
+            Ok(unqualified_column_name(trimmed))
+        })
+        .collect::<OpenDbResult<Vec<String>>>()?;
+    if columns.is_empty() {
+        return Err(OpenDbError::Sql(
+            "COPY column list must not be empty".to_owned(),
+        ));
+    }
+    Ok(columns)
+}
+
+/// Parses the option tail of a `COPY ... FROM STDIN`: `[WITH] (FORMAT csv,
+/// HEADER, DELIMITER '|', NULL 'x', QUOTE '\'')` or the legacy bare `CSV` /
+/// `TEXT` keyword. Unknown options are refused rather than ignored, so a typo
+/// cannot silently change how the payload is decoded.
+fn parse_copy_options(text: &str) -> OpenDbResult<CopyOptions> {
+    let mut options = CopyOptions::default();
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(options);
+    }
+    let upper = text.to_ascii_uppercase();
+    let body = if let Some(rest_upper) = upper.strip_prefix("WITH") {
+        text[upper.len() - rest_upper.len()..].trim()
+    } else {
+        text
+    };
+    let body_upper = body.to_ascii_uppercase();
+    if body_upper == "CSV" {
+        options.format = CopyFormat::Csv;
+        return Ok(options);
+    }
+    if body_upper == "TEXT" {
+        return Ok(options);
+    }
+    if !body.starts_with('(') {
+        return Err(OpenDbError::Sql(format!(
+            "unsupported COPY options: {body} (expected WITH (FORMAT csv, ...))"
+        )));
+    }
+    let (inner, tail) = extract_parenthesized(body)
+        .ok_or_else(|| OpenDbError::Sql("unterminated COPY option list".to_owned()))?;
+    if !tail.trim().is_empty() {
+        return Err(OpenDbError::Sql(
+            "trailing input after COPY options".to_owned(),
+        ));
+    }
+    for option in split_top_level_commas(inner)? {
+        apply_copy_option(&mut options, option)?;
+    }
+    validate_copy_options(options)
+}
+
+fn apply_copy_option(options: &mut CopyOptions, raw: &str) -> OpenDbResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OpenDbError::Sql("empty COPY option".to_owned()));
+    }
+    let (key, value_text) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+        None => (trimmed, ""),
+    };
+    let value = if value_text.is_empty() {
+        None
+    } else {
+        let (literal, rest) = parse_copy_option_value(value_text)?;
+        if !rest.trim().is_empty() {
+            return Err(OpenDbError::Sql(format!(
+                "trailing input in COPY option: {trimmed}"
+            )));
+        }
+        Some(literal)
+    };
+    match key.to_ascii_uppercase().as_str() {
+        "FORMAT" => {
+            let format =
+                value.ok_or_else(|| OpenDbError::Sql("COPY FORMAT requires a value".to_owned()))?;
+            options.format = match format.to_ascii_lowercase().as_str() {
+                "text" => CopyFormat::Text,
+                "csv" => CopyFormat::Csv,
+                "binary" => {
+                    return Err(OpenDbError::Sql(
+                        "COPY binary format is not supported".to_owned(),
+                    ));
+                }
+                other => {
+                    return Err(OpenDbError::Sql(format!(
+                        "unsupported COPY format: {other}"
+                    )));
+                }
+            };
+        }
+        "HEADER" => {
+            options.header = match value {
+                None => true,
+                Some(value) => parse_copy_flag(&value)?,
+            };
+        }
+        "DELIMITER" => {
+            let value = value
+                .ok_or_else(|| OpenDbError::Sql("COPY DELIMITER requires a value".to_owned()))?;
+            options.set_delimiter(single_byte_copy_character(&value, "delimiter")?);
+        }
+        "QUOTE" => {
+            let value =
+                value.ok_or_else(|| OpenDbError::Sql("COPY QUOTE requires a value".to_owned()))?;
+            options.set_quote(single_byte_copy_character(&value, "quote")?);
+        }
+        "NULL" => {
+            let value =
+                value.ok_or_else(|| OpenDbError::Sql("COPY NULL requires a value".to_owned()))?;
+            options.set_null_marker(value);
+        }
+        other => {
+            return Err(OpenDbError::Sql(format!(
+                "unsupported COPY option: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects option combinations PostgreSQL refuses, so the decoders only ever
+/// see a single-byte delimiter and quote and a marker that can be recognised.
+fn validate_copy_options(options: CopyOptions) -> OpenDbResult<CopyOptions> {
+    if matches!(options.delimiter(), b'\n' | b'\r') {
+        return Err(OpenDbError::InvalidInput(
+            "COPY delimiter cannot be newline or carriage return".to_owned(),
+        ));
+    }
+    if matches!(options.quote(), b'\n' | b'\r') {
+        return Err(OpenDbError::InvalidInput(
+            "COPY quote cannot be newline or carriage return".to_owned(),
+        ));
+    }
+    if options.format == CopyFormat::Csv && options.delimiter() == options.quote() {
+        return Err(OpenDbError::InvalidInput(
+            "COPY delimiter and quote must be different".to_owned(),
+        ));
+    }
+    if options.format == CopyFormat::Text && options.null_marker().is_empty() {
+        return Err(OpenDbError::InvalidInput(
+            "COPY NULL representation cannot be empty".to_owned(),
+        ));
+    }
+    Ok(options)
+}
+
+fn single_byte_copy_character(value: &str, name: &str) -> OpenDbResult<u8> {
+    match value.as_bytes() {
+        [byte] => Ok(*byte),
+        _ => Err(OpenDbError::InvalidInput(format!(
+            "COPY {name} must be a single one-byte character"
+        ))),
+    }
+}
+
+fn parse_copy_flag(value: &str) -> OpenDbResult<bool> {
+    if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on") || value == "1" {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("off")
+        || value == "0"
+    {
+        Ok(false)
+    } else {
+        Err(OpenDbError::Sql(format!(
+            "invalid COPY boolean option value: {value}"
+        )))
+    }
+}
+
+/// Parses one COPY option value: a single-quoted string constant (`''` is an
+/// embedded quote and backslash is not special, matching a server running with
+/// `standard_conforming_strings`), a double-quoted identifier, or a bare word.
+fn parse_copy_option_value(text: &str) -> OpenDbResult<(String, &str)> {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    match bytes.first() {
+        Some(&quote) if quote == b'\'' || quote == b'"' => {
+            let mut value = String::new();
+            let mut index = 1usize;
+            loop {
+                match bytes.get(index) {
+                    None => {
+                        return Err(OpenDbError::Sql(
+                            "unterminated COPY option string".to_owned(),
+                        ));
+                    }
+                    Some(&byte) if byte == quote => {
+                        if bytes.get(index + 1) == Some(&quote) {
+                            value.push(char::from(quote));
+                            index += 2;
+                        } else {
+                            return Ok((value, &trimmed[index + 1..]));
+                        }
+                    }
+                    Some(_) => {
+                        let character = trimmed[index..]
+                            .chars()
+                            .next()
+                            .expect("index always sits on a character boundary");
+                        value.push(character);
+                        index += character.len_utf8();
+                    }
+                }
+            }
+        }
+        _ => {
+            let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+            Ok((trimmed[..end].to_owned(), &trimmed[end..]))
+        }
     }
 }
 
@@ -3814,5 +4103,99 @@ mod tests {
                 )),
             )
         );
+    }
+
+    /// ODB-SQL-22: the payload never comes from the SQL text, so a parsed COPY
+    /// always carries an empty `data` and the wire layer fills it in.
+    fn parsed_copy(sql: &str) -> (String, Option<Vec<String>>, CopyOptions) {
+        match parse(sql).expect("parse copy") {
+            Statement::CopyFromStdin {
+                table,
+                columns,
+                options,
+                data,
+            } => {
+                assert!(data.is_empty(), "the parser leaves the payload empty");
+                (table, columns, options)
+            }
+            other => panic!("expected CopyFromStdin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_copy_from_stdin_with_text_defaults() {
+        let (table, columns, options) = parsed_copy("COPY accounts FROM STDIN");
+
+        assert_eq!(table, "accounts");
+        assert_eq!(columns, None);
+        assert_eq!(options.format, CopyFormat::Text);
+        assert!(!options.header);
+        assert_eq!(options.delimiter(), b'\t');
+        assert_eq!(options.null_marker(), "\\N");
+    }
+
+    #[test]
+    fn parses_copy_column_list_and_csv_options() {
+        let (table, columns, options) = parsed_copy(
+            // `QUOTE ''''` is the one-character string holding a single quote.
+            "COPY accounts (id, name) FROM STDIN WITH (FORMAT csv, HEADER, DELIMITER '|', NULL 'NULL', QUOTE '''')",
+        );
+
+        assert_eq!(table, "accounts");
+        assert_eq!(columns, Some(vec!["id".to_owned(), "name".to_owned()]));
+        assert_eq!(options.format, CopyFormat::Csv);
+        assert!(options.header);
+        assert_eq!(options.delimiter(), b'|');
+        assert_eq!(options.null_marker(), "NULL");
+        assert_eq!(options.quote(), b'\'');
+    }
+
+    #[test]
+    fn copy_options_default_per_format_and_accept_the_legacy_keyword() {
+        let (_, _, options) = parsed_copy("COPY accounts FROM STDIN CSV");
+        assert_eq!(options.format, CopyFormat::Csv);
+        assert_eq!(options.delimiter(), b',');
+        assert_eq!(options.null_marker(), "");
+        assert_eq!(options.quote(), b'"');
+
+        let (_, _, options) =
+            parsed_copy("COPY accounts FROM STDIN WITH (FORMAT csv, HEADER false)");
+        assert_eq!(options.format, CopyFormat::Csv);
+        assert!(!options.header);
+
+        let (_, _, options) = parsed_copy("COPY accounts FROM STDIN (FORMAT text, DELIMITER ';')");
+        assert_eq!(options.format, CopyFormat::Text);
+        assert_eq!(options.delimiter(), b';');
+        assert_eq!(options.null_marker(), "\\N");
+    }
+
+    #[test]
+    fn copy_rejects_forms_it_does_not_implement() {
+        for sql in [
+            "COPY accounts TO STDOUT",
+            "COPY accounts FROM '/tmp/accounts.tsv'",
+            "COPY accounts FROM PROGRAM 'cat accounts.tsv'",
+            "COPY accounts FROM STDIN WITH (FORMAT binary)",
+            "COPY accounts FROM STDIN WITH (FREEZE true)",
+            "COPY accounts FROM STDIN WITH (DELIMITER 'ab')",
+            "COPY accounts FROM STDIN WITH (FORMAT csv, QUOTE ',')",
+            "COPY accounts FROM STDIN WITH (NULL '')",
+        ] {
+            assert!(parse(sql).is_err(), "{sql} must be refused");
+        }
+    }
+
+    #[test]
+    fn copy_validates_option_values_against_the_final_format() {
+        // An empty NULL marker is only legal in CSV, whatever the option order.
+        assert!(parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT csv)").is_ok());
+        assert!(parse("COPY accounts FROM STDIN WITH (NULL '', FORMAT text)").is_err());
+
+        assert!(
+            parse("COPY accounts FROM STDIN WITH (DELIMITER 'é')").is_err(),
+            "a multi-byte delimiter is refused"
+        );
+        let error = parse("COPY accounts FROM STDIN WITH (FORMAT psql)").expect_err("bad format");
+        assert!(error.to_string().contains("unsupported COPY format"));
     }
 }
