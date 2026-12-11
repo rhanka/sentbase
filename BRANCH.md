@@ -117,3 +117,17 @@ under `docs/` and `plan/` with a vitest test.
 - [x] P2 fence closing indent limited to 0-3 spaces; fixture added.
 - [x] P2 single-quoted titles and balanced-parenthesis destinations parsed; fixtures added.
 - [x] P2 verification record in Lot 2 and round 2 corrected (local resolution is not reachability).
+
+## Review round 4 (ChatGPT)
+- Round 3 verification: the handover SHAs and the fence-closing indentation are
+  confirmed fixed; single-quoted titles and balanced-parenthesis destinations
+  were only partially fixed, which the two items below complete.
+- [x] P2 `tests/tools/markdown-links.test.ts`: `[link](./missing(a(b)).md)`
+  matched nothing, so the guard passed silently. Inline destinations are now
+  parsed with a depth counter instead of a pattern: parentheses must balance,
+  so a nested destination is one destination. Fixture added, plus a valid
+  nested destination so the parser is shown not to over-report.
+- [x] P2 `tests/tools/markdown-links.test.ts`: `[link](./missing.md 'It\'s missing')`
+  matched nothing because the title stopped at the escaped apostrophe. Title
+  parsing now honours backslash escapes for `"..."`, `'...'` and `(...)`.
+  Fixtures added for an escaped apostrophe and an escaped double quote.
