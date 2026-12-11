@@ -1474,7 +1474,7 @@ fn group_key_string(values: &[Value]) -> String {
 }
 
 /// Sprint 15: default column name for an aggregated projection slot.
-fn aggregate_item_default_name(item: &crate::ast::AggregateSelectItem, index: usize) -> String {
+pub fn aggregate_item_default_name(item: &crate::ast::AggregateSelectItem, index: usize) -> String {
     if let Some(alias) = &item.alias {
         return alias.clone();
     }
@@ -1839,28 +1839,27 @@ fn jsonb_build_object_values(args: &[Value]) -> OpenDbResult<Value> {
     Ok(Value::Json(serde_json::Value::Object(object)))
 }
 
+/// Output column name of a `SELECT <expr>` item (shared with pgwire Describe).
+pub fn select_expr_column_name(item: &crate::ast::SelectExprItem, index: usize) -> String {
+    use crate::ast::{SelectExpr, SelectFunction};
+    if let Some(alias) = &item.alias {
+        return alias.clone();
+    }
+    match &item.expr {
+        SelectExpr::Function(SelectFunction::Version) => "version".to_owned(),
+        SelectExpr::Function(SelectFunction::Now) => "now".to_owned(),
+        SelectExpr::Function(SelectFunction::CurrentTimestamp) => "current_timestamp".to_owned(),
+        _ => format!("?column?_{index}"),
+    }
+}
+
 impl SqlEngine {
     fn select_expr(&self, items: Vec<crate::ast::SelectExprItem>) -> OpenDbResult<QueryResult> {
-        use crate::ast::{SelectExpr, SelectFunction};
         let mut column_names = Vec::with_capacity(items.len());
         let mut row: Vec<Value> = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
-            let default_name = match &item.expr {
-                SelectExpr::Function(SelectFunction::Version) => "version".to_owned(),
-                SelectExpr::Function(SelectFunction::Now) => "now".to_owned(),
-                SelectExpr::Function(SelectFunction::CurrentTimestamp) => {
-                    "current_timestamp".to_owned()
-                }
-                _ => "?column?".to_owned(),
-            };
             let value = eval_select_expr(&item.expr)?;
-            let name = item.alias.unwrap_or_else(|| {
-                if default_name == "?column?" {
-                    format!("?column?_{index}")
-                } else {
-                    default_name
-                }
-            });
+            let name = select_expr_column_name(&item, index);
             column_names.push(name);
             row.push(value);
         }

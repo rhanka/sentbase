@@ -3874,7 +3874,10 @@ mod tests {
             panic!("expected SelectExpr");
         };
         assert_eq!(items[0].alias, None);
-        assert_eq!(items[0].expr, SelectExpr::Literal(Value::Text("x AS y".to_owned())));
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::Literal(Value::Text("x AS y".to_owned()))
+        );
         let statement = parse("SELECT 'x AS y' AS z").expect("select");
         let Statement::SelectExpr { items } = statement else {
             panic!("expected SelectExpr");
