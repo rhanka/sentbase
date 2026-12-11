@@ -35,7 +35,7 @@
 //! a `send` + `await reply` hop (~5 µs) on top of the existing
 //! validate + fsync path — same as E.1's `WalWriter` overhead.
 
-use crate::root_range::RootRange;
+use crate::root_range::{RootRange, RootRangeCommand, RootRangeProposalPathKind};
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::CommitRecord;
 use std::sync::Arc;
@@ -85,6 +85,36 @@ impl CommitWorker {
 
 async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRequest>) {
     while let Some(first) = rx.recv().await {
+        // Raft-backed and local-follower ranges propose through
+        // `RootRange::submit` so leadership checks, leader forwarding, and
+        // the bounded not-leader retry apply to every client write. The
+        // coalesced direct-WAL path below stays for the local
+        // standalone/leader path, where there is no peer to replicate to.
+        // On this branch records submit one at a time; a failure mid-batch
+        // leaves earlier records applied (the same semantics as
+        // `RootRange::submit_batch` on the OpenRaft path).
+        if root_range.proposal_path_kind() != RootRangeProposalPathKind::LocalPath {
+            let mut batch: Vec<CommitRequest> = vec![first];
+            while let Ok(req) = rx.try_recv() {
+                batch.push(req);
+            }
+            for req in batch {
+                if req.records.is_empty() {
+                    let _ = req.reply.send(root_range.wal.byte_len().await);
+                    continue;
+                }
+                let mut result = Ok(0u64);
+                for record in req.records {
+                    result = root_range.submit(RootRangeCommand { record }).await;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                let _ = req.reply.send(result);
+            }
+            continue;
+        }
+
         let mut batch: Vec<CommitRequest> = vec![first];
         while let Ok(req) = rx.try_recv() {
             batch.push(req);
