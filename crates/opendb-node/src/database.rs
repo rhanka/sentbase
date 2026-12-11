@@ -114,12 +114,11 @@ impl ReservationOwner {
     fn reserve(
         &self,
         keys: Vec<WriteKey>,
-        observed_keys: &[WriteKey],
+        acquired: &mut Vec<WriteKey>,
     ) -> OpenDbResult<Option<ReservationWait<'_>>> {
         let mut state = self.reservations.state.lock().expect("reservation state");
         if let Some(blocker) = keys
             .iter()
-            .chain(observed_keys)
             .filter_map(|key| state.keys.get(key))
             .copied()
             .find(|owner| *owner != self.id)
@@ -134,9 +133,12 @@ impl ReservationOwner {
             state.waiting.insert(self.id, blocker);
             return Ok(Some(ReservationWait(self)));
         }
-        state
-            .keys
-            .extend(keys.into_iter().map(|key| (key, self.id)));
+        for key in keys {
+            if let std::collections::btree_map::Entry::Vacant(entry) = state.keys.entry(key) {
+                acquired.push(entry.key().clone());
+                entry.insert(self.id);
+            }
+        }
         Ok(None)
     }
 }
@@ -149,6 +151,42 @@ impl Drop for ReservationOwner {
         state.waiting.retain(|_, blocker| *blocker != self.id);
         if state.keys.len() != held_keys {
             self.reservations.released.notify_waiters();
+        }
+    }
+}
+
+/// Reservations made during staging are visible only under the write sequencer.
+struct StatementReservations<'a> {
+    owner: &'a ReservationOwner,
+    acquired: Vec<WriteKey>,
+    wait: Option<ReservationWait<'a>>,
+}
+
+impl StatementReservations<'_> {
+    fn reserve(&mut self, keys: Vec<WriteKey>) -> OpenDbResult<()> {
+        self.wait = self.owner.reserve(keys, &mut self.acquired)?;
+        if self.wait.is_some() {
+            return Err(OpenDbError::Sql("waiting for key reservation".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, write_keys: &[WriteKey]) {
+        self.acquired
+            .retain(|key| write_keys.binary_search(key).is_err());
+    }
+}
+
+impl Drop for StatementReservations<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .owner
+            .reservations
+            .state
+            .lock()
+            .expect("reservation state");
+        for key in &self.acquired {
+            state.keys.remove(key);
         }
     }
 }
@@ -416,17 +454,7 @@ impl Database {
 
     async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         self.ensure_leader_for_client_query().await?;
-        self.execute_buffered(statement, &mut Vec::new(), &mut Vec::new())
-    }
-
-    fn stage_statement(
-        &mut self,
-        statement: Statement,
-    ) -> OpenDbResult<(QueryResult, Vec<CommitRecord>, Vec<WriteKey>)> {
-        let mut records = Vec::new();
-        let mut observed = Vec::new();
-        let result = self.execute_buffered(statement, &mut records, &mut observed)?;
-        Ok((result, records, observed))
+        self.execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()))
     }
 
     async fn execute_reserved(
@@ -460,30 +488,44 @@ impl Database {
             }
 
             let mut staged = self.transaction_opener();
-            let (result, records, observed) = self.stage_statement(statement.clone())?;
+            let mut records = Vec::new();
+            let mut reservations = StatementReservations {
+                owner: &owner,
+                acquired: Vec::new(),
+                wait: None,
+            };
+            let result = self.execute_buffered(statement.clone(), &mut records, &mut |keys| {
+                reservations.reserve(keys)
+            });
             // Keep the original projection in the session across the await.
-            // An invalid statement reports its SQL error before a leader check.
             self.swap_opener(&mut staged);
-            self.ensure_leader_for_client_query().await?;
-            let keys = staged.engine.write_keys_since(&self.engine, &records);
-            match owner.reserve(keys, &observed) {
-                Ok(Some(wait)) => {
-                    drop(sequencer);
-                    released.await;
-                    drop(wait);
-                    refresh = true;
-                }
-                Err(error) => return Err(error),
-                Ok(None) => {
-                    if transaction.is_some() {
-                        self.restore_opener(staged);
-                        return Ok((result, records));
-                    }
-                    self.finish_autocommit_batch(records, sequencer, owner.clone())
-                        .await?;
-                    return Ok((result, Vec::new()));
-                }
+            let result = result.and_then(|result| {
+                let mut keys = staged.engine.write_keys_since(&self.engine, &records);
+                keys.sort_unstable();
+                keys.dedup();
+                reservations.reserve(keys.clone())?;
+                Ok((result, keys))
+            });
+            let wait = reservations.wait.take();
+            if let Some(wait) = wait {
+                drop(reservations);
+                drop(sequencer);
+                released.await;
+                drop(wait);
+                refresh = true;
+                continue;
             }
+            let (result, keys) = result?;
+            self.ensure_leader_for_client_query().await?;
+            reservations.keep(&keys);
+            drop(reservations);
+            if transaction.is_some() {
+                self.restore_opener(staged);
+                return Ok((result, records));
+            }
+            self.finish_autocommit_batch(records, sequencer, owner.clone())
+                .await?;
+            return Ok((result, Vec::new()));
         }
     }
 
@@ -491,7 +533,7 @@ impl Database {
         &mut self,
         statement: Statement,
         produced_records: &mut Vec<CommitRecord>,
-        observed_keys: &mut Vec<WriteKey>,
+        reserve: &mut impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<QueryResult> {
         // Transaction control is owned by `Session`, which holds the open
         // buffer. Letting `BEGIN`/`COMMIT`/`ROLLBACK` reach the engine here
@@ -510,7 +552,7 @@ impl Database {
             let mut records = Vec::with_capacity(rows.len());
             let mut results = Vec::with_capacity(rows.len());
             for row in rows {
-                let result = self.execute_buffered(row, &mut records, observed_keys);
+                let result = self.execute_buffered(row, &mut records, reserve);
                 match result {
                     Ok(result) => results.push(result),
                     Err(error) => {
@@ -536,7 +578,7 @@ impl Database {
             let checkpoint = self.transaction_opener();
             let mut block_records: Vec<CommitRecord> = Vec::new();
             for inner_statement in inner {
-                match self.execute_buffered(inner_statement, &mut block_records, observed_keys) {
+                match self.execute_buffered(inner_statement, &mut block_records, reserve) {
                     Ok(_) => {}
                     Err(error) => {
                         if !swallow_duplicate
@@ -554,18 +596,13 @@ impl Database {
             });
         }
 
-        match self.engine.prepare(statement)? {
+        match self.engine.prepare_with_reservation(statement, reserve)? {
             PreparedQuery::Read { result, route } => {
                 let _target_range_id = self.resolve_route(&route)?;
                 Ok(result)
             }
-            PreparedQuery::SkippedInsert {
-                result,
-                route,
-                keys,
-            } => {
+            PreparedQuery::SkippedInsert { result, route, .. } => {
                 self.resolve_route(&route)?;
-                observed_keys.extend(keys);
                 Ok(result)
             }
             PreparedQuery::Write {
@@ -975,6 +1012,7 @@ fn renumber_record(record: CommitRecord, tx_id: u64) -> CommitRecord {
 pub struct Session {
     database: Database,
     transaction: Option<TransactionBuffer>,
+    aborted: bool,
 }
 
 /// An in-memory transaction buffer owned by a single `Session`.
@@ -992,10 +1030,21 @@ struct TransactionBuffer {
 }
 
 impl Session {
+    pub(crate) fn transaction_status(&self) -> u8 {
+        if self.aborted {
+            b'F'
+        } else if self.transaction.is_some() {
+            b'T'
+        } else {
+            b'I'
+        }
+    }
+
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
             database: Database::attach(shared).await?,
             transaction: None,
+            aborted: false,
         })
     }
 
@@ -1008,10 +1057,17 @@ impl Session {
     }
 
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        if matches!(statement, Statement::Rollback) {
+            return self.rollback_transaction().await;
+        }
+        if self.aborted {
+            return Err(OpenDbError::Sql(
+                "25P02: current transaction is aborted, commands ignored until ROLLBACK".to_owned(),
+            ));
+        }
         match &statement {
             Statement::Begin => return self.begin_transaction().await,
             Statement::Commit => return self.commit_transaction().await,
-            Statement::Rollback => return self.rollback_transaction().await,
             _ => {}
         }
         let Some(buffer) = self.transaction.as_mut() else {
@@ -1036,6 +1092,7 @@ impl Session {
             Err(error) => {
                 if matches!(&error, OpenDbError::Sql(message) if message.starts_with("40P01:")) {
                     self.rollback_transaction().await?;
+                    self.aborted = true;
                 }
                 Err(error)
             }
@@ -1142,6 +1199,7 @@ impl Session {
     /// visible: the watermark points at the offset this session actually
     /// replayed, and the next read replays the rest.
     async fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
+        self.aborted = false;
         if let Some(buffer) = self.transaction.take()
             && let Some(opener) = buffer.opener
         {
@@ -1861,6 +1919,12 @@ mod session_txn {
 
     #[tokio::test]
     async fn conflict_insert_waits_for_a_reserved_unique_value_to_be_deleted() {
+        for arbiter in ["token", "id"] {
+            assert_insert_waits_for_unique_delete(arbiter).await;
+        }
+    }
+
+    async fn assert_insert_waits_for_unique_delete(arbiter: &str) {
         let directory = tempfile::tempdir().unwrap();
         let shared = open_shared(&RootRange::new(directory.path())).await;
         let mut deleting = open_session(&shared).await;
@@ -1874,9 +1938,9 @@ mod session_txn {
         ] {
             deleting.execute(statement(sql)).await.unwrap();
         }
-        let mut insert = Box::pin(inserting.execute(statement(
-            "INSERT INTO entries VALUES (2, 5) ON CONFLICT (token) DO NOTHING RETURNING *",
-        )));
+        let mut insert = Box::pin(inserting.execute(statement(&format!(
+            "INSERT INTO entries VALUES (2, 5) ON CONFLICT ({arbiter}) DO NOTHING RETURNING *",
+        ))));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 tokio::select! {
@@ -1895,6 +1959,133 @@ mod session_txn {
         })
         .await
         .expect("INSERT must resume after the deleting transaction commits");
+    }
+
+    #[tokio::test]
+    async fn deadlock_discards_pending_writes_and_keeps_session_aborted_until_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = open_shared(&RootRange::new(directory.path())).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE entries (id INT PRIMARY KEY)",
+            "BEGIN",
+            "INSERT INTO entries VALUES (1)",
+        ] {
+            first.execute(statement(sql)).await.unwrap();
+        }
+        for sql in ["BEGIN", "INSERT INTO entries VALUES (2)"] {
+            second.execute(statement(sql)).await.unwrap();
+        }
+
+        let mut blocked = Box::pin(first.execute(statement("INSERT INTO entries VALUES (2)")));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => panic!("INSERT completed before deadlock: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                second.execute(statement("INSERT INTO entries VALUES (1)")).await,
+                Err(OpenDbError::Sql(message)) if message.starts_with("40P01:")
+            ));
+            blocked.await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        for sql in [
+            "SELECT * FROM entries",
+            "INSERT INTO entries VALUES (3)",
+            "COMMIT",
+            "BEGIN",
+        ] {
+            assert!(
+                matches!(second.execute(statement(sql)).await,
+                Err(OpenDbError::Sql(message)) if message.starts_with("25P02:")),
+                "{sql}"
+            );
+        }
+        first.execute(Statement::Commit).await.unwrap();
+        second.execute(Statement::Rollback).await.unwrap();
+        assert_eq!(
+            rows_of(
+                second
+                    .execute(statement("SELECT * FROM entries ORDER BY id"))
+                    .await
+                    .unwrap()
+            ),
+            [vec![Value::Int64(1)], vec![Value::Int64(2)]]
+        );
+        second
+            .execute(statement("INSERT INTO entries VALUES (3)"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn jsonb_primary_keys_survive_reopening_the_wal() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE docs (id INT, data JSONB, PRIMARY KEY (id,data))",
+            r#"INSERT INTO docs VALUES (1, '{"n":[9007199254740992.0]}')"#,
+            r#"INSERT INTO docs VALUES (1, '{"n":[9007199254740993.0]}')"#,
+            r#"INSERT INTO docs VALUES (1, '{"$serde_json::private::Number":"1.0"}')"#,
+            "INSERT INTO docs VALUES (1, '1e131071')",
+            "INSERT INTO docs VALUES (1, '1e-16383')",
+        ] {
+            database
+                .execute(statement(sql))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        drop(database);
+        let mut database = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        for sql in [
+            r#"INSERT INTO docs VALUES (1, '{"n":[90071992547409930e-1]}')"#,
+            r#"INSERT INTO docs VALUES (1, '{"$serde_json::private::Number":"1.0"}')"#,
+            "INSERT INTO docs VALUES (1, '10e131070')",
+            "INSERT INTO docs VALUES (1, '0.1e-16382')",
+        ] {
+            assert!(
+                matches!(
+                    database.execute(statement(sql)).await,
+                    Err(OpenDbError::DuplicateKey { .. })
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "INSERT INTO docs VALUES (1, '1e131072')",
+            "INSERT INTO docs VALUES (1, '[1e-16384]'::jsonb)",
+            "INSERT INTO docs VALUES (1, 1e131072::jsonb)",
+            "UPDATE docs SET data = '1e-16384' WHERE id = 1",
+        ] {
+            assert!(
+                matches!(database.execute(statement(sql)).await,
+                Err(OpenDbError::Sql(message)) if message.starts_with("22003:")),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            rows_of(
+                database
+                    .execute(statement("SELECT * FROM docs"))
+                    .await
+                    .unwrap()
+            )
+            .len(),
+            5
+        );
     }
 
     #[tokio::test]
