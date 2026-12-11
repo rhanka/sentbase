@@ -61,7 +61,7 @@ under `docs/` and `plan/` with a vitest test.
     commit (with the one wording edit declared in Lot 2); the 10-15 file
     guidance in `rules/MASTER.md` is recorded here as exceeded for it.
 - [x] **Lot 2 — Verify SHAs and update inbound references**
-  - [x] Check every cited commit SHA in the moved documents with `git cat-file -e`; replace by subject or mark `unverified (opendb SHA)` when missing. All cited SHAs exist in this repository, so none needed replacement.
+  - [x] Check every cited commit SHA in the moved documents with `git cat-file -e`; all resolved in the local checkout, but see review round 3: `2668bb6` and `c258467` exist only in the archived `rhanka/opendb` repository, not in `rhanka/sentbase`, so local resolution was not a valid reachability check.
   - [x] Update every inbound path reference to the old locations (repository grep, excluding `.track/`).
   - [x] Fix the one pre-existing broken relative link under `docs/` (outside-repository target in `docs/studies/cloudnative-boundary-and-packages-2026-11.md`).
   - [x] Declare the wording edit in
@@ -101,10 +101,19 @@ under `docs/` and `plan/` with a vitest test.
 ## Review round 2 (DeepSeek)
 - [x] P1 `docs/handover-2026-06-15.md`: the push log is now stated as
   historical (`opendb` `main` before the 2026-06 purge, tip `912a841`
-  not published); readers are pointed by SHA only to `2668bb6` and
-  `c258467` with `git show --stat <sha>` (each SHA verified with
-  `git cat-file -e`), with no commit subject quoted.
+  not published); readers were pointed to `2668bb6` and `c258467` (superseded by round 3), with no commit subject quoted.
 - [x] P2 `stripCode` in `tests/tools/markdown-links.test.ts`: CRLF is
   normalised before splitting, fence opening indent is limited to
   0-3 spaces, the blockquote-fence policy is stated in the comment,
   and CRLF and four-space indented-code fixtures are added.
+
+## Review round 3 (ChatGPT)
+- [x] P1 `docs/handover-2026-06-15.md`: `2668bb6` and `c258467` exist only in
+  the archived `rhanka/opendb` repository (the history import rewrote SHAs);
+  they are now cited by full SHA with `https://github.com/rhanka/opendb/commit/<sha>`
+  links and stated as not in this repository. Full SHAs:
+  `2668bb6c1b8af39e2155d1d5c6a9c17bd6938183`,
+  `c2584676e7ce0ee464afc9088e032b7f5caa55d7`; no subject quoted.
+- [x] P2 fence closing indent limited to 0-3 spaces; fixture added.
+- [x] P2 single-quoted titles and balanced-parenthesis destinations parsed; fixtures added.
+- [x] P2 verification record in Lot 2 and round 2 corrected (local resolution is not reachability).
