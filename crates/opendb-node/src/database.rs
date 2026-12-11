@@ -8,9 +8,13 @@ use opendb_sql::{
 use opendb_storage::{
     commit_stream::{CommitRecord, Mutation, RangeMerge, RangeSplit},
     range_catalog::{RangeCatalog, RangeDescriptor},
+    row_projection::WriteKey,
 };
-use std::sync::Arc;
-use tokio::sync::OwnedMutexGuard;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, OwnedMutexGuard};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProposedRangeSplit {
@@ -68,6 +72,7 @@ pub struct SharedDatabase {
     /// of colliding, and each record is validated against the tail it is
     /// actually appended to.
     write_sequencer: Arc<tokio::sync::Mutex<()>>,
+    reservations: Arc<KeyReservations>,
     peer_server: Option<Arc<RootRangePeerServer>>,
     /// Test-only switch that makes the next durable append land a record the
     /// SQL projection cannot rebuild. Lets the tests drive the post-durability
@@ -75,6 +80,91 @@ pub struct SharedDatabase {
     /// a session's engine) without a fault-injection layer in storage.
     #[cfg(test)]
     fail_next_projection: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+struct KeyReservations {
+    state: Mutex<ReservationState>,
+    released: Notify,
+}
+
+#[derive(Debug, Default)]
+struct ReservationState {
+    next_owner: u64,
+    keys: BTreeMap<WriteKey, u64>,
+    waiting: BTreeMap<u64, u64>,
+}
+
+#[derive(Debug)]
+struct ReservationOwner {
+    reservations: Arc<KeyReservations>,
+    id: u64,
+}
+
+impl ReservationOwner {
+    fn new(reservations: Arc<KeyReservations>) -> Self {
+        let id = {
+            let mut state = reservations.state.lock().expect("reservation state");
+            state.next_owner += 1;
+            state.next_owner
+        };
+        Self { reservations, id }
+    }
+
+    fn reserve(
+        &self,
+        keys: Vec<WriteKey>,
+        observed_keys: &[WriteKey],
+    ) -> OpenDbResult<Option<ReservationWait<'_>>> {
+        let mut state = self.reservations.state.lock().expect("reservation state");
+        if let Some(blocker) = keys
+            .iter()
+            .chain(observed_keys)
+            .filter_map(|key| state.keys.get(key))
+            .copied()
+            .find(|owner| *owner != self.id)
+        {
+            let mut next = Some(blocker);
+            while let Some(owner) = next {
+                if owner == self.id {
+                    return Err(OpenDbError::Sql("40P01: deadlock detected".to_owned()));
+                }
+                next = state.waiting.get(&owner).copied();
+            }
+            state.waiting.insert(self.id, blocker);
+            return Ok(Some(ReservationWait(self)));
+        }
+        state
+            .keys
+            .extend(keys.into_iter().map(|key| (key, self.id)));
+        Ok(None)
+    }
+}
+
+impl Drop for ReservationOwner {
+    fn drop(&mut self) {
+        let mut state = self.reservations.state.lock().expect("reservation state");
+        let held_keys = state.keys.len();
+        state.keys.retain(|_, owner| *owner != self.id);
+        state.waiting.retain(|_, blocker| *blocker != self.id);
+        if state.keys.len() != held_keys {
+            self.reservations.released.notify_waiters();
+        }
+    }
+}
+
+struct ReservationWait<'a>(&'a ReservationOwner);
+
+impl Drop for ReservationWait<'_> {
+    fn drop(&mut self) {
+        self.0
+            .reservations
+            .state
+            .lock()
+            .expect("reservation state")
+            .waiting
+            .remove(&self.0.id);
+    }
 }
 
 #[derive(Debug)]
@@ -167,6 +257,7 @@ impl SharedDatabase {
             root_range,
             commit_worker,
             write_sequencer: Arc::new(tokio::sync::Mutex::new(())),
+            reservations: Arc::new(KeyReservations::default()),
             peer_server,
             #[cfg(test)]
             fail_next_projection: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -313,72 +404,95 @@ impl Database {
     }
 
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
-        Box::pin(self.execute_with_refresh(statement, true)).await
+        if statement.is_read() {
+            self.refresh_engine_from_wal().await?;
+            return self.execute_read(statement).await;
+        }
+        let owner = Arc::new(ReservationOwner::new(self.shared.reservations.clone()));
+        self.execute_reserved(statement, owner, None)
+            .await
+            .map(|(result, _)| result)
     }
 
-    /// Execute a statement inside an open transaction. The caller owns the
-    /// transaction buffer, so the engine refresh is skipped: replaying the WAL
-    /// would discard the in-memory mutations this transaction has not flushed
-    /// yet. Returns the commit records produced (empty for reads), which the
-    /// caller keeps until COMMIT.
-    pub async fn execute_in_transaction(
+    async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        self.ensure_leader_for_client_query().await?;
+        self.execute_buffered(statement, &mut Vec::new(), &mut Vec::new())
+    }
+
+    fn stage_statement(
         &mut self,
         statement: Statement,
+    ) -> OpenDbResult<(QueryResult, Vec<CommitRecord>, Vec<WriteKey>)> {
+        let mut records = Vec::new();
+        let mut observed = Vec::new();
+        let result = self.execute_buffered(statement, &mut records, &mut observed)?;
+        Ok((result, records, observed))
+    }
+
+    async fn execute_reserved(
+        &mut self,
+        statement: Statement,
+        owner: Arc<ReservationOwner>,
+        mut transaction: Option<&mut TransactionBuffer>,
     ) -> OpenDbResult<(QueryResult, Vec<CommitRecord>)> {
-        let mut records = Vec::new();
-        let result =
-            Box::pin(self.execute_with_refresh_and_sink(statement, false, true, &mut records))
-                .await?;
-        Ok((result, records))
-    }
+        let mut refresh = statement.has_insert_conflict_clause();
+        loop {
+            let sequencer = self.shared.write_sequencer.clone().lock_owned().await;
+            let released = owner.reservations.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(buffer) = transaction.as_deref_mut() {
+                if refresh
+                    && (buffer.opener.is_none()
+                        || self.shared.root_range.wal_byte_len().await?
+                            != self.last_replayed_wal_len)
+                {
+                    buffer.opener = Some(
+                        self.refresh_transaction_for_conflict(&buffer.pending_records)
+                            .await?,
+                    );
+                } else if buffer.opener.is_none() {
+                    self.refresh_engine_from_wal().await?;
+                    buffer.opener = Some(self.transaction_opener());
+                }
+            } else {
+                self.refresh_engine_from_wal().await?;
+            }
 
-    async fn execute_with_refresh(
-        &mut self,
-        statement: Statement,
-        refresh_before_execute: bool,
-    ) -> OpenDbResult<QueryResult> {
-        if statement.has_insert_conflict_clause() {
-            // Prepare against the same durable state that will validate the
-            // append. A skipped INSERT never enters the commit stream.
-            let sequencer = Arc::clone(&self.shared.write_sequencer).lock_owned().await;
-            self.refresh_engine_from_wal().await?;
+            let mut staged = self.transaction_opener();
+            let (result, records, observed) = self.stage_statement(statement.clone())?;
+            // Keep the original projection in the session across the await.
+            // An invalid statement reports its SQL error before a leader check.
+            self.swap_opener(&mut staged);
             self.ensure_leader_for_client_query().await?;
-
-            let checkpoint = self.transaction_opener();
-            let (result, records) = self.execute_in_transaction(statement).await?;
-            self.finish_autocommit_batch(checkpoint, records, Some(&sequencer))
-                .await?;
-            return Ok(result);
+            let keys = staged.engine.write_keys_since(&self.engine, &records);
+            match owner.reserve(keys, &observed) {
+                Ok(Some(wait)) => {
+                    drop(sequencer);
+                    released.await;
+                    drop(wait);
+                    refresh = true;
+                }
+                Err(error) => return Err(error),
+                Ok(None) => {
+                    if transaction.is_some() {
+                        self.restore_opener(staged);
+                        return Ok((result, records));
+                    }
+                    self.finish_autocommit_batch(records, sequencer, owner.clone())
+                        .await?;
+                    return Ok((result, Vec::new()));
+                }
+            }
         }
-        let mut records = Vec::new();
-        Box::pin(self.execute_with_refresh_and_sink(
-            statement,
-            refresh_before_execute,
-            false,
-            &mut records,
-        ))
-        .await
     }
 
-    async fn execute_with_refresh_and_sink(
+    fn execute_buffered(
         &mut self,
         statement: Statement,
-        refresh_before_execute: bool,
-        buffered: bool,
         produced_records: &mut Vec<CommitRecord>,
+        observed_keys: &mut Vec<WriteKey>,
     ) -> OpenDbResult<QueryResult> {
-        // Records may arrive on this replica via OpenRaft replication
-        // (`apply_to_state_machine` → `root_range.apply_committed`) without
-        // ever going through `Database::execute`. Refresh the SQL engine from
-        // the canonical commit stream before every query so that the engine
-        // never lags behind the WAL — required for a follower that just won an
-        // election to be able to read records the previous leader committed.
-        // B.4: sessions with an open transaction call
-        // `execute_in_transaction`, which never refreshes.
-        if refresh_before_execute {
-            self.refresh_engine_from_wal().await?;
-        }
-
         // Transaction control is owned by `Session`, which holds the open
         // buffer. Letting `BEGIN`/`COMMIT`/`ROLLBACK` reach the engine here
         // would make them no-op command tags that silently bypass that buffer.
@@ -396,9 +510,7 @@ impl Database {
             let mut records = Vec::with_capacity(rows.len());
             let mut results = Vec::with_capacity(rows.len());
             for row in rows {
-                let result =
-                    Box::pin(self.execute_with_refresh_and_sink(row, false, true, &mut records))
-                        .await;
+                let result = self.execute_buffered(row, &mut records, observed_keys);
                 match result {
                     Ok(result) => results.push(result),
                     Err(error) => {
@@ -407,12 +519,7 @@ impl Database {
                     }
                 }
             }
-            if buffered {
-                produced_records.append(&mut records);
-            } else {
-                self.finish_autocommit_batch(checkpoint, records, None)
-                    .await?;
-            }
+            produced_records.append(&mut records);
             return Ok(merge_insert_results(results));
         }
 
@@ -427,19 +534,9 @@ impl Database {
             // halfway through therefore leaves neither the WAL nor the engine
             // with the rows its predecessors produced.
             let checkpoint = self.transaction_opener();
-            let sink_len = produced_records.len();
             let mut block_records: Vec<CommitRecord> = Vec::new();
             for inner_statement in inner {
-                match Box::pin(self.execute_with_refresh_and_sink(
-                    inner_statement,
-                    false,
-                    // Nothing is durable until the whole block succeeded, so the
-                    // inner statements always take the in-memory path.
-                    true,
-                    &mut block_records,
-                ))
-                .await
-                {
+                match self.execute_buffered(inner_statement, &mut block_records, observed_keys) {
                     Ok(_) => {}
                     Err(error) => {
                         if !swallow_duplicate
@@ -451,27 +548,24 @@ impl Database {
                     }
                 }
             }
-            if buffered {
-                produced_records.append(&mut block_records);
-                return Ok(QueryResult::Command {
-                    tag: "DO".to_owned(),
-                });
-            }
-            self.finish_autocommit_batch(checkpoint, block_records, None)
-                .await?;
-            produced_records.truncate(sink_len);
+            produced_records.append(&mut block_records);
             return Ok(QueryResult::Command {
                 tag: "DO".to_owned(),
             });
         }
 
-        if statement.is_read() {
-            self.ensure_leader_for_client_query().await?;
-        }
-
         match self.engine.prepare(statement)? {
             PreparedQuery::Read { result, route } => {
                 let _target_range_id = self.resolve_route(&route)?;
+                Ok(result)
+            }
+            PreparedQuery::SkippedInsert {
+                result,
+                route,
+                keys,
+            } => {
+                self.resolve_route(&route)?;
+                observed_keys.extend(keys);
                 Ok(result)
             }
             PreparedQuery::Write {
@@ -480,9 +574,8 @@ impl Database {
                 route,
                 returning_result,
             } => {
-                self.ensure_leader_for_client_query().await?;
                 record.range_id = self.resolve_route(&route)?;
-                let record = self.apply_write(record, buffered).await?;
+                self.engine.apply_committed(record.clone())?;
                 produced_records.push(record);
                 if let Some(rows) = returning_result {
                     Ok(rows)
@@ -495,21 +588,20 @@ impl Database {
 
     async fn finish_autocommit_batch(
         &mut self,
-        checkpoint: OpenerSnapshot,
         records: Vec<CommitRecord>,
-        sequencer: Option<&OwnedMutexGuard<()>>,
+        sequencer: OwnedMutexGuard<()>,
+        owner: Arc<ReservationOwner>,
     ) -> OpenDbResult<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let append = match sequencer {
-            Some(sequencer) => self.shared.append_sequenced(records, true, sequencer).await,
-            None => self.shared.append(records, true).await,
-        };
-        if let Err(error) = append {
-            self.restore_opener(checkpoint);
-            return Err(error);
-        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let _owner = owner;
+            shared.append_sequenced(records, true, &sequencer).await
+        })
+        .await
+        .map_err(|error| OpenDbError::Storage(error.to_string()))??;
         if let Err(error) = self.rebuild_engine_from_wal().await {
             tracing::warn!(
                 ?error,
@@ -518,35 +610,6 @@ impl Database {
             self.invalidate_replay_watermark();
         }
         Ok(())
-    }
-
-    /// Applies a prepared write record.
-    ///
-    /// Autocommit (`buffered == false`) sends it through the Phase E.2 commit
-    /// worker so it can coalesce with concurrent clients into one fsync. A
-    /// transaction (`buffered == true`) only applies it in memory and hands it
-    /// back: the caller keeps it until COMMIT, and COMMIT assigns its tx id.
-    async fn apply_write(
-        &mut self,
-        record: CommitRecord,
-        buffered: bool,
-    ) -> OpenDbResult<CommitRecord> {
-        if buffered {
-            self.engine.apply_committed(record.clone())?;
-            return Ok(record);
-        }
-        // Renumbered against the live tail under the write sequencer, so this
-        // record cannot collide with a sibling's.
-        self.shared.append(vec![record], true).await?;
-        // The worker's round may have carried sibling records as well, and the
-        // id this session prepared with may have shifted: re-derive the view
-        // from the durable stream instead of assuming what landed.
-        self.rebuild_engine_from_wal().await?;
-        let committed =
-            self.engine.commits().last().cloned().ok_or_else(|| {
-                OpenDbError::Storage("autocommit append landed no record".to_owned())
-            })?;
-        Ok(committed)
     }
 
     pub async fn propose_range_split(
@@ -801,10 +864,14 @@ impl Database {
     /// `last_replayed_wal_len` ahead of it, so `refresh_engine_from_wal` skipped
     /// every later replay and everything committed in between disappeared from
     /// the session.
-    fn restore_opener(&mut self, opener: OpenerSnapshot) {
-        self.engine = opener.engine;
-        self.range_catalog = opener.range_catalog;
-        self.last_replayed_wal_len = opener.wal_len;
+    fn restore_opener(&mut self, mut opener: OpenerSnapshot) {
+        self.swap_opener(&mut opener);
+    }
+
+    fn swap_opener(&mut self, opener: &mut OpenerSnapshot) {
+        std::mem::swap(&mut self.engine, &mut opener.engine);
+        std::mem::swap(&mut self.range_catalog, &mut opener.range_catalog);
+        std::mem::swap(&mut self.last_replayed_wal_len, &mut opener.wal_len);
     }
 
     /// Flushes records accumulated by an open transaction as ONE commit-worker
@@ -818,11 +885,21 @@ impl Database {
     ///
     /// The session projection is NOT touched: an error returned here always
     /// means nothing landed, and a success means the transaction is durable.
-    async fn commit_transaction_records(&mut self, records: Vec<CommitRecord>) -> OpenDbResult<()> {
+    async fn commit_transaction_records(
+        &mut self,
+        records: Vec<CommitRecord>,
+        owner: Arc<ReservationOwner>,
+    ) -> OpenDbResult<()> {
         if records.is_empty() {
             return Ok(());
         }
-        self.shared.append(records, true).await.map(|_| ())
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let _owner = owner;
+            shared.append(records, true).await.map(|_| ())
+        })
+        .await
+        .map_err(|error| OpenDbError::Storage(error.to_string()))?
     }
 
     async fn refresh_transaction_for_conflict(
@@ -911,9 +988,7 @@ struct TransactionBuffer {
     /// applied to the engine immediately (so subsequent SELECTs see them)
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
-    // COMMIT validates the buffered writes against the current durable state.
-    // If a competing write won after RETURNING, the transaction must retry.
-    has_conflict_writes: bool,
+    owner: Arc<ReservationOwner>,
 }
 
 impl Session {
@@ -942,27 +1017,29 @@ impl Session {
         let Some(buffer) = self.transaction.as_mut() else {
             return self.database.execute(statement).await;
         };
-        let handles_conflict = statement.has_insert_conflict_clause();
-        if handles_conflict && !buffer.has_conflict_writes {
-            self.database.ensure_leader_for_client_query().await?;
-            buffer.opener = Some(
-                self.database
-                    .refresh_transaction_for_conflict(&buffer.pending_records)
-                    .await?,
-            );
+        if statement.is_read() {
+            if buffer.opener.is_none() {
+                self.database.refresh_engine_from_wal().await?;
+                buffer.opener = Some(self.database.transaction_opener());
+            }
+            return self.database.execute_read(statement).await;
         }
-        // One resync per transaction, at its first statement: replay the commit
-        // stream so mutations a sibling session committed between BEGIN and now
-        // are visible. The view captured here is also the rollback point, so a
-        // ROLLBACK puts the session back on a WAL offset it has really replayed.
-        if buffer.opener.is_none() {
-            self.database.refresh_engine_from_wal().await?;
-            buffer.opener = Some(self.database.transaction_opener());
+        let result = self
+            .database
+            .execute_reserved(statement, buffer.owner.clone(), Some(buffer))
+            .await;
+        match result {
+            Ok((result, mut records)) => {
+                buffer.pending_records.append(&mut records);
+                Ok(result)
+            }
+            Err(error) => {
+                if matches!(&error, OpenDbError::Sql(message) if message.starts_with("40P01:")) {
+                    self.rollback_transaction().await?;
+                }
+                Err(error)
+            }
         }
-        let (result, mut records) = self.database.execute_in_transaction(statement).await?;
-        buffer.has_conflict_writes |= handles_conflict && !records.is_empty();
-        buffer.pending_records.append(&mut records);
-        Ok(result)
     }
 
     /// Test-only: how many times this session rebuilt its projection from the
@@ -1000,7 +1077,9 @@ impl Session {
         self.transaction = Some(TransactionBuffer {
             opener: None,
             pending_records: Vec::new(),
-            has_conflict_writes: false,
+            owner: Arc::new(ReservationOwner::new(
+                self.database.shared.reservations.clone(),
+            )),
         });
         Ok(QueryResult::Command {
             tag: "BEGIN".to_owned(),
@@ -1025,7 +1104,7 @@ impl Session {
         let TransactionBuffer {
             opener,
             pending_records,
-            has_conflict_writes,
+            owner,
         } = buffer;
         // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
         // to flush and no reason to replay the whole stream afterwards.
@@ -1034,21 +1113,12 @@ impl Session {
                 tag: "COMMIT".to_owned(),
             });
         }
-        if let Err(error) = self
-            .database
-            .commit_transaction_records(pending_records)
-            .await
-        {
-            if let Some(opener) = opener {
-                self.database.restore_opener(opener);
-            }
-            if has_conflict_writes && matches!(error, OpenDbError::DuplicateKey { .. }) {
-                return Err(OpenDbError::Sql(format!(
-                    "40001: could not serialize transaction due to a concurrent write: {error}"
-                )));
-            }
-            return Err(error);
+        if let Some(opener) = opener {
+            self.database.restore_opener(opener);
         }
+        self.database
+            .commit_transaction_records(pending_records, owner)
+            .await?;
         // Durable from here on: catch the view up with what actually landed,
         // and force a full replay on the next statement if even that fails.
         if let Err(error) = self.database.rebuild_engine_from_wal().await {
@@ -1157,47 +1227,6 @@ mod tests {
             root.replay_with_wal_len().await.unwrap().0.len(),
             before + 2
         );
-    }
-
-    #[tokio::test]
-    async fn open_conflict_transaction_allows_unrelated_writes_and_retries_a_late_conflict() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = RootRange::new(directory.path());
-        let shared = SharedDatabase::open_with_root_range(root.clone())
-            .await
-            .unwrap();
-        let mut first = Session::open(shared.clone()).await.unwrap();
-        let mut second = Session::open(shared).await.unwrap();
-        for sql in [
-            "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a,b))",
-            "CREATE TABLE notes (id INT PRIMARY KEY)",
-            "BEGIN",
-            "INSERT INTO notes VALUES (1)",
-            "INSERT INTO pairs VALUES (1, 2) ON CONFLICT DO NOTHING RETURNING *",
-        ] {
-            first.execute(parse(sql).unwrap()).await.unwrap();
-        }
-        // The first session stays open while the second writes to both tables.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            for sql in [
-                "INSERT INTO notes VALUES (2)",
-                "INSERT INTO pairs VALUES (1, 2)",
-            ] {
-                second.execute(parse(sql).unwrap()).await.unwrap();
-            }
-        })
-        .await
-        .expect("unrelated writers must progress before COMMIT");
-        let before_commit = root.replay_with_wal_len().await.unwrap().1;
-        assert!(matches!(
-            first.execute(Statement::Commit).await,
-            Err(OpenDbError::Sql(message)) if message.starts_with("40001: ")
-        ));
-        assert_eq!(root.replay_with_wal_len().await.unwrap().1, before_commit);
-        assert!(matches!(
-            first.execute(parse("SELECT * FROM notes").unwrap()).await,
-            Ok(QueryResult::Rows { rows, .. }) if rows == [vec![Value::Int64(2)]]
-        ));
     }
 
     #[tokio::test]
@@ -1741,6 +1770,134 @@ mod session_txn {
     }
 
     #[tokio::test]
+    async fn conflicting_inserts_wait_for_commit_or_rollback_without_blocking_other_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootRange::new(directory.path());
+        let shared = open_shared(&root).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        let mut observer = open_session(&shared).await;
+        first
+            .execute(statement(
+                "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a,b))",
+            ))
+            .await
+            .unwrap();
+
+        for (key, end, expected) in [(1, Statement::Commit, 0), (2, Statement::Rollback, 1)] {
+            first.execute(Statement::Begin).await.unwrap();
+            second.execute(Statement::Begin).await.unwrap();
+            let insert = statement(&format!(
+                "INSERT INTO pairs VALUES ({key}, 2) ON CONFLICT DO NOTHING RETURNING *"
+            ));
+            assert_eq!(
+                rows_of(first.execute(insert.clone()).await.unwrap()).len(),
+                1
+            );
+            let mut contender = Box::pin(second.execute(insert));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        result = &mut contender => panic!("INSERT returned before the owner ended: {result:?}"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                    if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                        break;
+                    }
+                }
+                observer.execute(statement(&format!("INSERT INTO pairs VALUES ({key}, 3)"))).await.unwrap();
+                first.execute(end).await.unwrap();
+                assert_eq!(rows_of(contender.as_mut().await.unwrap()).len(), expected);
+            })
+            .await
+            .expect("reservation wait and unrelated writes must both progress");
+            drop(contender);
+            assert_eq!(
+                second.execute(Statement::Commit).await.unwrap(),
+                command("COMMIT")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_statement_rebases_pending_writes_on_every_insert() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootRange::new(directory.path());
+        let shared = open_shared(&root).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a,b))",
+            "BEGIN",
+            "INSERT INTO pairs VALUES (1, 2) ON CONFLICT DO NOTHING",
+        ] {
+            first.execute(statement(sql)).await.unwrap();
+        }
+        second
+            .execute(statement("INSERT INTO pairs VALUES (3, 4)"))
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .execute(statement(
+                    "INSERT INTO pairs VALUES (1, 2), (3, 4), (5, 6) ON CONFLICT DO NOTHING"
+                ))
+                .await
+                .unwrap(),
+            command("INSERT 0 1"),
+        );
+        first.execute(Statement::Commit).await.unwrap();
+        assert_eq!(
+            rows_of(
+                second
+                    .execute(statement("SELECT * FROM pairs"))
+                    .await
+                    .unwrap()
+            )
+            .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_insert_waits_for_a_reserved_unique_value_to_be_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = open_shared(&RootRange::new(directory.path())).await;
+        let mut deleting = open_session(&shared).await;
+        let mut inserting = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE entries (id INT PRIMARY KEY, token INT)",
+            "ALTER TABLE entries ADD CONSTRAINT unique_token UNIQUE (token)",
+            "INSERT INTO entries VALUES (1, 5)",
+            "BEGIN",
+            "DELETE FROM entries WHERE id = 1",
+        ] {
+            deleting.execute(statement(sql)).await.unwrap();
+        }
+        let mut insert = Box::pin(inserting.execute(statement(
+            "INSERT INTO entries VALUES (2, 5) ON CONFLICT (token) DO NOTHING RETURNING *",
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut insert => panic!("INSERT returned before DELETE committed: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            deleting.execute(Statement::Commit).await.unwrap();
+            assert_eq!(
+                rows_of(insert.await.unwrap()),
+                [vec![Value::Int64(2), Value::Int64(5)]]
+            );
+        })
+        .await
+        .expect("INSERT must resume after the deleting transaction commits");
+    }
+
+    #[tokio::test]
     async fn concurrent_sessions_keep_independent_transaction_state() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
@@ -2222,7 +2379,8 @@ mod session_txn {
         let root_range = RootRange::new(temp_dir.path());
         let shared = open_shared(&root_range).await;
         let mut first = open_session(&shared).await;
-        let mut second = open_session(&shared).await;
+        // Use an independent writer to exercise the durable validation fallback.
+        let mut second = open_session(&open_shared(&root_range).await).await;
         first
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
@@ -2342,7 +2500,8 @@ mod session_txn {
         let root_range = RootRange::new(temp_dir.path());
         let shared = open_shared(&root_range).await;
         let mut first = open_session(&shared).await;
-        let mut second = open_session(&shared).await;
+        // Use an independent writer to exercise the durable validation fallback.
+        let mut second = open_session(&open_shared(&root_range).await).await;
         first
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",

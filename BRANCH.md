@@ -37,6 +37,7 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 ## Feedback Loop
 - [x] BR24-EX1 withdrawn. Restore the workspace's original serde_json declaration.
 - [x] BR24-EX2 activates the existing MIT-licensed workspace `rust_decimal` declaration in storage and records the resolved graph in `Cargo.lock`. Storage enables serde_json's float round-trip parser to retain native numeric values across WAL decoding. Rollback: revert this manifest and lockfile change together with the JSONB key and WAL changes.
+- BR24-EX3 replaces the storage decimal dependency and float parsing feature with serde_json's existing `arbitrary_precision` and `raw_value` features. They preserve exact JSONB numbers, distinguish ordinary object keys from serde's internal number token, and remove the dependency graph introduced by BR24-EX2. Rollback: revert the manifest and lockfile changes with the JSONB parsing and comparison changes.
 - [x] Git index is read-only in this workspace; the delivery report records the commit plan.
 
 ## Plan / Todo (lot-based)
@@ -72,4 +73,14 @@ Support ordered table-level primary keys across SQL execution and WAL replay (OD
 - [x] P1: Use the same JSONB equality for foreign key lookup and referential actions, including after replay.
 - [x] P2: Group equal JSONB numbers together and sort numbers by numeric value. Remove arbitrary-precision serde_json storage and verify that native numbers round-trip through the WAL.
 
-The WAL marker is optional for reads and absent from legacy records. Readers from this branch replay both formats. Older binaries cannot read marked records. Decimal comparisons use the number text available after serde_json parsing, so precision already rounded by that representation is unavailable to comparison.
+## Review round 3 (ChatGPT)
+
+- [x] P1: Retain exact JSONB decimal tokens during SQL input and WAL decoding. Regressions distinguish adjacent values above the binary64 exact-integer range and reject an equivalent exponent spelling after replay.
+- [x] P1: Reserve primary and unique keys through transaction end. Regressions cover competing inserts after COMMIT and ROLLBACK, unrelated key writes, and arbitration while a unique value is being deleted.
+- [x] P1: Refresh each conflict statement and reapply pending records. A regression covers a batch that sees both the transaction's previous insert and a separately committed tuple.
+- [x] P1: Apply declared ON UPDATE actions during composite rekeying. A regression checks cascading rekeys after replay and rollback when another reference restricts the cascade.
+- [x] P1: Reject explicit primary key names colliding with a relation in the implicit schema. A regression checks SQLSTATE `42P07` across tables and name reuse after DROP.
+- [x] P2: Compare JSONB objects in length-first key storage order and rank an empty top-level array below null.
+- [x] P2: Remove the storage dependency on `rust_decimal` and replace the workspace-wide `float_roundtrip` feature. The WAL regression checks bit-for-bit round trips for Float64, including negative zero and subnormals.
+
+The WAL marker is optional for reads and absent from legacy records. Older binaries cannot read marked records. Numbers already rounded by older writers retain their persisted value during replay.
