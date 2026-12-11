@@ -2,7 +2,7 @@ use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
 use opendb_sql::{ast::QueryResult, parser::parse};
-use opendb_storage::commit_stream::Value;
+use opendb_storage::commit_stream::{ColumnType, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,17 +13,84 @@ use tokio::{
 struct ExtendedSession {
     statements: HashMap<String, PreparedStatement>,
     portals: HashMap<String, BoundPortal>,
+    /// Set after an extended-protocol error: every message up to the next
+    /// Sync is discarded, as PostgreSQL does.
+    failed: bool,
 }
 
 #[derive(Clone, Debug)]
 struct PreparedStatement {
     sql: String,
+    /// Parameter type OIDs declared in Parse (0 = unspecified).
+    param_oids: Vec<i32>,
 }
 
 #[derive(Clone, Debug)]
 struct BoundPortal {
     sql_substituted: String,
+    /// Result-column format codes from Bind (0 = text, 1 = binary).
+    result_formats: Vec<u16>,
+    state: PortalState,
 }
+
+/// Execution progress of a portal. The statement runs once, on the first
+/// Execute; a row-limited Execute then drains the buffered rows in chunks.
+#[derive(Clone, Debug)]
+enum PortalState {
+    Fresh,
+    Active { rows: Vec<Vec<Value>>, next: usize },
+    Done,
+}
+
+/// A protocol-level failure carrying the SQLSTATE to report.
+#[derive(Debug)]
+struct ProtocolError {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+fn protocol_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ProtocolError {
+        code,
+        message: message.into(),
+    })
+}
+
+/// Outcome of one extended-protocol message.
+enum Flow {
+    Ok,
+    /// An ErrorResponse was already written; discard until Sync.
+    Failed,
+}
+
+// PostgreSQL type OIDs understood for binary parameters.
+const OID_BOOL: i32 = 16;
+const OID_BYTEA: i32 = 17;
+const OID_CHAR: i32 = 18;
+const OID_NAME: i32 = 19;
+const OID_INT8: i32 = 20;
+const OID_INT2: i32 = 21;
+const OID_INT4: i32 = 23;
+const OID_TEXT: i32 = 25;
+const OID_JSON: i32 = 114;
+const OID_FLOAT4: i32 = 700;
+const OID_FLOAT8: i32 = 701;
+const OID_VARCHAR: i32 = 1043;
+const OID_TIMESTAMP: i32 = 1114;
+const OID_TIMESTAMPTZ: i32 = 1184;
+const OID_UUID: i32 = 2950;
+const OID_JSONB: i32 = 3802;
+
+/// Microseconds between the Unix epoch and the PostgreSQL epoch (2000-01-01).
+const PG_EPOCH_OFFSET_MICROS: i64 = 946_684_800_000_000;
 
 const SSL_REQUEST_CODE: i32 = 80877103;
 const PROTOCOL_VERSION_3: i32 = 196608;
@@ -86,30 +153,61 @@ async fn handle_connection(
     // this connection loop.
     let mut database = Session::open((*shared).clone()).await?;
     let mut session = ExtendedSession::default();
+
     loop {
         let Some((tag, payload)) = read_tagged_frame(&mut stream).await? else {
             return Ok(());
         };
 
-        match tag {
+        if session.failed && matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H') {
+            // Error recovery: skip everything until Sync.
+            continue;
+        }
+
+        let outcome = match tag {
             b'Q' => {
                 let sql = cstring_payload(&payload)?;
                 execute_simple_query(&mut stream, &mut database, sql).await?;
+                continue;
             }
-            b'P' => handle_parse(&mut stream, &mut session, &payload).await?,
-            b'B' => handle_bind(&mut stream, &mut session, &payload).await?,
-            b'D' => handle_describe(&mut stream, &session, &payload).await?,
-            b'E' => handle_execute(&mut stream, &mut database, &session, &payload).await?,
-            b'C' => handle_close(&mut stream, &mut session, &payload).await?,
+            b'P' => handle_parse(&mut stream, &mut session, &payload).await,
+            b'B' => handle_bind(&mut stream, &mut session, &payload).await,
+            b'D' => handle_describe(&mut stream, &session, &payload).await,
+            b'E' => handle_execute(&mut stream, &mut database, &mut session, &payload).await,
+            b'C' => handle_close(&mut stream, &mut session, &payload).await,
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
+                continue;
             }
-            b'S' => write_ready_for_query(&mut stream).await?,
+            b'S' => {
+                session.failed = false;
+                write_ready_for_query(&mut stream).await?;
+                continue;
+            }
             b'X' => return Ok(()),
             _ => {
                 write_error_response(&mut stream, &format!("unsupported message tag {tag}"))
                     .await?;
                 write_ready_for_query(&mut stream).await?;
+                continue;
+            }
+        };
+
+        match outcome {
+            Ok(Flow::Ok) => {}
+            Ok(Flow::Failed) => session.failed = true,
+            Err(error) => {
+                if error.downcast_ref::<std::io::Error>().is_some() {
+                    return Err(error);
+                }
+                let (code, message) = match error.downcast_ref::<ProtocolError>() {
+                    Some(protocol) => (protocol.code, protocol.message.clone()),
+                    None => ("08P01", format!("{error:#}")),
+                };
+                let mut buffer = Vec::new();
+                push_error_response_with_sqlstate(&mut buffer, code, &message, None)?;
+                stream.write_all(&buffer).await?;
+                session.failed = true;
             }
         }
     }
@@ -119,39 +217,67 @@ async fn handle_parse(
     stream: &mut TcpStream,
     session: &mut ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     let mut cursor = 0usize;
     let statement_name = read_cstring_from(payload, &mut cursor)?;
     let sql = read_cstring_from(payload, &mut cursor)?;
-    // Skip the parameter-type OID array; Sprint 12 substitutes textually and
-    // does not consult declared OIDs.
-    if cursor + 2 > payload.len() {
-        bail!("Parse payload truncated before param count");
+    let param_count = read_u16_at(payload, &mut cursor)?;
+    let mut param_oids = Vec::with_capacity(param_count as usize);
+    for _ in 0..param_count {
+        param_oids.push(read_i32_at(payload, &mut cursor)?);
     }
-    let _param_count = read_u16_at(payload, &mut cursor)?;
-    let _ = cursor;
+    if !statement_name.is_empty() && session.statements.contains_key(statement_name) {
+        return Err(protocol_error(
+            "42P05",
+            format!("prepared statement \"{statement_name}\" already exists"),
+        ));
+    }
     session.statements.insert(
         statement_name.to_owned(),
         PreparedStatement {
             sql: sql.to_owned(),
+            param_oids,
         },
     );
-    write_message(stream, b'1', &[]).await
+    write_message(stream, b'1', &[]).await?;
+    Ok(Flow::Ok)
+}
+
+/// Resolves the format code of parameter (or column) `index` from a Bind
+/// format-code list: empty = text for all, one code = applies to all,
+/// otherwise one code per item.
+fn format_for(formats: &[u16], index: usize) -> u16 {
+    match formats.len() {
+        0 => 0,
+        1 => formats[0],
+        _ => formats.get(index).copied().unwrap_or(0),
+    }
 }
 
 async fn handle_bind(
     stream: &mut TcpStream,
     session: &mut ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     let mut cursor = 0usize;
     let portal_name = read_cstring_from(payload, &mut cursor)?.to_owned();
     let statement_name = read_cstring_from(payload, &mut cursor)?.to_owned();
     let statement = session
         .statements
         .get(&statement_name)
-        .ok_or_else(|| anyhow::anyhow!("unknown statement {statement_name}"))?
+        .ok_or_else(|| {
+            protocol_error(
+                "26000",
+                format!("prepared statement \"{statement_name}\" does not exist"),
+            )
+        })?
         .clone();
+    if !portal_name.is_empty() && session.portals.contains_key(&portal_name) {
+        return Err(protocol_error(
+            "42P03",
+            format!("portal \"{portal_name}\" already exists"),
+        ));
+    }
 
     // Parameter format codes.
     let format_count = read_u16_at(payload, &mut cursor)?;
@@ -161,6 +287,15 @@ async fn handle_bind(
     }
     // Parameter values.
     let value_count = read_u16_at(payload, &mut cursor)?;
+    if formats.len() > 1 && formats.len() != value_count as usize {
+        return Err(protocol_error(
+            "08P01",
+            format!(
+                "bind message has {} parameter formats but {value_count} parameters",
+                formats.len()
+            ),
+        ));
+    }
     let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(value_count as usize);
     for index in 0..value_count {
         let len = read_i32_at(payload, &mut cursor)?;
@@ -175,102 +310,185 @@ async fn handle_bind(
             cursor += len;
         }
     }
-    // Skip result-format-codes; Sprint 12 always emits text.
+    // Result-column format codes.
     let result_format_count = read_u16_at(payload, &mut cursor)?;
-    cursor += result_format_count as usize * 2;
-    let _ = cursor;
+    let mut result_formats = Vec::with_capacity(result_format_count as usize);
+    for _ in 0..result_format_count {
+        let code = read_u16_at(payload, &mut cursor)?;
+        if code > 1 {
+            return Err(protocol_error(
+                "08P01",
+                format!("unsupported result format code {code}"),
+            ));
+        }
+        result_formats.push(code);
+    }
 
-    let sql_substituted = substitute_parameters(&statement.sql, &values, &formats)?;
-    session
-        .portals
-        .insert(portal_name, BoundPortal { sql_substituted });
-    write_message(stream, b'2', &[]).await
+    let sql_substituted =
+        substitute_parameters(&statement.sql, &values, &formats, &statement.param_oids)?;
+    session.portals.insert(
+        portal_name,
+        BoundPortal {
+            sql_substituted,
+            result_formats,
+            state: PortalState::Fresh,
+        },
+    );
+    write_message(stream, b'2', &[]).await?;
+    Ok(Flow::Ok)
 }
 
 async fn handle_describe(
     stream: &mut TcpStream,
     _session: &ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
-    // For Sprint 12 we do not infer columns at describe time. Drizzle accepts
-    // `NoData` ('n') here and re-discovers the RowDescription during Execute.
+) -> anyhow::Result<Flow> {
+    // We do not infer columns at describe time. Drizzle accepts `NoData`
+    // ('n') here; the RowDescription follows the first Execute of the portal.
     if payload.is_empty() {
         bail!("Describe payload too short");
     }
     let _kind = payload[0];
-    write_message(stream, b'n', &[]).await
+    write_message(stream, b'n', &[]).await?;
+    Ok(Flow::Ok)
 }
 
 async fn handle_execute(
     stream: &mut TcpStream,
     database: &mut Session,
-    session: &ExtendedSession,
+    session: &mut ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     let mut cursor = 0usize;
     let portal_name = read_cstring_from(payload, &mut cursor)?.to_owned();
-    let _max_rows = read_i32_at(payload, &mut cursor)?;
-    let portal = session
-        .portals
-        .get(&portal_name)
-        .ok_or_else(|| anyhow::anyhow!("unknown portal {portal_name}"))?
-        .clone();
-    execute_extended_query(stream, database, &portal.sql_substituted).await
+    let max_rows = read_i32_at(payload, &mut cursor)?;
+    let max_rows = usize::try_from(max_rows).unwrap_or(0);
+    let portal = session.portals.get_mut(&portal_name).ok_or_else(|| {
+        protocol_error("34000", format!("portal \"{portal_name}\" does not exist"))
+    })?;
+
+    let mut buffer = Vec::new();
+    if matches!(portal.state, PortalState::Fresh) {
+        let result = match parse(&portal.sql_substituted) {
+            Ok(statement) => database.execute(statement).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error) => {
+                push_open_db_error_response(&mut buffer, &error)?;
+                stream.write_all(&buffer).await?;
+                return Ok(Flow::Failed);
+            }
+            Ok(QueryResult::Command { tag }) => {
+                push_command_complete(&mut buffer, &tag)?;
+                portal.state = PortalState::Done;
+                stream.write_all(&buffer).await?;
+                return Ok(Flow::Ok);
+            }
+            Ok(QueryResult::Rows {
+                columns,
+                column_types,
+                rows,
+            }) => {
+                let types = resolve_row_description_types(&columns, &column_types, &rows);
+                let formats = &portal.result_formats;
+                if formats.len() > 1 && formats.len() != columns.len() {
+                    return Err(protocol_error(
+                        "08P01",
+                        format!(
+                            "bind message has {} result formats but query has {} columns",
+                            formats.len(),
+                            columns.len()
+                        ),
+                    ));
+                }
+                let described: Vec<u16> = (0..columns.len())
+                    .map(|index| format_for(formats, index))
+                    .collect();
+                push_row_description(&mut buffer, &columns, &types, &described)?;
+                portal.state = PortalState::Active { rows, next: 0 };
+            }
+        }
+    }
+
+    match &mut portal.state {
+        PortalState::Active { rows, next } => {
+            let remaining = rows.len() - *next;
+            let take = if max_rows == 0 {
+                remaining
+            } else {
+                remaining.min(max_rows)
+            };
+            let formats = portal.result_formats.clone();
+            for row in &rows[*next..*next + take] {
+                push_data_row(&mut buffer, row, &formats)?;
+            }
+            *next += take;
+            if *next < rows.len() {
+                push_message(&mut buffer, b's', &[])?;
+            } else {
+                push_command_complete(&mut buffer, &format!("SELECT {take}"))?;
+                portal.state = PortalState::Done;
+            }
+        }
+        PortalState::Done => push_command_complete(&mut buffer, "SELECT 0")?,
+        PortalState::Fresh => unreachable!("fresh portal is executed above"),
+    }
+    stream.write_all(&buffer).await?;
+    Ok(Flow::Ok)
 }
 
 async fn handle_close(
     stream: &mut TcpStream,
     session: &mut ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     if payload.len() < 2 {
         bail!("Close payload too short");
     }
     let kind = payload[0];
     let mut cursor = 1usize;
     let name = read_cstring_from(payload, &mut cursor)?.to_owned();
-    if kind == b'S' {
-        session.statements.remove(&name);
-    } else if kind == b'P' {
-        session.portals.remove(&name);
+    match kind {
+        b'S' => {
+            session.statements.remove(&name);
+        }
+        b'P' => {
+            session.portals.remove(&name);
+        }
+        other => {
+            return Err(protocol_error(
+                "08P01",
+                format!("invalid Close type {}", other as char),
+            ));
+        }
     }
-    write_message(stream, b'3', &[]).await
+    write_message(stream, b'3', &[]).await?;
+    Ok(Flow::Ok)
 }
 
-async fn execute_extended_query(
-    stream: &mut TcpStream,
-    database: &mut Session,
-    sql: &str,
-) -> anyhow::Result<()> {
-    let result = match parse(sql) {
-        Ok(statement) => database.execute(statement).await,
-        Err(error) => Err(error),
-    };
-
-    write_query_result(stream, result, false).await
-}
-
-/// Sprint 12: substitute `$1`/`$2`/... placeholders with the parameter
-/// values as inline SQL literals. Both text-mode and binary-mode bytes
-/// are decoded as UTF-8 strings and quoted (text mode is what Drizzle
-/// emits by default).
+/// Substitutes `$1`/`$2`/... placeholders with the parameter values as inline
+/// SQL literals. Text-format values keep the historical heuristic (numeric and
+/// boolean looking text is emitted bare, anything else is quoted); binary
+/// values are decoded according to the declared parameter type OID.
 fn substitute_parameters(
     sql: &str,
     values: &[Option<Vec<u8>>],
     formats: &[u16],
+    param_oids: &[i32],
 ) -> anyhow::Result<String> {
-    let mut output = String::with_capacity(sql.len());
+    let mut output: Vec<u8> = Vec::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let ch = bytes[i];
         if ch == b'\'' {
             // Copy the entire quoted literal verbatim.
-            output.push('\'');
+            output.push(b'\'');
             i += 1;
             while i < bytes.len() {
                 let c = bytes[i];
-                output.push(c as char);
+                output.push(c);
                 i += 1;
                 if c == b'\'' {
                     break;
@@ -285,40 +503,174 @@ fn substitute_parameters(
             }
             let number_str = std::str::from_utf8(&bytes[i + 1..j])?;
             let index: usize = number_str.parse().context("invalid $N parameter")?;
-            let value = values
-                .get(index - 1)
-                .ok_or_else(|| anyhow::anyhow!("bind value {index} missing"))?;
-            let format = formats.get(index - 1).copied().unwrap_or(0);
-            output.push_str(&render_bind_value(value.as_deref(), format)?);
+            if index == 0 {
+                return Err(protocol_error("42P02", "there is no parameter $0"));
+            }
+            let value = values.get(index - 1).ok_or_else(|| {
+                protocol_error(
+                    "08P01",
+                    format!(
+                        "bind message supplies {} parameters, but prepared statement requires at least {index}",
+                        values.len()
+                    ),
+                )
+            })?;
+            let format = format_for(formats, index - 1);
+            let oid = param_oids.get(index - 1).copied().unwrap_or(0);
+            output.extend_from_slice(render_bind_value(value.as_deref(), format, oid)?.as_bytes());
             i = j;
             continue;
         }
-        output.push(ch as char);
+        output.push(ch);
         i += 1;
     }
-    Ok(output)
+    String::from_utf8(output).context("substituted SQL is not valid UTF-8")
 }
 
-fn render_bind_value(value: Option<&[u8]>, _format: u16) -> anyhow::Result<String> {
-    match value {
-        None => Ok("NULL".to_string()),
-        Some(bytes) => {
-            let text = std::str::from_utf8(bytes)
-                .context("bind value is not valid UTF-8 (binary mode not supported)")?;
-            // Sprint 12 minimum: always quote with single quotes and escape
-            // single-quote inner. The parser distinguishes between integer /
-            // float / boolean / NULL literals; if the original SQL gives the
-            // column type expectation, the executor coerces appropriately.
-            // We still pass numeric-looking strings unquoted so an `INSERT
-            // INTO t (id) VALUES ($1)` against an INT column receives an
-            // INT literal, not a TEXT literal.
-            if looks_numeric_or_boolean(text) {
-                Ok(text.to_owned())
-            } else {
-                Ok(format!("'{}'", text.replace('\'', "''")))
-            }
+fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn invalid_binary(type_name: &str, detail: &str) -> anyhow::Error {
+    protocol_error(
+        "22P03",
+        format!("incorrect binary data format for type {type_name}: {detail}"),
+    )
+}
+
+fn fixed<const N: usize>(bytes: &[u8], type_name: &str) -> anyhow::Result<[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        invalid_binary(
+            type_name,
+            &format!("expected {N} bytes, got {}", bytes.len()),
+        )
+    })
+}
+
+fn render_float(value: f64) -> String {
+    if value.is_nan() {
+        quote_literal("NaN")
+    } else if value.is_infinite() {
+        quote_literal(if value > 0.0 { "Infinity" } else { "-Infinity" })
+    } else {
+        let text = value.to_string();
+        if text.contains('.') {
+            text
+        } else {
+            format!("{text}.0")
         }
     }
+}
+
+fn utf8_param<'a>(bytes: &'a [u8], type_name: &str) -> anyhow::Result<&'a str> {
+    std::str::from_utf8(bytes).map_err(|_| invalid_binary(type_name, "invalid UTF-8"))
+}
+
+fn render_bind_value(value: Option<&[u8]>, format: u16, oid: i32) -> anyhow::Result<String> {
+    let Some(bytes) = value else {
+        return Ok("NULL".to_string());
+    };
+    if format == 0 {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| protocol_error("22021", "invalid byte sequence for encoding UTF8"))?;
+        // Text mode: numeric-looking strings are passed unquoted so an
+        // `INSERT INTO t (id) VALUES ($1)` against an INT column receives an
+        // INT literal, not a TEXT literal.
+        return if looks_numeric_or_boolean(text) {
+            Ok(text.to_owned())
+        } else {
+            Ok(quote_literal(text))
+        };
+    }
+    render_binary_value(bytes, oid)
+}
+
+/// Decodes one binary-format parameter into a SQL literal. With an
+/// unspecified OID (0) the type is inferred: 2/4/8 bytes are big-endian
+/// integers, valid UTF-8 is text, 16 other bytes are a uuid, anything else is
+/// bytea.
+fn render_binary_value(bytes: &[u8], oid: i32) -> anyhow::Result<String> {
+    match oid {
+        OID_BOOL => Ok(match fixed::<1>(bytes, "boolean")?[0] {
+            0 => "false".to_string(),
+            _ => "true".to_string(),
+        }),
+        OID_INT2 => Ok(i16::from_be_bytes(fixed(bytes, "smallint")?).to_string()),
+        OID_INT4 => Ok(i32::from_be_bytes(fixed(bytes, "integer")?).to_string()),
+        OID_INT8 => Ok(i64::from_be_bytes(fixed(bytes, "bigint")?).to_string()),
+        OID_FLOAT4 => {
+            let value = f32::from_be_bytes(fixed(bytes, "real")?);
+            if value.is_finite() {
+                // Shortest f32 representation, not the widened f64 digits.
+                let text = value.to_string();
+                Ok(if text.contains('.') {
+                    text
+                } else {
+                    format!("{text}.0")
+                })
+            } else {
+                Ok(render_float(f64::from(value)))
+            }
+        }
+        OID_FLOAT8 => Ok(render_float(f64::from_be_bytes(fixed(
+            bytes,
+            "double precision",
+        )?))),
+        OID_TEXT | OID_VARCHAR | OID_CHAR | OID_NAME => {
+            Ok(quote_literal(utf8_param(bytes, "text")?))
+        }
+        OID_BYTEA => Ok(quote_literal(&format!("\\x{}", hex(bytes)))),
+        OID_UUID => Ok(quote_literal(&format_uuid(&fixed::<16>(bytes, "uuid")?))),
+        OID_TIMESTAMP | OID_TIMESTAMPTZ => {
+            let micros = i64::from_be_bytes(fixed(bytes, "timestamp")?);
+            let unix = micros
+                .checked_add(PG_EPOCH_OFFSET_MICROS)
+                .ok_or_else(|| invalid_binary("timestamp", "out of range"))?;
+            Ok(quote_literal(&format_timestamp_micros(unix)))
+        }
+        OID_JSONB => {
+            let Some((&version, body)) = bytes.split_first() else {
+                return Err(invalid_binary("jsonb", "empty value"));
+            };
+            if version != 1 {
+                return Err(invalid_binary("jsonb", "unsupported version"));
+            }
+            Ok(quote_literal(utf8_param(body, "jsonb")?))
+        }
+        OID_JSON => Ok(quote_literal(utf8_param(bytes, "json")?)),
+        0 => match bytes.len() {
+            2 => Ok(i16::from_be_bytes(fixed(bytes, "smallint")?).to_string()),
+            4 => Ok(i32::from_be_bytes(fixed(bytes, "integer")?).to_string()),
+            8 => Ok(i64::from_be_bytes(fixed(bytes, "bigint")?).to_string()),
+            _ => match std::str::from_utf8(bytes) {
+                Ok(text) => Ok(quote_literal(text)),
+                Err(_) if bytes.len() == 16 => {
+                    Ok(quote_literal(&format_uuid(&fixed::<16>(bytes, "uuid")?)))
+                }
+                Err(_) => Ok(quote_literal(&format!("\\x{}", hex(bytes)))),
+            },
+        },
+        other => Err(protocol_error(
+            "0A000",
+            format!("binary parameters of type OID {other} are not supported"),
+        )),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    let h = hex(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 fn looks_numeric_or_boolean(text: &str) -> bool {
@@ -495,7 +847,8 @@ fn push_command_complete(buffer: &mut Vec<u8>, tag: &str) -> anyhow::Result<()> 
 fn push_row_description(
     buffer: &mut Vec<u8>,
     columns: &[String],
-    column_types: &[opendb_storage::commit_stream::ColumnType],
+    column_types: &[ColumnType],
+    formats: &[u16],
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
     payload.extend_from_slice(
@@ -515,7 +868,7 @@ fn push_row_description(
         payload.extend_from_slice(&oid.to_be_bytes());
         payload.extend_from_slice(&(-1_i16).to_be_bytes());
         payload.extend_from_slice(&(-1_i32).to_be_bytes());
-        payload.extend_from_slice(&0_i16.to_be_bytes());
+        payload.extend_from_slice(&(format_for(formats, index) as i16).to_be_bytes());
     }
     push_message(buffer, b'T', &payload)
 }
@@ -558,14 +911,14 @@ fn resolve_row_description_types(
     resolved
 }
 
-fn push_data_row(buffer: &mut Vec<u8>, row: &[Value]) -> anyhow::Result<()> {
+fn push_data_row(buffer: &mut Vec<u8>, row: &[Value], formats: &[u16]) -> anyhow::Result<()> {
     let mut payload = Vec::new();
     payload.extend_from_slice(
         &u16::try_from(row.len())
             .context("too many row values")?
             .to_be_bytes(),
     );
-    for value in row {
+    for (index, value) in row.iter().enumerate() {
         // Sprint 17.5: pgwire DataRow encodes SQL NULL as a field length of
         // -1 (i32 big-endian) with no payload bytes. Writing length 0 with
         // no payload is treated as an empty string by pg clients, which
@@ -574,15 +927,42 @@ fn push_data_row(buffer: &mut Vec<u8>, row: &[Value]) -> anyhow::Result<()> {
             payload.extend_from_slice(&(-1_i32).to_be_bytes());
             continue;
         }
-        let text = value_to_text(value);
+        let field = if format_for(formats, index) == 1 {
+            value_to_binary(value)
+        } else {
+            value_to_text(value).into_bytes()
+        };
         payload.extend_from_slice(
-            &i32::try_from(text.len())
+            &i32::try_from(field.len())
                 .context("field is too large")?
                 .to_be_bytes(),
         );
-        payload.extend_from_slice(text.as_bytes());
+        payload.extend_from_slice(&field);
     }
     push_message(buffer, b'D', &payload)
+}
+
+/// Binary (format code 1) encoding of a result value, matching the OID reported
+/// in the RowDescription: int8, bool, float8, timestamp (microseconds since
+/// 2000-01-01), jsonb (version byte 1 followed by the JSON text), text.
+fn value_to_binary(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Int64(value) => value.to_be_bytes().to_vec(),
+        Value::Text(value) => value.as_bytes().to_vec(),
+        Value::Bool(value) => vec![u8::from(*value)],
+        Value::Float64(value) => value.to_be_bytes().to_vec(),
+        Value::Timestamp(value) => (value - PG_EPOCH_OFFSET_MICROS).to_be_bytes().to_vec(),
+        Value::Json(value) => {
+            let mut out = vec![1_u8];
+            out.extend_from_slice(
+                serde_json::to_string(value)
+                    .unwrap_or_else(|_| "null".to_string())
+                    .as_bytes(),
+            );
+            out
+        }
+        Value::Null => Vec::new(),
+    }
 }
 
 fn value_to_text(value: &Value) -> String {
@@ -727,9 +1107,9 @@ async fn write_query_result(
         }) => {
             let row_count = rows.len();
             let resolved_types = resolve_row_description_types(&columns, &column_types, &rows);
-            push_row_description(&mut buffer, &columns, &resolved_types)?;
+            push_row_description(&mut buffer, &columns, &resolved_types, &[])?;
             for row in rows {
-                push_data_row(&mut buffer, &row)?;
+                push_data_row(&mut buffer, &row, &[])?;
             }
             push_command_complete(&mut buffer, &format!("SELECT {row_count}"))?;
         }
@@ -809,10 +1189,8 @@ mod tests {
             if field.is_empty() {
                 break;
             }
-            if field == "C"
-                && let Ok(value) = read_cstring_from(payload, &mut cursor)
-            {
-                return value.to_owned();
+            if let Some(code) = field.strip_prefix('C') {
+                return code.to_owned();
             }
         }
         String::from("unknown")
@@ -1155,6 +1533,556 @@ mod tests {
                 .expect("read all committed rows"),
             (CONNECTIONS as usize, None),
             "every concurrent connection must commit exactly one row"
+        );
+    }
+
+    // ---- extended protocol: hand-built messages -------------------------
+
+    type Frames = Vec<(u8, Vec<u8>)>;
+
+    async fn start_server() -> (SocketAddr, tempfile::TempDir) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+        (addr, temp_dir)
+    }
+
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn cstr(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+
+    fn parse_msg(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
+        let mut p = Vec::new();
+        cstr(&mut p, name);
+        cstr(&mut p, sql);
+        p.extend_from_slice(&(oids.len() as u16).to_be_bytes());
+        for oid in oids {
+            p.extend_from_slice(&oid.to_be_bytes());
+        }
+        frame(b'P', &p)
+    }
+
+    fn bind_msg(
+        portal: &str,
+        statement: &str,
+        formats: &[u16],
+        values: &[Option<Vec<u8>>],
+        result_formats: &[u16],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        cstr(&mut p, portal);
+        cstr(&mut p, statement);
+        p.extend_from_slice(&(formats.len() as u16).to_be_bytes());
+        for f in formats {
+            p.extend_from_slice(&f.to_be_bytes());
+        }
+        p.extend_from_slice(&(values.len() as u16).to_be_bytes());
+        for value in values {
+            match value {
+                None => p.extend_from_slice(&(-1_i32).to_be_bytes()),
+                Some(bytes) => {
+                    p.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    p.extend_from_slice(bytes);
+                }
+            }
+        }
+        p.extend_from_slice(&(result_formats.len() as u16).to_be_bytes());
+        for f in result_formats {
+            p.extend_from_slice(&f.to_be_bytes());
+        }
+        frame(b'B', &p)
+    }
+
+    fn execute_msg(portal: &str, max_rows: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        cstr(&mut p, portal);
+        p.extend_from_slice(&max_rows.to_be_bytes());
+        frame(b'E', &p)
+    }
+
+    fn close_msg(kind: u8, name: &str) -> Vec<u8> {
+        let mut p = vec![kind];
+        cstr(&mut p, name);
+        frame(b'C', &p)
+    }
+
+    fn sync_msg() -> Vec<u8> {
+        frame(b'S', &[])
+    }
+
+    /// Sends the messages, then reads every frame up to and including the
+    /// ReadyForQuery that answers the trailing Sync.
+    async fn roundtrip(stream: &mut TcpStream, messages: Vec<Vec<u8>>) -> Frames {
+        let mut bytes: Vec<u8> = messages.concat();
+        bytes.extend_from_slice(&sync_msg());
+        stream.write_all(&bytes).await.expect("write messages");
+        let mut frames = Vec::new();
+        loop {
+            let (tag, payload) = read_tagged_frame(stream)
+                .await
+                .expect("read frame")
+                .expect("connection open");
+            let done = tag == b'Z';
+            frames.push((tag, payload));
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    fn tags(frames: &Frames) -> String {
+        frames.iter().map(|(tag, _)| *tag as char).collect()
+    }
+
+    /// Splits a DataRow into its raw field bytes (None = SQL NULL).
+    fn data_row_fields(payload: &[u8]) -> Vec<Option<Vec<u8>>> {
+        let mut cursor = 0usize;
+        let count = read_u16_at(payload, &mut cursor).expect("column count");
+        (0..count)
+            .map(|_| {
+                let len = read_i32_at(payload, &mut cursor).expect("field length");
+                if len < 0 {
+                    None
+                } else {
+                    let field = payload[cursor..cursor + len as usize].to_vec();
+                    cursor += len as usize;
+                    Some(field)
+                }
+            })
+            .collect()
+    }
+
+    fn rows_of(frames: &Frames) -> Vec<Vec<Option<Vec<u8>>>> {
+        frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'D')
+            .map(|(_, payload)| data_row_fields(payload))
+            .collect()
+    }
+
+    /// Format codes announced by the RowDescription frame.
+    fn row_description_formats(frames: &Frames) -> Vec<i16> {
+        let (_, payload) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'T')
+            .expect("row description");
+        let mut cursor = 0usize;
+        let count = read_u16_at(payload, &mut cursor).expect("column count");
+        (0..count)
+            .map(|_| {
+                read_cstring_from(payload, &mut cursor).expect("name");
+                cursor += 4 + 2 + 4 + 2 + 4;
+                let format = i16::from_be_bytes([payload[cursor], payload[cursor + 1]]);
+                cursor += 2;
+                format
+            })
+            .collect()
+    }
+
+    fn error_code(frames: &Frames) -> String {
+        let (_, payload) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .expect("error response");
+        error_message_code(payload)
+    }
+
+    fn some(bytes: &[u8]) -> Option<Vec<u8>> {
+        Some(bytes.to_vec())
+    }
+
+    #[test]
+    fn binary_values_decode_for_every_supported_type() {
+        let render = |bytes: &[u8], oid| render_binary_value(bytes, oid).expect("decode");
+        assert_eq!(render(&(-7_i16).to_be_bytes(), OID_INT2), "-7");
+        assert_eq!(render(&70_000_i32.to_be_bytes(), OID_INT4), "70000");
+        assert_eq!(
+            render(&(-5_000_000_000_i64).to_be_bytes(), OID_INT8),
+            "-5000000000"
+        );
+        assert_eq!(render(&1.5_f32.to_be_bytes(), OID_FLOAT4), "1.5");
+        assert_eq!(render(&2.0_f64.to_be_bytes(), OID_FLOAT8), "2.0");
+        assert_eq!(render(&f64::NAN.to_be_bytes(), OID_FLOAT8), "'NaN'");
+        assert_eq!(render(&[1], OID_BOOL), "true");
+        assert_eq!(render(&[0], OID_BOOL), "false");
+        assert_eq!(render("it's".as_bytes(), OID_TEXT), "'it''s'");
+        assert_eq!(render("123".as_bytes(), OID_TEXT), "'123'");
+        assert_eq!(render(&[0xde, 0xad, 0x00], OID_BYTEA), "'\\xdead00'");
+        let uuid: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            render(&uuid, OID_UUID),
+            "'550e8400-e29b-41d4-a716-446655440000'"
+        );
+        // PostgreSQL epoch (2000-01-01) plus one second.
+        assert_eq!(
+            render(&1_000_000_i64.to_be_bytes(), OID_TIMESTAMP),
+            "'2000-01-01 00:00:01.000000'"
+        );
+        let mut jsonb = vec![1_u8];
+        jsonb.extend_from_slice(br#"{"a":1}"#);
+        assert_eq!(render(&jsonb, OID_JSONB), r#"'{"a":1}'"#);
+        // Unspecified OID: inferred from the length.
+        assert_eq!(render(&9_i32.to_be_bytes(), 0), "9");
+        assert_eq!(render(b"abc", 0), "'abc'");
+    }
+
+    #[test]
+    fn malformed_binary_values_are_rejected_with_sqlstate() {
+        let code = |bytes: &[u8], oid| {
+            let error = render_binary_value(bytes, oid).expect_err("must fail");
+            error
+                .downcast_ref::<ProtocolError>()
+                .expect("protocol error")
+                .code
+        };
+        assert_eq!(code(&[0, 1, 2], OID_INT4), "22P03");
+        assert_eq!(code(&[1, 2], OID_UUID), "22P03");
+        assert_eq!(code(&[2, b'{', b'}'], OID_JSONB), "22P03");
+        assert_eq!(code(&[0xff, 0xfe], OID_TEXT), "22P03");
+        assert_eq!(code(&[0], 1700), "0A000");
+    }
+
+    #[tokio::test]
+    async fn binary_parameters_and_results_round_trip() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut stream,
+                "CREATE TABLE typed (id INT PRIMARY KEY, a INT, f FLOAT8, b BOOL, s TEXT, \
+                 ts TIMESTAMP, j JSONB, u TEXT, y TEXT)"
+            )
+            .await
+            .expect("create"),
+            (0, None)
+        );
+
+        let uuid: [u8; 16] = [0xab; 16];
+        let mut jsonb = vec![1_u8];
+        jsonb.extend_from_slice(br#"{"k":[1,2]}"#);
+        let oids = [
+            OID_INT2,
+            OID_INT4,
+            OID_FLOAT8,
+            OID_BOOL,
+            OID_TEXT,
+            OID_TIMESTAMP,
+            OID_JSONB,
+            OID_UUID,
+            OID_BYTEA,
+        ];
+        let values = vec![
+            some(&3_i16.to_be_bytes()),
+            some(&(-42_i32).to_be_bytes()),
+            some(&2.5_f64.to_be_bytes()),
+            some(&[1]),
+            some("hello".as_bytes()),
+            some(&86_400_000_000_i64.to_be_bytes()),
+            some(&jsonb),
+            some(&uuid),
+            some(&[0x01, 0xff]),
+        ];
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "ins",
+                    "INSERT INTO typed VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    &oids,
+                ),
+                bind_msg("", "ins", &[1], &values, &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12CZ", "insert must succeed: {frames:?}");
+
+        // Read back as text first, then every column in binary.
+        let select = parse_msg("sel", "SELECT * FROM typed WHERE id = $1", &[OID_INT4]);
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                select,
+                bind_msg("", "sel", &[1], &[some(&3_i32.to_be_bytes())], &[0]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        let text_row = &rows_of(&frames)[0];
+        assert_eq!(text_row[4].as_deref(), Some("hello".as_bytes()));
+        assert_eq!(
+            text_row[7].as_deref(),
+            Some(b"abababab-abab-abab-abab-abababababab".as_slice())
+        );
+        assert_eq!(text_row[8].as_deref(), Some(b"\\x01ff".as_slice()));
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg("b", "sel", &[1], &[some(&3_i32.to_be_bytes())], &[1]),
+                execute_msg("b", 0),
+            ],
+        )
+        .await;
+        assert_eq!(row_description_formats(&frames), vec![1; 9]);
+        let row = &rows_of(&frames)[0];
+        assert_eq!(row[0].as_deref(), Some(3_i64.to_be_bytes().as_slice()));
+        assert_eq!(row[1].as_deref(), Some((-42_i64).to_be_bytes().as_slice()));
+        assert_eq!(row[2].as_deref(), Some(2.5_f64.to_be_bytes().as_slice()));
+        assert_eq!(row[3].as_deref(), Some([1_u8].as_slice()));
+        assert_eq!(row[4].as_deref(), Some("hello".as_bytes()));
+        // The binary timestamp is relative to the 2000-01-01 PostgreSQL epoch:
+        // it round-trips the value sent in Bind (one day after that epoch).
+        assert_eq!(
+            row[5].as_deref(),
+            Some(86_400_000_000_i64.to_be_bytes().as_slice())
+        );
+        let mut expected_json = vec![1_u8];
+        expected_json.extend_from_slice(br#"{"k":[1,2]}"#);
+        assert_eq!(row[6].as_deref(), Some(expected_json.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn mixed_text_and_binary_parameter_formats() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        query(
+            &mut stream,
+            "CREATE TABLE m (id INT PRIMARY KEY, name TEXT, score INT)",
+        )
+        .await
+        .expect("create");
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "ins",
+                    "INSERT INTO m VALUES ($1, $2, $3)",
+                    &[OID_INT4, OID_TEXT, OID_INT8],
+                ),
+                // id binary, name text, score binary.
+                bind_msg(
+                    "",
+                    "ins",
+                    &[1, 0, 1],
+                    &[
+                        some(&9_i32.to_be_bytes()),
+                        some(b"Ada"),
+                        some(&77_i64.to_be_bytes()),
+                    ],
+                    &[],
+                ),
+                execute_msg("", 0),
+                // id text, name text, score text (a single format code applies to all).
+                bind_msg(
+                    "",
+                    "ins",
+                    &[0],
+                    &[some(b"10"), some(b"Grace"), some(b"88")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                // Format count that matches neither 0, 1 nor the parameter count.
+                bind_msg(
+                    "",
+                    "ins",
+                    &[0, 1],
+                    &[some(b"1"), some(b"x"), some(b"2")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1".to_owned() + "2C2CEZ");
+        assert_eq!(error_code(&frames), "08P01");
+
+        let (rows, error) = query(&mut stream, "SELECT * FROM m").await.expect("select");
+        assert_eq!((rows, error), (2, None));
+    }
+
+    #[tokio::test]
+    async fn interleaved_portals_and_row_limited_execute() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        query(&mut stream, "CREATE TABLE r (id INT PRIMARY KEY, v TEXT)")
+            .await
+            .expect("create");
+        for id in 1..=5 {
+            query(
+                &mut stream,
+                &format!("INSERT INTO r VALUES ({id}, 'v{id}')"),
+            )
+            .await
+            .expect("insert");
+        }
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("all", "SELECT id FROM r ORDER BY id", &[]),
+                parse_msg(
+                    "big",
+                    "SELECT id FROM r WHERE id > $1 ORDER BY id",
+                    &[OID_INT4],
+                ),
+                bind_msg("p1", "all", &[], &[], &[]),
+                bind_msg("p2", "big", &[1], &[some(&2_i32.to_be_bytes())], &[1]),
+                execute_msg("p1", 2),
+                execute_msg("p2", 1),
+                execute_msg("p1", 2),
+                execute_msg("p2", 10),
+                execute_msg("p1", 2),
+            ],
+        )
+        .await;
+        // Parse x2, Bind x2, then per Execute: [T] D.. (s | C).
+        assert_eq!(tags(&frames), "1122TDDsTDsDDsDDCDCZ");
+        let ids: Vec<Vec<u8>> = rows_of(&frames)
+            .into_iter()
+            .map(|row| row[0].clone().expect("id"))
+            .collect();
+        let text = |n: &str| n.as_bytes().to_vec();
+        let bin = |n: i64| n.to_be_bytes().to_vec();
+        assert_eq!(
+            ids,
+            vec![
+                text("1"),
+                text("2"),
+                bin(3),
+                text("3"),
+                text("4"),
+                bin(4),
+                bin(5),
+                text("5")
+            ]
+        );
+        let completes: Vec<String> = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'C')
+            .map(|(_, p)| String::from_utf8_lossy(p).trim_end_matches('\0').to_owned())
+            .collect();
+        assert_eq!(completes, vec!["SELECT 2", "SELECT 1"]);
+        let suspended = frames.iter().filter(|(tag, _)| *tag == b's').count();
+        assert_eq!(suspended, 3);
+    }
+
+    #[tokio::test]
+    async fn close_statement_and_portal() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s1", "SELECT 1", &[]),
+                parse_msg("s2", "SELECT 2", &[]),
+                bind_msg("p1", "s1", &[], &[], &[]),
+                bind_msg("p2", "s2", &[], &[], &[]),
+                close_msg(b'P', "p1"),
+                close_msg(b'S', "s1"),
+                // The other statement and portal are untouched.
+                execute_msg("p2", 0),
+                // Closing something that does not exist is not an error.
+                close_msg(b'S', "nope"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1122 33TDC3Z".replace(' ', ""));
+
+        let frames = roundtrip(&mut stream, vec![execute_msg("p1", 0)]).await;
+        assert_eq!(error_code(&frames), "34000");
+        let frames = roundtrip(&mut stream, vec![bind_msg("p3", "s1", &[], &[], &[])]).await;
+        assert_eq!(error_code(&frames), "26000");
+        let frames = roundtrip(&mut stream, vec![bind_msg("p3", "s2", &[], &[], &[])]).await;
+        assert_eq!(tags(&frames), "2Z");
+        // Duplicate named statements and portals are refused.
+        let frames = roundtrip(&mut stream, vec![parse_msg("s2", "SELECT 3", &[])]).await;
+        assert_eq!(error_code(&frames), "42P05");
+        let frames = roundtrip(&mut stream, vec![bind_msg("p3", "s2", &[], &[], &[])]).await;
+        assert_eq!(error_code(&frames), "42P03");
+    }
+
+    #[tokio::test]
+    async fn error_discards_messages_until_sync() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        query(&mut stream, "CREATE TABLE e (id INT PRIMARY KEY)")
+            .await
+            .expect("create");
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("ok", "INSERT INTO e VALUES (1)", &[]),
+                // Fails: unknown statement. Everything after it is skipped.
+                bind_msg("", "missing", &[], &[], &[]),
+                parse_msg("skipped", "INSERT INTO e VALUES (2)", &[]),
+                bind_msg("", "ok", &[], &[], &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1EZ");
+        assert_eq!(error_code(&frames), "26000");
+
+        // Nothing after the failure ran, and the session is usable again.
+        let frames = roundtrip(
+            &mut stream,
+            vec![bind_msg("", "skipped", &[], &[], &[]), execute_msg("", 0)],
+        )
+        .await;
+        assert_eq!(error_code(&frames), "26000", "skipped Parse must not exist");
+        assert_eq!(
+            query(&mut stream, "SELECT * FROM e").await.expect("select"),
+            (0, None)
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![bind_msg("", "ok", &[], &[], &[]), execute_msg("", 0)],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2CZ");
+
+        // A SQL error raised by Execute also skips to Sync.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("dup", "INSERT INTO e VALUES (1)", &[]),
+                bind_msg("", "dup", &[], &[], &[]),
+                execute_msg("", 0),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12EZ", "{frames:?}");
+        assert_eq!(
+            query(&mut stream, "SELECT * FROM e").await.expect("select"),
+            (1, None)
         );
     }
 }
