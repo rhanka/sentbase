@@ -1,7 +1,9 @@
 // Guard for the agent permission policy. .claude/settings.json is the only place where an agent gains
-// command authority, so every edit must keep the deny list complete, keep every allow entry inside the
-// documented shapes of docs/agent-permissions.md, and keep the allow list free of every pattern that a
-// later argument could widen.
+// command authority, so every edit must keep the deny and ask lists complete, keep every allow entry
+// inside the documented shapes of docs/agent-permissions.md, and keep the allow list free of every
+// pattern that a later argument could widen. The replay also models the engine outcome order (deny,
+// then ask, then allow, then the built-in read-only set), because absence from the allow list never
+// prompted for a built-in read-only command.
 // Gate: `make vitest`.
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -52,17 +54,18 @@ const GIT_ADD_GRANTS: string[] = [
 ];
 
 // The git reads the branch discipline needs, each written out. None of them can render the content of a
-// commit: `git status` with no option has no `-v` diff, `git diff` takes no revision and no `-p`, and
-// `git ls-files` prints paths. Review round 3 dropped `git show *`, `git log *` and `git diff *`: `git show
-// HEAD` prints a patch, `git log -1p` prints one through a combined short flag no deny spelling covers,
-// and `git diff A B` prints the same patch. Naming a revision or an option now prompts.
+// commit: `git status` with no option has no `-v` diff, and `git ls-files` prints paths. Review round 3
+// dropped `git show *`, `git log *` and `git diff *`: `git show HEAD` prints a patch, `git log -1p` prints
+// one through a combined short flag no deny spelling covers, and `git diff A B` prints the same patch.
+// Review round 4 dropped the three exact diff grants that remained (`git diff`, `git diff --stat`,
+// `git diff --cached`): the first and third print the patch of a modified or deleted tracked `.env`, and
+// the pattern language has no "except" operator, so an ask rule for content-bearing diffs cannot carve
+// `--stat` out. Every diff now prompts, and `git status --short` / `--porcelain` plus `git ls-files` stay
+// the silent metadata reads.
 const GIT_READS: string[] = [
   "git status",
   "git status --short",
   "git status --porcelain",
-  "git diff",
-  "git diff --stat",
-  "git diff --cached",
   "git ls-files",
   "git rev-parse --show-toplevel",
   "git branch --show-current",
@@ -117,6 +120,26 @@ const BARE_TOOLS = new Set<string>([
   "ListMcpResourcesTool",
   "ReadMcpResourceTool"
 ]);
+
+// Sensitive reads that must prompt even though Claude Code runs read-only forms of git without a prompt
+// on its own (review round 4). Rules evaluate deny, then ask, then allow, so an ask entry wins over both
+// the built-in read-only set and any allow grant. `Bash(git diff *)` also matches the bare command and
+// `git diff --stat`: with no "except" operator the metadata form prompts too, which is why its grant is
+// gone. `Bash(git diff-*)` covers the hyphenated siblings (`diff-tree`, `diff-files`, `diff-index`) that
+// print patches under a different subcommand word. `git status -*v*` catches `-v` and `--verbose` in any
+// combined spelling without asking for `--short` or `--porcelain`.
+const ASK_RULES: string[] = [
+  "Bash(git diff *)",
+  "Bash(git diff-*)",
+  "Bash(git show *)",
+  "Bash(git log *)",
+  "Bash(git blame *)",
+  "Bash(git grep *)",
+  "Bash(git cat-file *)",
+  "Bash(git stash *)",
+  "Bash(git status -*v*)",
+  "Bash(gh pr diff *)"
+];
 
 // Force push, history rewrite and working-tree deletion. `git push` has no allow entry at all, so these
 // spellings are defence in depth behind the prompt: the branch workflow pushes through `make push`.
@@ -230,6 +253,10 @@ const GUARDED_DENY: string[] = [
   ...READ_DENY
 ];
 
+// Every ask entry, guarded in both directions exactly like the deny list: deleting one would otherwise
+// leave the suite green while a sensitive read went back to running without a prompt.
+const GUARDED_ASK: string[] = [...ASK_RULES];
+
 // The complete set of shapes an allow entry may take. Every one is exact command text: no wildcard, no
 // variable, no argument slot. A new workflow step needs a new line here, which is the review point.
 const ALLOW_SHAPES: ReadonlyArray<readonly [RegExp, string]> = [
@@ -244,7 +271,10 @@ const ALLOW_SHAPES: ReadonlyArray<readonly [RegExp, string]> = [
 // grant past the exact text the policy reviewed.
 const FORBIDDEN_ALLOW: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Bash\([^)]*\*/, "wildcard Bash grant (the policy grants exact command text only)"],
-  [/^Bash\(git (show|log)(\s|\))/, "commit content rendering (a patch prints a committed secret)"],
+  [
+    /^Bash\(git (show|log|diff|blame|grep|cat-file|stash)(\s|-|\)|\*)/,
+    "content-bearing git read, granted or not (a patch prints a committed secret)"
+  ],
   [/^Bash\(git diff [^-)]/, "diff against another revision instead of the working tree"],
   [/^Bash\(python/, "Python invocation (zero Python)"],
   [/^Bash\(pip/, "Python package manager (zero Python)"],
@@ -475,6 +505,15 @@ const BROADER_ENTRIES: string[] = [
   "Bash(git log *)",
   "Bash(git log --oneline)",
   "Bash(git diff *)",
+  "Bash(git diff)",
+  "Bash(git diff --stat)",
+  "Bash(git diff --cached)",
+  "Bash(git diff-tree -r HEAD)",
+  "Bash(git blame README.md)",
+  "Bash(git grep secret)",
+  "Bash(git cat-file -p HEAD:README.md)",
+  "Bash(git stash list)",
+  "Bash(git status -v)",
   "Bash(git diff main...HEAD)",
   "Bash(git status *)",
   "Bash(git rev-parse *)",
@@ -528,7 +567,7 @@ const SECRET_PATH = [/^\.[^/]*env/, /(^|\/)\.env/, /\.env(\.|$)/];
 const WHOLE_TREE = [".", "./", "*", ":/", ".."];
 
 interface Settings {
-  permissions: { allow: string[]; deny: string[] };
+  permissions: { allow: string[]; deny: string[]; ask: string[] };
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -546,11 +585,14 @@ function loadSettings(): Settings {
   if (typeof permissions !== "object" || permissions === null) {
     throw new Error(`${SETTINGS}: missing permissions object`);
   }
-  const { allow, deny } = permissions as { allow?: unknown; deny?: unknown };
+  const { allow, deny, ask } = permissions as { allow?: unknown; deny?: unknown; ask?: unknown };
   if (!isStringArray(allow) || !isStringArray(deny)) {
     throw new Error(`${SETTINGS}: permissions.allow and permissions.deny must be string arrays`);
   }
-  return { permissions: { allow, deny } };
+  if (ask !== undefined && !isStringArray(ask)) {
+    throw new Error(`${SETTINGS}: permissions.ask must be a string array`);
+  }
+  return { permissions: { allow, deny, ask: ask ?? [] } };
 }
 
 function loadForbiddenPaths(): string[] {
@@ -601,12 +643,20 @@ function isRegularFile(path: string): boolean {
   }
 }
 
+// Lifecycle files a branch creates and then removes before merge: `BRANCH.md` is deleted in the last
+// commit on every branch (see its own final tick), so on `main` the grant `Bash(git add BRANCH.md)` stays
+// in this policy while the file does not exist. Requiring it to exist made every post-merge run of this
+// suite fail (review round 4). Existence is therefore waived for the named lifecycle files only; every
+// other staging grant still has to name a real file.
+const OPTIONAL_LIFECYCLE_FILES = new Set<string>(["BRANCH.md"]);
+
 // A staging target is scoped when it names one repository file, written canonically: no option, no absolute
 // path, no wildcard, no `.` or `..` segment, no trailing slash, no secret, no path the project profile
 // forbids, and no directory. `git add docs`, `git add .github`, `git add ./Makefile` and `git add -- .` all
 // passed the round-one guard: a directory pathspec stages a whole tree, and a non-canonical spelling hides
-// the real path from the exclusion check.
-function stagingViolations(target: string): string[] {
+// the real path from the exclusion check. The existence predicate is a parameter so the post-merge tree
+// (no `BRANCH.md`) can be replayed without deleting the file this suite runs beside.
+function stagingViolations(target: string, exists: (path: string) => boolean = isRegularFile): string[] {
   const violations: string[] = [];
   const canonical = posix.normalize(target);
   if (target.startsWith("-")) violations.push("a git add option, not a path");
@@ -618,7 +668,9 @@ function stagingViolations(target: string): string[] {
   if (SECRET_PATH.some((pattern) => pattern.test(canonical))) violations.push("a secret file");
   const forbidden = loadForbiddenPaths().find((glob) => pathGlobMatches(glob, canonical));
   if (forbidden !== undefined) violations.push(`a forbidden path (${forbidden})`);
-  if (!isRegularFile(canonical)) violations.push("not one regular file in the worktree");
+  if (!OPTIONAL_LIFECYCLE_FILES.has(canonical) && !exists(canonical)) {
+    violations.push("not one regular file in the worktree");
+  }
   return violations;
 }
 
@@ -726,14 +778,106 @@ function splitCommands(command: string): string[] {
 }
 
 // A command substitution or a backtick runs a command of its own, and the reference applies deny and ask
-// rules to the nested text. One level is enough for the probes here.
+// rules to the nested text. One level is enough for the probes here. The scan honours quoting context
+// (review round 4): inside single quotes `$(...)` and backticks are literal text, so a commit message
+// such as `MSG='fix: $(git clean -fdx)'` carries no nested command, while the same text unquoted or in
+// double quotes does execute and is reported. A backslash-escaped `$` or backtick is literal in both
+// contexts, and `$((...))` is arithmetic expansion, not a command.
 function nestedCommands(command: string): string[] {
   const nested: string[] = [];
-  for (const match of command.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
-    const inner = (match[1] ?? match[2] ?? "").trim();
-    if (inner.length > 0) nested.push(inner);
+  let quote: string | null = null;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index] as string;
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === "\\" && index + 1 < command.length) {
+        index += 1;
+        continue;
+      }
+      if (char === '"') {
+        quote = null;
+        continue;
+      }
+    } else {
+      if (char === "\\" && index + 1 < command.length) {
+        index += 1;
+        continue;
+      }
+      if (char === "'" || char === '"') {
+        quote = char;
+        continue;
+      }
+    }
+    if (char === "$" && command[index + 1] === "(") {
+      if (command[index + 2] === "(") {
+        const close = command.indexOf("))", index + 3);
+        index = close === -1 ? command.length : close + 1;
+        continue;
+      }
+      const extracted = extractParenSubstitution(command, index + 2);
+      if (extracted !== null) {
+        const inner = extracted.text.trim();
+        if (inner.length > 0) nested.push(inner);
+        index = extracted.end;
+      }
+      continue;
+    }
+    if (char === "`") {
+      const extracted = extractBacktickSubstitution(command, index + 1);
+      if (extracted !== null) {
+        const inner = extracted.text.trim();
+        if (inner.length > 0) nested.push(inner);
+        index = extracted.end;
+      }
+    }
   }
   return nested;
+}
+
+function extractParenSubstitution(command: string, start: number): { text: string; end: number } | null {
+  let depth = 1;
+  let quote: string | null = null;
+  for (let index = start; index < command.length; index += 1) {
+    const char = command[index] as string;
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === "\\") index += 1;
+      else if (char === '"') quote = null;
+      continue;
+    }
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return { text: command.slice(start, index), end: index };
+    }
+  }
+  return null;
+}
+
+function extractBacktickSubstitution(command: string, start: number): { text: string; end: number } | null {
+  for (let index = start; index < command.length; index += 1) {
+    const char = command[index] as string;
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
+    if (char === "`") return { text: command.slice(start, index), end: index };
+  }
+  return null;
 }
 
 function units(command: string): string[] {
@@ -748,6 +892,83 @@ function denied(rules: string[], command: string): boolean {
 
 function allowed(rules: string[], command: string): boolean {
   return units(command).every((part) => rules.some((rule) => bashRuleMatches(rule, stripWrapper(part))));
+}
+
+function asked(rules: string[], command: string): boolean {
+  return units(command).some((part) => rules.some((rule) => bashRuleMatches(rule, stripWrapper(part))));
+}
+
+// Claude Code runs a built-in set of read-only commands without a prompt in every mode, and the set is
+// not configurable: `ls`, `cat`, `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`,
+// `stat`, `du`, `cd` and read-only forms of git. The reference names the git forms only by family, so
+// the installed engine (2.1.346, its subcommand alternation read from the binary) pins the list modelled
+// here: blame, cat-file, check-attr, check-ignore, diff and its hyphenated siblings, grep, log,
+// ls-files, rev-list, show and status, plus rev-parse. `branch`, `remote` and `stash` count only in
+// their read-only shapes, and a `find` with a write action prompts in the engine, so it stays out.
+const BUILTIN_COMMANDS = new Set<string>([
+  "ls",
+  "cat",
+  "echo",
+  "pwd",
+  "head",
+  "tail",
+  "grep",
+  "find",
+  "wc",
+  "which",
+  "diff",
+  "stat",
+  "du",
+  "cd"
+]);
+const BUILTIN_GIT_READS = new Set<string>([
+  "blame",
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+  "grep",
+  "log",
+  "ls-files",
+  "rev-list",
+  "show",
+  "status",
+  "rev-parse"
+]);
+const FIND_WRITE_ACTIONS = new Set<string>(["-exec", "-execdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]);
+const BRANCH_WRITE_FLAGS = new Set<string>(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"]);
+
+function isBuiltinReadOnly(unit: string): boolean {
+  const tokens = stripWrapper(unit).split(/\s+/).filter((token) => token.length > 0);
+  const head = tokens[0];
+  if (head === undefined) return false;
+  if (head === "find") return !tokens.some((token) => FIND_WRITE_ACTIONS.has(token));
+  if (BUILTIN_COMMANDS.has(head)) return true;
+  if (head !== "git") return false;
+  const subcommand = tokens[1];
+  if (subcommand === undefined || subcommand.startsWith("-")) return false;
+  if (subcommand === "branch") return !tokens.some((token) => BRANCH_WRITE_FLAGS.has(token));
+  if (subcommand === "remote") {
+    const next = tokens[2];
+    return next === undefined || next.startsWith("-");
+  }
+  if (subcommand === "stash") return tokens[2] === "show" || tokens[2] === "list";
+  return BUILTIN_GIT_READS.has(subcommand);
+}
+
+// The effective Manual-mode outcome of the real engine, in its documented order: a deny match on any
+// subcommand refuses, an ask match on any subcommand prompts, and only then may every subcommand run
+// by matching an allow rule or by being in the built-in read-only set. A command that reaches none of
+// these prompts by default, which is the `false` case here.
+function runsWithoutPrompt(allowRules: string[], askRules: string[], denyRules: string[], command: string): boolean {
+  if (denied(denyRules, command) || asked(askRules, command)) return false;
+  return units(command).every((part) => {
+    const unit = stripWrapper(part);
+    return allowRules.some((rule) => bashRuleMatches(rule, unit)) || isBuiltinReadOnly(unit);
+  });
 }
 
 // A `Read` deny entry is a gitignore path pattern: `//` anchors at the filesystem root, `~/` at the home
@@ -814,6 +1035,22 @@ describe("permission matcher (documented Claude Code semantics)", () => {
     expect(allowed(["Bash(make lint)"], 'make lint "$(git clean -fdx)"')).toBe(false);
   });
 
+  it("reads a substitution only where the shell would run it", () => {
+    // Review round 4: the scanner ignored quoting context, so literal text in a single-quoted commit
+    // message was misread as a nested command. Single quotes make `$(...)` and backticks literal;
+    // double quotes and no quotes let them run; a backslash makes them literal again.
+    expect(nestedCommands("make commit MSG='fix: $(git clean -fdx)'")).toEqual([]);
+    expect(nestedCommands("echo '`git clean -fdx`'")).toEqual([]);
+    expect(nestedCommands('echo "$(git clean -fdx)"')).toEqual(["git clean -fdx"]);
+    expect(nestedCommands("echo $(git clean -fdx)")).toEqual(["git clean -fdx"]);
+    expect(nestedCommands("echo `git clean -fdx`")).toEqual(["git clean -fdx"]);
+    expect(nestedCommands('echo "\\$(git clean -fdx)"')).toEqual([]);
+    expect(nestedCommands("echo \\$(git clean -fdx)")).toEqual([]);
+    expect(nestedCommands("echo $((1 + 2))")).toEqual([]);
+    expect(denied(["Bash(git clean *-f*)"], "make commit MSG='fix: $(git clean -fdx)'")).toBe(false);
+    expect(denied(["Bash(git clean *-f*)"], 'make commit MSG="fix: $(git clean -fdx)"')).toBe(true);
+  });
+
   it("strips a wrapper before matching", () => {
     // `rules/MASTER.md` mandates `nice -n 19 make ...`, and the reference strips `nice`, its flags and its
     // duration before an allow rule is matched.
@@ -860,13 +1097,57 @@ describe("permission matcher (documented Claude Code semantics)", () => {
 });
 
 describe("agent permission policy", () => {
-  const { allow, deny } = loadSettings().permissions;
+  const { allow, deny, ask } = loadSettings().permissions;
 
   it("guards every deny entry, and keeps every guarded entry in the file", () => {
     const unguarded = deny.filter((entry) => !GUARDED_DENY.includes(entry));
     const missing = GUARDED_DENY.filter((entry) => !deny.includes(entry));
     expect(unguarded).toEqual([]);
     expect(missing).toEqual([]);
+  });
+
+  it("guards every ask entry, and keeps every guarded entry in the file", () => {
+    const unguarded = ask.filter((entry) => !GUARDED_ASK.includes(entry));
+    const missing = GUARDED_ASK.filter((entry) => !ask.includes(entry));
+    expect(unguarded).toEqual([]);
+    expect(missing).toEqual([]);
+    expect(ask.filter((entry) => allow.includes(entry) || deny.includes(entry))).toEqual([]);
+  });
+
+  it("prompts for the sensitive reads the built-in set would run without asking", () => {
+    // The built-in read-only set is not configurable, so absence from the allow list never prompted
+    // for these forms in the real engine (review round 4). Each probe is a built-in read-only git
+    // form, so only the ask (or deny) entry stands between it and a silent run; `gh pr diff` is
+    // outside the built-in set and is asked explicitly as the patch-printing GitHub read.
+    const gitProbes = [
+      "git diff",
+      "git diff --stat",
+      "git diff --cached",
+      "git diff HEAD",
+      "git diff main...HEAD",
+      "git diff HEAD~1 HEAD",
+      "git diff-tree -r HEAD~1 HEAD",
+      "git show HEAD",
+      "git show --stat HEAD",
+      "git log",
+      "git log --oneline -5",
+      "git log -1p",
+      "git blame README.md",
+      "git grep secret",
+      "git cat-file -p HEAD:README.md",
+      "git stash show",
+      "git stash show -p",
+      "git status -v",
+      "git status --verbose"
+    ];
+    expect(gitProbes.filter((command) => !isBuiltinReadOnly(command))).toEqual([]);
+    expect(gitProbes.filter((command) => runsWithoutPrompt(allow, ask, deny, command))).toEqual([]);
+    expect(asked(ask, "gh pr diff 42")).toBe(true);
+    expect(runsWithoutPrompt(allow, ask, deny, "gh pr diff 42")).toBe(false);
+  });
+
+  it("asks for nothing the documented workflow needs", () => {
+    expect(MUST_RUN.filter((command) => asked(ask, command))).toEqual([]);
   });
 
   it("denies every probed destructive spelling", () => {
@@ -890,7 +1171,9 @@ describe("agent permission policy", () => {
   });
 
   it("reaches no goal, option or pathspec the policy never grants", () => {
-    expect(MUST_NOT_RUN.filter((command) => allowed(allow, command))).toEqual([]);
+    // Judged by the effective outcome, not the allow list alone: a read-only git probe that no allow
+    // entry reaches would still run silently through the built-in set unless an ask entry prompts.
+    expect(MUST_NOT_RUN.filter((command) => runsWithoutPrompt(allow, ask, deny, command))).toEqual([]);
   });
 
   it("grants exact command text only, with no wildcard and no variable", () => {
@@ -936,12 +1219,16 @@ describe("agent permission policy", () => {
       "git log -p",
       "git log -1p",
       "git log --oneline -5",
+      "git diff",
+      "git diff --cached",
       "git diff HEAD~1 HEAD",
       "git diff main...HEAD",
-      "git status -v"
+      "git status -v",
+      "git blame README.md",
+      "git cat-file -p HEAD:README.md"
     ];
-    expect(probes.filter((command) => allowed(allow, command))).toEqual([]);
-    expect(allow.filter((entry) => /^Bash\(git (show|log)\b/.test(entry))).toEqual([]);
+    expect(probes.filter((command) => runsWithoutPrompt(allow, ask, deny, command))).toEqual([]);
+    expect(allow.filter((entry) => /^Bash\(git (show|log|diff|blame|grep|cat-file|stash)\b/.test(entry))).toEqual([]);
   });
 
   it("reaches no make option through its exact target grants", () => {
@@ -980,6 +1267,16 @@ describe("agent permission policy", () => {
     expect(staging.filter((target) => !STAGED_PATH.test(target) || WHOLE_TREE.includes(target))).toEqual([]);
   });
 
+  it("keeps the BRANCH.md grant valid after the file is removed before merge", () => {
+    // `BRANCH.md` is deleted in the last commit on every branch, so the merged tree has the grant
+    // without the file. The existence predicate stands in for that tree: the lifecycle file passes
+    // with no file behind it, an ordinary file does not.
+    expect(stagingViolations("BRANCH.md", () => false)).toEqual([]);
+    expect(stagingViolations("README.md", () => false)).toContain("not one regular file in the worktree");
+    expect(entryViolations("Bash(git add BRANCH.md)")).toEqual([]);
+    expect(allow).toContain("Bash(git add BRANCH.md)");
+  });
+
   it("keeps the documented workflow runnable", () => {
     // Make-only is the single entry point; git reads, GitHub reads and Track reads carry the branch discipline.
     for (const entry of [
@@ -995,9 +1292,10 @@ describe("agent permission policy", () => {
     }
   });
 
-  it("states the allow and deny counts it ships", () => {
+  it("states the allow, ask and deny counts it ships", () => {
     const docs = readFileSync(DOCS, "utf8");
     expect(docs).toContain(`## The allow model (${allow.length} entries)`);
+    expect(docs).toContain(`## The ask list (${ask.length} entries)`);
     expect(docs).toContain(`## The deny list (${deny.length} entries)`);
   });
 
@@ -1008,7 +1306,9 @@ describe("agent permission policy", () => {
   it("keeps one grant per entry and no entry in both lists", () => {
     expect(new Set(allow).size).toBe(allow.length);
     expect(new Set(deny).size).toBe(deny.length);
+    expect(new Set(ask).size).toBe(ask.length);
     expect(deny.filter((entry) => allow.includes(entry))).toEqual([]);
+    expect(ask.filter((entry) => allow.includes(entry) || deny.includes(entry))).toEqual([]);
   });
 
   it("grants no Playwright browser tool, which no current workflow step uses", () => {

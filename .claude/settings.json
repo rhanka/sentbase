@@ -28,9 +28,6 @@
       "Bash(git status)",
       "Bash(git status --short)",
       "Bash(git status --porcelain)",
-      "Bash(git diff)",
-      "Bash(git diff --stat)",
-      "Bash(git diff --cached)",
       "Bash(git ls-files)",
       "Bash(git rev-parse --show-toplevel)",
       "Bash(git branch --show-current)",
@@ -67,6 +64,18 @@
       "ExitPlanMode",
       "ListMcpResourcesTool",
       "ReadMcpResourceTool"
+    ],
+    "ask": [
+      "Bash(git diff *)",
+      "Bash(git diff-*)",
+      "Bash(git show *)",
+      "Bash(git log *)",
+      "Bash(git blame *)",
+      "Bash(git grep *)",
+      "Bash(git cat-file *)",
+      "Bash(git stash *)",
+      "Bash(git status -*v*)",
+      "Bash(gh pr diff *)"
     ],
     "deny": [
       "Bash(git push *-f*)",
