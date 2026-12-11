@@ -225,6 +225,47 @@ action prompt, instead of writing another deny spelling.
 
 Final shape: 66 allow entries, 63 deny entries, 30 tests (9 matcher, 21 policy).
 
+## Review round 4 (ChatGPT)
+
+Verdict CHANGES in `.h2a/REVIEW-gov10-chatgpt-r4.md`: no P0, three P1 and one P2. The round turns on
+one engine fact the earlier rounds had only half-modelled: Claude Code runs read-only forms of git
+without a prompt in every mode, so "no grant" never prompted for them.
+
+- [x] **P1-1 — secret exposure through the exact diff grants.** `Bash(git diff)` and
+  `Bash(git diff --cached)` are removed: both print the patch of a modified or deleted tracked `.env`.
+  `Bash(git diff --stat)` is removed with them, because the pattern language has no "except" operator:
+  an ask rule for content-bearing diffs (`Bash(git diff *)`) also matches `--stat`, and ask beats allow,
+  so keeping the grant would leave a dead entry. The silent metadata reads that remain are
+  `git status` / `--short` / `--porcelain` and `git ls-files`; every diff form prompts.
+- [x] **P1-2 — missing approval is not prompting.** The policy gains an explicit `ask` list (10 entries:
+  `git diff *`, `git diff-*`, `git show *`, `git log *`, `git blame *`, `git grep *`, `git cat-file *`,
+  `git stash *`, `git status -*v*`, `gh pr diff *`), guarded in both directions like the deny list. The
+  guard replay now models the documented outcome order deny, then ask, then allow, then the built-in
+  read-only set (`isBuiltinReadOnly`, `runsWithoutPrompt`), so the must-not-run probes are judged by
+  whether they could run silently in the real engine, not by the allow list alone. The built-in git
+  subcommand list is pinned from the installed engine binary (2.1.346): its alternation names `blame`,
+  `cat-file`, `check-attr`, `check-ignore`, the `diff` family, `grep`, `log`, `ls-files`, `rev-list`,
+  `show`, `status` and `rev-parse` — `cat-file -p <rev>:<path>` printing a whole blob was not covered
+  by any earlier probe set. A fresh fetch of the reference failed in this environment (DNS), so the
+  semantics are quoted from the reference text fetched on 2026-12-11 (`.h2a/tmp/perm.md`) and
+  corroborated against the binary; no live `-p` session was run, as an isolated config has no
+  credentials and `~/.claude` is out of bounds for this branch.
+- [x] **P1-3 — post-merge regression.** `stagingViolations` waives the regular-file requirement for the
+  named lifecycle files (`OPTIONAL_LIFECYCLE_FILES = {BRANCH.md}`) only, so the grant survives the
+  pre-merge removal of `BRANCH.md` that the last tick below mandates. The existence predicate is a
+  parameter, and a regression test replays the merged tree (no file behind the grant) for `BRANCH.md`
+  and proves an ordinary file still fails the same check.
+- [x] **P2 — quote handling in the substitution scanner.** `nestedCommands` now walks the command with
+  the same quote state as `splitCommands`: inside single quotes `$(...)` and backticks are literal, an
+  escaped `$` or backtick is literal in any context, double-quoted and unquoted substitutions still
+  run, and `$((...))` is arithmetic rather than a command (parentheses are matched by depth, not by a
+  flat regex). A matcher test pins all five shapes, including the denied-side integration for a
+  single-quoted message holding `$(git clean -fdx)`.
+- [x] Guard: `make vitest` runs 35 tests (10 matcher, 25 policy) against 63 allow entries, 10 ask
+  entries and 63 deny entries, one of them keeping the three documented counts in sync.
+
+Final shape: 63 allow entries, 10 ask entries, 63 deny entries, 35 tests (10 matcher, 25 policy).
+
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
@@ -245,6 +286,12 @@ Final shape: 66 allow entries, 63 deny entries, 30 tests (9 matcher, 21 policy).
   commit MSG=…`, `make vitest MAXWORKERS=…`, `git show`, `git log` and the `gh`/`track` forms that take an
   argument prompt; the matcher replay is quote-aware; the redirection and read-only-command section is
   rewritten against the reference read today. Same four files, no path exception.
+- 2026-12-11 builder (review round 4): took the three P1 and one P2 as the conductor's list. The exact
+  diff grants are removed and an explicit ask list prompts for the content-bearing reads, because the
+  engine runs read-only git forms without a prompt and absence from the allow list never prompted for
+  them; the guard now models that outcome order and the engine's own git subcommand list (binary
+  2.1.346). `BRANCH.md` became a named optional lifecycle file so the merged tree passes the guard, and
+  the substitution scanner honours quoting context. Same four files, no path exception.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -310,3 +357,19 @@ Final shape: 66 allow entries, 63 deny entries, 30 tests (9 matcher, 21 policy).
     was green: 78 files / 1399 tests, that file at 15 s. Environment flake; CI stays the authority for it.
   - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
   - [ ] Owner review; `BRANCH.md` removed in the last commit before merge.
+- [x] **Lot 8 — Review round 4 (ChatGPT)**
+  - [x] Answer P1-1 to P1-3 and P2 (see the section above); every item needed an edit.
+  - [x] `df -BG /` before the gates: 64 GB available.
+  - [x] `make lint` (fmt-check + clippy, exit 0; one pre-existing cargo warning for the unused
+    `rust_decimal` workspace dependency, in a file this branch may not touch), `make check-ts`
+    (5 tsc projects, exit 0), `make check-no-python` ("No Python files found").
+  - [x] `make vitest MAXWORKERS=2`: 78 files / 1404 tests passed, with
+    `tests/tools/agent-settings.test.ts` at 35 tests. Three earlier runs on the same tree each failed
+    only `tests/parity/sql-smoke.test.ts` on its pgwire readiness window at host load 40–48, the file
+    rounds 1 to 3 recorded with the same signature; the fourth run was green. Environment flake; CI
+    stays the authority for that suite.
+  - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
+  - [x] Mutation-checked: re-adding `Bash(git diff)`, deleting `Bash(git diff *)` from ask, deleting
+    `Bash(git log -p*)` from deny, removing the single-quote guard in the substitution scanner, and
+    removing the lifecycle exemption each made the guard file fail; the tree was restored byte-identical
+    after each (settings compared against a saved copy).
