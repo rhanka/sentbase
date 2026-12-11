@@ -270,17 +270,17 @@ fn strip_quoted_segment(input: &str) -> Option<(&str, &str)> {
 /// identifiers is passed through unchanged).
 fn strip_sql_comments(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     let mut in_quote = false;
     while i < bytes.len() {
         let c = bytes[i];
         if in_quote {
-            out.push(c as char);
+            out.push(c);
             if c == b'\'' {
                 // Postgres doubled-quote escape: `''` stays inside the literal.
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
+                    out.push(b'\'');
                     i += 2;
                     continue;
                 }
@@ -291,7 +291,7 @@ fn strip_sql_comments(input: &str) -> String {
         }
         if c == b'\'' {
             in_quote = true;
-            out.push('\'');
+            out.push(b'\'');
             i += 1;
             continue;
         }
@@ -303,7 +303,7 @@ fn strip_sql_comments(input: &str) -> String {
             }
             // Replace the comment span with a single space so adjacent tokens
             // don't accidentally fuse (`SELECT 1--c\nFROM t` → `SELECT 1 FROM t`).
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
         // Block comment: `/* ... */`. Postgres allows nesting; we follow.
@@ -321,7 +321,7 @@ fn strip_sql_comments(input: &str) -> String {
                     i += 1;
                 }
             }
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
         // Sprint 18.B: collapse newlines/tabs to spaces OUTSIDE quotes so the
@@ -329,16 +329,18 @@ fn strip_sql_comments(input: &str) -> String {
         // statements emitted by Drizzle migrations. Avoid double-spaces by
         // checking the previous output character.
         if c == b'\n' || c == b'\r' || c == b'\t' {
-            if !out.ends_with(' ') {
-                out.push(' ');
+            if out.last() != Some(&b' ') {
+                out.push(b' ');
             }
             i += 1;
             continue;
         }
-        out.push(c as char);
+        out.push(c);
         i += 1;
     }
-    out
+    // Only ASCII spans were dropped, so the bytes stay valid UTF-8.
+    String::from_utf8(out)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// Sprint 13: `UPDATE <table> SET <col1> = <lit1> [, ...] WHERE <pk> = <literal>`.
@@ -1740,7 +1742,8 @@ fn parse_literal_value(value: &str) -> OpenDbResult<Value> {
         .strip_prefix('\'')
         .and_then(|v| v.strip_suffix('\''))
     {
-        return Ok(Value::Text(text.to_owned()));
+        // A doubled quote is one quote inside the literal.
+        return Ok(Value::Text(text.replace("''", "'")));
     }
     if let Ok(int_value) = trimmed.parse::<i64>() {
         return Ok(Value::Int64(int_value));
