@@ -1,3 +1,4 @@
+use crate::pgwire::CopyLimits;
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
@@ -1027,14 +1028,17 @@ impl Session {
 
     /// Starts a `COPY ... FROM STDIN`: resolves the target against the same view
     /// the data will be applied to (the transaction's first-statement refresh
-    /// included), pins the announced layout and the row bound to the statement,
-    /// and returns it with the column count `CopyInResponse` reports. An unknown
-    /// table is refused with 42P01 instead of failing mid-stream, and a failed
-    /// transaction refuses the COPY with 25P02 like any other statement.
+    /// included), pins the announced layout, the table generation and the row
+    /// and decoded-byte bounds to the statement, and returns it with the
+    /// column count `CopyInResponse` reports. The decoded budget is the raw
+    /// byte limit: decoded charge (contents plus per-field overhead) is bound
+    /// by the same `OPENDB_COPY_MAX_BYTES` value. An unknown table is refused
+    /// with 42P01 instead of failing mid-stream, and a failed transaction
+    /// refuses the COPY with 25P02 like any other statement.
     pub async fn begin_copy(
         &mut self,
         statement: Statement,
-        max_rows: usize,
+        copy_limits: CopyLimits,
     ) -> OpenDbResult<(Statement, usize)> {
         let in_transaction = self.transaction.is_some();
         if in_transaction {
@@ -1053,7 +1057,17 @@ impl Session {
         {
             Ok(columns) => {
                 let count = columns.len();
-                let pinned = CopyBinding { columns, max_rows };
+                // Same engine snapshot as the layout: no await intervenes.
+                let table = match &statement {
+                    Statement::CopyFromStdin { table, .. } => table.clone(),
+                    _ => String::new(),
+                };
+                let pinned = CopyBinding {
+                    table_generation: self.database.engine.table_generation(&table),
+                    columns,
+                    max_rows: copy_limits.max_rows,
+                    max_decoded_bytes: copy_limits.max_bytes,
+                };
                 Ok((statement.with_copy_binding(pinned), count))
             }
             Err(error) => {

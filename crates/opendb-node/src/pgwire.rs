@@ -43,7 +43,9 @@ const COPY_MAX_ROWS_ENV: &str = "OPENDB_COPY_MAX_ROWS";
 /// applied as one atomic commit record, so memory is bounded by refusing input
 /// beyond these limits with `54000` (`program_limit_exceeded`) instead of
 /// staging it: an import larger than the limits has to be split into several
-/// COPY statements.
+/// COPY statements. `max_bytes` bounds both the raw `CopyData` stream and,
+/// through the copy binding, the decoded charge (field contents plus
+/// per-field and per-row overhead) the SQL layer retains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyLimits {
     /// Cumulative `CopyData` payload bytes (`OPENDB_COPY_MAX_BYTES`, default
@@ -513,7 +515,7 @@ async fn run_copy_from_stdin(
     // Resolve and pin the target layout first: an unknown table is reported
     // like any other failing statement, before a single byte of data is
     // accepted, and a layout change before CopyDone fails the copy.
-    let (statement, columns) = match database.begin_copy(statement, copy_limits.max_rows).await {
+    let (statement, columns) = match database.begin_copy(statement, copy_limits).await {
         Ok(started) => started,
         Err(error) => {
             write_query_result(stream, Err(error), Some(database.transaction_status())).await?;
@@ -2236,6 +2238,36 @@ mod tests {
         );
         let altered = run(&mut other, "ALTER TABLE accounts ADD COLUMN extra TEXT").await;
         assert_eq!(altered.code(), None);
+        send_copy_data(&mut client, "1\tAda\n").await.expect("data");
+        send_copy_done(&mut client).await.expect("done");
+        let response = read_response(&mut client).await.expect("response");
+
+        assert_eq!(response.code().as_deref(), Some("55000"));
+        assert_eq!(count_rows(&mut other, "accounts").await, 0);
+    }
+
+    /// Review round 2: a DROP/CREATE reproducing the announced layout is a
+    /// different table; the generation pin refuses the copy (`55000`) instead
+    /// of redirecting it into the replacement.
+    #[tokio::test]
+    async fn copy_fails_when_the_table_is_replaced_by_an_identical_one() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+        let (mut other, _state) = connect(addr).await;
+
+        assert_eq!(
+            start_copy(&mut client, "COPY accounts FROM STDIN")
+                .await
+                .expect("copy start"),
+            (0, 2)
+        );
+        assert_eq!(run(&mut other, "DROP TABLE accounts").await.code(), None);
+        let recreated = run(
+            &mut other,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+        )
+        .await;
+        assert_eq!(recreated.code(), None);
         send_copy_data(&mut client, "1\tAda\n").await.expect("data");
         send_copy_done(&mut client).await.expect("done");
         let response = read_response(&mut client).await.expect("response");

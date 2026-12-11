@@ -2,7 +2,8 @@ use crate::ast::{Predicate, QueryResult, Statement};
 use crate::copy::{append_context, bad_copy_data, copy_context, copy_error};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, TransactionId};
 use opendb_storage::commit_stream::{
-    ColumnDefinition, ColumnType, ColumnValue, CommitRecord, DefaultExpr, Mutation, Value,
+    AlterTableOp, ColumnDefinition, ColumnType, ColumnValue, CommitRecord, DefaultExpr, Mutation,
+    Value,
 };
 use opendb_storage::row_projection::RowProjection;
 
@@ -38,6 +39,11 @@ pub struct SqlEngine {
     next_tx: u64,
     projection: RowProjection,
     commits: Vec<CommitRecord>,
+    /// Per-table identity counter, the OID-equivalent `CopyBinding` pins: it
+    /// advances on every CREATE TABLE for a name and is never reused, so a
+    /// DROP/CREATE pair yields a new identity even with identical columns.
+    /// Rebuilt deterministically by `apply_committed`, hence by WAL replay.
+    table_generations: std::collections::BTreeMap<String, u64>,
 }
 
 impl SqlEngine {
@@ -522,9 +528,36 @@ impl SqlEngine {
 
     pub fn apply_committed(&mut self, record: CommitRecord) -> OpenDbResult<()> {
         self.projection.apply(&record)?;
+        for mutation in &record.mutations {
+            match mutation {
+                Mutation::CreateTable { table, .. } => {
+                    let generation = self.table_generations.entry(table.clone()).or_insert(0);
+                    *generation += 1;
+                }
+                // DROP keeps the counter: the next CREATE of the name must
+                // still produce a fresh identity.
+                Mutation::DropTable { .. } => {}
+                Mutation::AlterTable {
+                    table,
+                    op: AlterTableOp::RenameTable { to },
+                } => {
+                    if let Some(generation) = self.table_generations.remove(table) {
+                        self.table_generations.insert(to.clone(), generation);
+                    }
+                }
+                Mutation::AlterTable { .. } => {}
+                _ => {}
+            }
+        }
         self.next_tx = self.next_tx.max(record.tx_id.0);
         self.commits.push(record);
         Ok(())
+    }
+
+    /// Stable identity of `table` (0 when the engine has never created it):
+    /// the value `CopyBinding` pins at `CopyInResponse` time.
+    pub fn table_generation(&self, table: &str) -> u64 {
+        self.table_generations.get(table).copied().unwrap_or(0)
     }
 
     pub fn from_commits(records: Vec<CommitRecord>) -> OpenDbResult<Self> {
@@ -660,8 +693,19 @@ impl SqlEngine {
         binding: Option<&crate::ast::CopyBinding>,
     ) -> OpenDbResult<PreparedQuery> {
         let (table_state, target_columns) = self.copy_layout(table, columns)?;
-        let max_rows = match binding {
+        let (max_rows, max_decoded_bytes) = match binding {
             Some(binding) => {
+                // Identity first: a DROP/CREATE with identical columns has the
+                // same layout, so only the generation tells the replacement
+                // table apart from the one announced to the client.
+                if self.table_generation(table) != binding.table_generation {
+                    return Err(copy_error(
+                        "55000",
+                        format!(
+                            "COPY target table {table} was replaced while the copy was in progress"
+                        ),
+                    ));
+                }
                 let current: Vec<(String, ColumnType)> = target_columns
                     .iter()
                     .filter_map(|name| {
@@ -681,9 +725,12 @@ impl SqlEngine {
                         ),
                     ));
                 }
-                binding.max_rows
+                (binding.max_rows, binding.max_decoded_bytes)
             }
-            None => DEFAULT_COPY_MAX_ROWS,
+            None => (
+                DEFAULT_COPY_MAX_ROWS,
+                crate::copy::DEFAULT_MAX_DECODED_BYTES,
+            ),
         };
         let records = crate::copy::parse_records(
             options,
@@ -691,7 +738,7 @@ impl SqlEngine {
             table,
             crate::copy::CopyDecodeLimits {
                 max_rows,
-                max_decoded_bytes: crate::copy::DEFAULT_MAX_DECODED_BYTES,
+                max_decoded_bytes,
                 expected_columns: Some(&target_columns),
             },
         )?;
@@ -5314,7 +5361,9 @@ mod tests {
         let layout = engine.copy_target_layout(&statement).expect("layout");
         let pinned = crate::ast::CopyBinding {
             columns: layout,
+            table_generation: engine.table_generation("accounts"),
             max_rows: 10,
+            max_decoded_bytes: usize::MAX,
         };
         engine
             .execute(parse("ALTER TABLE accounts ADD COLUMN extra TEXT").expect("parse"))
@@ -5338,9 +5387,12 @@ mod tests {
         let mut engine = engine_with_accounts();
         let statement = parse("COPY accounts FROM STDIN").expect("parse");
         let layout = engine.copy_target_layout(&statement).expect("layout");
+        let generation = engine.table_generation("accounts");
         let bound = |max_rows| crate::ast::CopyBinding {
             columns: layout.clone(),
+            table_generation: generation,
             max_rows,
+            max_decoded_bytes: usize::MAX,
         };
 
         let error = engine
@@ -5360,5 +5412,81 @@ mod tests {
                     .with_copy_data("1\ta\n2\tb\n".to_owned()),
             )
             .expect("at the bound");
+    }
+
+    /// Review round 2: a DROP/CREATE with identical columns is a different
+    /// table. The layout pin alone passes it; the generation pin refuses the
+    /// copy with `55000` and nothing reaches the replacement.
+    #[test]
+    fn copy_refuses_a_table_replaced_by_identical_drop_create() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let pinned = crate::ast::CopyBinding {
+            columns: layout,
+            table_generation: engine.table_generation("accounts"),
+            max_rows: 10,
+            max_decoded_bytes: usize::MAX,
+        };
+
+        engine
+            .execute(parse("DROP TABLE accounts").expect("parse"))
+            .expect("drop");
+        engine
+            .execute(
+                parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"),
+            )
+            .expect("recreate identical");
+
+        let error = engine
+            .execute(
+                statement
+                    .with_copy_binding(pinned)
+                    .with_copy_data("1\tAda\n".to_owned()),
+            )
+            .expect_err("replaced target");
+
+        assert!(error.to_string().contains("55000"), "{error}");
+        assert!(
+            select_rows(&mut engine, "SELECT * FROM accounts").is_empty(),
+            "the copy must not be redirected into the replacement table"
+        );
+    }
+
+    /// Review round 2: the decoded-byte budget travels with the binding the
+    /// wire layer pin, distinct from the row bound.
+    #[test]
+    fn copy_enforces_the_decoded_byte_bound_of_its_binding() {
+        let mut engine = engine_with_accounts();
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let pinned = crate::ast::CopyBinding {
+            columns: layout,
+            table_generation: engine.table_generation("accounts"),
+            max_rows: 1_000,
+            // One tiny row charges 32 (row) + 2 * (1 + 32) (fields) = 98.
+            max_decoded_bytes: 98,
+        };
+
+        let error = engine
+            .execute(
+                statement
+                    .clone()
+                    .with_copy_binding(pinned.clone())
+                    .with_copy_data("1\ta\n2\tb\n".to_owned()),
+            )
+            .expect_err("two rows cross the decoded budget under the row bound");
+        let text = error.to_string();
+        assert!(text.contains("54000"), "{text}");
+        assert!(text.contains("OPENDB_COPY_MAX_BYTES"), "{text}");
+        assert!(select_rows(&mut engine, "SELECT * FROM accounts").is_empty());
+
+        engine
+            .execute(
+                statement
+                    .with_copy_binding(pinned)
+                    .with_copy_data("1\ta\n".to_owned()),
+            )
+            .expect("one row fits the decoded budget exactly");
     }
 }

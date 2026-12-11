@@ -217,13 +217,20 @@ pub enum Statement {
 }
 
 /// What the wire layer announced in `CopyInResponse` and promised the client:
-/// the target columns (name and type, in field order) and the row bound. The
-/// engine refuses the payload when the table no longer has this layout at
-/// `CopyDone`, so a concurrent schema change cannot reinterpret the data.
+/// the target columns (name and type, in field order), the row and decoded
+/// bounds, and the target table's generation. The engine refuses the payload
+/// when the table no longer has this layout at `CopyDone`, and generation
+/// comparison also catches a DROP/CREATE that reproduces the same layout:
+/// the replacement is a different table (PostgreSQL pins the relation OID),
+/// so the copy must not be redirected into it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CopyBinding {
     pub columns: Vec<(String, ColumnType)>,
+    /// Stable identity of the target table when the layout was announced.
+    pub table_generation: u64,
     pub max_rows: usize,
+    /// Decoded-memory budget in bytes (see `copy::CopyDecodeLimits`).
+    pub max_decoded_bytes: usize,
 }
 
 /// Phase A.11: wire-visible `COPY` data format. Binary is rejected at parse
