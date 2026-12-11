@@ -3,13 +3,14 @@ use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
 use opendb_sql::{
     ast::{QueryResult, Statement},
-    executor::{PreparedQuery, RouteIntent, SqlEngine},
+    executor::{PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
 };
 use opendb_storage::{
     commit_stream::{CommitRecord, Mutation, RangeMerge, RangeSplit},
     range_catalog::{RangeCatalog, RangeDescriptor},
 };
 use std::sync::Arc;
+use tokio::sync::OwnedMutexGuard;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProposedRangeSplit {
@@ -192,7 +193,16 @@ impl SharedDatabase {
     /// inside a round still applies to the raft path, which serialises through
     /// consensus and does not go through here.
     async fn append(&self, records: Vec<CommitRecord>, renumber: bool) -> OpenDbResult<u64> {
-        let _sequencer = self.write_sequencer.lock().await;
+        let sequencer = Arc::clone(&self.write_sequencer).lock_owned().await;
+        self.append_sequenced(records, renumber, &sequencer).await
+    }
+
+    async fn append_sequenced(
+        &self,
+        records: Vec<CommitRecord>,
+        renumber: bool,
+        _sequencer: &OwnedMutexGuard<()>,
+    ) -> OpenDbResult<u64> {
         let batch = if renumber {
             let base = self.durable_tail_tx_id().await?;
             records
@@ -327,6 +337,19 @@ impl Database {
         statement: Statement,
         refresh_before_execute: bool,
     ) -> OpenDbResult<QueryResult> {
+        if statement.has_insert_conflict_clause() {
+            // Prepare against the same durable state that will validate the
+            // append. A skipped INSERT never enters the commit stream.
+            let sequencer = Arc::clone(&self.shared.write_sequencer).lock_owned().await;
+            self.refresh_engine_from_wal().await?;
+            self.ensure_leader_for_client_query().await?;
+
+            let checkpoint = self.transaction_opener();
+            let (result, records) = self.execute_in_transaction(statement).await?;
+            self.finish_autocommit_batch(checkpoint, records, Some(&sequencer))
+                .await?;
+            return Ok(result);
+        }
         let mut records = Vec::new();
         Box::pin(self.execute_with_refresh_and_sink(
             statement,
@@ -368,90 +391,36 @@ impl Database {
             ));
         }
 
+        if let Statement::InsertBatch(rows) = statement {
+            let checkpoint = self.transaction_opener();
+            let mut records = Vec::with_capacity(rows.len());
+            let mut results = Vec::with_capacity(rows.len());
+            for row in rows {
+                let result =
+                    Box::pin(self.execute_with_refresh_and_sink(row, false, true, &mut records))
+                        .await;
+                match result {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        self.restore_opener(checkpoint);
+                        return Err(error);
+                    }
+                }
+            }
+            if buffered {
+                produced_records.append(&mut records);
+            } else {
+                self.finish_autocommit_batch(checkpoint, records, None)
+                    .await?;
+            }
+            return Ok(merge_insert_results(results));
+        }
+
         if let Statement::DoBlock {
             inner,
             swallow_duplicate,
         } = statement
         {
-            // Sprint 21 (group-commit fast path): when the DoBlock is a
-            // multi-row INSERT VALUES exploded by parser.rs into N
-            // Statement::Insert (shape produced at parser.rs:1163-1178) and
-            // we're in autocommit, batch all rows into a single WAL fsync.
-            // This matches PG's multi-row INSERT atomicity (all rows or
-            // none) and removes the per-row fsync/lock/validate cost that
-            // the 2026-05-21 timing breakdown showed dominating the seed.
-            let try_batch_fast_path = !swallow_duplicate
-                && !buffered
-                && inner.len() >= 2
-                && inner.iter().all(|s| matches!(s, Statement::Insert { .. }));
-            if try_batch_fast_path {
-                self.ensure_leader_for_client_query().await?;
-                // The whole batch is one unit: if any row cannot be applied the
-                // ones before it must not survive in the projection, and none of
-                // them may reach the WAL.
-                let checkpoint = self.transaction_opener();
-                let mut records: Vec<CommitRecord> = Vec::with_capacity(inner.len());
-                for inner_statement in inner {
-                    let prepared = match self.engine.prepare(inner_statement) {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            self.restore_opener(checkpoint);
-                            return Err(error);
-                        }
-                    };
-                    match prepared {
-                        PreparedQuery::Write {
-                            mut record, route, ..
-                        } => {
-                            record.range_id = match self.resolve_route(&route) {
-                                Ok(range_id) => range_id,
-                                Err(error) => {
-                                    self.restore_opener(checkpoint);
-                                    return Err(error);
-                                }
-                            };
-                            // Apply to engine first so the next prepare in
-                            // the batch sees prior rows (intra-batch FK
-                            // semantics match the per-row path).
-                            if let Err(error) = self.engine.apply_committed(record.clone()) {
-                                self.restore_opener(checkpoint);
-                                return Err(error);
-                            }
-                            records.push(record);
-                        }
-                        PreparedQuery::Read { .. } => {
-                            unreachable!("Statement::Insert always plans to PreparedQuery::Write")
-                        }
-                    }
-                }
-                // Phase E.2 (2026-05-24): route the local-path batch
-                // through the commit worker so this DoBlock's records
-                // can coalesce with whatever other autocommit clients
-                // pushed in parallel — the worker drains its queue and
-                // fsyncs once per round across all senders. The sequencer
-                // renumbers the batch against the live tail, so concurrent
-                // batches cannot collide on a tx id.
-                if let Err(error) = self.shared.append(records, true).await {
-                    self.restore_opener(checkpoint);
-                    return Err(error);
-                }
-                // The round may have carried sibling records too, and the
-                // renumber above may have shifted this batch's own ids: take
-                // the durable stream back rather than assume what landed. The
-                // batch is durable at this point, so a refresh failure must not
-                // be reported as a failed write — it only costs the projection,
-                // which the next statement replays.
-                if let Err(error) = self.rebuild_engine_from_wal().await {
-                    tracing::warn!(
-                        ?error,
-                        "refreshing the session view after a DO batch failed; forcing a replay"
-                    );
-                    self.invalidate_replay_watermark();
-                }
-                return Ok(QueryResult::Command {
-                    tag: "DO".to_owned(),
-                });
-            }
             // A DO block is atomic in both modes. The block's records are
             // collected first and either flushed as one batch (autocommit) or
             // handed to the transaction buffer (`buffered`); a statement failing
@@ -488,25 +457,8 @@ impl Database {
                     tag: "DO".to_owned(),
                 });
             }
-            // Autocommit: one durable batch for the whole block, so a crash or
-            // a storage error cannot leave half of it committed.
-            if !block_records.is_empty() {
-                if let Err(error) = self.shared.append(block_records, true).await {
-                    self.restore_opener(checkpoint);
-                    return Err(error);
-                }
-                // The round may have carried sibling records and the renumber
-                // shifted this block's ids: take the durable stream back. The
-                // batch is durable, so a refresh failure only costs the
-                // projection and must not be reported as a failed block.
-                if let Err(error) = self.rebuild_engine_from_wal().await {
-                    tracing::warn!(
-                        ?error,
-                        "refreshing the session view after a DO block failed; forcing a replay"
-                    );
-                    self.invalidate_replay_watermark();
-                }
-            }
+            self.finish_autocommit_batch(checkpoint, block_records, None)
+                .await?;
             produced_records.truncate(sink_len);
             return Ok(QueryResult::Command {
                 tag: "DO".to_owned(),
@@ -539,6 +491,33 @@ impl Database {
                 }
             }
         }
+    }
+
+    async fn finish_autocommit_batch(
+        &mut self,
+        checkpoint: OpenerSnapshot,
+        records: Vec<CommitRecord>,
+        sequencer: Option<&OwnedMutexGuard<()>>,
+    ) -> OpenDbResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let append = match sequencer {
+            Some(sequencer) => self.shared.append_sequenced(records, true, sequencer).await,
+            None => self.shared.append(records, true).await,
+        };
+        if let Err(error) = append {
+            self.restore_opener(checkpoint);
+            return Err(error);
+        }
+        if let Err(error) = self.rebuild_engine_from_wal().await {
+            tracing::warn!(
+                ?error,
+                "refreshing the session view after an autocommit batch failed; forcing a replay"
+            );
+            self.invalidate_replay_watermark();
+        }
+        Ok(())
     }
 
     /// Applies a prepared write record.
@@ -839,11 +818,46 @@ impl Database {
     ///
     /// The session projection is NOT touched: an error returned here always
     /// means nothing landed, and a success means the transaction is durable.
-    async fn commit_transaction_records(&mut self, records: Vec<CommitRecord>) -> OpenDbResult<()> {
+    async fn commit_transaction_records(
+        &mut self,
+        records: Vec<CommitRecord>,
+        sequencer: Option<&OwnedMutexGuard<()>>,
+    ) -> OpenDbResult<()> {
         if records.is_empty() {
             return Ok(());
         }
-        self.shared.append(records, true).await.map(|_| ())
+        match sequencer {
+            Some(sequencer) => self.shared.append_sequenced(records, true, sequencer).await,
+            None => self.shared.append(records, true).await,
+        }
+        .map(|_| ())
+    }
+
+    async fn refresh_transaction_for_conflict(
+        &mut self,
+        pending: &[CommitRecord],
+    ) -> OpenDbResult<OpenerSnapshot> {
+        let previous = self.transaction_opener();
+        if let Err(error) = self.rebuild_engine_from_wal().await {
+            self.restore_opener(previous);
+            return Err(error);
+        }
+        let opener = self.transaction_opener();
+        let base = self
+            .engine
+            .commits()
+            .last()
+            .map_or(0, |record| record.tx_id.0);
+        for (offset, record) in pending.iter().enumerate() {
+            if let Err(error) = self
+                .engine
+                .apply_committed(renumber_record(record.clone(), base + 1 + offset as u64))
+            {
+                self.restore_opener(previous);
+                return Err(error);
+            }
+        }
+        Ok(opener)
     }
 
     /// Test-only: number of post-durability rebuilds this projection attempted.
@@ -905,6 +919,9 @@ struct TransactionBuffer {
     /// applied to the engine immediately (so subsequent SELECTs see them)
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
+    // Hold the same sequencer through COMMIT once an ON CONFLICT statement
+    // inserts rows. Other writers cannot invalidate the result returned to the client.
+    conflict_sequencer: Option<OwnedMutexGuard<()>>,
 }
 
 impl Session {
@@ -930,23 +947,37 @@ impl Session {
             Statement::Rollback => return self.rollback_transaction().await,
             _ => {}
         }
-        if self.transaction.is_none() {
+        let Some(buffer) = self.transaction.as_mut() else {
             return self.database.execute(statement).await;
-        }
+        };
+        let sequencer =
+            if statement.has_insert_conflict_clause() && buffer.conflict_sequencer.is_none() {
+                let guard = Arc::clone(&self.database.shared.write_sequencer)
+                    .lock_owned()
+                    .await;
+                self.database.ensure_leader_for_client_query().await?;
+                buffer.opener = Some(
+                    self.database
+                        .refresh_transaction_for_conflict(&buffer.pending_records)
+                        .await?,
+                );
+                Some(guard)
+            } else {
+                None
+            };
         // One resync per transaction, at its first statement: replay the commit
         // stream so mutations a sibling session committed between BEGIN and now
         // are visible. The view captured here is also the rollback point, so a
         // ROLLBACK puts the session back on a WAL offset it has really replayed.
-        if let Some(buffer) = self.transaction.as_mut()
-            && buffer.opener.is_none()
-        {
+        if buffer.opener.is_none() {
             self.database.refresh_engine_from_wal().await?;
             buffer.opener = Some(self.database.transaction_opener());
         }
         let (result, mut records) = self.database.execute_in_transaction(statement).await?;
-        if let Some(buffer) = self.transaction.as_mut() {
-            buffer.pending_records.append(&mut records);
+        if !records.is_empty() && sequencer.is_some() {
+            buffer.conflict_sequencer = sequencer;
         }
+        buffer.pending_records.append(&mut records);
         Ok(result)
     }
 
@@ -985,6 +1016,7 @@ impl Session {
         self.transaction = Some(TransactionBuffer {
             opener: None,
             pending_records: Vec::new(),
+            conflict_sequencer: None,
         });
         Ok(QueryResult::Command {
             tag: "BEGIN".to_owned(),
@@ -1009,6 +1041,7 @@ impl Session {
         let TransactionBuffer {
             opener,
             pending_records,
+            conflict_sequencer,
         } = buffer;
         // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
         // to flush and no reason to replay the whole stream afterwards.
@@ -1019,7 +1052,7 @@ impl Session {
         }
         if let Err(error) = self
             .database
-            .commit_transaction_records(pending_records)
+            .commit_transaction_records(pending_records, conflict_sequencer.as_ref())
             .await
         {
             if let Some(opener) = opener {
@@ -1082,7 +1115,7 @@ impl DatabaseRecoveryStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{Database, SharedDatabase};
+    use super::{Database, Session, SharedDatabase};
     use opendb_common::{LogicalTimestamp, OpenDbError, RangeId, TransactionId};
     use opendb_consensus::root_range::{RootRange, RootRangeAuthority, RootRangeCommand};
     use opendb_sql::{
@@ -1091,6 +1124,53 @@ mod tests {
     };
     use opendb_storage::commit_stream::{CommitRecord, Mutation, RangeSplit, Value};
     use opendb_storage::range_catalog::RangeDescriptor;
+
+    #[tokio::test]
+    async fn concurrent_conflict_inserts_only_append_and_return_one_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootRange::new(directory.path());
+        let shared = SharedDatabase::open_with_root_range(root.clone())
+            .await
+            .unwrap();
+        let mut first = Session::open(shared.clone()).await.unwrap();
+        first
+            .execute(parse("CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a,b))").unwrap())
+            .await
+            .unwrap();
+        let mut second = Session::open(shared).await.unwrap();
+        let insert =
+            parse("INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) DO NOTHING RETURNING *")
+                .unwrap();
+        let before = root.replay_with_wal_len().await.unwrap().0.len();
+        let (a, b) = tokio::join!(first.execute(insert.clone()), second.execute(insert));
+        let count = |result| match result {
+            Ok(QueryResult::Rows {
+                rows, command_tag, ..
+            }) => {
+                assert_eq!(command_tag, Some(format!("INSERT 0 {}", rows.len())));
+                rows.len()
+            }
+            other => panic!("expected INSERT RETURNING, got {other:?}"),
+        };
+        assert_eq!(count(a) + count(b), 1);
+        assert_eq!(
+            root.replay_with_wal_len().await.unwrap().0.len(),
+            before + 1
+        );
+
+        first.execute(Statement::Begin).await.unwrap();
+        let insert =
+            parse("INSERT INTO pairs VALUES (3, 4) ON CONFLICT DO NOTHING RETURNING *").unwrap();
+        assert_eq!(count(first.execute(insert.clone()).await), 1);
+        let (skipped, committed) =
+            tokio::join!(second.execute(insert), first.execute(Statement::Commit));
+        committed.unwrap();
+        assert_eq!(count(skipped), 0);
+        assert_eq!(
+            root.replay_with_wal_len().await.unwrap().0.len(),
+            before + 2
+        );
+    }
 
     #[tokio::test]
     async fn execute_persists_writes_through_root_range_and_replays_on_reopen() {
@@ -1133,6 +1213,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );
@@ -1425,6 +1506,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );
@@ -1851,7 +1933,7 @@ mod session_txn {
             .execute(statement("INSERT INTO accounts VALUES (1, 'Ada again')"))
             .await;
         assert!(
-            matches!(duplicated, Err(OpenDbError::InvalidInput(_))),
+            matches!(duplicated, Err(OpenDbError::DuplicateKey { .. })),
             "conflicting primary key must be rejected, got {duplicated:?}"
         );
 
@@ -2689,6 +2771,7 @@ mod session_txn {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Ada".to_owned())]],
             }
         );

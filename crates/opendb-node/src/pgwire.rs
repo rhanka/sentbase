@@ -650,7 +650,7 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .iter()
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
-    for code in ["54001", "22P02", "42883"] {
+    for code in ["54001", "22P02", "42883", "22003", "0A000", "42704"] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
             return (code, message.to_owned(), hint);
@@ -674,6 +674,8 @@ fn sqlstate(error: &OpenDbError) -> &'static str {
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
         OpenDbError::DuplicateKey { .. } => "23505",
+        OpenDbError::InvalidConflictTarget => "42P10",
+        OpenDbError::NotNullViolation { .. } => "23502",
         OpenDbError::Storage(_) => "XX000",
     }
 }
@@ -740,6 +742,7 @@ async fn write_query_result(
             columns,
             column_types,
             rows,
+            command_tag,
         }) => {
             let row_count = rows.len();
             let resolved_types = resolve_row_description_types(&columns, &column_types, &rows);
@@ -747,7 +750,8 @@ async fn write_query_result(
             for row in rows {
                 push_data_row(&mut buffer, &row)?;
             }
-            push_command_complete(&mut buffer, &format!("SELECT {row_count}"))?;
+            let tag = command_tag.unwrap_or_else(|| format!("SELECT {row_count}"));
+            push_command_complete(&mut buffer, &tag)?;
         }
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
@@ -795,6 +799,14 @@ mod tests {
     /// Returns the number of DataRow messages, plus the SQLSTATE when the
     /// server rejected the statement.
     async fn query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(usize, Option<String>)> {
+        let (rows, error, _) = query_with_tag(stream, sql).await?;
+        Ok((rows, error))
+    }
+
+    async fn query_with_tag(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<(usize, Option<String>, Option<String>)> {
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
         let mut frame = vec![b'Q'];
@@ -804,6 +816,7 @@ mod tests {
 
         let mut error = None;
         let mut rows = 0usize;
+        let mut command = None;
         loop {
             let Some((tag, payload)) = read_tagged_frame(stream).await? else {
                 bail!("connection closed while reading {sql}");
@@ -811,23 +824,25 @@ mod tests {
             match tag {
                 b'E' => error = Some(error_message_code(&payload)),
                 b'D' => rows += 1,
-                b'Z' => return Ok((rows, error)),
+                b'C' => command = Some(cstring_payload(&payload)?.to_owned()),
+                b'Z' => return Ok((rows, error, command)),
                 _ => {}
             }
         }
     }
 
-    /// Extracts the SQLSTATE from an ErrorResponse. The payload is a sequence
-    /// of `code\0value\0` pairs terminated by an empty field.
+    /// Extracts SQLSTATE from ErrorResponse fields (one type byte and a C string).
     fn error_message_code(payload: &[u8]) -> String {
         let mut cursor = 0usize;
-        while let Ok(field) = read_cstring_from(payload, &mut cursor) {
-            if field.is_empty() {
+        while let Some(&field) = payload.get(cursor) {
+            if field == 0 {
                 break;
             }
-            if field == "C"
-                && let Ok(value) = read_cstring_from(payload, &mut cursor)
-            {
+            cursor += 1;
+            let Ok(value) = read_cstring_from(payload, &mut cursor) else {
+                break;
+            };
+            if field == b'C' {
                 return value.to_owned();
             }
         }
@@ -897,6 +912,149 @@ mod tests {
             &frame[5..],
             b"SERROR\0C23505\0Mduplicate key value violates unique constraint \"pairs_pkey\"\0DKey (a, b)=(1, two) already exists.\0\0"
         );
+    }
+
+    #[test]
+    fn named_primary_key_reports_its_persisted_name_in_duplicate_diagnostics() {
+        let mut engine = opendb_sql::executor::SqlEngine::default();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b TEXT, CONSTRAINT custom_pk PRIMARY KEY (a, b))",
+            "INSERT INTO pairs VALUES (1, 'two')",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        let mut reopened = opendb_sql::executor::SqlEngine::from_commits(
+            serde_json::from_slice(&persisted).unwrap(),
+        )
+        .unwrap();
+        let error = reopened
+            .execute(parse("INSERT INTO pairs VALUES (1, 'two')").unwrap())
+            .unwrap_err();
+        let mut response = Vec::new();
+        push_open_db_error_response(&mut response, &error).unwrap();
+        assert_eq!(error_message_code(&response[5..]), "23505");
+        assert!(String::from_utf8_lossy(&response[5..]).contains("\"custom_pk\""));
+    }
+
+    #[tokio::test]
+    async fn conflict_target_and_key_errors_have_postgres_sqlstates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = RootRange::new(temp_dir.path());
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root))
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_on(listener, shared));
+        let (mut client, _) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE pairs (a FLOAT8, b INT, PRIMARY KEY (a,b))"
+            )
+            .await
+            .unwrap(),
+            (0, None)
+        );
+        let before = root.replay_with_wal_len().await.unwrap().1;
+        for (sql, code) in [
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a) DO NOTHING",
+                "42P10",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) WHERE b > 0 DO NOTHING",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) DO UPDATE SET b = 3",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) DO NOTHING garbage",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, NULL) ON CONFLICT DO NOTHING",
+                "23502",
+            ),
+            ("INSERT INTO pairs (a) VALUES (1)", "23502"),
+            ("INSERT INTO pairs VALUES (1e309, 1)", "22003"),
+        ] {
+            assert_eq!(
+                query(&mut client, sql).await.unwrap(),
+                (0, Some(code.to_owned())),
+                "{sql}"
+            );
+        }
+        assert_eq!(root.replay_with_wal_len().await.unwrap().1, before);
+        assert_eq!(
+            query(&mut client, "INSERT INTO pairs VALUES (1, 2)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM pairs").await.unwrap(),
+            (1, None)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn insert_conflict_returning_emits_rows_and_insert_completion_counts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(RootRange::new(temp_dir.path()))
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_on(listener, shared));
+        let (mut client, _) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE pairs (a INT, b INT, CONSTRAINT custom_pk PRIMARY KEY (a,b))"
+            )
+            .await
+            .unwrap(),
+            (0, None)
+        );
+        for (sql, count, returning_rows) in [
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON\nCONFLICT (b,a) DO NOTHING\nRETURNING *",
+                1,
+                1,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT ON CONSTRAINT custom_pk DO NOTHING RETURNING *",
+                0,
+                0,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2), (2, 3), (2, 3), (3, 4) ON CONFLICT DO NOTHING RETURNING b",
+                2,
+                2,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT DO NOTHING",
+                0,
+                0,
+            ),
+            ("INSERT INTO pairs VALUES (4, 5), (5, 6)", 2, 0),
+        ] {
+            assert_eq!(
+                query_with_tag(&mut client, sql).await.unwrap(),
+                (returning_rows, None, Some(format!("INSERT 0 {count}"))),
+                "{sql}"
+            );
+        }
+        server.abort();
     }
 
     #[test]
