@@ -1,3 +1,4 @@
+use opendb_common::{LogicalTimestamp, TransactionId};
 use opendb_storage::{
     commit_stream::{CommitRecord, Mutation},
     wal::Wal,
@@ -202,4 +203,134 @@ async fn wal_replays_legacy_single_column_primary_key_and_row() {
     assert_eq!(table.rows["1"]["id"], Value::Int64(1));
     let id = Value::Int64(1);
     assert_eq!(table.row_key(|_, _| Some(&id)).as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn wal_recovers_composite_rekey_before_a_torn_frame() {
+    use opendb_storage::{
+        commit_stream::{ColumnDefinition, ColumnType, ColumnValue, Value},
+        row_projection::RowProjection,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("commit.wal");
+    let record =
+        |tx, mutation| CommitRecord::new(TransactionId(tx), LogicalTimestamp(tx), vec![mutation]);
+    let mut a = ColumnDefinition::primary_key("a", ColumnType::Int64);
+    a.primary_key_position = Some(1);
+    let mut b = ColumnDefinition::primary_key("b", ColumnType::Int64);
+    b.primary_key_position = Some(0);
+    let table = "pairs".to_owned();
+    let column = |name: &str, value| ColumnValue {
+        column: name.to_owned(),
+        value: Value::Int64(value),
+    };
+    let insert = |tx| {
+        record(
+            tx,
+            Mutation::InsertRow {
+                table: table.clone(),
+                key: "1:21:1".to_owned(),
+                values: vec![column("a", 1), column("b", 2)],
+            },
+        )
+    };
+    let rekey = |tx, key: &str, a| {
+        record(
+            tx,
+            Mutation::UpdateRow {
+                table: table.clone(),
+                key: key.to_owned(),
+                assignments: vec![column("a", a)],
+            },
+        )
+    };
+    let wal = Wal::new(&path);
+    wal.append_many_with_len(&[
+        record(
+            1,
+            Mutation::CreateTable {
+                table: table.clone(),
+                columns: vec![a, b],
+            },
+        ),
+        insert(2),
+        rekey(3, "1:21:1", 3),
+    ])
+    .await
+    .unwrap();
+    drop(wal);
+
+    let torn_path = directory.path().join("torn.wal");
+    Wal::new(&torn_path)
+        .append(&rekey(4, "1:21:3", 4))
+        .await
+        .unwrap();
+    let mut torn = tokio::fs::read(torn_path).await.unwrap();
+    torn.truncate(torn.len() - 5);
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .unwrap();
+    file.write_all(&torn).await.unwrap();
+    file.sync_data().await.unwrap();
+    drop(file);
+
+    let reopened = Wal::new(&path);
+    let records = reopened.read_all().await.unwrap();
+    assert_eq!(records.len(), 3);
+    let projection = RowProjection::rebuild(&records).unwrap();
+    let rows = &projection.table(&table).unwrap().rows;
+    assert_eq!(
+        rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["1:21:3"]
+    );
+    assert_eq!(rows["1:21:3"]["a"], Value::Int64(3));
+
+    reopened.append(&insert(4)).await.unwrap();
+    drop(reopened);
+    let records = Wal::new(&path).read_all().await.unwrap();
+    assert_eq!(records.len(), 4);
+    let projection = RowProjection::rebuild(&records).unwrap();
+    let rows = &projection.table(&table).unwrap().rows;
+    assert_eq!(
+        rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["1:21:1", "1:21:3"]
+    );
+}
+
+#[tokio::test]
+async fn wal_rejects_non_finite_values_without_changing_the_durable_prefix() {
+    use opendb_storage::commit_stream::{ColumnValue, Value};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("commit.wal");
+    let wal = Wal::new(&path);
+    let bootstrap = CommitRecord::root_bootstrap(vec![0]);
+    let prefix_len = wal.append_with_len(&bootstrap).await.unwrap();
+    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let bad = CommitRecord::new(
+            TransactionId(1),
+            LogicalTimestamp(1),
+            vec![Mutation::InsertRow {
+                table: "pairs".to_owned(),
+                key: "3:inf1:1".to_owned(),
+                values: vec![ColumnValue {
+                    column: "a".to_owned(),
+                    value: Value::Float64(value),
+                }],
+            }],
+        );
+        assert!(
+            wal.append(&bad)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("non-finite Float64")
+        );
+        assert_eq!(wal.byte_len().await.unwrap(), prefix_len);
+    }
+    drop(wal);
+    assert_eq!(Wal::new(&path).read_all().await.unwrap(), vec![bootstrap]);
 }
