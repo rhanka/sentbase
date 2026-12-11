@@ -322,6 +322,22 @@ impl Database {
         Ok((result, records))
     }
 
+    /// Resolves the columns a `COPY ... FROM STDIN` will fill, so the wire
+    /// layer can answer `CopyInResponse` before the payload arrives. `refresh`
+    /// follows the same rule as the execute paths: a session with an open
+    /// transaction must not replay the WAL, which would discard the in-memory
+    /// mutations it has not flushed yet.
+    pub async fn copy_target_columns(
+        &mut self,
+        statement: &Statement,
+        refresh: bool,
+    ) -> OpenDbResult<Vec<String>> {
+        if refresh {
+            self.refresh_engine_from_wal().await?;
+        }
+        self.engine.copy_target_columns(statement)
+    }
+
     async fn execute_with_refresh(
         &mut self,
         statement: Statement,
@@ -948,6 +964,17 @@ impl Session {
             buffer.pending_records.append(&mut records);
         }
         Ok(result)
+    }
+
+    /// Columns a `COPY ... FROM STDIN` will fill, resolved before any copy
+    /// payload arrives: `CopyInResponse` reports them and an unknown table is
+    /// refused with 42P01 instead of failing mid-stream.
+    pub async fn copy_target_columns(
+        &mut self,
+        statement: &Statement,
+    ) -> OpenDbResult<Vec<String>> {
+        let refresh = self.transaction.is_none();
+        self.database.copy_target_columns(statement, refresh).await
     }
 
     /// Test-only: how many times this session rebuilt its projection from the
