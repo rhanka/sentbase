@@ -1258,7 +1258,13 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
                     default = Some(DefaultExpr::Now);
                     index += 2;
                 } else {
-                    default = Some(DefaultExpr::Const(parse_value(candidate)?));
+                    let mut value = parse_value(candidate)?;
+                    if data_type == ColumnType::Json
+                        && let Value::Text(text) = &value
+                    {
+                        value = opendb_storage::jsonb::Jsonb::parse(text)?.into_value();
+                    }
+                    default = Some(DefaultExpr::Const(value));
                     index += 2;
                 }
             }
@@ -2218,6 +2224,16 @@ fn parse_select_expr_depth(
     if let Some(inner) = strip_json_cast_suffix(trimmed)
         && split_top_level_concat(inner).is_none()
     {
+        let inner = inner.trim();
+        if inner.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-')
+            && inner
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b"-+.eE".contains(&byte))
+        {
+            return Ok(SelectExpr::CastJson(Box::new(SelectExpr::Literal(
+                Value::Text(inner.to_owned()),
+            ))));
+        }
         return Ok(SelectExpr::CastJson(Box::new(parse_select_expr_depth(
             inner,
             depth + 1,
