@@ -2890,7 +2890,18 @@ fn row_key_for_insert(
             primary_key_column.name
         )));
     }
-    Ok(value_to_key(primary_key_value))
+    table_state
+        .row_key(|index, _| {
+            column_values
+                .get(index)
+                .map(|value| &value.value)
+                .filter(|value| !value.is_null())
+        })
+        .ok_or_else(|| {
+            OpenDbError::InvalidInput(format!(
+                "primary key on table {table} must not contain NULL"
+            ))
+        })
 }
 
 /// Row bound applied to a COPY executed without a wire-layer binding (the

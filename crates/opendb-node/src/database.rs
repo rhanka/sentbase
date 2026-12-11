@@ -2,7 +2,7 @@ use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
 use opendb_sql::{
-    ast::{QueryResult, Statement},
+    ast::{CopyBinding, QueryResult, Statement},
     executor::{PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
 };
 use opendb_storage::{
@@ -457,20 +457,20 @@ impl Database {
             .map(|(result, _)| result)
     }
 
-    /// Resolves the columns a `COPY ... FROM STDIN` will fill, so the wire
-    /// layer can answer `CopyInResponse` before the payload arrives. `refresh`
+    /// Resolves the columns (name and type) a `COPY ... FROM STDIN` will fill,
+    /// so the wire layer can answer `CopyInResponse` before the payload arrives. `refresh`
     /// follows the same rule as the execute paths: a session with an open
     /// transaction must not replay the WAL, which would discard the in-memory
     /// mutations it has not flushed yet.
-    pub async fn copy_target_columns(
+    pub async fn copy_target_layout(
         &mut self,
         statement: &Statement,
         refresh: bool,
-    ) -> OpenDbResult<Vec<String>> {
+    ) -> OpenDbResult<Vec<(String, ColumnType)>> {
         if refresh {
             self.refresh_engine_from_wal().await?;
         }
-        self.engine.copy_target_columns(statement)
+        self.engine.copy_target_layout(statement)
     }
 
     async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
@@ -1011,6 +1011,14 @@ impl Database {
     }
 }
 
+/// PostgreSQL `25P02`: the transaction already failed.
+fn transaction_aborted_error() -> OpenDbError {
+    OpenDbError::InvalidInput(
+        "25P02: current transaction is aborted, commands ignored until end of transaction block"
+            .to_owned(),
+    )
+}
+
 /// Overrides a prepared record's tx id and timestamp with the pair assigned at
 /// COMMIT time. Everything else (range, actor, mutations) is kept as prepared.
 fn renumber_record(record: CommitRecord, tx_id: u64) -> CommitRecord {
@@ -1048,9 +1056,28 @@ struct TransactionBuffer {
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
     owner: Arc<ReservationOwner>,
+    /// Set by a COPY that failed inside the transaction. Like PostgreSQL, a
+    /// failed transaction refuses every statement but ROLLBACK (and COMMIT,
+    /// which then rolls back) with `25P02`, and ReadyForQuery reports status `E`.
+    failed: bool,
 }
 
 impl Session {
+    /// ReadyForQuery status byte: `F` after a session-level abort, `E` inside a
+    /// transaction a failed COPY aborted, `T` inside a healthy transaction and
+    /// `I` outside one.
+    pub(crate) fn transaction_status(&self) -> u8 {
+        if self.aborted {
+            b'F'
+        } else if matches!(&self.transaction, Some(buffer) if buffer.failed) {
+            b'E'
+        } else if self.transaction.is_some() {
+            b'T'
+        } else {
+            b'I'
+        }
+    }
+
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
             database: Database::attach(shared).await?,
@@ -1089,6 +1116,12 @@ impl Session {
         let Some(buffer) = self.transaction.as_mut() else {
             return self.database.execute(statement).await;
         };
+        // A COPY that failed already aborted the block: PostgreSQL refuses every
+        // statement but ROLLBACK (and COMMIT, which then rolls back) with
+        // `25P02`, reads included.
+        if buffer.failed {
+            return Err(transaction_aborted_error());
+        }
         if statement.is_read() {
             if buffer.opener.is_none() {
                 self.database.refresh_engine_from_wal().await?;
@@ -1096,6 +1129,13 @@ impl Session {
             }
             return self.database.execute_read(statement).await;
         }
+        // A failed COPY aborts the block, as in PostgreSQL. Other statements keep
+        // this engine's statement-level policy: a rejected statement leaves no
+        // trace and does not cost the open transaction. Aborting on every error
+        // is one condition away (the failed state, 25P02 and status `E` are
+        // generic) but is a wider behaviour change than the COPY review asked
+        // for, so it is left to an owner decision.
+        let is_copy = matches!(statement, Statement::CopyFromStdin { .. });
         let result = self
             .database
             .execute_reserved(statement, buffer.owner.clone(), Some(buffer))
@@ -1109,6 +1149,8 @@ impl Session {
                 if matches!(&error, OpenDbError::Sql(message) if message.starts_with("40P01:")) {
                     self.rollback_transaction().await?;
                     self.aborted = true;
+                } else if is_copy {
+                    self.fail_transaction();
                 }
                 Err(error)
             }
@@ -1121,7 +1163,8 @@ impl Session {
     /// ROLLBACK puts the session back on a WAL offset it has really replayed.
     /// No-op outside a transaction or once the view is captured. pgwire calls
     /// it before catalog validation so a stale catalog is seen inside an
-    /// explicit transaction too.
+    /// explicit transaction too; COPY goes through here as well, so it never
+    /// resolves its target on a stale projection.
     pub async fn sync_transaction_view(&mut self) -> OpenDbResult<()> {
         if let Some(buffer) = self.transaction.as_mut()
             && buffer.opener.is_none()
@@ -1132,15 +1175,51 @@ impl Session {
         Ok(())
     }
 
-    /// Columns a `COPY ... FROM STDIN` will fill, resolved before any copy
-    /// payload arrives: `CopyInResponse` reports them and an unknown table is
-    /// refused with 42P01 instead of failing mid-stream.
-    pub async fn copy_target_columns(
+    /// Marks the open transaction (if any) as failed. The wire layer calls this
+    /// for COPY failures the session never saw, such as a COPY that broke off
+    /// mid-stream.
+    pub fn fail_transaction(&mut self) {
+        if let Some(buffer) = self.transaction.as_mut() {
+            buffer.failed = true;
+        }
+    }
+
+    /// Starts a `COPY ... FROM STDIN`: resolves the target against the same view
+    /// the data will be applied to (the transaction's first-statement refresh
+    /// included), pins the announced layout and the row bound to the statement,
+    /// and returns it with the column count `CopyInResponse` reports. An unknown
+    /// table is refused with 42P01 instead of failing mid-stream, and a failed
+    /// transaction refuses the COPY with 25P02 like any other statement.
+    pub async fn begin_copy(
         &mut self,
-        statement: &Statement,
-    ) -> OpenDbResult<Vec<String>> {
-        let refresh = self.transaction.is_none();
-        self.database.copy_target_columns(statement, refresh).await
+        statement: Statement,
+        max_rows: usize,
+    ) -> OpenDbResult<(Statement, usize)> {
+        let in_transaction = self.transaction.is_some();
+        if in_transaction {
+            if self.transaction_status() == b'E' {
+                return Err(transaction_aborted_error());
+            }
+            if let Err(error) = self.sync_transaction_view().await {
+                self.fail_transaction();
+                return Err(error);
+            }
+        }
+        match self
+            .database
+            .copy_target_layout(&statement, !in_transaction)
+            .await
+        {
+            Ok(columns) => {
+                let count = columns.len();
+                let pinned = CopyBinding { columns, max_rows };
+                Ok((statement.with_copy_binding(pinned), count))
+            }
+            Err(error) => {
+                self.fail_transaction();
+                Err(error)
+            }
+        }
     }
 
     /// Test-only: how many times this session rebuilt its projection from the
@@ -1181,6 +1260,7 @@ impl Session {
             owner: Arc::new(ReservationOwner::new(
                 self.database.shared.reservations.clone(),
             )),
+            failed: false,
         });
         Ok(QueryResult::Command {
             tag: "BEGIN".to_owned(),
@@ -1206,7 +1286,17 @@ impl Session {
             opener,
             pending_records,
             owner,
+            failed,
         } = buffer;
+        // COMMIT of a failed transaction rolls it back, and says so.
+        if failed {
+            if let Some(opener) = opener {
+                self.database.restore_opener(opener);
+            }
+            return Ok(QueryResult::Command {
+                tag: "ROLLBACK".to_owned(),
+            });
+        }
         // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
         // to flush and no reason to replay the whole stream afterwards.
         if pending_records.is_empty() {
