@@ -6,7 +6,7 @@ use opendb_sql::{
     executor::{PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
 };
 use opendb_storage::{
-    commit_stream::{CommitRecord, Mutation, RangeMerge, RangeSplit},
+    commit_stream::{ColumnType, CommitRecord, Mutation, RangeMerge, RangeSplit},
     range_catalog::{RangeCatalog, RangeDescriptor},
     row_projection::WriteKey,
 };
@@ -439,6 +439,11 @@ impl Database {
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
         })
+    }
+
+    /// Read-only column list of a table in this session's projection.
+    pub fn table_columns(&self, table: &str) -> Option<Vec<(String, ColumnType)>> {
+        self.engine.table_columns(table)
     }
 
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
@@ -1054,6 +1059,11 @@ impl Session {
     #[cfg(test)]
     pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
         Self::open(SharedDatabase::open_with_root_range(root_range).await?).await
+    }
+
+    /// Read-only column list of a table; never executes anything.
+    pub fn table_columns(&self, table: &str) -> Option<Vec<(String, ColumnType)>> {
+        self.database.table_columns(table)
     }
 
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
