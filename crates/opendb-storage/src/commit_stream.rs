@@ -267,12 +267,12 @@ pub enum AlterTableOp {
     },
     AddConstraint(NamedConstraint),
     AddIndex(IndexDescriptor),
-    /// Sprint 18.A.1.6: rename the table itself. The catalog re-keys both
-    /// the table-state map and any FK/index references whose `table` field
-    /// matches the old name. Used by Drizzle migrations like
-    /// `use_cases → initiatives`.
+    /// Rename the table while keeping its existing key and index names.
     RenameTable {
         to: String,
+        /// Historical records derived unnamed primary keys from the new name.
+        #[serde(default, skip_serializing_if = "is_false")]
+        preserve_primary_key_name: bool,
     },
 }
 

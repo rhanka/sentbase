@@ -2,6 +2,8 @@ use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
+const MAX_DEPTH: usize = 128;
+
 /// JSON with decimal tokens retained independently of serde_json's number type.
 #[derive(Debug)]
 pub enum Jsonb {
@@ -65,6 +67,28 @@ impl Jsonb {
             return Value::Json(native);
         }
         Value::json_key(canonical, text)
+    }
+
+    /// Check constructed JSONB against the same bounds as parsed JSONB.
+    pub fn try_into_value(self) -> OpenDbResult<crate::commit_stream::Value> {
+        self.validate(0)?;
+        Ok(self.into_value())
+    }
+
+    fn validate(&self, depth: usize) -> OpenDbResult<()> {
+        if depth >= MAX_DEPTH {
+            return Err(invalid_json());
+        }
+        match self {
+            Self::Number(number) => check_numeric_range(number),
+            Self::Array(values) => values
+                .iter()
+                .try_for_each(|value| value.validate(depth + 1)),
+            Self::Object(entries) => entries
+                .values()
+                .try_for_each(|value| value.validate(depth + 1)),
+            Self::Scalar(_) => Ok(()),
+        }
     }
 
     fn write(&self, output: &mut impl Write, canonical: bool) -> fmt::Result {
@@ -140,7 +164,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize, check_range: bool) -> OpenDbResult<Jsonb> {
-        if depth >= 128 {
+        if depth >= MAX_DEPTH {
             return Err(invalid_json());
         }
         if self.eat('{') {

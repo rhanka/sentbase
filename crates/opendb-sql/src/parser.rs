@@ -541,7 +541,10 @@ fn parse_alter_table(sql: &str) -> OpenDbResult<Statement> {
         }
         return Ok(Statement::AlterTable {
             table: unquote_identifier(table_name),
-            op: AlterTableOp::RenameTable { to: new_name },
+            op: AlterTableOp::RenameTable {
+                to: new_name,
+                preserve_primary_key_name: true,
+            },
         });
     }
     Err(OpenDbError::Sql(format!(
