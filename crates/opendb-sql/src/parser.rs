@@ -2077,7 +2077,7 @@ fn token_is_aggregate(token: &str) -> bool {
     let trimmed = token.trim();
     let upper = trimmed.to_ascii_uppercase();
     // Strip trailing ` AS <alias>` (or bare alias, but Sprint 15 requires AS).
-    let head = match upper.find(" AS ") {
+    let head = match find_keyword_outside_quotes(trimmed, " AS ") {
         Some(pos) => upper[..pos].trim(),
         None => upper.as_str(),
     };
@@ -2094,8 +2094,7 @@ fn token_is_aggregate(token: &str) -> bool {
 /// column reference that participates in `GROUP BY`.
 fn parse_aggregate_select_item(raw: &str) -> OpenDbResult<AggregateSelectItem> {
     let trimmed = raw.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let (expr_text, alias) = if let Some(as_pos) = upper.find(" AS ") {
+    let (expr_text, alias) = if let Some(as_pos) = find_keyword_outside_quotes(trimmed, " AS ") {
         let expr_text = trimmed[..as_pos].trim();
         let alias = trimmed[as_pos + 4..].trim().to_owned();
         if alias.is_empty() {
@@ -2147,8 +2146,7 @@ fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
     let trimmed = raw.trim();
     // Optional `<expr> AS <alias>` or `<expr> <alias>` (Sprint 12.1 only
     // supports the AS form for clarity).
-    let upper = trimmed.to_ascii_uppercase();
-    let (expr_text, alias) = if let Some(as_pos) = upper.find(" AS ") {
+    let (expr_text, alias) = if let Some(as_pos) = find_keyword_outside_quotes(trimmed, " AS ") {
         let expr_text = trimmed[..as_pos].trim();
         let alias = trimmed[as_pos + 4..].trim().to_owned();
         if alias.is_empty() {
@@ -3867,5 +3865,20 @@ mod tests {
         }
         let statement = parse("DELETE FROM t WHERE note = 'q WHERE id = 1'").expect("delete");
         assert!(matches!(statement, Statement::DeleteWhere { .. }));
+    }
+
+    #[test]
+    fn quoted_as_in_select_items_is_not_an_alias() {
+        let statement = parse("SELECT 'x AS y'").expect("select");
+        let Statement::SelectExpr { items } = statement else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(items[0].alias, None);
+        assert_eq!(items[0].expr, SelectExpr::Literal(Value::Text("x AS y".to_owned())));
+        let statement = parse("SELECT 'x AS y' AS z").expect("select");
+        let Statement::SelectExpr { items } = statement else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(items[0].alias.as_deref(), Some("z"));
     }
 }
