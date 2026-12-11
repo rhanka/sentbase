@@ -4,7 +4,9 @@ use opendb_storage::commit_stream::{
     ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind, DefaultExpr, Mutation,
     Value,
 };
-use opendb_storage::row_projection::{RowProjection, Table, values_equal};
+use opendb_storage::row_projection::{
+    ConflictArbiter, RowProjection, Table, compare_jsonb, jsonb_key, values_equal,
+};
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
 
@@ -165,7 +167,7 @@ impl SqlEngine {
                     .map(|spec| project_returning(&columns, &column_values, spec))
                     .transpose()?;
                 if arbiters.as_ref().is_some_and(|names| {
-                    table_state.has_insert_conflict(&table, &row_key, &column_values, names)
+                    table_state.has_insert_conflict(&row_key, &column_values, names)
                 }) {
                     let mut result = returning_result.unwrap_or_else(|| QueryResult::Command {
                         tag: "INSERT 0 0".to_owned(),
@@ -688,6 +690,7 @@ impl SqlEngine {
                     })
                     .map(|p| &p.value)
             });
+            let lookup_key = lookup_key.filter(|_| !table_state.has_legacy_json_keys());
             let route = match &lookup_key {
                 Some(key) => RouteIntent::Key {
                     table: table.to_owned(),
@@ -1428,13 +1431,13 @@ fn having_matches(
 fn compare_where_op(lhs: &Value, op: crate::ast::WhereOp, rhs: &Value) -> bool {
     use crate::ast::WhereOp as W;
     match op {
-        W::Eq => lhs == rhs,
-        W::NotEq => lhs != rhs,
+        W::Eq => values_equal(lhs, rhs),
+        W::NotEq => !values_equal(lhs, rhs),
         W::Lt => compare_values(lhs, rhs).is_lt(),
         W::Lte => compare_values(lhs, rhs).is_le(),
         W::Gt => compare_values(lhs, rhs).is_gt(),
         W::Gte => compare_values(lhs, rhs).is_ge(),
-        W::In(list) => list.iter().any(|v| v == lhs),
+        W::In(list) => list.iter().any(|v| values_equal(lhs, v)),
         W::IsNull => matches!(lhs, Value::Null),
         W::IsNotNull => !matches!(lhs, Value::Null),
     }
@@ -1475,7 +1478,7 @@ fn group_key_string(values: &[Value]) -> String {
                 out.push('|');
             }
             Value::Json(s) => {
-                let serialized = s.to_string();
+                let serialized = jsonb_key(s);
                 out.push('J');
                 out.push_str(&serialized.len().to_string());
                 out.push(':');
@@ -2139,7 +2142,7 @@ fn values_join_match(left: &Value, right: &Value) -> bool {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return false;
     }
-    left == right
+    values_equal(left, right)
 }
 
 fn find_qualified_column_position(
@@ -2186,7 +2189,7 @@ fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
         (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (Value::Json(a), Value::Json(b)) => a.to_string().cmp(&b.to_string()),
+        (Value::Json(a), Value::Json(b)) => compare_jsonb(a, b),
         (a, b) => format!("{a:?}").cmp(&format!("{b:?}")),
     }
 }
@@ -2394,27 +2397,35 @@ fn conflict_arbiters(
     table: &str,
     state: &Table,
     target: &ConflictTarget,
-) -> OpenDbResult<Vec<String>> {
+) -> OpenDbResult<Vec<ConflictArbiter>> {
     let primary_name = state.primary_key_name(table);
     let primary_columns = state.primary_key_columns();
     let candidates = std::iter::once((
+        ConflictArbiter::PrimaryKey,
         primary_name.as_str(),
         primary_columns
             .iter()
             .map(|(_, column)| column.name.as_str())
             .collect::<Vec<_>>(),
     ))
-    .chain(state.constraints.iter().filter_map(|constraint| {
-        let ConstraintKind::Unique { columns } = &constraint.kind else {
-            return None;
-        };
-        Some((
-            constraint.name.as_str(),
-            columns.iter().map(String::as_str).collect(),
-        ))
-    }));
+    .chain(
+        state
+            .constraints
+            .iter()
+            .enumerate()
+            .filter_map(|(index, constraint)| {
+                let ConstraintKind::Unique { columns } = &constraint.kind else {
+                    return None;
+                };
+                Some((
+                    ConflictArbiter::Unique(index),
+                    constraint.name.as_str(),
+                    columns.iter().map(String::as_str).collect(),
+                ))
+            }),
+    );
     let matching = candidates
-        .filter(|(name, columns)| match target {
+        .filter(|(_, name, columns)| match target {
             ConflictTarget::Any => true,
             ConflictTarget::Columns(target) => {
                 let columns: std::collections::BTreeSet<_> = columns.iter().copied().collect();
@@ -2422,7 +2433,7 @@ fn conflict_arbiters(
             }
             ConflictTarget::Constraint(target) => *name == target,
         })
-        .map(|(name, _)| name.to_owned())
+        .map(|(arbiter, _, _)| arbiter)
         .collect::<Vec<_>>();
     if matching.is_empty() {
         return Err(match target {
@@ -2431,6 +2442,9 @@ fn conflict_arbiters(
             )),
             _ => OpenDbError::InvalidConflictTarget,
         });
+    }
+    if matches!(target, ConflictTarget::Constraint(_)) && matching.len() > 1 {
+        return Err(OpenDbError::InvalidConflictTarget);
     }
     Ok(matching)
 }
@@ -3680,7 +3694,11 @@ mod tests {
             "INSERT INTO documents VALUES ('1.00'::jsonb, 1)",
         )
         .unwrap();
-        exec(&mut engine, r#"INSERT INTO documents VALUES ('{"b":[-0.0,1e1],"a":9007199254740993.001}'::jsonb, 1)"#).unwrap();
+        exec(
+            &mut engine,
+            r#"INSERT INTO documents VALUES ('{"b":[-0.0,1e1],"a":9007199254740993}'::jsonb, 1)"#,
+        )
+        .unwrap();
 
         let mut commits = engine.commits().to_vec();
         let Mutation::InsertRow { key, .. } = &mut commits[1].mutations[0] else {
@@ -3688,12 +3706,13 @@ mod tests {
         };
         // WAL records written before canonicalization used the JSON spelling.
         *key = "4:1.001:1".to_owned();
+        commits[1].semantic_jsonb_keys = false;
         let persisted = serde_json::to_vec(&commits).unwrap();
         let mut reopened =
             SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
         for sql in [
             "INSERT INTO documents VALUES ('1.0'::jsonb, 1)",
-            r#"INSERT INTO documents VALUES ('{"a":9007199254740993001e-3,"b":[0,10.0]}'::jsonb, 1)"#,
+            r#"INSERT INTO documents VALUES ('{"a":9007199254740993,"b":[0,10.0]}'::jsonb, 1)"#,
         ] {
             assert!(
                 matches!(
@@ -3705,7 +3724,7 @@ mod tests {
         }
         exec(
             &mut reopened,
-            r#"INSERT INTO documents VALUES ('{"a":9007199254740993.002,"b":[0,10]}'::jsonb, 1)"#,
+            r#"INSERT INTO documents VALUES ('{"a":9007199254740994,"b":[0,10]}'::jsonb, 1)"#,
         )
         .unwrap();
         let found = exec(
@@ -3714,6 +3733,111 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(found, QueryResult::Rows { rows, .. } if rows.len() == 1));
+    }
+
+    #[test]
+    fn single_jsonb_primary_key_and_conflict_use_numeric_equality() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(&mut engine, "CREATE TABLE documents (id JSONB PRIMARY KEY)").unwrap();
+        exec(&mut engine, "INSERT INTO documents VALUES ('1.0'::jsonb)").unwrap();
+        assert!(matches!(
+            exec(&mut engine, "INSERT INTO documents VALUES ('1.00'::jsonb)"),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+        assert!(matches!(
+            exec(&mut engine, "INSERT INTO documents VALUES ('1'::jsonb) ON CONFLICT (id) DO NOTHING"),
+            Ok(QueryResult::Command { tag }) if tag == "INSERT 0 0"
+        ));
+        exec(&mut engine, "INSERT INTO documents VALUES ('2'::jsonb)").unwrap();
+    }
+
+    #[test]
+    fn legacy_jsonb_primary_keys_remain_addressable_after_replay() {
+        let mut legacy = SqlEngine::default();
+        legacy
+            .execute(parse("CREATE TABLE documents (id JSONB PRIMARY KEY)").unwrap())
+            .unwrap();
+        let mut records = legacy.commits().to_vec();
+        for (index, key) in ["1", "1.0"].into_iter().enumerate() {
+            let tx = index as u64 + 2;
+            let mut record = CommitRecord::new(
+                TransactionId(tx),
+                LogicalTimestamp(tx),
+                vec![Mutation::InsertRow {
+                    table: "documents".to_owned(),
+                    key: key.to_owned(),
+                    values: vec![ColumnValue {
+                        column: "id".to_owned(),
+                        value: Value::Json(serde_json::from_str(key).unwrap()),
+                    }],
+                }],
+            );
+            record.semantic_jsonb_keys = false;
+            records.push(record);
+        }
+        let mut reopened = SqlEngine::from_commits(records).unwrap();
+        let select = parse("SELECT * FROM documents WHERE id = '1.00'::jsonb").unwrap();
+        assert!(matches!(
+            reopened.execute(select.clone()),
+            Ok(QueryResult::Rows { rows, .. }) if rows.len() == 2
+        ));
+        let insert =
+            parse("INSERT INTO documents VALUES ('1.00'::jsonb) ON CONFLICT DO NOTHING").unwrap();
+        assert!(matches!(
+            reopened.execute(insert),
+            Ok(QueryResult::Command { tag }) if tag == "INSERT 0 0"
+        ));
+        reopened
+            .execute(parse("DELETE FROM documents WHERE id = '1.00'::jsonb").unwrap())
+            .unwrap();
+        let mut reopened = SqlEngine::from_commits(reopened.commits().to_vec()).unwrap();
+        assert!(matches!(
+            reopened.execute(select),
+            Ok(QueryResult::Rows { rows, .. }) if rows.is_empty()
+        ));
+    }
+
+    #[test]
+    fn jsonb_foreign_keys_use_numeric_equality_in_both_directions() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        for sql in [
+            "CREATE TABLE parent (id JSONB PRIMARY KEY)",
+            "CREATE TABLE child (id INT PRIMARY KEY, parent_id JSONB)",
+            "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE",
+            "INSERT INTO parent VALUES ('1.0'::jsonb)",
+            "INSERT INTO child VALUES (1, '1.00'::jsonb), (2, '1'::jsonb)",
+        ] {
+            exec(&mut engine, sql).unwrap();
+        }
+        let mut reopened = SqlEngine::from_commits(engine.commits().to_vec()).unwrap();
+        exec(&mut reopened, "DELETE FROM parent WHERE id = '1'::jsonb").unwrap();
+        assert!(matches!(
+            exec(&mut reopened, "SELECT * FROM child"),
+            Ok(QueryResult::Rows { rows, .. }) if rows.is_empty()
+        ));
+    }
+
+    #[test]
+    fn jsonb_groups_equal_numeric_spellings_and_orders_by_numeric_value() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(
+            &mut engine,
+            "CREATE TABLE documents (id INT PRIMARY KEY, data JSONB)",
+        )
+        .unwrap();
+        exec(&mut engine, "INSERT INTO documents VALUES (1, '10'::jsonb), (2, '2'::jsonb), (3, '2.00'::jsonb), (4, '2.0'::jsonb)").unwrap();
+        assert!(matches!(
+            exec(&mut engine, "SELECT COUNT(*) FROM documents GROUP BY data"),
+            Ok(QueryResult::Rows { rows, .. }) if rows.len() == 2
+                && rows.contains(&vec![Value::Int64(3)]) && rows.contains(&vec![Value::Int64(1)])
+        ));
+        assert!(matches!(
+            exec(&mut engine, "SELECT id, data FROM documents ORDER BY data"),
+            Ok(QueryResult::Rows { rows, .. }) if rows.len() == 4 && rows[3][0] == Value::Int64(1)
+        ));
     }
 
     #[test]
