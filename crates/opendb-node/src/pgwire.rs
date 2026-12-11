@@ -457,8 +457,9 @@ async fn run_statement(
                 tag: "ROLLBACK".to_owned(),
             });
         }
-        (Some(Statement::Begin), TxnState::Explicit | TxnState::Failed) => {
-            // PostgreSQL: a warning, not an error, and the block is left as is.
+        (Some(Statement::Begin), TxnState::Explicit) => {
+            // PostgreSQL: a warning in a healthy block (an aborted block
+            // answers 25P02 through the arm below), left as is.
             session.notices.push((
                 "25001",
                 "there is already a transaction in progress".to_owned(),
@@ -4078,6 +4079,19 @@ mod tests {
             query(&mut stream, "SELECT * FROM rb").await.expect("q").0,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn begin_inside_an_aborted_block_is_rejected() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(query_status(&mut stream, "BEGIN").await.0, b'T');
+        let failed = query_status(&mut stream, "SELECT * FROM missing_table").await;
+        assert_eq!(failed.0, b'E');
+        let (status, error, _) = query_status(&mut stream, "BEGIN").await;
+        assert_eq!(status, b'E');
+        assert!(error.expect("error").contains("25P02"));
+        assert_eq!(query_status(&mut stream, "ROLLBACK").await.0, b'I');
     }
 
     #[tokio::test]
