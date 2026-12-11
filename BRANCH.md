@@ -16,6 +16,7 @@ and Sync-based error recovery.
   - `crates/opendb-node/src/pgwire.rs`
   - `BRANCH.md`
   - `crates/opendb-sql/src/parser.rs` (BR26-EX1, see Feedback Loop)
+  - `crates/opendb-sql/src/executor.rs`, `crates/opendb-node/src/database.rs` (BR26-EX2, see Feedback Loop)
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `Cargo.toml`
@@ -29,6 +30,7 @@ and Sync-based error recovery.
 
 ## Feedback Loop
 - BR26-EX1: `crates/opendb-sql/src/parser.rs` touched by two fixes needed for the ChatGPT review (corrupted strings): `strip_sql_comments` widened every byte to a char (UTF-8 corruption) and the literal parser did not decode a doubled quote. Impact: 2 small hunks, covered by pgwire round-trip tests. Rollback: revert the parser commit.
+- BR26-EX2: round 2 needs a catalog read for Describe (no execution): `SqlEngine::table_columns` (executor.rs) and `Database::/Session::table_columns` (database.rs), plus quote-aware keyword search in `parser.rs` (` WHERE `, trailing ` LIMIT/OFFSET/ORDER BY/HAVING/GROUP BY `) so bound text cannot split a clause. Impact: 2 read-only accessors (no behaviour change) and 5 parser call sites. Rollback: revert the commits tagged BR26-EX2.
   Note: the pgwire fixes cannot rely on typed AST parameters (the SQL layer is textual); substitution is instead lexer-aware and bounded.
 
 ## Plan / Todo (lot-based)
@@ -68,3 +70,27 @@ All items below are ticked once fixed with a regression test in `pgwire.rs` (mod
 ### P2
 - [x] Tests: nonconforming tests corrected (portal persistence), injection, memory-budget and malformed-frame fuzz tests added (`malformed_frames_never_kill_the_connection`). PostgreSQL differential tests: not covered (no PostgreSQL server in the toolchain; source-gap).
 - [x] Commit size: the review round is split into separate commits (parser, pgwire, docs); the pgwire change itself cannot be split further because the state machine is one coupled rewrite of a single file.
+
+## Review round 2 — ChatGPT (`.h2a/REVIEW-sql26-chatgpt-r2.md`)
+Each item is ticked once fixed with a regression test in `pgwire.rs` (module `tests`) or `parser.rs`.
+
+### P1 — protocol correctness
+- [x] Statement Describe returns the real RowDescription for SELECT; Execute never sends a RowDescription. Catalog read (BR26-EX2) for `SELECT */cols` and `RETURNING`; read-only one-row probe for joins/aggregates/expressions. Test: `statement_describe_returns_the_real_row_description_without_executing`, `described_portal_executes_without_a_second_row_description`.
+- [x] Describe never executes `INSERT/UPDATE/DELETE RETURNING` (portal or statement): Bind, Describe, Close, Sync leaves the table untouched. Test: `describe_never_executes_a_returning_write`.
+- [x] Materialized portals obey the aborted-transaction rule: Execute after error + Sync inside BEGIN returns 25P02, no rows. Test: `materialized_portal_cannot_leak_rows_from_an_aborted_transaction`.
+- [x] Parse validates syntax (placeholders replaced by stand-ins, two attempts) so invalid SQL fails at Parse. Test: `parse_rejects_invalid_sql_before_bind`.
+- [x] Result-format count is checked at Bind for row statements (catalog columns); statements without a result set ignore the codes (PostgreSQL `PortalSetResultFormat`; the review's claim for INSERT is not followed: no PostgreSQL server available, source-gap); execution-time check kept for probe-only shapes. Test: `result_format_count_is_checked_at_bind_for_row_statements`.
+- [x] Parameter type identity: declared bool/int/float text values must parse (22P02/22003), JSON/JSONB values carry an explicit `::json(b)` cast (binary and text), so `SELECT $1` keeps JSONB. Unspecified-OID text keeps the numeric/boolean heuristic (partial). Test: `parameter_type_identity_is_preserved`.
+- [x] Unsupported message tags enter discard-until-Sync (no premature ReadyForQuery). Test: `unsupported_message_tags_are_discarded_until_sync`.
+- [x] Repeated BEGIN: NoticeResponse 25001, transaction state unchanged. Test: `repeated_begin_is_a_warning_not_an_abort`.
+- [x] Close: closing a statement closes the portals bound from it (PostgreSQL protocol documentation, Close); the round-1 disagreement is withdrawn. Differential test against a real PostgreSQL: not covered (source-gap). Test: `closing_a_statement_closes_its_bound_portals`.
+
+### P1 — security and resource control
+- [x] Retention quota counts statement/portal names, parameter OID vectors, result-format vectors, described types; portals hold only text (parsed again at first Execute), so no AST is retained. Tests: `statement_and_portal_names_count_toward_the_quota`, `retained_bytes_cover_names_formats_and_oids`.
+- [ ] Peak allocation before the quota (partial / source-gap, left unticked): the engine returns a fully materialized result, so the quota is applied right after execution and the portal is dropped on overflow; bounding the peak needs a streaming executor in `opendb-sql` (out of scope).
+- [x] Substitution security: parser keyword search is quote-aware (` WHERE `, trailing ` LIMIT/OFFSET/ORDER BY/HAVING/GROUP BY `, non-ASCII safe), typed rendering for declared types. Test: `quoted_keywords_in_bound_text_never_change_the_parse`, parser tests. Remaining partial: the SQL layer stays textual (no typed AST parameters).
+
+### P2 — tests and repository rules
+- [x] Describe test asserted nonconforming behaviour: corrected (`describe_follows_the_protocol`).
+- [x] Malformed frames: Query (no terminator, invalid UTF-8, empty) answers ErrorResponse + ReadyForQuery, Sync/Flush with stray bytes, outer length mutations answered FATAL 08P01 then close, server stays up. Test: `malformed_query_sync_flush_and_outer_lengths_do_not_break_the_server`.
+- [ ] Commit size (partial): round 2 is split into parser (d55a40a), accessors (04418f3), pgwire (7fc3af3, ~1100 lines incl. tests: one coupled file, not splittable without non-compiling commits) and docs; the round-1 commit `0037388` stays as is (history is not rewritten, no owner exception requested).
