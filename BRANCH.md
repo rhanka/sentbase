@@ -74,3 +74,12 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check. (`make test` fails only in pre-existing `opendb-consensus` raft timeouts; see `.h2a/REPORT.md`.)
   - [x] Report in `.h2a/REPORT.md`; commits left for conductor review (no push).
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## Review round 1 (ChatGPT)
+
+- [x] Resolve series aliases and qualified references, and derive series result types before evaluation.
+- [x] Bind implicit target columns and validate source types and target lists before scanning.
+- [x] Check BIGINT assignment rounding and overflow, including wire SQLSTATE 22003.
+- [x] Bound source materialization during execution.
+- [x] Preserve RETURNING types and INSERT command tags for empty and nonempty results.
+- [x] Reproduce all eight P1 findings on `e183703` with regression tests.
