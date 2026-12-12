@@ -11,7 +11,7 @@
 //! Here we keep `Wal` as the underlying file primitive but funnel every
 //! caller through an `mpsc::channel` consumed by exactly one writer task.
 //! The writer task takes the next request, optionally waits for concurrent
-//! appends, then drains the queue (`try_recv` loop). All drained records become one
+//! appends, then drains a bounded snapshot of the queue. All drained records become one
 //! `append_many_with_len` call: one open, one write_all, one sync_data.
 //! On success the writer broadcasts the final WAL byte length to every
 //! requester's oneshot reply. On failure it broadcasts the error.
@@ -24,24 +24,19 @@
 //! N-1 following requesters pay only the channel hop. The fsync count
 //! drops from `N` per round to `1` per round.
 //!
-//! Semantic detail: all records in a coalesced batch share atomicity —
-//! they durably commit together or not at all. That matches PG's
-//! group-commit semantics. Cross-client atomicity (records A and B from
-//! different clients ending up in the same fsync) is not a correctness
-//! issue because each record was already independently validated by
-//! `root_range.validate_semantic_append` before reaching the WAL.
+//! Callers supply semantically validated records in queue order. The
+//! writer acknowledges them only once the whole round is durable.
 
 use crate::commit_stream::CommitRecord;
-use crate::wal::{Wal, record_coalesced_requests};
+use crate::wal::Wal;
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-/// Default queue depth. The writer can drain much more in a single round
-/// via `try_recv`; this is just the back-pressure point at which senders
-/// must wait. 1024 leaves plenty of headroom on the hot path.
 const DEFAULT_QUEUE_DEPTH: usize = 1024;
+// Cap coalescing in requests so an existing atomic batch stays intact.
+const MAX_BATCH_REQUESTS: usize = 64;
 const MAX_COMMIT_DELAY_MICROS: u64 = 1_000;
 
 /// Time to allow more appends to queue before draining the WAL writer.
@@ -66,6 +61,7 @@ impl FromStr for WalCommitDelay {
 #[derive(Clone, Debug)]
 pub struct WalWriter {
     sender: mpsc::Sender<WalAppendRequest>,
+    wal: Wal,
 }
 
 struct WalAppendRequest {
@@ -84,12 +80,12 @@ impl WalWriter {
     pub fn spawn_with_commit_delay(wal: Wal, commit_delay: WalCommitDelay) -> Self {
         let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
         tokio::spawn(writer_loop(
-            wal,
+            wal.clone(),
             receiver,
             commit_delay,
             wait_for_commit_delay,
         ));
-        Self { sender }
+        Self { sender, wal }
     }
 
     /// Append one record. Returns the new WAL byte length after the
@@ -101,22 +97,8 @@ impl WalWriter {
     /// Append a pre-batched set of records. All records in the slice
     /// will be packed into the same coalescing round and fsync.
     pub async fn append_many_with_len(&self, records: Vec<CommitRecord>) -> OpenDbResult<u64> {
-        if records.is_empty() {
-            // Empty submit: ask the writer for the current durable length
-            // via an empty request. The writer recognizes this as a probe
-            // and just returns the WAL's current byte length without an
-            // fsync.
-            let (reply_tx, reply_rx) = oneshot::channel();
-            self.sender
-                .send(WalAppendRequest {
-                    records: Vec::new(),
-                    reply: reply_tx,
-                })
-                .await
-                .map_err(|_| OpenDbError::Storage("wal writer task is closed".to_owned()))?;
-            return reply_rx
-                .await
-                .map_err(|_| OpenDbError::Storage("wal writer task dropped reply".to_owned()))?;
+        if let Some(error) = self.wal.failure() {
+            return Err(error.clone());
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.sender
@@ -125,10 +107,15 @@ impl WalWriter {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| OpenDbError::Storage("wal writer task is closed".to_owned()))?;
-        reply_rx
-            .await
-            .map_err(|_| OpenDbError::Storage("wal writer task dropped reply".to_owned()))?
+            .map_err(|_| self.closed_error())?;
+        reply_rx.await.map_err(|_| self.closed_error())?
+    }
+
+    fn closed_error(&self) -> OpenDbError {
+        self.wal
+            .failure()
+            .cloned()
+            .unwrap_or_else(|| OpenDbError::Storage("wal writer task is closed".to_owned()))
     }
 }
 
@@ -136,10 +123,17 @@ async fn wait_for_commit_delay(delay: Duration) {
     // Tokio timers round to milliseconds. Use the OS timer off the async executor
     // and count time spent waiting for a blocking thread against the deadline.
     let deadline = Instant::now() + delay;
-    let _ = tokio::task::spawn_blocking(move || {
+    let mut sleeper = tokio::task::spawn_blocking(move || {
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-    })
-    .await;
+    });
+    // Fall back to the async timer if the blocking pool cannot schedule the
+    // microsecond sleep by the deadline.
+    if tokio::time::timeout_at(deadline.into(), &mut sleeper)
+        .await
+        .is_err()
+    {
+        sleeper.abort();
+    }
 }
 
 async fn writer_loop(
@@ -149,77 +143,40 @@ async fn writer_loop(
     mut wait: impl AsyncFnMut(Duration),
 ) {
     while let Some(first) = rx.recv().await {
-        if !commit_delay.0.is_zero() && !first.records.is_empty() {
+        if wal.failure().is_none() && !commit_delay.0.is_zero() && !first.records.is_empty() {
             wait(commit_delay.0).await;
         }
         let mut batch: Vec<WalAppendRequest> = vec![first];
-        while let Ok(req) = rx.try_recv() {
-            batch.push(req);
-        }
-
-        // Split out the no-op probes (empty record vectors) before we do
-        // any I/O — they get answered with the current durable length
-        // and do not trigger an fsync.
-        let mut work: Vec<WalAppendRequest> = Vec::with_capacity(batch.len());
-        let mut probes: Vec<oneshot::Sender<OpenDbResult<u64>>> = Vec::new();
-        for req in batch {
-            if req.records.is_empty() {
-                probes.push(req.reply);
-            } else {
-                work.push(req);
+        for _ in 0..rx.len().min(MAX_BATCH_REQUESTS - 1) {
+            if let Ok(req) = rx.try_recv() {
+                batch.push(req);
             }
         }
 
-        if work.is_empty() {
-            // Only probes: answer each with the current durable length
-            // (a cheap fs::metadata syscall). One call serves all probes
-            // in this round.
-            let current = wal.byte_len().await;
-            for reply in probes {
-                let _ = reply.send(current.clone());
-            }
-            continue;
+        let mut combined = Vec::new();
+        let mut replies = Vec::with_capacity(batch.len());
+        let mut work_count: usize = 0;
+        for request in batch {
+            work_count += usize::from(!request.records.is_empty());
+            combined.extend(request.records);
+            replies.push(request.reply);
         }
 
-        // Concatenate all work records into one batch. Track the
-        // per-request payload length so we can compute a per-request
-        // final byte length if a caller ever cares (today every caller
-        // only needs the final post-fsync length, so we just broadcast
-        // it).
-        let mut combined: Vec<CommitRecord> = Vec::new();
-        let mut replies: Vec<oneshot::Sender<OpenDbResult<u64>>> = Vec::with_capacity(work.len());
-        for req in work {
-            combined.extend(req.records);
-            replies.push(req.reply);
+        let result = if combined.is_empty() {
+            let len = wal.byte_len().await;
+            wal.failure().map_or(len, |error| Err(error.clone()))
+        } else {
+            wal.append_group_with_len(&combined, work_count - 1).await
+        };
+        for reply in replies {
+            let _ = reply.send(result.clone());
         }
-
-        record_coalesced_requests(replies.len() - 1);
-        let result = wal.append_many_with_len(&combined).await;
-
-        // Probes from this round get answered with the post-fsync length
-        // (consistent with what they would have seen if they raced just
-        // after).
-        match result {
-            Ok(new_len) => {
-                for reply in replies {
-                    let _ = reply.send(Ok(new_len));
-                }
-                for reply in probes {
-                    let _ = reply.send(Ok(new_len));
-                }
+        if let Some(error) = wal.failure() {
+            rx.close();
+            while let Some(request) = rx.recv().await {
+                let _ = request.reply.send(Err(error.clone()));
             }
-            Err(error) => {
-                for reply in replies {
-                    let _ = reply.send(Err(error.clone()));
-                }
-                // Probes did not write anything; give them the durable
-                // length we can see (or the propagated error if even
-                // that read fails).
-                let current = wal.byte_len().await;
-                for reply in probes {
-                    let _ = reply.send(current.clone());
-                }
-            }
+            break;
         }
     }
 }
@@ -273,6 +230,7 @@ mod tests {
 
         let len = reply.await.expect("writer reply").expect("single append");
         assert!(len > 0);
+        assert_eq!(wal.sync_count(), 1);
         let records = wal.read_all().await.expect("read");
         assert_eq!(records, vec![r]);
     }
@@ -332,23 +290,189 @@ mod tests {
                 durable_len
             );
         }
-        let records = wal.read_all().await.expect("read all");
-        assert_eq!(records.len(), request_count as usize);
+        let expected = (1..=request_count)
+            .map(|i| insert_record(i, 99 + i, &i.to_string(), "Ada"))
+            .collect::<Vec<_>>();
+        assert_eq!(wal.read_all().await.expect("read all"), expected);
+        assert_eq!(wal.sync_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn writer_flushes_bounded_fifo_rounds_while_the_queue_has_work() {
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new(temp.path().join("commit.wal"));
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let records = (1..=MAX_BATCH_REQUESTS as u64 + 1)
+            .map(|i| insert_record(i, i, &i.to_string(), "Ada"))
+            .collect::<Vec<_>>();
+        let mut replies = records
+            .iter()
+            .cloned()
+            .map(|record| enqueue(&sender, record))
+            .collect::<Vec<_>>();
+        let waits = Cell::new(0);
+        let producer = async {
+            let first_len = (&mut replies[0])
+                .await
+                .expect("first reply")
+                .expect("first fsync");
+            assert_eq!(wal.sync_count(), 1);
+            assert!(matches!(
+                replies[MAX_BATCH_REQUESTS].try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let extra = insert_record(1000, 1000, "1000", "More");
+            let extra_reply = enqueue(&sender, extra.clone());
+            drop(sender);
+            for reply in replies.into_iter().skip(1).take(MAX_BATCH_REQUESTS - 1) {
+                assert_eq!(reply.await.expect("reply").expect("first round"), first_len);
+            }
+            assert!(
+                extra_reply
+                    .await
+                    .expect("extra reply")
+                    .expect("second round")
+                    > first_len
+            );
+            extra
+        };
+        let (_, extra) = tokio::join!(
+            writer_loop(
+                wal.clone(),
+                receiver,
+                "1000".parse().expect("maximum delay"),
+                async |delay| {
+                    assert_eq!(delay, Duration::from_micros(1_000));
+                    if waits.replace(waits.get() + 1) == 1 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+            ),
+            producer,
+        );
+        assert_eq!(waits.get(), 2);
+        assert_eq!(wal.sync_count(), 2);
+        assert_eq!(
+            wal.read_all().await.expect("FIFO records"),
+            records.into_iter().chain([extra]).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_fences_pending_and_future_appends_after_failed_fsync() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        let durable_len = wal.append_with_len(&first).await.expect("durable prefix");
+        wal.fail_next_sync();
+
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let writer = WalWriter {
+            sender,
+            wal: wal.clone(),
+        };
+        let replies = (2..=MAX_BATCH_REQUESTS as u64 + 2)
+            .map(|i| {
+                enqueue(
+                    &writer.sender,
+                    insert_record(i, 99 + i, &i.to_string(), "Grace"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let probe = enqueue_batch(&writer.sender, Vec::new());
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "1000".parse().expect("maximum delay"),
+            async |_| {},
+        )
+        .await;
+
+        let other_handle = Wal::new(&path);
+        let failure = other_handle.failure().expect("shared WAL fence");
+        assert!(failure.to_string().contains("injected WAL fsync failure"));
+        for reply in replies.into_iter().chain([probe]) {
+            assert_eq!(
+                reply
+                    .await
+                    .expect("failure reply")
+                    .expect_err("fenced")
+                    .to_string(),
+                failure.to_string()
+            );
+        }
+        let later = insert_record(1000, 1000, "1000", "Later");
+        assert!(writer.append_with_len(later.clone()).await.is_err());
+        assert!(writer.append_many_with_len(Vec::new()).await.is_err());
+        assert!(other_handle.append(&later).await.is_err());
+        assert_eq!(
+            wal.sync_count(),
+            2,
+            "one successful and one failed append sync"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&path)
+                .await
+                .expect("truncated WAL")
+                .len(),
+            durable_len
+        );
+        assert_eq!(
+            other_handle
+                .read_all_with_len()
+                .await
+                .expect("durable prefix"),
+            (vec![first], durable_len)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_reply_during_the_delay_does_not_withdraw_the_append() {
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new(temp.path().join("commit.wal"));
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let record = insert_record(1, 10, "1", "Ada");
+        let reply = enqueue(&sender, record.clone());
+        let (entered, waiting) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let mut delay_gate = Some((entered, gate));
+        let cancel = async {
+            waiting.await.expect("writer entered delay");
+            drop(reply);
+            drop(sender);
+            release.send(()).expect("end delay");
+        };
+        tokio::join!(
+            writer_loop(
+                wal.clone(),
+                receiver,
+                "1000".parse().expect("maximum delay"),
+                async |_| {
+                    let (entered, gate) = delay_gate.take().expect("one wait");
+                    entered.send(()).expect("signal wait");
+                    gate.await.expect("release");
+                },
+            ),
+            cancel,
+        );
+        assert_eq!(wal.read_all().await.expect("durable records"), vec![record]);
+        assert_eq!(wal.sync_count(), 1);
     }
 
     fn enqueue(
         sender: &mpsc::Sender<WalAppendRequest>,
         record: CommitRecord,
     ) -> oneshot::Receiver<OpenDbResult<u64>> {
+        enqueue_batch(sender, vec![record])
+    }
+
+    fn enqueue_batch(
+        sender: &mpsc::Sender<WalAppendRequest>,
+        records: Vec<CommitRecord>,
+    ) -> oneshot::Receiver<OpenDbResult<u64>> {
         let (reply, receiver) = oneshot::channel();
-        assert!(
-            sender
-                .try_send(WalAppendRequest {
-                    records: vec![record],
-                    reply
-                })
-                .is_ok()
-        );
+        assert!(sender.try_send(WalAppendRequest { records, reply }).is_ok());
         receiver
     }
 
