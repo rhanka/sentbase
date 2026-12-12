@@ -1430,6 +1430,16 @@ async fn describe_shape(
                         &column_types,
                         &rows,
                     ));
+                    // An explicit cast (or other jsonb-typed expression) fixes
+                    // the type statically: a NULL dummy value must not demote
+                    // it to text.
+                    if let Statement::SelectExpr { items } = statement {
+                        for (oid, item) in oids.iter_mut().zip(items) {
+                            if expr_is_jsonb_typed(&item.expr) {
+                                *oid = OID_JSONB;
+                            }
+                        }
+                    }
                     apply_param_oids(&mut oids, param_columns);
                     Ok(Some(Described {
                         columns: columns.into_iter().zip(oids).collect(),
@@ -5014,6 +5024,28 @@ mod tests {
         assert_eq!(row_description_names(&frames), vec!["payload".to_owned()]);
         assert_eq!(row_description_oids(&frames), vec![OID_JSONB]);
         // Binary jsonb: version byte 1 followed by the JSON text.
+        let mut expected = vec![1u8];
+        expected.extend_from_slice(br#"{"k":1}"#);
+        assert_eq!(rows_of(&frames), vec![vec![Some(expected)]]);
+    }
+
+    #[tokio::test]
+    async fn explicit_jsonb_cast_on_a_text_parameter_is_described_and_sent_as_jsonb() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("c", "SELECT $1::jsonb AS payload", &[OID_TEXT]),
+                describe_msg(b'S', "c"),
+                bind_msg("p", "c", &[0], &[some(br#"{"k":1}"#)], &[1]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(row_description_names(&frames), vec!["payload".to_owned()]);
+        assert_eq!(row_description_oids(&frames), vec![OID_JSONB]);
         let mut expected = vec![1u8];
         expected.extend_from_slice(br#"{"k":1}"#);
         assert_eq!(rows_of(&frames), vec![vec![Some(expected)]]);

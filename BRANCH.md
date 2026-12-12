@@ -133,3 +133,7 @@ Scope decision: no planner or streaming executor on this branch; residual limits
 - [x] Describe fallback keeps aliases and derives result types from the AST without evaluation (`static_expr_oid`: jsonb-typed expressions JSONB, now/current_timestamp timestamp, literals by value, else TEXT); binary Execute matches. Test: `describe_fallback_keeps_aliases_and_function_result_types` asserts exact name, OID and binary bytes.
 - [ ] P2 commit size and PostgreSQL differential testing: out of scope (unchanged; source-gap).
 - Scope note: `expr_is_jsonb_typed` in `executor.rs` made `pub` (BR26-EX3 covers executor.rs).
+
+## Review round 6 (ChatGPT) (`.h2a/REVIEW-sql26-chatgpt-r6.md`)
+- [x] P1 successful dummy evaluation lost JSONB typing: `describe_shape` now overrides the evaluated OID with JSONB for any jsonb-typed expression (`expr_is_jsonb_typed`, e.g. `$1::jsonb`) before parameter OIDs apply, so a NULL dummy no longer demotes it to text. Test: `explicit_jsonb_cast_on_a_text_parameter_is_described_and_sent_as_jsonb` (alias, OID 3802, binary version byte).
+- [ ] P2 commit size and PostgreSQL differential testing: out of scope (unchanged; source-gap).
