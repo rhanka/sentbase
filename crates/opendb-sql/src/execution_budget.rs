@@ -97,6 +97,13 @@ impl ExecutionMemory {
         Ok(())
     }
 
+    pub(crate) fn value(&mut self, value: &Value) -> OpenDbResult<()> {
+        if self.budget.is_some() {
+            self.grow(heap_size(value))?;
+        }
+        Ok(())
+    }
+
     fn projection(&mut self, allocation: ProjectionAllocation<'_>) -> OpenDbResult<()> {
         match allocation {
             ProjectionAllocation::TableIndex(tables) => {
@@ -132,6 +139,15 @@ impl ExecutionMemory {
                             .saturating_add(112)
                             .saturating_add(heap_size(&column.value)),
                     )?;
+                }
+            }
+            ProjectionAllocation::ForeignKeyDependent {
+                metadata_bytes,
+                values,
+            } => {
+                self.grow(metadata_bytes)?;
+                for value in values {
+                    self.value(value)?;
                 }
             }
         }
