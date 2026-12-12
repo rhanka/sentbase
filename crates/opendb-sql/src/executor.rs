@@ -7,8 +7,8 @@ use opendb_storage::commit_stream::{
 };
 use opendb_storage::jsonb::Jsonb;
 use opendb_storage::row_projection::{
-    ConflictArbiter, ReserveUpdateKeys, RowProjection, Table, WriteKey, compare_jsonb, jsonb_key,
-    values_equal,
+    ConflictArbiter, ReserveUpdateKeys, RowProjection, Table, WriteKey, compare_jsonb,
+    fk_reference_matches, has_unique_conflict, jsonb_key, values_equal,
 };
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
@@ -922,9 +922,9 @@ impl SqlEngine {
         let copies = if needs_row_map { 3 } else { 2 };
         let mut materialized_bytes: usize = 0;
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // Materialized rows accepted so far, for the per-row secondary
-        // UNIQUE/FK checks below (schema order is not needed; name lookup).
-        let mut seen_rows: Vec<std::collections::BTreeMap<String, Value>> = Vec::new();
+        // Materialized rows accepted so far, by row key, for the per-row
+        // secondary UNIQUE/FK checks below.
+        let mut seen_rows: CopyRows = CopyRows::new();
         for record in &records {
             let line = record.line;
             let row_context = copy_context(table, line);
@@ -990,7 +990,7 @@ impl SqlEngine {
                     &row_map,
                     &row_context,
                 )?;
-                seen_rows.push(row_map);
+                seen_rows.insert(row_key.clone(), row_map);
             }
             lines.push(line);
             if route.is_none() {
@@ -1072,7 +1072,7 @@ impl SqlEngine {
                 format!("COPY target table {table} was replaced while the copy was in progress"),
             ));
         }
-        let mut seen_rows: Vec<std::collections::BTreeMap<String, Value>> = Vec::new();
+        let mut seen_rows: CopyRows = CopyRows::new();
         for (position, mutation) in record.mutations.iter().enumerate() {
             let Mutation::InsertRow {
                 table: target,
@@ -1106,7 +1106,7 @@ impl SqlEngine {
                 &row_map,
                 &row_context,
             )?;
-            seen_rows.push(row_map);
+            seen_rows.insert(key.clone(), row_map);
         }
         Ok(())
     }
@@ -3239,13 +3239,17 @@ fn constraint_key_text(columns: &[String], values: &[&Value]) -> (String, String
     )
 }
 
-/// Secondary UNIQUE check for one COPY row, mirroring the projection's
-/// semantics (an all-NULL candidate never conflicts) but reporting
-/// PostgreSQL `23505` with the COPY line context. Stored rows and rows
-/// earlier in the same payload both count.
+/// Rows one COPY has accepted so far, by row key, for the per-row secondary
+/// constraint checks (name lookup, so schema order is irrelevant).
+type CopyRows = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>;
+
+/// Secondary UNIQUE check for one COPY row, through the predicate the INSERT
+/// path applies (`has_unique_conflict`: a candidate carrying any NULL never
+/// conflicts) but reported as PostgreSQL `23505` with the COPY line context.
+/// Stored rows and rows earlier in the same payload both count.
 fn check_copy_unique(
     table_state: &opendb_storage::row_projection::Table,
-    seen_rows: &[std::collections::BTreeMap<String, Value>],
+    seen_rows: &CopyRows,
     row: &std::collections::BTreeMap<String, Value>,
     row_context: &str,
 ) -> OpenDbResult<()> {
@@ -3258,41 +3262,36 @@ fn check_copy_unique(
             .iter()
             .map(|column| row.get(column).unwrap_or(&Value::Null))
             .collect();
-        if candidate.iter().all(|value| matches!(value, Value::Null)) {
+        if !has_unique_conflict(&table_state.rows, None, columns, &candidate, values_equal)
+            && !has_unique_conflict(seen_rows, None, columns, &candidate, values_equal)
+        {
             continue;
         }
-        let conflicts = |existing: &std::collections::BTreeMap<String, Value>| {
-            columns
-                .iter()
-                .map(|column| existing.get(column).unwrap_or(&Value::Null))
-                .eq(candidate.iter().copied())
-        };
-        if table_state.rows.values().any(&conflicts) || seen_rows.iter().any(&conflicts) {
-            let (names, values) = constraint_key_text(columns, &candidate);
-            return Err(copy_error(
-                "23505",
-                format!(
-                    "duplicate key value violates unique constraint \"{}\"\n\
-                     DETAIL:  Key ({names})=({values}) already exists.\n\
-                     CONTEXT:  {row_context}",
-                    constraint.name
-                ),
-            ));
-        }
+        let (names, values) = constraint_key_text(columns, &candidate);
+        return Err(copy_error(
+            "23505",
+            format!(
+                "duplicate key value violates unique constraint \"{}\"\n\
+                 DETAIL:  Key ({names})=({values}) already exists.\n\
+                 CONTEXT:  {row_context}",
+                constraint.name
+            ),
+        ));
     }
     Ok(())
 }
 
-/// Foreign-key check for one COPY row, mirroring the projection's semantics
-/// (any NULL child value skips the check) but reporting PostgreSQL `23503`
-/// with the COPY line context. A self-referencing parent sees stored rows
-/// plus rows earlier in the same payload.
+/// Foreign-key check for one COPY row through the predicate and equality the
+/// INSERT path applies (`fk_reference_matches`): any NULL child value skips the
+/// check, the row being written satisfies a self-reference, and JSONB key
+/// columns compare semantically. Reports PostgreSQL `23503` with the COPY line
+/// context; stored rows and rows earlier in the same payload both count.
 #[allow(clippy::too_many_arguments)]
 fn check_copy_foreign_keys(
     projection: &RowProjection,
     table: &str,
     table_state: &opendb_storage::row_projection::Table,
-    seen_rows: &[std::collections::BTreeMap<String, Value>],
+    seen_rows: &CopyRows,
     row: &std::collections::BTreeMap<String, Value>,
     row_context: &str,
 ) -> OpenDbResult<()> {
@@ -3315,13 +3314,12 @@ fn check_copy_foreign_keys(
             continue;
         }
         let matches_parent = |parent: &std::collections::BTreeMap<String, Value>| {
-            references_columns
-                .iter()
-                .enumerate()
-                .all(|(index, column)| parent.get(column).unwrap_or(&Value::Null) == child[index])
+            fk_reference_matches(references_columns, &child, parent, values_equal)
         };
         let exists = if references_table == table {
-            table_state.rows.values().any(&matches_parent) || seen_rows.iter().any(&matches_parent)
+            matches_parent(row)
+                || table_state.rows.values().any(&matches_parent)
+                || seen_rows.values().any(&matches_parent)
         } else {
             projection
                 .table(references_table)
@@ -6788,6 +6786,68 @@ mod tests {
             select_rows(&mut engine, "SELECT * FROM orders").len(),
             1,
             "only the valid order survives"
+        );
+    }
+
+    /// Merge review P1: a composite UNIQUE candidate carrying any NULL never
+    /// conflicts, exactly as on the INSERT path, so a payload may repeat it.
+    #[test]
+    fn copy_lets_a_composite_unique_candidate_holding_a_null_repeat() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE slots (id INT PRIMARY KEY, a INT, b INT)").expect("parse"))
+            .expect("create");
+        engine
+            .execute(
+                parse("ALTER TABLE slots ADD CONSTRAINT slots_pair_unique UNIQUE (a,b)")
+                    .expect("parse"),
+            )
+            .expect("add unique");
+
+        copy_into(&mut engine, "COPY slots FROM STDIN", "1\t1\t\\N\n2\t1\t\\N\n")
+            .expect("a candidate holding a NULL never conflicts");
+        engine
+            .execute(parse("INSERT INTO slots VALUES (3, 1, NULL)").expect("parse"))
+            .expect("the INSERT path accepts the same candidate");
+
+        let duplicate = copy_into(&mut engine, "COPY slots FROM STDIN", "4\t5\t6\n5\t5\t6\n")
+            .expect_err("a fully populated pair still conflicts");
+        let text = duplicate.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY slots, line 2"), "{text}");
+        assert_eq!(select_rows(&mut engine, "SELECT * FROM slots").len(), 3);
+    }
+
+    /// Merge review P1: the foreign-key check includes the row being written
+    /// and main's semantic equality, so the composite self-reference an INSERT
+    /// accepts is accepted by COPY, while a missing parent is still 23503.
+    #[test]
+    fn copy_accepts_the_composite_self_reference_insert_accepts() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, parent_a INT, parent_b INT, PRIMARY KEY (a,b))",
+            "ALTER TABLE pairs ADD CONSTRAINT pairs_self_fk FOREIGN KEY (parent_a,parent_b) REFERENCES pairs (a,b)",
+        ] {
+            engine.execute(parse(sql).expect("parse")).expect(sql);
+        }
+
+        engine
+            .execute(parse("INSERT INTO pairs VALUES (1, 1, 1, 1)").expect("parse"))
+            .expect("INSERT accepts a row that is its own parent");
+        copy_into(&mut engine, "COPY pairs FROM STDIN", "2\t2\t2\t2\n")
+            .expect("COPY accepts the self-reference too");
+
+        let missing = copy_into(&mut engine, "COPY pairs FROM STDIN", "3\t3\t4\t4\n")
+            .expect_err("no parent row");
+        let text = missing.to_string();
+        assert!(text.contains("23503"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY pairs, line 1"), "{text}");
+        assert_eq!(
+            select_rows(&mut engine, "SELECT a, b FROM pairs ORDER BY a"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Int64(2)],
+            ]
         );
     }
 
