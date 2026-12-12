@@ -3008,6 +3008,93 @@ mod session_txn {
         }
     }
 
+    #[tokio::test]
+    async fn commit_refuses_copy_after_renaming_a_concurrently_replaced_table() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut copier = open_session(&shared).await;
+        let mut ddl = open_session(&shared).await;
+        let create = "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)";
+        copier.execute(statement(create)).await.expect("create");
+
+        copier.execute(statement("BEGIN")).await.expect("begin");
+        copier
+            .execute(statement("ALTER TABLE accounts RENAME TO renamed_accounts"))
+            .await
+            .expect("rename buffered");
+        copy_in(&mut copier, "COPY renamed_accounts FROM STDIN", "1\tAda\n")
+            .await
+            .expect("copy buffered");
+
+        ddl.execute(statement("BEGIN")).await.expect("begin");
+        ddl.execute(statement("DROP TABLE accounts"))
+            .await
+            .expect("drop original");
+        ddl.execute(statement(create))
+            .await
+            .expect("create replacement");
+        ddl.execute(statement("COMMIT"))
+            .await
+            .expect("commit replacement");
+
+        let error = copier
+            .execute(statement("COMMIT"))
+            .await
+            .expect_err("renamed target was replaced");
+        assert!(error.to_string().contains("55000"), "{error}");
+
+        let mut observer = open_session(&shared).await;
+        let replacement = observer
+            .execute(statement("SELECT * FROM accounts"))
+            .await
+            .expect("read replacement");
+        assert!(rows_of(replacement).is_empty());
+        let error = observer
+            .execute(statement("SELECT * FROM renamed_accounts"))
+            .await
+            .expect_err("rename must roll back with COPY");
+        assert!(error.to_string().contains("renamed_accounts"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn commit_accepts_copy_after_renaming_a_table_created_in_the_same_transaction() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut copier = open_session(&shared).await;
+        let mut ddl = open_session(&shared).await;
+
+        copier.execute(statement("BEGIN")).await.expect("begin");
+        copier
+            .execute(statement("CREATE TABLE accounts (id INT PRIMARY KEY)"))
+            .await
+            .expect("create buffered");
+        copier
+            .execute(statement("ALTER TABLE accounts RENAME TO renamed_accounts"))
+            .await
+            .expect("rename buffered");
+        copy_in(&mut copier, "COPY renamed_accounts FROM STDIN", "1\n")
+            .await
+            .expect("copy buffered");
+
+        // This takes the identity the session allocated locally for accounts.
+        ddl.execute(statement("CREATE TABLE other (id INT PRIMARY KEY)"))
+            .await
+            .expect("create unrelated table");
+
+        assert_eq!(
+            copier.execute(statement("COMMIT")).await.expect("commit"),
+            command("COMMIT")
+        );
+        let mut observer = open_session(&shared).await;
+        let result = observer
+            .execute(statement("SELECT * FROM renamed_accounts"))
+            .await
+            .expect("read committed copy");
+        assert_eq!(rows_of(result), vec![vec![Value::Int64(1)]]);
+    }
+
     /// Review round 3 P1: two COPY operations into the same key both pass
     /// their local checks; the loser reports 23505 with its COPY line.
     #[tokio::test]

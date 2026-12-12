@@ -905,25 +905,12 @@ impl SqlEngine {
         batch: &[CommitRecord],
         guards: &[(usize, CopyCommitGuard)],
     ) -> OpenDbResult<()> {
-        let mut created_in_batch: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        // Only CREATE advances the counter. A table with a newer identity
+        // was created by this batch, even if it has since been renamed.
+        let last_durable_table_id = self.next_table_id;
         for (index, record) in batch.iter().enumerate() {
             if let Some((_, guard)) = guards.iter().find(|(at, _)| *at == index) {
-                self.validate_copy_guard(guard, record, &created_in_batch)?;
-            }
-            for mutation in &record.mutations {
-                match mutation {
-                    Mutation::CreateTable { table, .. } => {
-                        created_in_batch.insert(table.clone());
-                    }
-                    Mutation::AlterTable {
-                        op: AlterTableOp::RenameTable { to },
-                        ..
-                    } => {
-                        created_in_batch.insert(to.clone());
-                    }
-                    _ => {}
-                }
+                self.validate_copy_guard(guard, record, last_durable_table_id)?;
             }
             if self.apply_committed(record.clone()).is_err() {
                 return Ok(());
@@ -936,7 +923,7 @@ impl SqlEngine {
         &self,
         guard: &CopyCommitGuard,
         record: &CommitRecord,
-        created_in_batch: &std::collections::HashSet<String>,
+        last_durable_table_id: u64,
     ) -> OpenDbResult<()> {
         let table = guard.table.as_str();
         let Some(table_state) = self.projection.table(table) else {
@@ -945,7 +932,8 @@ impl SqlEngine {
                 format!("COPY target table {table} no longer exists"),
             ));
         };
-        if !created_in_batch.contains(table) && self.table_generation(table) != guard.table_id {
+        let table_id = self.table_generation(table);
+        if table_id <= last_durable_table_id && table_id != guard.table_id {
             return Err(copy_error(
                 "55000",
                 format!("COPY target table {table} was replaced while the copy was in progress"),
