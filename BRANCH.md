@@ -103,3 +103,13 @@ Every item below has a regression test; PostgreSQL behaviour is matched where th
 - [x] **P2 — Parser**: delimiter and NULL-marker compatibility checks completed.
 - [x] **Round-2 gates**: `make lint`, `make check-no-python` and `make scope-check` pass; `make test-sql` (177 tests) and `make test-node` (95 tests) pass on the final head. Full-workspace `make test` is red only in 7 pre-existing `opendb-consensus` raft tests, identical on base `b38fc2e` under the same command (the branch touches no consensus file; the Makefile docker wrapper does not forward `RUST_TEST_THREADS`, so the run used 32 test threads). See `.h2a/FIX-CHATGPT-R2-REPORT.md`.
 - [ ] Re-review by ChatGPT after these commits.
+
+## Review round 3 — ChatGPT (`.h2a/REVIEW-sql22-chatgpt-r3.md`, verdict CHANGES)
+Every P1 has a regression test.
+- [x] **P1 — Target identity**: table identity is drawn from one engine-wide counter that never rewinds and moves with RENAME, so rename-away then recreate cannot reuse an identity (`table_identity_survives_rename_then_recreate`, replay-stable).
+- [x] **P1 — Identity at commit**: each COPY record carries a `CopyCommitGuard`; `append_guarded` replays the canonical stream under the write sequencer and refuses a replaced or dropped target with `55000`, inside explicit transactions too (`commit_refuses_a_copy_whose_target_was_replaced_concurrently`).
+- [x] **P1 — Memory budget**: every row is charged before allocation (typed fields, defaults of omitted columns, column names, row/value overhead, times the retained copies) against the configured `OPENDB_COPY_MAX_BYTES`, failing `54000` with COPY context (`copy_charges_omitted_column_defaults_against_the_byte_budget`).
+- [x] **P1 — Concurrent UNIQUE**: the commit-time check re-validates key, UNIQUE and FK against the durable stream; the loser gets `23505`/`23503` with its COPY line (`concurrent_copy_loser_reports_a_unique_violation_with_copy_context`, `commit_validation_reports_conflicts_with_copy_context`).
+- [x] **Residual limits (P2, inherited engine behaviour, unchanged here)**: partially NULL composite UNIQUE keys are treated differently from PostgreSQL; forward/self-referencing FKs differ from PostgreSQL; secondary UNIQUE validation scans quadratically over imported rows.
+- [x] Note: the materialized charge is stricter than the decoded charge (names and overhead), so one existing test budget was raised to 286.
+- [ ] Re-review by ChatGPT after these commits.
