@@ -96,6 +96,14 @@ build: toolchain ## Build the full Rust workspace
 build-release: toolchain ## Build the Rust workspace in release mode
 	$(TOOLCHAIN_RUN) $(CARGO) build --workspace --release --locked
 
+.PHONY: build-test-forward
+build-test-forward: toolchain ## Build with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
+	$(TOOLCHAIN_RUN) $(CARGO) build --workspace --locked --features test-forward-auth
+
+.PHONY: test-test-forward
+test-test-forward: toolchain ## Run workspace tests with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
+	$(TOOLCHAIN_RUN) $(CARGO) test --workspace --locked --features test-forward-auth
+
 .PHONY: test
 test: toolchain ## Run the full cargo test workspace
 	$(TOOLCHAIN_RUN) $(CARGO) test --workspace --locked

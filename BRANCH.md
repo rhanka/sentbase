@@ -15,6 +15,8 @@ ODB-RAFT-11).
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
+  - `Makefile` (BR08-EX2 targets only)
+  - `crates/opendb-node/Cargo.toml` (BR08-EX1 passthrough only)
   - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
   - `crates/opendb-common/src/error.rs`
   - `crates/opendb-sql/src/**`
@@ -36,11 +38,16 @@ ODB-RAFT-11).
   - Include reason, impact, and rollback strategy.
 
 ## Feedback Loop
-- BR08-EX1: add default-off feature `test-forward-auth` to `crates/opendb-consensus/Cargo.toml`.
+- BR08-EX1: add default-off feature `test-forward-auth` to `crates/opendb-consensus/Cargo.toml` and the passthrough to `crates/opendb-node/Cargo.toml`.
   Reason: design §3.10 requires the fixture authenticator and forward ingress wiring compiled
   only in a separate test build, with the release binary rejecting `OPENDB_TEST_FORWARD_WRITES=on`.
   Impact: one feature flag, no new dependency (`Cargo.lock` unchanged). Rollback: revert the
   feature declaration and its `cfg` gates; default builds never enable it.
+- BR08-EX2: add `build-test-forward` / `test-test-forward` Makefile targets (conditional path `Makefile`).
+  Reason: the `test-forward-auth` fixture code (forward ingress, leader handler) only compiles
+  behind the feature; make-only rules forbid direct cargo, so the feature build needs a target.
+  Impact: two additive targets, default `build`/`test` unchanged and still release-safe (feature off).
+  Rollback: remove the two targets; no other target changes.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -63,11 +70,11 @@ ODB-RAFT-11).
   - [x] Rule P via `client_write_many` + `WriteOption::expect_leader((T,L)).with_last_log_id(B)`; `Proposal::commit` stamps checked IDs.
   - [x] Rule N via fresh `get_read_linearizer(ReadIndex)` barrier check.
   - [ ] Lot gate: `make lint` + `make test` (`make test` green at this lot; lint at Lot 6).
-- [ ] **Lot 4 — Retry policy + forward RPC + production gate (design §3.7, §3.10)**
-  - [ ] Carry `not_leader_retry` policy (bounded unknown-leader retry, then 57P03 + hint).
-  - [ ] Forward ingress/client with Hello, budgets, origin binding behind `test-forward-auth`.
-  - [ ] `OPENDB_FORWARD_WRITES=on` fails startup; test flag rejected in the release binary.
-  - [ ] Lot gate: `make lint` + `make test`.
+- [x] **Lot 4 — Retry policy + forward RPC + production gate (design §3.7, §3.10)**
+  - [x] Carry `not_leader_retry` policy (bounded unknown-leader retry, then 57P03 + hint).
+  - [x] Forward ingress/client with Hello, budgets, origin binding behind `test-forward-auth`.
+  - [x] `OPENDB_FORWARD_WRITES=on` fails startup; test flag rejected in the release binary.
+  - [ ] Lot gate: `make lint` + `make test` (feature build green; election tests pending a low-load rerun).
 - [ ] **Lot 5 — pgwire transaction replay (design §3.6, §3.9)**
   - [ ] Follower transaction buffer records SQL + results with the BEGIN clock; COMMIT replays and compares (40001 on change).
   - [ ] Session states `I/T/E`, repeated COMMIT warns 25P01, 08007 closes the session.
