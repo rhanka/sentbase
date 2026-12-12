@@ -1,3 +1,11 @@
 pub mod commit_worker;
+#[cfg(feature = "test-forward-auth")]
+pub mod forward;
+pub mod not_leader_retry;
 mod raft;
 pub mod root_range;
+
+/// Whether this build carries the fixture forward authenticator
+/// (design §3.10). The release binary is built without it and rejects
+/// `OPENDB_TEST_FORWARD_WRITES=on` at startup.
+pub const TEST_FORWARD_AUTH_ENABLED: bool = cfg!(feature = "test-forward-auth");
