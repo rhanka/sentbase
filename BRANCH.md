@@ -58,11 +58,11 @@ ODB-RAFT-11).
   - [x] `base_records` on new commands; checked ID allocation (`Proposal::commit`).
   - [x] Startup R1–R3: validate within `W`, truncate suffix to `W`, reject purge/snapshot/gaps.
   - [ ] Lot gate: `make lint` + `make test` (storage/sql pass; consensus election tests time out under host load >30, rerun at Lot 6).
-- [ ] **Lot 3 — Leader lane fences Rule P / Rule N (design §3.1–§3.2, §3.8)**
-  - [ ] `leader_execute` lane: reserve by `S`, sample `(E,A,W)` under the store mutex, release before waiting.
-  - [ ] Rule P via `client_write_many` + `WriteOption::expect_leader((T,L)).with_last_log_id(B)`.
-  - [ ] Rule N via fresh `get_read_linearizer(ReadIndex)` barrier check.
-  - [ ] Lot gate: `make lint` + `make test`.
+- [x] **Lot 3 — Leader lane fences Rule P / Rule N (design §3.1–§3.2, §3.8)**
+  - [x] `begin_proposal` lane: reserve by `S`, sample `(E,A,W)` under the store mutex, pin the snapshot, release before execution.
+  - [x] Rule P via `client_write_many` + `WriteOption::expect_leader((T,L)).with_last_log_id(B)`; `Proposal::commit` stamps checked IDs.
+  - [x] Rule N via fresh `get_read_linearizer(ReadIndex)` barrier check.
+  - [ ] Lot gate: `make lint` + `make test` (`make test` green at this lot; lint at Lot 6).
 - [ ] **Lot 4 — Retry policy + forward RPC + production gate (design §3.7, §3.10)**
   - [ ] Carry `not_leader_retry` policy (bounded unknown-leader retry, then 57P03 + hint).
   - [ ] Forward ingress/client with Hello, budgets, origin binding behind `test-forward-auth`.
