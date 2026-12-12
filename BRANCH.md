@@ -123,3 +123,10 @@ ODB-RAFT-11).
 - [x] Charge foreign-key cascade work as each dependent is collected.
 - [x] Reject legacy Raft WAL payloads above 256 KiB before reading them during retained-prefix verification.
 - [x] Reproduce all three P1 regressions on the baseline and pass the build dossier gates with the fixes.
+
+## Review round 5 (ChatGPT)
+
+- [x] Replace the 256 KiB v1 WAL limit with bounded verification against the retained encoding, including 300 KiB payloads.
+- [x] Reserve each `ON DELETE SET DEFAULT` value before cloning and retain the reservation with the projection.
+- [x] Reserve the encoded group key before allocation in both aggregation paths.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R5-REPORT.md`.
