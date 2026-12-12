@@ -1943,7 +1943,7 @@ fn filter_default_columns(
         }
         // Deferred: runtime errors (odd jsonb_build_object count, invalid
         // JSON input) surface in the executor after table resolution.
-        let (value, expr) = parse_value_deferred(raw, false)?;
+        let (value, expr) = parse_value_deferred(raw, ExprColumns::Disabled)?;
         filtered_values.push(value);
         filtered_exprs.push(expr);
         if let (Some(src), Some(dst)) = (columns, filtered_columns.as_mut())
@@ -2132,7 +2132,7 @@ const MAX_EXPR_DEPTH: usize = 100;
 /// `parse_value_deferred` instead so evaluation happens in the executor
 /// after relation resolution.
 fn parse_value(value: &str) -> OpenDbResult<Value> {
-    let (parsed, expr) = parse_value_deferred(value, false)?;
+    let (parsed, expr) = parse_value_deferred(value, ExprColumns::Disabled)?;
     match expr {
         Some(expr) => crate::executor::eval_select_expr(&expr),
         None => Ok(parsed),
@@ -2144,9 +2144,9 @@ fn parse_value(value: &str) -> OpenDbResult<Value> {
 /// `Value` is a `Null` placeholder in the deferred case.
 fn parse_value_deferred(
     value: &str,
-    allow_columns: bool,
+    columns: ExprColumns,
 ) -> OpenDbResult<(Value, Option<SelectExpr>)> {
-    match parse_select_expr_depth(value, 0, allow_columns)? {
+    match parse_select_expr_depth(value, 0, columns)? {
         SelectExpr::Literal(literal) => Ok((literal, None)),
         expr => Ok((Value::Null, Some(expr))),
     }
@@ -2382,7 +2382,7 @@ fn parse_select_from_series(projection_text: &str, after_from: &str) -> OpenDbRe
                     token.trim()
                 )));
             }
-            items.push(parse_select_expr_item_mode(token, true)?);
+            items.push(parse_select_expr_item_mode(token, ExprColumns::Qualified)?);
         }
         if items.is_empty() {
             return Err(OpenDbError::Sql(
@@ -2392,11 +2392,11 @@ fn parse_select_from_series(projection_text: &str, after_from: &str) -> OpenDbRe
         items
     };
     let predicate = match where_text.as_deref() {
-        Some(text) => parse_predicate_conjunction(text)?,
+        Some(text) => parse_predicate_conjunction_mode(text, ExprColumns::Qualified)?,
         None => Vec::new(),
     };
     let order_by = match order_by_text.as_deref() {
-        Some(text) => Some(parse_order_by(text)?),
+        Some(text) => Some(parse_order_by_mode(text, qualified_column_name)?),
         None => None,
     };
     Ok(Statement::SelectSeries {
@@ -2410,12 +2410,17 @@ fn parse_select_from_series(projection_text: &str, after_from: &str) -> OpenDbRe
 }
 
 /// ODB-SQL-23: parse the optional `[[AS] alias [(column)]]` tail after a
-/// `generate_series(...)` call. Returns `(qualifier, column)` where
-/// `column` defaults to `generate_series`.
+/// `generate_series(...)` call. Returns `(qualifier, column)`: an alias
+/// without a column list names the output column (PostgreSQL defaults the
+/// single column to the table alias), and no alias at all leaves
+/// `generate_series`.
 fn parse_series_alias(tail: &str) -> OpenDbResult<(Option<String>, String)> {
     let mut rest = tail.trim();
     if rest.is_empty() {
-        return Ok((None, "generate_series".to_owned()));
+        return Ok((
+            Some("generate_series".to_owned()),
+            "generate_series".to_owned(),
+        ));
     }
     let upper = rest.to_ascii_uppercase();
     if upper.starts_with("AS")
@@ -2438,7 +2443,7 @@ fn parse_series_alias(tail: &str) -> OpenDbResult<(Option<String>, String)> {
     let qualifier = unquote_identifier(alias_token);
     let remainder = rest[token_end..].trim();
     if remainder.is_empty() {
-        return Ok((Some(qualifier), "generate_series".to_owned()));
+        return Ok((Some(qualifier.clone()), qualifier));
     }
     if !remainder.starts_with('(') {
         return Err(OpenDbError::Sql(format!(
@@ -2770,11 +2775,27 @@ fn parse_aggregate_or_column(raw: &str) -> OpenDbResult<AggregateOrColumn> {
     Ok(AggregateOrColumn::Column(qualified_column_name(trimmed)))
 }
 
-fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
-    parse_select_expr_item_mode(raw, false)
+#[derive(Clone, Copy)]
+enum ExprColumns {
+    Disabled,
+    Unqualified,
+    Qualified,
 }
 
-fn parse_select_expr_item_mode(raw: &str, allow_columns: bool) -> OpenDbResult<SelectExprItem> {
+impl ExprColumns {
+    fn name(self, raw: &str) -> String {
+        match self {
+            Self::Qualified => qualified_column_name(raw),
+            _ => unqualified_column_name(raw),
+        }
+    }
+}
+
+fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
+    parse_select_expr_item_mode(raw, ExprColumns::Disabled)
+}
+
+fn parse_select_expr_item_mode(raw: &str, columns: ExprColumns) -> OpenDbResult<SelectExprItem> {
     let trimmed = raw.trim();
     // Optional `<expr> AS <alias>` or `<expr> <alias>` (Sprint 12.1 only
     // supports the AS form for clarity).
@@ -2788,20 +2809,19 @@ fn parse_select_expr_item_mode(raw: &str, allow_columns: bool) -> OpenDbResult<S
     } else {
         (trimmed, None)
     };
-    let expr = parse_select_expr_depth(expr_text, 0, allow_columns)?;
+    let expr = parse_select_expr_depth(expr_text, 0, columns)?;
     Ok(SelectExprItem { expr, alias })
 }
 
 /// Depth-bounded expression parser shared by SELECT items, literal
 /// positions, and WHERE predicate expressions. `depth` counts paren,
 /// cast, and call nesting (client-controlled recursion) and is capped at
-/// `MAX_EXPR_DEPTH` with a SQLSTATE 54001 error. `allow_columns` permits
-/// bare column references (WHERE predicates only; SELECT items have no
-/// row to resolve them against).
+/// `MAX_EXPR_DEPTH` with a SQLSTATE 54001 error. `columns` controls whether column
+/// references are allowed and whether qualifiers are retained.
 fn parse_select_expr_depth(
     raw: &str,
     depth: usize,
-    allow_columns: bool,
+    columns: ExprColumns,
 ) -> OpenDbResult<SelectExpr> {
     if depth > MAX_EXPR_DEPTH {
         return Err(crate::executor::statement_too_complex_error());
@@ -2828,7 +2848,7 @@ fn parse_select_expr_depth(
         return Ok(SelectExpr::CastJson(Box::new(parse_select_expr_depth(
             inner,
             depth + 1,
-            allow_columns,
+            columns,
         )?)));
     }
     // PostgreSQL `||`: split at top-level operators (outside quotes and
@@ -2837,17 +2857,13 @@ fn parse_select_expr_depth(
     if let Some(parts) = split_top_level_concat(trimmed) {
         let operands = parts
             .into_iter()
-            .map(|part| parse_select_expr_depth(part, depth + 1, allow_columns))
+            .map(|part| parse_select_expr_depth(part, depth + 1, columns))
             .collect::<OpenDbResult<Vec<SelectExpr>>>()?;
         return Ok(SelectExpr::Concat(operands));
     }
     // Fully parenthesized expression: unwrap and reparse the inside.
     if trimmed.starts_with('(') && matching_paren_close(trimmed, 0) == Some(trimmed.len() - 1) {
-        return parse_select_expr_depth(
-            trimmed[1..trimmed.len() - 1].trim(),
-            depth + 1,
-            allow_columns,
-        );
+        return parse_select_expr_depth(trimmed[1..trimmed.len() - 1].trim(), depth + 1, columns);
     }
     // PostgreSQL `jsonb_build_object(key, value, ...)` (any casing).
     if let Some(inner) = jsonb_build_object_args(trimmed) {
@@ -2856,7 +2872,7 @@ fn parse_select_expr_depth(
         }
         let args = split_top_level_commas(inner)?
             .into_iter()
-            .map(|arg| parse_select_expr_depth(arg, depth + 1, allow_columns))
+            .map(|arg| parse_select_expr_depth(arg, depth + 1, columns))
             .collect::<OpenDbResult<Vec<SelectExpr>>>()?;
         return Ok(SelectExpr::JsonbBuildObject(args));
     }
@@ -2876,8 +2892,8 @@ fn parse_select_expr_depth(
     match parse_literal_value(trimmed) {
         Ok(value) => Ok(SelectExpr::Literal(value)),
         Err(error) => {
-            if allow_columns && is_plain_column_ref(trimmed) {
-                Ok(SelectExpr::Column(unqualified_column_name(trimmed)))
+            if !matches!(columns, ExprColumns::Disabled) && is_plain_column_ref(trimmed) {
+                Ok(SelectExpr::Column(columns.name(trimmed)))
             } else {
                 Err(error)
             }
@@ -3391,15 +3407,19 @@ fn take_trailing_keyword_value(input: &str, keyword: &str) -> OpenDbResult<(Stri
 }
 
 fn parse_order_by(text: &str) -> OpenDbResult<OrderBy> {
+    parse_order_by_mode(text, unqualified_column_name)
+}
+
+fn parse_order_by_mode(text: &str, column_name: fn(&str) -> String) -> OpenDbResult<OrderBy> {
     let trimmed = text.trim();
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     let (column, direction) = match parts.as_slice() {
-        [column] => (unqualified_column_name(column), OrderDirection::Asc),
+        [column] => (column_name(column), OrderDirection::Asc),
         [column, direction] if direction.eq_ignore_ascii_case("ASC") => {
-            (unqualified_column_name(column), OrderDirection::Asc)
+            (column_name(column), OrderDirection::Asc)
         }
         [column, direction] if direction.eq_ignore_ascii_case("DESC") => {
-            (unqualified_column_name(column), OrderDirection::Desc)
+            (column_name(column), OrderDirection::Desc)
         }
         _ => {
             return Err(OpenDbError::Sql(format!(
@@ -3410,7 +3430,7 @@ fn parse_order_by(text: &str) -> OpenDbResult<OrderBy> {
     Ok(OrderBy { column, direction })
 }
 
-fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
+fn parse_predicate(raw: &str, columns: ExprColumns) -> OpenDbResult<Predicate> {
     // Sprint 14: support `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=` as operators.
     // Sprint 14.C also handles `col IN (v1, v2, ...)`, `col IS NULL`, and
     // `col IS NOT NULL` as alternative predicate shapes.
@@ -3436,7 +3456,7 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
         if values.is_empty() {
             return Err(OpenDbError::Sql("IN list must not be empty".to_owned()));
         }
-        let (column, lhs_expr) = predicate_lhs(column_text)?;
+        let (column, lhs_expr) = predicate_lhs(column_text, columns)?;
         return Ok(Predicate {
             column,
             value: Value::Null,
@@ -3449,7 +3469,7 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
         let column_text = trimmed[..is_pos].trim();
         let rest_upper = upper[is_pos + " IS ".len()..].trim();
         if rest_upper == "NULL" {
-            let (column, lhs_expr) = predicate_lhs(column_text)?;
+            let (column, lhs_expr) = predicate_lhs(column_text, columns)?;
             return Ok(Predicate {
                 column,
                 value: Value::Null,
@@ -3459,7 +3479,7 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
             });
         }
         if rest_upper == "NOT NULL" {
-            let (column, lhs_expr) = predicate_lhs(column_text)?;
+            let (column, lhs_expr) = predicate_lhs(column_text, columns)?;
             return Ok(Predicate {
                 column,
                 value: Value::Null,
@@ -3472,17 +3492,24 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
             "unsupported IS form in WHERE predicate: {raw}"
         )));
     }
-    parse_predicate_with_op(raw)
+    parse_predicate_with_op(raw, columns)
 }
 
 /// Sprint 14.B: parse a conjunctive WHERE clause (`a = 1 AND b > 2 AND ...`).
 fn parse_predicate_conjunction(raw: &str) -> OpenDbResult<Vec<Predicate>> {
+    parse_predicate_conjunction_mode(raw, ExprColumns::Unqualified)
+}
+
+fn parse_predicate_conjunction_mode(
+    raw: &str,
+    columns: ExprColumns,
+) -> OpenDbResult<Vec<Predicate>> {
     // Sprint 19.A: Drizzle wraps conjunctions in parens (`(a=1 AND b=2)`);
     // strip them before splitting on AND so the parts are recognised.
     let unwrapped = strip_optional_outer_parens(raw.trim());
     split_top_level_and(unwrapped)?
         .into_iter()
-        .map(|part| parse_predicate(part.trim()))
+        .map(|part| parse_predicate(part.trim(), columns))
         .collect()
 }
 
@@ -3530,7 +3557,7 @@ fn split_top_level_and(raw: &str) -> OpenDbResult<Vec<&str>> {
 /// operator (`=`, `!=`, `<`, `<=`, `>`, `>=`). Used by composite WHERE
 /// parsing — single-equality predicates still flow through
 /// `parse_predicate` for backwards compatibility.
-fn parse_predicate_with_op(raw: &str) -> OpenDbResult<Predicate> {
+fn parse_predicate_with_op(raw: &str, columns: ExprColumns) -> OpenDbResult<Predicate> {
     let (op, op_pos, op_len) = find_first_comparison_op(raw)?;
     let lhs_text = raw[..op_pos].trim();
     let value_text = raw[op_pos + op_len..].trim();
@@ -3539,11 +3566,11 @@ fn parse_predicate_with_op(raw: &str) -> OpenDbResult<Predicate> {
             "WHERE predicate requires column and literal: {raw}"
         )));
     }
-    let (column, lhs_expr) = predicate_lhs(lhs_text)?;
+    let (column, lhs_expr) = predicate_lhs(lhs_text, columns)?;
     // Deferred RHS: `||` / build_object / cast errors surface in the
     // executor after table resolution, and column references evaluate
     // per row. Plain literals stay plain values.
-    let (value, value_expr) = parse_value_deferred(value_text, true)?;
+    let (value, value_expr) = parse_value_deferred(value_text, columns)?;
     Ok(Predicate {
         column,
         value,
@@ -3559,12 +3586,15 @@ fn parse_predicate_with_op(raw: &str) -> OpenDbResult<Predicate> {
 /// not a column named after the whole text. LHS forms the expression
 /// parser cannot handle get a clear unsupported error (the SQLSTATE
 /// 54001 depth error passes through unchanged).
-fn predicate_lhs(lhs_text: &str) -> OpenDbResult<(String, Option<SelectExpr>)> {
+fn predicate_lhs(
+    lhs_text: &str,
+    columns: ExprColumns,
+) -> OpenDbResult<(String, Option<SelectExpr>)> {
     let trimmed = lhs_text.trim();
     if is_plain_column_ref(trimmed) {
-        return Ok((unqualified_column_name(trimmed), None));
+        return Ok((columns.name(trimmed), None));
     }
-    let expr = parse_select_expr_depth(trimmed, 0, true).map_err(|error| {
+    let expr = parse_select_expr_depth(trimmed, 0, columns).map_err(|error| {
         if is_too_complex_error(&error) {
             error
         } else {
@@ -4817,7 +4847,7 @@ mod tests {
         };
         assert_eq!(source.step, -2);
         assert_eq!(source.qualifier.as_deref(), Some("g"));
-        assert_eq!(source.column, "generate_series");
+        assert_eq!(source.column, "g");
         assert_eq!(items[0].expr, SelectExpr::Column("g".to_owned()));
     }
 
