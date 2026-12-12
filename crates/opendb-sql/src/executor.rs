@@ -193,6 +193,12 @@ impl SqlEngine {
                     route: RouteIntent::Root,
                 })
             }
+            Statement::SelectSeries { .. } => Err(OpenDbError::Sql(
+                "generate_series execution is not yet implemented".to_owned(),
+            )),
+            Statement::InsertSelect { .. } => Err(OpenDbError::Sql(
+                "INSERT ... SELECT execution is not yet implemented".to_owned(),
+            )),
             Statement::AlterTable { table, op } => self.prepare_write(
                 vec![Mutation::AlterTable { table, op }],
                 "ALTER TABLE",

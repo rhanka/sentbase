@@ -120,6 +120,27 @@ pub enum Statement {
         #[doc = "Sprint 15.C: HAVING <agg-predicate> [AND ...]. Empty = no HAVING."]
         having: Vec<HavingPredicate>,
     },
+    /// ODB-SQL-23: `INSERT INTO <table> [(columns)] SELECT ...`. `query`
+    /// is a read statement (`SelectAll`, joined `Select`, `SelectExpr`, or
+    /// `SelectSeries`); the executor binds its rows positionally to the
+    /// target columns and writes them as one all-or-nothing commit.
+    InsertSelect {
+        table: String,
+        columns: Option<Vec<String>>,
+        query: Box<Statement>,
+        returning: Option<ReturningClause>,
+    },
+    /// ODB-SQL-23: `SELECT <items> FROM generate_series(...) [...]`. The
+    /// `*` projection is normalized by the parser to one column item over
+    /// `source.column`.
+    SelectSeries {
+        source: SeriesSource,
+        items: Vec<SelectExprItem>,
+        predicate: Vec<Predicate>,
+        order_by: Option<OrderBy>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    },
     SelectExpr {
         items: Vec<SelectExprItem>,
     },
@@ -333,6 +354,24 @@ pub enum SelectExpr {
     Column(String),
 }
 
+/// ODB-SQL-23: a `generate_series(start, stop [, step])` FROM item.
+/// Integers only: the engine has no interval type, so the PostgreSQL
+/// timestamp overload (`generate_series(timestamp, timestamp, interval)`)
+/// is unsupported and rejected at parse time. `step` is resolved by the
+/// parser (default 1); zero is rejected by the executor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesSource {
+    pub start: i64,
+    pub stop: i64,
+    pub step: i64,
+    /// Table alias (`AS g`), when written. A bare reference to the alias
+    /// resolves to the single series column.
+    pub qualifier: Option<String>,
+    /// Output column name: the `(col)` column alias when written, else
+    /// `generate_series` (the PostgreSQL default).
+    pub column: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectFunction {
     Version,
@@ -346,6 +385,7 @@ impl Statement {
             self,
             Self::SelectAll { .. }
                 | Self::Select { .. }
+                | Self::SelectSeries { .. }
                 | Self::SelectExpr { .. }
                 | Self::Begin
                 | Self::Commit

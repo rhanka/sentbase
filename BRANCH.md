@@ -52,8 +52,8 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/sql23` on branch `feat/sql-insert-select`, cut from main.
   - [x] Confirm scope boundaries above; no exception declared.
-- [ ] **Lot 1 — AST nodes**
-  - [ ] Add `Statement::InsertSelect`, `Statement::SelectSeries`, `GenerateSeries` types.
+- [x] **Lot 1 — AST nodes**
+  - [x] Add `Statement::InsertSelect`, `Statement::SelectSeries`, `SeriesSource` types.
   - [ ] Lot gate: `make lint` + `make test-sql`
 - [ ] **Lot 2 — Parser**
   - [ ] Parse `INSERT INTO t [(cols)] SELECT ... [RETURNING ...]` reusing every read-SELECT parser.
