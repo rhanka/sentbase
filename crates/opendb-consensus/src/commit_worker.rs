@@ -111,14 +111,16 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
         }
 
         if work.is_empty() {
-            let current = root_range.wal.byte_len().await;
+            let current = root_range.wal_writer.append_many_with_len(Vec::new()).await;
             for reply in probes {
                 let _ = reply.send(current.clone());
             }
             continue;
         }
 
-        // Fetch the working snapshot once for the whole round.
+        // This task keeps the same lock as direct applies through publishing
+        // the snapshot, including when a request's caller drops its reply.
+        let _guard = root_range.lock_semantic_append().await;
         let mut snapshot = match root_range.semantic_snapshot_for_append().await {
             Ok(s) => s,
             Err(e) => {
@@ -190,9 +192,8 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
                 for reply in successful_replies {
                     let _ = reply.send(Err(e.clone()));
                 }
-                let current = root_range.wal.byte_len().await;
                 for reply in probes {
-                    let _ = reply.send(current.clone());
+                    let _ = reply.send(Err(e.clone()));
                 }
             }
         }

@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 // Milestone 1 keeps the public consensus boundary here. OpenRaft integration
 // must stay behind RootRange so SQL, storage, pgwire, and Kubernetes code do
@@ -102,16 +102,8 @@ pub struct RootRange {
     range_id: RangeId,
     pub(crate) wal: Wal,
     /// Phase E.1 (2026-05-23) — every WAL append now funnels through a
-    /// single dedicated writer task. With one writer the per-record
-    /// fsync stays serialized (the writer task picks records one at a
-    /// time off its queue), but when N concurrent callers enqueue while
-    /// the writer is mid-fsync, the writer drains them all into the
-    /// next round and fsyncs once. Today the surrounding
-    /// `semantic_append_lock` still serializes the entire
-    /// `validate + append + commit` triple, so cross-client coalescing
-    /// is gated by phase E.2 (move validate into the writer task).
-    /// Even without that, the primitive isolates I/O timing from the
-    /// hot path and is a working building block.
+    /// writer task. The semantic lock serializes validation, persistence
+    /// and snapshot publication for local operations.
     pub(crate) wal_writer: WalWriter,
     proposal_path: RootRangeProposalPath,
     semantic_append_lock: Arc<Mutex<()>>,
@@ -208,6 +200,11 @@ impl RootRange {
         peers: Vec<RootRangePeer>,
         commit_delay: WalCommitDelay,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        if commit_delay != WalCommitDelay::default() {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_WAL_COMMIT_DELAY_MICROS must be 0 in OpenRaft mode".to_string(),
+            ));
+        }
         let members = peers
             .into_iter()
             .map(|peer| (peer.node_id, BasicNode::new(peer.addr)))
@@ -225,7 +222,7 @@ impl RootRange {
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let raft = Arc::new(RootRangeRaftHarness::new(node_id, data_dir.as_ref(), members).await?);
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
-        let wal_writer = WalWriter::spawn_with_commit_delay(wal.clone(), commit_delay);
+        let wal_writer = WalWriter::spawn(wal.clone());
         let root_range = Arc::new(Self {
             range_id: RangeId::ROOT,
             wal,
@@ -247,6 +244,7 @@ impl RootRange {
     }
 
     pub async fn ensure_bootstrapped(&self) -> OpenDbResult<()> {
+        self.check_wal_health()?;
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => {
                 let _guard = self.openraft_submit_lock.lock().await;
@@ -269,17 +267,14 @@ impl RootRange {
                 }
             }
             RootRangeProposalPath::Local(_) => {
-                let _guard = self.semantic_append_lock.lock().await;
+                let guard = self.lock_semantic_append().await;
                 let records = self.wal.read_all().await?;
                 let expected = self.expected_bootstrap_record();
                 match records.first() {
-                    None => match self.local_bootstrap_authority() {
-                        Ok(()) => {
-                            self.validate_apply_record(&expected)?;
-                            self.wal.append(&expected).await
-                        }
-                        Err(error) => Err(error),
-                    },
+                    None => {
+                        self.local_bootstrap_authority()?;
+                        self.apply_locked(guard, vec![expected]).await.map(|_| ())
+                    }
                     Some(_) => self.validate_bootstrap_records(&records),
                 }
             }
@@ -329,25 +324,8 @@ impl RootRange {
     /// so the caller can update its read-refresh skip cache without a
     /// follow-up `fs::metadata` syscall (Phase B.1 of the perf roadmap).
     pub async fn apply_committed(&self, record: &CommitRecord) -> OpenDbResult<u64> {
-        let _outer_span = opendb_common::perf_timing::Span::start(&RR_APPLY_COMMITTED);
-        self.validate_apply_record(record)?;
-        let _guard = {
-            let _lock_span =
-                opendb_common::perf_timing::Span::start(&RR_SEMANTIC_APPEND_LOCK_ACQUIRE);
-            self.semantic_append_lock.lock().await
-        };
-        let semantic_snapshot = {
-            let _validate_span = opendb_common::perf_timing::Span::start(&RR_VALIDATE_SEMANTIC);
-            self.validate_semantic_append(record).await?
-        };
-        let wal_len = self.wal_writer.append_with_len(record.clone()).await?;
-        {
-            let _commit_span =
-                opendb_common::perf_timing::Span::start(&RR_COMMIT_SEMANTIC_SNAPSHOT);
-            self.commit_semantic_append_snapshot(semantic_snapshot, wal_len)
-                .await;
-        }
-        Ok(wal_len)
+        self.apply_committed_batch(std::slice::from_ref(record))
+            .await
     }
 
     /// Compatibility wrapper for existing plan-era callers.
@@ -363,36 +341,50 @@ impl RootRange {
     /// (standalone / leader) path so multi-row INSERTs durably commit as a
     /// group rather than one fsync per row. Returns the new WAL byte length.
     pub async fn apply_committed_batch(&self, records: &[CommitRecord]) -> OpenDbResult<u64> {
+        self.check_wal_health()?;
         if records.is_empty() {
-            return self.wal.byte_len().await;
+            return self.wal_writer.append_many_with_len(Vec::new()).await;
         }
         let _outer_span = opendb_common::perf_timing::Span::start(&RR_APPLY_COMMITTED);
-        for record in records {
+        let guard = self.lock_semantic_append().await;
+        self.apply_locked(guard, records.to_vec()).await
+    }
+
+    pub(crate) async fn lock_semantic_append(&self) -> OwnedMutexGuard<()> {
+        let _span = opendb_common::perf_timing::Span::start(&RR_SEMANTIC_APPEND_LOCK_ACQUIRE);
+        Arc::clone(&self.semantic_append_lock).lock_owned().await
+    }
+
+    async fn apply_locked(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        records: Vec<CommitRecord>,
+    ) -> OpenDbResult<u64> {
+        for record in &records {
             self.validate_apply_record(record)?;
         }
-        let _guard = {
-            let _lock_span =
-                opendb_common::perf_timing::Span::start(&RR_SEMANTIC_APPEND_LOCK_ACQUIRE);
-            self.semantic_append_lock.lock().await
-        };
         let mut snapshot = self.semantic_snapshot_for_append().await?;
         {
             let _validate_span = opendb_common::perf_timing::Span::start(&RR_VALIDATE_SEMANTIC);
-            for record in records {
+            for record in &records {
                 self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
             }
         }
-        let wal_len = self
-            .wal_writer
-            .append_many_with_len(records.to_vec())
-            .await?;
-        {
+        // From enqueue through publication, a task owns the lock even if
+        // the caller stops waiting for the result.
+        let root_range = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let wal_len = root_range.wal_writer.append_many_with_len(records).await?;
             let _commit_span =
                 opendb_common::perf_timing::Span::start(&RR_COMMIT_SEMANTIC_SNAPSHOT);
-            self.commit_semantic_append_snapshot(snapshot, wal_len)
+            root_range
+                .commit_semantic_append_snapshot(snapshot, wal_len)
                 .await;
-        }
-        Ok(wal_len)
+            Ok(wal_len)
+        })
+        .await
+        .map_err(|error| OpenDbError::Storage(format!("root range apply task: {error}")))?
     }
 
     /// Submits a root-range command through the consensus boundary.
@@ -405,6 +397,7 @@ impl RootRange {
     /// `wal_byte_len()` round-trip). On the OpenRaft path the returned
     /// length is read from the local WAL after the apply settles.
     pub async fn submit(&self, command: RootRangeCommand) -> OpenDbResult<u64> {
+        self.check_wal_health()?;
         self.validate_apply_record(&command.record)?;
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => {
@@ -441,7 +434,7 @@ impl RootRange {
     /// time; callers that care about raft can iterate themselves.
     pub async fn submit_batch(&self, commands: Vec<RootRangeCommand>) -> OpenDbResult<u64> {
         if commands.is_empty() {
-            return self.wal.byte_len().await;
+            return self.wal_writer.append_many_with_len(Vec::new()).await;
         }
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(_) => {
@@ -512,6 +505,14 @@ impl RootRange {
         self.wal.byte_len().await
     }
 
+    pub fn wal_is_healthy(&self) -> bool {
+        self.wal.failure().is_none()
+    }
+
+    pub(crate) fn check_wal_health(&self) -> OpenDbResult<()> {
+        self.wal.failure().cloned().map_or(Ok(()), Err)
+    }
+
     #[cfg(test)]
     fn reset_semantic_validation_rebuild_count(&self) {
         self.semantic_validation_rebuild_count
@@ -539,6 +540,7 @@ impl RootRange {
         &self,
     ) -> OpenDbResult<SemanticAppendSnapshot> {
         let wal_len = self.wal.byte_len().await?;
+        self.check_wal_health()?;
         {
             let cache = self.semantic_append_cache.lock().await;
             if let Some(snapshot) = &cache.snapshot
@@ -936,6 +938,70 @@ mod tests {
             root_range.replay().await.expect("replay"),
             vec![CommitRecord::root_bootstrap(vec![0])]
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_apply_keeps_semantic_lock_until_snapshot_publication() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let temp = tempfile::tempdir().expect("data directory");
+        let root_range = RootRange::new_with_commit_delay(
+            temp.path(),
+            RootRangeAuthority::Standalone,
+            "1000".parse().expect("maximum delay"),
+        );
+        bootstrap(&root_range).await;
+        let record = CommitRecord::new(
+            TransactionId(1),
+            LogicalTimestamp(1),
+            vec![Mutation::CreateTable {
+                table: "accounts".to_owned(),
+                columns: account_columns(),
+            }],
+        );
+        let mut caller = Box::pin(root_range.apply_committed(&record));
+        assert!(matches!(
+            caller
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        drop(caller);
+        assert!(root_range.semantic_append_lock.try_lock().is_err());
+
+        let conflicting = CommitRecord::new(
+            TransactionId(2),
+            LogicalTimestamp(2),
+            record.mutations.clone(),
+        );
+        let error = root_range
+            .apply_committed_batch(&[conflicting])
+            .await
+            .expect_err("conflicting apply observes the first commit");
+        assert!(error.to_string().contains("table already exists"));
+        assert_eq!(
+            root_range.replay().await.expect("valid durable stream"),
+            with_bootstrap(&root_range, vec![record])
+        );
+    }
+
+    #[tokio::test]
+    async fn openraft_rejects_a_nonzero_wal_commit_delay_before_startup() {
+        let temp = tempfile::tempdir().expect("data directory");
+        let result = RootRange::new_raft_backed_with_commit_delay(
+            temp.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_string(),
+            }],
+            "1".parse().expect("nonzero delay"),
+        )
+        .await;
+        assert!(matches!(result, Err(OpenDbError::InvalidInput(message))
+            if message == "OPENDB_WAL_COMMIT_DELAY_MICROS must be 0 in OpenRaft mode"));
+        assert!(!temp.path().join("root-range").exists());
     }
 
     #[tokio::test]
