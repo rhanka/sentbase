@@ -54,22 +54,22 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - [x] Confirm scope boundaries above; no exception declared.
 - [x] **Lot 1 — AST nodes**
   - [x] Add `Statement::InsertSelect`, `Statement::SelectSeries`, `SeriesSource` types.
-  - [ ] Lot gate: `make lint` + `make test-sql`
+  - [x] Lot gate: `make lint` + `make test-sql`
 - [x] **Lot 2 — Parser**
   - [x] Parse `INSERT INTO t [(cols)] SELECT ... [RETURNING ...]` reusing every read-SELECT parser.
   - [x] Parse `FROM generate_series(...) [AS] alias[(col)]` with projection expressions, WHERE, ORDER BY, LIMIT/OFFSET.
   - [x] Parser unit tests for both forms and their malformed inputs.
-  - [ ] Lot gate: `make lint` + `make test-sql`
+  - [x] Lot gate: `make lint` + `make test-sql`
 - [x] **Lot 3 — Executor**
   - [x] Execute series SELECTs with the configurable materialization bound (54000).
   - [x] Execute INSERT ... SELECT as one all-or-nothing write with `INSERT 0 n` and RETURNING.
   - [x] Prefix constraint/coercion errors with SQLSTATEs (23505, 23502, 23503, 42804, 42601).
   - [x] Executor unit tests (supported SELECT shapes, errors, atomicity, bound).
-  - [ ] Lot gate: `make lint` + `make test-sql` + `make test-storage`
+  - [x] Lot gate: `make lint` + `make test-sql` + `make test-storage`
 - [x] **Lot 4 — pgwire**
   - [x] Decode the new SQLSTATE prefixes onto the wire.
   - [x] End-to-end pgwire test: INSERT ... SELECT from generate_series, tag and error code.
-  - [ ] Lot gate: `make lint` + `make test-node`
+  - [x] Lot gate: `make lint` + `make test-node`
 - [ ] **Lot N — Final validation**
   - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check.
   - [ ] Report in `.h2a/REPORT.md`; commits left for conductor review (no push).
