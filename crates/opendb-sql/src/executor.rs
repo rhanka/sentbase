@@ -693,6 +693,10 @@ impl SqlEngine {
     /// PostgreSQL resolves the target list and the source types at
     /// analysis time, so every check below runs before the rows are bound
     /// and therefore also fires when the source yields no row at all.
+    /// Assignment follows PostgreSQL's rules: an `unknown` literal takes
+    /// the target type's input function, a bare decimal constant rounds
+    /// like `numeric`, and a typed value only accepts an existing
+    /// assignment cast.
     fn prepare_insert_select(
         &self,
         table: String,
@@ -709,14 +713,12 @@ impl SqlEngine {
         let targets =
             insert_select_targets(&table, schema, named_columns.as_deref(), source_types.len())?;
         for (source_type, target) in source_types.iter().zip(&targets) {
-            if let Some(source_type) = source_type
-                && !assignment_compatible(source_type, &target.data_type)
-            {
+            if !source_type.assignable_to(&target.data_type) {
                 return Err(OpenDbError::InvalidInput(format!(
                     "42804: column \"{}\" is of type {} but expression is of type {}",
                     target.name,
                     column_type_name(&target.data_type),
-                    column_type_name(source_type)
+                    source_type.type_name()
                 )));
             }
         }
@@ -744,10 +746,10 @@ impl SqlEngine {
         let mut mutations: Vec<Mutation> = Vec::with_capacity(source_rows.len());
         let mut returning_maps = Vec::new();
         for mut source_row in source_rows {
-            for (value, target) in source_row.iter_mut().zip(&targets) {
-                if let (Value::Float64(number), ColumnType::Int64) = (&*value, &target.data_type) {
-                    *value = Value::Int64(float_to_int64(*number)?);
-                }
+            for (value, (target, source_type)) in
+                source_row.iter_mut().zip(targets.iter().zip(&source_types))
+            {
+                assign_source_value(value, source_type, &target.data_type)?;
             }
             let column_values =
                 materialize_insert_values(&table, schema, &binding, source_row, now_microseconds)?;
@@ -806,7 +808,7 @@ impl SqlEngine {
         )
     }
 
-    fn insert_source_types(&self, query: &Statement) -> OpenDbResult<Vec<Option<ColumnType>>> {
+    fn insert_source_types(&self, query: &Statement) -> OpenDbResult<Vec<InsertSourceType>> {
         use crate::ast::SelectColumns;
         let relation = |table: &str| {
             self.projection
@@ -817,7 +819,7 @@ impl SqlEngine {
             Statement::SelectExpr { items } | Statement::SelectSeries { items, .. } => {
                 return Ok(items
                     .iter()
-                    .map(|item| expression_type(&item.expr))
+                    .map(|item| InsertSourceType::from_select_expr(&item.expr))
                     .collect());
             }
             Statement::SelectAll { table, columns, .. } => (
@@ -863,10 +865,14 @@ impl SqlEngine {
                 .ok_or_else(|| OpenDbError::Sql(format!("column {name} not in source projection")))
         };
         match columns {
-            SelectColumns::Star => Ok(schema.iter().map(|(_, ty)| Some((*ty).clone())).collect()),
-            SelectColumns::Explicit(names) => {
-                names.iter().map(|name| lookup(name).map(Some)).collect()
-            }
+            SelectColumns::Star => Ok(schema
+                .iter()
+                .map(|(_, ty)| InsertSourceType::Typed((*ty).clone()))
+                .collect()),
+            SelectColumns::Explicit(names) => names
+                .iter()
+                .map(|name| lookup(name).map(InsertSourceType::Typed))
+                .collect(),
             SelectColumns::Aggregated(projection) => {
                 use crate::ast::{AggregateArg, AggregateFunction, AggregateOrColumn};
                 projection
@@ -890,7 +896,7 @@ impl SqlEngine {
                                 }
                             }
                         };
-                        Ok(Some(ty))
+                        Ok(InsertSourceType::Typed(ty))
                     })
                     .collect()
             }
@@ -3015,14 +3021,87 @@ fn coerce_value(value: Value, target: &ColumnType) -> OpenDbResult<Value> {
     })
 }
 
-/// PostgreSQL assignment cast from a numeric value to BIGINT: round half
-/// away from zero (as `numeric` -> `bigint` does), and report SQLSTATE
-/// 22003 instead of saturating when the value does not fit.
+/// ODB-SQL-23: the PostgreSQL assignment cast of one INSERT ... SELECT
+/// source value into its target column. `coerce_value` applies the
+/// remaining conversions after this, so only the numeric and `unknown`
+/// cases live here.
+fn assign_source_value(
+    value: &mut Value,
+    source: &InsertSourceType,
+    target: &ColumnType,
+) -> OpenDbResult<()> {
+    let assigned = match (&*value, target, source) {
+        // A decimal constant rounds half away from zero like `numeric`; a
+        // typed DOUBLE PRECISION value rounds ties to even.
+        (Value::Float64(number), ColumnType::Int64, InsertSourceType::Numeric) => {
+            Value::Int64(numeric_to_int64(*number)?)
+        }
+        (Value::Float64(number), ColumnType::Int64, _) => Value::Int64(float_to_int64(*number)?),
+        (Value::Text(text), _, InsertSourceType::Unknown) => {
+            match resolve_unknown_literal(text, target)? {
+                Some(resolved) => resolved,
+                // TEXT keeps the literal, and TIMESTAMP / JSONB parse in
+                // `coerce_value`.
+                None => return Ok(()),
+            }
+        }
+        _ => return Ok(()),
+    };
+    *value = assigned;
+    Ok(())
+}
+
+/// ODB-SQL-23: resolve an `unknown` text literal through the input
+/// function of the target column type. `None` means the literal passes
+/// through unchanged.
+fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Option<Value>> {
+    let invalid = || invalid_input_syntax(column_type_name(target), text);
+    Ok(match target {
+        ColumnType::Int64 => Some(Value::Int64(
+            text.trim().parse::<i64>().map_err(|_| invalid())?,
+        )),
+        ColumnType::Float64 => Some(Value::Float64(
+            text.trim().parse::<f64>().map_err(|_| invalid())?,
+        )),
+        ColumnType::Bool => Some(Value::Bool(parse_bool_literal(text).ok_or_else(invalid)?)),
+        ColumnType::Text | ColumnType::Timestamp | ColumnType::Json => None,
+    })
+}
+
+/// PostgreSQL SQLSTATE 22P02 for a literal the target type cannot parse.
+fn invalid_input_syntax(type_name: &str, text: &str) -> OpenDbError {
+    OpenDbError::Sql(format!(
+        "22P02: invalid input syntax for type {type_name}: \"{text}\""
+    ))
+}
+
+/// PostgreSQL boolean input spellings.
+fn parse_bool_literal(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// PostgreSQL assignment cast from a decimal constant (`numeric`) to
+/// BIGINT: round half away from zero, as `numeric` -> `bigint` does.
+fn numeric_to_int64(value: f64) -> OpenDbResult<i64> {
+    checked_int64(value.round())
+}
+
+/// PostgreSQL assignment cast from DOUBLE PRECISION to BIGINT: round ties
+/// to even, as C `rint` does for `float8` -> `int8`.
 fn float_to_int64(value: f64) -> OpenDbResult<i64> {
+    checked_int64(value.round_ties_even())
+}
+
+/// Report SQLSTATE 22003 instead of saturating when a rounded value does
+/// not fit in BIGINT.
+fn checked_int64(rounded: f64) -> OpenDbResult<i64> {
     // 2^63 is exactly representable as f64, so this half-open bound rejects
     // i64::MAX + 1 and everything above it once rounding is done.
     const UPPER: f64 = 9_223_372_036_854_775_808.0;
-    let rounded = value.round();
     if !(-UPPER..UPPER).contains(&rounded) {
         return Err(OpenDbError::Sql("22003: bigint out of range".to_owned()));
     }
@@ -3222,6 +3301,57 @@ fn assignment_compatible(source: &ColumnType, target: &ColumnType) -> bool {
                 | (ColumnType::Text, ColumnType::Timestamp)
                 | (ColumnType::Text, ColumnType::Json)
         )
+}
+
+/// ODB-SQL-23: the type one INSERT ... SELECT source column contributes,
+/// in the three shapes PostgreSQL's assignment rules distinguish. The
+/// literal forms keep the type the source query would report, because
+/// PostgreSQL assigns an `unknown` literal to the target column *type*
+/// and keeps a bare decimal constant `numeric` until it is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InsertSourceType {
+    /// A text or NULL literal: PostgreSQL types it `unknown`, so the
+    /// target column type supplies the input function.
+    Unknown,
+    /// A bare decimal constant: PostgreSQL types it `numeric`, which
+    /// rounds half away from zero when it lands in BIGINT.
+    Numeric,
+    /// Any other expression: the type is fixed before assignment, so only
+    /// an existing assignment cast is accepted.
+    Typed(ColumnType),
+}
+
+impl InsertSourceType {
+    /// The type of one projected source expression. Only a literal keeps
+    /// PostgreSQL's pre-assignment typing.
+    fn from_select_expr(expr: &crate::ast::SelectExpr) -> Self {
+        use crate::ast::SelectExpr;
+        match expr {
+            SelectExpr::Literal(Value::Text(_) | Value::Null) => InsertSourceType::Unknown,
+            SelectExpr::Literal(Value::Float64(_)) => InsertSourceType::Numeric,
+            _ => InsertSourceType::Typed(expression_type(expr).unwrap_or(ColumnType::Text)),
+        }
+    }
+
+    /// Whether `assignment_compatible` accepts this source for `target`.
+    fn assignable_to(&self, target: &ColumnType) -> bool {
+        match self {
+            InsertSourceType::Unknown => true,
+            InsertSourceType::Numeric => assignment_compatible(&ColumnType::Float64, target),
+            InsertSourceType::Typed(source) => assignment_compatible(source, target),
+        }
+    }
+
+    /// The source type named by the 42804 message. A decimal constant is
+    /// named by its `f64` storage type, the closest the engine has to
+    /// PostgreSQL's `numeric`.
+    fn type_name(&self) -> &'static str {
+        match self {
+            InsertSourceType::Unknown => "unknown",
+            InsertSourceType::Numeric => column_type_name(&ColumnType::Float64),
+            InsertSourceType::Typed(source) => column_type_name(source),
+        }
+    }
 }
 
 /// PostgreSQL spelling of a column type, used by the 42804 message
@@ -6708,5 +6838,91 @@ mod tests {
             "got {result:?}"
         );
         assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r2_unknown_literal_takes_the_target_type() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE whole (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE labels (id BIGINT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE measured (id BIGINT PRIMARY KEY, ratio DOUBLE PRECISION, enabled BOOLEAN)",
+            "INSERT INTO labels VALUES (1, '42')",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        // A bare text literal is `unknown` in PostgreSQL, so the target
+        // column type supplies the input function instead of a 42804.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO whole SELECT '42' RETURNING id").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(42)]]);
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO measured SELECT 1, '2.5', 't' RETURNING *").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::Float64(2.5),
+                Value::Bool(true)
+            ]]
+        );
+        // A typed text column keeps PostgreSQL's 42804 rejection, and an
+        // input the target cannot parse reports its input-function error.
+        let error = engine
+            .execute(parse("INSERT INTO whole SELECT label FROM labels").unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("42804:"), "{error}");
+        let commits_before = engine.commits().len();
+        let error = engine
+            .execute(parse("INSERT INTO whole SELECT 'forty-two'").unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("22P02:"), "{error}");
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r2_float_column_rounds_ties_to_even() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE readings (id BIGINT PRIMARY KEY, ratio DOUBLE PRECISION)",
+            "CREATE TABLE whole (id BIGINT PRIMARY KEY)",
+            "INSERT INTO readings VALUES (1, 2.5), (2, 3.5), (3, -2.5), (4, 0.5)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        // A typed DOUBLE PRECISION value rounds ties to even, as float8 ->
+        // int8 does in PostgreSQL.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO whole SELECT ratio FROM readings RETURNING id").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(2)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(-2)],
+                vec![Value::Int64(0)],
+            ]
+        );
+        // A bare decimal constant is `numeric`, which rounds half away from
+        // zero on assignment.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO whole SELECT 2.5 RETURNING id").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(3)]]);
     }
 }
