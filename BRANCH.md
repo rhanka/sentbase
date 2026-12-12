@@ -75,10 +75,10 @@ ODB-RAFT-11).
   - [x] Forward ingress/client with Hello, budgets, origin binding behind `test-forward-auth`.
   - [x] `OPENDB_FORWARD_WRITES=on` fails startup; test flag rejected in the release binary.
   - [ ] Lot gate: `make lint` + `make test` (feature build green; election tests pending a low-load rerun).
-- [ ] **Lot 5 — pgwire transaction replay (design §3.6, §3.9)**
-  - [ ] Follower transaction buffer records SQL + results with the BEGIN clock; COMMIT replays and compares (40001 on change).
-  - [ ] Session states `I/T/E`, repeated COMMIT warns 25P01, 08007 closes the session.
-  - [ ] Lot gate: `make lint` + `make test`.
+- [x] **Lot 5 — pgwire transaction replay (design §3.6, §3.9)**
+  - [x] Follower transaction buffer records SQL + results with the BEGIN clock; COMMIT replays and compares (40001 on change).
+  - [x] Session states `I/T/E`, repeated COMMIT warns 25P01, 08007 closes the session.
+  - [ ] Lot gate: `make lint` + `make test` (`test-test-forward` green at this lot; default gates at Lot 6).
 - [ ] **Lot 6 — Acceptance tests + final validation (design §4)**
   - [ ] Deterministic §4 checks alongside each lot; record unimplemented points in `.h2a/REPORT.md`.
   - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`.

@@ -1,7 +1,9 @@
 use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
-use opendb_sql::{ast::QueryResult, parser::parse};
+use opendb_sql::ast::QueryResult;
+#[cfg(test)]
+use opendb_sql::parser::parse;
 use opendb_storage::commit_stream::Value;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
@@ -94,12 +96,20 @@ async fn handle_connection(
         match tag {
             b'Q' => {
                 let sql = cstring_payload(&payload)?;
-                execute_simple_query(&mut stream, &mut database, sql).await?;
+                if execute_simple_query(&mut stream, &mut database, sql).await? {
+                    // Fatal 08007: the error is already sent; close
+                    // before any pipelined statement (design §3.6).
+                    return Ok(());
+                }
             }
             b'P' => handle_parse(&mut stream, &mut session, &payload).await?,
             b'B' => handle_bind(&mut stream, &mut session, &payload).await?,
             b'D' => handle_describe(&mut stream, &session, &payload).await?,
-            b'E' => handle_execute(&mut stream, &mut database, &session, &payload).await?,
+            b'E' => {
+                if handle_execute(&mut stream, &mut database, &session, &payload).await? {
+                    return Ok(());
+                }
+            }
             b'C' => handle_close(&mut stream, &mut session, &payload).await?,
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
@@ -206,7 +216,7 @@ async fn handle_execute(
     database: &mut Session,
     session: &ExtendedSession,
     payload: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut cursor = 0usize;
     let portal_name = read_cstring_from(payload, &mut cursor)?.to_owned();
     let _max_rows = read_i32_at(payload, &mut cursor)?;
@@ -241,13 +251,11 @@ async fn execute_extended_query(
     stream: &mut TcpStream,
     database: &mut Session,
     sql: &str,
-) -> anyhow::Result<()> {
-    let result = match parse(sql) {
-        Ok(statement) => database.execute(statement).await,
-        Err(error) => Err(error),
-    };
-
-    write_query_result(stream, result, None).await
+) -> anyhow::Result<bool> {
+    let result = database.execute_sql(sql).await;
+    let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
+    write_query_result(stream, result, None).await?;
+    Ok(fatal)
 }
 
 /// Sprint 12: substitute `$1`/`$2`/... placeholders with the parameter
@@ -388,13 +396,17 @@ async fn execute_simple_query(
     stream: &mut TcpStream,
     database: &mut Session,
     sql: &str,
-) -> anyhow::Result<()> {
-    let result = match parse(sql) {
-        Ok(statement) => database.execute(statement).await,
-        Err(error) => Err(error),
+) -> anyhow::Result<bool> {
+    let result = database.execute_sql(sql).await;
+    let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
+    // Fatal 08007 gets no ReadyForQuery; the caller closes the session.
+    let ready = if fatal {
+        None
+    } else {
+        Some(database.transaction_status())
     };
-
-    write_query_result(stream, result, Some(database.transaction_status())).await
+    write_query_result(stream, result, ready).await?;
+    Ok(fatal)
 }
 
 async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
@@ -619,6 +631,19 @@ async fn write_error_response(stream: &mut TcpStream, message: &str) -> anyhow::
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
+    // Design §3.6: 08007 is fatal — FATAL severity, then the session
+    // closes without ReadyForQuery (handled by the query drivers).
+    if matches!(error, OpenDbError::OutcomeUnknown(_)) {
+        let (_, message, hint) = error_code_message_hint(error);
+        return push_error_response_with_severity(
+            buffer,
+            "FATAL",
+            "08007",
+            &message,
+            None,
+            hint.as_deref(),
+        );
+    }
     if let OpenDbError::DuplicateKey { detail, .. } = error {
         return push_error_response_with_sqlstate(
             buffer,
@@ -711,9 +736,20 @@ fn push_error_response_with_sqlstate(
     detail: Option<&str>,
     hint: Option<&str>,
 ) -> anyhow::Result<()> {
+    push_error_response_with_severity(buffer, "ERROR", sqlstate, message, detail, hint)
+}
+
+fn push_error_response_with_severity(
+    buffer: &mut Vec<u8>,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) -> anyhow::Result<()> {
     let mut payload = Vec::new();
     payload.push(b'S');
-    payload.extend_from_slice(b"ERROR");
+    payload.extend_from_slice(severity.as_bytes());
     payload.push(0);
     payload.push(b'C');
     payload.extend_from_slice(sqlstate.as_bytes());
@@ -1142,6 +1178,106 @@ mod tests {
         assert_eq!(code, "42883");
         assert_eq!(message, "operator does not exist: integer || integer");
         assert!(hint.is_some());
+    }
+
+    /// Sends one simple query and returns its error SQLSTATE (if any),
+    /// command tag (if any) and the actual ReadyForQuery status byte.
+    async fn query_rfq_status(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<(Option<String>, Option<String>, u8)> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let mut frame = vec![b'Q'];
+        frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
+
+        let mut error = None;
+        let mut command = None;
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading {sql}");
+            };
+            match tag {
+                b'E' => error = Some(error_message_code(&payload)),
+                b'C' => command = Some(cstring_payload(&payload)?.to_owned()),
+                b'Z' => {
+                    return Ok((error, command, payload.first().copied().unwrap_or(b'?')));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_unknown_error_uses_fatal_severity_and_08007() {
+        // Design §3.6: 08007 is fatal (FATAL severity, session closes).
+        let mut buffer = Vec::new();
+        push_open_db_error_response(
+            &mut buffer,
+            &OpenDbError::OutcomeUnknown("write may have committed".to_owned()),
+        )
+        .expect("encode fatal error");
+        let text = String::from_utf8_lossy(&buffer);
+        assert!(text.contains("FATAL"), "severity in {text:?}");
+        assert!(text.contains("08007"), "sqlstate in {text:?}");
+        assert!(!text.contains("ERROR"), "no non-fatal severity in {text:?}");
+    }
+
+    #[tokio::test]
+    async fn ready_for_query_tracks_actual_state_and_repeated_commit_warns() {
+        // Design §3.6/§4 Session states: ReadyForQuery carries the actual
+        // state (I/T), and a repeated COMMIT warns 25P01 proposing nothing.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+        let (mut stream, _state) = connect(addr).await;
+
+        assert_eq!(
+            query_rfq_status(&mut stream, "CREATE TABLE t (id INT PRIMARY KEY)")
+                .await
+                .expect("create"),
+            (None, Some("CREATE TABLE".to_owned()), b'I')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "BEGIN").await.expect("begin"),
+            (None, Some("BEGIN".to_owned()), b'T')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "INSERT INTO t VALUES (1)")
+                .await
+                .expect("insert in txn"),
+            (None, Some("INSERT 0 1".to_owned()), b'T')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "COMMIT")
+                .await
+                .expect("commit"),
+            (None, Some("COMMIT".to_owned()), b'I')
+        );
+        let (error, _tag, status) = query_rfq_status(&mut stream, "COMMIT")
+            .await
+            .expect("repeated commit");
+        assert_eq!(
+            error.as_deref(),
+            Some("25P01"),
+            "repeated COMMIT warns 25P01"
+        );
+        assert_eq!(status, b'I', "repeated COMMIT stays idle");
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak

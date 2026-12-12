@@ -962,6 +962,18 @@ impl RootRange {
             .store(deadline.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// Known leader for a static local follower, if any (design §3.6
+    /// session forwarding from a statically configured follower).
+    pub fn follower_leader_hint(&self) -> Option<(u64, Option<String>)> {
+        match &self.proposal_path {
+            RootRangeProposalPath::Local(RootRangeAuthority::Follower {
+                leader_id: Some(id),
+                leader_addr,
+            }) => Some((*id, leader_addr.clone())),
+            _ => None,
+        }
+    }
+
     /// Whether the proposal lane is degraded by an unresolved enqueued
     /// proposal (design §3.8); new reservations definite-reject Busy.
     pub fn proposal_lane_degraded(&self) -> bool {

@@ -806,7 +806,31 @@ impl Database {
         })
     }
 
+    #[allow(dead_code)]
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        self.execute_with_clock(statement, None).await
+    }
+
+    /// Execute with the unit clock captured by the origin (design §3.6):
+    /// `now()`, `CURRENT_TIMESTAMP` and `DEFAULT now()` read this clock
+    /// for the duration of the statement. `None` keeps the wall clock.
+    pub(crate) async fn execute_with_clock(
+        &mut self,
+        statement: Statement,
+        clock_micros: Option<i64>,
+    ) -> OpenDbResult<QueryResult> {
+        let previous = self.engine.clock_micros();
+        self.engine.set_clock_micros(clock_micros);
+        let result = self.execute_inner(statement).await;
+        // Transaction openers snapshot the engine (clock included), so
+        // only restore when no transaction snapshot captured it: the
+        // snapshot clone carries the statement clock either way, which
+        // is exactly the replay behaviour §3.6 requires inside BEGIN.
+        self.engine.set_clock_micros(previous);
+        result
+    }
+
+    async fn execute_inner(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         if statement.is_read() {
             self.refresh_engine_from_wal().await?;
             return self.execute_read(statement).await;
@@ -1572,6 +1596,71 @@ fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
     }
 }
 
+/// Compare a follower's expected results with the leader's replay
+/// evidence (design §3.6): command tags must match and rows must match
+/// as multisets (ORDER BY tie groups may reorder equal keys).
+#[cfg(feature = "test-forward-auth")]
+fn results_match(expected: &[QueryResult], actual: &[QueryResult]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual.iter())
+            .all(|(left, right)| query_results_match(left, right))
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn query_results_match(left: &QueryResult, right: &QueryResult) -> bool {
+    fn effective_tag(
+        tag: &Option<String>,
+        rows: &[Vec<opendb_storage::commit_stream::Value>],
+    ) -> String {
+        tag.clone()
+            .unwrap_or_else(|| format!("SELECT {}", rows.len()))
+    }
+    fn rows_multiset(rows: &[Vec<opendb_storage::commit_stream::Value>]) -> Vec<String> {
+        let mut rendered: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rendered.sort();
+        rendered
+    }
+    match (left, right) {
+        (QueryResult::Command { tag: a }, QueryResult::Command { tag: b }) => a == b,
+        (
+            QueryResult::Rows {
+                columns: ca,
+                rows: ra,
+                command_tag: ta,
+                ..
+            },
+            QueryResult::Rows {
+                columns: cb,
+                rows: rb,
+                command_tag: tb,
+                ..
+            },
+        ) => {
+            ca == cb
+                && effective_tag(ta, ra) == effective_tag(tb, rb)
+                && rows_multiset(ra) == rows_multiset(rb)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn rejected_to_error(sqlstate: &str, message: &str, hint: Option<String>) -> OpenDbError {
+    match sqlstate {
+        "40001" => OpenDbError::SerializationFailure(message.to_owned()),
+        "08007" => OpenDbError::OutcomeUnknown(message.to_owned()),
+        _ => {
+            let mut text = format!("{sqlstate}: {message}");
+            if let Some(hint) = hint {
+                text.push_str(&format!("\nHINT:  {hint}"));
+            }
+            OpenDbError::Sql(text)
+        }
+    }
+}
+
 /// Checked tx-id allocation from the pinned tail (design §3.3): the id
 /// for the `offset`-th record of a group is `tail + 1 + offset`, computed
 /// with checked arithmetic. Overflow is a fenced 22003, never a wrap.
@@ -1614,6 +1703,27 @@ pub struct Session {
     database: Database,
     transaction: Option<TransactionBuffer>,
     aborted: bool,
+    /// Clock captured at BEGIN for the open transaction (design §3.6);
+    /// `None` outside a transaction (autocommit captures per statement
+    /// in `execute_sql`).
+    txn_clock_micros: Option<i64>,
+    /// Highest tx id this session learned was committed on the leader
+    /// through forwarding (§3.9 `min_applied` floor, by tx id locally).
+    min_applied_tx_id: u64,
+    /// Forwarded-transaction replay buffer on a follower (§3.6): the
+    /// statements and their leader-returned results since BEGIN.
+    #[cfg(feature = "test-forward-auth")]
+    forward_txn: Option<ForwardTxnBuffer>,
+    #[cfg(feature = "test-forward-auth")]
+    forward_request_seq: u64,
+}
+
+#[cfg(feature = "test-forward-auth")]
+#[derive(Clone, Debug)]
+struct ForwardTxnBuffer {
+    clock_micros: i64,
+    statements: Vec<String>,
+    results: Vec<QueryResult>,
 }
 
 /// An in-memory transaction buffer owned by a single `Session`.
@@ -1628,13 +1738,18 @@ struct TransactionBuffer {
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
     owner: Arc<ReservationOwner>,
+    clock_micros: i64,
 }
 
 impl Session {
     pub(crate) fn transaction_status(&self) -> u8 {
+        #[cfg(feature = "test-forward-auth")]
+        let forwarded = self.forward_txn.is_some();
+        #[cfg(not(feature = "test-forward-auth"))]
+        let forwarded = false;
         if self.aborted {
             b'F'
-        } else if self.transaction.is_some() {
+        } else if self.transaction.is_some() || forwarded {
             b'T'
         } else {
             b'I'
@@ -1646,6 +1761,12 @@ impl Session {
             database: Database::attach(shared).await?,
             transaction: None,
             aborted: false,
+            txn_clock_micros: None,
+            min_applied_tx_id: 0,
+            #[cfg(feature = "test-forward-auth")]
+            forward_txn: None,
+            #[cfg(feature = "test-forward-auth")]
+            forward_request_seq: 0,
         })
     }
 
@@ -1657,7 +1778,401 @@ impl Session {
         Self::open(SharedDatabase::open_with_root_range(root_range).await?).await
     }
 
+    /// Wait until this node's WAL tail reaches the session's
+    /// `min_applied` floor (design §3.9), bounded by the configured
+    /// write deadline `D`; expiry is a definite Busy (57P03).
+    async fn wait_for_min_applied(&self) -> OpenDbResult<()> {
+        if self.min_applied_tx_id == 0 {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.database.shared.write_budgets().deadline;
+        loop {
+            let (records, _) = self
+                .database
+                .shared
+                .root_range
+                .replay_with_wal_len()
+                .await?;
+            let tail_tx = records.last().map(|record| record.tx_id.0).unwrap_or(0);
+            if tail_tx >= self.min_applied_tx_id {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(OpenDbError::Busy(
+                    "local apply has not reached the session floor before the deadline".to_owned(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Known leader `(id, addr)` when this node is a follower in test
+    /// forwarding mode; `None` when local execution applies (leader,
+    /// standalone, forwarding off, or leadership unknown).
+    #[cfg(feature = "test-forward-auth")]
+    async fn leader_hint(&self) -> Option<(u64, Option<String>)> {
+        if !self.database.shared.test_forwarding_enabled() {
+            return None;
+        }
+        let Some(peer_server) = self.database.shared.peer_server.as_ref() else {
+            return self.database.shared.root_range.follower_leader_hint();
+        };
+        match peer_server.ensure_leader().await {
+            Ok(()) => None,
+            Err(OpenDbError::NotLeader {
+                leader_id: Some(id),
+                leader_addr,
+            }) => Some((id, leader_addr)),
+            Err(_) => None,
+        }
+    }
+
+    /// Forward with definite-failure re-resolution bounded by `R`
+    /// (design §3.7/§3.8): `NotSent` and DryRun transport failures are
+    /// definite and re-enter leader resolution; a Commit transport
+    /// failure after send is outcome-unknown (08007 path upstream).
+    #[cfg(feature = "test-forward-auth")]
+    async fn forward_with_resolution(
+        &mut self,
+        unit: &opendb_consensus::forward::WriteUnit,
+    ) -> OpenDbResult<opendb_consensus::forward::ForwardOutcome> {
+        use opendb_consensus::forward::{ForwardClientError, UnitMode};
+        use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
+        let budgets = self.database.shared.write_budgets();
+        let policy = NotLeaderRetryPolicy::from_deadline_ms(budgets.discovery.as_millis() as u64);
+        let started = std::time::Instant::now();
+        let mut attempt: u32 = 0;
+        loop {
+            let Some((leader_id, _)) = self.leader_hint().await else {
+                let elapsed = started.elapsed();
+                if !policy.should_retry(elapsed) {
+                    return Err(OpenDbError::NotLeader {
+                        leader_id: None,
+                        leader_addr: None,
+                    });
+                }
+                let delay = policy.delay_for_attempt(attempt, elapsed);
+                attempt = attempt.saturating_add(1);
+                if delay.is_zero() {
+                    return Err(OpenDbError::NotLeader {
+                        leader_id: None,
+                        leader_addr: None,
+                    });
+                }
+                tokio::time::sleep(delay).await;
+                continue;
+            };
+            self.forward_request_seq = self.forward_request_seq.saturating_add(1);
+            let request_id = self.forward_request_seq;
+            match self
+                .database
+                .shared
+                .forward_to_leader(leader_id, unit, request_id)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(ForwardClientError::NotSent(_)) => {
+                    let elapsed = started.elapsed();
+                    if !policy.should_retry(elapsed) {
+                        return Err(OpenDbError::NotLeader {
+                            leader_id: Some(leader_id),
+                            leader_addr: None,
+                        });
+                    }
+                    let delay = policy.delay_for_attempt(attempt, elapsed);
+                    attempt = attempt.saturating_add(1);
+                    if delay.is_zero() {
+                        return Err(OpenDbError::NotLeader {
+                            leader_id: Some(leader_id),
+                            leader_addr: None,
+                        });
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                Err(ForwardClientError::AfterSend(message)) => {
+                    if unit.mode == UnitMode::Commit {
+                        return Err(OpenDbError::OutcomeUnknown(message));
+                    }
+                    // DryRun transport failure is definite (§3.7): fall
+                    // through to re-resolution within R.
+                    let elapsed = started.elapsed();
+                    if !policy.should_retry(elapsed) {
+                        return Err(OpenDbError::NotLeader {
+                            leader_id: Some(leader_id),
+                            leader_addr: None,
+                        });
+                    }
+                    tokio::time::sleep(policy.delay_for_attempt(attempt, elapsed)).await;
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    async fn note_forward_committed(&mut self, last_tx_id: Option<u64>) {
+        if let Some(last) = last_tx_id {
+            self.min_applied_tx_id = self.min_applied_tx_id.max(last);
+            let _ = self.wait_for_min_applied().await;
+        }
+    }
+
+    /// Forwarding interception for `execute_sql` (design §3.6). Returns
+    /// `Some` when the statement was handled by forwarding; `None` lets
+    /// the local path run.
+    #[cfg(feature = "test-forward-auth")]
+    async fn execute_sql_forwarded(
+        &mut self,
+        sql: &str,
+        statement: &Statement,
+    ) -> OpenDbResult<Option<QueryResult>> {
+        use opendb_consensus::forward::{ForwardOutcome, UnitMode, WriteUnit};
+        if matches!(statement, Statement::Rollback) {
+            return Ok(None);
+        }
+        if self.aborted {
+            if matches!(statement, Statement::Commit) {
+                // E state: COMMIT returns ROLLBACK and enters I (§3.6).
+                self.aborted = false;
+                self.forward_txn = None;
+                self.txn_clock_micros = None;
+                return Ok(Some(QueryResult::Command {
+                    tag: "ROLLBACK".to_owned(),
+                }));
+            }
+            return Ok(None);
+        }
+        if matches!(statement, Statement::Begin) {
+            if self.transaction.is_some() || self.forward_txn.is_some() {
+                return Ok(None);
+            }
+            if self.leader_hint().await.is_some() {
+                let clock_micros = opendb_sql::executor::now_micros();
+                self.txn_clock_micros = Some(clock_micros);
+                self.forward_txn = Some(ForwardTxnBuffer {
+                    clock_micros,
+                    statements: Vec::new(),
+                    results: Vec::new(),
+                });
+                return Ok(Some(QueryResult::Command {
+                    tag: "BEGIN".to_owned(),
+                }));
+            }
+            return Ok(None);
+        }
+        if matches!(statement, Statement::Commit) {
+            let Some(buffer) = self.forward_txn.clone() else {
+                return Ok(None);
+            };
+            if buffer.statements.is_empty() {
+                self.forward_txn = None;
+                self.txn_clock_micros = None;
+                return Ok(Some(QueryResult::Command {
+                    tag: "COMMIT".to_owned(),
+                }));
+            }
+            let unit = WriteUnit {
+                clock_micros: buffer.clock_micros,
+                statements: buffer.statements.clone(),
+                mode: UnitMode::Commit,
+            };
+            // The buffer detaches only on a definite remote outcome
+            // (design §3.6); discovery expiry retains it for the client.
+            return match self.forward_with_resolution(&unit).await {
+                Ok(ForwardOutcome::Committed {
+                    results,
+                    last_tx_id,
+                    ..
+                }) => {
+                    self.forward_txn = None;
+                    self.txn_clock_micros = None;
+                    let actual: Vec<QueryResult> =
+                        results.iter().map(from_forward_result).collect();
+                    if !results_match(&buffer.results, &actual) {
+                        return Err(OpenDbError::SerializationFailure(
+                            "transaction replay results changed at COMMIT".to_owned(),
+                        ));
+                    }
+                    self.note_forward_committed(last_tx_id).await;
+                    Ok(Some(QueryResult::Command {
+                        tag: "COMMIT".to_owned(),
+                    }))
+                }
+                Ok(ForwardOutcome::Completed { results }) => {
+                    self.forward_txn = None;
+                    self.txn_clock_micros = None;
+                    let actual: Vec<QueryResult> =
+                        results.iter().map(from_forward_result).collect();
+                    if !results_match(&buffer.results, &actual) {
+                        return Err(OpenDbError::SerializationFailure(
+                            "transaction replay results changed at COMMIT".to_owned(),
+                        ));
+                    }
+                    Ok(Some(QueryResult::Command {
+                        tag: "COMMIT".to_owned(),
+                    }))
+                }
+                Ok(ForwardOutcome::Rejected {
+                    sqlstate,
+                    message,
+                    hint,
+                    ..
+                }) => {
+                    self.forward_txn = None;
+                    self.txn_clock_micros = None;
+                    Err(rejected_to_error(&sqlstate, &message, hint))
+                }
+                Ok(ForwardOutcome::Unknown { message }) => {
+                    self.forward_txn = None;
+                    self.txn_clock_micros = None;
+                    Err(OpenDbError::OutcomeUnknown(message))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        if self.forward_txn.is_some() {
+            let (clock_micros, mut statements, expected) = {
+                let buffer = self.forward_txn.as_ref().expect("forward buffer");
+                (
+                    buffer.clock_micros,
+                    buffer.statements.clone(),
+                    buffer.results.clone(),
+                )
+            };
+            statements.push(sql.to_owned());
+            let unit = WriteUnit {
+                clock_micros,
+                statements: statements.clone(),
+                mode: UnitMode::DryRun,
+            };
+            return match self.forward_with_resolution(&unit).await {
+                Ok(ForwardOutcome::Completed { results })
+                | Ok(ForwardOutcome::Committed { results, .. }) => {
+                    let actual: Vec<QueryResult> =
+                        results.iter().map(from_forward_result).collect();
+                    if actual.len() != statements.len()
+                        || !results_match(&expected, &actual[..expected.len()])
+                    {
+                        self.forward_txn = None;
+                        self.txn_clock_micros = None;
+                        self.aborted = true;
+                        return Err(OpenDbError::SerializationFailure(
+                            "transaction replay results changed".to_owned(),
+                        ));
+                    }
+                    let final_result = actual.last().cloned().unwrap_or(QueryResult::Command {
+                        tag: "OK".to_owned(),
+                    });
+                    let buffer = self.forward_txn.as_mut().expect("forward buffer");
+                    buffer.statements = statements;
+                    buffer.results = actual;
+                    Ok(Some(final_result))
+                }
+                Ok(ForwardOutcome::Rejected {
+                    sqlstate,
+                    message,
+                    hint,
+                    ..
+                }) => {
+                    self.forward_txn = None;
+                    self.txn_clock_micros = None;
+                    self.aborted = true;
+                    Err(rejected_to_error(&sqlstate, &message, hint))
+                }
+                Ok(ForwardOutcome::Unknown { message }) => {
+                    Err(OpenDbError::OutcomeUnknown(message))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        if self.transaction.is_none() && self.leader_hint().await.is_some() {
+            let unit = WriteUnit {
+                clock_micros: opendb_sql::executor::now_micros(),
+                statements: vec![sql.to_owned()],
+                mode: UnitMode::Commit,
+            };
+            return match self.forward_with_resolution(&unit).await {
+                Ok(ForwardOutcome::Committed {
+                    results,
+                    last_tx_id,
+                    ..
+                }) => {
+                    self.note_forward_committed(last_tx_id).await;
+                    Ok(Some(results.last().map(from_forward_result).unwrap_or(
+                        QueryResult::Command {
+                            tag: "OK".to_owned(),
+                        },
+                    )))
+                }
+                Ok(ForwardOutcome::Completed { results }) => {
+                    Ok(Some(results.last().map(from_forward_result).unwrap_or(
+                        QueryResult::Command {
+                            tag: "OK".to_owned(),
+                        },
+                    )))
+                }
+                Ok(ForwardOutcome::Rejected {
+                    sqlstate,
+                    message,
+                    hint,
+                    ..
+                }) => Err(rejected_to_error(&sqlstate, &message, hint)),
+                Ok(ForwardOutcome::Unknown { message }) => {
+                    Err(OpenDbError::OutcomeUnknown(message))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        Ok(None)
+    }
+
+    #[allow(dead_code)]
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        self.execute_at(statement, self.txn_clock_micros).await
+    }
+
+    /// Execute SQL text with the origin clock captured for this
+    /// statement (at BEGIN for a transaction, else at receipt) —
+    /// design §3.6. The pgwire layer calls this; `execute(Statement)`
+    /// remains for programmatic callers.
+    pub async fn execute_sql(&mut self, sql: &str) -> OpenDbResult<QueryResult> {
+        let provisional = self
+            .txn_clock_micros
+            .unwrap_or_else(opendb_sql::executor::now_micros);
+        let statement = opendb_sql::parser::parse_at(sql, provisional)?;
+        #[cfg(feature = "test-forward-auth")]
+        {
+            if let Some(result) = self.execute_sql_forwarded(sql, &statement).await? {
+                return Ok(result);
+            }
+        }
+        // Repeated COMMIT warns 25P01 and proposes nothing (design §3.6);
+        // the statement-API COMMIT outside a transaction stays a no-op
+        // tag for existing programmatic callers.
+        if matches!(statement, Statement::Commit) && self.transaction.is_none() && !self.aborted {
+            #[cfg(feature = "test-forward-auth")]
+            if self.forward_txn.is_some() {
+                return Err(OpenDbError::Sql(
+                    "25P01: there is no transaction in progress".to_owned(),
+                ));
+            }
+            return Err(OpenDbError::Sql(
+                "25P01: there is no transaction in progress".to_owned(),
+            ));
+        }
+        let clock = if matches!(statement, Statement::Begin) {
+            None
+        } else {
+            Some(provisional)
+        };
+        self.execute_at(statement, clock).await
+    }
+
+    async fn execute_at(
+        &mut self,
+        statement: Statement,
+        autocommit_clock: Option<i64>,
+    ) -> OpenDbResult<QueryResult> {
         if matches!(statement, Statement::Rollback) {
             return self.rollback_transaction().await;
         }
@@ -1671,9 +2186,16 @@ impl Session {
             Statement::Commit => return self.commit_transaction().await,
             _ => {}
         }
+        self.wait_for_min_applied().await?;
         let Some(buffer) = self.transaction.as_mut() else {
-            return self.database.execute(statement).await;
+            return self
+                .database
+                .execute_with_clock(statement, autocommit_clock)
+                .await;
         };
+        self.database
+            .engine
+            .set_clock_micros(Some(buffer.clock_micros));
         if statement.is_read() {
             if buffer.opener.is_none() {
                 self.database.refresh_engine_from_wal().await?;
@@ -1732,12 +2254,15 @@ impl Session {
         }
         // No projection capture here: the transaction's read view is only
         // meaningful once its first statement has replayed the commit stream.
+        let clock_micros = opendb_sql::executor::now_micros();
+        self.txn_clock_micros = Some(clock_micros);
         self.transaction = Some(TransactionBuffer {
             opener: None,
             pending_records: Vec::new(),
             owner: Arc::new(ReservationOwner::new(
                 self.database.shared.reservations.clone(),
             )),
+            clock_micros,
         });
         Ok(QueryResult::Command {
             tag: "BEGIN".to_owned(),
@@ -1759,10 +2284,12 @@ impl Session {
                 tag: "COMMIT".to_owned(),
             });
         };
+        self.txn_clock_micros = None;
         let TransactionBuffer {
             opener,
             pending_records,
             owner,
+            clock_micros: _,
         } = buffer;
         // `BEGIN; COMMIT;` with no write recorded nothing, so there is nothing
         // to flush and no reason to replay the whole stream afterwards.
@@ -1801,6 +2328,11 @@ impl Session {
     /// replayed, and the next read replays the rest.
     async fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
         self.aborted = false;
+        self.txn_clock_micros = None;
+        #[cfg(feature = "test-forward-auth")]
+        {
+            self.forward_txn = None;
+        }
         if let Some(buffer) = self.transaction.take()
             && let Some(opener) = buffer.opener
         {
@@ -2397,6 +2929,121 @@ mod session_txn {
     };
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn follower_session_forwards_autocommit_and_transaction_to_leader() {
+        // Design §3.6/§4 e2e: a follower session forwards autocommit
+        // units and replays its transaction prefix at COMMIT; the
+        // leader's WAL gains exactly the forwarded groups in order.
+        use opendb_consensus::forward::{ForwardHandler, ForwardServer};
+        use opendb_consensus::root_range::RootRangeAuthority;
+        use std::collections::{BTreeMap as StdBTreeMap, HashSet};
+        use std::time::Duration as StdDuration;
+
+        // Deterministic fixture shape: a standalone leader plus a static
+        // follower whose configured leader is node 0. The forward
+        // ingress is the only network hop under test.
+        let leader_dir = tempfile::tempdir().unwrap();
+        let follower_dir = tempfile::tempdir().unwrap();
+        let leader_root = RootRange::new(leader_dir.path());
+        let leader_shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&leader_root))
+                .await
+                .expect("open leader shared"),
+        );
+        {
+            let mut leader_db = crate::database::Database::attach((*leader_shared).clone())
+                .await
+                .expect("attach leader database");
+            leader_db
+                .execute(parse("CREATE TABLE t (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create table on leader");
+        }
+        let follower_root = RootRange::new_with_authority(
+            follower_dir.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:7000".to_string())),
+        );
+
+        let handler_shared = Arc::clone(&leader_shared);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            Box::pin(async move { shared.execute_forward_unit(envelope).await })
+        });
+        let forward_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forward listener");
+        let forward_addr = forward_listener.local_addr().expect("forward addr");
+        let forward_server = Arc::new(ForwardServer::new(
+            0,
+            HashSet::from([0_u64, 1_u64]),
+            handler,
+            StdDuration::from_secs(10),
+        ));
+        let forward_task = tokio::spawn(async move {
+            let _ = forward_server.serve_on(forward_listener).await;
+        });
+
+        let follower_shared = SharedDatabase::open_with_root_range(Arc::clone(&follower_root))
+            .await
+            .expect("open follower shared");
+        follower_shared
+            .configure_test_forwarding(1, StdBTreeMap::from([(0_u64, forward_addr.to_string())]));
+        let mut session = Session::open(follower_shared)
+            .await
+            .expect("follower session");
+
+        session
+            .execute_sql("INSERT INTO t VALUES (1)")
+            .await
+            .expect("forwarded autocommit insert");
+        assert_eq!(
+            session.execute_sql("BEGIN").await.expect("forwarded begin"),
+            QueryResult::Command {
+                tag: "BEGIN".to_owned()
+            }
+        );
+        session
+            .execute_sql("INSERT INTO t VALUES (2)")
+            .await
+            .expect("dry-run insert in forwarded txn");
+        let selected = session
+            .execute_sql("SELECT * FROM t ORDER BY id")
+            .await
+            .expect("dry-run select in forwarded txn");
+        let QueryResult::Rows { rows, .. } = selected else {
+            panic!("expected rows, got {selected:?}");
+        };
+        assert_eq!(
+            rows.len(),
+            2,
+            "prefix replay sees autocommitted row plus own"
+        );
+        assert_eq!(
+            session
+                .execute_sql("COMMIT")
+                .await
+                .expect("forwarded commit"),
+            QueryResult::Command {
+                tag: "COMMIT".to_owned()
+            }
+        );
+
+        let (records, _) = leader_root
+            .replay_with_wal_len()
+            .await
+            .expect("leader replay");
+        let tx_ids: Vec<u64> = records.iter().map(|record| record.tx_id.0).collect();
+        assert!(
+            tx_ids.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "leader tx ids stay gapless: {tx_ids:?}"
+        );
+        // create (autocommit on leader) + forwarded insert + forwarded txn insert.
+        assert_eq!(records.len(), 4, "bootstrap + create + 2 forwarded inserts");
+
+        forward_task.abort();
+    }
 
     #[cfg(feature = "test-forward-auth")]
     #[tokio::test]
