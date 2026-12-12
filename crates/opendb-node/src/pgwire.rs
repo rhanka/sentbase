@@ -204,6 +204,9 @@ enum PortalState {
         rows: Vec<Vec<Value>>,
         next: usize,
         bytes: usize,
+        /// Completion tag the engine computed for a write that returned rows
+        /// (`INSERT 0 n` under ON CONFLICT), kept over the statement's family.
+        command_tag: Option<String>,
     },
     Done {
         tag: String,
@@ -343,6 +346,7 @@ async fn handle_connection(
                         "08P01",
                         &format!("{error:#}"),
                         None,
+                        None,
                     )?;
                     let _ = stream.write_all(&buffer).await;
                 }
@@ -370,6 +374,7 @@ async fn handle_connection(
                             &mut buffer,
                             "08P01",
                             &format!("invalid message format: {error:#}"),
+                            None,
                             None,
                         )?;
                         push_ready_for_query(&mut buffer, session.txn)?;
@@ -408,15 +413,26 @@ async fn handle_connection(
                 if error.downcast_ref::<std::io::Error>().is_some() {
                     return Err(error);
                 }
-                let (code, message, hint) = match error.downcast_ref::<ProtocolError>() {
-                    Some(protocol) => (protocol.code, protocol.message.clone(), None),
-                    None => match error.downcast_ref::<OpenDbError>() {
-                        Some(db) => error_code_message_hint(db),
-                        None => ("08P01", format!("{error:#}"), None),
-                    },
-                };
                 let mut buffer = Vec::new();
-                push_error_response_with_sqlstate(&mut buffer, code, &message, hint.as_deref())?;
+                match error.downcast_ref::<ProtocolError>() {
+                    Some(protocol) => push_error_response_with_sqlstate(
+                        &mut buffer,
+                        protocol.code,
+                        &protocol.message,
+                        None,
+                        None,
+                    )?,
+                    None => match error.downcast_ref::<OpenDbError>() {
+                        Some(db) => push_open_db_error_response(&mut buffer, db)?,
+                        None => push_error_response_with_sqlstate(
+                            &mut buffer,
+                            "08P01",
+                            &format!("{error:#}"),
+                            None,
+                            None,
+                        )?,
+                    },
+                }
                 stream.write_all(&buffer).await?;
                 session.failed = true;
                 session.note_error();
@@ -869,6 +885,7 @@ async fn materialize(
             columns,
             column_types,
             rows,
+            command_tag,
         } => {
             if let Some(promised) = &portal.described {
                 let renamed = promised.exact_names
@@ -918,6 +935,7 @@ async fn materialize(
                 rows,
                 next: 0,
                 bytes,
+                command_tag,
             };
         }
     }
@@ -1424,6 +1442,7 @@ async fn describe_shape(
                     columns,
                     column_types,
                     rows,
+                    ..
                 } => {
                     let mut oids = derive_oids(&resolve_row_description_types(
                         &columns,
@@ -1604,7 +1623,11 @@ async fn handle_execute(
     let mut encoded = Ok(());
     match &mut portal.state {
         PortalState::Rows {
-            types, rows, next, ..
+            types,
+            rows,
+            next,
+            command_tag,
+            ..
         } => {
             // Execute never sends a RowDescription: Describe does.
             let remaining = rows.len() - *next;
@@ -1625,7 +1648,8 @@ async fn handle_execute(
             if max_rows > 0 && take == max_rows {
                 push_message(&mut buffer, b's', &[])?;
             } else {
-                push_command_complete(&mut buffer, &tag.tag(take))?;
+                let completion = command_tag.clone().unwrap_or_else(|| tag.tag(take));
+                push_command_complete(&mut buffer, &completion)?;
                 portal.state = PortalState::Done { tag: tag.tag(0) };
             }
         }
@@ -1638,7 +1662,7 @@ async fn handle_execute(
             None => ("XX000", format!("{error:#}")),
         };
         let mut failure = Vec::new();
-        push_error_response_with_sqlstate(&mut failure, code, &message, None)?;
+        push_error_response_with_sqlstate(&mut failure, code, &message, None, None)?;
         stream.write_all(&failure).await?;
         return Ok(Flow::Failed);
     }
@@ -2408,7 +2432,7 @@ fn resolve_row_description_types(
                 Value::Bool(_) => ColumnType::Bool,
                 Value::Float64(_) => ColumnType::Float64,
                 Value::Timestamp(_) => ColumnType::Timestamp,
-                Value::Json(_) => ColumnType::Json,
+                Value::Json(_) | Value::JsonKey { .. } => ColumnType::Json,
                 Value::Null => ColumnType::Text,
             };
         }
@@ -2473,6 +2497,7 @@ fn value_to_binary(value: &Value, announced: Option<i32>) -> anyhow::Result<Vec<
             Value::Float64(value) => value.to_be_bytes().to_vec(),
             Value::Timestamp(value) => timestamp_to_pg(*value)?,
             Value::Json(value) => jsonb_bytes(value),
+            Value::JsonKey { canonical, json } => jsonb_text(json.as_deref().unwrap_or(canonical)),
             Value::Null => Vec::new(),
         });
     };
@@ -2514,6 +2539,12 @@ fn value_to_binary(value: &Value, announced: Option<i32>) -> anyhow::Result<Vec<
         }
         (OID_JSONB, Value::Json(value)) => jsonb_bytes(value),
         (OID_JSON, Value::Json(value)) => json_text(value).into_bytes(),
+        (OID_JSONB, Value::JsonKey { canonical, json }) => {
+            jsonb_text(json.as_deref().unwrap_or(canonical))
+        }
+        (OID_JSON, Value::JsonKey { canonical, json }) => {
+            json.as_deref().unwrap_or(canonical).as_bytes().to_vec()
+        }
         _ => return Err(mismatch()),
     })
 }
@@ -2531,8 +2562,14 @@ fn json_text(value: &serde_json::Value) -> String {
 }
 
 fn jsonb_bytes(value: &serde_json::Value) -> Vec<u8> {
+    jsonb_text(&json_text(value))
+}
+
+/// JSONB wire format: a version byte followed by the JSON text. A `JsonKey`
+/// value keeps its exact decimal spelling, so it is encoded from that text.
+fn jsonb_text(text: &str) -> Vec<u8> {
     let mut out = vec![1_u8];
-    out.extend_from_slice(json_text(value).as_bytes());
+    out.extend_from_slice(text.as_bytes());
     out
 }
 
@@ -2576,6 +2613,7 @@ fn value_to_text(value: &Value) -> anyhow::Result<String> {
         Value::Float64(value) => format!("{value}"),
         Value::Timestamp(value) => format_timestamp_micros(*value)?,
         Value::Json(value) => json_text(value),
+        Value::JsonKey { canonical, json } => json.clone().unwrap_or_else(|| canonical.clone()),
         Value::Null => String::new(),
     })
 }
@@ -2604,8 +2642,17 @@ fn format_timestamp_micros(micros: i64) -> anyhow::Result<String> {
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
+    if let OpenDbError::DuplicateKey { detail, .. } = error {
+        return push_error_response_with_sqlstate(
+            buffer,
+            sqlstate(error),
+            &error.to_string(),
+            Some(detail),
+            None,
+        );
+    }
     let (code, message, hint) = error_code_message_hint(error);
-    push_error_response_with_sqlstate(buffer, code, &message, hint.as_deref())
+    push_error_response_with_sqlstate(buffer, code, &message, None, hint.as_deref())
 }
 
 /// Decode an error into its wire SQLSTATE, message, and optional HINT.
@@ -2628,7 +2675,8 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "22P02", "42883", "25P02", "08P01", "54000", "22008", "0A000", "42703", "42P01",
+        "54001", "54000", "22P02", "22003", "22008", "0A000", "42883", "42703", "42704", "42P01",
+        "42P07", "40001", "40P01", "25P02", "08P01",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -2652,6 +2700,9 @@ fn sqlstate(error: &OpenDbError) -> &'static str {
         OpenDbError::Sql(_) => "42601",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
+        OpenDbError::DuplicateKey { .. } => "23505",
+        OpenDbError::InvalidConflictTarget => "42P10",
+        OpenDbError::NotNullViolation { .. } => "23502",
         OpenDbError::Storage(_) => "XX000",
     }
 }
@@ -2660,9 +2711,10 @@ fn push_error_response_with_sqlstate(
     buffer: &mut Vec<u8>,
     sqlstate: &str,
     message: &str,
+    detail: Option<&str>,
     hint: Option<&str>,
 ) -> anyhow::Result<()> {
-    push_error_response_full(buffer, "ERROR", sqlstate, message, hint)
+    push_error_response_full(buffer, "ERROR", sqlstate, message, detail, hint)
 }
 
 fn push_error_response_full(
@@ -2670,6 +2722,7 @@ fn push_error_response_full(
     severity: &str,
     sqlstate: &str,
     message: &str,
+    detail: Option<&str>,
     hint: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut payload = Vec::new();
@@ -2682,6 +2735,11 @@ fn push_error_response_full(
     payload.push(b'M');
     payload.extend_from_slice(message.as_bytes());
     payload.push(0);
+    if let Some(detail) = detail {
+        payload.push(b'D');
+        payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
     if let Some(hint) = hint {
         payload.push(b'H');
         payload.extend_from_slice(hint.as_bytes());
@@ -2725,6 +2783,7 @@ async fn write_query_result(
             columns,
             column_types,
             rows,
+            command_tag,
         }) => {
             let row_count = rows.len();
             let resolved_types = resolve_row_description_types(&columns, &column_types, &rows);
@@ -2733,7 +2792,8 @@ async fn write_query_result(
             for row in rows {
                 push_data_row(&mut buffer, &row, &[], &oids)?;
             }
-            push_command_complete(&mut buffer, &tag.tag(row_count))?;
+            let command_tag = command_tag.unwrap_or_else(|| tag.tag(row_count));
+            push_command_complete(&mut buffer, &command_tag)?;
         }
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
@@ -2779,6 +2839,14 @@ mod tests {
     /// Returns the number of DataRow messages, plus the SQLSTATE when the
     /// server rejected the statement.
     async fn query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(usize, Option<String>)> {
+        let (rows, error, _) = query_with_tag(stream, sql).await?;
+        Ok((rows, error))
+    }
+
+    async fn query_with_tag(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<(usize, Option<String>, Option<String>)> {
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
         let mut frame = vec![b'Q'];
@@ -2788,6 +2856,7 @@ mod tests {
 
         let mut error = None;
         let mut rows = 0usize;
+        let mut command = None;
         loop {
             let Some((tag, payload)) = read_tagged_frame(stream).await? else {
                 bail!("connection closed while reading {sql}");
@@ -2795,22 +2864,26 @@ mod tests {
             match tag {
                 b'E' => error = Some(error_message_code(&payload)),
                 b'D' => rows += 1,
-                b'Z' => return Ok((rows, error)),
+                b'C' => command = Some(cstring_payload(&payload)?.to_owned()),
+                b'Z' => return Ok((rows, error, command)),
                 _ => {}
             }
         }
     }
 
-    /// Extracts the SQLSTATE from an ErrorResponse. The payload is a sequence
-    /// of `code\0value\0` pairs terminated by an empty field.
+    /// Extracts SQLSTATE from ErrorResponse fields (one type byte and a C string).
     fn error_message_code(payload: &[u8]) -> String {
         let mut cursor = 0usize;
-        while let Ok(field) = read_cstring_from(payload, &mut cursor) {
-            if field.is_empty() {
+        while let Some(&field) = payload.get(cursor) {
+            if field == 0 {
                 break;
             }
-            if let Some(code) = field.strip_prefix('C') {
-                return code.to_owned();
+            cursor += 1;
+            let Ok(value) = read_cstring_from(payload, &mut cursor) else {
+                break;
+            };
+            if field == b'C' {
+                return value.to_owned();
             }
         }
         String::from("unknown")
@@ -2857,6 +2930,192 @@ mod tests {
             sqlstate(&OpenDbError::Sql("bad query".to_string())),
             "42601"
         );
+    }
+
+    #[test]
+    fn composite_primary_key_violation_encodes_pgwire_sqlstate_message_and_detail() {
+        let mut engine = opendb_sql::executor::SqlEngine::default();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b TEXT, PRIMARY KEY (a, b))",
+            "INSERT INTO pairs VALUES (1, 'two')",
+        ] {
+            engine
+                .execute(opendb_sql::parser::parse(sql).unwrap())
+                .unwrap();
+        }
+        let insert = opendb_sql::parser::parse("INSERT INTO pairs VALUES (1, 'two')").unwrap();
+        let error = engine.execute(insert).unwrap_err();
+        let mut frame = Vec::new();
+        push_open_db_error_response(&mut frame, &error).unwrap();
+        assert_eq!(frame[0], b'E');
+        assert_eq!(
+            &frame[5..],
+            b"SERROR\0C23505\0Mduplicate key value violates unique constraint \"pairs_pkey\"\0DKey (a, b)=(1, two) already exists.\0\0"
+        );
+    }
+
+    #[test]
+    fn named_primary_key_reports_its_persisted_name_in_duplicate_diagnostics() {
+        let mut engine = opendb_sql::executor::SqlEngine::default();
+        for sql in [
+            "CREATE TABLE pairs (a INT, b TEXT, CONSTRAINT custom_pk PRIMARY KEY (a, b))",
+            "INSERT INTO pairs VALUES (1, 'two')",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        let mut reopened = opendb_sql::executor::SqlEngine::from_commits(
+            serde_json::from_slice(&persisted).unwrap(),
+        )
+        .unwrap();
+        let error = reopened
+            .execute(parse("INSERT INTO pairs VALUES (1, 'two')").unwrap())
+            .unwrap_err();
+        let mut response = Vec::new();
+        push_open_db_error_response(&mut response, &error).unwrap();
+        assert_eq!(error_message_code(&response[5..]), "23505");
+        assert!(String::from_utf8_lossy(&response[5..]).contains("\"custom_pk\""));
+    }
+
+    #[tokio::test]
+    async fn conflict_target_and_key_errors_have_postgres_sqlstates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = RootRange::new(temp_dir.path());
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root))
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_on(listener, shared));
+        let (mut client, _) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE pairs (a FLOAT8, b INT, PRIMARY KEY (a,b))"
+            )
+            .await
+            .unwrap(),
+            (0, None)
+        );
+        let before = root.replay_with_wal_len().await.unwrap().1;
+        for (sql, code) in [
+            (
+                "ALTER TABLE pairs ADD CONSTRAINT pairs_pkey UNIQUE (b)",
+                "42P07",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a) DO NOTHING",
+                "42P10",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) WHERE b > 0 DO NOTHING",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) DO UPDATE SET b = 3",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT (a,b) DO NOTHING garbage",
+                "0A000",
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, NULL) ON CONFLICT DO NOTHING",
+                "23502",
+            ),
+            ("INSERT INTO pairs (a) VALUES (1)", "23502"),
+            ("INSERT INTO pairs VALUES (1e309, 1)", "22003"),
+        ] {
+            assert_eq!(
+                query(&mut client, sql).await.unwrap(),
+                (0, Some(code.to_owned())),
+                "{sql}"
+            );
+        }
+        assert_eq!(root.replay_with_wal_len().await.unwrap().1, before);
+        assert_eq!(
+            query(&mut client, "INSERT INTO pairs VALUES (1, 2)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM pairs").await.unwrap(),
+            (1, None)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn insert_conflict_returning_emits_rows_and_insert_completion_counts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(RootRange::new(temp_dir.path()))
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_on(listener, shared));
+        let (mut client, _) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE pairs (a INT, b INT, CONSTRAINT custom_pk PRIMARY KEY (a,b))"
+            )
+            .await
+            .unwrap(),
+            (0, None)
+        );
+        for (sql, count, returning_rows) in [
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON\nCONFLICT (b,a) DO NOTHING\nRETURNING *",
+                1,
+                1,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT ON CONSTRAINT custom_pk DO NOTHING RETURNING *",
+                0,
+                0,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2), (2, 3), (2, 3), (3, 4) ON CONFLICT DO NOTHING RETURNING b",
+                2,
+                2,
+            ),
+            (
+                "INSERT INTO pairs VALUES (1, 2) ON CONFLICT DO NOTHING",
+                0,
+                0,
+            ),
+            ("INSERT INTO pairs VALUES (4, 5), (5, 6)", 2, 0),
+        ] {
+            assert_eq!(
+                query_with_tag(&mut client, sql).await.unwrap(),
+                (returning_rows, None, Some(format!("INSERT 0 {count}"))),
+                "{sql}"
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn deadlock_and_aborted_transaction_errors_use_their_wire_codes() {
+        for (code, message) in [
+            ("40P01", "deadlock detected"),
+            ("25P02", "current transaction is aborted"),
+        ] {
+            let mut response = Vec::new();
+            let error = OpenDbError::Sql(format!("{code}: {message}"));
+            push_open_db_error_response(&mut response, &error).unwrap();
+            assert_eq!(error_message_code(&response[5..]), code);
+            assert_eq!(
+                &response[5..],
+                format!("SERROR\0C{code}\0M{message}\0\0").as_bytes()
+            );
+        }
     }
 
     #[test]

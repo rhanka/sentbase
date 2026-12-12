@@ -14,7 +14,7 @@
 
 Implement the approved design:
 
-- `docs/superpowers/specs/2026-05-11-opendb-milestone-2-sprint-4-design.md`
+- `docs/specs/2026-05-11-opendb-milestone-2-sprint-4-design.md`
 
 ## File Structure
 

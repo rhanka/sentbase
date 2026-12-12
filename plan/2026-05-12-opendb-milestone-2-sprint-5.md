@@ -7,7 +7,7 @@ share JSON contract review with the node owner).
 
 ## Source Spec
 
-`docs/superpowers/specs/2026-05-12-opendb-milestone-2-sprint-5-design.md`.
+`docs/specs/2026-05-12-opendb-milestone-2-sprint-5-design.md`.
 
 ## File Structure
 
