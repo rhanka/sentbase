@@ -2021,9 +2021,11 @@ async fn handle_execute(
         && let Err(error) = materialize(database, session, &mut portal).await
     {
         // The failed portal is dropped, as PostgreSQL does.
+        let fatal = matches!(error, OpenDbError::OutcomeUnknown(_));
         push_open_db_error_response(&mut buffer, &error)?;
         write_and_flush(stream, &buffer).await?;
-        return Ok(Flow::Failed);
+        // Fatal 08007 (design §3.6): the error is already sent; close.
+        return Ok(if fatal { Flow::Close } else { Flow::Failed });
     }
 
     let tag = portal.tag;
@@ -2761,9 +2763,10 @@ async fn execute_simple_query(
         let ended = database.execute(Statement::Commit).await;
         session.end_transaction();
         if let Err(error) = ended {
+            let fatal = matches!(error, OpenDbError::OutcomeUnknown(_));
             write_query_result(stream, Err(error), session.txn, TagKind::Select, Vec::new())
                 .await?;
-            return Ok(false);
+            return Ok(fatal);
         }
     }
     session.statements.remove("");
@@ -2784,9 +2787,12 @@ async fn execute_simple_query(
             (Err(error), TagKind::Select)
         }
     };
+    let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
     let notices = std::mem::take(&mut session.notices);
+    // Fatal 08007 gets no ReadyForQuery (suppressed in write_query_result);
+    // the caller closes the session.
     write_query_result(stream, result, session.txn, tag, notices).await?;
-    Ok(false)
+    Ok(fatal)
 }
 
 /// Outcome of the copy sub-protocol once the client stopped sending.
@@ -3387,6 +3393,19 @@ async fn write_copy_in_response(
 }
 
 fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> anyhow::Result<()> {
+    // Design §3.6: 08007 is fatal — FATAL severity, then the session
+    // closes without ReadyForQuery (handled by the query drivers).
+    if matches!(error, OpenDbError::OutcomeUnknown(_)) {
+        let decoded = decode_error(error);
+        return push_error_response_with_severity(
+            buffer,
+            "FATAL",
+            "08007",
+            &decoded.message,
+            decoded.detail.as_deref(),
+            decoded.hint.as_deref(),
+        );
+    }
     // The structured duplicate-key error carries its DETAIL separately, so it
     // reaches the client as a protocol DETAIL field instead of message text.
     if let OpenDbError::DuplicateKey { detail, .. } = error {
@@ -3542,6 +3561,17 @@ fn push_error_response_with_sqlstate(
     push_error_response_full(buffer, "ERROR", sqlstate, message, detail, hint, None)
 }
 
+fn push_error_response_with_severity(
+    buffer: &mut Vec<u8>,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) -> anyhow::Result<()> {
+    push_error_response_full(buffer, severity, sqlstate, message, detail, hint, None)
+}
+
 /// ErrorResponse with the optional DETAIL (`D`), HINT (`H`) and WHERE (`W`,
 /// PostgreSQL's CONTEXT) fields, in protocol order.
 fn push_error_fields(
@@ -3617,6 +3647,8 @@ async fn write_query_result(
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_notices(&mut buffer, notices)?;
+    // Fatal 08007 (design §3.6): no ReadyForQuery; the caller closes.
+    let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
     match result {
         Ok(QueryResult::Command { tag }) => push_command_complete(&mut buffer, &tag)?,
         Ok(QueryResult::Rows {
@@ -3637,7 +3669,9 @@ async fn write_query_result(
         }
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
-    push_ready_for_query(&mut buffer, txn)?;
+    if !fatal {
+        push_ready_for_query(&mut buffer, txn)?;
+    }
     write_and_flush(stream, &buffer).await?;
     Ok(())
 }
@@ -4178,6 +4212,112 @@ mod tests {
         assert_eq!(code, "42883");
         assert_eq!(message, "operator does not exist: integer || integer");
         assert!(hint.is_some());
+    }
+
+    /// Sends one simple query and returns its error SQLSTATE (if any),
+    /// command tag (if any) and the actual ReadyForQuery status byte.
+    async fn query_rfq_status(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<(Option<String>, Option<String>, u8)> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let mut frame = vec![b'Q'];
+        frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
+
+        let mut error = None;
+        let mut command = None;
+        loop {
+            let Some((tag, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading {sql}");
+            };
+            match tag {
+                b'E' => error = Some(error_message_code(&payload)),
+                b'C' => command = Some(cstring_payload(&payload)?.to_owned()),
+                b'Z' => {
+                    return Ok((error, command, payload.first().copied().unwrap_or(b'?')));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_unknown_error_uses_fatal_severity_and_08007() {
+        // Design §3.6: 08007 is fatal (FATAL severity, session closes).
+        let mut buffer = Vec::new();
+        push_open_db_error_response(
+            &mut buffer,
+            &OpenDbError::OutcomeUnknown("write may have committed".to_owned()),
+        )
+        .expect("encode fatal error");
+        let text = String::from_utf8_lossy(&buffer);
+        assert!(text.contains("FATAL"), "severity in {text:?}");
+        assert!(text.contains("08007"), "sqlstate in {text:?}");
+        assert!(!text.contains("ERROR"), "no non-fatal severity in {text:?}");
+    }
+
+    #[tokio::test]
+    async fn ready_for_query_tracks_actual_state_and_repeated_commit_warns() {
+        // Design §3.6/§4 Session states: ReadyForQuery carries the actual
+        // state (I/T), and a repeated COMMIT warns 25P01 proposing nothing.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
+        });
+        let (mut stream, _state) = connect(addr).await;
+
+        assert_eq!(
+            query_rfq_status(&mut stream, "CREATE TABLE t (id INT PRIMARY KEY)")
+                .await
+                .expect("create"),
+            (None, Some("CREATE TABLE".to_owned()), b'I')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "BEGIN").await.expect("begin"),
+            (None, Some("BEGIN".to_owned()), b'T')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "INSERT INTO t VALUES (1)")
+                .await
+                .expect("insert in txn"),
+            (None, Some("INSERT 0 1".to_owned()), b'T')
+        );
+        assert_eq!(
+            query_rfq_status(&mut stream, "COMMIT")
+                .await
+                .expect("commit"),
+            (None, Some("COMMIT".to_owned()), b'I')
+        );
+        let (error, _tag, status) = query_rfq_status(&mut stream, "COMMIT")
+            .await
+            .expect("repeated commit");
+        assert_eq!(
+            error.as_deref(),
+            Some("25P01"),
+            "repeated COMMIT warns 25P01"
+        );
+        assert_eq!(status, b'I', "repeated COMMIT stays idle");
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
