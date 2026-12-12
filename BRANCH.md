@@ -126,3 +126,10 @@ Scope decision: no planner or streaming executor on this branch; residual limits
 - [ ] Residual (follow-up Track item "pgwire semantic Parse via a typed planner"): JOIN ON / WHERE / ORDER BY / GROUP BY analysis for joins.
 - [ ] Residual (follow-up Track item "streaming executor for bounded portal reads"): result quota bound before materialization.
 - [ ] Commit size and PostgreSQL differential testing: unchanged (no owner exception; source-gap).
+
+## Review round 5 (ChatGPT) (`.h2a/REVIEW-sql26-chatgpt-r5.md`)
+- [x] Stale catalog in explicit transactions: `Session::sync_transaction_view` captures the execution snapshot (WAL replay) before Execute validates the promised shape, so a same-name type change committed by another session is rejected with 0A000. Test: `execute_rejects_a_same_name_type_change_in_an_explicit_transaction` (fails without the fix).
+- [x] Text-format Bind uses the resolved parameter OID (the one ParameterDescription reports), like binary: `SELECT $1` bound with the text `null` is the string `null`, never SQL NULL. Test: `text_bind_uses_the_resolved_parameter_type`.
+- [x] Describe fallback keeps aliases and derives result types from the AST without evaluation (`static_expr_oid`: jsonb-typed expressions JSONB, now/current_timestamp timestamp, literals by value, else TEXT); binary Execute matches. Test: `describe_fallback_keeps_aliases_and_function_result_types` asserts exact name, OID and binary bytes.
+- [ ] P2 commit size and PostgreSQL differential testing: out of scope (unchanged; source-gap).
+- Scope note: `expr_is_jsonb_typed` in `executor.rs` made `pub` (BR26-EX3 covers executor.rs).
