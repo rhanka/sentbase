@@ -4,6 +4,7 @@ pub mod forward;
 pub mod not_leader_retry;
 mod raft;
 pub mod root_range;
+pub mod write_unit;
 
 /// Whether this build carries the fixture forward authenticator
 /// (design §3.10). The release binary is built without it and rejects

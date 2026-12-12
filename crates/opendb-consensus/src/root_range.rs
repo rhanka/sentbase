@@ -1,5 +1,6 @@
+pub use crate::raft::RootRangeLogId;
 use crate::raft::{
-    RootRangeCommittedLeaderId, RootRangeLogId, RootRangeRaftHarness, RootRangeResponse,
+    RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
 };
 use opendb_common::perf_timing::PerfCounter;
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
@@ -26,6 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::Instant;
 
 // Milestone 1 keeps the public consensus boundary here. OpenRaft integration
 // must stay behind RootRange so SQL, storage, pgwire, and Kubernetes code do
@@ -178,7 +180,6 @@ pub struct RootRange {
     proposal_path: RootRangeProposalPath,
     semantic_append_lock: Arc<Mutex<()>>,
     pub(crate) semantic_append_cache: Arc<Mutex<SemanticAppendCache>>,
-    openraft_submit_lock: Arc<Mutex<()>>,
     /// Design §3.1/§3.8 single submission lane for leader proposals:
     /// one active reservation, bounded FIFO waiters, degraded flag set
     /// when an enqueued proposal's outcome stays unresolved.
@@ -260,7 +261,6 @@ impl RootRange {
             proposal_path: RootRangeProposalPath::Local(authority),
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
-            openraft_submit_lock: Arc::new(Mutex::new(())),
             proposal_lane: Arc::new(ProposalLane::new()),
             write_deadline_ms: Arc::new(AtomicU64::new(DEFAULT_WRITE_DEADLINE_MS)),
             bootstrap_replica_node_ids,
@@ -314,7 +314,6 @@ impl RootRange {
             proposal_path: RootRangeProposalPath::OpenRaft(Arc::clone(&raft)),
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
-            openraft_submit_lock: Arc::new(Mutex::new(())),
             proposal_lane: Arc::new(ProposalLane::new()),
             write_deadline_ms: Arc::new(AtomicU64::new(DEFAULT_WRITE_DEADLINE_MS)),
             bootstrap_replica_node_ids,
@@ -325,6 +324,28 @@ impl RootRange {
         Ok((root_range, RootRangePeerServer { raft }))
     }
 
+    pub fn is_raft_backed(&self) -> bool {
+        matches!(self.proposal_path, RootRangeProposalPath::OpenRaft(_))
+    }
+
+    pub fn check_proposal_leader(&self) -> OpenDbResult<()> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.as_leader_id().map(|_| ()),
+            RootRangeProposalPath::Local(_) => self.local_bootstrap_authority(),
+        }
+    }
+
+    pub async fn wait_for_applied(
+        &self,
+        floor: RootRangeLogId,
+        deadline: Instant,
+    ) -> OpenDbResult<()> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.wait_for_applied(floor, deadline).await,
+            RootRangeProposalPath::Local(_) => Ok(()),
+        }
+    }
+
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
@@ -332,26 +353,23 @@ impl RootRange {
     pub async fn ensure_bootstrapped(&self) -> OpenDbResult<()> {
         self.check_wal_health()?;
         match &self.proposal_path {
-            RootRangeProposalPath::OpenRaft(raft) => {
-                let _guard = self.openraft_submit_lock.lock().await;
-                let records = self.wal.read_all().await?;
-                let expected = self.expected_bootstrap_record();
-                match records.first() {
-                    None => {
-                        self.validate_apply_record(&expected)?;
-                        self.validate_replay_sequence(std::slice::from_ref(&expected))?;
-                        let response = raft
-                            .submit(RootRangeCommand::group(vec![expected], Some(0)))
-                            .await?;
-                        if response == RootRangeResponse::Applied {
-                            Ok(())
-                        } else {
-                            Err(OpenDbError::Storage(format!(
-                                "root range raft returned unexpected bootstrap response: {response:?}"
-                            )))
-                        }
-                    }
-                    Some(_) => self.validate_bootstrap_records(&records),
+            RootRangeProposalPath::OpenRaft(_) => {
+                let records = self.replay().await?;
+                if !records.is_empty() {
+                    return self.validate_bootstrap_records(&records);
+                }
+                let proposal = self.begin_proposal(self.write_deadline()).await?;
+                if proposal.snapshot_records().is_empty() {
+                    proposal
+                        .submit_fenced(
+                            vec![self.expected_bootstrap_record()],
+                            self.write_deadline(),
+                        )
+                        .await?
+                        .into_applied()?;
+                    Ok(())
+                } else {
+                    self.validate_bootstrap_records(proposal.snapshot_records())
                 }
             }
             RootRangeProposalPath::Local(_) => {
@@ -430,6 +448,11 @@ impl RootRange {
     /// group rather than one fsync per row. Returns the new WAL byte length.
     pub async fn apply_committed_batch(&self, records: &[CommitRecord]) -> OpenDbResult<u64> {
         self.check_wal_health()?;
+        if self.is_raft_backed() {
+            return Err(OpenDbError::InvalidInput(
+                "Raft-backed WAL is owned by the state machine".to_owned(),
+            ));
+        }
         if records.is_empty() {
             return self.wal_writer.append_many_with_len(Vec::new()).await;
         }
@@ -490,19 +513,18 @@ impl RootRange {
             self.validate_apply_record(record)?;
         }
         match &self.proposal_path {
-            RootRangeProposalPath::OpenRaft(raft) => {
-                let _guard = self.openraft_submit_lock.lock().await;
-                let _semantic_snapshot = self
-                    .validate_semantic_append_group(&command.records)
-                    .await?;
-                let response = raft.submit(command).await?;
-                if response == RootRangeResponse::Applied {
-                    self.wal.byte_len().await
-                } else {
-                    Err(OpenDbError::Storage(format!(
-                        "root range raft returned unexpected write response: {response:?}"
-                    )))
+            RootRangeProposalPath::OpenRaft(_) => {
+                let proposal = self.begin_proposal(self.write_deadline()).await?;
+                if command
+                    .base_records
+                    .is_some_and(|base| base != proposal.base_records())
+                {
+                    return Err(OpenDbError::Busy("stale proposal base".to_owned()));
                 }
+                let response = proposal
+                    .submit_fenced(command.records, self.write_deadline())
+                    .await?;
+                Ok(response.into_applied()?.wal_len)
             }
             RootRangeProposalPath::Local(authority) => match authority {
                 RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
@@ -526,7 +548,7 @@ impl RootRange {
     /// time; callers that care about raft can iterate themselves.
     pub async fn submit_batch(&self, commands: Vec<RootRangeCommand>) -> OpenDbResult<u64> {
         if commands.is_empty() {
-            return self.wal_writer.append_many_with_len(Vec::new()).await;
+            return self.wal_byte_len().await;
         }
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(_) => {
@@ -565,7 +587,16 @@ impl RootRange {
     }
 
     async fn load_semantic_snapshot_from_wal(&self) -> OpenDbResult<SemanticAppendSnapshot> {
-        let (records, wal_len) = self.wal.read_all_with_len().await?;
+        let (records, wal_len) = match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => {
+                let prefix = raft.published_prefix();
+                (
+                    self.wal.read_strict_prefix(prefix.wal_len).await?,
+                    prefix.wal_len,
+                )
+            }
+            RootRangeProposalPath::Local(_) => self.wal.read_all_with_len().await?,
+        };
         for (index, record) in records.iter().enumerate() {
             self.validate_replayed_record(index, record)?;
         }
@@ -596,7 +627,10 @@ impl RootRange {
     }
 
     pub async fn wal_byte_len(&self) -> OpenDbResult<u64> {
-        self.wal.byte_len().await
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Ok(raft.published_prefix().wal_len),
+            RootRangeProposalPath::Local(_) => self.wal.byte_len().await,
+        }
     }
 
     pub fn wal_is_healthy(&self) -> bool {
@@ -633,8 +667,8 @@ impl RootRange {
     pub(crate) async fn semantic_snapshot_for_append(
         &self,
     ) -> OpenDbResult<SemanticAppendSnapshot> {
-        let wal_len = self.wal.byte_len().await?;
         self.check_wal_health()?;
+        let wal_len = self.wal_byte_len().await?;
         {
             let cache = self.semantic_append_cache.lock().await;
             if let Some(snapshot) = &cache.snapshot
@@ -914,12 +948,34 @@ impl ProposalLane {
 /// stamped ID range; `Rejected` is a committed no-op.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LeaderCommitOutcome {
+    pub log_id: Option<RootRangeLogId>,
     pub applied: bool,
     pub rejected_reason: Option<String>,
     pub first_tx_id: Option<u64>,
     pub last_tx_id: Option<u64>,
     pub record_count: u64,
     pub wal_len: u64,
+}
+
+impl LeaderCommitOutcome {
+    pub fn into_applied(self) -> OpenDbResult<Self> {
+        if self.applied {
+            Ok(self)
+        } else {
+            Err(OpenDbError::Storage(
+                self.rejected_reason
+                    .unwrap_or_else(|| "committed no-op".to_owned()),
+            ))
+        }
+    }
+}
+
+struct ProposalWaiter<'a>(&'a AtomicUsize);
+
+impl Drop for ProposalWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A reserved leader proposal (design §3.1): the lane reservation plus
@@ -931,8 +987,9 @@ pub struct LeaderCommitOutcome {
 pub struct Proposal {
     root_range: Arc<RootRange>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
-    snapshot_records: Vec<CommitRecord>,
+    snapshot_records: Arc<[CommitRecord]>,
     snapshot_wal_len: u64,
+    submission_deadline: Instant,
     expected_leader: Option<RootRangeCommittedLeaderId>,
     expected_last_log_id: Option<RootRangeLogId>,
 }
@@ -1017,74 +1074,71 @@ impl RootRange {
     /// Reserve the submission lane and pin the leader snapshot at base
     /// `B` (design §3.1 steps 1–2). The reservation expires at `budget`
     /// (the preparation deadline `S`); excess waiters reject Busy.
-    pub async fn begin_proposal(
-        self: &Arc<Self>,
-        budget: std::time::Duration,
-    ) -> OpenDbResult<Proposal> {
-        // The static local-follower mode immediately returns NotLeader.
-        if let RootRangeProposalPath::Local(RootRangeAuthority::Follower {
-            leader_id,
-            leader_addr,
-        }) = &self.proposal_path
-        {
-            return Err(OpenDbError::NotLeader {
-                leader_id: *leader_id,
-                leader_addr: leader_addr.clone(),
-            });
-        }
-        if self.proposal_lane.degraded.load(Ordering::SeqCst) {
+    pub async fn begin_proposal(&self, budget: std::time::Duration) -> OpenDbResult<Proposal> {
+        self.begin_proposal_until(Instant::now() + budget).await
+    }
+
+    pub async fn begin_proposal_until(&self, deadline: Instant) -> OpenDbResult<Proposal> {
+        self.local_bootstrap_authority()?;
+        let lane = &self.proposal_lane;
+        if self.proposal_lane_degraded() {
             return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
         }
-        let lane = Arc::clone(&self.proposal_lane);
-        if lane.waiters.fetch_add(1, Ordering::SeqCst) + 1 > MAX_PROPOSAL_WAITERS {
-            lane.waiters.fetch_sub(1, Ordering::SeqCst);
+        let prior_waiters = lane.waiters.fetch_add(1, Ordering::SeqCst);
+        let waiting = ProposalWaiter(&lane.waiters);
+        if prior_waiters >= MAX_PROPOSAL_WAITERS {
             return Err(OpenDbError::Busy("proposal lane waiter limit".to_owned()));
         }
-        let acquired = tokio::time::timeout(budget, Arc::clone(&lane.active).lock_owned()).await;
-        lane.waiters.fetch_sub(1, Ordering::SeqCst);
-        let guard =
-            acquired.map_err(|_| OpenDbError::Busy("proposal reservation expired".to_owned()))?;
-
-        match &self.proposal_path {
-            RootRangeProposalPath::Local(_) => {
-                let snapshot = self.semantic_snapshot_for_append().await?;
-                Ok(Proposal {
-                    root_range: Arc::clone(self),
-                    _guard: guard,
-                    snapshot_wal_len: snapshot.wal_len,
-                    snapshot_records: snapshot.records().to_vec(),
-                    expected_leader: None,
-                    expected_last_log_id: None,
-                })
+        let prepare = async {
+            let guard = Arc::clone(&lane.active).lock_owned().await;
+            drop(waiting);
+            if self.proposal_lane_degraded() {
+                return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
             }
-            RootRangeProposalPath::OpenRaft(raft) => {
-                let deadline = std::time::Instant::now() + budget;
-                loop {
-                    let leader = raft.as_leader_id()?;
-                    let (last_log_id, applied_count, wal_len) = raft.sample_store_fence().await;
-                    let snapshot = self.semantic_snapshot_for_append().await?;
-                    let sample_matches = snapshot.records().len() as u64 == applied_count
-                        && wal_len == Some(snapshot.wal_len);
-                    let leader_still = raft
-                        .as_leader_id()
-                        .is_ok_and(|now| format!("{now:?}") == format!("{leader:?}"));
-                    if sample_matches && leader_still {
-                        return Ok(Proposal {
-                            root_range: Arc::clone(self),
-                            _guard: guard,
-                            snapshot_wal_len: snapshot.wal_len,
-                            snapshot_records: snapshot.records().to_vec(),
-                            expected_leader: Some(leader),
-                            expected_last_log_id: last_log_id,
-                        });
+            let (records, snapshot_wal_len, expected_leader, expected_last_log_id) =
+                match &self.proposal_path {
+                    RootRangeProposalPath::Local(_) => {
+                        let snapshot = self.semantic_snapshot_for_append().await?;
+                        (snapshot.records, snapshot.wal_len, None, None)
                     }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(OpenDbError::Busy("proposal preparation expired".to_owned()));
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-            }
-        }
+                    RootRangeProposalPath::OpenRaft(raft) => loop {
+                        let changed = raft.wait_for_store_change();
+                        tokio::pin!(changed);
+                        // Watch registration precedes the sample to avoid losing apply or leadership changes.
+                        let already_changed = futures::poll!(&mut changed).is_ready();
+                        let leader = raft.as_leader_id()?;
+                        let (last_log_id, prefix) = raft.sample_store_fence().await;
+                        if let Some(base) = last_log_id
+                            && Some(base) == prefix.last_applied
+                            && base.leader_id == leader
+                            && raft.as_leader_id()? == leader
+                        {
+                            let records = self.wal.read_strict_prefix(prefix.wal_len).await?;
+                            if records.len() as u64 != prefix.records {
+                                return Err(OpenDbError::Storage(
+                                    "published WAL record count differs from prefix".to_owned(),
+                                ));
+                            }
+                            break (records, prefix.wal_len, Some(leader), Some(base));
+                        }
+                        if !already_changed {
+                            changed.await;
+                        }
+                    },
+                };
+            Ok(Proposal {
+                root_range: Arc::new(self.clone()),
+                _guard: guard,
+                snapshot_wal_len,
+                snapshot_records: records.into(),
+                submission_deadline: deadline,
+                expected_leader,
+                expected_last_log_id,
+            })
+        };
+        tokio::time::timeout_at(deadline, prepare)
+            .await
+            .map_err(|_| OpenDbError::Busy("proposal preparation expired".to_owned()))?
     }
 }
 
@@ -1092,6 +1146,10 @@ impl Proposal {
     /// The pinned applied prefix (immutable snapshot at base `A`).
     pub fn snapshot_records(&self) -> &[CommitRecord] {
         &self.snapshot_records
+    }
+
+    pub fn shared_snapshot(&self) -> Arc<[CommitRecord]> {
+        Arc::clone(&self.snapshot_records)
     }
 
     pub fn base_records(&self) -> u64 {
@@ -1111,20 +1169,28 @@ impl Proposal {
                 let leader = self.expected_leader.ok_or_else(|| {
                     OpenDbError::Storage("proposal missing leader fence".to_owned())
                 })?;
-                raft.confirm_read_index(&leader, self.expected_last_log_id.as_ref(), timeout)
+                let deadline = self.submission_deadline.min(Instant::now() + timeout);
+                raft.confirm_read_index(&leader, self.expected_last_log_id.as_ref(), deadline)
                     .await
             }
         }
     }
 
-    /// Stamp IDs from the pinned tail and submit under Rule P (design
-    /// §3.1 step 4–5, §3.2). An empty group takes the Rule N fence path.
     pub async fn commit(self, records: Vec<CommitRecord>) -> OpenDbResult<LeaderCommitOutcome> {
-        let record_count = records.len() as u64;
+        let timeout = self.root_range.write_deadline();
+        self.commit_until(records, Instant::now() + timeout).await
+    }
+
+    pub async fn commit_until(
+        self,
+        records: Vec<CommitRecord>,
+        outcome_deadline: Instant,
+    ) -> OpenDbResult<LeaderCommitOutcome> {
         if records.is_empty() {
             self.confirm_read_index(self.root_range.write_deadline())
                 .await?;
             return Ok(LeaderCommitOutcome {
+                log_id: None,
                 applied: false,
                 rejected_reason: None,
                 first_tx_id: None,
@@ -1133,66 +1199,86 @@ impl Proposal {
                 wal_len: self.snapshot_wal_len,
             });
         }
-        let stamped = stamp_group_ids(&self.snapshot_records, records)?;
-        let first_tx_id = stamped.first().map(|record| record.tx_id.0);
-        let last_tx_id = stamped.last().map(|record| record.tx_id.0);
+        let stamped = match stamp_group_ids(&self.snapshot_records, records) {
+            Ok(stamped) => stamped,
+            Err(error) => {
+                self.confirm_read_index(self.root_range.write_deadline())
+                    .await?;
+                return Err(error);
+            }
+        };
+        self.submit_fenced_until(stamped, outcome_deadline).await
+    }
+
+    async fn submit_fenced(
+        self,
+        records: Vec<CommitRecord>,
+        timeout: std::time::Duration,
+    ) -> OpenDbResult<LeaderCommitOutcome> {
+        self.submit_fenced_until(records, Instant::now() + timeout)
+            .await
+    }
+
+    async fn submit_fenced_until(
+        self,
+        records: Vec<CommitRecord>,
+        outcome_deadline: Instant,
+    ) -> OpenDbResult<LeaderCommitOutcome> {
+        let mut outcome = LeaderCommitOutcome {
+            log_id: None,
+            applied: true,
+            rejected_reason: None,
+            first_tx_id: records.first().map(|record| record.tx_id.0),
+            last_tx_id: records.last().map(|record| record.tx_id.0),
+            record_count: records.len() as u64,
+            wal_len: self.snapshot_wal_len,
+        };
         match &self.root_range.proposal_path {
             RootRangeProposalPath::Local(_) => {
-                let wal_len = self.root_range.apply_committed_batch(&stamped).await?;
-                Ok(LeaderCommitOutcome {
-                    applied: true,
-                    rejected_reason: None,
-                    first_tx_id,
-                    last_tx_id,
-                    record_count,
-                    wal_len,
-                })
+                outcome.wal_len = self.root_range.apply_committed_batch(&records).await?;
             }
             RootRangeProposalPath::OpenRaft(raft) => {
-                self.root_range
-                    .validate_records_against_prefix(&self.snapshot_records, &stamped)?;
-                let leader = self.expected_leader.ok_or_else(|| {
-                    OpenDbError::Storage("proposal missing leader fence".to_owned())
-                })?;
-                let command =
-                    RootRangeCommand::group(stamped, Some(self.snapshot_records.len() as u64));
-                let (response, _) = raft
+                let leader = self.expected_leader.expect("reserved Raft leader");
+                let base = self.expected_last_log_id.expect("reserved applied log ID");
+                let command = RootRangeCommand::group(records, Some(self.base_records()));
+                let validated = crate::raft::validate_proposal_size(&command).and_then(|()| {
+                    self.root_range
+                        .validate_records_against_prefix(&self.snapshot_records, &command.records)
+                });
+                if let Err(error) = validated {
+                    self.confirm_read_index(self.root_range.write_deadline())
+                        .await?;
+                    return Err(error);
+                }
+                let (response, id) = raft
                     .submit_expect(
                         command,
-                        leader,
-                        self.expected_last_log_id,
+                        RaftWriteFence {
+                            leader,
+                            base,
+                            submission: self.submission_deadline,
+                            outcome: outcome_deadline,
+                        },
                         self.root_range.write_deadline(),
+                        self._guard,
                         Arc::clone(&self.root_range.proposal_lane.degraded),
                     )
                     .await?;
-                match response {
-                    RootRangeResponse::Applied => Ok(LeaderCommitOutcome {
-                        applied: true,
-                        rejected_reason: None,
-                        first_tx_id,
-                        last_tx_id,
-                        record_count,
-                        wal_len: self.root_range.wal.byte_len().await?,
-                    }),
-                    RootRangeResponse::Rejected(reason) => Ok(LeaderCommitOutcome {
-                        applied: false,
-                        rejected_reason: Some(reason),
-                        first_tx_id: None,
-                        last_tx_id: None,
-                        record_count,
-                        wal_len: self.snapshot_wal_len,
-                    }),
-                    RootRangeResponse::Noop => Ok(LeaderCommitOutcome {
-                        applied: false,
-                        rejected_reason: None,
-                        first_tx_id: None,
-                        last_tx_id: None,
-                        record_count,
-                        wal_len: self.snapshot_wal_len,
-                    }),
+                if response == RootRangeResponse::Applied {
+                    outcome.log_id = Some(id);
+                    outcome.wal_len = raft.published_prefix().wal_len;
+                } else {
+                    outcome.applied = false;
+                    outcome.record_count = 0;
+                    outcome.first_tx_id = None;
+                    outcome.last_tx_id = None;
+                    if let RootRangeResponse::Rejected(reason) = response {
+                        outcome.rejected_reason = Some(reason);
+                    }
                 }
             }
         }
+        Ok(outcome)
     }
 }
 
@@ -1279,6 +1365,24 @@ impl fmt::Debug for RootRangePeerServer {
 }
 
 impl RootRangePeerServer {
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn serve_fixture_on(&self, listener: tokio::net::TcpListener) -> OpenDbResult<()> {
+        self.raft
+            .clone()
+            .serve_peer_rpc_with_listener(listener)
+            .await
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn elect_fixture(&self) -> OpenDbResult<()> {
+        self.raft.elect_fixture().await
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.raft.pause_apply().await
+    }
+
     pub async fn initialize_cluster(&self) -> OpenDbResult<()> {
         self.raft.initialize_cluster().await
     }
@@ -1305,7 +1409,7 @@ impl RootRangePeerServer {
     }
 
     #[cfg(test)]
-    async fn wait_for_leader(
+    pub(crate) async fn wait_for_leader(
         &self,
         node_id: OpenDbRaftNodeId,
         timeout: std::time::Duration,
@@ -2591,7 +2695,156 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proposal_commit_stamps_and_applies_then_stale_base_is_definite() {
+    async fn raft_readers_ignore_wal_before_metadata_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let (range, peer) = RootRange::new_raft_backed(
+            temp.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        range
+            .wal
+            .append(&range.expected_bootstrap_record())
+            .await
+            .unwrap();
+        assert_eq!(range.replay_with_wal_len().await.unwrap(), (vec![], 0));
+        assert_eq!(range.wal_byte_len().await.unwrap(), 0);
+        peer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_proposal_waiters_return_their_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let range = RootRange::new(temp.path());
+        let active = range.begin_proposal(Duration::from_secs(1)).await.unwrap();
+        for _ in 0..MAX_PROPOSAL_WAITERS {
+            let waiting = range.begin_proposal(Duration::from_secs(1));
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+        }
+        drop(active);
+        range.begin_proposal(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_write_degrades_the_lane_when_apply_remains_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = RootRange::new_raft_backed(
+            directory.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        peer.initialize_cluster().await.unwrap();
+        peer.wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        bootstrap(&range).await;
+        range.set_write_deadline(Duration::from_millis(200));
+
+        let proposal = range.begin_proposal(Duration::from_secs(1)).await.unwrap();
+        let apply = peer.raft.pause_apply().await;
+        let record = CommitRecord::new(
+            TransactionId(0),
+            LogicalTimestamp(0),
+            vec![Mutation::CreateTable {
+                table: "pending".to_owned(),
+                columns: id_columns(),
+            }],
+        );
+        let outcome = proposal
+            .commit_until(vec![record], Instant::now() + Duration::from_millis(100))
+            .await;
+        assert!(
+            matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(range.replay().await.unwrap().len(), 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !range.proposal_lane_degraded() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            range.begin_proposal(Duration::from_secs(1)).await,
+            Err(OpenDbError::Busy(_))
+        ));
+        drop(apply);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while range.proposal_lane_degraded() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(range.replay().await.unwrap().len(), 2);
+        peer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preparation_waits_for_an_unapplied_log_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = RootRange::new_raft_backed(
+            directory.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        peer.initialize_cluster().await.unwrap();
+        peer.wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        bootstrap(&range).await;
+        let apply = peer.raft.pause_apply().await;
+        let applied = peer.raft.published_prefix().last_applied;
+        let submitter = peer.raft.clone();
+        let write = tokio::spawn(async move {
+            submitter
+                .submit(RootRangeCommand::group(vec![], Some(1)))
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while peer.raft.sample_store_fence().await.0 == applied {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            range.begin_proposal(Duration::from_millis(30)).await,
+            Err(OpenDbError::Busy(_))
+        ));
+        drop(apply);
+        assert_eq!(write.await.unwrap(), RootRangeResponse::Applied);
+        assert_eq!(
+            range
+                .begin_proposal(Duration::from_secs(2))
+                .await
+                .unwrap()
+                .base_records(),
+            1
+        );
+        peer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proposals_stamp_ids_and_reject_oversize_or_stale_base() {
         // Design §3.1/§3.2: commit stamps from the pinned tail under
         // Rule P; a proposal whose base moved is a definite Busy.
         let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -2637,12 +2890,30 @@ mod tests {
         assert_eq!(outcome.first_tx_id, Some(1));
         assert_eq!(outcome.record_count, 1);
 
+        let before = peer_server.raft.sample_store_fence().await.0;
+        let mut oversized = CommitRecord::new(
+            TransactionId(2),
+            LogicalTimestamp(2),
+            vec![Mutation::CreateTable {
+                table: "oversized".to_owned(),
+                columns: id_columns(),
+            }],
+        );
+        oversized.actor = "x".repeat(15 * 1024 * 1024);
+        let error = root_range
+            .submit(RootRangeCommand::single(oversized))
+            .await
+            .expect_err("oversized command must be rejected by the submission lane");
+        assert!(matches!(error, OpenDbError::Sql(ref text) if text.starts_with("54000:")));
+        assert_eq!(peer_server.raft.sample_store_fence().await.0, before);
+
         // A proposal pinned before a foreign append is stale at Rule P.
         let stale = root_range
             .begin_proposal(Duration::from_secs(2))
             .await
             .expect("begin second proposal");
-        root_range
+        peer_server
+            .raft
             .submit(RootRangeCommand {
                 records: vec![CommitRecord::new(
                     TransactionId(2),
@@ -2725,17 +2996,17 @@ mod tests {
                 columns: id_columns(),
             }],
         );
-        let rejected = root_range
+        let rejected = peer_server
+            .raft
             .submit(RootRangeCommand {
                 records: vec![bad_base],
                 base_records: Some(99),
             })
             .await
-            .expect_err("wrong base_records must not apply");
+            .expect("Raft commits the invalid command as a no-op");
         assert!(
-            rejected.to_string().contains("Rejected")
-                || rejected.to_string().contains("base_records"),
-            "unexpected rejection error: {rejected}"
+            matches!(rejected, RootRangeResponse::Rejected(ref reason) if reason.contains("base_records")),
+            "unexpected rejection response: {rejected:?}"
         );
         assert_eq!(
             root_range.replay().await.expect("replay after rejection"),
