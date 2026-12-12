@@ -79,8 +79,8 @@
       "Bash(grep -r*)",
       "Bash(grep -R*)",
       "Bash(grep --recursive*)",
-      "Bash(grep -*r *)",
-      "Bash(grep -*R *)",
+      "Bash(grep -*r*)",
+      "Bash(grep -*R*)",
       "Bash(rg *)",
       "Bash(rgrep *)"
     ],
