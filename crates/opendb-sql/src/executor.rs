@@ -32,14 +32,44 @@ pub enum PreparedQuery {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+/// ODB-SQL-23: default bound on materialized INSERT ... SELECT /series
+/// source rows. Exceeding it fails with SQLSTATE 54000 instead of
+/// materializing an unbounded result set in memory.
+pub const DEFAULT_MAX_SOURCE_ROWS: usize = 1_000_000;
+
+#[derive(Clone, Debug)]
 pub struct SqlEngine {
     next_tx: u64,
     projection: RowProjection,
     commits: Vec<CommitRecord>,
+    max_source_rows: usize,
+}
+
+impl Default for SqlEngine {
+    fn default() -> Self {
+        Self {
+            next_tx: 0,
+            projection: RowProjection::default(),
+            commits: Vec::new(),
+            max_source_rows: DEFAULT_MAX_SOURCE_ROWS,
+        }
+    }
 }
 
 impl SqlEngine {
+    /// ODB-SQL-23: builder form of `set_max_source_rows`.
+    pub fn with_max_source_rows(mut self, max_source_rows: usize) -> Self {
+        self.max_source_rows = max_source_rows;
+        self
+    }
+
+    /// ODB-SQL-23: configure the materialized-source row bound applied to
+    /// `generate_series` generation and `INSERT ... SELECT` sources.
+    /// Sources beyond the bound fail with SQLSTATE 54000.
+    pub fn set_max_source_rows(&mut self, max_source_rows: usize) {
+        self.max_source_rows = max_source_rows;
+    }
+
     pub fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         if let Statement::DoBlock {
             inner,
@@ -193,9 +223,26 @@ impl SqlEngine {
                     route: RouteIntent::Root,
                 })
             }
-            Statement::SelectSeries { .. } => Err(OpenDbError::Sql(
-                "generate_series execution is not yet implemented".to_owned(),
-            )),
+            Statement::SelectSeries {
+                source,
+                items,
+                predicate,
+                order_by,
+                limit,
+                offset,
+            } => self
+                .select_series(
+                    &source,
+                    &items,
+                    &predicate,
+                    order_by.as_ref(),
+                    limit,
+                    offset,
+                )
+                .map(|result| PreparedQuery::Read {
+                    result,
+                    route: RouteIntent::Root,
+                }),
             Statement::InsertSelect { .. } => Err(OpenDbError::Sql(
                 "INSERT ... SELECT execution is not yet implemented".to_owned(),
             )),
@@ -1499,6 +1546,53 @@ pub(crate) fn statement_too_complex_error() -> OpenDbError {
     OpenDbError::Sql("54001: statement too complex: stack depth limit exceeded".to_owned())
 }
 
+/// ODB-SQL-23: PostgreSQL SQLSTATE 54000 (statement too complex) for a
+/// materialized source beyond the configured row bound.
+fn materialized_source_too_large_error(limit: usize) -> OpenDbError {
+    OpenDbError::Sql(format!(
+        "54000: statement too complex: materialized source exceeds maximum of {limit} rows"
+    ))
+}
+
+/// Number of values `generate_series` yields, computed arithmetically so
+/// oversized ranges are rejected before any generation. The caller
+/// rejects a zero step first.
+fn series_value_count(source: &crate::ast::SeriesSource) -> u128 {
+    let step = source.step as i128;
+    let diff = if step > 0 {
+        source.stop as i128 - source.start as i128
+    } else {
+        source.start as i128 - source.stop as i128
+    };
+    if diff < 0 {
+        0
+    } else {
+        (diff / step.abs()) as u128 + 1
+    }
+}
+
+/// Output column name for one series projection item. Mirrors the
+/// `select_expr` naming: explicit alias first, then the function name,
+/// then `?column?_<index>`. A validated column reference resolves to
+/// the one series output column.
+fn series_item_column_name(
+    item: &crate::ast::SelectExprItem,
+    index: usize,
+    source: &crate::ast::SeriesSource,
+) -> String {
+    use crate::ast::{SelectExpr, SelectFunction};
+    if let Some(alias) = &item.alias {
+        return alias.clone();
+    }
+    match &item.expr {
+        SelectExpr::Column(_) => source.column.clone(),
+        SelectExpr::Function(SelectFunction::Version) => "version".to_owned(),
+        SelectExpr::Function(SelectFunction::Now) => "now".to_owned(),
+        SelectExpr::Function(SelectFunction::CurrentTimestamp) => "current_timestamp".to_owned(),
+        _ => format!("?column?_{index}"),
+    }
+}
+
 /// PostgreSQL SQLSTATE 22P02 (invalid text representation) for a text
 /// value that cannot be parsed as JSON where a jsonb input is required.
 fn invalid_json_input_error() -> OpenDbError {
@@ -1834,6 +1928,166 @@ fn jsonb_build_object_values(args: &[Value]) -> OpenDbResult<Value> {
 }
 
 impl SqlEngine {
+    /// ODB-SQL-23: execute a `generate_series` SELECT. Values generate
+    /// lazily in step order, pass the WHERE conjunction, project per
+    /// row, then apply ORDER BY and LIMIT/OFFSET. Generation is bounded
+    /// by `max_source_rows` (SQLSTATE 54000 beyond it); with a LIMIT and
+    /// no ORDER BY, generation stops once enough rows pass the filter.
+    fn select_series(
+        &self,
+        source: &crate::ast::SeriesSource,
+        items: &[crate::ast::SelectExprItem],
+        predicate: &[Predicate],
+        order_by: Option<&crate::ast::OrderBy>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> OpenDbResult<QueryResult> {
+        #[derive(Clone, Copy)]
+        enum SeriesOrderKey {
+            Projection(usize),
+            SeriesValue,
+        }
+        if source.step == 0 {
+            return Err(OpenDbError::InvalidInput(
+                "step size cannot equal zero".to_owned(),
+            ));
+        }
+        let column_names: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| series_item_column_name(item, index, source))
+            .collect();
+        // Validate references up front so unknown names error even when
+        // the series is empty (PostgreSQL resolves at analysis time).
+        let allowed = |name: &str| -> bool {
+            name == source.column || source.qualifier.as_deref() == Some(name)
+        };
+        for item in items {
+            let mut refs = Vec::new();
+            collect_column_refs(&item.expr, &mut refs);
+            for name in &refs {
+                if !allowed(name) {
+                    return Err(OpenDbError::Sql(format!("column {name} does not exist")));
+                }
+            }
+        }
+        for pred in predicate {
+            let mut refs = Vec::new();
+            if let Some(lhs) = &pred.lhs_expr {
+                collect_column_refs(lhs, &mut refs);
+            }
+            if let Some(rhs) = &pred.value_expr {
+                collect_column_refs(rhs, &mut refs);
+            }
+            for name in &refs {
+                if !allowed(name) {
+                    return Err(OpenDbError::Sql(format!("column {name} does not exist")));
+                }
+            }
+            if pred.lhs_expr.is_none() && !pred.column.is_empty() && !allowed(&pred.column) {
+                return Err(OpenDbError::Sql(format!(
+                    "column {} does not exist",
+                    pred.column
+                )));
+            }
+        }
+        let order_key = match order_by {
+            Some(order) => Some(match column_names.iter().position(|n| n == &order.column) {
+                Some(pos) => SeriesOrderKey::Projection(pos),
+                None if allowed(&order.column) => SeriesOrderKey::SeriesValue,
+                None => {
+                    return Err(OpenDbError::Sql(format!(
+                        "ORDER BY column {} not in projection",
+                        order.column
+                    )));
+                }
+            }),
+            None => None,
+        };
+        let total = series_value_count(source);
+        let max = self.max_source_rows as u128;
+        let needed: Option<u128> = match (order_by.is_none(), limit) {
+            (true, Some(limit)) => Some(offset.unwrap_or(0) as u128 + limit as u128),
+            _ => None,
+        };
+        if needed.is_none() && total > max {
+            return Err(materialized_source_too_large_error(self.max_source_rows));
+        }
+        if needed == Some(0) {
+            return Ok(QueryResult::Rows {
+                columns: column_names,
+                column_types: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+        let mut passing: Vec<(i64, Vec<Value>)> = Vec::new();
+        let mut scanned: u128 = 0;
+        let mut current = source.start;
+        loop {
+            if (source.step > 0 && current > source.stop)
+                || (source.step < 0 && current < source.stop)
+            {
+                break;
+            }
+            scanned += 1;
+            let mut row: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            row.insert(source.column.clone(), Value::Int64(current));
+            if let Some(qualifier) = &source.qualifier {
+                row.insert(qualifier.clone(), Value::Int64(current));
+            }
+            if predicates_match(&row, predicate)? {
+                let mut projected = Vec::with_capacity(items.len());
+                for item in items {
+                    projected.push(eval_select_expr_with_row(&item.expr, Some(&row))?);
+                }
+                passing.push((current, projected));
+                if passing.len() as u128 > max {
+                    return Err(materialized_source_too_large_error(self.max_source_rows));
+                }
+                if needed.is_some_and(|n| passing.len() as u128 >= n) {
+                    break;
+                }
+            }
+            if needed.is_some() && scanned > max {
+                return Err(materialized_source_too_large_error(self.max_source_rows));
+            }
+            match current.checked_add(source.step) {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        if let (Some(order), Some(key)) = (order_by, order_key) {
+            passing.sort_by(|left, right| {
+                let (left_value, right_value) = match key {
+                    SeriesOrderKey::Projection(pos) => (
+                        left.1.get(pos).cloned().unwrap_or(Value::Null),
+                        right.1.get(pos).cloned().unwrap_or(Value::Null),
+                    ),
+                    SeriesOrderKey::SeriesValue => (Value::Int64(left.0), Value::Int64(right.0)),
+                };
+                let ordering = compare_values(&left_value, &right_value);
+                match order.direction {
+                    crate::ast::OrderDirection::Asc => ordering,
+                    crate::ast::OrderDirection::Desc => ordering.reverse(),
+                }
+            });
+        }
+        let offset_count = offset.unwrap_or(0) as usize;
+        let limit_count = limit.unwrap_or(u64::MAX) as usize;
+        let rows: Vec<Vec<Value>> = passing
+            .into_iter()
+            .skip(offset_count)
+            .take(limit_count)
+            .map(|(_, row)| row)
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: column_names,
+            column_types: Vec::new(),
+            rows,
+        })
+    }
+
     fn select_expr(&self, items: Vec<crate::ast::SelectExprItem>) -> OpenDbResult<QueryResult> {
         use crate::ast::{SelectExpr, SelectFunction};
         let mut column_names = Vec::with_capacity(items.len());
@@ -4589,5 +4843,155 @@ mod tests {
         assert_eq!(by_name["done"], Value::Bool(true));
         assert_eq!(by_name["ratio"], Value::Float64(0.5));
         assert_eq!(by_name["at"], Value::Timestamp(42));
+    }
+
+    #[test]
+    fn generate_series_select_star_with_column_alias() {
+        let mut engine = SqlEngine::default();
+        let result = engine
+            .execute(parse("SELECT * FROM generate_series(1, 3) AS g(n)").expect("parse"))
+            .expect("execute");
+        assert_eq!(
+            result,
+            QueryResult::Rows {
+                columns: vec!["n".to_owned()],
+                column_types: vec![],
+                rows: vec![
+                    vec![Value::Int64(1)],
+                    vec![Value::Int64(2)],
+                    vec![Value::Int64(3)]
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn generate_series_default_column_name_and_bare_alias() {
+        let mut engine = SqlEngine::default();
+        let result = engine
+            .execute(parse("SELECT * FROM generate_series(2, 4)").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { columns, rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(columns, vec!["generate_series".to_owned()]);
+        assert_eq!(rows.len(), 3);
+
+        let result = engine
+            .execute(parse("SELECT g FROM generate_series(5, 1, -2) g").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { columns, rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(columns, vec!["generate_series".to_owned()]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(5)],
+                vec![Value::Int64(3)],
+                vec![Value::Int64(1)]
+            ]
+        );
+    }
+
+    #[test]
+    fn generate_series_step_empty_range_and_expression_projection() {
+        let mut engine = SqlEngine::default();
+        let result = engine
+            .execute(parse("SELECT * FROM generate_series(1, 10, 3) AS g(n)").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(7)],
+                vec![Value::Int64(10)]
+            ]
+        );
+
+        let result = engine
+            .execute(parse("SELECT * FROM generate_series(10, 1) AS g(n)").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert!(rows.is_empty());
+
+        let result = engine
+            .execute(parse("SELECT 'fixture-' || g FROM generate_series(1, 2) g").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("fixture-1".to_owned())],
+                vec![Value::Text("fixture-2".to_owned())]
+            ]
+        );
+    }
+
+    #[test]
+    fn generate_series_where_order_limit_offset() {
+        let mut engine = SqlEngine::default();
+        let result = engine
+            .execute(
+                parse(
+                    "SELECT * FROM generate_series(1, 10) AS g(n) WHERE n > 3 ORDER BY n DESC LIMIT 2 OFFSET 1",
+                )
+                .expect("parse"),
+            )
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(9)], vec![Value::Int64(8)]]);
+    }
+
+    #[test]
+    fn generate_series_rejects_zero_step_and_unknown_column() {
+        let mut engine = SqlEngine::default();
+        let zero = engine.execute(parse("SELECT * FROM generate_series(1, 3, 0)").expect("parse"));
+        assert!(
+            matches!(zero, Err(OpenDbError::InvalidInput(ref message)) if message.contains("step size")),
+            "got {zero:?}"
+        );
+        let unknown =
+            engine.execute(parse("SELECT nope FROM generate_series(1, 3) AS g(n)").expect("parse"));
+        assert!(
+            matches!(unknown, Err(OpenDbError::Sql(ref message)) if message.contains("nope")),
+            "got {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn generate_series_bound_is_configurable_and_yields_54000() {
+        let mut engine = SqlEngine::default().with_max_source_rows(3);
+        let too_big = engine.execute(parse("SELECT * FROM generate_series(1, 10)").expect("parse"));
+        assert!(
+            matches!(too_big, Err(OpenDbError::Sql(ref message)) if message.starts_with("54000:")),
+            "got {too_big:?}"
+        );
+        // A LIMIT that stops generation early stays within the bound.
+        let limited = engine
+            .execute(parse("SELECT * FROM generate_series(1, 1000000) LIMIT 3").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = limited else {
+            panic!("expected Rows");
+        };
+        assert_eq!(rows.len(), 3);
+        engine.set_max_source_rows(100);
+        let grown = engine
+            .execute(parse("SELECT * FROM generate_series(1, 10)").expect("parse"))
+            .expect("execute");
+        let QueryResult::Rows { rows, .. } = grown else {
+            panic!("expected Rows");
+        };
+        assert_eq!(rows.len(), 10);
     }
 }
