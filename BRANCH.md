@@ -57,11 +57,11 @@ that the merged reviews and the current code left open.
   - [x] ODB-EXEC-08 (streaming bounded portal reads), ODB-SQL-30 (composite key residual P2 tests), ODB-GOV-16 (docs residual P2s).
   - [x] ODB-TXN-05 and ODB-RAFT-10 already exist; no duplicate created.
 - [x] **Lot 3 — Verification**
-  - [x] `track validate`
-  - [x] `make scope-check`
-  - [x] `make vitest`
-- [ ] **Lot 4 — Commit**
+  - [x] `track validate`: 658 events, integrity and desync clean.
+  - [x] `make scope-check`: OK, 3 paths.
+  - [x] `make vitest`: 81 files, 1487 tests passed.
+- [x] **Lot 4 — Commit**
   - [x] Stage the exact paths from `git status --short`.
-  - [ ] `make commit MSG="chore(track): record merged lots and follow-up items"`
+  - [x] `make commit MSG="chore(track): record merged lots and follow-up items"` (`39ef84b`).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
