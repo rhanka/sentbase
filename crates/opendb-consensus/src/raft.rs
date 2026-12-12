@@ -1022,7 +1022,13 @@ fn validate_persisted_state_matches_wal(
                                     .into(),
                             ));
                         }
-                        wal.verify_group(&command.records)?;
+                        let mut legacy_records = None;
+                        wal.verify_group(&command.records, || {
+                            if legacy_records.is_none() {
+                                legacy_records = Some(persisted.logs.legacy_records(index)?);
+                            }
+                            legacy_records.as_mut().unwrap().next_record()
+                        })?;
                         if let Some(projected) = projected {
                             prefix = projected;
                         } else {
@@ -1758,6 +1764,64 @@ mod tests {
     use openraft::raft::{AppendError, AppendResult};
     use openraft::type_config::alias::LeaderIdOf;
     use openraft::vote::RaftLeaderIdExt;
+
+    #[tokio::test]
+    async fn round5_recovers_large_v1_wal_and_migrates_raft_state() {
+        let leader = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let log_id = serde_json::to_string(&RootRangeLogId::new(leader, 1)).unwrap();
+        let membership =
+            serde_json::to_string(&StoredMembershipOf::<RootRangeTypeConfig>::default()).unwrap();
+        let bootstrap = CommitRecord::root_bootstrap(vec![0]);
+        let initial = serde_json::to_string(&RootRangeEntry {
+            log_id: RootRangeLogId::new(leader, 0),
+            payload: EntryPayload::Normal(RootRangeCommand::single(bootstrap.clone())),
+        })
+        .unwrap();
+        for (bytes, crc, single) in [
+            (300 * 1024, 0x46b8_41a5u32, true),
+            (300 * 1024, 0x46b8_41a5, false),
+            (MAX_RAFT_RPC_FRAME_LEN, 0x00a8_d992, true),
+        ] {
+            let raw = r#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"CreateTable":{"table":"items","columns":[{"name":"id","data_type":"Int64","primary_key":true},{"name":"payload","data_type":"Text","primary_key":false,"default":{"Const":{"Text":"PAYLOAD"}}}]}}]}"#
+                .replace("PAYLOAD", &"x".repeat(bytes));
+            let command = if single {
+                format!(r#"{{"record":{raw}}}"#)
+            } else {
+                format!(r#"{{"records":[{raw}]}}"#)
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let range = RootRange::new(dir.path());
+            let path = dir.path().join("root-range").join(RAFT_STORE_FILE);
+            let start = range.wal.append_with_len(&bootstrap).await.unwrap();
+            let mut frame = b"ODW1\x01\0\0\0".to_vec();
+            frame.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            // Fixture CRC-32 over the version, reserved bytes, length and payload.
+            frame.extend_from_slice(&crc.to_le_bytes());
+            frame.extend_from_slice(raw.as_bytes());
+            let end = start + frame.len() as u64;
+            let mut wal_file = fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join("root-range/commit.wal"))
+                .await
+                .unwrap();
+            use tokio::io::AsyncWriteExt;
+            wal_file.write_all(&frame).await.unwrap();
+            wal_file.sync_all().await.unwrap();
+            let state = format!(
+                r#"{{"version":1,"applied_normal_count":2,"committed":{log_id},"last_applied":{log_id},"last_membership":{membership},"logs":{{"0":{initial},"1":{{"log_id":{log_id},"payload":{{"Normal":{command}}}}}}}}}"#
+            );
+            fs::write(&path, state).await.unwrap();
+
+            for _ in 0..2 {
+                let range = RootRange::new(dir.path());
+                RootRangeRaftStore::open(range, dir.path()).await.unwrap();
+                let migrated: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+                assert_eq!(migrated["version"], RAFT_STORE_VERSION);
+                assert_eq!(migrated["applied_wal_len"], end);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn round_2_recovery_rejects_an_oversized_retained_entry_before_mutation() {
