@@ -133,7 +133,19 @@ build: toolchain ## Build the full Rust workspace
 
 .PHONY: build-release
 build-release: toolchain ## Build the Rust workspace in release mode
-	$(TOOLCHAIN_RUN) $(CARGO) build --workspace --release --locked
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build --workspace --release --locked
+
+.PHONY: test-release-forward-gates
+test-release-forward-gates: toolchain ## Check both forward flags against the release executable
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build -p opendb-node --release --locked
+	$(TOOLCHAIN_RUN) bash -ec '\
+	  test_dir=$$(mktemp -d); trap "rm -r \"$$test_dir\"" EXIT; \
+	  for flag in OPENDB_FORWARD_WRITES OPENDB_TEST_FORWARD_WRITES; do \
+	    if message=$$(timeout 10s env OPENDB_FORWARD_WRITES=off OPENDB_TEST_FORWARD_WRITES=off "$$flag=on" \
+	      target/release/opendb-node --node-id 0 --data-dir "$$test_dir/data" 2>&1); then exit 1; fi; \
+	    printf "%s\n" "$$message"; printf "%s\n" "$$message" | grep -Fq "$$flag"; \
+	    test ! -e "$$test_dir/data"; \
+	  done'
 
 .PHONY: build-test-forward
 build-test-forward: toolchain ## Build with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
@@ -141,7 +153,7 @@ build-test-forward: toolchain ## Build with the test-forward-auth fixture featur
 
 .PHONY: test-test-forward
 test-test-forward: toolchain ## Run workspace tests with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
-	$(TOOLCHAIN_RUN) $(CARGO) test --workspace --locked --features test-forward-auth
+	$(TOOLCHAIN_RUN) $(CARGO) test --workspace --locked --features test-forward-auth $(FORWARD_TEST_ARGS)
 
 .PHONY: test
 test: toolchain ## Run the full cargo test workspace
@@ -441,7 +453,7 @@ poc-bench-concurrent: ## Phase B prep: multi-client concurrent INSERT+SELECT ben
 .PHONY: poc-musl
 poc-musl: toolchain ## Build the static musl binary in a pinned Rust Alpine image
 	$(DOCKER_RUN) $(MUSL_IMAGE) sh -ec \
-	  'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec cargo build --release --target x86_64-unknown-linux-musl -p opendb-node --locked'
+	  'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec env OPENDB_SHIPPING_BUILD=1 cargo build --release --target x86_64-unknown-linux-musl -p opendb-node --locked'
 
 .PHONY: smoke-k3s
 smoke-k3s: ## Run the k3s cluster smoke (non-destructive default)

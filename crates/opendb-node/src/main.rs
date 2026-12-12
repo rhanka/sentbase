@@ -18,6 +18,11 @@ use opendb_storage::wal_writer::WalCommitDelay;
 
 const WAL_COMMIT_DELAY_ENV: &str = "OPENDB_WAL_COMMIT_DELAY_MICROS";
 
+const _: () = assert!(
+    option_env!("OPENDB_SHIPPING_BUILD").is_none() || !opendb_consensus::TEST_FORWARD_AUTH_ENABLED,
+    "a shipping build cannot enable test-forward-auth"
+);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();

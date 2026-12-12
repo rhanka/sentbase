@@ -15,7 +15,7 @@ ODB-RAFT-11).
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
-  - `Makefile` (BR08-EX2 targets only)
+  - `Makefile` (BR08-EX2 fixture targets and BR08-EX3 release guard)
   - `crates/opendb-node/Cargo.toml` (BR08-EX1 passthrough only)
   - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
   - `crates/opendb-common/src/error.rs`
@@ -48,6 +48,10 @@ ODB-RAFT-11).
   behind the feature; make-only rules forbid direct cargo, so the feature build needs a target.
   Impact: two additive targets, default `build`/`test` unchanged and still release-safe (feature off).
   Rollback: remove the two targets; no other target changes.
+- BR08-EX3: guard the workspace release build and the musl build that supplies the shipped image.
+  Reason: design §3.10 requires release builds to refuse fixture authentication and to exercise both startup flags on the release executable.
+  Impact: shipping builds set a compile-time marker, and a separate target tests the executable.
+  Rollback: remove the marker from both build targets and remove the executable test target.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -83,3 +87,13 @@ ODB-RAFT-11).
   - [x] Deterministic §4 checks alongside each lot; record unimplemented points in `.h2a/REPORT.md`.
   - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check` — all green (plus `test-test-forward`).
   - [ ] PR body = this `BRANCH.md`; owner sign-off; remove `BRANCH.md` in the last commit before merge.
+
+## Review round 1 (ChatGPT)
+
+- [x] Merge the fetched `origin/main` into the worktree.
+- [x] Reproduce the local SQL, post-commit replay conflict, unpublished WAL, retained-history, and waiter cancellation failures.
+- [x] Verify published-prefix reads, proposal fencing, oversized command rejection, and recovery of local SQL writes in the forwarding fixture build.
+- [x] Verify leader-side replay comparison, definite COMMIT failure, and the session floor on a real three-replica promotion.
+- [x] Verify that the built release executable refuses both forwarding flags before opening storage.
+- [x] Pass `make lint`, `make test`, `make test-test-forward`, `make check-no-python` and `make scope-check`.
+- [ ] Complete the deterministic acceptance matrix. The report records open memory accounting, recovery decoding and fault coverage.
