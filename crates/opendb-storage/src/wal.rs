@@ -286,7 +286,7 @@ impl Wal {
             .await
             .map_err(|error| storage_error(&self.path, "create parent directory", error))?;
         let existed_before = fs::try_exists(&self.path).await.unwrap_or(false);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)

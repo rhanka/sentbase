@@ -1,4 +1,6 @@
-use crate::raft::{RootRangeRaftHarness, RootRangeResponse};
+use crate::raft::{
+    RootRangeCommittedLeaderId, RootRangeLogId, RootRangeRaftHarness, RootRangeResponse,
+};
 use opendb_common::perf_timing::PerfCounter;
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 
@@ -22,8 +24,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 
 // Milestone 1 keeps the public consensus boundary here. OpenRaft integration
@@ -186,6 +187,12 @@ pub struct RootRange {
     semantic_append_lock: Arc<Mutex<()>>,
     pub(crate) semantic_append_cache: Arc<Mutex<SemanticAppendCache>>,
     openraft_submit_lock: Arc<Mutex<()>>,
+    /// Design §3.1/§3.8 single submission lane for leader proposals:
+    /// one active reservation, bounded FIFO waiters, degraded flag set
+    /// when an enqueued proposal's outcome stays unresolved.
+    proposal_lane: Arc<ProposalLane>,
+    /// Configured write deadline in milliseconds (design §3.8 `D`).
+    write_deadline_ms: Arc<AtomicU64>,
     pub(crate) bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
     #[cfg(test)]
     semantic_validation_rebuild_count: Arc<AtomicUsize>,
@@ -240,6 +247,8 @@ impl RootRange {
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
             openraft_submit_lock: Arc::new(Mutex::new(())),
+            proposal_lane: Arc::new(ProposalLane::new()),
+            write_deadline_ms: Arc::new(AtomicU64::new(DEFAULT_WRITE_DEADLINE_MS)),
             bootstrap_replica_node_ids,
             #[cfg(test)]
             semantic_validation_rebuild_count: Arc::new(AtomicUsize::new(0)),
@@ -277,6 +286,8 @@ impl RootRange {
             semantic_append_lock: Arc::new(Mutex::new(())),
             semantic_append_cache: Arc::new(Mutex::new(SemanticAppendCache::default())),
             openraft_submit_lock: Arc::new(Mutex::new(())),
+            proposal_lane: Arc::new(ProposalLane::new()),
+            write_deadline_ms: Arc::new(AtomicU64::new(DEFAULT_WRITE_DEADLINE_MS)),
             bootstrap_replica_node_ids,
             #[cfg(test)]
             semantic_validation_rebuild_count: Arc::new(AtomicUsize::new(0)),
@@ -839,6 +850,303 @@ impl RootRange {
         }
 
         Ok(())
+    }
+}
+
+/// Default configured write deadline `D` (design §3.8).
+pub const DEFAULT_WRITE_DEADLINE_MS: u64 = 10_000;
+/// Maximum FIFO waiters on the proposal lane beyond the active
+/// reservation (design §3.8); excess definite-rejects Busy (57P03).
+pub const MAX_PROPOSAL_WAITERS: usize = 16;
+
+#[derive(Debug)]
+pub(crate) struct ProposalLane {
+    active: Arc<Mutex<()>>,
+    waiters: AtomicUsize,
+    degraded: Arc<AtomicBool>,
+}
+
+impl ProposalLane {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(Mutex::new(())),
+            waiters: AtomicUsize::new(0),
+            degraded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Outcome of `Proposal::commit` (design §3.2): `Applied` carries the
+/// stamped ID range; `Rejected` is a committed no-op.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaderCommitOutcome {
+    pub applied: bool,
+    pub rejected_reason: Option<String>,
+    pub first_tx_id: Option<u64>,
+    pub last_tx_id: Option<u64>,
+    pub record_count: u64,
+    pub wal_len: u64,
+}
+
+/// A reserved leader proposal (design §3.1): the lane reservation plus
+/// the immutable applied snapshot pinned at base `B` (full last log ID),
+/// its record count and WAL boundary. Execution happens on a private
+/// checkpoint built from `snapshot_records`; `commit` stamps IDs from
+/// the pinned tail and submits under the Rule P fence.
+#[derive(Debug)]
+pub struct Proposal {
+    root_range: Arc<RootRange>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    snapshot_records: Vec<CommitRecord>,
+    snapshot_wal_len: u64,
+    expected_leader: Option<RootRangeCommittedLeaderId>,
+    expected_last_log_id: Option<RootRangeLogId>,
+}
+
+/// Stamp a prepared group with IDs from the pinned tail (design §3.3):
+/// `tx_id = tail.tx_id + 1 + i`, `ts = max(tail.ts, tail.tx_id) + 1 + i`,
+/// with both upper endpoints checked before any record is stamped.
+/// Overflow discards the group with a fenced 22003.
+fn stamp_group_ids(
+    tail: &[CommitRecord],
+    records: Vec<CommitRecord>,
+) -> OpenDbResult<Vec<CommitRecord>> {
+    let (tail_tx, tail_ts) = tail
+        .last()
+        .map(|record| (record.tx_id.0, record.ts.0))
+        .unwrap_or((0, 0));
+    let count = u64::try_from(records.len()).map_err(|_| {
+        OpenDbError::NumericValueOutOfRange("tx_id allocation overflow: group too large".to_owned())
+    })?;
+    tail_tx.checked_add(count).ok_or_else(|| {
+        OpenDbError::NumericValueOutOfRange(format!(
+            "tx_id allocation overflow at tail {tail_tx} + {count}"
+        ))
+    })?;
+    let base_ts = tail_ts.max(tail_tx);
+    base_ts.checked_add(count).ok_or_else(|| {
+        OpenDbError::NumericValueOutOfRange(format!(
+            "timestamp allocation overflow at tail {base_ts} + {count}"
+        ))
+    })?;
+    let mut stamped = Vec::with_capacity(records.len());
+    for (offset, record) in records.into_iter().enumerate() {
+        let offset = offset as u64;
+        let tx_id = tail_tx.checked_add(1 + offset).ok_or_else(|| {
+            OpenDbError::NumericValueOutOfRange(format!(
+                "tx_id allocation overflow at tail {tail_tx} + 1 + {offset}"
+            ))
+        })?;
+        let ts = base_ts.checked_add(1 + offset).ok_or_else(|| {
+            OpenDbError::NumericValueOutOfRange(format!(
+                "timestamp allocation overflow at tail {base_ts} + 1 + {offset}"
+            ))
+        })?;
+        stamped.push(CommitRecord {
+            tx_id: opendb_common::TransactionId(tx_id),
+            ts: opendb_common::LogicalTimestamp(ts),
+            ..record
+        });
+    }
+    Ok(stamped)
+}
+
+impl RootRange {
+    /// Configured write deadline `D` for proposal timeouts.
+    pub fn write_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.write_deadline_ms.load(Ordering::SeqCst))
+    }
+
+    pub fn set_write_deadline(&self, deadline: std::time::Duration) {
+        self.write_deadline_ms
+            .store(deadline.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Whether the proposal lane is degraded by an unresolved enqueued
+    /// proposal (design §3.8); new reservations definite-reject Busy.
+    pub fn proposal_lane_degraded(&self) -> bool {
+        self.proposal_lane.degraded.load(Ordering::SeqCst)
+    }
+
+    /// Reserve the submission lane and pin the leader snapshot at base
+    /// `B` (design §3.1 steps 1–2). The reservation expires at `budget`
+    /// (the preparation deadline `S`); excess waiters reject Busy.
+    pub async fn begin_proposal(
+        self: &Arc<Self>,
+        budget: std::time::Duration,
+    ) -> OpenDbResult<Proposal> {
+        // The static local-follower mode immediately returns NotLeader.
+        if let RootRangeProposalPath::Local(RootRangeAuthority::Follower {
+            leader_id,
+            leader_addr,
+        }) = &self.proposal_path
+        {
+            return Err(OpenDbError::NotLeader {
+                leader_id: *leader_id,
+                leader_addr: leader_addr.clone(),
+            });
+        }
+        if self.proposal_lane.degraded.load(Ordering::SeqCst) {
+            return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
+        }
+        let lane = Arc::clone(&self.proposal_lane);
+        if lane.waiters.fetch_add(1, Ordering::SeqCst) + 1 > MAX_PROPOSAL_WAITERS {
+            lane.waiters.fetch_sub(1, Ordering::SeqCst);
+            return Err(OpenDbError::Busy("proposal lane waiter limit".to_owned()));
+        }
+        let acquired = tokio::time::timeout(budget, Arc::clone(&lane.active).lock_owned()).await;
+        lane.waiters.fetch_sub(1, Ordering::SeqCst);
+        let guard =
+            acquired.map_err(|_| OpenDbError::Busy("proposal reservation expired".to_owned()))?;
+
+        match &self.proposal_path {
+            RootRangeProposalPath::Local(_) => {
+                let snapshot = self.semantic_snapshot_for_append().await?;
+                Ok(Proposal {
+                    root_range: Arc::clone(self),
+                    _guard: guard,
+                    snapshot_wal_len: snapshot.wal_len,
+                    snapshot_records: snapshot.records().to_vec(),
+                    expected_leader: None,
+                    expected_last_log_id: None,
+                })
+            }
+            RootRangeProposalPath::OpenRaft(raft) => {
+                let deadline = std::time::Instant::now() + budget;
+                loop {
+                    let leader = raft.as_leader_id()?;
+                    let (last_log_id, applied_count, wal_len) = raft.sample_store_fence().await;
+                    let snapshot = self.semantic_snapshot_for_append().await?;
+                    let sample_matches = snapshot.records().len() as u64 == applied_count
+                        && wal_len == Some(snapshot.wal_len);
+                    let leader_still = raft
+                        .as_leader_id()
+                        .is_ok_and(|now| format!("{now:?}") == format!("{leader:?}"));
+                    if sample_matches && leader_still {
+                        return Ok(Proposal {
+                            root_range: Arc::clone(self),
+                            _guard: guard,
+                            snapshot_wal_len: snapshot.wal_len,
+                            snapshot_records: snapshot.records().to_vec(),
+                            expected_leader: Some(leader),
+                            expected_last_log_id: last_log_id,
+                        });
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(OpenDbError::Busy("proposal preparation expired".to_owned()));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        }
+    }
+}
+
+impl Proposal {
+    /// The pinned applied prefix (immutable snapshot at base `A`).
+    pub fn snapshot_records(&self) -> &[CommitRecord] {
+        &self.snapshot_records
+    }
+
+    pub fn base_records(&self) -> u64 {
+        self.snapshot_records.len() as u64
+    }
+
+    pub fn snapshot_wal_len(&self) -> u64 {
+        self.snapshot_wal_len
+    }
+
+    /// Rule N fence (design §3.2): confirm the pinned snapshot with a
+    /// fresh same-leader ReadIndex barrier. Local paths are authoritative.
+    pub async fn confirm_read_index(&self, timeout: std::time::Duration) -> OpenDbResult<()> {
+        match &self.root_range.proposal_path {
+            RootRangeProposalPath::Local(_) => Ok(()),
+            RootRangeProposalPath::OpenRaft(raft) => {
+                let leader = self.expected_leader.clone().ok_or_else(|| {
+                    OpenDbError::Storage("proposal missing leader fence".to_owned())
+                })?;
+                raft.confirm_read_index(&leader, self.expected_last_log_id.as_ref(), timeout)
+                    .await
+            }
+        }
+    }
+
+    /// Stamp IDs from the pinned tail and submit under Rule P (design
+    /// §3.1 step 4–5, §3.2). An empty group takes the Rule N fence path.
+    pub async fn commit(self, records: Vec<CommitRecord>) -> OpenDbResult<LeaderCommitOutcome> {
+        let record_count = records.len() as u64;
+        if records.is_empty() {
+            self.confirm_read_index(self.root_range.write_deadline())
+                .await?;
+            return Ok(LeaderCommitOutcome {
+                applied: false,
+                rejected_reason: None,
+                first_tx_id: None,
+                last_tx_id: None,
+                record_count: 0,
+                wal_len: self.snapshot_wal_len,
+            });
+        }
+        let stamped = stamp_group_ids(&self.snapshot_records, records)?;
+        let first_tx_id = stamped.first().map(|record| record.tx_id.0);
+        let last_tx_id = stamped.last().map(|record| record.tx_id.0);
+        match &self.root_range.proposal_path {
+            RootRangeProposalPath::Local(_) => {
+                let wal_len = self.root_range.apply_committed_batch(&stamped).await?;
+                Ok(LeaderCommitOutcome {
+                    applied: true,
+                    rejected_reason: None,
+                    first_tx_id,
+                    last_tx_id,
+                    record_count,
+                    wal_len,
+                })
+            }
+            RootRangeProposalPath::OpenRaft(raft) => {
+                self.root_range
+                    .validate_records_against_prefix(&self.snapshot_records, &stamped)?;
+                let leader = self.expected_leader.clone().ok_or_else(|| {
+                    OpenDbError::Storage("proposal missing leader fence".to_owned())
+                })?;
+                let command =
+                    RootRangeCommand::group(stamped, Some(self.snapshot_records.len() as u64));
+                let (response, _) = raft
+                    .submit_expect(
+                        command,
+                        leader,
+                        self.expected_last_log_id,
+                        self.root_range.write_deadline(),
+                        Arc::clone(&self.root_range.proposal_lane.degraded),
+                    )
+                    .await?;
+                match response {
+                    RootRangeResponse::Applied => Ok(LeaderCommitOutcome {
+                        applied: true,
+                        rejected_reason: None,
+                        first_tx_id,
+                        last_tx_id,
+                        record_count,
+                        wal_len: self.root_range.wal.byte_len().await?,
+                    }),
+                    RootRangeResponse::Rejected(reason) => Ok(LeaderCommitOutcome {
+                        applied: false,
+                        rejected_reason: Some(reason),
+                        first_tx_id: None,
+                        last_tx_id: None,
+                        record_count,
+                        wal_len: self.snapshot_wal_len,
+                    }),
+                    RootRangeResponse::Noop => Ok(LeaderCommitOutcome {
+                        applied: false,
+                        rejected_reason: None,
+                        first_tx_id: None,
+                        last_tx_id: None,
+                        record_count,
+                        wal_len: self.snapshot_wal_len,
+                    }),
+                }
+            }
+        }
     }
 }
 
@@ -2135,6 +2443,127 @@ mod tests {
             .shutdown()
             .await
             .expect("shutdown restarted raft instance");
+    }
+
+    #[test]
+    fn stamp_group_ids_checks_tx_and_ts_endpoints() {
+        // Design §3.3/§4 ID overflow: last fitting range stamps, tx-only
+        // and ts-only overflows fail fenced before enqueue.
+        let tail = vec![CommitRecord::new(
+            TransactionId(u64::MAX - 1),
+            LogicalTimestamp(u64::MAX - 1),
+            vec![Mutation::CreateTable {
+                table: "t".to_string(),
+                columns: id_columns(),
+            }],
+        )];
+        let one = vec![tail[0].clone()];
+        let stamped = stamp_group_ids(&tail, one.clone()).expect("last fitting id stamps");
+        assert_eq!(stamped[0].tx_id.0, u64::MAX);
+        assert_eq!(stamped[0].ts.0, u64::MAX);
+        assert!(matches!(
+            stamp_group_ids(&tail, vec![one[0].clone(), one[0].clone()]),
+            Err(OpenDbError::NumericValueOutOfRange(_))
+        ));
+
+        let ts_tail = vec![CommitRecord::new(
+            TransactionId(5),
+            LogicalTimestamp(u64::MAX),
+            vec![Mutation::CreateTable {
+                table: "t".to_string(),
+                columns: id_columns(),
+            }],
+        )];
+        assert!(matches!(
+            stamp_group_ids(&ts_tail, one),
+            Err(OpenDbError::NumericValueOutOfRange(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn proposal_commit_stamps_and_applies_then_stale_base_is_definite() {
+        // Design §3.1/§3.2: commit stamps from the pinned tail under
+        // Rule P; a proposal whose base moved is a definite Busy.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let peer = RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_string(),
+        };
+        let (root_range, peer_server) = RootRange::new_raft_backed(temp_dir.path(), 0, vec![peer])
+            .await
+            .expect("create raft-backed root range");
+        peer_server
+            .initialize_cluster()
+            .await
+            .expect("initialize single-node root range raft");
+        peer_server
+            .wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .expect("single-node root range leader");
+        bootstrap(&root_range).await;
+
+        let proposal = root_range
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("begin proposal");
+        assert_eq!(proposal.base_records(), 1);
+        proposal
+            .confirm_read_index(Duration::from_secs(2))
+            .await
+            .expect("rule n fence on leader");
+        let prepared = CommitRecord::new(
+            TransactionId(999),
+            LogicalTimestamp(999),
+            vec![Mutation::CreateTable {
+                table: "ledger".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        let outcome = proposal
+            .commit(vec![prepared])
+            .await
+            .expect("commit proposal");
+        assert!(outcome.applied);
+        assert_eq!(outcome.first_tx_id, Some(1));
+        assert_eq!(outcome.record_count, 1);
+
+        // A proposal pinned before a foreign append is stale at Rule P.
+        let stale = root_range
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("begin second proposal");
+        root_range
+            .submit(RootRangeCommand {
+                records: vec![CommitRecord::new(
+                    TransactionId(2),
+                    LogicalTimestamp(2),
+                    vec![Mutation::CreateTable {
+                        table: "foreign".to_string(),
+                        columns: id_columns(),
+                    }],
+                )],
+                base_records: None,
+            })
+            .await
+            .expect("foreign append advances the log");
+        let stale_err = stale
+            .commit(vec![CommitRecord::new(
+                TransactionId(3),
+                LogicalTimestamp(3),
+                vec![Mutation::CreateTable {
+                    table: "shadow".to_string(),
+                    columns: id_columns(),
+                }],
+            )])
+            .await
+            .expect_err("stale base must definite-reject");
+        assert!(
+            matches!(&stale_err, OpenDbError::Busy(message) if message.contains("stale")),
+            "unexpected stale error: {stale_err}"
+        );
+        let replayed = root_range.replay().await.expect("replay");
+        assert_eq!(replayed.len(), 3, "bootstrap + ledger + foreign only");
+        peer_server.shutdown().await.expect("shutdown raft");
     }
 
     #[tokio::test]
