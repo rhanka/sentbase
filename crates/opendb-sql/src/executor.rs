@@ -1,4 +1,5 @@
 use crate::ast::{ConflictTarget, Predicate, QueryResult, Statement};
+use crate::execution_budget::{ExecutionBudget, ExecutionMemory};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, TransactionId};
 use opendb_storage::commit_stream::{
     ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind, DefaultExpr, Mutation,
@@ -51,9 +52,53 @@ pub struct SqlEngine {
     /// private clone so replay on the leader reproduces `now()`,
     /// `CURRENT_TIMESTAMP` and `DEFAULT now()` exactly.
     clock_micros: Option<i64>,
+    execution_budget: Option<ExecutionBudget>,
+    projection_bytes: usize,
 }
 
 impl SqlEngine {
+    pub fn use_execution_budget(&mut self, budget: ExecutionBudget, projection_bytes: usize) {
+        self.execution_budget = Some(budget);
+        self.projection_bytes = projection_bytes;
+    }
+
+    pub fn check_execution(&self) -> OpenDbResult<()> {
+        if let Some(budget) = &self.execution_budget {
+            budget.check()?;
+        }
+        Ok(())
+    }
+
+    fn memory(&self) -> ExecutionMemory {
+        self.execution_budget
+            .as_ref()
+            .map_or_else(ExecutionMemory::default, ExecutionBudget::memory)
+    }
+
+    pub fn reserve_checkpoint_clone(&self) -> OpenDbResult<ExecutionMemory> {
+        let mut memory = self.memory();
+        memory.grow(self.projection_bytes)?;
+        Ok(memory)
+    }
+
+    fn allocate_auto_rowid(&self, table: &Table, column: &str) -> OpenDbResult<i64> {
+        if self.execution_budget.is_none() {
+            return Ok(next_auto_rowid());
+        }
+        let mut id = self.clock();
+        for row in table.rows.values() {
+            self.check_execution()?;
+            if let Some(Value::Int64(used)) = row.get(column) {
+                id = id.max(used.checked_add(1).ok_or_else(|| {
+                    OpenDbError::NumericValueOutOfRange(
+                        "synthetic row identifier overflow".to_owned(),
+                    )
+                })?);
+            }
+        }
+        Ok(id)
+    }
+
     /// Whether `table` carries a synthetic auto-rowid default column.
     /// Replay isolation (design §3.6) rejects inserts into such tables
     /// during transaction replay: the global counter allocation is an
@@ -232,7 +277,11 @@ impl SqlEngine {
                     &columns,
                     &named_columns,
                     values,
-                    now_microseconds,
+                    |column| {
+                        default_value_for_column(&table, column, now_microseconds, || {
+                            self.allocate_auto_rowid(table_state, &column.name)
+                        })
+                    },
                 )?;
 
                 reserve(table_state.write_keys(&table, |name| {
@@ -513,13 +562,22 @@ impl SqlEngine {
             .table(&table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         // Validate column references early.
-        validate_where_predicates(&table, &table_state.columns, &predicates)?;
+        validate_where_predicates(&table, &table_state.columns, &predicates, self.clock_micros)?;
         // Sprint 16.B: capture the matching pre-mutation rows so DELETE
         // RETURNING can echo them. We materialize the lookup once and reuse
         // it for both the mutation list and the RETURNING projection.
         let mut matching: Vec<(String, std::collections::BTreeMap<String, Value>)> = Vec::new();
+        let mut memory = self.memory();
         for (key, row) in &table_state.rows {
-            if predicates_match(row, &predicates)? {
+            self.check_execution()?;
+            if predicates_match(row, &predicates, self.clock_micros)? {
+                memory.row(row.values())?;
+                memory.grow(
+                    key.len()
+                        .saturating_add(table.len())
+                        .saturating_add(256)
+                        .saturating_mul(4),
+                )?;
                 matching.push((key.clone(), row.clone()));
             }
         }
@@ -583,7 +641,7 @@ impl SqlEngine {
             .projection
             .table(&table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
-        validate_where_predicates(&table, &table_state.columns, &predicates)?;
+        validate_where_predicates(&table, &table_state.columns, &predicates, self.clock_micros)?;
         let coerced_assignments: Vec<ColumnValue> = assignments
             .into_iter()
             .map(|(column_name, value)| {
@@ -603,8 +661,17 @@ impl SqlEngine {
             })
             .collect::<OpenDbResult<Vec<_>>>()?;
         let mut matching: Vec<(String, std::collections::BTreeMap<String, Value>)> = Vec::new();
+        let mut memory = self.memory();
         for (key, row) in &table_state.rows {
-            if predicates_match(row, &predicates)? {
+            self.check_execution()?;
+            if predicates_match(row, &predicates, self.clock_micros)? {
+                memory.row(row.values())?;
+                memory.grow(
+                    key.len()
+                        .saturating_add(table.len())
+                        .saturating_add(256)
+                        .saturating_mul(4),
+                )?;
                 matching.push((key.clone(), row.clone()));
             }
         }
@@ -703,7 +770,7 @@ impl SqlEngine {
                 }
             }
         }
-        let next_tx = self.next_tx + 1;
+        let next_tx = self.next_tx.saturating_add(1);
         CommitRecord::new(TransactionId(next_tx), LogicalTimestamp(next_tx), mutations)
     }
 
@@ -729,6 +796,7 @@ impl SqlEngine {
         reserve: Option<&mut ReserveUpdateKeys<'_>>,
     ) -> OpenDbResult<PreparedQuery> {
         let record = self.build_next_record(mutations);
+        let _projection_copy = self.reserve_checkpoint_clone()?;
         let mut validated_projection = self.projection.clone();
         validated_projection.apply_with_update_reservations(&record, reserve)?;
         Ok(PreparedQuery::Write {
@@ -803,11 +871,16 @@ impl SqlEngine {
             }
             crate::ast::SelectColumns::Aggregated(_) => unreachable!("handled above"),
         };
+        let mut memory = self.memory();
         let (rows, route) = if predicates.is_empty() {
             let rows = table_state
                 .rows
                 .values()
-                .map(|row| project_row(table, &column_names, row))
+                .map(|row| {
+                    self.check_execution()?;
+                    memory.row(column_names.iter().filter_map(|name| row.get(name)))?;
+                    project_row(table, &column_names, row)
+                })
                 .collect::<OpenDbResult<Vec<_>>>()?;
             (
                 rows,
@@ -816,7 +889,7 @@ impl SqlEngine {
                 },
             )
         } else {
-            validate_where_predicates(table, &table_state.columns, predicates)?;
+            validate_where_predicates(table, &table_state.columns, predicates, self.clock_micros)?;
             let lookup_key = table_state.row_key(|_, column| {
                 predicates
                     .iter()
@@ -845,7 +918,9 @@ impl SqlEngine {
             };
             let mut rows = Vec::new();
             for (_, row) in table_state.rows.range::<String, _>(bounds) {
-                if predicates_match(row, predicates)? {
+                self.check_execution()?;
+                if predicates_match(row, predicates, self.clock_micros)? {
+                    memory.row(column_names.iter().filter_map(|name| row.get(name)))?;
                     rows.push(project_row(table, &column_names, row)?);
                 }
             }
@@ -862,16 +937,18 @@ impl SqlEngine {
                         order_by.column
                     ))
                 })?;
+            memory.grow(rows.len().saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
             rows.sort_by(|left, right| {
-                let l = left.get(position).cloned().unwrap_or(Value::Null);
-                let r = right.get(position).cloned().unwrap_or(Value::Null);
-                let ordering = compare_values(&l, &r);
+                let l = left.get(position).unwrap_or(&Value::Null);
+                let r = right.get(position).unwrap_or(&Value::Null);
+                let ordering = compare_values(l, r);
                 match order_by.direction {
                     crate::ast::OrderDirection::Asc => ordering,
                     crate::ast::OrderDirection::Desc => ordering.reverse(),
                 }
             });
         }
+        self.check_execution()?;
         let offset_count = offset.unwrap_or(0) as usize;
         let limit_count = limit.unwrap_or(u64::MAX) as usize;
         let final_rows: Vec<_> = rows
@@ -879,10 +956,24 @@ impl SqlEngine {
             .skip(offset_count)
             .take(limit_count)
             .collect();
+        let column_types = if self.execution_budget.is_some() {
+            column_names
+                .iter()
+                .filter_map(|name| {
+                    table_state
+                        .columns
+                        .iter()
+                        .find(|column| column.name == *name)
+                        .map(|column| column.data_type.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok((
             QueryResult::Rows {
                 columns: column_names,
-                column_types: Vec::new(),
+                column_types,
                 command_tag: None,
                 rows: final_rows,
             },
@@ -990,13 +1081,28 @@ impl SqlEngine {
         let mut groups: std::collections::BTreeMap<String, AggregateGroup> =
             std::collections::BTreeMap::new();
         let mut matched_any = false;
+        let mut group_memory = self.memory();
         for row in table_state.rows.values() {
-            if !predicates_match(row, predicates)? {
+            self.check_execution()?;
+            group_memory.row(
+                group_by
+                    .iter()
+                    .filter_map(|name| row.get(column_basename(name))),
+            )?;
+            if !predicates_match(row, predicates, self.clock_micros)? {
                 continue;
             }
             matched_any = true;
             let key_values: Vec<Value> = group_by.iter().map(|g| row_lookup(row, g)).collect();
             let key_str = group_key_string(&key_values);
+            if !groups.contains_key(&key_str) {
+                group_memory.grow(
+                    key_str.len().saturating_add(128).saturating_add(
+                        (projection.items.len() + having_aggs.len())
+                            .saturating_mul(std::mem::size_of::<AggregateState>()),
+                    ),
+                )?;
+            }
             let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
                 (
                     key_values.clone(),
@@ -1056,6 +1162,8 @@ impl SqlEngine {
             let _ = matched_any;
         } else {
             for (key_values, states, _) in groups.values() {
+                self.check_execution()?;
+                group_memory.row(key_values)?;
                 let row: Vec<Value> = projection
                     .items
                     .iter()
@@ -1114,6 +1222,11 @@ impl SqlEngine {
                         ob.column
                     ))
                 })?;
+            group_memory.grow(
+                output_rows
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
+            )?;
             output_rows.sort_by(|l, r| {
                 let lv = l.get(pos).cloned().unwrap_or(Value::Null);
                 let rv = r.get(pos).cloned().unwrap_or(Value::Null);
@@ -1283,8 +1396,11 @@ fn column_basename(qualified: &str) -> &str {
 
 /// Sprint 15.F: shared finalization for joined SELECT — applies ORDER BY,
 /// LIMIT, OFFSET to a (columns, rows) pair and wraps in a `QueryResult`.
+#[allow(clippy::too_many_arguments)]
 fn finish_joined(
+    engine: &SqlEngine,
     columns: Vec<String>,
+    column_types: Vec<ColumnType>,
     mut rows: Vec<Vec<Value>>,
     order_by: Option<&crate::ast::JoinedOrderBy>,
     limit: Option<u64>,
@@ -1309,23 +1425,30 @@ fn finish_joined(
                     ob.column
                 ))
             })?;
+        let mut memory = engine.memory();
+        memory.grow(rows.len().saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
         rows.sort_by(|l, r| {
-            let lv = l.get(pos).cloned().unwrap_or(Value::Null);
-            let rv = r.get(pos).cloned().unwrap_or(Value::Null);
-            let ordering = compare_values(&lv, &rv);
+            let lv = l.get(pos).unwrap_or(&Value::Null);
+            let rv = r.get(pos).unwrap_or(&Value::Null);
+            let ordering = compare_values(lv, rv);
             match ob.direction {
                 crate::ast::OrderDirection::Asc => ordering,
                 crate::ast::OrderDirection::Desc => ordering.reverse(),
             }
         });
     }
+    engine.check_execution()?;
     let off = offset.unwrap_or(0) as usize;
     let lim = limit.unwrap_or(u64::MAX) as usize;
     let final_rows: Vec<_> = rows.into_iter().skip(off).take(lim).collect();
     Ok((
         QueryResult::Rows {
             columns,
-            column_types: Vec::new(),
+            column_types: if engine.execution_budget.is_some() {
+                column_types
+            } else {
+                Vec::new()
+            },
             command_tag: None,
             rows: final_rows,
         },
@@ -1339,6 +1462,7 @@ fn finish_joined(
 /// joined output's qualified column names with bare-name fallback.
 #[allow(clippy::too_many_arguments)]
 fn aggregate_joined_rows(
+    engine: &SqlEngine,
     left_table: &str,
     output_columns: &[String],
     joined_rows: &[Vec<Value>],
@@ -1427,12 +1551,23 @@ fn aggregate_joined_rows(
 
     let mut groups: std::collections::BTreeMap<String, AggregateGroup> =
         std::collections::BTreeMap::new();
+    let mut memory = engine.memory();
     for row in joined_rows {
+        engine.check_execution()?;
+        memory.row(group_by_idx.iter().filter_map(|index| row.get(*index)))?;
         let key_values: Vec<Value> = group_by_idx
             .iter()
             .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
             .collect();
         let key_str = group_key_string(&key_values);
+        if !groups.contains_key(&key_str) {
+            memory.grow(
+                key_str.len().saturating_add(128).saturating_add(
+                    (projection.items.len() + having_aggs.len())
+                        .saturating_mul(std::mem::size_of::<AggregateState>()),
+                ),
+            )?;
+        }
         let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
             (
                 key_values.clone(),
@@ -1488,6 +1623,8 @@ fn aggregate_joined_rows(
         output_rows.push(row);
     } else {
         for (key_values, states, having_states) in groups.values() {
+            engine.check_execution()?;
+            memory.row(key_values)?;
             if !having_matches(having, &having_aggs, group_by, key_values, having_states) {
                 continue;
             }
@@ -1512,7 +1649,9 @@ fn aggregate_joined_rows(
     }
 
     finish_joined(
+        engine,
         column_names,
+        Vec::new(),
         output_rows,
         order_by,
         limit,
@@ -2077,17 +2216,18 @@ impl SqlEngine {
             .iter()
             .map(|column| format!("{left_table}.{}", column.name))
             .collect();
-        let mut joined_rows: Vec<Vec<Value>> = left_state
-            .rows
-            .values()
-            .map(|row| {
-                left_state
-                    .column_names()
-                    .iter()
-                    .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
-                    .collect()
-            })
+        let mut rows_memory = self.memory();
+        let left_columns = left_state.column_names();
+        let mut output_types: Vec<_> = left_state
+            .columns
+            .iter()
+            .map(|column| column.data_type.clone())
             .collect();
+        let mut joined_rows = Vec::new();
+        for row in left_state.rows.values() {
+            rows_memory.row(left_columns.iter().filter_map(|name| row.get(name)))?;
+            joined_rows.push(project_row(&left_table, &left_columns, row)?);
+        }
 
         for join in &joins {
             let right_state = self
@@ -2109,16 +2249,15 @@ impl SqlEngine {
                         join.left_column
                     ))
                 })?;
-            let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(joined_rows.len());
+            let mut next_memory = self.memory();
+            let mut next_rows: Vec<Vec<Value>> = Vec::new();
             for row in &joined_rows {
-                let left_value = row.get(left_idx).cloned().unwrap_or(Value::Null);
+                let left_value = row.get(left_idx).unwrap_or(&Value::Null);
                 let mut matched = false;
                 for right_row in right_state.rows.values() {
-                    let right_value = right_row
-                        .get(&join.right_column)
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    if !values_join_match(&left_value, &right_value) {
+                    self.check_execution()?;
+                    let right_value = right_row.get(&join.right_column).unwrap_or(&Value::Null);
+                    if !values_join_match(left_value, right_value) {
                         continue;
                     }
                     if !join.extra.iter().all(|pred| {
@@ -2153,6 +2292,13 @@ impl SqlEngine {
                         continue;
                     }
                     matched = true;
+                    next_memory.row(
+                        row.iter().chain(
+                            right_column_names
+                                .iter()
+                                .filter_map(|name| right_row.get(name)),
+                        ),
+                    )?;
                     let mut extended = row.clone();
                     for name in &right_column_names {
                         extended.push(right_row.get(name).cloned().unwrap_or(Value::Null));
@@ -2160,6 +2306,10 @@ impl SqlEngine {
                     next_rows.push(extended);
                 }
                 if !matched && matches!(join.kind, crate::ast::JoinKind::Left) {
+                    next_memory.row(
+                        row.iter()
+                            .chain(right_column_names.iter().map(|_| &Value::Null)),
+                    )?;
                     let mut extended = row.clone();
                     for _ in &right_column_names {
                         extended.push(Value::Null);
@@ -2170,7 +2320,14 @@ impl SqlEngine {
             for name in &right_column_names {
                 output_columns.push(format!("{}.{}", join.right, name));
             }
+            output_types.extend(
+                right_state
+                    .columns
+                    .iter()
+                    .map(|column| column.data_type.clone()),
+            );
             joined_rows = next_rows;
+            rows_memory = next_memory;
         }
 
         // WHERE — Sprint 18.C: conjunction of `qualifier.col = literal`
@@ -2183,8 +2340,10 @@ impl SqlEngine {
             })
             .collect::<OpenDbResult<Vec<usize>>>()?;
         if !where_clause.is_empty() {
-            joined_rows.retain(|row| {
-                where_clause
+            let mut kept = Vec::new();
+            for row in joined_rows {
+                self.check_execution()?;
+                if where_clause
                     .iter()
                     .zip(where_indices.iter())
                     .all(|(p, idx)| {
@@ -2192,12 +2351,17 @@ impl SqlEngine {
                             .map(|value| values_join_match(value, &p.value))
                             .unwrap_or(false)
                     })
-            });
+                {
+                    kept.push(row);
+                }
+            }
+            joined_rows = kept;
         }
 
         // Sprint 15.F: aggregated projection over the joined rows.
         if let crate::ast::SelectColumns::Aggregated(projection) = &columns {
             return aggregate_joined_rows(
+                self,
                 &left_table,
                 &output_columns,
                 &joined_rows,
@@ -2232,20 +2396,28 @@ impl SqlEngine {
                 .iter()
                 .map(|i| column_basename(&output_columns[*i]).to_owned())
                 .collect();
+            let mut projected_memory = self.memory();
             joined_rows = joined_rows
                 .into_iter()
                 .map(|row| {
-                    indices
+                    projected_memory.row(indices.iter().filter_map(|index| row.get(*index)))?;
+                    Ok(indices
                         .iter()
                         .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
-                        .collect()
+                        .collect())
                 })
+                .collect::<OpenDbResult<_>>()?;
+            let projected_types = indices
+                .iter()
+                .map(|index| output_types[*index].clone())
                 .collect();
             // Replace output_columns with the projected list for downstream
             // ORDER BY / LIMIT / OFFSET / serialization.
             let _ = output_columns;
             return finish_joined(
+                self,
                 projected_columns,
+                projected_types,
                 joined_rows,
                 order_by.as_ref(),
                 limit,
@@ -2261,10 +2433,15 @@ impl SqlEngine {
                 order_by.qualifier.as_deref(),
                 &order_by.column,
             )?;
+            rows_memory.grow(
+                joined_rows
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
+            )?;
             joined_rows.sort_by(|left, right| {
-                let l = left.get(index).cloned().unwrap_or(Value::Null);
-                let r = right.get(index).cloned().unwrap_or(Value::Null);
-                let ordering = compare_values(&l, &r);
+                let l = left.get(index).unwrap_or(&Value::Null);
+                let r = right.get(index).unwrap_or(&Value::Null);
+                let ordering = compare_values(l, r);
                 match order_by.direction {
                     crate::ast::OrderDirection::Asc => ordering,
                     crate::ast::OrderDirection::Desc => ordering.reverse(),
@@ -2284,7 +2461,11 @@ impl SqlEngine {
         Ok((
             QueryResult::Rows {
                 columns: output_columns,
-                column_types: Vec::new(),
+                column_types: if self.execution_budget.is_some() {
+                    output_types
+                } else {
+                    Vec::new()
+                },
                 command_tag: None,
                 rows: final_rows,
             },
@@ -2333,7 +2514,7 @@ fn find_qualified_column_position(
     Ok(matches.remove(0))
 }
 
-fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
+pub fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -2365,14 +2546,15 @@ fn route_key(table: &str, row_key: &str) -> String {
 fn evaluate_predicate(
     row: &std::collections::BTreeMap<String, Value>,
     predicate: &Predicate,
+    clock: Option<i64>,
 ) -> OpenDbResult<bool> {
     use crate::ast::WhereOp;
     let lhs = match &predicate.lhs_expr {
-        Some(expr) => eval_select_expr_with_row(expr, Some(row))?,
+        Some(expr) => eval_select_expr_with_row_and_clock(expr, Some(row), clock)?,
         None => row.get(&predicate.column).cloned().unwrap_or(Value::Null),
     };
     let rhs = match &predicate.value_expr {
-        Some(expr) => eval_select_expr_with_row(expr, Some(row))?,
+        Some(expr) => eval_select_expr_with_row_and_clock(expr, Some(row), clock)?,
         None => predicate.value.clone(),
     };
     let ordering = compare_values(&lhs, &rhs);
@@ -2394,9 +2576,10 @@ fn evaluate_predicate(
 fn predicates_match(
     row: &std::collections::BTreeMap<String, Value>,
     predicates: &[Predicate],
+    clock: Option<i64>,
 ) -> OpenDbResult<bool> {
     for predicate in predicates {
-        if !evaluate_predicate(row, predicate)? {
+        if !evaluate_predicate(row, predicate, clock)? {
             return Ok(false);
         }
     }
@@ -2413,6 +2596,7 @@ fn validate_where_predicates(
     table: &str,
     columns: &[ColumnDefinition],
     predicates: &[Predicate],
+    clock: Option<i64>,
 ) -> OpenDbResult<()> {
     for predicate in predicates {
         if let Some(lhs_expr) = &predicate.lhs_expr {
@@ -2453,7 +2637,7 @@ fn validate_where_predicates(
                 if !refs.is_empty() {
                     continue;
                 }
-                Some(eval_select_expr(expr)?)
+                Some(eval_select_expr_at(expr, clock)?)
             }
             None => Some(predicate.value.clone()),
         };
@@ -2643,7 +2827,7 @@ fn materialize_insert_values(
     schema: &[ColumnDefinition],
     named_columns: &Option<Vec<String>>,
     values: Vec<Value>,
-    now_microseconds: i64,
+    mut materialize_default: impl FnMut(&ColumnDefinition) -> OpenDbResult<Value>,
 ) -> OpenDbResult<Vec<ColumnValue>> {
     match named_columns {
         None => {
@@ -2717,7 +2901,7 @@ fn materialize_insert_values(
                             value
                         }
                     }
-                    None => default_value_for_column(table, column, now_microseconds)?,
+                    None => materialize_default(column)?,
                 };
                 result.push(ColumnValue {
                     column: column.name.clone(),
@@ -2782,8 +2966,18 @@ fn project_returning_rows(
         })
         .collect();
     Ok(QueryResult::Rows {
+        column_types: column_names
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .find(|column| column.name == *name)
+                    .expect("resolved RETURNING column")
+                    .data_type
+                    .clone()
+            })
+            .collect(),
         columns: column_names,
-        column_types: Vec::new(),
         command_tag: None,
         rows: materialized,
     })
@@ -2857,6 +3051,7 @@ fn default_value_for_column(
     table: &str,
     column: &ColumnDefinition,
     now_microseconds: i64,
+    auto_rowid: impl FnOnce() -> OpenDbResult<i64>,
 ) -> OpenDbResult<Value> {
     match &column.default {
         Some(DefaultExpr::Const(value)) => {
@@ -2888,7 +3083,7 @@ fn default_value_for_column(
                     column.name
                 )));
             }
-            Ok(Value::Int64(next_auto_rowid()))
+            auto_rowid().map(Value::Int64)
         }
         None => {
             if column.nullable {
@@ -2917,6 +3112,44 @@ fn value_matches_type(value: &Value, data_type: &ColumnType) -> bool {
 mod tests {
     use super::*;
     use crate::parser::parse;
+
+    #[test]
+    fn bounded_join_rejects_intermediate_rows_with_a_small_aggregate_result() {
+        let mut engine = SqlEngine::default();
+        for table in ["a", "b"] {
+            engine
+                .execute(
+                    crate::parser::parse(&format!(
+                        "CREATE TABLE {table} (id INT PRIMARY KEY, matching INT)"
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+            let table = engine.projection.table(table).unwrap().clone();
+            assert_eq!(table.columns.len(), 2);
+        }
+        for id in 0..900 {
+            for table in ["a", "b"] {
+                engine
+                    .execute(
+                        crate::parser::parse(&format!("INSERT INTO {table} VALUES ({id}, 1)"))
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        engine.use_execution_budget(
+            ExecutionBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+            0,
+        );
+        let statement =
+            crate::parser::parse("SELECT count(*) FROM a JOIN b ON a.matching = b.matching")
+                .unwrap();
+        assert!(matches!(
+            engine.execute(statement),
+            Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")
+        ));
+    }
 
     #[test]
     fn executes_create_insert_select_against_row_projection() {

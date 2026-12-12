@@ -695,7 +695,8 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .unwrap_or(&rendered);
     for code in [
         "54001", "54000", "08007", "57P03", "22P02", "42883", "22003", "0A000", "42704", "42P07",
-        "40001", "40P01", "25P01", "25P02",
+        "40001", "40P01", "25P01", "25P02", "23505", "23502", "42P10", "42P01", "22023", "42601",
+        "XX000",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
