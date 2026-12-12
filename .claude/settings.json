@@ -78,7 +78,8 @@
       "Bash(gh pr diff *)",
       "Bash(grep *)",
       "Bash(rg *)",
-      "Bash(rgrep *)"
+      "Bash(rgrep *)",
+      "Bash(diff *)"
     ],
     "deny": [
       "Bash(git push *-f*)",
