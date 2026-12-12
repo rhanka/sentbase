@@ -453,6 +453,33 @@ fn validate_copy_options(options: CopyOptions) -> OpenDbResult<CopyOptions> {
             "COPY delimiter and quote must be different".to_owned(),
         ));
     }
+    // In text format a backslash shields the next byte, so it can never act
+    // as the field separator.
+    if options.format == CopyFormat::Text && options.delimiter() == b'\\' {
+        return Err(OpenDbError::InvalidInput(
+            "COPY delimiter cannot be the escape character in text format".to_owned(),
+        ));
+    }
+    // A NULL marker holding the delimiter, a record terminator, or (CSV) the
+    // quote character could never match a decoded field: the marker would be
+    // split, terminated, or unquoted before it could be compared. PostgreSQL
+    // refuses such combinations up front.
+    let marker = options.null_marker().as_bytes();
+    if marker.contains(&options.delimiter()) {
+        return Err(OpenDbError::InvalidInput(
+            "COPY NULL marker cannot contain the delimiter character".to_owned(),
+        ));
+    }
+    if marker.contains(&b'\n') || marker.contains(&b'\r') {
+        return Err(OpenDbError::InvalidInput(
+            "COPY NULL marker cannot contain newline or carriage return".to_owned(),
+        ));
+    }
+    if options.format == CopyFormat::Csv && marker.contains(&options.quote()) {
+        return Err(OpenDbError::InvalidInput(
+            "COPY NULL marker cannot contain the quote character".to_owned(),
+        ));
+    }
     Ok(options)
 }
 
@@ -4209,6 +4236,60 @@ mod tests {
                     .contains("conflicting or redundant options"),
                 "{sql}: {error}"
             );
+        }
+    }
+
+    /// Review round 2 (P2): delimiter and NULL-marker compatibility —
+    /// a marker holding the delimiter, a terminator, or the CSV quote can
+    /// never match a decoded field, and a text delimiter cannot be the
+    /// escape character.
+    #[test]
+    fn copy_rejects_incompatible_delimiter_and_null_marker() {
+        for (sql, expected) in [
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT csv, NULL ',')",
+                "cannot contain the delimiter",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT csv, DELIMITER ';', NULL 'a;b')",
+                "cannot contain the delimiter",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT text, NULL '\t')",
+                "cannot contain the delimiter",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT csv, NULL 'a\"b')",
+                "cannot contain the quote",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT csv, NULL 'a\nb')",
+                "cannot contain newline",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (FORMAT csv, NULL 'a\rb')",
+                "cannot contain newline",
+            ),
+            (
+                "COPY accounts FROM STDIN WITH (DELIMITER '\\')",
+                "cannot be the escape character",
+            ),
+        ] {
+            let error = parse(sql).expect_err(sql);
+            assert!(
+                error.to_string().contains(expected),
+                "{sql}: {error} must mention {expected}"
+            );
+        }
+
+        // Compatible combinations stay accepted, in either option order.
+        for sql in [
+            "COPY accounts FROM STDIN WITH (NULL 'NULL', FORMAT csv)",
+            "COPY accounts FROM STDIN WITH (FORMAT csv, DELIMITER ';', NULL 'NULL', QUOTE '''')",
+            "COPY accounts FROM STDIN WITH (DELIMITER ';')",
+            "COPY accounts FROM STDIN WITH (FORMAT csv, DELIMITER '\\')",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql} must be accepted");
         }
     }
 
