@@ -106,7 +106,7 @@ The shapes that are deliberately absent:
 Nothing grants an undocumented `rtk` proxy: `make` and `git` are granted directly, so a wrapper spelling
 would only add a path around the deny entries.
 
-## The ask list (17 entries)
+## The ask list (13 entries)
 
 An ask entry prompts even where the built-in read-only set or an allow rule would otherwise run the
 command silently. Review round 4 added this list because the sensitive reads below are read-only forms
@@ -127,8 +127,7 @@ documented-workflow command.
 | `Bash(git stash *)` | `stash show -p` prints the stashed patch; the plain-metadata forms (`list`, `show`) prompt as well rather than carrying a sub-argument spelling. |
 | `Bash(git status -*v*)` | `-v` and `--verbose`, alone or combined, add a diff to the status output. The pattern needs a `v` after the first `-`, so `--short` and `--porcelain` keep their grants. |
 | `Bash(gh pr diff *)` | Renders the patch of every file the pull request touches. Not a built-in read-only command, so absence already prompted; the entry makes the prompt explicit in every mode. |
-| `Bash(grep -r*)`, `Bash(grep -R*)`, `Bash(grep --recursive*)` | Recursive search in first position (`-rn`, `-rI`, `--recursive`). It walks a tree without naming the files it reads, so a `.env` inside it reaches the transcript without ever matching a `Read` deny. |
-| `Bash(grep -*r *)`, `Bash(grep -*R *)` | The same flag as the last letter of a combined cluster (`-nr`, `-iR`). A letter in the middle of a cluster (`-irn`) matches no entry here; see the residual limits. |
+| `Bash(grep *)` | A recursive search walks a tree without naming the files it reads, so a `.env` inside it reaches the transcript without ever matching a `Read` deny. GNU grep accepts the recursive flag in any position (`-rn`, `-irn`, `grep x . -r`), so every shell `grep` prompts; the Grep tool searches without a prompt. |
 | `Bash(rg *)`, `Bash(rgrep *)` | Ripgrep searches recursively by default, and `rgrep` is recursive `grep` by definition. The trailing `*` also matches the bare command. |
 
 ## The deny list (63 entries)
@@ -182,13 +181,11 @@ documented-workflow command.
 - **A shell reader is covered where the command names the file, and recursive searches prompt.** The
   reference applies `Read` and `Edit` deny rules to redirect targets and to the file commands Claude Code
   can analyse, such as `cat`, `head`, `tail`, `sed` and `tee`, which is why `cat .env` is refused here.
-  Review round 5 added ask entries for the recursive searches that read a tree without naming a file
-  (`grep -r` and `-R` in first position, `--recursive`, and `rg` or `rgrep` in any form), because `grep`
-  is in the built-in read-only set and would otherwise run them silently. Review round 6 widened the
-  cluster spellings to `grep -*r*` and `grep -*R*`, so the letter anywhere after a dash prompts
-  (`grep -irn pattern .`, an option placed after the operands); some non-recursive greps whose later
-  words hold the letter prompt too, and the Grep tool covers those searches without a prompt. The
-  spellings stay a set, not a block: a program invoked by absolute path
+  Recursive searches read a tree without naming a file, and `grep` is in the built-in read-only set, so
+  they would otherwise run silently. GNU grep accepts the recursive flag in any argument position
+  (`grep pattern . -r`), so no flag spelling is complete: since review round 7 every shell `grep`
+  prompts (`Bash(grep *)`), `rg` and `rgrep` prompt in any form, and the Grep tool covers searches
+  without a prompt. The entries stay a set, not a block: a program invoked by absolute path
   (`/usr/bin/grep -rn`), and other tree-walking readers (`find … -exec grep …`, `sed -n …` over a tree)
   match no entry. A subprocess that opens files itself (`node -e`, `sh -c 'cat .env'`) and a `tee` target
   checked only from v2.1.269 are likewise outside what this file covers. The built-in read-only set

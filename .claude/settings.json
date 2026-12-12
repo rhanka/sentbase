@@ -76,11 +76,7 @@
       "Bash(git stash *)",
       "Bash(git status -*v*)",
       "Bash(gh pr diff *)",
-      "Bash(grep -r*)",
-      "Bash(grep -R*)",
-      "Bash(grep --recursive*)",
-      "Bash(grep -*r*)",
-      "Bash(grep -*R*)",
+      "Bash(grep *)",
       "Bash(rg *)",
       "Bash(rgrep *)"
     ],

@@ -129,11 +129,10 @@ const BARE_TOOLS = new Set<string>([
 // print patches under a different subcommand word. `git status -*v*` catches `-v` and `--verbose` in any
 // combined spelling without asking for `--short` or `--porcelain`. Review round 5 adds the recursive
 // content searches: `grep` is in the built-in read-only set, so without an ask entry `grep -rn x .`
-// would run silently and could print a secret file it never names; the anchored `-r`/`-R` and
-// `--recursive` spellings cover the flag in first position, `-*r*` / `-*R*` cover it anywhere after a
-// dash (`-nr`, `-irn`, an option after the operands; review round 6), and `rg` / `rgrep` are recursive by
-// default. These spellings also prompt for some non-recursive greps whose later words hold the letter;
-// the Grep tool covers those searches without a prompt. See the residual limits in the docs.
+// would run silently and could print a secret file it never names. GNU grep accepts the recursive flag
+// in any argument position (`grep x . -r`), so no flag spelling is complete: since review round 7 every
+// shell `grep` prompts (`Bash(grep *)`), and the Grep tool covers searches without a prompt. `rg` and
+// `rgrep` are recursive by default. See the residual limits in the docs.
 const ASK_RULES: string[] = [
   "Bash(git diff *)",
   "Bash(git diff-*)",
@@ -145,11 +144,7 @@ const ASK_RULES: string[] = [
   "Bash(git stash *)",
   "Bash(git status -*v*)",
   "Bash(gh pr diff *)",
-  "Bash(grep -r*)",
-  "Bash(grep -R*)",
-  "Bash(grep --recursive*)",
-  "Bash(grep -*r*)",
-  "Bash(grep -*R*)",
+  "Bash(grep *)",
   "Bash(rg *)",
   "Bash(rgrep *)"
 ];
@@ -462,6 +457,8 @@ const MUST_NOT_RUN: string[] = [
   "grep -nR SECRET .",
   "grep -irn SECRET .",
   "grep -n SECRET . -r",
+  "grep SECRET . -r",
+  "grep SECRET . -irn",
   "grep --recursive SECRET .",
   "rg SECRET .",
   "rg SECRET",
@@ -507,6 +504,8 @@ const RECURSIVE_SEARCH_PROBES: string[] = [
   "grep -nR SECRET .",
   "grep -irn SECRET .",
   "grep -n SECRET . -r",
+  "grep SECRET . -r",
+  "grep SECRET . -irn",
   "grep --recursive SECRET .",
   "rg SECRET .",
   "rg SECRET",
