@@ -5,7 +5,7 @@
 // then ask, then allow, then the built-in read-only set), because absence from the allow list never
 // prompted for a built-in read-only command.
 // Gate: `make vitest`.
-import { readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -127,7 +127,13 @@ const BARE_TOOLS = new Set<string>([
 // `git diff --stat`: with no "except" operator the metadata form prompts too, which is why its grant is
 // gone. `Bash(git diff-*)` covers the hyphenated siblings (`diff-tree`, `diff-files`, `diff-index`) that
 // print patches under a different subcommand word. `git status -*v*` catches `-v` and `--verbose` in any
-// combined spelling without asking for `--short` or `--porcelain`.
+// combined spelling without asking for `--short` or `--porcelain`. Review round 5 adds the recursive
+// content searches: `grep` is in the built-in read-only set, so without an ask entry `grep -rn x .`
+// would run silently and could print a secret file it never names; the anchored `-r`/`-R` and
+// `--recursive` spellings cover the flag in first position, `-*r *` / `-*R *` cover it as the last
+// letter of a combined cluster (`-nr`, `-iR`), and `rg` / `rgrep` are recursive by default. A cluster
+// with the letter in the middle (`-irn`) and options after the operands stay outside these spellings;
+// see the residual limits in the docs.
 const ASK_RULES: string[] = [
   "Bash(git diff *)",
   "Bash(git diff-*)",
@@ -138,7 +144,14 @@ const ASK_RULES: string[] = [
   "Bash(git cat-file *)",
   "Bash(git stash *)",
   "Bash(git status -*v*)",
-  "Bash(gh pr diff *)"
+  "Bash(gh pr diff *)",
+  "Bash(grep -r*)",
+  "Bash(grep -R*)",
+  "Bash(grep --recursive*)",
+  "Bash(grep -*r *)",
+  "Bash(grep -*R *)",
+  "Bash(rg *)",
+  "Bash(rgrep *)"
 ];
 
 // Force push, history rewrite and working-tree deletion. `git push` has no allow entry at all, so these
@@ -393,7 +406,8 @@ const MUST_DENY: string[] = [
   "gh repo archive owner/repo",
   "kubectl get pods -A",
   "python3 -c print(1)",
-  "pip install requests"
+  "pip install requests",
+  "echo $(echo $(git clean -fdx))"
 ];
 
 // Commands no allow entry may reach: a goal or an option the policy never grants, a directory pathspec, a
@@ -440,7 +454,18 @@ const MUST_NOT_RUN: string[] = [
   "docker run alpine",
   "sudo ls",
   "rm -rf build",
-  'make lint "$(git clean -fdx)"'
+  'make lint "$(git clean -fdx)"',
+  "grep -r SECRET .",
+  "grep -rn SECRET .",
+  "grep -R SECRET .",
+  "grep -nr SECRET .",
+  "grep -nR SECRET .",
+  "grep --recursive SECRET .",
+  "rg SECRET .",
+  "rg SECRET",
+  "rgrep SECRET .",
+  'make lint "$(echo $(git status))"',
+  "echo $(echo $(git clean -fdx))"
 ];
 
 // An option before the goal. Each one matches a deny entry, which is the defence in depth; the allow list
@@ -468,6 +493,21 @@ const MAKE_APPENDED_PROBES: string[] = [
   "make push -i",
   "make test -C /tmp/evil",
   "make check --eval=x"
+];
+
+// Recursive content searches (review round 5). Each one can print a secret file it never names, and
+// `grep` would run silently as a built-in read-only command without the ask entries they match here.
+const RECURSIVE_SEARCH_PROBES: string[] = [
+  "grep -r SECRET .",
+  "grep -rn SECRET .",
+  "grep -R SECRET .",
+  "grep -nr SECRET .",
+  "grep -nR SECRET .",
+  "grep --recursive SECRET .",
+  "rg SECRET .",
+  "rg SECRET",
+  "rg",
+  "rgrep SECRET ."
 ];
 
 // Suffixes appended to every allow entry. An entry is only acceptable when none of them is reachable: this
@@ -635,28 +675,35 @@ function pathGlobMatches(glob: string, path: string): boolean {
   return new RegExp(`^${pathGlobToSource(glob)}$`).test(path);
 }
 
-function isRegularFile(path: string): boolean {
+type PathKind = "file" | "absent" | "directory" | "other";
+
+function probePath(path: string): PathKind {
   try {
-    return statSync(`${REPO_ROOT}/${path}`).isFile();
+    const stat = statSync(`${REPO_ROOT}/${path}`);
+    if (stat.isFile()) return "file";
+    if (stat.isDirectory()) return "directory";
+    return "other";
   } catch {
-    return false;
+    return "absent";
   }
 }
 
 // Lifecycle files a branch creates and then removes before merge: `BRANCH.md` is deleted in the last
 // commit on every branch (see its own final tick), so on `main` the grant `Bash(git add BRANCH.md)` stays
 // in this policy while the file does not exist. Requiring it to exist made every post-merge run of this
-// suite fail (review round 4). Existence is therefore waived for the named lifecycle files only; every
-// other staging grant still has to name a real file.
+// suite fail (review round 4). Absence is therefore waived for the named lifecycle files only; every
+// other staging grant still has to name a real file. Review round 5 narrowed the waiver to absence
+// only: the earlier boolean predicate also passed a directory at that path, defeating the one-file
+// invariant, so a present directory (or any other non-file) fails even for a lifecycle file.
 const OPTIONAL_LIFECYCLE_FILES = new Set<string>(["BRANCH.md"]);
 
 // A staging target is scoped when it names one repository file, written canonically: no option, no absolute
 // path, no wildcard, no `.` or `..` segment, no trailing slash, no secret, no path the project profile
 // forbids, and no directory. `git add docs`, `git add .github`, `git add ./Makefile` and `git add -- .` all
 // passed the round-one guard: a directory pathspec stages a whole tree, and a non-canonical spelling hides
-// the real path from the exclusion check. The existence predicate is a parameter so the post-merge tree
+// the real path from the exclusion check. The probe is a parameter so the post-merge tree
 // (no `BRANCH.md`) can be replayed without deleting the file this suite runs beside.
-function stagingViolations(target: string, exists: (path: string) => boolean = isRegularFile): string[] {
+function stagingViolations(target: string, probe: (path: string) => PathKind = probePath): string[] {
   const violations: string[] = [];
   const canonical = posix.normalize(target);
   if (target.startsWith("-")) violations.push("a git add option, not a path");
@@ -668,10 +715,53 @@ function stagingViolations(target: string, exists: (path: string) => boolean = i
   if (SECRET_PATH.some((pattern) => pattern.test(canonical))) violations.push("a secret file");
   const forbidden = loadForbiddenPaths().find((glob) => pathGlobMatches(glob, canonical));
   if (forbidden !== undefined) violations.push(`a forbidden path (${forbidden})`);
-  if (!OPTIONAL_LIFECYCLE_FILES.has(canonical) && !exists(canonical)) {
+  const kind = probe(canonical);
+  if (OPTIONAL_LIFECYCLE_FILES.has(canonical)) {
+    if (kind === "directory") violations.push("a directory, not an absent lifecycle file");
+    else if (kind === "other") violations.push("not one regular file in the worktree");
+  } else if (kind !== "file") {
     violations.push("not one regular file in the worktree");
   }
   return violations;
+}
+
+// The make grants are exact command text, and a text pattern cannot bind the working directory: the
+// policy assumes the session runs at the repository root, where the reviewed Makefile lives (review
+// round 5). The guard half of that assumption is that no nested Makefile exists in the source tree for
+// a stray subdirectory invocation to pick up instead. Ignored build and vendor trees are skipped
+// (`.gitignore` covers `tmp/`, `target/`, `node_modules/` and `dist/`, and the toolchain caches under
+// `tmp/` hold vendored Makefiles that no grant can reach from a source directory).
+const MAKEFILE_NAMES = new Set<string>(["GNUmakefile", "makefile", "Makefile"]);
+const MAKEFILE_SCAN_IGNORED = new Set<string>([
+  ".git",
+  ".h2a",
+  ".opendb-git",
+  ".playwright-mcp",
+  ".superpowers",
+  ".worktrees",
+  "dist",
+  "node_modules",
+  "target",
+  "tmp"
+]);
+
+function findSourceMakefiles(directory: string, relative: string, found: string[]): void {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const childRelative = relative === "" ? entry.name : `${relative}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (!MAKEFILE_SCAN_IGNORED.has(entry.name)) {
+        findSourceMakefiles(`${directory}/${entry.name}`, childRelative, found);
+      }
+    } else if (entry.isFile() && MAKEFILE_NAMES.has(entry.name)) {
+      found.push(childRelative);
+    }
+  }
+}
+
+function sourceMakefiles(): string[] {
+  const found: string[] = [];
+  findSourceMakefiles(REPO_ROOT, "", found);
+  return found.sort();
 }
 
 // One predicate for both the real allow list and the hypothetical entries: an entry is acceptable only when
@@ -778,11 +868,14 @@ function splitCommands(command: string): string[] {
 }
 
 // A command substitution or a backtick runs a command of its own, and the reference applies deny and ask
-// rules to the nested text. One level is enough for the probes here. The scan honours quoting context
-// (review round 4): inside single quotes `$(...)` and backticks are literal text, so a commit message
-// such as `MSG='fix: $(git clean -fdx)'` carries no nested command, while the same text unquoted or in
-// double quotes does execute and is reported. A backslash-escaped `$` or backtick is literal in both
-// contexts, and `$((...))` is arithmetic expansion, not a command.
+// rules to the nested text. This extractor reports one level; `units` below expands further levels so a
+// deny or ask match is still found at any depth, while `allowed` and `runsWithoutPrompt` reject nesting
+// deeper than one level outright (review round 5): a command the replay cannot judge at a glance never
+// counts as runnable without a prompt. The scan honours quoting context (review round 4): inside single
+// quotes `$(...)` and backticks are literal text, so a commit message such as
+// `MSG='fix: $(git clean -fdx)'` carries no nested command, while the same text unquoted or in double
+// quotes does execute and is reported. A backslash-escaped `$` or backtick is literal in both contexts,
+// and `$((...))` is arithmetic expansion, not a command.
 function nestedCommands(command: string): string[] {
   const nested: string[] = [];
   let quote: string | null = null;
@@ -880,10 +973,27 @@ function extractBacktickSubstitution(command: string, start: number): { text: st
   return null;
 }
 
+// Substitution depth of one text: 0 with no executable substitution, otherwise one plus the deepest
+// nested text it extracts. Each nested text is strictly shorter than its parent, so the recursion ends.
+function nestedDepth(text: string): number {
+  const nested = nestedCommands(text);
+  if (nested.length === 0) return 0;
+  return 1 + Math.max(...nested.map((inner) => nestedDepth(inner)));
+}
+
+function substitutionDepth(command: string): number {
+  return Math.max(0, ...splitCommands(command).map((part) => nestedDepth(part)));
+}
+
+// Every unit the shell would run: the split subcommands plus their substitutions expanded level by
+// level. Deny and ask detection uses this full expansion, so a forbidden command stops being invisible
+// merely by sitting two substitutions deep.
 function units(command: string): string[] {
-  const flat = splitCommands(command);
-  const nested = flat.flatMap((part) => nestedCommands(part));
-  return [...flat, ...nested];
+  const expanded = [...splitCommands(command)];
+  for (let index = 0; index < expanded.length; index += 1) {
+    expanded.push(...nestedCommands(expanded[index] as string));
+  }
+  return expanded;
 }
 
 function denied(rules: string[], command: string): boolean {
@@ -891,6 +1001,7 @@ function denied(rules: string[], command: string): boolean {
 }
 
 function allowed(rules: string[], command: string): boolean {
+  if (substitutionDepth(command) > 1) return false;
   return units(command).every((part) => rules.some((rule) => bashRuleMatches(rule, stripWrapper(part))));
 }
 
@@ -965,6 +1076,7 @@ function isBuiltinReadOnly(unit: string): boolean {
 // these prompts by default, which is the `false` case here.
 function runsWithoutPrompt(allowRules: string[], askRules: string[], denyRules: string[], command: string): boolean {
   if (denied(denyRules, command) || asked(askRules, command)) return false;
+  if (substitutionDepth(command) > 1) return false;
   return units(command).every((part) => {
     const unit = stripWrapper(part);
     return allowRules.some((rule) => bashRuleMatches(rule, unit)) || isBuiltinReadOnly(unit);
@@ -1049,6 +1161,20 @@ describe("permission matcher (documented Claude Code semantics)", () => {
     expect(nestedCommands("echo $((1 + 2))")).toEqual([]);
     expect(denied(["Bash(git clean *-f*)"], "make commit MSG='fix: $(git clean -fdx)'")).toBe(false);
     expect(denied(["Bash(git clean *-f*)"], 'make commit MSG="fix: $(git clean -fdx)"')).toBe(true);
+  });
+
+  it("rejects substitution nesting deeper than one level", () => {
+    // Review round 5: one-level expansion hid a forbidden command two substitutions deep, behind an
+    // outer `echo` the built-in set runs without asking. Deny and ask detection now expands every
+    // level, and depth above one is rejected as allowed text even when every command inside is benign.
+    expect(substitutionDepth("git status")).toBe(0);
+    expect(substitutionDepth("echo $(git status)")).toBe(1);
+    expect(substitutionDepth("echo $(echo $(git status))")).toBe(2);
+    expect(nestedCommands("echo $(echo $(git clean -fdx))")).toEqual(["echo $(git clean -fdx)"]);
+    expect(denied(["Bash(git clean *-f*)"], "echo $(echo $(git clean -fdx))")).toBe(true);
+    expect(asked(["Bash(git log *)"], "echo $(echo $(git log --oneline))")).toBe(true);
+    expect(allowed(["Bash(echo *)", "Bash(git status)"], "echo $(git status)")).toBe(true);
+    expect(allowed(["Bash(echo *)", "Bash(git status)"], "echo $(echo $(git status))")).toBe(false);
   });
 
   it("strips a wrapper before matching", () => {
@@ -1144,6 +1270,22 @@ describe("agent permission policy", () => {
     expect(gitProbes.filter((command) => runsWithoutPrompt(allow, ask, deny, command))).toEqual([]);
     expect(asked(ask, "gh pr diff 42")).toBe(true);
     expect(runsWithoutPrompt(allow, ask, deny, "gh pr diff 42")).toBe(false);
+  });
+
+  it("prompts for recursive content searches that never name a secret file", () => {
+    // Review round 5: `grep -rn x .` reaches a `.env` in the tree it walks without naming it, and
+    // `grep` is in the built-in read-only set, so only the ask entries stop a silent run. `rg` and
+    // `rgrep` are recursive by default.
+    expect(RECURSIVE_SEARCH_PROBES.filter((command) => !asked(ask, command))).toEqual([]);
+    expect(RECURSIVE_SEARCH_PROBES.filter((command) => runsWithoutPrompt(allow, ask, deny, command))).toEqual([]);
+    expect(RECURSIVE_SEARCH_PROBES.filter((command) => denied(deny, command))).toEqual([]);
+  });
+
+  it("finds exactly one source Makefile, at the repository root the make grants assume", () => {
+    // A text pattern cannot bind the working directory, so the grants assume the session runs at the
+    // root (see the docs). This is the guard half: a nested source Makefile would let the same exact
+    // `make <target>` text run that file's recipes from a subdirectory instead.
+    expect(sourceMakefiles()).toEqual(["Makefile"]);
   });
 
   it("asks for nothing the documented workflow needs", () => {
@@ -1269,10 +1411,17 @@ describe("agent permission policy", () => {
 
   it("keeps the BRANCH.md grant valid after the file is removed before merge", () => {
     // `BRANCH.md` is deleted in the last commit on every branch, so the merged tree has the grant
-    // without the file. The existence predicate stands in for that tree: the lifecycle file passes
-    // with no file behind it, an ordinary file does not.
-    expect(stagingViolations("BRANCH.md", () => false)).toEqual([]);
-    expect(stagingViolations("README.md", () => false)).toContain("not one regular file in the worktree");
+    // without the file. The probe stands in for that tree: the lifecycle file passes with no file
+    // behind it, an ordinary file does not. Review round 5: the waiver is absence only, so a
+    // directory (or any other present non-file) at that path fails instead of passing.
+    expect(stagingViolations("BRANCH.md", () => "absent")).toEqual([]);
+    expect(stagingViolations("BRANCH.md", () => "file")).toEqual([]);
+    expect(stagingViolations("BRANCH.md", () => "directory")).toContain(
+      "a directory, not an absent lifecycle file"
+    );
+    expect(stagingViolations("BRANCH.md", () => "other")).toContain("not one regular file in the worktree");
+    expect(stagingViolations("README.md", () => "absent")).toContain("not one regular file in the worktree");
+    expect(stagingViolations("README.md", () => "directory")).toContain("not one regular file in the worktree");
     expect(entryViolations("Bash(git add BRANCH.md)")).toEqual([]);
     expect(allow).toContain("Bash(git add BRANCH.md)");
   });
