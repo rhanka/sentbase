@@ -66,9 +66,9 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - [x] Prefix constraint/coercion errors with SQLSTATEs (23505, 23502, 23503, 42804, 42601).
   - [x] Executor unit tests (supported SELECT shapes, errors, atomicity, bound).
   - [ ] Lot gate: `make lint` + `make test-sql` + `make test-storage`
-- [ ] **Lot 4 — pgwire**
-  - [ ] Decode the new SQLSTATE prefixes onto the wire.
-  - [ ] End-to-end pgwire test: INSERT ... SELECT from generate_series, tag and error code.
+- [x] **Lot 4 — pgwire**
+  - [x] Decode the new SQLSTATE prefixes onto the wire.
+  - [x] End-to-end pgwire test: INSERT ... SELECT from generate_series, tag and error code.
   - [ ] Lot gate: `make lint` + `make test-node`
 - [ ] **Lot N — Final validation**
   - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check.
