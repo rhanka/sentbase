@@ -31,7 +31,24 @@ pub enum PreparedQuery {
         /// CommandComplete tag — matching Postgres semantics for
         /// `INSERT ... RETURNING ...`.
         returning_result: Option<QueryResult>,
+        /// Identity and input-line map of a COPY target, re-checked against
+        /// the canonical commit stream under the write sequencer.
+        copy_guard: Option<CopyCommitGuard>,
     },
+}
+
+/// What a COPY promised when it was prepared: the identity of its target
+/// table and the input line of every mutation of its record. The commit
+/// path re-validates it against the canonical stream, so a table renamed,
+/// dropped or recreated in between (or a sibling's conflicting row) fails
+/// with the PostgreSQL SQLSTATE and the COPY line instead of landing in
+/// the wrong place or surfacing as a generic storage error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyCommitGuard {
+    pub table: String,
+    pub table_id: u64,
+    /// Input line of mutation `i` of the record (parallel to its mutations).
+    pub lines: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,11 +56,15 @@ pub struct SqlEngine {
     next_tx: u64,
     projection: RowProjection,
     commits: Vec<CommitRecord>,
-    /// Per-table identity counter, the OID-equivalent `CopyBinding` pins: it
-    /// advances on every CREATE TABLE for a name and is never reused, so a
-    /// DROP/CREATE pair yields a new identity even with identical columns.
-    /// Rebuilt deterministically by `apply_committed`, hence by WAL replay.
+    /// Table identity (the OID-equivalent `CopyBinding` pins), keyed by the
+    /// current name. Every CREATE TABLE draws a fresh value from
+    /// `next_table_id`, a counter shared by all names and never rewound, so
+    /// an identity is never reused: not by a DROP/CREATE, nor by a
+    /// RENAME-away followed by a CREATE of the old name. RENAME moves the
+    /// identity with the table. Rebuilt deterministically by
+    /// `apply_committed`, hence by WAL replay.
     table_generations: std::collections::BTreeMap<String, u64>,
+    next_table_id: u64,
 }
 
 impl SqlEngine {
@@ -531,12 +552,15 @@ impl SqlEngine {
         for mutation in &record.mutations {
             match mutation {
                 Mutation::CreateTable { table, .. } => {
-                    let generation = self.table_generations.entry(table.clone()).or_insert(0);
-                    *generation += 1;
+                    self.next_table_id += 1;
+                    self.table_generations
+                        .insert(table.clone(), self.next_table_id);
                 }
-                // DROP keeps the counter: the next CREATE of the name must
-                // still produce a fresh identity.
-                Mutation::DropTable { .. } => {}
+                // The identity dies with the table; the counter never
+                // rewinds, so a later CREATE of the name is a new table.
+                Mutation::DropTable { table } => {
+                    self.table_generations.remove(table);
+                }
                 Mutation::AlterTable {
                     table,
                     op: AlterTableOp::RenameTable { to },
@@ -601,6 +625,7 @@ impl SqlEngine {
             tag: tag.to_owned(),
             route,
             returning_result,
+            copy_guard: None,
         })
     }
 
@@ -755,7 +780,14 @@ impl SqlEngine {
         let named_columns = Some(target_columns.clone());
         let now_microseconds = wall_clock_microseconds();
         let mut mutations = Vec::with_capacity(records.len());
+        let mut lines: Vec<usize> = Vec::with_capacity(records.len());
         let mut route: Option<RouteIntent> = None;
+        // Materialized-memory budget: every row is charged BEFORE its values
+        // (defaults of omitted columns included) are allocated, against the
+        // same configured byte limit as the decoded payload.
+        let needs_row_map = !table_state.constraints.is_empty();
+        let copies = if needs_row_map { 3 } else { 2 };
+        let mut materialized_bytes: usize = 0;
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Materialized rows accepted so far, for the per-row secondary
         // UNIQUE/FK checks below (schema order is not needed; name lookup).
@@ -781,6 +813,20 @@ impl SqlEngine {
                         .map_err(|error| error.into_error(&row_context, field.as_deref()))?,
                 );
             }
+            materialized_bytes = materialized_bytes.saturating_add(
+                copy_row_charge(&schema, &target_columns, &values).saturating_mul(copies),
+            );
+            if materialized_bytes > max_decoded_bytes {
+                return Err(append_context(
+                    copy_error(
+                        "54000",
+                        format!(
+                            "COPY materialized rows exceed the {max_decoded_bytes} byte limit (column defaults and row overhead included)\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES."
+                        ),
+                    ),
+                    &row_context,
+                ));
+            }
             let column_values =
                 materialize_insert_values(table, &schema, &named_columns, values, now_microseconds)
                     .map_err(|error| append_context(error, &row_context))?;
@@ -797,20 +843,23 @@ impl SqlEngine {
             // Secondary constraints are checked row by row here, with the
             // input line attached, instead of surfacing from the whole-record
             // projection apply in `prepare_write` with no line and no code.
-            let row_map: std::collections::BTreeMap<String, Value> = column_values
-                .iter()
-                .map(|column_value| (column_value.column.clone(), column_value.value.clone()))
-                .collect();
-            check_copy_unique(table_state, &seen_rows, &row_map, &row_context)?;
-            check_copy_foreign_keys(
-                &self.projection,
-                table,
-                table_state,
-                &seen_rows,
-                &row_map,
-                &row_context,
-            )?;
-            seen_rows.push(row_map);
+            if needs_row_map {
+                let row_map: std::collections::BTreeMap<String, Value> = column_values
+                    .iter()
+                    .map(|column_value| (column_value.column.clone(), column_value.value.clone()))
+                    .collect();
+                check_copy_unique(table_state, &seen_rows, &row_map, &row_context)?;
+                check_copy_foreign_keys(
+                    &self.projection,
+                    table,
+                    table_state,
+                    &seen_rows,
+                    &row_map,
+                    &row_context,
+                )?;
+                seen_rows.push(row_map);
+            }
+            lines.push(line);
             if route.is_none() {
                 route = Some(RouteIntent::Key {
                     table: table.to_owned(),
@@ -825,11 +874,120 @@ impl SqlEngine {
         }
         // Routed by the first row's key. The record itself is replayed as a
         // whole, so the route is a placement hint and never splits a copy.
-        self.prepare_write(
+        let mut prepared = self.prepare_write(
             mutations,
             &tag,
             route.expect("a non-empty copy always routes by its first row"),
-        )
+        )?;
+        if let PreparedQuery::Write { copy_guard, .. } = &mut prepared {
+            *copy_guard = Some(CopyCommitGuard {
+                table: table.to_owned(),
+                table_id: self.table_generation(table),
+                lines,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Re-validates the COPY records of a commit batch against this engine,
+    /// which must hold the canonical durable stream. The caller holds the
+    /// write sequencer, so nothing lands between this check and the append.
+    /// `guards` pairs a record index of `batch` with the guard its COPY
+    /// prepared. For each guarded record: the target must still be the table
+    /// the COPY pinned (`55000` otherwise; a table created earlier in the
+    /// same batch has no identity outside it and is exempt), then every row
+    /// is re-checked against what is now durable, with the PostgreSQL
+    /// SQLSTATE and the input line (`23505`, `23503`). Records are applied in
+    /// order so a later one sees an earlier one. A record that cannot be
+    /// applied stops the check: the real append reports it.
+    pub fn validate_copy_commits(
+        &mut self,
+        batch: &[CommitRecord],
+        guards: &[(usize, CopyCommitGuard)],
+    ) -> OpenDbResult<()> {
+        let mut created_in_batch: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (index, record) in batch.iter().enumerate() {
+            if let Some((_, guard)) = guards.iter().find(|(at, _)| *at == index) {
+                self.validate_copy_guard(guard, record, &created_in_batch)?;
+            }
+            for mutation in &record.mutations {
+                match mutation {
+                    Mutation::CreateTable { table, .. } => {
+                        created_in_batch.insert(table.clone());
+                    }
+                    Mutation::AlterTable {
+                        op: AlterTableOp::RenameTable { to },
+                        ..
+                    } => {
+                        created_in_batch.insert(to.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if self.apply_committed(record.clone()).is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_copy_guard(
+        &self,
+        guard: &CopyCommitGuard,
+        record: &CommitRecord,
+        created_in_batch: &std::collections::HashSet<String>,
+    ) -> OpenDbResult<()> {
+        let table = guard.table.as_str();
+        let Some(table_state) = self.projection.table(table) else {
+            return Err(copy_error(
+                "55000",
+                format!("COPY target table {table} no longer exists"),
+            ));
+        };
+        if !created_in_batch.contains(table) && self.table_generation(table) != guard.table_id {
+            return Err(copy_error(
+                "55000",
+                format!("COPY target table {table} was replaced while the copy was in progress"),
+            ));
+        }
+        let mut seen_rows: Vec<std::collections::BTreeMap<String, Value>> = Vec::new();
+        for (position, mutation) in record.mutations.iter().enumerate() {
+            let Mutation::InsertRow {
+                table: target,
+                key,
+                values,
+            } = mutation
+            else {
+                continue;
+            };
+            if target != table {
+                continue;
+            }
+            let line = guard.lines.get(position).copied().unwrap_or(0);
+            let row_context = copy_context(table, line);
+            if table_state.rows.contains_key(key) {
+                return Err(duplicate_key_error(table, table_state, key, &row_context));
+            }
+            if table_state.constraints.is_empty() {
+                continue;
+            }
+            let row_map: std::collections::BTreeMap<String, Value> = values
+                .iter()
+                .map(|column_value| (column_value.column.clone(), column_value.value.clone()))
+                .collect();
+            check_copy_unique(table_state, &seen_rows, &row_map, &row_context)?;
+            check_copy_foreign_keys(
+                &self.projection,
+                table,
+                table_state,
+                &seen_rows,
+                &row_map,
+                &row_context,
+            )?;
+            seen_rows.push(row_map);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2614,6 +2772,62 @@ fn not_null_error(table: &str, column: &str) -> OpenDbError {
     OpenDbError::InvalidInput(format!(
         "23502: null value in column \"{column}\" of relation \"{table}\" violates not-null constraint"
     ))
+}
+
+/// Per-row overhead and per-value overhead of the materialized-memory charge.
+const COPY_ROW_OVERHEAD_BYTES: usize = 64;
+const COPY_VALUE_OVERHEAD_BYTES: usize = 32;
+
+fn json_charge(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => text.len() + COPY_VALUE_OVERHEAD_BYTES,
+        serde_json::Value::Array(items) => {
+            COPY_VALUE_OVERHEAD_BYTES + items.iter().map(json_charge).sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            COPY_VALUE_OVERHEAD_BYTES
+                + map
+                    .iter()
+                    .map(|(key, item)| key.len() + json_charge(item))
+                    .sum::<usize>()
+        }
+        _ => COPY_VALUE_OVERHEAD_BYTES,
+    }
+}
+
+/// Heap bytes a value occupies, estimated without cloning it.
+fn value_charge(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Json(json) => json_charge(json),
+        _ => 8,
+    }
+}
+
+/// Bytes of one materialized COPY row, computed before anything is
+/// allocated: the typed fields, the default of every omitted column, the
+/// column names stored with each value and the fixed row/value overheads.
+fn copy_row_charge(
+    schema: &[ColumnDefinition],
+    target_columns: &[String],
+    values: &[Value],
+) -> usize {
+    let mut charge = COPY_ROW_OVERHEAD_BYTES;
+    for column in schema {
+        charge = charge
+            .saturating_add(column.name.len())
+            .saturating_add(COPY_VALUE_OVERHEAD_BYTES);
+        let provided = target_columns
+            .iter()
+            .position(|name| name == &column.name)
+            .and_then(|index| values.get(index));
+        charge = charge.saturating_add(match (provided, &column.default) {
+            (Some(value), _) => value_charge(value),
+            (None, Some(DefaultExpr::Const(value))) => value_charge(value),
+            (None, _) => 8,
+        });
+    }
+    charge
 }
 
 fn materialize_insert_values(
@@ -5604,8 +5818,12 @@ mod tests {
             columns: layout,
             table_generation: engine.table_generation("accounts"),
             max_rows: 1_000,
-            // One tiny row charges 32 (row) + 2 * (1 + 32) (fields) = 98.
-            max_decoded_bytes: 98,
+            // One tiny row is charged twice (mutation + validation copy) at
+            // 64 (row) + (2 + 32 + 8) (id) + (4 + 32 + 1) (name) = 143 each
+            // once materialized: 286. The decoded charge (98 per row) is
+            // lower, so this budget is the binding one here; the decoded
+            // bound has its own tests in `copy.rs`.
+            max_decoded_bytes: 286,
         };
 
         let error = engine
@@ -5754,5 +5972,128 @@ mod tests {
             1,
             "only the valid order survives"
         );
+    }
+
+    /// Review round 3 P1: a table renamed away and recreated under the old
+    /// name is a different table, so the identity is never reused.
+    #[test]
+    fn table_identity_survives_rename_then_recreate() {
+        let mut engine = engine_with_accounts();
+        let original = engine.table_generation("accounts");
+        engine
+            .execute(parse("ALTER TABLE accounts RENAME TO old_accounts").expect("parse"))
+            .expect("rename");
+        assert_eq!(engine.table_generation("old_accounts"), original);
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("recreate");
+        let replacement = engine.table_generation("accounts");
+        assert_ne!(replacement, original, "identity must not be reused");
+
+        let statement = parse("COPY accounts FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let pinned = crate::ast::CopyBinding {
+            columns: layout,
+            table_generation: original,
+            max_rows: 10,
+            max_decoded_bytes: usize::MAX,
+        };
+        let error = engine
+            .execute(
+                statement
+                    .with_copy_binding(pinned)
+                    .with_copy_data("1\tAda\n".to_owned()),
+            )
+            .expect_err("replacement table");
+        assert!(error.to_string().contains("55000"), "{error}");
+
+        // Replaying the same stream yields the same identities.
+        let replayed = SqlEngine::from_commits(engine.commits().to_vec()).expect("replay");
+        assert_eq!(replayed.table_generation("accounts"), replacement);
+        assert_eq!(replayed.table_generation("old_accounts"), original);
+    }
+
+    /// Review round 3 P1: the omitted-column default of every row is charged
+    /// against the configured byte budget before it is allocated.
+    #[test]
+    fn copy_charges_omitted_column_defaults_against_the_byte_budget() {
+        let mut engine = SqlEngine::default();
+        let blob = "x".repeat(64 * 1024);
+        engine
+            .execute(
+                parse(&format!(
+                    "CREATE TABLE big (id INT PRIMARY KEY, blob TEXT DEFAULT '{blob}')"
+                ))
+                .expect("parse"),
+            )
+            .expect("create");
+        let statement = parse("COPY big (id) FROM STDIN").expect("parse");
+        let layout = engine.copy_target_layout(&statement).expect("layout");
+        let data: String = (1..=100_000).map(|id| format!("{id}\n")).collect();
+        let pinned = crate::ast::CopyBinding {
+            columns: layout,
+            table_generation: engine.table_generation("big"),
+            max_rows: 1_000_000,
+            max_decoded_bytes: 64 * 1024 * 1024,
+        };
+        let error = engine
+            .execute(statement.with_copy_binding(pinned).with_copy_data(data))
+            .expect_err("defaults exceed the budget");
+        let text = error.to_string();
+        assert!(text.contains("54000"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY big, line"), "{text}");
+        assert!(select_rows(&mut engine, "SELECT * FROM big").is_empty());
+
+        // Within the budget the same defaults are accepted.
+        let small = copy_into(&mut engine, "COPY big (id) FROM STDIN", "1\n2\n3\n");
+        assert!(small.is_ok(), "{small:?}");
+    }
+
+    /// Review round 3 P1: commit-time validation reports a sibling's
+    /// conflicting row with the COPY line, and a replaced target with 55000.
+    #[test]
+    fn commit_validation_reports_conflicts_with_copy_context() {
+        let engine = engine_with_accounts();
+        let prepared = engine
+            .prepare(
+                parse("COPY accounts FROM STDIN")
+                    .expect("parse")
+                    .with_copy_data("1\tAda\n2\tBob\n".to_owned()),
+            )
+            .expect("prepare");
+        let PreparedQuery::Write {
+            record,
+            copy_guard: Some(guard),
+            ..
+        } = prepared
+        else {
+            panic!("copy prepares a guarded write");
+        };
+        assert_eq!(guard.lines, vec![1, 2]);
+
+        // A sibling lands id 2 first.
+        let mut canonical = engine.clone();
+        canonical
+            .execute(parse("INSERT INTO accounts VALUES (2, 'Zed')").expect("parse"))
+            .expect("sibling");
+        let error = canonical
+            .validate_copy_commits(std::slice::from_ref(&record), &[(0, guard.clone())])
+            .expect_err("loser");
+        let text = error.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
+
+        // A sibling replaced the table.
+        let mut replaced = engine.clone();
+        replaced
+            .execute(parse("ALTER TABLE accounts RENAME TO old_accounts").expect("parse"))
+            .expect("rename");
+        replaced
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("recreate");
+        let error = replaced
+            .validate_copy_commits(&[record], &[(0, guard)])
+            .expect_err("replaced");
+        assert!(error.to_string().contains("55000"), "{error}");
     }
 }
