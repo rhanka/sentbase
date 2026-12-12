@@ -147,6 +147,7 @@ impl NodeConfig {
     /// Whether test forwarding is active in this process (fixture build
     /// plus the test switch on). With forwarding off, no forward socket
     /// is opened (design §3.10).
+    #[allow(dead_code)]
     pub fn forward_test_enabled(&self) -> OpenDbResult<bool> {
         Ok(
             Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
@@ -157,6 +158,7 @@ impl NodeConfig {
     /// Forward ingress address per peer node id: explicit
     /// `OPENDB_FORWARD_PEERS` when set, otherwise each initial peer's
     /// host with this node's forward port.
+    #[allow(dead_code)]
     pub fn forward_peers(&self) -> Vec<(OpenDbRaftNodeId, String)> {
         if !self.forward_peers.0.is_empty() {
             return self
