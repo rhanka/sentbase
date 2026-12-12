@@ -15,6 +15,11 @@ use crate::health::HealthState;
 use opendb_common::OpenDbError;
 use opendb_consensus::root_range::{RootRange, RootRangePeerServer};
 
+const _: () = assert!(
+    option_env!("OPENDB_SHIPPING_BUILD").is_none() || !opendb_consensus::TEST_FORWARD_AUTH_ENABLED,
+    "a shipping build cannot enable test-forward-auth"
+);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
