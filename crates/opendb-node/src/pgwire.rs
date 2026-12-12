@@ -866,9 +866,9 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 }
 
 /// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 14] = [
-    "54001", "54000", "22P02", "22P04", "22003", "22007", "22021", "23505", "25P02", "42701",
-    "42883", "55000", "57014", "0A000",
+const PREFIXED_SQLSTATES: [&str; 16] = [
+    "54001", "54000", "22P02", "22P04", "22003", "22007", "22021", "23502", "23503", "23505",
+    "25P02", "42701", "42883", "55000", "57014", "0A000",
 ];
 
 /// An error decoded into its wire fields.
@@ -1982,6 +1982,30 @@ mod tests {
         ));
         assert_eq!(decoded.hint.as_deref(), Some("cast it"));
         assert_eq!(decoded.context.as_deref(), Some("here"));
+    }
+
+    /// Review round 2: constraint SQLSTATE prefixes decode to their codes,
+    /// so NOT NULL is `23502` on the wire, not the `22023` fallback.
+    #[test]
+    fn constraint_sqlstate_prefixes_decode_to_their_codes() {
+        let decoded = decode_error(&OpenDbError::InvalidInput(
+            "23502: null value in column \"name\" of relation \"people\" violates not-null constraint\nCONTEXT:  COPY people, line 2".to_owned(),
+        ));
+        assert_eq!(decoded.code, "23502");
+        assert_eq!(
+            decoded.message,
+            "null value in column \"name\" of relation \"people\" violates not-null constraint"
+        );
+        assert_eq!(decoded.context.as_deref(), Some("COPY people, line 2"));
+
+        let decoded = decode_error(&OpenDbError::InvalidInput(
+            "23503: insert or update on table \"orders\" violates foreign key constraint \"orders_org_fk\"\nDETAIL:  Key (org_id)=(99) is not present in table \"orgs\".\nCONTEXT:  COPY orders, line 2".to_owned(),
+        ));
+        assert_eq!(decoded.code, "23503");
+        assert_eq!(
+            decoded.detail.as_deref(),
+            Some("Key (org_id)=(99) is not present in table \"orgs\".")
+        );
     }
 
     #[test]

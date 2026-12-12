@@ -757,6 +757,9 @@ impl SqlEngine {
         let mut mutations = Vec::with_capacity(records.len());
         let mut route: Option<RouteIntent> = None;
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Materialized rows accepted so far, for the per-row secondary
+        // UNIQUE/FK checks below (schema order is not needed; name lookup).
+        let mut seen_rows: Vec<std::collections::BTreeMap<String, Value>> = Vec::new();
         for record in &records {
             let line = record.line;
             let row_context = copy_context(table, line);
@@ -791,6 +794,23 @@ impl SqlEngine {
                     &row_context,
                 ));
             }
+            // Secondary constraints are checked row by row here, with the
+            // input line attached, instead of surfacing from the whole-record
+            // projection apply in `prepare_write` with no line and no code.
+            let row_map: std::collections::BTreeMap<String, Value> = column_values
+                .iter()
+                .map(|column_value| (column_value.column.clone(), column_value.value.clone()))
+                .collect();
+            check_copy_unique(table_state, &seen_rows, &row_map, &row_context)?;
+            check_copy_foreign_keys(
+                &self.projection,
+                table,
+                table_state,
+                &seen_rows,
+                &row_map,
+                &row_context,
+            )?;
+            seen_rows.push(row_map);
             if route.is_none() {
                 route = Some(RouteIntent::Key {
                     table: table.to_owned(),
@@ -2587,6 +2607,15 @@ fn parse_text_to_timestamp(text: &str) -> Option<i64> {
     None
 }
 
+/// PostgreSQL `23502` (`not_null_violation`) with PostgreSQL's wording,
+/// carried as an `InvalidInput` with the SQLSTATE prefix the wire layer
+/// decodes; `append_context` in the COPY path adds the input line.
+fn not_null_error(table: &str, column: &str) -> OpenDbError {
+    OpenDbError::InvalidInput(format!(
+        "23502: null value in column \"{column}\" of relation \"{table}\" violates not-null constraint"
+    ))
+}
+
 fn materialize_insert_values(
     table: &str,
     schema: &[ColumnDefinition],
@@ -2607,10 +2636,7 @@ fn materialize_insert_values(
             for (column, value) in schema.iter().zip(values) {
                 let value = coerce_value(value, &column.data_type);
                 if value.is_null() && !column.nullable {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "column {} on table {table} is NOT NULL",
-                        column.name
-                    )));
+                    return Err(not_null_error(table, &column.name));
                 }
                 if !value.is_null() && !value_matches_type(&value, &column.data_type) {
                     return Err(OpenDbError::InvalidInput(format!(
@@ -2656,10 +2682,7 @@ fn materialize_insert_values(
                         let value = coerce_value(value.clone(), &column.data_type);
                         if value.is_null() {
                             if !column.nullable {
-                                return Err(OpenDbError::InvalidInput(format!(
-                                    "column {} on table {table} is NOT NULL",
-                                    column.name
-                                )));
+                                return Err(not_null_error(table, &column.name));
                             }
                             value
                         } else {
@@ -2709,10 +2732,7 @@ fn row_key_for_insert(
         )));
     }
     if primary_key_value.is_null() {
-        return Err(OpenDbError::InvalidInput(format!(
-            "primary key column {} on table {table} must not be NULL",
-            primary_key_column.name
-        )));
+        return Err(not_null_error(table, &primary_key_column.name));
     }
     Ok(value_to_key(primary_key_value))
 }
@@ -2754,6 +2774,133 @@ fn duplicate_key_error(
              CONTEXT:  {row_context}"
         ),
     )
+}
+
+/// Formats a value for a constraint `DETAIL:  Key (col)=(value)` clause the
+/// way PostgreSQL prints it (booleans as `t`/`f`).
+fn constraint_detail_value(value: &Value) -> String {
+    match value {
+        Value::Bool(true) => "t".to_owned(),
+        Value::Bool(false) => "f".to_owned(),
+        other => value_to_key(other),
+    }
+}
+
+fn constraint_key_text(columns: &[String], values: &[&Value]) -> (String, String) {
+    (
+        columns.join(", "),
+        values
+            .iter()
+            .map(|value| constraint_detail_value(value))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Secondary UNIQUE check for one COPY row, mirroring the projection's
+/// semantics (an all-NULL candidate never conflicts) but reporting
+/// PostgreSQL `23505` with the COPY line context. Stored rows and rows
+/// earlier in the same payload both count.
+fn check_copy_unique(
+    table_state: &opendb_storage::row_projection::Table,
+    seen_rows: &[std::collections::BTreeMap<String, Value>],
+    row: &std::collections::BTreeMap<String, Value>,
+    row_context: &str,
+) -> OpenDbResult<()> {
+    use opendb_storage::commit_stream::ConstraintKind;
+    for constraint in &table_state.constraints {
+        let ConstraintKind::Unique { columns } = &constraint.kind else {
+            continue;
+        };
+        let candidate: Vec<&Value> = columns
+            .iter()
+            .map(|column| row.get(column).unwrap_or(&Value::Null))
+            .collect();
+        if candidate.iter().all(|value| matches!(value, Value::Null)) {
+            continue;
+        }
+        let conflicts = |existing: &std::collections::BTreeMap<String, Value>| {
+            columns
+                .iter()
+                .map(|column| existing.get(column).unwrap_or(&Value::Null))
+                .eq(candidate.iter().copied())
+        };
+        if table_state.rows.values().any(|existing| conflicts(existing))
+            || seen_rows.iter().any(|existing| conflicts(existing))
+        {
+            let (names, values) = constraint_key_text(columns, &candidate);
+            return Err(copy_error(
+                "23505",
+                format!(
+                    "duplicate key value violates unique constraint \"{}\"\n\
+                     DETAIL:  Key ({names})=({values}) already exists.\n\
+                     CONTEXT:  {row_context}",
+                    constraint.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Foreign-key check for one COPY row, mirroring the projection's semantics
+/// (any NULL child value skips the check) but reporting PostgreSQL `23503`
+/// with the COPY line context. A self-referencing parent sees stored rows
+/// plus rows earlier in the same payload.
+#[allow(clippy::too_many_arguments)]
+fn check_copy_foreign_keys(
+    projection: &RowProjection,
+    table: &str,
+    table_state: &opendb_storage::row_projection::Table,
+    seen_rows: &[std::collections::BTreeMap<String, Value>],
+    row: &std::collections::BTreeMap<String, Value>,
+    row_context: &str,
+) -> OpenDbResult<()> {
+    use opendb_storage::commit_stream::ConstraintKind;
+    for constraint in &table_state.constraints {
+        let ConstraintKind::ForeignKey {
+            columns,
+            references_table,
+            references_columns,
+            ..
+        } = &constraint.kind
+        else {
+            continue;
+        };
+        let child: Vec<&Value> = columns
+            .iter()
+            .map(|column| row.get(column).unwrap_or(&Value::Null))
+            .collect();
+        if child.iter().any(|value| matches!(value, Value::Null)) {
+            continue;
+        }
+        let matches_parent = |parent: &std::collections::BTreeMap<String, Value>| {
+            references_columns.iter().enumerate().all(|(index, column)| {
+                parent.get(column).unwrap_or(&Value::Null) == child[index]
+            })
+        };
+        let exists = if references_table == table {
+            table_state.rows.values().any(|parent| matches_parent(parent))
+                || seen_rows.iter().any(|parent| matches_parent(parent))
+        } else {
+            projection
+                .table(references_table)
+                .is_some_and(|parent| parent.rows.values().any(|row| matches_parent(row)))
+        };
+        if !exists {
+            let (names, values) = constraint_key_text(columns, &child);
+            return Err(copy_error(
+                "23503",
+                format!(
+                    "insert or update on table \"{table}\" violates foreign key constraint \"{}\"\n\
+                     DETAIL:  Key ({names})=({values}) is not present in table \"{references_table}\".\n\
+                     CONTEXT:  {row_context}",
+                    constraint.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A COPY field PostgreSQL would reject, with the SQLSTATE it uses.
@@ -2986,10 +3133,7 @@ fn default_value_for_column(
     match &column.default {
         Some(DefaultExpr::Const(value)) => {
             if value.is_null() && !column.nullable {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL but DEFAULT NULL",
-                    column.name
-                )));
+                return Err(not_null_error(table, &column.name));
             }
             let coerced = coerce_value(value.clone(), &column.data_type);
             if !coerced.is_null() && !value_matches_type(&coerced, &column.data_type) {
@@ -3022,10 +3166,7 @@ fn default_value_for_column(
             if column.nullable {
                 Ok(Value::Null)
             } else {
-                Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL and has no DEFAULT; INSERT must provide a value",
-                    column.name
-                )))
+                Err(not_null_error(table, &column.name))
             }
         }
     }
@@ -5488,5 +5629,128 @@ mod tests {
                     .with_copy_data("1\ta\n".to_owned()),
             )
             .expect("one row fits the decoded budget exactly");
+    }
+
+    /// Review round 2: NOT NULL violations are `23502` (not `22023`), with
+    /// PostgreSQL's wording and the COPY line as context.
+    #[test]
+    fn copy_reports_not_null_violations_as_23502() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(
+                parse("CREATE TABLE people (id INT PRIMARY KEY, name TEXT NOT NULL)")
+                    .expect("parse"),
+            )
+            .expect("create");
+
+        let error = copy_into(
+            &mut engine,
+            "COPY people FROM STDIN",
+            "1\tAda\n2\t\\N\n",
+        )
+        .expect_err("null into a NOT NULL column");
+        let text = error.to_string();
+        assert!(text.contains("23502"), "{text}");
+        assert!(
+            text.contains(
+                "null value in column \"name\" of relation \"people\" violates not-null constraint"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("CONTEXT:  COPY people, line 2"), "{text}");
+        assert!(
+            select_rows(&mut engine, "SELECT * FROM people").is_empty(),
+            "a failed copy applies nothing"
+        );
+
+        // A NOT NULL column left out of the column list fails the same way.
+        let omitted = copy_into(&mut engine, "COPY people (id) FROM STDIN", "1\n")
+            .expect_err("omitted NOT NULL column");
+        assert!(omitted.to_string().contains("23502"), "{omitted}");
+    }
+
+    /// Review round 2: a secondary UNIQUE failure inside a COPY is `23505`
+    /// naming the constraint, with the failing input line — against stored
+    /// rows and against earlier rows of the same payload alike.
+    #[test]
+    fn copy_reports_secondary_unique_violations_with_line_context() {
+        let mut engine = engine_with_accounts();
+        engine
+            .execute(
+                parse("ALTER TABLE accounts ADD CONSTRAINT accounts_name_unique UNIQUE (name)")
+                    .expect("parse"),
+            )
+            .expect("add unique");
+        copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tAda\n").expect("seed");
+
+        let stored = copy_into(&mut engine, "COPY accounts FROM STDIN", "2\tGrace\n3\tAda\n")
+            .expect_err("name already stored");
+        let text = stored.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(
+            text.contains("duplicate key value violates unique constraint \"accounts_name_unique\""),
+            "{text}"
+        );
+        assert!(text.contains("DETAIL:  Key (name)=(Ada) already exists."), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
+
+        let repeated = copy_into(&mut engine, "COPY accounts FROM STDIN", "4\tX\n5\tX\n")
+            .expect_err("name repeated inside the payload");
+        let text = repeated.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
+
+        assert_eq!(
+            select_rows(&mut engine, "SELECT * FROM accounts").len(),
+            1,
+            "only the seed row survives"
+        );
+    }
+
+    /// Review round 2: a foreign-key failure inside a COPY is `23503` naming
+    /// the constraint, with the failing input line.
+    #[test]
+    fn copy_reports_foreign_key_violations_with_line_context() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE orgs (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create orgs");
+        engine
+            .execute(
+                parse("CREATE TABLE orders (id INT PRIMARY KEY, org_id INT)").expect("parse"),
+            )
+            .expect("create orders");
+        engine
+            .execute(
+                parse(
+                    "ALTER TABLE orders ADD CONSTRAINT orders_org_fk FOREIGN KEY (org_id) REFERENCES orgs (id)",
+                )
+                .expect("parse"),
+            )
+            .expect("add fk");
+        copy_into(&mut engine, "COPY orgs FROM STDIN", "7\tAcme\n").expect("seed parent");
+
+        copy_into(&mut engine, "COPY orders FROM STDIN", "1\t7\n").expect("valid parent");
+
+        let error = copy_into(&mut engine, "COPY orders FROM STDIN", "2\t7\n3\t99\n")
+            .expect_err("missing parent");
+        let text = error.to_string();
+        assert!(text.contains("23503"), "{text}");
+        assert!(
+            text.contains(
+                "insert or update on table \"orders\" violates foreign key constraint \"orders_org_fk\""
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("DETAIL:  Key (org_id)=(99) is not present in table \"orgs\"."),
+            "{text}"
+        );
+        assert!(text.contains("CONTEXT:  COPY orders, line 2"), "{text}");
+        assert_eq!(
+            select_rows(&mut engine, "SELECT * FROM orders").len(),
+            1,
+            "only the valid order survives"
+        );
     }
 }
