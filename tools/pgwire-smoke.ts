@@ -185,7 +185,7 @@ try {
     throw new Error(`text filtered select returned unexpected rows: ${textFilteredRows.map(rowText).join(";")}`);
   }
   const duplicateError = await execExpectError(`INSERT INTO ${tableName} VALUES (1, 'Grace')`);
-  if (!duplicateError.includes("row already exists")) {
+  if (!duplicateError.includes("C23505") || !duplicateError.includes("duplicate key value violates unique constraint")) {
     throw new Error(`duplicate primary key was not rejected as expected: ${duplicateError}`);
   }
 
@@ -290,13 +290,13 @@ try {
   const duplicateUniqueError = await execExpectError(
     `INSERT INTO ${parents} (id, name) VALUES (2, 'p1')`
   );
-  if (!duplicateUniqueError.includes("UNIQUE")) {
+  if (!duplicateUniqueError.includes("C23505")) {
     throw new Error(`UNIQUE constraint not rejected: ${duplicateUniqueError}`);
   }
   const fkError = await execExpectError(
     `INSERT INTO ${children} (id, parent_id) VALUES (11, 99)`
   );
-  if (!fkError.includes("FK")) {
+  if (!fkError.includes("C23503")) {
     throw new Error(`FK not enforced: ${fkError}`);
   }
   await exec(`DELETE FROM ${parents} WHERE id = 1`);
