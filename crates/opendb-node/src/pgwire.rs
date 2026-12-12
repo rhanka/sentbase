@@ -820,6 +820,9 @@ fn rows_bytes(columns: &[String], rows: &[Vec<Value>]) -> usize {
                         24 + match value {
                             Value::Text(text) => text.len(),
                             Value::Json(json) => json.to_string().len(),
+                            Value::JsonKey { canonical, json } => {
+                                canonical.len() + json.as_ref().map_or(0, String::len)
+                            }
                             _ => 0,
                         }
                     })
@@ -1188,6 +1191,18 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
                 require_column(&catalog, column)?;
             }
             returning_shape(&catalog, returning)
+        }
+        Statement::InsertBatch(rows) => {
+            let Some((first, rest)) = rows.split_first() else {
+                return Ok(Shape::NoRows);
+            };
+            // The parser gives every row the same RETURNING clause, but
+            // individual DEFAULT values can change the target column lists.
+            let shape = analyze(database, first)?;
+            for row in rest {
+                analyze(database, row)?;
+            }
+            Ok(shape)
         }
         Statement::UpdateRow {
             table,
@@ -4132,6 +4147,24 @@ mod tests {
         assert_eq!(error_code(&frames), "54000");
     }
 
+    #[test]
+    fn merge_review_buffered_rows_count_json_key_strings() {
+        let canonical = "1e20".to_owned();
+        let json = "100000000000000000000".to_owned();
+        let expected_bytes = 2 * MIN_BUFFERED_ROW_BYTES + 2 * canonical.len() + json.len();
+        let rows = vec![
+            vec![Value::JsonKey {
+                canonical: canonical.clone(),
+                json: Some(json),
+            }],
+            vec![Value::JsonKey {
+                canonical,
+                json: None,
+            }],
+        ];
+        assert_eq!(rows_bytes(&[], &rows), expected_bytes);
+    }
+
     #[tokio::test]
     async fn comment_swallowing_parameter_cannot_drop_the_predicate() {
         let (addr, _guard) = start_server().await;
@@ -4716,6 +4749,56 @@ mod tests {
             .await
             .expect("q");
         assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn merge_review_describe_reports_batch_insert_returning_columns() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(
+            &mut stream,
+            "CREATE TABLE pairs (a INT, b TEXT, PRIMARY KEY (a, b))",
+        )
+        .await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "i",
+                    "INSERT INTO pairs VALUES (1, 'x'), (2, 'y'), (1, 'x') \
+                     ON CONFLICT DO NOTHING RETURNING a, b",
+                    &[],
+                ),
+                describe_msg(b'S', "i"),
+                bind_msg("p", "i", &[], &[], &[1, 0]),
+                describe_msg(b'P', "p"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tT2TZ");
+        for description in frames.iter().filter(|(tag, _)| *tag == b'T') {
+            let description = vec![description.clone()];
+            assert_eq!(row_description_names(&description), vec!["a", "b"]);
+            assert_eq!(row_description_oids(&description), vec![OID_INT8, OID_TEXT]);
+        }
+        assert_eq!(
+            query(&mut stream, "SELECT * FROM pairs").await.unwrap(),
+            (0, None)
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![bind_msg("p", "i", &[], &[], &[1, 0]), execute_msg("p", 0)],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2DDCZ");
+        assert_eq!(
+            rows_of(&frames),
+            vec![
+                vec![some(&1_i64.to_be_bytes()), some(b"x")],
+                vec![some(&2_i64.to_be_bytes()), some(b"y")],
+            ]
+        );
     }
 
     #[tokio::test]
