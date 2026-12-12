@@ -61,7 +61,7 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - [x] Parser unit tests for both forms and their malformed inputs.
   - [ ] Lot gate: `make lint` + `make test-sql`
 - [ ] **Lot 3 — Executor**
-  - [ ] Execute series SELECTs with the configurable materialization bound (54000).
+  - [x] Execute series SELECTs with the configurable materialization bound (54000).
   - [ ] Execute INSERT ... SELECT as one all-or-nothing write with `INSERT 0 n` and RETURNING.
   - [ ] Prefix constraint/coercion errors with SQLSTATEs (23505, 23502, 23503, 42804, 42601).
   - [ ] Executor unit tests (supported SELECT shapes, errors, atomicity, bound).
