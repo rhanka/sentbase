@@ -106,13 +106,16 @@ The shapes that are deliberately absent:
 Nothing grants an undocumented `rtk` proxy: `make` and `git` are granted directly, so a wrapper spelling
 would only add a path around the deny entries.
 
-## The ask list (10 entries)
+## The ask list (17 entries)
 
 An ask entry prompts even where the built-in read-only set or an allow rule would otherwise run the
 command silently. Review round 4 added this list because the sensitive reads below are read-only forms
 of git in the engine: removing their grants (round 3) never prompted for them, it only left them to
-the built-in set. The guard proves each probed form is classified built-in read-only and still cannot
-run without a prompt, and that no ask entry covers a documented-workflow command.
+the built-in set. Review round 5 added the recursive content searches for the same reason: `grep` is a
+built-in read-only command, so `grep -rn pattern .` ran silently and could print a secret file it
+never names. The guard proves each probed git form is classified built-in read-only and still cannot
+run without a prompt, that each probed recursive search prompts, and that no ask entry covers a
+documented-workflow command.
 
 | Ask entry | Reason |
 | --- | --- |
@@ -124,6 +127,9 @@ run without a prompt, and that no ask entry covers a documented-workflow command
 | `Bash(git stash *)` | `stash show -p` prints the stashed patch; the plain-metadata forms (`list`, `show`) prompt as well rather than carrying a sub-argument spelling. |
 | `Bash(git status -*v*)` | `-v` and `--verbose`, alone or combined, add a diff to the status output. The pattern needs a `v` after the first `-`, so `--short` and `--porcelain` keep their grants. |
 | `Bash(gh pr diff *)` | Renders the patch of every file the pull request touches. Not a built-in read-only command, so absence already prompted; the entry makes the prompt explicit in every mode. |
+| `Bash(grep -r*)`, `Bash(grep -R*)`, `Bash(grep --recursive*)` | Recursive search in first position (`-rn`, `-rI`, `--recursive`). It walks a tree without naming the files it reads, so a `.env` inside it reaches the transcript without ever matching a `Read` deny. |
+| `Bash(grep -*r *)`, `Bash(grep -*R *)` | The same flag as the last letter of a combined cluster (`-nr`, `-iR`). A letter in the middle of a cluster (`-irn`) matches no entry here; see the residual limits. |
+| `Bash(rg *)`, `Bash(rgrep *)` | Ripgrep searches recursively by default, and `rgrep` is recursive `grep` by definition. The trailing `*` also matches the bare command. |
 
 ## The deny list (63 entries)
 
@@ -173,29 +179,50 @@ run without a prompt, and that no ask entry covers a documented-workflow command
   (`/dev/null`, `2>&1`), and a command the analysis cannot parse, are not checked.
 - **Input redirection is checked against `Read`.** For `< file`, the reference checks the target against the
   `Read` allow and deny rules (v2.1.257 and later), so `cat < .env` is refused by `Read(./.env*)`.
-- **A shell reader is covered only where the command names the file.** The reference applies `Read` and
-  `Edit` deny rules to redirect targets and to the file commands Claude Code can analyse, such as `cat`,
-  `head`, `tail`, `sed` and `tee`, which is why `cat .env` is refused here. It is not a general block: a
-  command that reads without naming the file (`grep -r pattern .` run from the directory that holds it), a
-  subprocess that opens files itself (`node -e`, `sh -c 'cat .env'`), and a `tee` target checked only from
-  v2.1.269 are outside what this file covers. The built-in read-only set (`ls`, `cat`, `echo`, `pwd`,
-  `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`, `du`, `cd`, read-only `git`) runs without a
-  prompt in every mode and is not configurable. The ask list above narrows its git forms to the ones that
-  print content; the `Read` denies are what narrow the file readers, and the sandbox is the boundary for
-  the rest.
+- **A shell reader is covered where the command names the file, and recursive searches prompt.** The
+  reference applies `Read` and `Edit` deny rules to redirect targets and to the file commands Claude Code
+  can analyse, such as `cat`, `head`, `tail`, `sed` and `tee`, which is why `cat .env` is refused here.
+  Review round 5 added ask entries for the recursive searches that read a tree without naming a file
+  (`grep -r` and `-R` in first position or at the end of a combined cluster, `--recursive`, and `rg` or
+  `rgrep` in any form), because `grep` is in the built-in read-only set and would otherwise run them
+  silently. The spellings stay a set, not a block: a cluster with the recursive letter in the middle
+  (`grep -irn pattern .`), an option placed after the operands, a program invoked by absolute path
+  (`/usr/bin/grep -rn`), and other tree-walking readers (`find … -exec grep …`, `sed -n …` over a tree)
+  match no entry. A subprocess that opens files itself (`node -e`, `sh -c 'cat .env'`) and a `tee` target
+  checked only from v2.1.269 are likewise outside what this file covers. The built-in read-only set
+  (`ls`, `cat`, `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`, `du`, `cd`,
+  read-only `git`) runs without a prompt in every mode and is not configurable. The ask list above narrows
+  its git forms to the ones that print content and its `grep` form to the recursive spellings listed; the
+  `Read` denies are what narrow the file readers, the Grep tool goes through those same `Read` rules, and
+  the sandbox is the boundary for the rest.
 - **The guard test replays the matcher, it is not the matcher.** It splits on the documented operators
-  outside quotes, strips the documented wrappers, reads one level of `$(...)` and backticks only where
-  the shell would run them (single-quoted or escaped text is literal, and `$((...))` is arithmetic, not
-  a command), and models the outcome order deny, ask, allow, built-in read-only with the engine's git
-  subcommand list. It does not model here-documents, process substitution, env-var assignment
-  prefixes, or a file-descriptor redirect (`2>&1` is split as if it were a separator, so such a probe
-  is judged more harshly than Claude Code judges it).
-- **The make grants delegate the authority of one target each**; the Makefile is the reviewed surface, which
-  is why it is a forbidden path in `harness.profile.json`. `make push` scans the outgoing range with
+  outside quotes, strips the documented wrappers, reads `$(...)` and backticks only where the shell
+  would run them (single-quoted or escaped text is literal, and `$((...))` is arithmetic, not a
+  command), expands substitutions level by level so a deny or ask match is found at any depth, and
+  rejects nesting deeper than one level as runnable text: such a command is never judged allowed or
+  able to run without a prompt in the replay, even when every command inside it is benign (review
+  round 5; one-level expansion hid `echo $(echo $(git clean -fdx))` behind the outer `echo`). It models
+  the outcome order deny, ask, allow, built-in read-only with the engine's git subcommand list. It
+  does not model here-documents, process substitution, env-var assignment prefixes, or a
+  file-descriptor redirect (`2>&1` is split as if it were a separator, so such a probe is judged more
+  harshly than Claude Code judges it).
+- **The make grants delegate the authority of one target each, and they assume the repository root.** A
+  pattern matches command text only, so it cannot bind the working directory or the makefile selected at
+  runtime: the `Bash(make lint)` form also matches when typed in a subdirectory, where `make` would read
+  a `Makefile` there instead of the reviewed one at the root (review round 5). The grants therefore assume
+  the session runs at the repository root. The guard half of that assumption is a test that finds exactly
+  one Makefile in the source tree, at the root, so no nested source makefile exists for a stray
+  subdirectory invocation to pick up; ignored build and vendor trees (`tmp/`, `target/`, `node_modules/`,
+  `dist/`) are outside that scan, and a makefile added there or after the guard ran is a residual limit,
+  not a pattern this file can express. Binding the directory at runtime would need a hook, which this
+  convergence round deliberately does not add. The Makefile itself is the reviewed surface, which is why
+  it is a forbidden path in `harness.profile.json`. `make push` scans the outgoing range with
   `make check-push-attribution` and refuses `main`, but the decision to push stays with the owner.
 - **Staging a path outside the twelve named files prompts**, one `git add` at a time, and a two-path command
   prompts as well. The guard test certifies that no granted entry can reach the whole tree, a directory, a
   traversal, a secret or a `forbiddenPathDefaults` path; it does not make staging a second file convenient.
+  The `BRANCH.md` lifecycle waiver in that guard covers absence only (review round 5): a directory at
+  that path fails the guard instead of passing as the removed file would.
 - **The `rm -rf` root list covers the system trees a build never deletes.** `/opt`, `/srv`, `/snap` and any
   unknown root tree prompt rather than being refused.
 - **`kubectl` deny patterns have no "except" operator**, so "non-lab context only" is not expressible. All
