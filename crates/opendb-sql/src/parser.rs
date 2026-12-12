@@ -1357,7 +1357,7 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
     // keyword before any VALUES keyword routes to the SELECT form. A
     // SELECT inside a VALUES literal or tuple parens does not count.
     if let Some(select_pos) = find_top_level_keyword(sql, "SELECT")
-        && values_pos.map_or(true, |values| select_pos < values)
+        && values_pos.is_none_or(|values| select_pos < values)
     {
         return parse_insert_select(sql, select_pos);
     }
@@ -2426,10 +2426,6 @@ fn parse_select_expr_item_mode(raw: &str, allow_columns: bool) -> OpenDbResult<S
     };
     let expr = parse_select_expr_depth(expr_text, 0, allow_columns)?;
     Ok(SelectExprItem { expr, alias })
-}
-
-fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
-    parse_select_expr_depth(raw, 0, false)
 }
 
 /// Depth-bounded expression parser shared by SELECT items, literal
