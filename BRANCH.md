@@ -70,7 +70,7 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - [x] Decode the new SQLSTATE prefixes onto the wire.
   - [x] End-to-end pgwire test: INSERT ... SELECT from generate_series, tag and error code.
   - [x] Lot gate: `make lint` + `make test-node`
-- [ ] **Lot N — Final validation**
-  - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check.
-  - [ ] Report in `.h2a/REPORT.md`; commits left for conductor review (no push).
+- [x] **Lot N — Final validation**
+  - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check. (`make test` fails only in pre-existing `opendb-consensus` raft timeouts; see `.h2a/REPORT.md`.)
+  - [x] Report in `.h2a/REPORT.md`; commits left for conductor review (no push).
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
