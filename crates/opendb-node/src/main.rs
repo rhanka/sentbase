@@ -31,7 +31,8 @@ async fn main() -> anyhow::Result<()> {
     let health_state = HealthState::new(!config.uses_openraft());
     let (root_range, peer_server) = open_root_range(&config, commit_delay).await?;
     let peer_server = peer_server.map(Arc::new);
-    let opened_database = open_database(root_range, peer_server.clone(), &config).await?;
+    let opened_database =
+        open_database(Arc::clone(&root_range), peer_server.clone(), &config).await?;
     // B.4: durable state is node-wide; every pgwire connection and the admin
     // listener open their own session over it, so no client transaction state
     // is shared. The health and bootstrap loops read the durable stream through
@@ -60,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         health_state.clone(),
         std::time::Duration::from_secs(1),
     );
+    let health_server = health::serve(config.health_addr, health_state.clone(), root_range);
 
     if let Some(peer_server) = peer_server {
         let readiness = maintain_root_range_readiness(
@@ -70,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
         let bootstrap_retry =
             maintain_root_range_bootstrap(Arc::clone(&shared), std::time::Duration::from_secs(1));
         tokio::try_join!(
-            health::serve(config.health_addr, health_state),
+            health_server,
             admin::serve(config.admin_addr, admin_state),
             pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
             readiness,
@@ -85,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         )?;
     } else {
         tokio::try_join!(
-            health::serve(config.health_addr, health_state),
+            health_server,
             admin::serve(config.admin_addr, admin_state),
             pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
             recovery_refresh,

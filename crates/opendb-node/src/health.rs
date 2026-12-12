@@ -1,4 +1,5 @@
 use anyhow::Context;
+use opendb_consensus::root_range::RootRange;
 use std::{
     net::SocketAddr,
     sync::{
@@ -75,7 +76,11 @@ struct HealthResponse {
     body: String,
 }
 
-pub async fn serve(addr: SocketAddr, state: HealthState) -> anyhow::Result<()> {
+pub async fn serve(
+    addr: SocketAddr,
+    state: HealthState,
+    root_range: Arc<RootRange>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind health listener on {addr}"))?;
@@ -84,19 +89,24 @@ pub async fn serve(addr: SocketAddr, state: HealthState) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept health client")?;
         let state = state.clone();
+        let root_range = Arc::clone(&root_range);
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, state).await {
+            if let Err(error) = handle_connection(stream, state, root_range).await {
                 tracing::debug!(%peer, %error, "health connection failed");
             }
         });
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, state: HealthState) -> anyhow::Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: HealthState,
+    root_range: Arc<RootRange>,
+) -> anyhow::Result<()> {
     let mut request = [0_u8; 1024];
     let read = stream.read(&mut request).await?;
     let path = request_path(&request[..read]).unwrap_or("/live");
-    let response = response_for_path(path, &state);
+    let response = response_for_path(path, &state, root_range.wal_is_healthy());
     stream.write_all(response.to_http().as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
@@ -111,8 +121,13 @@ fn request_path(request: &[u8]) -> Option<&str> {
     if method == "GET" { Some(path) } else { None }
 }
 
-fn response_for_path(path: &str, state: &HealthState) -> HealthResponse {
+fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> HealthResponse {
     match path {
+        "/ready" if !wal_healthy => HealthResponse {
+            status_code: 503,
+            reason: "Service Unavailable",
+            body: "wal unhealthy\n".to_string(),
+        },
         "/ready" if !state.is_ready() => HealthResponse {
             status_code: 503,
             reason: "Service Unavailable",
@@ -123,13 +138,25 @@ fn response_for_path(path: &str, state: &HealthState) -> HealthResponse {
             reason: "OK",
             body: "ok\n".to_string(),
         },
-        "/status" => HealthResponse {
-            status_code: 200,
-            reason: "OK",
-            body: serde_json::to_string(&state.recovery_status())
+        "/status" => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Status {
+                wal_healthy: bool,
+                #[serde(flatten)]
+                recovery: RecoveryStatus,
+            }
+            HealthResponse {
+                status_code: 200,
+                reason: "OK",
+                body: serde_json::to_string(&Status {
+                    wal_healthy,
+                    recovery: state.recovery_status(),
+                })
                 .expect("serialize recovery status")
-                + "\n",
-        },
+                    + "\n",
+            }
+        }
         _ => HealthResponse {
             status_code: 404,
             reason: "Not Found",
@@ -158,32 +185,32 @@ mod tests {
     fn ready_returns_unavailable_until_state_is_marked_ready() {
         let state = HealthState::new(false);
 
-        assert_eq!(response_for_path("/ready", &state).status_code, 503);
+        assert_eq!(response_for_path("/ready", &state, true).status_code, 503);
 
         state.set_ready(true);
 
-        assert_eq!(response_for_path("/ready", &state).status_code, 200);
+        assert_eq!(response_for_path("/ready", &state, true).status_code, 200);
     }
 
     #[test]
     fn live_ignores_readiness_state() {
         let state = HealthState::new(false);
 
-        assert_eq!(response_for_path("/live", &state).status_code, 200);
+        assert_eq!(response_for_path("/live", &state, true).status_code, 200);
     }
 
     #[test]
     fn root_path_keeps_legacy_health_behavior() {
         let state = HealthState::new(false);
 
-        assert_eq!(response_for_path("/", &state).status_code, 200);
+        assert_eq!(response_for_path("/", &state, true).status_code, 200);
     }
 
     #[test]
     fn healthz_keeps_legacy_health_behavior() {
         let state = HealthState::new(false);
 
-        assert_eq!(response_for_path("/healthz", &state).status_code, 200);
+        assert_eq!(response_for_path("/healthz", &state, true).status_code, 200);
     }
 
     #[test]
@@ -203,12 +230,13 @@ mod tests {
             },
         });
 
-        let response = response_for_path("/status", &state);
+        let response = response_for_path("/status", &state, true);
 
         assert_eq!(response.status_code, 200);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&response.body).expect("status json"),
             serde_json::json!({
+                "walHealthy": true,
                 "rootDescriptorKnown": true,
                 "walReplayCompleted": true,
                 "lastReplayedTxId": 2,
@@ -230,6 +258,18 @@ mod tests {
     }
 
     #[test]
+    fn wal_failure_overrides_readiness_and_is_visible_in_status() {
+        let state = HealthState::new(true);
+        let ready = response_for_path("/ready", &state, false);
+        assert_eq!(ready.status_code, 503);
+        assert_eq!(ready.body, "wal unhealthy\n");
+        assert_eq!(response_for_path("/live", &state, false).status_code, 200);
+        let status = response_for_path("/status", &state, false);
+        let json: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+        assert_eq!(json["walHealthy"], false);
+    }
+
+    #[test]
     fn status_does_not_affect_readiness() {
         let state = HealthState::new(false);
         state.set_recovery_status(RecoveryStatus {
@@ -242,7 +282,7 @@ mod tests {
             range_catalog: RangeCatalogStatus::default(),
         });
 
-        assert_eq!(response_for_path("/status", &state).status_code, 200);
-        assert_eq!(response_for_path("/ready", &state).status_code, 503);
+        assert_eq!(response_for_path("/status", &state, true).status_code, 200);
+        assert_eq!(response_for_path("/ready", &state, true).status_code, 503);
     }
 }
