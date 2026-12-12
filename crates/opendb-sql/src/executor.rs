@@ -1535,7 +1535,7 @@ fn pg_type_name(value: &Value) -> &'static str {
 /// Whether the expression statically produces a jsonb value: a `::jsonb`
 /// cast, a `jsonb_build_object` result, a jsonb literal, or a `||` chain
 /// containing any jsonb-typed operand.
-pub(crate) fn expr_is_jsonb_typed(expr: &crate::ast::SelectExpr) -> bool {
+pub fn expr_is_jsonb_typed(expr: &crate::ast::SelectExpr) -> bool {
     use crate::ast::SelectExpr;
     match expr {
         SelectExpr::CastJson(_) | SelectExpr::JsonbBuildObject(_) => true,

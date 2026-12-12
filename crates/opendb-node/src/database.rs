@@ -943,21 +943,29 @@ impl Session {
         if self.transaction.is_none() {
             return self.database.execute(statement).await;
         }
-        // One resync per transaction, at its first statement: replay the commit
-        // stream so mutations a sibling session committed between BEGIN and now
-        // are visible. The view captured here is also the rollback point, so a
-        // ROLLBACK puts the session back on a WAL offset it has really replayed.
+        self.sync_transaction_view().await?;
+        let (result, mut records) = self.database.execute_in_transaction(statement).await?;
+        if let Some(buffer) = self.transaction.as_mut() {
+            buffer.pending_records.append(&mut records);
+        }
+        Ok(result)
+    }
+
+    /// One resync per transaction, at its first statement: replay the commit
+    /// stream so mutations a sibling session committed between BEGIN and now
+    /// are visible. The view captured here is also the rollback point, so a
+    /// ROLLBACK puts the session back on a WAL offset it has really replayed.
+    /// No-op outside a transaction or once the view is captured. pgwire calls
+    /// it before catalog validation so a stale catalog is seen inside an
+    /// explicit transaction too.
+    pub async fn sync_transaction_view(&mut self) -> OpenDbResult<()> {
         if let Some(buffer) = self.transaction.as_mut()
             && buffer.opener.is_none()
         {
             self.database.refresh_engine_from_wal().await?;
             buffer.opener = Some(self.database.transaction_opener());
         }
-        let (result, mut records) = self.database.execute_in_transaction(statement).await?;
-        if let Some(buffer) = self.transaction.as_mut() {
-            buffer.pending_records.append(&mut records);
-        }
-        Ok(result)
+        Ok(())
     }
 
     /// Test-only: how many times this session rebuilt its projection from the

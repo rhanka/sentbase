@@ -6,7 +6,7 @@ use opendb_sql::{
         AggregateArg, AggregateFunction, AggregateOrColumn, AggregateProjection, QueryResult,
         ReturningClause, SelectColumns, Statement,
     },
-    executor::aggregate_item_default_name,
+    executor::{aggregate_item_default_name, expr_is_jsonb_typed, select_expr_column_name},
     parser::parse,
 };
 use opendb_storage::commit_stream::{ColumnType, Value};
@@ -849,6 +849,9 @@ async fn materialize(
         MAX_RETAINED_BYTES.saturating_sub(session.retained_bytes() + portal.retained_bytes());
     bound_read(&mut statement, remaining / MIN_BUFFERED_ROW_BYTES);
     ensure_transaction(database, session).await?;
+    // Capture the execution snapshot first: validation must see the catalog
+    // the statement will run against, also in an explicit transaction.
+    database.sync_transaction_view().await?;
     // The catalog may have changed since the shape was promised (another
     // session's committed DDL): names, arity and types must all still match.
     if let Some(promised) = &portal.described
@@ -1300,13 +1303,6 @@ fn param_column_oids(sql: &str, param_oids: &[i32], arity: usize) -> Vec<Option<
         .collect()
 }
 
-fn statement_arity(statement: &Statement) -> usize {
-    match statement {
-        Statement::SelectExpr { items } => items.len(),
-        _ => 0,
-    }
-}
-
 /// Type of every parameter for ParameterDescription: declared, else the type of
 /// the column it is compared with (`col = $1`), else text.
 fn infer_param_oids(
@@ -1363,6 +1359,28 @@ fn infer_param_oids(
         .collect()
 }
 
+/// Result type of a table-less select expression from its AST alone (the
+/// function return-type table): jsonb-typed expressions (`jsonb_build_object`,
+/// `::jsonb`, a `||` chain with a jsonb operand) are JSONB, literals
+/// follow their value type, `now()`/`current_timestamp` are timestamps,
+/// everything else is TEXT. Nothing is evaluated.
+fn static_expr_oid(expr: &opendb_sql::ast::SelectExpr) -> i32 {
+    use opendb_sql::ast::{SelectExpr, SelectFunction};
+    if expr_is_jsonb_typed(expr) {
+        return OID_JSONB;
+    }
+    match expr {
+        SelectExpr::Function(SelectFunction::Now | SelectFunction::CurrentTimestamp) => {
+            OID_TIMESTAMP
+        }
+        SelectExpr::Literal(Value::Int64(_)) => OID_INT8,
+        SelectExpr::Literal(Value::Float64(_)) => OID_FLOAT8,
+        SelectExpr::Literal(Value::Bool(_)) => OID_BOOL,
+        SelectExpr::Literal(Value::Timestamp(_)) => OID_TIMESTAMP,
+        _ => OID_TEXT,
+    }
+}
+
 /// Result shape for Describe: catalog shapes need no execution; the only
 /// probe left is a table-less constant SELECT, which touches no table.
 async fn describe_shape(
@@ -1387,14 +1405,16 @@ async fn describe_shape(
                 // values must not fail a valid statement: describe it from
                 // the declared or inferred types (text otherwise).
                 Err(_) => {
-                    let arity = statement_arity(statement);
-                    let mut oids = vec![OID_TEXT; arity];
+                    let (mut names, mut oids) = (Vec::new(), Vec::new());
+                    if let Statement::SelectExpr { items } = statement {
+                        for (index, item) in items.iter().enumerate() {
+                            names.push(select_expr_column_name(item, index));
+                            oids.push(static_expr_oid(&item.expr));
+                        }
+                    }
                     apply_param_oids(&mut oids, param_columns);
                     return Ok(Some(Described {
-                        columns: oids
-                            .into_iter()
-                            .map(|oid| ("?column?".to_owned(), oid))
-                            .collect(),
+                        columns: names.into_iter().zip(oids).collect(),
                         exact_names: false,
                     }));
                 }
@@ -1814,7 +1834,7 @@ fn substitute_parameters(
         })?;
         let format = format_for(formats, placeholder.index - 1);
         let oid = param_oids.get(placeholder.index - 1).copied().unwrap_or(0);
-        // A binary value of an unspecified parameter takes its reported type.
+        // An unspecified parameter takes its reported type.
         let binary_oid = match oid {
             0 => reported_oids
                 .get(placeholder.index - 1)
@@ -1822,11 +1842,9 @@ fn substitute_parameters(
                 .unwrap_or(0),
             declared => declared,
         };
-        let rendered = if format == 0 {
-            render_bind_value(value.as_deref(), format, oid, placeholder.index)?
-        } else {
-            render_bind_value(value.as_deref(), format, binary_oid, placeholder.index)?
-        };
+        // Text and binary values both use the resolved type, the one
+        // ParameterDescription reported.
+        let rendered = render_bind_value(value.as_deref(), format, binary_oid, placeholder.index)?;
         output.push_str(&sql[copied..placeholder.start]);
         // `1-$1` with `$1 = -5` must not fuse into a `--` comment.
         if rendered.starts_with(['-', '+']) && output.ends_with(['-', '+']) {
@@ -4923,6 +4941,82 @@ mod tests {
         .await;
         assert_eq!(error_code_or_empty(&frames), "");
         assert_eq!(row_description_oids(&frames).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_a_same_name_type_change_in_an_explicit_transaction() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE st5 (id INT PRIMARY KEY, v TEXT)").await;
+        let (mut other, _other_state) = connect(addr).await;
+        query_status(&mut stream, "BEGIN").await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT * FROM st5", &[]),
+                describe_msg(b'S', "s"),
+                bind_msg("p", "s", &[], &[], &[]),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        // Same column names, different types, committed by another session.
+        table(&mut other, "DROP TABLE st5").await;
+        table(&mut other, "CREATE TABLE st5 (id INT PRIMARY KEY, v INT)").await;
+        let frames = roundtrip(&mut stream, vec![execute_msg("p", 0)]).await;
+        assert_eq!(error_code(&frames), "0A000");
+        assert!(!tags(&frames).contains('D'));
+    }
+
+    #[tokio::test]
+    async fn text_bind_uses_the_resolved_parameter_type() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("a", "SELECT $1", &[]),
+                bind_msg("t", "a", &[0], &[some(b"null")], &[]),
+                execute_msg("t", 0),
+                bind_msg("b", "a", &[1], &[some(b"null")], &[]),
+                execute_msg("b", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        // The reported type is TEXT, so the string "null" is a string in both
+        // formats, never SQL NULL.
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![some(b"null")], vec![some(b"null")]]
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_fallback_keeps_aliases_and_function_result_types() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "j",
+                    "SELECT jsonb_build_object($1, 1) AS payload",
+                    &[OID_TEXT],
+                ),
+                describe_msg(b'S', "j"),
+                bind_msg("p", "j", &[0], &[some(b"k")], &[1]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(row_description_names(&frames), vec!["payload".to_owned()]);
+        assert_eq!(row_description_oids(&frames), vec![OID_JSONB]);
+        // Binary jsonb: version byte 1 followed by the JSON text.
+        let mut expected = vec![1u8];
+        expected.extend_from_slice(br#"{"k":1}"#);
+        assert_eq!(rows_of(&frames), vec![vec![Some(expected)]]);
     }
 
     #[tokio::test]
