@@ -3123,10 +3123,11 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 }
 
 /// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 27] = [
+const PREFIXED_SQLSTATES: [&str; 31] = [
     "54001", "54000", "08007", "57P03", "22P02", "22P04", "22003", "22007", "22008", "22021",
-    "23502", "23503", "23505", "25P01", "25P02", "42701", "42703", "42704", "42883", "42P01",
-    "42P07", "40001", "40P01", "55000", "57014", "0A000", "08P01",
+    "22023", "23502", "23503", "23505", "25P01", "25P02", "42601", "42701", "42703", "42704",
+    "42883", "42P01", "42P07", "42P10", "40001", "40P01", "55000", "57014", "0A000", "08P01",
+    "XX000",
 ];
 
 /// An error decoded into its wire fields.
