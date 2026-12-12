@@ -55,10 +55,10 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] **Lot 1 — AST nodes**
   - [x] Add `Statement::InsertSelect`, `Statement::SelectSeries`, `SeriesSource` types.
   - [ ] Lot gate: `make lint` + `make test-sql`
-- [ ] **Lot 2 — Parser**
-  - [ ] Parse `INSERT INTO t [(cols)] SELECT ... [RETURNING ...]` reusing every read-SELECT parser.
-  - [ ] Parse `FROM generate_series(...) [AS] alias[(col)]` with projection expressions, WHERE, ORDER BY, LIMIT/OFFSET.
-  - [ ] Parser unit tests for both forms and their malformed inputs.
+- [x] **Lot 2 — Parser**
+  - [x] Parse `INSERT INTO t [(cols)] SELECT ... [RETURNING ...]` reusing every read-SELECT parser.
+  - [x] Parse `FROM generate_series(...) [AS] alias[(col)]` with projection expressions, WHERE, ORDER BY, LIMIT/OFFSET.
+  - [x] Parser unit tests for both forms and their malformed inputs.
   - [ ] Lot gate: `make lint` + `make test-sql`
 - [ ] **Lot 3 — Executor**
   - [ ] Execute series SELECTs with the configurable materialization bound (54000).

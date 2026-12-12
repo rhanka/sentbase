@@ -2,7 +2,7 @@ use crate::ast::{
     AggregateArg, AggregateExpr, AggregateFunction, AggregateOrColumn, AggregateProjection,
     AggregateSelectItem, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy, JoinedPredicate,
     OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns, SelectExpr, SelectExprItem,
-    SelectFunction, Statement, WhereOp,
+    SelectFunction, SeriesSource, Statement, WhereOp,
 };
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::{
@@ -1353,53 +1353,21 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
         }
         search_from = pos + 1;
     }
+    // ODB-SQL-23: `INSERT INTO t [(cols)] SELECT ...` — a top-level SELECT
+    // keyword before any VALUES keyword routes to the SELECT form. A
+    // SELECT inside a VALUES literal or tuple parens does not count.
+    if let Some(select_pos) = find_top_level_keyword(sql, "SELECT")
+        && values_pos.map_or(true, |values| select_pos < values)
+    {
+        return parse_insert_select(sql, select_pos);
+    }
     let values_pos =
         values_pos.ok_or_else(|| OpenDbError::Sql("INSERT requires VALUES".to_owned()))?;
     let values_marker_len = " VALUES".len();
     let header = strip_keyword_prefix(&sql[..values_pos], "INSERT INTO ")
         .ok_or_else(|| OpenDbError::Sql("invalid INSERT".to_owned()))?
         .trim();
-    if header.is_empty() {
-        return Err(OpenDbError::Sql("INSERT requires table".to_owned()));
-    }
-    let (table, columns) = if let Some(open) = header.find('(') {
-        let close = header
-            .rfind(')')
-            .ok_or_else(|| OpenDbError::Sql("missing INSERT column list close paren".to_owned()))?;
-        if open >= close {
-            return Err(OpenDbError::Sql("malformed INSERT column list".to_owned()));
-        }
-        if !header[close + 1..].trim().is_empty() {
-            return Err(OpenDbError::Sql(
-                "trailing input between INSERT column list and VALUES".to_owned(),
-            ));
-        }
-        let table = unquote_identifier(header[..open].trim());
-        let columns = split_values(&header[open + 1..close])?
-            .into_iter()
-            .map(|c| {
-                let trimmed = c.trim();
-                if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
-                    Err(OpenDbError::Sql(format!(
-                        "invalid INSERT column name: {trimmed}"
-                    )))
-                } else {
-                    Ok(unqualified_column_name(trimmed))
-                }
-            })
-            .collect::<OpenDbResult<Vec<String>>>()?;
-        if columns.is_empty() {
-            return Err(OpenDbError::Sql(
-                "INSERT column list must not be empty".to_owned(),
-            ));
-        }
-        (table, Some(columns))
-    } else {
-        (unquote_identifier(header), None)
-    };
-    if table.is_empty() {
-        return Err(OpenDbError::Sql("INSERT requires table".to_owned()));
-    }
+    let (table, columns) = parse_insert_header(header)?;
     let values_part = sql[values_pos + values_marker_len..].trim_start();
     let values_part = values_part.trim();
     // Sprint 16.A: peel an optional `RETURNING ...` suffix off the end first
@@ -1463,6 +1431,119 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
     } else {
         Ok(inner)
     }
+}
+
+/// ODB-SQL-23: parse the `<table> [(columns)]` header shared by the
+/// VALUES and SELECT forms of INSERT.
+fn parse_insert_header(header: &str) -> OpenDbResult<(String, Option<Vec<String>>)> {
+    let header = header.trim();
+    if header.is_empty() {
+        return Err(OpenDbError::Sql("INSERT requires table".to_owned()));
+    }
+    let (table, columns) = if let Some(open) = header.find('(') {
+        let close = header
+            .rfind(')')
+            .ok_or_else(|| OpenDbError::Sql("missing INSERT column list close paren".to_owned()))?;
+        if open >= close {
+            return Err(OpenDbError::Sql("malformed INSERT column list".to_owned()));
+        }
+        if !header[close + 1..].trim().is_empty() {
+            return Err(OpenDbError::Sql(
+                "trailing input between INSERT column list and VALUES".to_owned(),
+            ));
+        }
+        let table = unquote_identifier(header[..open].trim());
+        let columns = split_values(&header[open + 1..close])?
+            .into_iter()
+            .map(|c| {
+                let trimmed = c.trim();
+                if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+                    Err(OpenDbError::Sql(format!(
+                        "invalid INSERT column name: {trimmed}"
+                    )))
+                } else {
+                    Ok(unqualified_column_name(trimmed))
+                }
+            })
+            .collect::<OpenDbResult<Vec<String>>>()?;
+        if columns.is_empty() {
+            return Err(OpenDbError::Sql(
+                "INSERT column list must not be empty".to_owned(),
+            ));
+        }
+        (table, Some(columns))
+    } else {
+        (unquote_identifier(header), None)
+    };
+    if table.is_empty() {
+        return Err(OpenDbError::Sql("INSERT requires table".to_owned()));
+    }
+    Ok((table, columns))
+}
+
+/// ODB-SQL-23: parse `INSERT INTO <table> [(columns)] SELECT ...` where
+/// `select_pos` is the byte index of the top-level SELECT keyword. A
+/// trailing RETURNING belongs to the INSERT, so it is peeled off before
+/// the SELECT tail is parsed by the regular SELECT parsers.
+fn parse_insert_select(sql: &str, select_pos: usize) -> OpenDbResult<Statement> {
+    let header = strip_keyword_prefix(&sql[..select_pos], "INSERT INTO ")
+        .ok_or_else(|| OpenDbError::Sql("invalid INSERT".to_owned()))?;
+    let (table, columns) = parse_insert_header(header)?;
+    let select_sql = sql[select_pos..].trim();
+    let (head, returning) = split_off_returning(select_sql)?;
+    let query = parse(head.trim())?;
+    match &query {
+        Statement::SelectAll { .. }
+        | Statement::Select { .. }
+        | Statement::SelectSeries { .. }
+        | Statement::SelectExpr { .. } => {}
+        _ => {
+            return Err(OpenDbError::Sql(
+                "INSERT ... SELECT requires a SELECT query".to_owned(),
+            ));
+        }
+    }
+    Ok(Statement::InsertSelect {
+        table,
+        columns,
+        query: Box::new(query),
+        returning,
+    })
+}
+
+/// Byte index of the first top-level whole-word occurrence of `keyword`
+/// (outside quotes and parentheses), or `None`.
+fn find_top_level_keyword(raw: &str, keyword: &str) -> Option<usize> {
+    let upper = raw.to_ascii_uppercase();
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => depth += 1,
+            b')' if !in_single && !in_double => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !in_single
+            && !in_double
+            && depth == 0
+            && at_word_start
+            && upper[i..].starts_with(keyword)
+            && bytes
+                .get(i + keyword.len())
+                .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Sprint 18.B: Drizzle emits an explicit `DEFAULT` keyword for omitted
@@ -1776,6 +1857,11 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "SELECT * FROM ")
         .ok_or_else(|| OpenDbError::Sql("invalid SELECT".to_owned()))?
         .trim();
+    // ODB-SQL-23: `FROM generate_series(...)` is a set-returning source,
+    // not a table name.
+    if is_generate_series_from(rest) {
+        return parse_select_from_series("*", rest);
+    }
     // Sprint 10.5: detect JOIN clauses and route to a separate parser.
     let upper_rest_for_join = rest.to_ascii_uppercase();
     if upper_rest_for_join.contains(" INNER JOIN ")
@@ -1836,6 +1922,178 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
         group_by,
         having,
     })
+}
+
+/// ODB-SQL-23: whether a FROM tail starts with a `generate_series(...)`
+/// call (whitespace allowed before the open paren).
+fn is_generate_series_from(after_from: &str) -> bool {
+    let trimmed = after_from.trim_start();
+    let upper = trimmed.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix("GENERATE_SERIES") else {
+        return false;
+    };
+    rest.trim_start().starts_with('(')
+}
+
+/// ODB-SQL-23: parse `SELECT <projection> FROM generate_series(...)
+/// [[AS] alias [(column)]] [WHERE ...] [ORDER BY ...] [LIMIT ...]
+/// [OFFSET ...]`. `projection` is `*` or the raw select-list text;
+/// items may reference the series column (by output name or table alias)
+/// and literals, PostgreSQL-style.
+fn parse_select_from_series(projection_text: &str, after_from: &str) -> OpenDbResult<Statement> {
+    // Trailing clauses first, same order as the table SELECT parsers.
+    let (rest, offset) = take_trailing_keyword_value(after_from, " OFFSET ")?;
+    let (rest, limit) = take_trailing_keyword_value(&rest, " LIMIT ")?;
+    let (rest, order_by_text) = take_trailing_keyword(&rest, " ORDER BY ");
+    let (rest, having_text) = take_trailing_keyword(&rest, " HAVING ");
+    let (rest, group_by_text) = take_trailing_keyword(&rest, " GROUP BY ");
+    if group_by_text.is_some() {
+        return Err(OpenDbError::Sql(
+            "GROUP BY over generate_series is not supported".to_owned(),
+        ));
+    }
+    if having_text.is_some() {
+        return Err(OpenDbError::Sql(
+            "HAVING over generate_series is not supported".to_owned(),
+        ));
+    }
+    let (head, where_text) = match find_keyword_outside_quotes(&rest, " WHERE ") {
+        Some(pos) => (
+            rest[..pos].trim_end().to_owned(),
+            Some(rest[pos + " WHERE ".len()..].trim().to_owned()),
+        ),
+        None => (rest, None),
+    };
+    let head = head.trim();
+    let open = head
+        .find('(')
+        .ok_or_else(|| OpenDbError::Sql("generate_series requires arguments".to_owned()))?;
+    let close = matching_paren_close(head, open)
+        .ok_or_else(|| OpenDbError::Sql("unterminated generate_series call".to_owned()))?;
+    let args_text = &head[open + 1..close];
+    let tail = head[close + 1..].trim();
+    let arg_tokens: Vec<&str> = if args_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_top_level_commas(args_text)?
+    };
+    if !(2..=3).contains(&arg_tokens.len()) {
+        return Err(OpenDbError::Sql(format!(
+            "generate_series expects 2 or 3 arguments, got {}",
+            arg_tokens.len()
+        )));
+    }
+    let mut ints: Vec<i64> = Vec::with_capacity(arg_tokens.len());
+    for token in &arg_tokens {
+        match parse_value(token)? {
+            Value::Int64(value) => ints.push(value),
+            _ => {
+                return Err(OpenDbError::InvalidInput(
+                    "generate_series requires integer arguments".to_owned(),
+                ));
+            }
+        }
+    }
+    let (qualifier, column) = parse_series_alias(tail)?;
+    let source = SeriesSource {
+        start: ints[0],
+        stop: ints[1],
+        step: if ints.len() == 3 { ints[2] } else { 1 },
+        qualifier,
+        column: column.clone(),
+    };
+    let items = if projection_text.trim() == "*" {
+        vec![SelectExprItem {
+            expr: SelectExpr::Column(column),
+            alias: None,
+        }]
+    } else {
+        let mut items = Vec::new();
+        for token in split_top_level_commas(projection_text)? {
+            if token_is_aggregate(token) {
+                return Err(OpenDbError::Sql(format!(
+                    "unsupported SELECT item over generate_series: {}",
+                    token.trim()
+                )));
+            }
+            items.push(parse_select_expr_item_mode(token, true)?);
+        }
+        if items.is_empty() {
+            return Err(OpenDbError::Sql(
+                "SELECT requires at least one expression".to_owned(),
+            ));
+        }
+        items
+    };
+    let predicate = match where_text.as_deref() {
+        Some(text) => parse_predicate_conjunction(text)?,
+        None => Vec::new(),
+    };
+    let order_by = match order_by_text.as_deref() {
+        Some(text) => Some(parse_order_by(text)?),
+        None => None,
+    };
+    Ok(Statement::SelectSeries {
+        source,
+        items,
+        predicate,
+        order_by,
+        limit,
+        offset,
+    })
+}
+
+/// ODB-SQL-23: parse the optional `[[AS] alias [(column)]]` tail after a
+/// `generate_series(...)` call. Returns `(qualifier, column)` where
+/// `column` defaults to `generate_series`.
+fn parse_series_alias(tail: &str) -> OpenDbResult<(Option<String>, String)> {
+    let mut rest = tail.trim();
+    if rest.is_empty() {
+        return Ok((None, "generate_series".to_owned()));
+    }
+    let upper = rest.to_ascii_uppercase();
+    if upper.starts_with("AS")
+        && upper
+            .as_bytes()
+            .get(2)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        rest = rest[2..].trim_start();
+    }
+    let token_end = rest
+        .find(|c: char| c == '(' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let alias_token = rest[..token_end].trim();
+    if alias_token.is_empty() {
+        return Err(OpenDbError::Sql(
+            "generate_series alias is required after AS".to_owned(),
+        ));
+    }
+    let qualifier = unquote_identifier(alias_token);
+    let remainder = rest[token_end..].trim();
+    if remainder.is_empty() {
+        return Ok((Some(qualifier), "generate_series".to_owned()));
+    }
+    if !remainder.starts_with('(') {
+        return Err(OpenDbError::Sql(format!(
+            "trailing input after generate_series alias: {remainder}"
+        )));
+    }
+    let close = matching_paren_close(remainder, 0)
+        .ok_or_else(|| OpenDbError::Sql("unterminated generate_series column alias".to_owned()))?;
+    if close != remainder.len() - 1 {
+        return Err(OpenDbError::Sql(format!(
+            "trailing input after generate_series alias: {remainder}"
+        )));
+    }
+    let inner = &remainder[1..close];
+    let columns = split_top_level_commas(inner)?;
+    if columns.len() != 1 || columns[0].split_whitespace().count() != 1 {
+        return Err(OpenDbError::Sql(
+            "generate_series alias must name exactly one column".to_owned(),
+        ));
+    }
+    Ok((Some(qualifier), unquote_identifier(columns[0].trim())))
 }
 
 /// Sprint 15.C: parse a HAVING clause as a conjunction of agg-or-column
@@ -1961,6 +2219,11 @@ fn parse_select_with_projection(sql: &str) -> OpenDbResult<Statement> {
     if let Some(from_pos) = from_pos {
         let columns_text = rest[..from_pos].trim();
         let after_from = rest[from_pos + " FROM ".len()..].trim();
+        // ODB-SQL-23: a generate_series source takes expression items
+        // (literals and column references), not the bare-column path.
+        if is_generate_series_from(after_from) {
+            return parse_select_from_series(columns_text, after_from);
+        }
         let tokens = split_top_level_commas(columns_text)?;
         // Sprint 15: if any token references an aggregate function, parse the
         // whole projection as an aggregated query. Otherwise fall through to
@@ -2143,6 +2406,10 @@ fn parse_aggregate_or_column(raw: &str) -> OpenDbResult<AggregateOrColumn> {
 }
 
 fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
+    parse_select_expr_item_mode(raw, false)
+}
+
+fn parse_select_expr_item_mode(raw: &str, allow_columns: bool) -> OpenDbResult<SelectExprItem> {
     let trimmed = raw.trim();
     // Optional `<expr> AS <alias>` or `<expr> <alias>` (Sprint 12.1 only
     // supports the AS form for clarity).
@@ -2157,7 +2424,7 @@ fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
     } else {
         (trimmed, None)
     };
-    let expr = parse_select_expr(expr_text)?;
+    let expr = parse_select_expr_depth(expr_text, 0, allow_columns)?;
     Ok(SelectExprItem { expr, alias })
 }
 
@@ -3813,6 +4080,155 @@ mod tests {
                     Value::Text("a=b".to_owned()),
                 )),
             )
+        );
+    }
+
+    #[test]
+    fn parses_insert_select_without_column_list() {
+        let stmt = parse("INSERT INTO accounts SELECT * FROM staging WHERE id > 1")
+            .expect("insert select");
+        let Statement::InsertSelect {
+            table,
+            columns,
+            query,
+            returning,
+        } = stmt
+        else {
+            panic!("expected InsertSelect");
+        };
+        assert_eq!(table, "accounts");
+        assert_eq!(columns, None);
+        assert_eq!(returning, None);
+        assert!(matches!(&*query, Statement::SelectAll { .. }));
+    }
+
+    #[test]
+    fn parses_insert_select_with_columns_and_returning() {
+        let stmt = parse(
+            "INSERT INTO accounts (id, name) SELECT id, name FROM staging ORDER BY id LIMIT 3 RETURNING id",
+        )
+        .expect("insert select");
+        let Statement::InsertSelect {
+            table,
+            columns,
+            query,
+            returning,
+        } = stmt
+        else {
+            panic!("expected InsertSelect");
+        };
+        assert_eq!(table, "accounts");
+        assert_eq!(columns, Some(vec!["id".to_owned(), "name".to_owned()]));
+        assert_eq!(
+            returning,
+            Some(ReturningClause::Columns(vec!["id".to_owned()]))
+        );
+        assert!(matches!(&*query, Statement::SelectAll { .. }));
+    }
+
+    #[test]
+    fn insert_values_with_select_word_in_literal_stays_values() {
+        let stmt = parse("INSERT INTO t VALUES (1, 'a SELECT b')").expect("insert values");
+        assert!(matches!(stmt, Statement::Insert { .. }));
+    }
+
+    #[test]
+    fn parses_select_star_from_generate_series_with_column_alias() {
+        let stmt = parse("SELECT * FROM generate_series(1, 10) AS g(n)").expect("series select");
+        let Statement::SelectSeries { source, items, .. } = stmt else {
+            panic!("expected SelectSeries");
+        };
+        assert_eq!(source.start, 1);
+        assert_eq!(source.stop, 10);
+        assert_eq!(source.step, 1);
+        assert_eq!(source.qualifier.as_deref(), Some("g"));
+        assert_eq!(source.column, "n");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].expr, SelectExpr::Column("n".to_owned()));
+    }
+
+    #[test]
+    fn parses_generate_series_bare_alias_negative_step() {
+        let stmt = parse("SELECT g FROM generate_series(5, 1, -2) g").expect("series select");
+        let Statement::SelectSeries { source, items, .. } = stmt else {
+            panic!("expected SelectSeries");
+        };
+        assert_eq!(source.step, -2);
+        assert_eq!(source.qualifier.as_deref(), Some("g"));
+        assert_eq!(source.column, "generate_series");
+        assert_eq!(items[0].expr, SelectExpr::Column("g".to_owned()));
+    }
+
+    #[test]
+    fn parses_generate_series_expression_projection() {
+        let stmt =
+            parse("SELECT 'fixture-' || g FROM generate_series(1, 32) g").expect("series select");
+        let Statement::SelectSeries { items, .. } = stmt else {
+            panic!("expected SelectSeries");
+        };
+        assert!(matches!(items[0].expr, SelectExpr::Concat(_)));
+    }
+
+    #[test]
+    fn parses_generate_series_where_order_limit() {
+        let stmt = parse(
+            "SELECT * FROM generate_series(1, 100) AS g(n) WHERE n > 3 ORDER BY n DESC LIMIT 5 OFFSET 2",
+        )
+        .expect("series select");
+        let Statement::SelectSeries {
+            predicate,
+            order_by,
+            limit,
+            offset,
+            ..
+        } = stmt
+        else {
+            panic!("expected SelectSeries");
+        };
+        assert_eq!(predicate.len(), 1);
+        assert_eq!(order_by.expect("order by").column, "n");
+        assert_eq!(limit, Some(5));
+        assert_eq!(offset, Some(2));
+    }
+
+    #[test]
+    fn rejects_generate_series_bad_argument_counts() {
+        for sql in [
+            "SELECT * FROM generate_series(1)",
+            "SELECT * FROM generate_series(1, 2, 3, 4)",
+            "SELECT * FROM generate_series()",
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(result, Err(OpenDbError::Sql(ref message)) if message.contains("expects 2 or 3 arguments")),
+                "{sql} should be rejected, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_generate_series_non_integer_arguments() {
+        for sql in [
+            "SELECT * FROM generate_series(1.5, 10)",
+            "SELECT * FROM generate_series('a', 'z')",
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.contains("integer")),
+                "{sql} should be rejected, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_generate_series_two_column_aliases_and_aggregates() {
+        let two_cols = parse("SELECT * FROM generate_series(1, 3) AS g(a, b)");
+        assert!(
+            matches!(two_cols, Err(OpenDbError::Sql(ref message)) if message.contains("exactly one column"))
+        );
+        let aggregate = parse("SELECT sum(g) FROM generate_series(1, 3) g");
+        assert!(
+            matches!(aggregate, Err(OpenDbError::Sql(ref message)) if message.contains("generate_series"))
         );
     }
 }
