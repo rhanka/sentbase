@@ -3104,10 +3104,10 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 }
 
 /// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 24] = [
+const PREFIXED_SQLSTATES: [&str; 26] = [
     "54001", "54000", "22P02", "22P04", "22003", "22007", "22008", "22021", "23502", "23503",
-    "23505", "25P02", "42701", "42703", "42704", "42883", "42P01", "42P07", "40001", "40P01",
-    "55000", "57014", "0A000", "08P01",
+    "23505", "25P02", "42701", "42703", "42704", "42601", "42804", "42883", "42P01", "42P07",
+    "40001", "40P01", "55000", "57014", "0A000", "08P01",
 ];
 
 /// An error decoded into its wire fields.
@@ -3440,6 +3440,35 @@ mod tests {
         }
     }
 
+    /// Sends one simple query and returns its CommandComplete tag.
+    async fn query_command_tag(
+        stream: &mut TcpStream,
+        sql: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let mut frame = vec![b'Q'];
+        frame.extend_from_slice(&(payload.len() as i32 + 4).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
+
+        let mut tag = None;
+        loop {
+            let Some((kind, payload)) = read_tagged_frame(stream).await? else {
+                bail!("connection closed while reading {sql}");
+            };
+            match kind {
+                b'C' => {
+                    let mut cursor = 0usize;
+                    tag = read_cstring_from(&payload, &mut cursor)
+                        .ok()
+                        .map(ToOwned::to_owned);
+                }
+                b'Z' => return Ok(tag),
+                _ => {}
+            }
+        }
+    }
     /// Writes one copy sub-protocol frame: `d` CopyData, `c` CopyDone, `f`
     /// CopyFail.
     async fn write_copy_frame(
@@ -3468,7 +3497,8 @@ mod tests {
         write_copy_frame(stream, b'f', &payload).await
     }
 
-    /// Extracts SQLSTATE from ErrorResponse fields (one type byte and a C string).
+    /// Extracts the SQLSTATE from an ErrorResponse. The payload is a sequence
+    /// of `code\0value\0` pairs terminated by an empty field.
     fn error_message_code(payload: &[u8]) -> String {
         let mut cursor = 0usize;
         while let Some(&field) = payload.get(cursor) {
@@ -3730,6 +3760,28 @@ mod tests {
         assert_eq!(code, "22P02");
         assert_eq!(message, "invalid input syntax for type json");
         assert_eq!(hint, None);
+
+        let (code, message, hint) = error_code_message_hint(&OpenDbError::InvalidInput(
+            "23505: row already exists: nums/1".to_string(),
+        ));
+        assert_eq!(code, "23505");
+        assert_eq!(message, "row already exists: nums/1");
+        assert_eq!(hint, None);
+
+        let (code, message, _) = error_code_message_hint(&OpenDbError::Sql(
+            "54000: statement too complex: materialized source exceeds maximum of 3 rows"
+                .to_string(),
+        ));
+        assert_eq!(code, "54000");
+        assert_eq!(
+            message,
+            "statement too complex: materialized source exceeds maximum of 3 rows"
+        );
+
+        let (code, _, _) = error_code_message_hint(&OpenDbError::InvalidInput(
+            "42804: value for column name on table nums does not match Text".to_string(),
+        ));
+        assert_eq!(code, "42804");
     }
 
     #[test]
@@ -3850,6 +3902,84 @@ mod tests {
             query(&mut observer, "BEGIN").await.expect("observer begin"),
             (0, None),
             "a fresh connection opens its own transaction"
+        );
+    }
+
+    /// ODB-SQL-23: INSERT ... SELECT over generate_series end to end —
+    /// command tag, duplicate-key SQLSTATE, width-mismatch SQLSTATE, and
+    /// atomicity (the failed batch writes nothing).
+    #[tokio::test]
+    async fn insert_select_from_generate_series_end_to_end() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut client, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut client,
+                "CREATE TABLE nums (id INT PRIMARY KEY, label TEXT)"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+        assert_eq!(
+            query_command_tag(
+                &mut client,
+                "INSERT INTO nums (id, label) SELECT n, 'v' FROM generate_series(1, 3) AS g(n)",
+            )
+            .await
+            .expect("insert select"),
+            Some("INSERT 0 3".to_owned())
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM nums ORDER BY id")
+                .await
+                .expect("select back"),
+            (3, None)
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM generate_series(1, 4) AS g(n)")
+                .await
+                .expect("series select"),
+            (4, None)
+        );
+        assert_eq!(
+            query(
+                &mut client,
+                "INSERT INTO nums (id, label) SELECT n, 'v' FROM generate_series(1, 3) AS g(n)",
+            )
+            .await
+            .expect("duplicate insert select"),
+            (0, Some("23505".to_owned()))
+        );
+        assert_eq!(
+            query(&mut client, "SELECT * FROM nums")
+                .await
+                .expect("select after failed batch"),
+            (3, None),
+            "the failed batch must not change the table"
+        );
+        assert_eq!(
+            query(&mut client, "INSERT INTO nums SELECT 1")
+                .await
+                .expect("width mismatch"),
+            (0, Some("42601".to_owned()))
         );
     }
 
