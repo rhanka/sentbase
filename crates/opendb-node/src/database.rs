@@ -566,6 +566,14 @@ impl Database {
             // Keep the original projection in the session across the await.
             self.swap_opener(&mut staged);
             let result = result.and_then(|result| {
+                // COPY reserves the keys its rows write, exactly like INSERT: a
+                // concurrent uncommitted writer of one of those keys waits for
+                // this statement, or for the transaction that buffered it,
+                // instead of overtaking it. A conflict reservations do not
+                // cover - a parent row a concurrent DELETE removed - is still
+                // caught by the commit path, which replays the durable stream
+                // and re-validates every COPY row against it
+                // (`append_guarded_sequenced` -> `validate_copy_commits`).
                 let mut keys = staged.engine.write_keys_since(&self.engine, &records);
                 keys.sort_unstable();
                 keys.dedup();
@@ -3719,48 +3727,188 @@ mod session_txn {
         assert_eq!(rows_of(result), vec![vec![Value::Int64(1)]]);
     }
 
-    /// Review round 3 P1: two COPY operations into the same key both pass
-    /// their local checks; the loser reports 23505 with its COPY line.
+    /// Review round 3 P1, adapted to the merge review: a COPY holds the keys
+    /// its rows write exactly like INSERT, so the concurrent COPY waits for the
+    /// transaction instead of overtaking it. Once the transaction commits, the
+    /// waiting COPY re-checks against the durable stream and reports the same
+    /// conflict with its own line.
     #[tokio::test]
-    async fn concurrent_copy_loser_reports_a_unique_violation_with_copy_context() {
+    async fn concurrent_copy_waits_for_the_key_holder_and_reports_its_own_line() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
         let shared = open_shared(&root_range).await;
-        let mut winner = open_session(&shared).await;
-        let mut loser = open_session(&shared).await;
-        winner
+        let mut holder = open_session(&shared).await;
+        let mut waiter = open_session(&shared).await;
+        holder
             .execute(statement(
                 "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
             ))
             .await
             .expect("create");
 
-        loser.execute(statement("BEGIN")).await.expect("begin");
+        holder.execute(statement("BEGIN")).await.expect("begin");
         copy_in(
-            &mut loser,
+            &mut holder,
             "COPY accounts FROM STDIN",
-            "7\tLoser\n8\tOther\n",
+            "7\tHolder\n8\tOther\n",
         )
         .await
-        .expect("loser copy buffered");
-        copy_in(&mut winner, "COPY accounts FROM STDIN", "8\tWinner\n")
-            .await
-            .expect("winner autocommit");
-
-        let error = loser.execute(statement("COMMIT")).await.expect_err("loser");
-        let text = error.to_string();
-        assert!(text.contains("23505"), "{text}");
-        assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
+        .expect("holder copy buffered");
+        let mut blocked = Box::pin(copy_in(
+            &mut waiter,
+            "COPY accounts FROM STDIN",
+            "8\tWaiter\n",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the COPY overtook the uncommitted key holder: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            holder.execute(statement("COMMIT")).await.expect("commit");
+            let error = blocked
+                .as_mut()
+                .await
+                .expect_err("the committed key now exists");
+            let text = error.to_string();
+            assert!(text.contains("23505"), "{text}");
+            assert!(text.contains("CONTEXT:  COPY accounts, line 1"), "{text}");
+        })
+        .await
+        .expect("the waiting COPY must resume after the COMMIT");
 
         let mut observer = open_session(&shared).await;
         let rows = rows_of(
             observer
-                .execute(statement("SELECT * FROM accounts"))
+                .execute(statement("SELECT * FROM accounts ORDER BY id"))
                 .await
                 .expect("read"),
         );
-        assert_eq!(rows.len(), 1, "only the winner landed: {rows:?}");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(7), Value::Text("Holder".to_owned())],
+                vec![Value::Int64(8), Value::Text("Other".to_owned())],
+            ],
+            "only the holder's rows landed"
+        );
     }
+
+    /// Merge review P1: COPY reserves the keys it writes like INSERT, so an
+    /// uncommitted INSERT holding a key blocks a concurrent COPY of that key
+    /// instead of being overtaken.
+    #[tokio::test]
+    async fn copy_waits_for_an_uncommitted_insert_holding_the_key() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut holder = open_session(&shared).await;
+        let mut copier = open_session(&shared).await;
+        holder
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create");
+
+        holder.execute(statement("BEGIN")).await.expect("begin");
+        holder
+            .execute(statement("INSERT INTO accounts VALUES (1, 'Holder')"))
+            .await
+            .expect("insert buffered");
+        let mut blocked = Box::pin(copy_in(
+            &mut copier,
+            "COPY accounts FROM STDIN",
+            "1\tCopier\n2\tFresh\n",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the COPY overtook an uncommitted INSERT: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            holder.execute(Statement::Rollback).await.expect("rollback");
+            assert_eq!(
+                blocked.as_mut().await.expect("the key is free again"),
+                command("COPY 2")
+            );
+        })
+        .await
+        .expect("the waiting COPY must resume after the ROLLBACK");
+
+        let mut observer = open_session(&shared).await;
+        let rows = rows_of(
+            observer
+                .execute(statement("SELECT * FROM accounts ORDER BY id"))
+                .await
+                .expect("read"),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1), Value::Text("Copier".to_owned())],
+                vec![Value::Int64(2), Value::Text("Fresh".to_owned())],
+            ]
+        );
+    }
+
+    /// Merge review P1, other direction: an INSERT waits for the key a COPY
+    /// buffered in an open transaction holds, exactly as it waits for an
+    /// INSERT-carrying sibling.
+    #[tokio::test]
+    async fn insert_waits_for_a_copy_holding_the_same_key() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut copier = open_session(&shared).await;
+        let mut inserter = open_session(&shared).await;
+        copier
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create");
+
+        copier.execute(statement("BEGIN")).await.expect("begin");
+        copy_in(&mut copier, "COPY accounts FROM STDIN", "1\tCopier\n")
+            .await
+            .expect("copy buffered");
+        let mut blocked =
+            Box::pin(inserter.execute(statement("INSERT INTO accounts VALUES (1, 'Inserter')")));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the INSERT overtook the COPY holding the key: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            copier.execute(Statement::Rollback).await.expect("rollback");
+            assert_eq!(
+                blocked.as_mut().await.expect("the key is free again"),
+                command("INSERT 0 1")
+            );
+        })
+        .await
+        .expect("the waiting INSERT must resume after the ROLLBACK");
+    }
+
     /// Merge review P1: a deadlock abort rolls the transaction back and leaves
     /// the session refused with no buffer, so COPY FROM STDIN must refuse the
     /// statement itself before any `CopyInResponse`.

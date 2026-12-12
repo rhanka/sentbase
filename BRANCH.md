@@ -129,9 +129,9 @@ Every P1 has a regression test.
 ## Merge review (ChatGPT) — `.h2a/REVIEW-sql22-chatgpt-merge.md`, verdict CHANGES
 The merge of `origin/main` into this branch was reviewed: COPY must follow exactly the same rules as
 INSERT on current main. Every item below has a regression test that fails before its fix.
-- [ ] **P1 — Key reservations**: COPY takes the reservations INSERT takes. Removing the exemption makes a concurrent uncommitted writer of a key block a COPY exactly as it blocks another INSERT.
+- [x] **P1 — Key reservations**: COPY takes the reservations INSERT takes. Removing the exemption makes a concurrent uncommitted writer of a key block a COPY exactly as it blocks another INSERT (`copy_waits_for_an_uncommitted_insert_holding_the_key`, `insert_waits_for_a_copy_holding_the_same_key`).
 - [x] **P1 — Composite UNIQUE**: a candidate carrying any NULL never conflicts, through main's `has_unique_conflict` (`copy_lets_a_composite_unique_candidate_holding_a_null_repeat`).
 - [x] **P1 — Foreign keys**: the check includes the current row and main's semantic equality, so a composite self-reference INSERT accepts is accepted by COPY (`copy_accepts_the_composite_self_reference_insert_accepts`).
 - [x] **P1 — Aborted session**: after a deadlock abort with no transaction buffer, COPY FROM STDIN returns `25P02` instead of `CopyInResponse` (`copy_from_stdin_refuses_the_session_aborted_by_a_deadlock`).
-- [ ] **P2 — Concurrency coverage**: the concurrent COPY test no longer assumes the bypass, and COPY/INSERT concurrency tests cover both directions.
+- [x] **P2 — Concurrency coverage**: the concurrent COPY test no longer assumes the bypass (`concurrent_copy_waits_for_the_key_holder_and_reports_its_own_line`), and COPY/INSERT concurrency is covered in both directions.
 - [ ] Merge commit of `origin/main` (never rebase) and gates `make lint`, `make test`, `make check-no-python`, `make scope-check`.
