@@ -270,6 +270,7 @@ impl SqlEngine {
                 &options,
                 &data,
                 binding.as_ref(),
+                &mut reserve,
             ),
             Statement::SelectAll {
                 table,
@@ -836,6 +837,7 @@ impl SqlEngine {
         options: &crate::ast::CopyOptions,
         data: &str,
         binding: Option<&crate::ast::CopyBinding>,
+        reserve: &mut impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<PreparedQuery> {
         let (table_state, target_columns) = self.copy_layout(table, columns)?;
         let (max_rows, max_decoded_bytes) = match binding {
@@ -951,6 +953,17 @@ impl SqlEngine {
                 materialize_insert_values(table, &schema, &named_columns, values, now_microseconds)
                     .map_err(|error| append_copy_context(error, &row_context))?;
             let row_key = copy_row_key(table, table_state, &column_values, &row_context)?;
+            // Same point as INSERT: the keys this row writes are reserved
+            // before any conflict is read. A concurrent uncommitted writer of
+            // one of those keys therefore makes the COPY wait and re-prepare
+            // against the durable stream, instead of this row reporting a
+            // conflict from a projection the writer has already replaced.
+            reserve(table_state.write_keys(table, |name| {
+                column_values
+                    .iter()
+                    .find(|column| column.column == name)
+                    .map(|column| &column.value)
+            }))?;
             if table_state.rows.contains_key(&row_key) || !seen_keys.insert(row_key.clone()) {
                 return Err(duplicate_key_error(
                     table,
