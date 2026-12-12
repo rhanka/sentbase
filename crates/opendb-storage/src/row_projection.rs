@@ -4,7 +4,6 @@ use crate::commit_stream::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
 struct FkDependent {
     table: String,
     key: String,
@@ -12,6 +11,7 @@ struct FkDependent {
     update_values: Vec<Value>,
     constraint_name: String,
     action: ReferentialAction,
+    reservation: Option<ProjectionReservation>,
 }
 use crate::jsonb::{Jsonb, canonical_json_number};
 use opendb_common::{OpenDbError, OpenDbResult};
@@ -19,7 +19,13 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 
-type RowUpdate = ((String, String), Vec<ColumnValue>);
+type RowUpdate = ((String, String), PendingFkUpdate);
+
+#[derive(Default)]
+struct PendingFkUpdate {
+    assignments: Vec<ColumnValue>,
+    reservations: ProjectionReservations,
+}
 pub type ReserveUpdateKeys<'a> = dyn FnMut(Vec<WriteKey>) -> OpenDbResult<()> + 'a;
 pub type ProjectionReservation = Box<dyn std::fmt::Debug + Send + Sync>;
 pub type ReserveProjection<'a> =
@@ -46,6 +52,10 @@ pub enum ProjectionAllocation<'a> {
     Table(&'a Table),
     Row(&'a BTreeMap<String, Value>),
     Values(&'a [ColumnValue]),
+    ForeignKeyDependent {
+        metadata_bytes: usize,
+        values: &'a mut dyn Iterator<Item = &'a Value>,
+    },
 }
 
 #[derive(Default)]
@@ -615,11 +625,11 @@ impl RowProjection {
         mut cascade: CascadingUpdate<'_, '_, '_>,
     ) -> OpenDbResult<()> {
         self.stage_row_update(table, key, assignments, semantic_keys, equal, &mut cascade)?;
-        while let Some(((table, key), assignments)) = cascade.pending.pop_front() {
+        while let Some(((table, key), update)) = cascade.pending.pop_front() {
             self.stage_row_update(
                 &table,
                 &key,
-                &assignments,
+                &update.assignments,
                 semantic_keys,
                 equal,
                 &mut cascade,
@@ -731,11 +741,18 @@ impl RowProjection {
         };
         self.enforce_unique_constraints(table_ref, key, &updated_row, equal)?;
         let dependents = if next_key != key || cascading {
-            self.collect_fk_dependents(table, key, &table_ref.rows[key], Some(&updated_row), equal)?
+            self.collect_fk_dependents(
+                table,
+                key,
+                &table_ref.rows[key],
+                Some((&updated_row, &next_key)),
+                equal,
+                &mut cascade.budget,
+            )?
         } else {
             Vec::new()
         };
-        let mut updates = BTreeMap::<_, Vec<ColumnValue>>::new();
+        let mut updates = BTreeMap::<_, PendingFkUpdate>::new();
         for dependent in dependents {
             if !semantic_keys
                 || matches!(
@@ -748,33 +765,15 @@ impl RowProjection {
                     dependent.constraint_name, dependent.table
                 )));
             }
-            let child = &self.tables[&dependent.table];
-            let child_key = if dependent.table == table && dependent.key == key {
-                next_key.clone()
-            } else {
-                dependent.key
-            };
-            for (column, new_value) in dependent.columns.into_iter().zip(dependent.update_values) {
-                let value = match dependent.action {
-                    ReferentialAction::Cascade => new_value,
-                    ReferentialAction::SetDefault => child
-                        .columns
-                        .iter()
-                        .find(|definition| definition.name == column)
-                        .and_then(|definition| match &definition.default {
-                            Some(crate::commit_stream::DefaultExpr::Const(value)) => {
-                                Some(value.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(Value::Null),
-                    _ => Value::Null,
-                };
-                updates
-                    .entry((dependent.table.clone(), child_key.clone()))
-                    .or_default()
-                    .push(ColumnValue { column, value });
-            }
+            let update = updates.entry((dependent.table, dependent.key)).or_default();
+            update.reservations.0.extend(dependent.reservation);
+            update.assignments.extend(
+                dependent
+                    .columns
+                    .into_iter()
+                    .zip(dependent.update_values)
+                    .map(|(column, value)| ColumnValue { column, value }),
+            );
         }
         // The outer apply stages the entire record. Validate the final FK
         // state after cascading, so self-references can follow the new key.
@@ -813,7 +812,7 @@ impl RowProjection {
                 .rows
                 .get(key)
                 .ok_or_else(|| OpenDbError::NotFound(format!("row not found: {table}/{key}")))?;
-            self.collect_fk_dependents(table, key, target_row, None, equal)?
+            self.collect_fk_dependents(table, key, target_row, None, equal, budget)?
         };
         // Walk every other table looking for FKs that point at this table.
         // Sprint 9 restricts cascades to one hop and references that map onto
@@ -849,10 +848,12 @@ impl RowProjection {
         parent_table: &str,
         parent_key: &str,
         parent_row: &BTreeMap<String, Value>,
-        updated_row: Option<&BTreeMap<String, Value>>,
+        update: Option<(&BTreeMap<String, Value>, &str)>,
         equal: KeyEquality,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
     ) -> OpenDbResult<Vec<FkDependent>> {
         let mut dependents = Vec::new();
+        let updated_row = update.map(|(row, _)| row);
         for (child_table_name, child_table) in self.tables.iter() {
             for constraint in &child_table.constraints {
                 let ConstraintKind::ForeignKey {
@@ -883,41 +884,92 @@ impl RowProjection {
                         constraint.name
                     )));
                 }
-                let parent_values: Vec<&Value> = references_columns
-                    .iter()
-                    .map(|column| parent_row.get(column).unwrap_or(&Value::Null))
-                    .collect();
+                let action = if update.is_some() {
+                    *on_update
+                } else {
+                    *on_delete
+                };
                 for (child_key, child_row) in &child_table.rows {
-                    let child_row = if child_table_name == parent_table && child_key == parent_key {
-                        let Some(updated_row) = updated_row else {
-                            continue;
+                    let (child_key, child_row) =
+                        if child_table_name == parent_table && child_key == parent_key {
+                            let Some((updated_row, next_key)) = update else {
+                                continue;
+                            };
+                            (next_key, updated_row)
+                        } else {
+                            (child_key.as_str(), child_row)
                         };
-                        updated_row
-                    } else {
-                        child_row
-                    };
-                    let matches = columns.iter().enumerate().all(|(i, column)| {
-                        let parent_value = parent_values[i];
-                        let child_value = child_row.get(column).unwrap_or(&Value::Null);
-                        !child_value.is_null() && equal(child_value, parent_value)
-                    });
+                    let matches =
+                        columns
+                            .iter()
+                            .zip(references_columns)
+                            .all(|(column, reference)| {
+                                let parent_value =
+                                    parent_row.get(reference).unwrap_or(&Value::Null);
+                                let child_value = child_row.get(column).unwrap_or(&Value::Null);
+                                !child_value.is_null() && equal(child_value, parent_value)
+                            });
                     if matches {
+                        let values = columns.iter().zip(references_columns).filter_map(
+                            |(column, reference)| {
+                                let row = updated_row?;
+                                Some(match action {
+                                    ReferentialAction::Cascade => {
+                                        row.get(reference).unwrap_or(&Value::Null)
+                                    }
+                                    ReferentialAction::SetDefault => child_table
+                                        .columns
+                                        .iter()
+                                        .find(|definition| definition.name == *column)
+                                        .and_then(|definition| match &definition.default {
+                                            Some(crate::commit_stream::DefaultExpr::Const(
+                                                value,
+                                            )) => Some(value),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(&Value::Null),
+                                    _ => &Value::Null,
+                                })
+                            },
+                        );
+                        let mut values_to_charge = values.clone();
+                        let reservation = if budget.is_some() {
+                            // Account for the dependent and pending queue entry while both
+                            // containers are live, including spare vector capacity.
+                            let metadata_bytes = columns
+                                .iter()
+                                .fold(
+                                    128 + 2 * std::mem::size_of::<FkDependent>()
+                                        + 2 * std::mem::size_of::<RowUpdate>(),
+                                    |bytes, column| {
+                                        bytes.saturating_add(column.len()).saturating_add(
+                                            std::mem::size_of::<String>()
+                                                + 2 * std::mem::size_of::<Value>()
+                                                + 2 * std::mem::size_of::<ColumnValue>(),
+                                        )
+                                    },
+                                )
+                                .saturating_add(child_table_name.len())
+                                .saturating_add(child_key.len())
+                                .saturating_add(constraint.name.len());
+                            charge(
+                                budget,
+                                ProjectionAllocation::ForeignKeyDependent {
+                                    metadata_bytes,
+                                    values: &mut values_to_charge,
+                                },
+                            )?
+                        } else {
+                            None
+                        };
                         dependents.push(FkDependent {
                             table: child_table_name.clone(),
-                            key: child_key.clone(),
+                            key: child_key.to_owned(),
                             columns: columns.clone(),
-                            update_values: updated_row.map_or_else(Vec::new, |row| {
-                                references_columns
-                                    .iter()
-                                    .map(|column| row.get(column).unwrap_or(&Value::Null).clone())
-                                    .collect()
-                            }),
+                            update_values: values.cloned().collect(),
                             constraint_name: constraint.name.clone(),
-                            action: if updated_row.is_some() {
-                                *on_update
-                            } else {
-                                *on_delete
-                            },
+                            action,
+                            reservation,
                         });
                     }
                 }
