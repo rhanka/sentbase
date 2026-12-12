@@ -15,6 +15,7 @@ and Sync-based error recovery.
 - **Allowed Paths (implementation scope)**:
   - `crates/opendb-node/src/pgwire.rs`
   - `BRANCH.md`
+  - `docs/notes/pgwire-residual-limits-r4.md` (round 4 residual limits)
   - `crates/opendb-sql/src/parser.rs` (BR26-EX1, see Feedback Loop)
   - `crates/opendb-sql/src/executor.rs`, `crates/opendb-node/src/database.rs` (BR26-EX2, see Feedback Loop)
 - **Forbidden Paths (must not change in this branch)**:
@@ -115,3 +116,13 @@ Each item is ticked once fixed with a regression test in `pgwire.rs` (module `te
 
 ### Gates
 - [x] `make lint`, `make test-node` (119 pass), `make test-sql`, `make check-no-python`, `make scope-check`. `make test`: 7 raft/root_range failures in `opendb-storage`, a crate this branch does not touch (unverified on main).
+
+## Review round 4 (ChatGPT) (`.h2a/REVIEW-sql26-chatgpt-r4.md`)
+Scope decision: no planner or streaming executor on this branch; residual limits in `docs/notes/pgwire-residual-limits-r4.md`.
+
+- [x] Stale catalog: Execute re-analyzes against the execution snapshot and rejects any change of column names, arity or types with 0A000 "cached plan must not change result type". Test: `execute_rejects_a_catalog_change_after_bind`.
+- [x] ParameterDescription never reports OID 0: declared OID, else the compared column's type, else 25; binary values of unspecified parameters use the reported type. Test: `parameter_description_never_reports_oid_zero`.
+- [x] Describe does not fail a valid statement on dummy-value evaluation: falls back to declared/inferred types (text otherwise). Test: `describe_does_not_fail_when_dummy_evaluation_fails`.
+- [ ] Residual (follow-up Track item "pgwire semantic Parse via a typed planner"): JOIN ON / WHERE / ORDER BY / GROUP BY analysis for joins.
+- [ ] Residual (follow-up Track item "streaming executor for bounded portal reads"): result quota bound before materialization.
+- [ ] Commit size and PostgreSQL differential testing: unchanged (no owner exception; source-gap).
