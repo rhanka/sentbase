@@ -83,3 +83,12 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] Bound source materialization during execution.
 - [x] Preserve RETURNING types and INSERT command tags for empty and nonempty results.
 - [x] Reproduce all eight P1 findings on `e183703` with regression tests.
+
+## Review round 2 (ChatGPT)
+
+- [x] Reproduce the three P1 and the P2 findings on `c648697` with regression tests that fail before the fixes.
+- [x] P1: keep an `unknown` literal untyped until assignment, so `INSERT ... SELECT '42'` resolves through the target column type (22P02 when its input function rejects the text).
+- [x] P1: round a typed DOUBLE PRECISION source ties-to-even while a bare decimal constant keeps `numeric` half-away-from-zero.
+- [x] P1: pass the reservation callback and reserve every primary and unique key before the record is validated, as INSERT VALUES does.
+- [x] P2: check the materialization and scan bounds before the candidate row is built or projected.
+- [x] No new source file: round 2 touches `crates/opendb-sql/src/executor.rs` and this file.
