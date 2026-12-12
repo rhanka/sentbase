@@ -52,8 +52,8 @@ ODB-RAFT-11).
   Rollback: remove the two targets; no other target changes.
 - BR08-EX3: guard the workspace release build and the musl build that supplies the shipped image.
   Reason: design §3.10 requires release builds to refuse fixture authentication and to exercise both startup flags on the release executable.
-  Impact: shipping builds set a compile-time marker, and a separate target tests the executable.
-  Rollback: remove the marker from both build targets and remove the executable test target.
+  Impact: shipping builds set a compile-time marker, a separate target tests the executable, and `make check` verifies that Cargo rejects the release fixture.
+  Rollback: remove the marker from both build targets, the executable test target, and the release fixture check prerequisite.
 - BR08-EX4: check the node's Cargo release profile before compiling the forwarding fixture.
   Reason: a release profile selected outside Make must also reject `test-forward-auth`.
   Impact: one dependency-free build script and one regression target under BR08-EX3.
@@ -115,3 +115,11 @@ ODB-RAFT-11).
 - [x] Verify incremental execution memory accounting and recovery decoding against the baseline and corrected code.
 - [x] Verify the release profile rejects the forwarding fixture.
 - [x] Pass the build dossier gates and record the results in `.h2a/FIX-CHATGPT-R2-REPORT.md`.
+
+## Review round 4 (ChatGPT)
+
+- [x] Run the release fixture rejection target from `make check` (BR08-EX3).
+- [x] Reserve grouped MIN/MAX values before cloning in projection and HAVING paths.
+- [x] Charge foreign-key cascade work as each dependent is collected.
+- [x] Reject legacy Raft WAL payloads above 256 KiB before reading them during retained-prefix verification.
+- [x] Reproduce all three P1 regressions on the baseline and pass the build dossier gates with the fixes.
