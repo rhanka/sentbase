@@ -16,6 +16,7 @@ use tokio::{
 pub struct HealthState {
     ready: Arc<AtomicBool>,
     recovery_status: Arc<RwLock<RecoveryStatus>>,
+    forward_test_mode: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -28,6 +29,11 @@ pub struct RecoveryStatus {
     pub archive_metadata_replayed: bool,
     pub latest_recovery_artifact: Option<String>,
     pub range_catalog: RangeCatalogStatus,
+    /// Design §3.10: test forwarding mode is reported in health. This is
+    /// a health-state field, not recovery state; it defaults to false
+    /// and is stamped per response from `HealthState`.
+    #[serde(default)]
+    pub forward_test_mode: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -43,7 +49,16 @@ impl HealthState {
         Self {
             ready: Arc::new(AtomicBool::new(ready)),
             recovery_status: Arc::new(RwLock::new(RecoveryStatus::default())),
+            forward_test_mode: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_forward_test_mode(&self, enabled: bool) {
+        self.forward_test_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn forward_test_mode(&self) -> bool {
+        self.forward_test_mode.load(Ordering::Acquire)
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -146,12 +161,14 @@ fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> Heal
                 #[serde(flatten)]
                 recovery: RecoveryStatus,
             }
+            let mut recovery = state.recovery_status();
+            recovery.forward_test_mode = state.forward_test_mode();
             HealthResponse {
                 status_code: 200,
                 reason: "OK",
                 body: serde_json::to_string(&Status {
                     wal_healthy,
-                    recovery: state.recovery_status(),
+                    recovery,
                 })
                 .expect("serialize recovery status")
                     + "\n",
@@ -223,6 +240,7 @@ mod tests {
             last_replayed_ts: Some(2),
             archive_metadata_replayed: true,
             latest_recovery_artifact: None,
+            forward_test_mode: false,
             range_catalog: RangeCatalogStatus {
                 active_range_count: 2,
                 last_split_tx_id: Some(2),
@@ -243,6 +261,7 @@ mod tests {
                 "lastReplayedTs": 2,
                 "archiveMetadataReplayed": true,
                 "latestRecoveryArtifact": null,
+                "forwardTestMode": false,
                 "rangeCatalog": {
                     "activeRangeCount": 2,
                     "lastSplitTxId": 2,
@@ -279,6 +298,7 @@ mod tests {
             last_replayed_ts: Some(0),
             archive_metadata_replayed: true,
             latest_recovery_artifact: None,
+            forward_test_mode: false,
             range_catalog: RangeCatalogStatus::default(),
         });
 
