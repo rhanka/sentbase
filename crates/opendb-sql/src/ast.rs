@@ -2,14 +2,6 @@ use opendb_storage::commit_stream::{
     AlterTableOp, ColumnDefinition, ColumnType, IndexDescriptor, Value,
 };
 
-// `column_types` is currently always emitted as `Vec::new()` by the engine;
-// pgwire derives the row-description OIDs from the first row instead. This
-// will become non-empty in a later sprint when the SQL layer carries column
-// types end to end.
-//
-// Keeping the field on `QueryResult::Rows` (not behind an `Option`) avoids
-// churn on every test that pattern-matches the variant.
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Predicate {
     /// Plain column name for the simple `col op lit` shape. Empty when
@@ -457,11 +449,9 @@ pub struct SeriesSource {
     pub start: i64,
     pub stop: i64,
     pub step: i64,
-    /// Table alias (`AS g`), when written. A bare reference to the alias
-    /// resolves to the single series column.
+    /// Table qualifier. Defaults to the function name when parsed without an alias.
     pub qualifier: Option<String>,
-    /// Output column name: the `(col)` column alias when written, else
-    /// `generate_series` (the PostgreSQL default).
+    /// Output name from the column alias, table alias, or function name, in that order.
     pub column: String,
 }
 
