@@ -324,8 +324,8 @@ push: check-push-attribution ## Git: push a scanned branch with an explicit refs
 	  $(GIT) push -u origin "refs/heads/$$b:refs/heads/$$b"
 
 .PHONY: clean-target
-clean-target: ## Disk: remove this worktree's Rust build output (target/)
-	rm -rf -- "$(WORKTREE)/target"
+clean-target: ## Disk: remove this worktree's build output (target/ and tmp/toolchain)
+	rm -rf -- "$(WORKTREE)/target" "$(WORKTREE)/tmp/toolchain"
 
 .PHONY: diff
 diff: ## Show uncommitted diff
