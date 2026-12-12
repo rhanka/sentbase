@@ -1279,22 +1279,26 @@ impl Session {
     /// column count `CopyInResponse` reports. The decoded budget is the raw
     /// byte limit: decoded charge (contents plus per-field overhead) is bound
     /// by the same `OPENDB_COPY_MAX_BYTES` value. An unknown table is refused
-    /// with 42P01 instead of failing mid-stream, and a failed transaction
-    /// refuses the COPY with 25P02 like any other statement.
+    /// with 42P01 instead of failing mid-stream, and a failed or aborted
+    /// session refuses the COPY with 25P02 like any other statement.
     pub async fn begin_copy(
         &mut self,
         statement: Statement,
         copy_limits: CopyLimits,
     ) -> OpenDbResult<(Statement, usize)> {
+        // The abort is a session-level state: a deadlock rolled the transaction
+        // back and left no buffer behind, so the check cannot ride on
+        // `in_transaction`. PostgreSQL refuses the statement before announcing
+        // `CopyInResponse`, so no copy data is accepted either.
+        if matches!(self.transaction_status(), b'E' | b'F') {
+            return Err(transaction_aborted_error());
+        }
         let in_transaction = self.transaction.is_some();
-        if in_transaction {
-            if self.transaction_status() == b'E' {
-                return Err(transaction_aborted_error());
-            }
-            if let Err(error) = self.open_transaction_view().await {
-                self.fail_transaction();
-                return Err(error);
-            }
+        if in_transaction
+            && let Err(error) = self.open_transaction_view().await
+        {
+            self.fail_transaction();
+            return Err(error);
         }
         match self
             .database
@@ -3775,5 +3779,67 @@ mod session_txn {
                 .expect("read"),
         );
         assert_eq!(rows.len(), 1, "only the winner landed: {rows:?}");
+    }
+    /// Merge review P1: a deadlock abort rolls the transaction back and leaves
+    /// the session refused with no buffer, so COPY FROM STDIN must refuse the
+    /// statement itself before any `CopyInResponse`.
+    #[tokio::test]
+    async fn copy_from_stdin_refuses_the_session_aborted_by_a_deadlock() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = open_shared(&RootRange::new(directory.path())).await;
+        let mut first = open_session(&shared).await;
+        let mut second = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE entries (id INT PRIMARY KEY)",
+            "BEGIN",
+            "INSERT INTO entries VALUES (1)",
+        ] {
+            first.execute(statement(sql)).await.unwrap();
+        }
+        for sql in ["BEGIN", "INSERT INTO entries VALUES (2)"] {
+            second.execute(statement(sql)).await.unwrap();
+        }
+
+        let mut blocked = Box::pin(first.execute(statement("INSERT INTO entries VALUES (2)")));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => panic!("INSERT completed before deadlock: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                second.execute(statement("INSERT INTO entries VALUES (1)")).await,
+                Err(OpenDbError::Sql(message)) if message.starts_with("40P01:")
+            ));
+            blocked.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(second.transaction_status(), b'F');
+        assert!(
+            second.transaction.is_none(),
+            "the deadlock rolled the transaction back"
+        );
+
+        let refused = second
+            .begin_copy(
+                statement("COPY entries FROM STDIN"),
+                crate::pgwire::CopyLimits::default(),
+            )
+            .await
+            .expect_err("an aborted session must refuse the COPY before CopyInResponse");
+        assert!(refused.to_string().contains("25P02"), "{refused}");
+
+        second.execute(Statement::Rollback).await.unwrap();
+        assert_eq!(
+            copy_in(&mut second, "COPY entries FROM STDIN", "9\n")
+                .await
+                .expect("a ROLLBACK clears the abort"),
+            command("COPY 1")
+        );
     }
 }
