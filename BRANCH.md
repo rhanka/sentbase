@@ -100,5 +100,5 @@ Every item below has a regression test; PostgreSQL behaviour is matched where th
 - [x] **P1 — Constraint diagnostics**: NOT NULL violations are `23502`; secondary UNIQUE/FK failures are `23505`/`23503` with COPY line context.
 - [x] **P1 — Malformed CopyDone**: a `CopyDone` with a body is refused (`08P01`) instead of committing the import.
 - [x] **P2 — pgwire**: invalid-UTF-8 diagnostics count CR-only record terminators.
-- [ ] **P2 — Parser**: delimiter and NULL-marker compatibility checks completed.
+- [x] **P2 — Parser**: delimiter and NULL-marker compatibility checks completed.
 - [ ] Re-review by ChatGPT after these commits.
