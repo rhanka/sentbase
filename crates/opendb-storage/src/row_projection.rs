@@ -1033,6 +1033,7 @@ impl RowProjection {
         if let AlterTableOp::RenameTable {
             to,
             preserve_primary_key_name,
+            update_foreign_key_references,
         } = op
         {
             if to.trim().is_empty() {
@@ -1059,6 +1060,21 @@ impl RowProjection {
                 column.primary_key_name = Some(format!("{table}_pkey"));
             }
             self.tables.insert(to.clone(), state);
+            if *update_foreign_key_references {
+                for constraint in self
+                    .tables
+                    .values_mut()
+                    .flat_map(|table| &mut table.constraints)
+                {
+                    if let ConstraintKind::ForeignKey {
+                        references_table, ..
+                    } = &mut constraint.kind
+                        && references_table == table
+                    {
+                        references_table.clone_from(to);
+                    }
+                }
+            }
             return Ok(());
         }
         let table_state = self
@@ -1223,6 +1239,7 @@ impl RowProjection {
                 AlterTableOp::RenameTable {
                     to,
                     preserve_primary_key_name,
+                    ..
                 } => {
                     self.ensure_relation_name_available(to)?;
                     if !preserve_primary_key_name

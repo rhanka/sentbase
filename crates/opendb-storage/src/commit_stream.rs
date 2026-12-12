@@ -273,6 +273,9 @@ pub enum AlterTableOp {
         /// Historical records derived unnamed primary keys from the new name.
         #[serde(default, skip_serializing_if = "is_false")]
         preserve_primary_key_name: bool,
+        /// Historical records left foreign keys pointing to the old name.
+        #[serde(default, skip_serializing_if = "is_false")]
+        update_foreign_key_references: bool,
     },
 }
 
