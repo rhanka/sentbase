@@ -183,10 +183,12 @@ documented-workflow command.
   reference applies `Read` and `Edit` deny rules to redirect targets and to the file commands Claude Code
   can analyse, such as `cat`, `head`, `tail`, `sed` and `tee`, which is why `cat .env` is refused here.
   Review round 5 added ask entries for the recursive searches that read a tree without naming a file
-  (`grep -r` and `-R` in first position or at the end of a combined cluster, `--recursive`, and `rg` or
-  `rgrep` in any form), because `grep` is in the built-in read-only set and would otherwise run them
-  silently. The spellings stay a set, not a block: a cluster with the recursive letter in the middle
-  (`grep -irn pattern .`), an option placed after the operands, a program invoked by absolute path
+  (`grep -r` and `-R` in first position, `--recursive`, and `rg` or `rgrep` in any form), because `grep`
+  is in the built-in read-only set and would otherwise run them silently. Review round 6 widened the
+  cluster spellings to `grep -*r*` and `grep -*R*`, so the letter anywhere after a dash prompts
+  (`grep -irn pattern .`, an option placed after the operands); some non-recursive greps whose later
+  words hold the letter prompt too, and the Grep tool covers those searches without a prompt. The
+  spellings stay a set, not a block: a program invoked by absolute path
   (`/usr/bin/grep -rn`), and other tree-walking readers (`find … -exec grep …`, `sed -n …` over a tree)
   match no entry. A subprocess that opens files itself (`node -e`, `sh -c 'cat .env'`) and a `tee` target
   checked only from v2.1.269 are likewise outside what this file covers. The built-in read-only set

@@ -130,10 +130,10 @@ const BARE_TOOLS = new Set<string>([
 // combined spelling without asking for `--short` or `--porcelain`. Review round 5 adds the recursive
 // content searches: `grep` is in the built-in read-only set, so without an ask entry `grep -rn x .`
 // would run silently and could print a secret file it never names; the anchored `-r`/`-R` and
-// `--recursive` spellings cover the flag in first position, `-*r *` / `-*R *` cover it as the last
-// letter of a combined cluster (`-nr`, `-iR`), and `rg` / `rgrep` are recursive by default. A cluster
-// with the letter in the middle (`-irn`) and options after the operands stay outside these spellings;
-// see the residual limits in the docs.
+// `--recursive` spellings cover the flag in first position, `-*r*` / `-*R*` cover it anywhere after a
+// dash (`-nr`, `-irn`, an option after the operands; review round 6), and `rg` / `rgrep` are recursive by
+// default. These spellings also prompt for some non-recursive greps whose later words hold the letter;
+// the Grep tool covers those searches without a prompt. See the residual limits in the docs.
 const ASK_RULES: string[] = [
   "Bash(git diff *)",
   "Bash(git diff-*)",
@@ -148,8 +148,8 @@ const ASK_RULES: string[] = [
   "Bash(grep -r*)",
   "Bash(grep -R*)",
   "Bash(grep --recursive*)",
-  "Bash(grep -*r *)",
-  "Bash(grep -*R *)",
+  "Bash(grep -*r*)",
+  "Bash(grep -*R*)",
   "Bash(rg *)",
   "Bash(rgrep *)"
 ];
@@ -460,6 +460,8 @@ const MUST_NOT_RUN: string[] = [
   "grep -R SECRET .",
   "grep -nr SECRET .",
   "grep -nR SECRET .",
+  "grep -irn SECRET .",
+  "grep -n SECRET . -r",
   "grep --recursive SECRET .",
   "rg SECRET .",
   "rg SECRET",
@@ -503,6 +505,8 @@ const RECURSIVE_SEARCH_PROBES: string[] = [
   "grep -R SECRET .",
   "grep -nr SECRET .",
   "grep -nR SECRET .",
+  "grep -irn SECRET .",
+  "grep -n SECRET . -r",
   "grep --recursive SECRET .",
   "rg SECRET .",
   "rg SECRET",
@@ -752,7 +756,7 @@ function findSourceMakefiles(directory: string, relative: string, found: string[
       if (!MAKEFILE_SCAN_IGNORED.has(entry.name)) {
         findSourceMakefiles(`${directory}/${entry.name}`, childRelative, found);
       }
-    } else if (entry.isFile() && MAKEFILE_NAMES.has(entry.name)) {
+    } else if ((entry.isFile() || entry.isSymbolicLink()) && MAKEFILE_NAMES.has(entry.name)) {
       found.push(childRelative);
     }
   }
