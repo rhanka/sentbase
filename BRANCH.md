@@ -46,6 +46,14 @@ and reported with the `COPY n` command tag.
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
+- `BR22-EX1` — conditional path `crates/opendb-storage/src/row_projection.rs`, to publish the
+  constraint predicates the INSERT path already applies (`KeyEquality`, `has_unique_conflict`,
+  `fk_reference_matches`) so COPY calls them instead of duplicating them.
+  - Reason: the merge review requires one shared predicate; a private one cannot be called from
+    `crates/opendb-sql`.
+  - Impact: two `pub` markers and one extraction of an inline closure, no behaviour change for
+    INSERT (same comparison, same error paths).
+  - Rollback: revert the commit; COPY keeps local copies and the divergence returns.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -117,3 +125,13 @@ Every P1 has a regression test.
 ## Review round 4 (ChatGPT)
 
 - [x] **P1 — Identity at commit** follows the table across buffered renames. When a concurrent transaction replaces the original, `COMMIT` fails with `55000` and rolls back the rename and COPY. A table created and renamed in the same transaction still accepts COPY if concurrent DDL shifts its allocated identity. Both cases have session regression tests.
+
+## Merge review (ChatGPT) — `.h2a/REVIEW-sql22-chatgpt-merge.md`, verdict CHANGES
+The merge of `origin/main` into this branch was reviewed: COPY must follow exactly the same rules as
+INSERT on current main. Every item below has a regression test that fails before its fix.
+- [ ] **P1 — Key reservations**: COPY takes the reservations INSERT takes. Removing the exemption makes a concurrent uncommitted writer of a key block a COPY exactly as it blocks another INSERT.
+- [ ] **P1 — Composite UNIQUE**: a candidate carrying any NULL never conflicts, through main's `has_unique_conflict`.
+- [ ] **P1 — Foreign keys**: the check includes the current row and main's semantic equality, so a composite self-reference INSERT accepts is accepted by COPY.
+- [ ] **P1 — Aborted session**: after a deadlock abort with no transaction buffer, COPY FROM STDIN returns `25P02` instead of `CopyInResponse`.
+- [ ] **P2 — Concurrency coverage**: the concurrent COPY test no longer assumes the bypass, and COPY/INSERT concurrency tests cover both directions.
+- [ ] Merge commit of `origin/main` (never rebase) and gates `make lint`, `make test`, `make check-no-python`, `make scope-check`.
