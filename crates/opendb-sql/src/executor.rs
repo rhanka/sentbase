@@ -13,6 +13,8 @@ use opendb_storage::row_projection::{
 };
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
+type SelectedRows = (QueryResult, RouteIntent, Option<Vec<Value>>);
+type RowsWithOrderKeys = (Vec<Vec<Value>>, Option<Vec<Value>>);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RouteIntent {
@@ -26,6 +28,7 @@ pub enum PreparedQuery {
     Read {
         result: QueryResult,
         route: RouteIntent,
+        order_keys: Option<Vec<Value>>,
     },
     SkippedInsert {
         result: QueryResult,
@@ -80,13 +83,28 @@ pub struct SqlEngine {
     /// `CURRENT_TIMESTAMP` and `DEFAULT now()` exactly.
     clock_micros: Option<i64>,
     execution_budget: Option<ExecutionBudget>,
-    projection_bytes: usize,
 }
 
 impl SqlEngine {
-    pub fn use_execution_budget(&mut self, budget: ExecutionBudget, projection_bytes: usize) {
-        self.execution_budget = Some(budget);
-        self.projection_bytes = projection_bytes;
+    pub fn from_projection(projection: &RowProjection, next_tx: u64) -> Self {
+        Self {
+            projection: projection.clone(),
+            next_tx,
+            ..Self::default()
+        }
+    }
+
+    pub fn checkpoint(
+        projection: &RowProjection,
+        next_tx: u64,
+        clock_micros: i64,
+        budget: ExecutionBudget,
+    ) -> Self {
+        Self {
+            clock_micros: Some(clock_micros),
+            execution_budget: Some(budget),
+            ..Self::from_projection(projection, next_tx)
+        }
     }
 
     pub fn check_execution(&self) -> OpenDbResult<()> {
@@ -100,12 +118,6 @@ impl SqlEngine {
         self.execution_budget
             .as_ref()
             .map_or_else(ExecutionMemory::default, ExecutionBudget::memory)
-    }
-
-    pub fn reserve_checkpoint_clone(&self) -> OpenDbResult<ExecutionMemory> {
-        let mut memory = self.memory();
-        memory.grow(self.projection_bytes)?;
-        Ok(memory)
     }
 
     fn allocate_auto_rowid(&self, table: &Table, column: &str) -> OpenDbResult<i64> {
@@ -297,19 +309,19 @@ impl SqlEngine {
                         },
                     )
                     .collect::<OpenDbResult<Vec<Value>>>()?;
-                let columns = table_state.columns.clone();
+                let columns = &table_state.columns;
+                let mut memory = self.memory();
+                memory.row(&values)?;
                 let now_microseconds = self.clock();
-                let column_values = materialize_insert_values(
-                    &table,
-                    &columns,
-                    &named_columns,
-                    values,
-                    |column| {
+                let column_values =
+                    materialize_insert_values(&table, columns, &named_columns, values, |column| {
+                        if let Some(DefaultExpr::Const(value)) = &column.default {
+                            memory.row(std::iter::once(value))?;
+                        }
                         default_value_for_column(&table, column, now_microseconds, || {
                             self.allocate_auto_rowid(table_state, &column.name)
                         })
-                    },
-                )?;
+                    })?;
 
                 reserve(table_state.write_keys(&table, |name| {
                     column_values
@@ -337,10 +349,12 @@ impl SqlEngine {
                 // Sprint 16.A: build the RETURNING projection from the
                 // freshly-materialized column values (defaults already
                 // applied by `materialize_insert_values`).
-                let returning_result = returning
-                    .as_ref()
-                    .map(|spec| project_returning(&columns, &column_values, spec))
-                    .transpose()?;
+                let returning_result = if let Some(spec) = &returning {
+                    memory.row(column_values.iter().map(|column| &column.value))?;
+                    Some(project_returning(columns, &column_values, spec)?)
+                } else {
+                    None
+                };
                 if let Some(arbiters) = arbiters.as_ref()
                     && table_state.has_insert_conflict(&row_key, &column_values, arbiters)
                 {
@@ -402,11 +416,16 @@ impl SqlEngine {
                     &group_by,
                     &having,
                 )
-                .map(|(result, route)| PreparedQuery::Read { result, route }),
+                .map(|(result, route, order_keys)| PreparedQuery::Read {
+                    result,
+                    route,
+                    order_keys,
+                }),
             Statement::SelectExpr { items } => {
                 self.select_expr(items).map(|result| PreparedQuery::Read {
                     result,
                     route: RouteIntent::Root,
+                    order_keys: None,
                 })
             }
             Statement::AlterTable { table, op } => self.prepare_write(
@@ -515,24 +534,31 @@ impl SqlEngine {
                     group_by,
                     having,
                 )
-                .map(|(result, route)| PreparedQuery::Read { result, route }),
+                .map(|(result, route, order_keys)| PreparedQuery::Read {
+                    result,
+                    route,
+                    order_keys,
+                }),
             Statement::Begin => Ok(PreparedQuery::Read {
                 result: QueryResult::Command {
                     tag: "BEGIN".to_owned(),
                 },
                 route: RouteIntent::Root,
+                order_keys: None,
             }),
             Statement::Commit => Ok(PreparedQuery::Read {
                 result: QueryResult::Command {
                     tag: "COMMIT".to_owned(),
                 },
                 route: RouteIntent::Root,
+                order_keys: None,
             }),
             Statement::Rollback => Ok(PreparedQuery::Read {
                 result: QueryResult::Command {
                     tag: "ROLLBACK".to_owned(),
                 },
                 route: RouteIntent::Root,
+                order_keys: None,
             }),
             Statement::DeleteWhere {
                 table,
@@ -563,6 +589,7 @@ impl SqlEngine {
                                 tag: "DROP TABLE".to_owned(),
                             },
                             route: RouteIntent::Root,
+                            order_keys: None,
                         });
                     }
                     return Err(OpenDbError::NotFound(format!("table not found: {table}")));
@@ -607,19 +634,18 @@ impl SqlEngine {
         // Sprint 16.B: capture the matching pre-mutation rows so DELETE
         // RETURNING can echo them. We materialize the lookup once and reuse
         // it for both the mutation list and the RETURNING projection.
-        let mut matching: Vec<(String, std::collections::BTreeMap<String, Value>)> = Vec::new();
+        let mut matching = Vec::new();
         let mut memory = self.memory();
         for (key, row) in &table_state.rows {
             self.check_execution()?;
             if predicates_match(row, &predicates, self.clock_micros)? {
-                memory.row(row.values())?;
                 memory.grow(
                     key.len()
                         .saturating_add(table.len())
                         .saturating_add(256)
                         .saturating_mul(4),
                 )?;
-                matching.push((key.clone(), row.clone()));
+                matching.push((key, row));
             }
         }
         reserve(
@@ -630,8 +656,14 @@ impl SqlEngine {
         )?;
         let row_count = matching.len();
         let returning_result = if let Some(spec) = &returning {
-            let rows: Vec<_> = matching.iter().map(|(_, row)| row.clone()).collect();
-            Some(project_returning_rows(&table_state.columns, &rows, spec)?)
+            Some(project_returning_rows(
+                &table_state.columns,
+                matching
+                    .iter()
+                    .map(|(_, row)| move |name: &str| row.get(name)),
+                spec,
+                &mut memory,
+            )?)
         } else {
             None
         };
@@ -649,13 +681,14 @@ impl SqlEngine {
                 route: RouteIntent::Scan {
                     table: table.clone(),
                 },
+                order_keys: None,
             });
         }
         let mutations: Vec<Mutation> = matching
             .into_iter()
             .map(|(key, _)| Mutation::DeleteRow {
                 table: table.clone(),
-                key,
+                key: key.clone(),
             })
             .collect();
         self.prepare_write_with_returning(
@@ -701,19 +734,18 @@ impl SqlEngine {
                 })
             })
             .collect::<OpenDbResult<Vec<_>>>()?;
-        let mut matching: Vec<(String, std::collections::BTreeMap<String, Value>)> = Vec::new();
+        let mut matching = Vec::new();
         let mut memory = self.memory();
         for (key, row) in &table_state.rows {
             self.check_execution()?;
             if predicates_match(row, &predicates, self.clock_micros)? {
-                memory.row(row.values())?;
                 memory.grow(
                     key.len()
                         .saturating_add(table.len())
                         .saturating_add(256)
                         .saturating_mul(4),
                 )?;
-                matching.push((key.clone(), row.clone()));
+                matching.push((key, row));
             }
         }
         let row_count = matching.len();
@@ -721,20 +753,21 @@ impl SqlEngine {
         // assignments on top of the captured pre-update row. UPDATE
         // RETURNING in Postgres returns the post-state.
         let returning_result = if let Some(spec) = &returning {
-            let post_rows: Vec<std::collections::BTreeMap<String, Value>> = matching
-                .iter()
-                .map(|(_, row)| {
-                    let mut next = row.clone();
-                    for cv in &coerced_assignments {
-                        next.insert(cv.column.clone(), cv.value.clone());
-                    }
-                    next
-                })
-                .collect();
+            let assignments = &coerced_assignments;
             Some(project_returning_rows(
                 &table_state.columns,
-                &post_rows,
+                matching.iter().map(|(_, row)| {
+                    move |name: &str| {
+                        assignments
+                            .iter()
+                            .rev()
+                            .find(|assignment| assignment.column == name)
+                            .map(|assignment| &assignment.value)
+                            .or_else(|| row.get(name))
+                    }
+                }),
                 spec,
+                &mut memory,
             )?)
         } else {
             None
@@ -752,16 +785,20 @@ impl SqlEngine {
                 route: RouteIntent::Scan {
                     table: table.clone(),
                 },
+                order_keys: None,
             });
         }
         let mutations: Vec<Mutation> = matching
             .into_iter()
-            .map(|(key, _)| Mutation::UpdateRow {
-                table: table.clone(),
-                key,
-                assignments: coerced_assignments.clone(),
+            .map(|(key, _)| {
+                memory.row(coerced_assignments.iter().map(|column| &column.value))?;
+                Ok(Mutation::UpdateRow {
+                    table: table.clone(),
+                    key: key.clone(),
+                    assignments: coerced_assignments.clone(),
+                })
             })
-            .collect();
+            .collect::<OpenDbResult<_>>()?;
         self.prepare_write_with_returning(
             mutations,
             &format!("UPDATE {row_count}"),
@@ -790,7 +827,31 @@ impl SqlEngine {
     }
 
     pub fn apply_committed(&mut self, record: CommitRecord) -> OpenDbResult<()> {
-        self.projection.apply(&record)?;
+        self.apply_buffered_record_inner(&record)?;
+        if self.execution_budget.is_none() {
+            self.commits.push(record);
+        }
+        Ok(())
+    }
+
+    pub fn apply_buffered_record(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+        if self.execution_budget.is_some() {
+            self.apply_buffered_record_inner(record)
+        } else {
+            self.apply_committed(record.clone())
+        }
+    }
+
+    fn apply_buffered_record_inner(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+        if let Some(budget) = &self.execution_budget {
+            self.projection.apply_with_reservations(
+                record,
+                None,
+                Some(&mut |allocation| budget.reserve_projection(allocation)),
+            )?;
+        } else {
+            self.projection.apply(record)?;
+        }
         for mutation in &record.mutations {
             match mutation {
                 Mutation::CreateTable { table, .. } => {
@@ -816,7 +877,6 @@ impl SqlEngine {
             }
         }
         self.next_tx = self.next_tx.max(record.tx_id.0);
-        self.commits.push(record);
         Ok(())
     }
 
@@ -879,9 +939,16 @@ impl SqlEngine {
         reserve: Option<&mut ReserveUpdateKeys<'_>>,
     ) -> OpenDbResult<PreparedQuery> {
         let record = self.build_next_record(mutations);
-        let _projection_copy = self.reserve_checkpoint_clone()?;
         let mut validated_projection = self.projection.clone();
-        validated_projection.apply_with_update_reservations(&record, reserve)?;
+        if let Some(budget) = &self.execution_budget {
+            validated_projection.apply_with_reservations(
+                &record,
+                reserve,
+                Some(&mut |allocation| budget.reserve_projection(allocation)),
+            )?;
+        } else {
+            validated_projection.apply_with_update_reservations(&record, reserve)?;
+        }
         Ok(PreparedQuery::Write {
             record,
             tag: tag.to_owned(),
@@ -1267,7 +1334,7 @@ impl SqlEngine {
         columns: &crate::ast::SelectColumns,
         group_by: &[String],
         having: &[crate::ast::HavingPredicate],
-    ) -> OpenDbResult<(QueryResult, RouteIntent)> {
+    ) -> OpenDbResult<SelectedRows> {
         let table_state = self
             .projection
             .table(table)
@@ -1299,7 +1366,7 @@ impl SqlEngine {
                 "HAVING requires an aggregated projection".to_owned(),
             ));
         }
-        let column_names = match columns {
+        let mut column_names = match columns {
             crate::ast::SelectColumns::Star => all_columns.clone(),
             crate::ast::SelectColumns::Explicit(requested) => {
                 // Sprint 19.A: the parser now keeps `qualifier.col` in the
@@ -1320,6 +1387,25 @@ impl SqlEngine {
             }
             crate::ast::SelectColumns::Aggregated(_) => unreachable!("handled above"),
         };
+        let visible_width = column_names.len();
+        let sort = order_by
+            .map(|order| {
+                if !all_columns.contains(&order.column) {
+                    return Err(OpenDbError::Sql(format!(
+                        "ORDER BY column {} not in table {table}",
+                        order.column
+                    )));
+                }
+                let position = column_names
+                    .iter()
+                    .position(|name| name == &order.column)
+                    .unwrap_or_else(|| {
+                        column_names.push(order.column.clone());
+                        visible_width
+                    });
+                Ok((position, order.direction))
+            })
+            .transpose()?;
         let mut memory = self.memory();
         let (rows, route) = if predicates.is_empty() {
             let rows = table_state
@@ -1375,36 +1461,12 @@ impl SqlEngine {
             }
             (rows, route)
         };
-        let mut rows = rows;
-        if let Some(order_by) = order_by {
-            let position = column_names
-                .iter()
-                .position(|name| name == &order_by.column)
-                .ok_or_else(|| {
-                    OpenDbError::Sql(format!(
-                        "ORDER BY column {} not in projection",
-                        order_by.column
-                    ))
-                })?;
-            memory.grow(rows.len().saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
-            rows.sort_by(|left, right| {
-                let l = left.get(position).unwrap_or(&Value::Null);
-                let r = right.get(position).unwrap_or(&Value::Null);
-                let ordering = compare_values(l, r);
-                match order_by.direction {
-                    crate::ast::OrderDirection::Asc => ordering,
-                    crate::ast::OrderDirection::Desc => ordering.reverse(),
-                }
-            });
+        let (mut final_rows, order_keys) =
+            self.select_window(rows, sort, limit, offset, &mut memory)?;
+        for row in &mut final_rows {
+            row.truncate(visible_width);
         }
-        self.check_execution()?;
-        let offset_count = offset.unwrap_or(0) as usize;
-        let limit_count = limit.unwrap_or(u64::MAX) as usize;
-        let final_rows: Vec<_> = rows
-            .into_iter()
-            .skip(offset_count)
-            .take(limit_count)
-            .collect();
+        column_names.truncate(visible_width);
         let column_types = if self.execution_budget.is_some() {
             column_names
                 .iter()
@@ -1427,6 +1489,7 @@ impl SqlEngine {
                 rows: final_rows,
             },
             route,
+            order_keys,
         ))
     }
 
@@ -1446,7 +1509,7 @@ impl SqlEngine {
         order_by: Option<&crate::ast::OrderBy>,
         limit: Option<u64>,
         offset: Option<u64>,
-    ) -> OpenDbResult<(QueryResult, RouteIntent)> {
+    ) -> OpenDbResult<SelectedRows> {
         use crate::ast::{AggregateArg, AggregateOrColumn};
         // Sprint 15.C: collect the aggregate expressions referenced by HAVING
         // (deduplicated by structural identity) so we can fold them per group
@@ -1661,38 +1724,22 @@ impl SqlEngine {
         }
 
         // Optional ORDER BY against the aggregated column names.
-        if let Some(ob) = order_by {
-            let pos = column_names
-                .iter()
-                .position(|c| c == &ob.column)
-                .ok_or_else(|| {
-                    OpenDbError::Sql(format!(
-                        "ORDER BY column {} not in aggregated projection",
-                        ob.column
-                    ))
-                })?;
-            group_memory.grow(
-                output_rows
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
-            )?;
-            output_rows.sort_by(|l, r| {
-                let lv = l.get(pos).cloned().unwrap_or(Value::Null);
-                let rv = r.get(pos).cloned().unwrap_or(Value::Null);
-                let ord = compare_values(&lv, &rv);
-                match ob.direction {
-                    crate::ast::OrderDirection::Asc => ord,
-                    crate::ast::OrderDirection::Desc => ord.reverse(),
-                }
-            });
-        }
-        let offset_count = offset.unwrap_or(0) as usize;
-        let limit_count = limit.unwrap_or(u64::MAX) as usize;
-        let final_rows: Vec<Vec<Value>> = output_rows
-            .into_iter()
-            .skip(offset_count)
-            .take(limit_count)
-            .collect();
+        let sort = order_by
+            .map(|ob| {
+                let pos = column_names
+                    .iter()
+                    .position(|c| c == &ob.column)
+                    .ok_or_else(|| {
+                        OpenDbError::Sql(format!(
+                            "ORDER BY column {} not in aggregated projection",
+                            ob.column
+                        ))
+                    })?;
+                Ok((pos, ob.direction))
+            })
+            .transpose()?;
+        let (final_rows, order_keys) =
+            self.select_window(output_rows, sort, limit, offset, &mut group_memory)?;
         Ok((
             QueryResult::Rows {
                 columns: column_names,
@@ -1703,7 +1750,48 @@ impl SqlEngine {
             RouteIntent::Scan {
                 table: table.to_owned(),
             },
+            order_keys,
         ))
+    }
+
+    fn select_window(
+        &self,
+        mut rows: Vec<Vec<Value>>,
+        sort: Option<(usize, crate::ast::OrderDirection)>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        memory: &mut ExecutionMemory,
+    ) -> OpenDbResult<RowsWithOrderKeys> {
+        if let Some((position, direction)) = sort {
+            let mut scratch = self.memory();
+            scratch.grow(rows.len().saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
+            rows.sort_by(|left, right| {
+                let order = compare_values(&left[position], &right[position]);
+                match direction {
+                    crate::ast::OrderDirection::Asc => order,
+                    crate::ast::OrderDirection::Desc => order.reverse(),
+                }
+            });
+        }
+        self.check_execution()?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .skip(offset.unwrap_or(0) as usize)
+            .take(limit.unwrap_or(u64::MAX) as usize)
+            .collect();
+        let keys = match sort {
+            Some((position, _)) if self.execution_budget.is_some() => {
+                let mut keys = Vec::new();
+                for row in &rows {
+                    self.check_execution()?;
+                    memory.row(std::iter::once(&row[position]))?;
+                    keys.push(row[position].clone());
+                }
+                Some(keys)
+            }
+            _ => None,
+        };
+        Ok((rows, keys))
     }
 }
 
@@ -1850,46 +1938,36 @@ fn finish_joined(
     engine: &SqlEngine,
     columns: Vec<String>,
     column_types: Vec<ColumnType>,
-    mut rows: Vec<Vec<Value>>,
+    rows: Vec<Vec<Value>>,
     order_by: Option<&crate::ast::JoinedOrderBy>,
     limit: Option<u64>,
     offset: Option<u64>,
     left_table: String,
-) -> OpenDbResult<(QueryResult, RouteIntent)> {
-    if let Some(ob) = order_by {
-        let pos = columns
-            .iter()
-            .position(|c| {
-                c == &ob.column
-                    || column_basename(c) == ob.column.as_str()
-                    || ob
-                        .qualifier
-                        .as_deref()
-                        .map(|q| format!("{}.{}", q, ob.column) == *c)
-                        .unwrap_or(false)
-            })
-            .ok_or_else(|| {
-                OpenDbError::Sql(format!(
-                    "ORDER BY column {} not in joined projection",
-                    ob.column
-                ))
-            })?;
-        let mut memory = engine.memory();
-        memory.grow(rows.len().saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
-        rows.sort_by(|l, r| {
-            let lv = l.get(pos).unwrap_or(&Value::Null);
-            let rv = r.get(pos).unwrap_or(&Value::Null);
-            let ordering = compare_values(lv, rv);
-            match ob.direction {
-                crate::ast::OrderDirection::Asc => ordering,
-                crate::ast::OrderDirection::Desc => ordering.reverse(),
-            }
-        });
-    }
-    engine.check_execution()?;
-    let off = offset.unwrap_or(0) as usize;
-    let lim = limit.unwrap_or(u64::MAX) as usize;
-    let final_rows: Vec<_> = rows.into_iter().skip(off).take(lim).collect();
+) -> OpenDbResult<SelectedRows> {
+    let sort = order_by
+        .map(|ob| {
+            let pos = columns
+                .iter()
+                .position(|c| {
+                    c == &ob.column
+                        || column_basename(c) == ob.column.as_str()
+                        || ob
+                            .qualifier
+                            .as_deref()
+                            .map(|q| format!("{}.{}", q, ob.column) == *c)
+                            .unwrap_or(false)
+                })
+                .ok_or_else(|| {
+                    OpenDbError::Sql(format!(
+                        "ORDER BY column {} not in joined projection",
+                        ob.column
+                    ))
+                })?;
+            Ok((pos, ob.direction))
+        })
+        .transpose()?;
+    let (final_rows, order_keys) =
+        engine.select_window(rows, sort, limit, offset, &mut engine.memory())?;
     Ok((
         QueryResult::Rows {
             columns,
@@ -1902,6 +1980,7 @@ fn finish_joined(
             rows: final_rows,
         },
         RouteIntent::Scan { table: left_table },
+        order_keys,
     ))
 }
 
@@ -1921,7 +2000,7 @@ fn aggregate_joined_rows(
     order_by: Option<&crate::ast::JoinedOrderBy>,
     limit: Option<u64>,
     offset: Option<u64>,
-) -> OpenDbResult<(QueryResult, RouteIntent)> {
+) -> OpenDbResult<SelectedRows> {
     use crate::ast::{AggregateArg, AggregateOrColumn};
     // Resolve a projection / group-by column name against the joined output:
     // try exact qualified match, then bare-suffix match.
@@ -2319,30 +2398,13 @@ pub(crate) fn collect_column_refs(expr: &crate::ast::SelectExpr, out: &mut Vec<S
     }
 }
 
-/// Evaluate a SELECT-list expression (a literal, a scalar function, a
-/// `||` concatenation, a `::jsonb` cast, or a `jsonb_build_object(...)`
-/// call) to a single value. Shared by the SELECT-expression executor and
-/// by the parser's constant folding for literal positions.
-pub(crate) fn eval_select_expr(expr: &crate::ast::SelectExpr) -> OpenDbResult<Value> {
-    eval_select_expr_with_row(expr, None)
-}
-
-/// Clock-aware variant (design §3.6): a captured unit clock drives
-/// `now()`/`CURRENT_TIMESTAMP`; `None` reads the wall clock.
+/// Evaluate a scalar SELECT expression or fold a parser constant using the
+/// captured unit clock for `now()` and `CURRENT_TIMESTAMP`.
 pub(crate) fn eval_select_expr_at(
     expr: &crate::ast::SelectExpr,
     clock_micros: Option<i64>,
 ) -> OpenDbResult<Value> {
     eval_select_expr_with_row_and_clock(expr, None, clock_micros)
-}
-
-/// Row-aware evaluation: `Column` references resolve against `row` when
-/// present (WHERE predicate expressions).
-pub(crate) fn eval_select_expr_with_row(
-    expr: &crate::ast::SelectExpr,
-    row: Option<&std::collections::BTreeMap<String, Value>>,
-) -> OpenDbResult<Value> {
-    eval_select_expr_with_row_and_clock(expr, row, None)
 }
 
 pub(crate) fn eval_select_expr_with_row_and_clock(
@@ -2643,7 +2705,7 @@ impl SqlEngine {
         columns: crate::ast::SelectColumns,
         group_by: Vec<String>,
         having: Vec<crate::ast::HavingPredicate>,
-    ) -> OpenDbResult<(QueryResult, RouteIntent)> {
+    ) -> OpenDbResult<SelectedRows> {
         if joins.is_empty() {
             return Err(OpenDbError::Sql(
                 "Select requires at least one JOIN".to_owned(),
@@ -2827,25 +2889,57 @@ impl SqlEngine {
             ));
         }
 
-        // Sprint 15.F: explicit-column projection on a joined SELECT. The
-        // returned columns and rows are pruned to only the requested set.
-        if let crate::ast::SelectColumns::Explicit(requested) = &columns {
-            let mut indices: Vec<usize> = Vec::with_capacity(requested.len());
-            for name in requested {
-                let pos = output_columns
+        let projected_indices = match &columns {
+            crate::ast::SelectColumns::Explicit(requested) => Some(
+                requested
                     .iter()
-                    .position(|c| c == name || column_basename(c) == name.as_str())
-                    .ok_or_else(|| {
-                        OpenDbError::Sql(format!("column {name} not found in joined projection"))
-                    })?;
-                indices.push(pos);
-            }
-            let projected_columns: Vec<String> = indices
+                    .map(|name| {
+                        output_columns
+                            .iter()
+                            .position(|column| column == name || column_basename(column) == name)
+                            .ok_or_else(|| {
+                                OpenDbError::Sql(format!(
+                                    "column {name} not found in joined projection"
+                                ))
+                            })
+                    })
+                    .collect::<OpenDbResult<Vec<_>>>()?,
+            ),
+            _ => None,
+        };
+        let sort = order_by
+            .as_ref()
+            .map(|order_by| {
+                if order_by.qualifier.is_none()
+                    && let Some(indices) = &projected_indices
+                {
+                    let mut visible = indices.iter().copied().filter(|&index| {
+                        column_basename(&output_columns[index]) == order_by.column
+                    });
+                    if let (Some(index), None) = (visible.next(), visible.next()) {
+                        return Ok((index, order_by.direction));
+                    }
+                }
+                find_qualified_column_position(
+                    &output_columns,
+                    order_by.qualifier.as_deref(),
+                    &order_by.column,
+                )
+                .map(|index| (index, order_by.direction))
+            })
+            .transpose()?;
+        let (mut final_rows, order_keys) =
+            self.select_window(joined_rows, sort, limit, offset, &mut rows_memory)?;
+
+        // Apply the visible projection after sorting and discarding rows
+        // outside the requested window, so hidden keys still order the join.
+        if let Some(indices) = projected_indices {
+            let projected_columns = indices
                 .iter()
                 .map(|i| column_basename(&output_columns[*i]).to_owned())
                 .collect();
             let mut projected_memory = self.memory();
-            joined_rows = joined_rows
+            final_rows = final_rows
                 .into_iter()
                 .map(|row| {
                     projected_memory.row(indices.iter().filter_map(|index| row.get(*index)))?;
@@ -2859,51 +2953,9 @@ impl SqlEngine {
                 .iter()
                 .map(|index| output_types[*index].clone())
                 .collect();
-            // Replace output_columns with the projected list for downstream
-            // ORDER BY / LIMIT / OFFSET / serialization.
-            let _ = output_columns;
-            return finish_joined(
-                self,
-                projected_columns,
-                projected_types,
-                joined_rows,
-                order_by.as_ref(),
-                limit,
-                offset,
-                left_table,
-            );
+            output_columns = projected_columns;
+            output_types = projected_types;
         }
-
-        // ORDER BY
-        if let Some(order_by) = &order_by {
-            let index = find_qualified_column_position(
-                &output_columns,
-                order_by.qualifier.as_deref(),
-                &order_by.column,
-            )?;
-            rows_memory.grow(
-                joined_rows
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
-            )?;
-            joined_rows.sort_by(|left, right| {
-                let l = left.get(index).unwrap_or(&Value::Null);
-                let r = right.get(index).unwrap_or(&Value::Null);
-                let ordering = compare_values(l, r);
-                match order_by.direction {
-                    crate::ast::OrderDirection::Asc => ordering,
-                    crate::ast::OrderDirection::Desc => ordering.reverse(),
-                }
-            });
-        }
-
-        let offset_count = offset.unwrap_or(0) as usize;
-        let limit_count = limit.unwrap_or(u64::MAX) as usize;
-        let final_rows: Vec<_> = joined_rows
-            .into_iter()
-            .skip(offset_count)
-            .take(limit_count)
-            .collect();
 
         let route = RouteIntent::Scan { table: left_table };
         Ok((
@@ -2918,6 +2970,7 @@ impl SqlEngine {
                 rows: final_rows,
             },
             route,
+            order_keys,
         ))
     }
 }
@@ -3797,21 +3850,23 @@ fn project_returning(
 
 /// Sprint 16.B: build a `QueryResult::Rows` for UPDATE/DELETE RETURNING from
 /// a vector of post-/pre-mutation row maps.
-fn project_returning_rows(
+fn project_returning_rows<'a>(
     columns: &[ColumnDefinition],
-    rows: &[std::collections::BTreeMap<String, Value>],
+    rows: impl IntoIterator<Item = impl Fn(&str) -> Option<&'a Value>>,
     spec: &crate::ast::ReturningClause,
+    memory: &mut ExecutionMemory,
 ) -> OpenDbResult<QueryResult> {
     let column_names = column_names_for_returning(columns, spec)?;
     let materialized: Vec<Vec<Value>> = rows
-        .iter()
+        .into_iter()
         .map(|row| {
-            column_names
+            memory.row(column_names.iter().filter_map(|name| row(name)))?;
+            Ok(column_names
                 .iter()
-                .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
-                .collect()
+                .map(|name| row(name).cloned().unwrap_or(Value::Null))
+                .collect())
         })
-        .collect();
+        .collect::<OpenDbResult<_>>()?;
     Ok(QueryResult::Rows {
         column_types: column_names
             .iter()
@@ -4000,15 +4055,17 @@ mod tests {
                     .unwrap();
             }
         }
-        engine.use_execution_budget(
-            ExecutionBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+        let mut checkpoint = SqlEngine::checkpoint(
+            &engine.projection,
+            engine.next_tx,
             0,
+            ExecutionBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(10)),
         );
         let statement =
             crate::parser::parse("SELECT count(*) FROM a JOIN b ON a.matching = b.matching")
                 .unwrap();
         assert!(matches!(
-            engine.execute(statement),
+            checkpoint.execute(statement),
             Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")
         ));
     }
@@ -4825,7 +4882,7 @@ mod tests {
             "INSERT INTO pairs VALUES ('x:y', 'z'), ('y', 'z:x'), ('x', 'y:z'), ('x', 'z')",
         )
         .unwrap();
-        let PreparedQuery::Read { route, result } = engine
+        let PreparedQuery::Read { route, result, .. } = engine
             .prepare(parse("SELECT * FROM pairs WHERE a = 'x' AND b = 'y:z'").unwrap())
             .unwrap()
         else {
@@ -4845,7 +4902,7 @@ mod tests {
             .unwrap();
         assert!(
             matches!(partial, PreparedQuery::Read { route: RouteIntent::Scan { .. },
-            result: QueryResult::Rows { rows, .. } } if rows.len() == 2)
+            result: QueryResult::Rows { rows, .. }, .. } if rows.len() == 2)
         );
         let extra = execute(
             &mut engine,

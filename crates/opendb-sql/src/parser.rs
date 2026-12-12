@@ -11,14 +11,28 @@ use opendb_storage::commit_stream::{
 };
 
 /// Parse with the unit clock captured by the origin (design §3.6).
-/// The clock is applied at preparation (`prepare_at`); the parser itself
-/// is clock-free apart from constant-folding jsonb literal expressions,
-/// which never carry `now()` in the deferred VALUES/WHERE paths.
-pub fn parse_at(sql: &str, _clock_micros: i64) -> OpenDbResult<Statement> {
-    parse(sql)
+pub fn parse_at(sql: &str, clock_micros: i64) -> OpenDbResult<Statement> {
+    parse_with_clock(sql, Some(clock_micros))
+}
+
+#[cfg(test)]
+#[test]
+fn round_2_update_assignments_use_the_captured_transaction_clock() {
+    let sql = "UPDATE tasks SET started = now(), finished = CURRENT_TIMESTAMP WHERE id = 1 RETURNING started";
+    for _ in 0..2 {
+        let Statement::UpdateWhere { assignments, .. } = parse_at(sql, 123).unwrap() else {
+            panic!("expected UPDATE");
+        };
+        assert_eq!(assignments[0].1, Value::Timestamp(123));
+        assert_eq!(assignments[1].1, Value::Timestamp(123));
+    }
 }
 
 pub fn parse(sql: &str) -> OpenDbResult<Statement> {
+    parse_with_clock(sql, None)
+}
+
+fn parse_with_clock(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     // Sprint 18.A.1.1: strip SQL comments before any keyword sniffing.
     // Drizzle migrations routinely lead with `-- migration description` lines
     // or interleave `/* ... */` notes; the rest of the parser would otherwise
@@ -68,23 +82,23 @@ pub fn parse(sql: &str) -> OpenDbResult<Statement> {
         });
     }
     if upper.starts_with("CREATE TABLE ") {
-        parse_create_table(normalized)
+        parse_create_table(normalized, clock)
     } else if upper.starts_with("CREATE UNIQUE INDEX ") || upper.starts_with("CREATE INDEX ") {
         parse_create_index(normalized)
     } else if upper.starts_with("INSERT INTO ") {
         parse_insert(normalized)
     } else if upper.starts_with("SELECT * FROM ") {
-        parse_select_all(normalized)
+        parse_select_all(normalized, clock)
     } else if upper.starts_with("SELECT ") {
-        parse_select_with_projection(normalized)
+        parse_select_with_projection(normalized, clock)
     } else if upper.starts_with("ALTER TABLE ") {
-        parse_alter_table(normalized)
+        parse_alter_table(normalized, clock)
     } else if upper.starts_with("DELETE FROM ") {
-        parse_delete(normalized)
+        parse_delete(normalized, clock)
     } else if upper.starts_with("UPDATE ") {
-        parse_update(normalized)
+        parse_update(normalized, clock)
     } else if upper.starts_with("DO ") || upper.starts_with("DO$") {
-        parse_do_block(normalized)
+        parse_do_block(normalized, clock)
     } else if upper.starts_with("DROP TABLE ") || upper == "DROP TABLE" {
         parse_drop_table(normalized)
     } else if upper.starts_with("TRUNCATE ") || upper == "TRUNCATE" {
@@ -677,7 +691,7 @@ fn strip_sql_comments(input: &str) -> String {
 }
 
 /// Sprint 13: `UPDATE <table> SET <col1> = <lit1> [, ...] WHERE <pk> = <literal>`.
-fn parse_update(sql: &str) -> OpenDbResult<Statement> {
+fn parse_update(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "UPDATE ")
         .ok_or_else(|| OpenDbError::Sql("invalid UPDATE".to_owned()))?
         .trim();
@@ -701,14 +715,14 @@ fn parse_update(sql: &str) -> OpenDbResult<Statement> {
 
     let assignments = split_top_level_commas(assignments_text)?
         .into_iter()
-        .map(parse_assignment)
+        .map(|assignment| parse_assignment(assignment, clock))
         .collect::<OpenDbResult<Vec<(String, Value)>>>()?;
     if assignments.is_empty() {
         return Err(OpenDbError::Sql(
             "UPDATE requires at least one SET assignment".to_owned(),
         ));
     }
-    let predicates = parse_predicate_conjunction(predicate_text)?;
+    let predicates = parse_predicate_conjunction(predicate_text, clock)?;
     // Sprint 14.D: the executor is responsible for the PK-equality fast
     // path (it knows the schema). The parser unconditionally produces
     // `UpdateWhere`.
@@ -720,7 +734,7 @@ fn parse_update(sql: &str) -> OpenDbResult<Statement> {
     })
 }
 
-fn parse_assignment(raw: &str) -> OpenDbResult<(String, Value)> {
+fn parse_assignment(raw: &str, clock: Option<i64>) -> OpenDbResult<(String, Value)> {
     let equals_positions = equality_positions_outside_quotes(raw)?;
     let Some(equals_pos) = equals_positions.first().copied() else {
         return Err(OpenDbError::Sql(format!("invalid SET assignment: {raw}")));
@@ -737,10 +751,13 @@ fn parse_assignment(raw: &str) -> OpenDbResult<(String, Value)> {
             "SET assignment requires column and literal: {raw}"
         )));
     }
-    Ok((unqualified_column_name(column), parse_value(value_text)?))
+    Ok((
+        unqualified_column_name(column),
+        parse_value(value_text, clock)?,
+    ))
 }
 
-fn parse_delete(sql: &str) -> OpenDbResult<Statement> {
+fn parse_delete(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "DELETE FROM ")
         .ok_or_else(|| OpenDbError::Sql("invalid DELETE".to_owned()))?
         .trim();
@@ -762,7 +779,7 @@ fn parse_delete(sql: &str) -> OpenDbResult<Statement> {
         return Err(OpenDbError::Sql("DELETE requires a table".to_owned()));
     }
     let predicates = match predicate_text {
-        Some(text) => parse_predicate_conjunction(text)?,
+        Some(text) => parse_predicate_conjunction(text, clock)?,
         None => Vec::new(),
     };
     Ok(Statement::DeleteWhere {
@@ -772,7 +789,7 @@ fn parse_delete(sql: &str) -> OpenDbResult<Statement> {
     })
 }
 
-fn parse_alter_table(sql: &str) -> OpenDbResult<Statement> {
+fn parse_alter_table(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "ALTER TABLE ")
         .ok_or_else(|| OpenDbError::Sql("invalid ALTER TABLE".to_owned()))?
         .trim();
@@ -782,7 +799,7 @@ fn parse_alter_table(sql: &str) -> OpenDbResult<Statement> {
         // Sprint 18.A.1.2: `ADD COLUMN IF NOT EXISTS`. Wrap in DoBlock so a
         // duplicate-column error becomes a no-op.
         let (after, swallow) = strip_if_not_exists(after);
-        let column = parse_column_definition(after.trim())?;
+        let column = parse_column_definition(after.trim(), clock)?;
         let inner = Statement::AlterTable {
             table: unquote_identifier(table_name),
             op: AlterTableOp::AddColumn(column),
@@ -1174,7 +1191,7 @@ fn parse_create_index(sql: &str) -> OpenDbResult<Statement> {
     })
 }
 
-fn parse_do_block(sql: &str) -> OpenDbResult<Statement> {
+fn parse_do_block(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let trimmed = sql.trim();
     let after_do = trimmed[2..].trim_start();
     let body = after_do
@@ -1222,7 +1239,7 @@ fn parse_do_block(sql: &str) -> OpenDbResult<Statement> {
     }
     let inner = split_statements(unwrapped_text)
         .into_iter()
-        .map(|stmt| parse(&stmt))
+        .map(|stmt| parse_with_clock(&stmt, clock))
         .collect::<OpenDbResult<Vec<_>>>()?;
     Ok(Statement::DoBlock {
         inner,
@@ -1297,7 +1314,7 @@ fn strip_optional_terminators(input: &str) -> &str {
     input.trim_end_matches(';').trim()
 }
 
-fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
+fn parse_create_table(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "CREATE TABLE ")
         .ok_or_else(|| OpenDbError::Sql("invalid CREATE TABLE".to_owned()))?;
     // Sprint 18.A.1.2: optional `IF NOT EXISTS` clause — Drizzle emits this
@@ -1336,7 +1353,7 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
                     "multiple primary keys for table".to_owned(),
                 ));
             }
-        } else if let Some(column) = parse_table_member(entry)? {
+        } else if let Some(column) = parse_table_member(entry, clock)? {
             columns.push(column);
         }
     }
@@ -1520,7 +1537,7 @@ fn keyword_tail<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
 /// FK constraints are typically re-added later via
 /// `ALTER TABLE ADD CONSTRAINT` (which IS supported), so referential
 /// integrity is preserved end-to-end on a full migration replay.
-fn parse_table_member(raw: &str) -> OpenDbResult<Option<ColumnDefinition>> {
+fn parse_table_member(raw: &str, clock: Option<i64>) -> OpenDbResult<Option<ColumnDefinition>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -1537,10 +1554,10 @@ fn parse_table_member(raw: &str) -> OpenDbResult<Option<ColumnDefinition>> {
     if is_table_constraint {
         return Ok(None);
     }
-    Ok(Some(parse_column_definition(trimmed)?))
+    Ok(Some(parse_column_definition(trimmed, clock)?))
 }
 
-fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
+fn parse_column_definition(raw: &str, clock: Option<i64>) -> OpenDbResult<ColumnDefinition> {
     let trimmed = raw.trim();
     let tokens = split_definition_tokens(trimmed)?;
     if tokens.len() < 2 {
@@ -1595,7 +1612,7 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
                     default = Some(DefaultExpr::Now);
                     index += 2;
                 } else {
-                    let mut value = parse_value(candidate)?;
+                    let mut value = parse_value(candidate, clock)?;
                     if data_type == ColumnType::Json
                         && let Value::Text(text) = &value
                     {
@@ -2058,10 +2075,10 @@ const MAX_EXPR_DEPTH: usize = 100;
 /// through `parse_literal_value`. INSERT VALUES and WHERE predicates use
 /// `parse_value_deferred` instead so evaluation happens in the executor
 /// after relation resolution.
-fn parse_value(value: &str) -> OpenDbResult<Value> {
+fn parse_value(value: &str, clock: Option<i64>) -> OpenDbResult<Value> {
     let (parsed, expr) = parse_value_deferred(value, false)?;
     match expr {
-        Some(expr) => crate::executor::eval_select_expr(&expr),
+        Some(expr) => crate::executor::eval_select_expr_at(&expr, clock),
         None => Ok(parsed),
     }
 }
@@ -2146,7 +2163,7 @@ fn strip_json_cast_suffix(value: &str) -> Option<&str> {
     None
 }
 
-fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
+fn parse_select_all(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "SELECT * FROM ")
         .ok_or_else(|| OpenDbError::Sql("invalid SELECT".to_owned()))?
         .trim();
@@ -2156,7 +2173,7 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
         || upper_rest_for_join.contains(" LEFT JOIN ")
         || upper_rest_for_join.contains(" JOIN ")
     {
-        return parse_select_with_join(rest);
+        return parse_select_with_join(rest, clock);
     }
 
     // Sprint 10: split off trailing OFFSET / LIMIT / ORDER BY clauses
@@ -2175,7 +2192,7 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
     {
         let table = rest[..where_pos].trim();
         let predicate_text = rest[where_pos + " WHERE ".len()..].trim();
-        let predicates = parse_predicate_conjunction(predicate_text)?;
+        let predicates = parse_predicate_conjunction(predicate_text, clock)?;
         (table, predicates)
     } else {
         (rest.trim(), Vec::new())
@@ -2197,7 +2214,7 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
         None => Vec::new(),
     };
     let having = match having_text.as_deref() {
-        Some(text) => parse_having(text)?,
+        Some(text) => parse_having(text, clock)?,
         None => Vec::new(),
     };
     Ok(Statement::SelectAll {
@@ -2215,15 +2232,15 @@ fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
 /// Sprint 15.C: parse a HAVING clause as a conjunction of agg-or-column
 /// comparison predicates. Mirrors `parse_predicate_conjunction` but the LHS is
 /// allowed to be `count(*)` / `sum(c)` / etc.
-fn parse_having(text: &str) -> OpenDbResult<Vec<HavingPredicate>> {
+fn parse_having(text: &str, clock: Option<i64>) -> OpenDbResult<Vec<HavingPredicate>> {
     let parts = split_top_level_and(text)?;
     parts
         .into_iter()
-        .map(parse_having_predicate)
+        .map(|predicate| parse_having_predicate(predicate, clock))
         .collect::<OpenDbResult<Vec<_>>>()
 }
 
-fn parse_having_predicate(raw: &str) -> OpenDbResult<HavingPredicate> {
+fn parse_having_predicate(raw: &str, clock: Option<i64>) -> OpenDbResult<HavingPredicate> {
     let trimmed = raw.trim();
     // `find_first_comparison_op` walks left-to-right; but it doesn't skip over
     // parens, so for `count(*) > 5` the first `>` is fine. To be safe against
@@ -2233,7 +2250,7 @@ fn parse_having_predicate(raw: &str) -> OpenDbResult<HavingPredicate> {
     let lhs = trimmed[..op_pos].trim();
     let rhs = trimmed[op_pos + op_len..].trim();
     let expr = parse_aggregate_or_column(lhs)?;
-    let value = parse_value(rhs)?;
+    let value = parse_value(rhs, clock)?;
     Ok(HavingPredicate { expr, op, value })
 }
 
@@ -2325,7 +2342,7 @@ fn parse_group_by(text: &str) -> OpenDbResult<Vec<String>> {
 
 /// Sprint 12.1: parser for `SELECT col1, col2 FROM t [...]` and
 /// `SELECT <expr> [AS alias] [, ...]` (no FROM, driver-level probes).
-fn parse_select_with_projection(sql: &str) -> OpenDbResult<Statement> {
+fn parse_select_with_projection(sql: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     let rest = strip_keyword_prefix(sql, "SELECT ")
         .ok_or_else(|| OpenDbError::Sql("invalid SELECT".to_owned()))?
         .trim();
@@ -2341,7 +2358,7 @@ fn parse_select_with_projection(sql: &str) -> OpenDbResult<Statement> {
         // the legacy column-list path.
         let aggregated = tokens.iter().any(|token| token_is_aggregate(token));
         let synthetic = format!("SELECT * FROM {after_from}");
-        let parsed = parse_select_all(&synthetic)?;
+        let parsed = parse_select_all(&synthetic, clock)?;
         // Build the desired SelectColumns once; reuse for both joined and
         // simple variants below.
         let new_columns = if aggregated {
@@ -2771,7 +2788,7 @@ fn find_keyword_outside_quotes(raw: &str, keyword: &str) -> Option<usize> {
     None
 }
 
-fn parse_select_with_join(rest: &str) -> OpenDbResult<Statement> {
+fn parse_select_with_join(rest: &str, clock: Option<i64>) -> OpenDbResult<Statement> {
     // Strip trailing OFFSET/LIMIT/ORDER BY first (same approach as the
     // simple-select parser).
     let (rest, offset) = take_trailing_keyword_value(rest, " OFFSET ")?;
@@ -2835,7 +2852,7 @@ fn parse_select_with_join(rest: &str) -> OpenDbResult<Statement> {
                     continue;
                 }
             }
-            let pred = parse_joined_predicate(part)?;
+            let pred = parse_joined_predicate(part, clock)?;
             extra.push(pred);
         }
         let (qual_a, qual_b) = equi_join.ok_or_else(|| {
@@ -2887,7 +2904,7 @@ fn parse_select_with_join(rest: &str) -> OpenDbResult<Statement> {
             let unwrapped = strip_optional_outer_parens(text.trim()).to_owned();
             split_top_level_and(&unwrapped)?
                 .into_iter()
-                .map(parse_joined_predicate)
+                .map(|predicate| parse_joined_predicate(predicate, clock))
                 .collect::<OpenDbResult<Vec<_>>>()?
         }
         None => Vec::new(),
@@ -2902,7 +2919,7 @@ fn parse_select_with_join(rest: &str) -> OpenDbResult<Statement> {
         None => Vec::new(),
     };
     let having = match having_text.as_deref() {
-        Some(text) => parse_having(text)?,
+        Some(text) => parse_having(text, clock)?,
         None => Vec::new(),
     };
     Ok(Statement::Select {
@@ -3030,7 +3047,7 @@ fn strip_optional_outer_parens(expr: &str) -> &str {
     inner.trim()
 }
 
-fn parse_joined_predicate(raw: &str) -> OpenDbResult<JoinedPredicate> {
+fn parse_joined_predicate(raw: &str, clock: Option<i64>) -> OpenDbResult<JoinedPredicate> {
     let equals_positions = equality_positions_outside_quotes(raw)?;
     let Some(equals_pos) = equals_positions.first().copied() else {
         return Err(OpenDbError::Sql(
@@ -3058,7 +3075,7 @@ fn parse_joined_predicate(raw: &str) -> OpenDbResult<JoinedPredicate> {
     Ok(JoinedPredicate {
         qualifier: qualified.qualifier,
         column: qualified.column,
-        value: parse_value(value)?,
+        value: parse_value(value, clock)?,
     })
 }
 
@@ -3155,7 +3172,7 @@ fn parse_order_by(text: &str) -> OpenDbResult<OrderBy> {
     Ok(OrderBy { column, direction })
 }
 
-fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
+fn parse_predicate(raw: &str, clock: Option<i64>) -> OpenDbResult<Predicate> {
     // Sprint 14: support `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=` as operators.
     // Sprint 14.C also handles `col IN (v1, v2, ...)`, `col IS NULL`, and
     // `col IS NOT NULL` as alternative predicate shapes.
@@ -3176,7 +3193,7 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
         let values_text = &rest[open + 1..close];
         let values = split_top_level_commas(values_text)?
             .into_iter()
-            .map(parse_value)
+            .map(|value| parse_value(value, clock))
             .collect::<OpenDbResult<Vec<Value>>>()?;
         if values.is_empty() {
             return Err(OpenDbError::Sql("IN list must not be empty".to_owned()));
@@ -3221,13 +3238,13 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
 }
 
 /// Sprint 14.B: parse a conjunctive WHERE clause (`a = 1 AND b > 2 AND ...`).
-fn parse_predicate_conjunction(raw: &str) -> OpenDbResult<Vec<Predicate>> {
+fn parse_predicate_conjunction(raw: &str, clock: Option<i64>) -> OpenDbResult<Vec<Predicate>> {
     // Sprint 19.A: Drizzle wraps conjunctions in parens (`(a=1 AND b=2)`);
     // strip them before splitting on AND so the parts are recognised.
     let unwrapped = strip_optional_outer_parens(raw.trim());
     split_top_level_and(unwrapped)?
         .into_iter()
-        .map(|part| parse_predicate(part.trim()))
+        .map(|part| parse_predicate(part.trim(), clock))
         .collect()
 }
 
