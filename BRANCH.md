@@ -1,0 +1,76 @@
+# feat: INSERT ... SELECT and generate_series (ODB-SQL-23)
+
+## Objective
+Implement `INSERT INTO <table> [(columns)] SELECT ...` for any SELECT the
+engine already supports (single-table, joined, expression, WHERE, ORDER BY,
+LIMIT/OFFSET) and the set-returning `generate_series(start, stop [, step])`
+for integers in FROM (including as an INSERT ... SELECT source), with
+PostgreSQL semantics: column-count (42601) and type-coercion (42804) errors,
+constraint SQLSTATEs (23505 unique, 23502 not-null, 23503 foreign key), one
+all-or-nothing write, `INSERT 0 n` command tag, RETURNING, and a configurable
+materialized-source row bound (SQLSTATE 54000 beyond it).
+
+## Scope / Guardrails
+- Scope limited to the SQL parser/executor, SQLSTATE message prefixes in the
+  storage projection, and pgwire SQLSTATE decoding plus its end-to-end test.
+- Make-only workflow; branch work in worktree `tmp/sql23`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+- `generate_series` is integer-only: the engine has no interval type
+  (`ColumnType`/`Value` carry no interval variant), so the timestamp overload
+  is documented as unsupported rather than approximated.
+- The bound defaults to 1,000,000 materialized source rows and is configurable
+  on `SqlEngine` (`with_max_source_rows` / `set_max_source_rows`).
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `BRANCH.md`
+  - `crates/opendb-sql/src/ast.rs`
+  - `crates/opendb-sql/src/parser.rs`
+  - `crates/opendb-sql/src/executor.rs`
+  - `crates/opendb-storage/src/row_projection.rs`
+  - `crates/opendb-node/src/pgwire.rs`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+  - `.track/**`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `crates/opendb-node/src/database.rs`
+  - `docs/integration/sentropic-on-opendb.md`
+- **Exception process**:
+  - Declare exception ID `BRxx-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+
+## Plan / Todo (lot-based)
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/sql23` on branch `feat/sql-insert-select`, cut from main.
+  - [x] Confirm scope boundaries above; no exception declared.
+- [ ] **Lot 1 — AST nodes**
+  - [ ] Add `Statement::InsertSelect`, `Statement::SelectSeries`, `GenerateSeries` types.
+  - [ ] Lot gate: `make lint` + `make test-sql`
+- [ ] **Lot 2 — Parser**
+  - [ ] Parse `INSERT INTO t [(cols)] SELECT ... [RETURNING ...]` reusing every read-SELECT parser.
+  - [ ] Parse `FROM generate_series(...) [AS] alias[(col)]` with projection expressions, WHERE, ORDER BY, LIMIT/OFFSET.
+  - [ ] Parser unit tests for both forms and their malformed inputs.
+  - [ ] Lot gate: `make lint` + `make test-sql`
+- [ ] **Lot 3 — Executor**
+  - [ ] Execute series SELECTs with the configurable materialization bound (54000).
+  - [ ] Execute INSERT ... SELECT as one all-or-nothing write with `INSERT 0 n` and RETURNING.
+  - [ ] Prefix constraint/coercion errors with SQLSTATEs (23505, 23502, 23503, 42804, 42601).
+  - [ ] Executor unit tests (supported SELECT shapes, errors, atomicity, bound).
+  - [ ] Lot gate: `make lint` + `make test-sql` + `make test-storage`
+- [ ] **Lot 4 — pgwire**
+  - [ ] Decode the new SQLSTATE prefixes onto the wire.
+  - [ ] End-to-end pgwire test: INSERT ... SELECT from generate_series, tag and error code.
+  - [ ] Lot gate: `make lint` + `make test-node`
+- [ ] **Lot N — Final validation**
+  - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`, attribution check.
+  - [ ] Report in `.h2a/REPORT.md`; commits left for conductor review (no push).
+  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
