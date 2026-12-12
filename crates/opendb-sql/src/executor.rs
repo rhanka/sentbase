@@ -2835,6 +2835,8 @@ impl SqlEngine {
     /// row, then apply ORDER BY and LIMIT/OFFSET. Generation is bounded
     /// by `max_source_rows` (SQLSTATE 54000 beyond it); with a LIMIT and
     /// no ORDER BY, generation stops once enough rows pass the filter.
+    /// Both bounds are checked before a candidate row is built or
+    /// projected, so an oversized source reports 54000 first.
     fn select_series(
         &self,
         source: &crate::ast::SeriesSource,
@@ -2924,6 +2926,11 @@ impl SqlEngine {
             {
                 break;
             }
+            // The scan limit applies to the candidate about to be
+            // evaluated, so a row beyond the bound is never built.
+            if needed.is_some() && scanned >= max {
+                return Err(materialized_source_too_large_error(bound));
+            }
             scanned += 1;
             let mut row: std::collections::BTreeMap<String, Value> =
                 std::collections::BTreeMap::new();
@@ -2938,20 +2945,19 @@ impl SqlEngine {
                 );
             }
             if predicates_match(&row, predicate)? {
+                // Bound the materialized source before the excess row is
+                // projected, so 54000 wins over any error it would raise.
+                if passing.len() as u128 + 1 > max {
+                    return Err(materialized_source_too_large_error(bound));
+                }
                 let mut projected = Vec::with_capacity(items.len());
                 for item in items {
                     projected.push(eval_select_expr_with_row(&item.expr, Some(&row))?);
                 }
                 passing.push((current, projected));
-                if passing.len() as u128 > max {
-                    return Err(materialized_source_too_large_error(bound));
-                }
                 if needed.is_some_and(|n| passing.len() as u128 >= n) {
                     break;
                 }
-            }
-            if needed.is_some() && scanned > max {
-                return Err(materialized_source_too_large_error(bound));
             }
             match current.checked_add(source.step) {
                 Some(next) => current = next,
@@ -8671,5 +8677,20 @@ mod tests {
             error.to_string().contains("waiting for key reservation"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn review_r2_series_bound_precedes_the_candidate_row() {
+        // A zero bound makes every candidate excess, so both the scan limit
+        // and the materialization check have to run before the candidate is
+        // projected or filtered: 54000 wins over their errors.
+        let mut engine = SqlEngine::default().with_max_source_rows(0);
+        for sql in [
+            "SELECT n || n FROM generate_series(1, 3) AS g(n) LIMIT 1",
+            "SELECT n FROM generate_series(1, 3) AS g(n) WHERE jsonb_build_object(n) IS NOT NULL LIMIT 1",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("54000:"), "{sql}: {error}");
+        }
     }
 }
