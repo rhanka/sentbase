@@ -4,6 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Design §3.10 (BR08-EX1): fixture authenticator and forward ingress
+# wiring exist only in a separate test build, never in the release
+# binary resolved without this feature.
+test-forward-auth = []
+
 [dependencies]
 futures.workspace = true
 opendb-common = { path = "../opendb-common" }
