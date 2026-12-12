@@ -11,11 +11,10 @@ use openraft::raft::{
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{
-    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
-    RaftStateMachine, Snapshot, SnapshotMeta,
+    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
 use openraft::type_config::alias::{
-    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use openraft::{BasicNode, Config, EntryPayload, LogState, Raft, SnapshotPolicy, StoredMembership};
 use openraft_legacy::network_v1::{
@@ -23,6 +22,7 @@ use openraft_legacy::network_v1::{
 };
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::RangeBounds;
@@ -31,8 +31,11 @@ use std::sync::Arc;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::time::Instant;
 
 const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
+const MAX_RAFT_COMMAND_LEN: usize = 15 * 1024 * 1024;
 /// Design §3.4: state format v2 adds `applied_wal_len` (`W`) and the
 /// rejection map keyed by full log ID. Format v1 documents still load and
 /// migrate at startup (R1 derives `W`, R3 persists v2).
@@ -42,7 +45,8 @@ const RAFT_STORE_FILE: &str = "raft-state.json";
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
 type RootRangeEntry = EntryOf<RootRangeTypeConfig>;
-pub(crate) type RootRangeLogId = LogIdOf<RootRangeTypeConfig>;
+pub type RootRangeLogId =
+    openraft::LogId<openraft::impls::leader_id_adv::LeaderId<u64, OpenDbRaftNodeId>>;
 pub(crate) type RootRangeCommittedLeaderId =
     openraft::type_config::alias::CommittedLeaderIdOf<RootRangeTypeConfig>;
 type RootRangeSnapshotMeta = SnapshotMetaOf<RootRangeTypeConfig>;
@@ -73,10 +77,25 @@ pub(crate) enum RootRangeResponse {
     Noop,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PublishedPrefix {
+    pub last_applied: Option<RootRangeLogId>,
+    pub records: u64,
+    pub wal_len: u64,
+}
+
+pub(crate) struct RaftWriteFence {
+    pub leader: RootRangeCommittedLeaderId,
+    pub base: RootRangeLogId,
+    pub submission: Instant,
+    pub outcome: Instant,
+}
+
 pub(crate) struct RootRangeRaftHarness {
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     store: RootRangeRaftStore,
+    published: watch::Receiver<PublishedPrefix>,
 }
 
 impl RootRangeRaftHarness {
@@ -93,6 +112,7 @@ impl RootRangeRaftHarness {
             bootstrap_replica_node_ids,
         );
         let store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
+        let published = store.state.0.lock().await.published.subscribe();
         let harness_store = store.clone();
         let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
         let config = Arc::new(root_range_raft_config()?);
@@ -110,6 +130,7 @@ impl RootRangeRaftHarness {
             raft,
             members,
             store: harness_store,
+            published,
         })
     }
 
@@ -145,6 +166,7 @@ impl RootRangeRaftHarness {
         self.initialize_cluster().await
     }
 
+    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         command: RootRangeCommand,
@@ -169,155 +191,190 @@ impl RootRangeRaftHarness {
         }
     }
 
-    /// Sample `(E, A, W)` together under the store mutex (design §3.1
-    /// step 2): last log ID, applied-record count and the published WAL
-    /// byte boundary. The lock is released on return; callers resample
-    /// rather than holding it across execution or waits.
-    pub(crate) async fn sample_store_fence(&self) -> (Option<RootRangeLogId>, u64, Option<u64>) {
-        let state = self.store.state.0.lock().await;
-        (
-            state.last_log_id(),
-            state.applied_normal_count as u64,
-            state.applied_wal_len,
-        )
+    pub(crate) fn published_prefix(&self) -> PublishedPrefix {
+        *self.published.borrow()
     }
 
-    /// Rule P submission (design §3.2): one command through
-    /// `client_write_many` with `expect_leader((T,L))` and the pinned
-    /// last log ID `B`. Definite pre-append rejections map to
-    /// `NotLeader` (forward) or `Busy` (stale base); any unresolved
-    /// possible enqueue maps to `OutcomeUnknown` (08007) and marks the
-    /// lane degraded until the spawned observer sees a definitive result.
+    pub(crate) async fn sample_store_fence(&self) -> (Option<RootRangeLogId>, PublishedPrefix) {
+        let state = self.store.state.0.lock().await;
+        (state.last_log_id(), self.published_prefix())
+    }
+
+    pub(crate) async fn wait_for_store_change(&self) {
+        let mut published = self.published.clone();
+        published.borrow_and_update();
+        let mut metrics = self.raft.metrics();
+        use openraft::async_runtime::WatchReceiver;
+        metrics.borrow_and_update();
+        tokio::select! {
+            _ = published.changed() => {},
+            _ = metrics.changed() => {},
+        }
+    }
+
+    pub(crate) async fn wait_for_applied(
+        &self,
+        floor: RootRangeLogId,
+        deadline: Instant,
+    ) -> OpenDbResult<()> {
+        let mut published = self.published.clone();
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                let applied = published.borrow_and_update().last_applied;
+                if applied.is_some_and(|id| id.index >= floor.index) {
+                    let state = self.store.state.0.lock().await;
+                    return match state.logs.get(&floor.index) {
+                        Some(entry) if entry.log_id == floor => Ok(()),
+                        _ => Err(OpenDbError::Storage(
+                            "session floor differs from retained Raft log".to_owned(),
+                        )),
+                    };
+                }
+                if published.changed().await.is_err() {
+                    return Err(OpenDbError::Busy(
+                        "Raft publication is unavailable".to_owned(),
+                    ));
+                }
+            }
+        })
+        .await
+        .map_err(|_| OpenDbError::Busy("local apply did not reach the session floor".to_owned()))?
+    }
+
+    /// A pending send is cancellable before enqueue. Once the send succeeds, spawn
+    /// the observer before yielding again so the request can be cancelled safely.
     pub(crate) async fn submit_expect(
         &self,
         command: RootRangeCommand,
-        expected_leader: RootRangeCommittedLeaderId,
-        expected_last_log_id: Option<RootRangeLogId>,
-        timeout: std::time::Duration,
-        degraded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fence: RaftWriteFence,
+        reservation_timeout: std::time::Duration,
+        guard: OwnedMutexGuard<()>,
+        degraded: Arc<std::sync::atomic::AtomicBool>,
     ) -> OpenDbResult<(RootRangeResponse, RootRangeLogId)> {
         use openraft::raft::WriteOption;
-        let mut option = WriteOption::expect_leader(expected_leader);
-        if let Some(last) = expected_last_log_id {
-            option = option.with_last_log_id(last);
-        }
-        let call = self.raft.client_write_many([command], option);
-        let mut stream = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                return Err(OpenDbError::OutcomeUnknown(format!(
-                    "root range raft core stopped before admission: {err}"
-                )));
+        use std::sync::atomic::Ordering;
+
+        let enqueue = self.raft.client_write_many(
+            [command],
+            WriteOption::expect_leader(fence.leader).with_last_log_id(fence.base),
+        );
+        tokio::pin!(enqueue);
+        let expired = || OpenDbError::Busy("proposal deadline expired before enqueue".to_owned());
+        let send = std::future::poll_fn(|cx| {
+            if Instant::now() >= fence.submission {
+                return std::task::Poll::Ready(Err(expired()));
             }
-            Err(_) => {
-                return Err(OpenDbError::OutcomeUnknown(
-                    "root range raft write admission timed out; outcome unknown".to_owned(),
-                ));
-            }
+            enqueue.as_mut().poll(cx).map(|result| {
+                result.map_err(|err| {
+                    OpenDbError::Busy(format!("Raft queue closed before enqueue: {err}"))
+                })
+            })
+        });
+        let mut stream = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(fence.submission) => return Err(expired()),
+            result = send => result?,
         };
-        match tokio::time::timeout(timeout, stream.next()).await {
-            Ok(Some(Ok(Ok(write_response)))) => {
-                Ok((write_response.response, write_response.log_id))
-            }
-            Ok(Some(Ok(Err(err)))) => Err(match err {
-                ClientWriteError::ForwardToLeader(forward) => OpenDbError::NotLeader {
-                    leader_id: forward.leader_id,
-                    leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
-                },
-                ClientWriteError::PreconditionFailed(_) => {
-                    OpenDbError::Busy("stale proposal base".to_owned())
+        let expiry = Instant::now() + reservation_timeout;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut guard = Some(guard);
+            let item = tokio::select! {
+                item = stream.next() => item,
+                _ = tokio::time::sleep_until(expiry) => {
+                    degraded.store(true, Ordering::SeqCst);
+                    drop(guard.take());
+                    stream.next().await
                 }
-                other => OpenDbError::OutcomeUnknown(format!(
-                    "root range raft write outcome unknown: {other}"
+            };
+            let result = match item {
+                Some(Ok(Ok(response))) => Ok((response.response, response.log_id)),
+                Some(Ok(Err(ClientWriteError::ForwardToLeader(forward)))) => {
+                    Err(OpenDbError::NotLeader {
+                        leader_id: forward.leader_id,
+                        leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+                    })
+                }
+                Some(Ok(Err(ClientWriteError::PreconditionFailed(_)))) => {
+                    Err(OpenDbError::Busy("stale proposal base".to_owned()))
+                }
+                Some(Ok(Err(error))) => Err(OpenDbError::OutcomeUnknown(error.to_string())),
+                Some(Err(error)) => Err(OpenDbError::OutcomeUnknown(error.to_string())),
+                None => Err(OpenDbError::OutcomeUnknown(
+                    "Raft write stream ended without a definitive result".to_owned(),
                 )),
-            }),
-            Ok(Some(Err(err))) => Err(OpenDbError::OutcomeUnknown(format!(
-                "root range raft write stream failed: {err}"
-            ))),
-            Ok(None) => Err(OpenDbError::OutcomeUnknown(
-                "root range raft write stream ended without a result; outcome unknown".to_owned(),
+            };
+            degraded.store(
+                matches!(result, Err(OpenDbError::OutcomeUnknown(_))),
+                Ordering::SeqCst,
+            );
+            drop(guard);
+            let _ = sender.send(result);
+        });
+        match tokio::time::timeout_at(fence.outcome, receiver).await {
+            Ok(Ok(result)) => result,
+            _ => Err(OpenDbError::OutcomeUnknown(
+                "Raft write has no definitive result by the client deadline".to_owned(),
             )),
-            Err(_) => {
-                // Possible enqueue with no definitive result: degrade the
-                // lane and observe the original stream exactly once.
-                degraded.store(true, std::sync::atomic::Ordering::SeqCst);
-                tokio::spawn(async move {
-                    while let Some(item) = stream.next().await {
-                        let definitive = matches!(
-                            item,
-                            Ok(Ok(_)
-                                | Err(ClientWriteError::ForwardToLeader(_)
-                                    | ClientWriteError::PreconditionFailed(_)))
-                        );
-                        if definitive {
-                            degraded.store(false, std::sync::atomic::Ordering::SeqCst);
-                            break;
-                        }
-                        if matches!(item, Ok(Err(_)) | Err(_)) {
-                            // Discarded/fatal: outcome stays unknown; the
-                            // lane needs core recovery (design §3.8).
-                            break;
-                        }
-                    }
-                });
-                Err(OpenDbError::OutcomeUnknown(
-                    "root range raft write timed out after possible enqueue; outcome unknown"
-                        .to_owned(),
-                ))
-            }
         }
     }
 
-    /// Rule N fence (design §3.2): a fresh ReadIndex barrier for the same
-    /// leader at the same pinned log ID `B`, ready on this node. Any
-    /// mismatch is a definite 57P03 (`NotLeader`/`Busy`).
     pub(crate) async fn confirm_read_index(
         &self,
         expected_leader: &RootRangeCommittedLeaderId,
-        expected_last_log_id: Option<&RootRangeLogId>,
-        timeout: std::time::Duration,
+        base: Option<&RootRangeLogId>,
+        deadline: Instant,
     ) -> OpenDbResult<()> {
-        let linearizer = self
-            .raft
-            .get_read_linearizer(ReadPolicy::ReadIndex)
-            .await
-            .map_err(|err| {
-                if let Some(forward) = err.forward_to_leader() {
-                    OpenDbError::NotLeader {
-                        leader_id: forward.leader_id,
-                        leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+        tokio::time::timeout_at(deadline, async {
+            let linearizer = self
+                .raft
+                .get_read_linearizer(ReadPolicy::ReadIndex)
+                .await
+                .map_err(|err| {
+                    if let Some(forward) = err.forward_to_leader() {
+                        OpenDbError::NotLeader {
+                            leader_id: forward.leader_id,
+                            leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+                        }
+                    } else {
+                        OpenDbError::Busy(format!("read index barrier unavailable: {err}"))
                     }
-                } else {
-                    OpenDbError::Busy(format!("read index barrier unavailable: {err}"))
-                }
-            })?;
-        let barrier_leader = format!("{:?}", linearizer.noop_log_id().leader_id);
-        if barrier_leader != format!("{expected_leader:?}") {
-            return Err(OpenDbError::Busy(
-                "read index barrier leader mismatch".to_owned(),
-            ));
-        }
-        if let Some(expected) = expected_last_log_id {
-            let barrier_at = format!("{:?}", linearizer.read_log_id().log_id());
-            if barrier_at != format!("{expected:?}") {
+                })?;
+            if &linearizer.noop_log_id().leader_id != expected_leader {
                 return Err(OpenDbError::Busy(
-                    "read index barrier log id mismatch".to_owned(),
+                    "read index barrier leader mismatch".to_owned(),
                 ));
             }
-        }
-        match linearizer.try_await_ready(&self.raft, Some(timeout)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(OpenDbError::Busy(
-                "read index barrier not ready before deadline".to_owned(),
-            )),
-            Err(err) => Err(OpenDbError::Storage(format!(
-                "root range read index barrier failed: {err}"
-            ))),
-        }
+            if Some(linearizer.read_log_id().log_id()) != base {
+                return Err(OpenDbError::Busy("stale proposal base".to_owned()));
+            }
+            linearizer
+                .try_await_ready(&self.raft, None)
+                .await
+                .map_err(|err| OpenDbError::Busy(format!("read index barrier failed: {err}")))?
+                .map_err(|err| OpenDbError::Busy(format!("read index barrier not ready: {err}")))?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| OpenDbError::Busy("read index barrier deadline expired".to_owned()))?
     }
 
     pub(crate) async fn is_leader(&self, node_id: OpenDbRaftNodeId) -> bool {
         self.raft.current_leader().await == Some(node_id)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn pause_apply(&self) -> OwnedMutexGuard<()> {
+        self.store.apply_gate.clone().lock_owned().await
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    pub(crate) async fn elect_fixture(&self) -> OpenDbResult<()> {
+        self.raft
+            .trigger()
+            .elect(false)
+            .await
+            .map_err(|error| OpenDbError::Storage(format!("request fixture election: {error}")))
     }
 
     pub(crate) async fn ensure_linearizable_leader(&self) -> Result<(), Box<LeaderCheckError>> {
@@ -374,7 +431,7 @@ impl RootRangeRaftHarness {
         self.serve_peer_rpc_with_listener(listener).await
     }
 
-    async fn serve_peer_rpc_with_listener(
+    pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
     ) -> OpenDbResult<()> {
@@ -407,30 +464,26 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
-                // Snapshots stay disabled (`SnapshotPolicy::Never`); surface the leader vote so a
-                // follower steps down on a higher-term snapshot leader, then refuse the chunk.
-                // Surface the vote through a harmless empty snapshot install that cannot panic
-                // (last_log_id None) and does not touch peer-controlled log ids. The reply keeps
-                // the node's vote, including the higher vote a refused stale sender must adopt.
-                let vote = rpc.vote;
-                let dummy = Snapshot {
-                    meta: SnapshotMeta {
-                        last_log_id: None,
-                        last_membership: StoredMembership::default(),
-                    },
-                    snapshot: (),
-                };
-                let response = match self.raft.install_full_snapshot(vote, dummy).await {
-                    // The node holds a strictly higher vote than the sender: answer Ok with it so
-                    // the deposed leader steps down on this RPC instead of reading a Fatal as
-                    // Unreachable and keeping its stale leadership.
-                    Ok(response) if response.vote > vote => Ok(InstallSnapshotResponse {
-                        vote: response.vote,
-                    }),
+                // Observe the leader vote using an empty append with no commit index.
+                // Sending a dummy install through the state machine can stop the core
+                // when storage refuses installation, preventing it from serving requests.
+                let observed = self
+                    .raft
+                    .append_entries(AppendEntriesRequest {
+                        vote: rpc.vote,
+                        prev_log_id: None,
+                        entries: Vec::new(),
+                        leader_commit: None,
+                    })
+                    .await;
+                let response = match observed {
+                    Ok(Err(openraft::raft::AppendError::HigherVote(vote))) => {
+                        Ok(InstallSnapshotResponse { vote })
+                    }
                     // Refuse with a Fatal that the 0.9/0.10 senders map to Unreachable, backing
                     // the leader replication off instead of resetting the chunk offset to 0
                     // forever.
-                    Ok(_) | Err(_) => {
+                    _ => {
                         let err = openraft::StorageError::write_snapshot(
                             None,
                             <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
@@ -461,6 +514,7 @@ impl RootRangeRaftHarness {
     }
 }
 
+#[cfg(test)]
 fn map_client_write_error(
     err: RaftError<RootRangeTypeConfig, ClientWriteError<RootRangeTypeConfig>>,
 ) -> OpenDbError {
@@ -503,6 +557,8 @@ impl SharedRaftLogStore {
 #[derive(Clone, Debug)]
 struct RootRangeRaftStore {
     state: SharedRaftLogStore,
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 // openraft 0.10 removed `RaftStorage` and its `Adaptor`: an application implements the log
@@ -540,6 +596,8 @@ struct RootRangeRaftStoreState {
     applied_wal_len: Option<u64>,
     /// Deterministic apply rejections keyed by full log ID (§3.4 S2/S4).
     rejections: BTreeMap<String, String>,
+    published: watch::Sender<PublishedPrefix>,
+    apply_failed: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -559,7 +617,7 @@ struct PersistedRootRangeRaftStoreState {
     applied_wal_len: Option<u64>,
     /// v2 only; absent (empty) in v1 documents.
     #[serde(default)]
-    rejections: BTreeMap<String, String>,
+    rejections: Option<BTreeMap<String, String>>,
 }
 
 impl RootRangeRaftStore {
@@ -571,40 +629,41 @@ impl RootRangeRaftStore {
         .await?;
         Ok(Self {
             state: SharedRaftLogStore::new(state),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }
 
 impl RootRangeRaftStoreState {
     async fn load(root_range: Arc<RootRange>, state_path: PathBuf) -> OpenDbResult<Self> {
-        let persisted = match fs::read(&state_path).await {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<PersistedRootRangeRaftStoreState>(&bytes).map_err(
-                    |err| {
-                        OpenDbError::Storage(format!(
-                            "decode root range raft state {}: {err}",
-                            state_path.display()
-                        ))
-                    },
-                )?,
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(OpenDbError::Storage(format!(
-                    "read root range raft state {}: {err}",
-                    state_path.display()
-                )));
-            }
-        };
+        let state_file = state_path.clone();
+        let persisted = tokio::task::spawn_blocking(move || {
+            let file = match std::fs::File::open(&state_file) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(storage_file_error(
+                        &state_file,
+                        "open retained state",
+                        error,
+                    ));
+                }
+            };
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .map(Some)
+                .map_err(|error| storage_file_error(&state_file, "decode retained state", error))
+        })
+        .await
+        .map_err(|error| storage_file_error(&state_path, "read retained state task", error))??;
 
         match persisted {
             Some(persisted) => Self::from_persisted(root_range, state_path, persisted).await,
             None => {
-                let existing_records = root_range.replay().await?;
-                if !existing_records.is_empty() {
+                let existing_bytes = root_range.wal.byte_len().await?;
+                if existing_bytes != 0 {
                     return Err(OpenDbError::Storage(format!(
-                        "root range WAL has {} records but raft state {} is missing",
-                        existing_records.len(),
+                        "root range WAL has {existing_bytes} bytes but raft state {} is missing",
                         state_path.display()
                     )));
                 }
@@ -628,9 +687,7 @@ impl RootRangeRaftStoreState {
         // the suffix, then R3 publish/migrate — all before serving.
         let verified_wal_len =
             validate_persisted_state_matches_wal(&root_range, &state_path, &persisted).await?;
-        if root_range.wal.byte_len().await? != verified_wal_len {
-            root_range.wal.truncate_and_sync(verified_wal_len).await?;
-        }
+        root_range.wal.truncate_and_sync(verified_wal_len).await?;
 
         let state = Self {
             root_range,
@@ -644,14 +701,25 @@ impl RootRangeRaftStoreState {
             last_purged_log_id: persisted.last_purged_log_id,
             applied_normal_count: persisted.applied_normal_count,
             applied_wal_len: Some(verified_wal_len),
-            rejections: persisted.rejections,
+            rejections: persisted.rejections.unwrap_or_default(),
+            published: watch::Sender::new(PublishedPrefix::default()),
+            apply_failed: false,
         };
         if persisted.version == RAFT_STORE_VERSION_V1 {
             // R3: persist the migrated metadata as v2 before publishing.
             state.persist().await.map_err(|err| {
                 OpenDbError::Storage(format!("persist migrated root range raft state: {err}"))
             })?;
+        } else {
+            let file = fs::File::open(&state.state_path)
+                .await
+                .map_err(|err| storage_file_error(&state.state_path, "open retained state", err))?;
+            file.sync_all()
+                .await
+                .map_err(|err| storage_file_error(&state.state_path, "sync retained state", err))?;
+            sync_directory(&state.state_path, containing_dir(&state.state_path)).await?;
         }
+        state.publish();
         Ok(state)
     }
 
@@ -669,10 +737,25 @@ impl RootRangeRaftStoreState {
             applied_normal_count: 0,
             applied_wal_len: Some(0),
             rejections: BTreeMap::new(),
+            published: watch::Sender::new(PublishedPrefix::default()),
+            apply_failed: false,
         }
     }
 
+    fn publish(&self) {
+        self.published.send_replace(PublishedPrefix {
+            last_applied: self.last_applied,
+            records: self.applied_normal_count as u64,
+            wal_len: self.applied_wal_len.expect("verified WAL boundary"),
+        });
+    }
+
     async fn persist(&self) -> Result<(), std::io::Error> {
+        if self.apply_failed {
+            return Err(storage_io_error(
+                "Raft apply failed and the store requires recovery",
+            ));
+        }
         let persisted = PersistedRootRangeRaftStoreState {
             version: RAFT_STORE_VERSION,
             logs: self.logs.clone(),
@@ -684,7 +767,7 @@ impl RootRangeRaftStoreState {
             last_purged_log_id: self.last_purged_log_id,
             applied_normal_count: self.applied_normal_count,
             applied_wal_len: self.applied_wal_len,
-            rejections: self.rejections.clone(),
+            rejections: Some(self.rejections.clone()),
         };
 
         // openraft 0.10 storage methods return an `io::Error` and add the error subject and verb
@@ -809,6 +892,8 @@ fn group_disposition(
     if command.base_records.is_none() {
         return Ok(());
     }
+    opendb_storage::wal::validate_group_frame_size(&command.records)
+        .map_err(|error| error.to_string())?;
     root_range
         .validate_records_against_prefix(prefix, &command.records)
         .map_err(|error| error.to_string())
@@ -837,119 +922,73 @@ async fn validate_persisted_state_matches_wal(
         )));
     }
 
-    // Retained-prefix contiguity through the exact last_applied.
+    let mut expected_records = Vec::new();
+    let mut groups = Vec::new();
+    let mut expected_rejections = BTreeMap::new();
     if let Some(last_applied) = persisted.last_applied {
-        let applied_indices: Vec<u64> = persisted
-            .logs
-            .keys()
-            .copied()
-            .filter(|index| *index <= last_applied.index)
-            .collect();
-        if !applied_indices.is_empty()
-            && !applied_indices
-                .iter()
-                .enumerate()
-                .all(|(offset, index)| *index == applied_indices[0] + offset as u64)
+        let mut last = None;
+        for (expected_index, (&index, entry)) in
+            (0..).zip(persisted.logs.range(..=last_applied.index))
         {
-            // Only the empty-logs crafted state reaches the WAL checks
-            // below with its historical message; a real gap fails here.
-            if !applied_indices.is_empty() {
+            if index != expected_index || entry.log_id.index != index {
                 return Err(OpenDbError::Storage(format!(
-                    "root range raft state {} retained log has a gap before last_applied {:?}",
+                    "root range raft state {} retained log is missing index {expected_index}",
                     state_path.display(),
-                    last_applied
                 )));
             }
-        }
-    }
-
-    // R1: resolve W (v2 persisted, v1 derived at frame boundaries).
-    let verified_wal_len = if persisted.version == RAFT_STORE_VERSION {
-        persisted.applied_wal_len.ok_or_else(|| {
-            OpenDbError::Storage(format!(
-                "root range raft state {} format v2 is missing applied_wal_len",
-                state_path.display()
-            ))
-        })?
-    } else {
-        root_range
-            .wal
-            .frame_boundary_after(persisted.applied_normal_count as u64)
-            .await?
-            .ok_or_else(|| {
-                OpenDbError::Storage(format!(
-                    "root range raft state {} cannot derive applied_wal_len for {} applied records",
-                    state_path.display(),
-                    persisted.applied_normal_count
-                ))
-            })?
-    };
-
-    // Strictly decode within W only; the suffix is never read here.
-    let wal_records = root_range.wal.read_strict_prefix(verified_wal_len).await?;
-    if wal_records.len() != persisted.applied_normal_count {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} reports {} applied normal records but WAL has {} records",
-            state_path.display(),
-            persisted.applied_normal_count,
-            wal_records.len()
-        )));
-    }
-
-    // Recompute dispositions against the accumulated accepted prefix and
-    // match the persisted rejection map (v2); v1 entries keep their
-    // historical applied disposition.
-    let mut expected_records: Vec<opendb_storage::commit_stream::CommitRecord> = Vec::new();
-    let mut expected_rejections: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(last_applied) = persisted.last_applied {
-        for entry in persisted.logs.values() {
-            if entry.log_id > last_applied {
-                continue;
-            }
+            last = Some(entry.log_id);
             if let EntryPayload::Normal(command) = &entry.payload {
                 match group_disposition(root_range, &expected_records, command) {
-                    Ok(()) => expected_records.extend(command.records.iter().cloned()),
+                    Ok(()) if !command.records.is_empty() => {
+                        groups.push(command.records.as_slice());
+                        expected_records.extend(command.records.iter().cloned());
+                    }
+                    Ok(()) => {}
                     Err(reason) => {
                         expected_rejections.insert(log_id_key(&entry.log_id), reason);
                     }
                 }
             }
         }
+        if last != Some(last_applied) {
+            return Err(OpenDbError::Storage(format!(
+                "root range raft state {} retained log does not reach exact last_applied {last_applied}",
+                state_path.display(),
+            )));
+        }
     }
-
     if expected_records.len() != persisted.applied_normal_count {
         return Err(OpenDbError::Storage(format!(
-            "root range raft state {} reports {} applied normal records but contains {} applied normal log entries",
+            "root range raft state {} reports {} applied normal records but retained log contains {}",
             state_path.display(),
             persisted.applied_normal_count,
             expected_records.len()
         )));
     }
-    if persisted.version == RAFT_STORE_VERSION && expected_rejections != persisted.rejections {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} rejection map does not match recomputed dispositions",
-            state_path.display()
-        )));
-    }
 
-    for (index, expected_record) in expected_records.iter().enumerate() {
-        let wal_record = wal_records.get(index).ok_or_else(|| {
+    let bound = if persisted.version == RAFT_STORE_VERSION {
+        let rejections = persisted.rejections.as_ref().ok_or_else(|| {
             OpenDbError::Storage(format!(
-                "root range raft state {} applied normal offset {index} is missing from WAL",
+                "root range raft state {} format v2 is missing rejections",
                 state_path.display()
             ))
         })?;
-        if wal_record != expected_record {
+        if rejections != &expected_rejections {
             return Err(OpenDbError::Storage(format!(
-                "root range raft state {} applied normal offset {index} differs from WAL: wal {:?}, raft {:?}",
-                state_path.display(),
-                wal_record,
-                expected_record
+                "root range raft state {} rejection map does not match recomputed dispositions",
+                state_path.display()
             )));
         }
-    }
-
-    Ok(verified_wal_len)
+        Some(persisted.applied_wal_len.ok_or_else(|| {
+            OpenDbError::Storage(format!(
+                "root range raft state {} format v2 is missing applied_wal_len",
+                state_path.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+    root_range.wal.verify_prefix(bound, &groups).await
 }
 
 impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
@@ -1093,56 +1132,68 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             + Unpin
             + openraft::OptionalSend,
     {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        let _apply = self.apply_gate.lock().await;
         let mut state = self.state.0.lock().await;
-
-        while let Some(entry_responder) = entries.next().await {
-            let (entry, responder) = entry_responder?;
-            let response = if state.already_applied(entry.log_id) {
-                // S1: verify the redelivery matches the retained entry,
-                // then rebuild the response from its persisted disposition.
-                match state.logs.get(&entry.log_id.index) {
-                    Some(retained)
-                        if retained.log_id == entry.log_id && retained.payload == entry.payload => {
-                    }
-                    _ => {
-                        return Err(storage_io_error(format!(
-                            "redelivered raft entry {} differs from retained log",
-                            entry.log_id
-                        )));
-                    }
-                }
-                match state.rejections.get(&log_id_key(&entry.log_id)) {
-                    Some(reason) => RootRangeResponse::Rejected(reason.clone()),
-                    None => response_for_entry(&entry),
-                }
-            } else {
-                match &entry.payload {
-                    EntryPayload::Blank => {
-                        state.last_applied = Some(entry.log_id);
-                        state.persist().await?;
-                        RootRangeResponse::Noop
-                    }
-                    EntryPayload::Membership(membership) => {
-                        state.last_membership =
-                            StoredMembership::new(Some(entry.log_id), membership.clone());
-                        state.last_applied = Some(entry.log_id);
-                        state.persist().await?;
-                        RootRangeResponse::Noop
-                    }
-                    EntryPayload::Normal(command) => {
-                        state.apply_normal_entry(&entry, command).await?
-                    }
-                }
-            };
-
-            // 0.10 answers the client through the responder paired with its entry instead of
-            // returning a `Vec` of responses; a follower's entries carry no responder.
-            if let Some(responder) = responder {
-                responder.send(response);
-            }
+        if state.apply_failed {
+            return Err(storage_io_error(
+                "Raft apply failed and the store requires recovery",
+            ));
         }
+        let result = async {
+            while let Some(entry_responder) = entries.next().await {
+                let (entry, responder) = entry_responder?;
+                let response = if state.already_applied(entry.log_id) {
+                    // S1: verify the redelivery matches the retained entry,
+                    // then rebuild the response from its persisted disposition.
+                    match state.logs.get(&entry.log_id.index) {
+                        Some(retained)
+                            if retained.log_id == entry.log_id
+                                && retained.payload == entry.payload => {}
+                        _ => {
+                            return Err(storage_io_error(format!(
+                                "redelivered raft entry {} differs from retained log",
+                                entry.log_id
+                            )));
+                        }
+                    }
+                    match state.rejections.get(&log_id_key(&entry.log_id)) {
+                        Some(reason) => RootRangeResponse::Rejected(reason.clone()),
+                        None => response_for_entry(&entry),
+                    }
+                } else {
+                    match &entry.payload {
+                        EntryPayload::Blank => {
+                            state.last_applied = Some(entry.log_id);
+                            state.persist().await?;
+                            RootRangeResponse::Noop
+                        }
+                        EntryPayload::Membership(membership) => {
+                            state.last_membership =
+                                StoredMembership::new(Some(entry.log_id), membership.clone());
+                            state.last_applied = Some(entry.log_id);
+                            state.persist().await?;
+                            RootRangeResponse::Noop
+                        }
+                        EntryPayload::Normal(command) => {
+                            state.apply_normal_entry(&entry, command).await?
+                        }
+                    }
+                };
 
-        Ok(())
+                state.publish();
+                // 0.10 answers the client through the responder paired with its entry instead of
+                // returning a `Vec` of responses; a follower's entries carry no responder.
+                if let Some(responder) = responder {
+                    responder.send(response);
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+        state.apply_failed = result.is_err();
+        result
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -1425,6 +1476,38 @@ enum RootRangeRaftRpcResponse {
     Vote(Result<VoteResponse<RootRangeTypeConfig>, RaftError<RootRangeTypeConfig>>),
 }
 
+pub(crate) fn validate_proposal_size(command: &RootRangeCommand) -> OpenDbResult<()> {
+    use opendb_storage::wal::{bounded_json_len, validate_group_frame_size};
+    use openraft::vote::RaftLeaderIdExt;
+
+    let command_len = bounded_json_len(command, MAX_RAFT_COMMAND_LEN)?;
+    // Construct the actual wire envelope with maximum-width IDs. Replace
+    // its small placeholder command length with the measured real length.
+    let placeholder = RootRangeCommand::group(Vec::new(), Some(0));
+    let placeholder_len = bounded_json_len(&placeholder, MAX_RAFT_COMMAND_LEN)?;
+    let max_log_id = RootRangeLogId::new(
+        openraft::type_config::alias::LeaderIdOf::<RootRangeTypeConfig>::new_committed(
+            u64::MAX,
+            u64::MAX,
+        ),
+        u64::MAX,
+    );
+    let single = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+        vote: RootRangeVote::new_committed(u64::MAX, u64::MAX),
+        prev_log_id: Some(max_log_id),
+        leader_commit: Some(max_log_id),
+        entries: vec![RootRangeEntry {
+            log_id: max_log_id,
+            payload: EntryPayload::Normal(placeholder),
+        }],
+    }));
+    bounded_json_len(
+        &single,
+        MAX_RAFT_RPC_FRAME_LEN - command_len + placeholder_len,
+    )?;
+    validate_group_frame_size(&command.records)
+}
+
 async fn read_json_frame<T>(stream: &mut TcpStream) -> OpenDbResult<T>
 where
     T: serde::de::DeserializeOwned,
@@ -1515,7 +1598,7 @@ where
     file.write_all(&payload)
         .await
         .map_err(|err| storage_file_error(&temp_path, "write temp state file", err))?;
-    file.sync_data()
+    file.sync_all()
         .await
         .map_err(|err| storage_file_error(&temp_path, "sync temp state file", err))?;
     drop(file);
@@ -1585,6 +1668,58 @@ mod tests {
     use openraft::vote::RaftLeaderIdExt;
 
     #[tokio::test]
+    async fn recovery_requires_initial_entry_exact_applied_id_and_v2_rejections() {
+        let temp = tempfile::tempdir().unwrap();
+        let range = RootRange::new(temp.path());
+        let first = RootRangeLogId::new(LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1), 0);
+        let last = RootRangeLogId::new(first.leader_id, 1);
+        let wrong = RootRangeLogId::new(LeaderIdOf::<RootRangeTypeConfig>::new_committed(2, 1), 1);
+        let path = temp.path().join("root-range").join(RAFT_STORE_FILE);
+        let mut state = RootRangeRaftStoreState::new_empty(range.clone(), path.clone());
+        state.last_applied = Some(last);
+        state.logs.insert(
+            1,
+            RootRangeEntry {
+                log_id: last,
+                payload: EntryPayload::Blank,
+            },
+        );
+        state.persist().await.unwrap();
+        let missing_initial = RootRangeRaftStore::open(range.clone(), temp.path()).await;
+
+        state.logs.insert(
+            0,
+            RootRangeEntry {
+                log_id: first,
+                payload: EntryPayload::Blank,
+            },
+        );
+        state.last_applied = Some(wrong);
+        state.persist().await.unwrap();
+        let wrong_applied = RootRangeRaftStore::open(range.clone(), temp.path()).await;
+
+        state.last_applied = Some(last);
+        state.persist().await.unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("rejections");
+        write_json_file_atomic(&path, &json).await.unwrap();
+        let missing_rejections = RootRangeRaftStore::open(range, temp.path()).await;
+        assert!(
+            missing_initial.is_err(),
+            "accepted incomplete retained history"
+        );
+        assert!(
+            wrong_applied.is_err(),
+            "accepted a different full applied ID"
+        );
+        assert!(
+            missing_rejections.is_err(),
+            "accepted v2 without its rejection map"
+        );
+    }
+
+    #[tokio::test]
     async fn raft_store_open_rejects_state_ahead_of_wal() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
@@ -1596,7 +1731,24 @@ mod tests {
         let state_path = temp_dir.path().join("root-range").join(RAFT_STORE_FILE);
         let persisted = PersistedRootRangeRaftStoreState {
             version: RAFT_STORE_VERSION,
-            logs: BTreeMap::new(),
+            logs: BTreeMap::from([
+                (
+                    0,
+                    RootRangeEntry {
+                        log_id: RootRangeLogId::new(log_id.leader_id, 0),
+                        payload: EntryPayload::Blank,
+                    },
+                ),
+                (
+                    1,
+                    RootRangeEntry {
+                        log_id,
+                        payload: EntryPayload::Normal(RootRangeCommand::single(
+                            CommitRecord::root_bootstrap(vec![0]),
+                        )),
+                    },
+                ),
+            ]),
             vote: None,
             committed: Some(log_id),
             last_applied: Some(log_id),
@@ -1605,7 +1757,7 @@ mod tests {
             last_purged_log_id: None,
             applied_normal_count: 1,
             applied_wal_len: Some(0),
-            rejections: BTreeMap::new(),
+            rejections: Some(BTreeMap::new()),
         };
         write_json_file_atomic(&state_path, &persisted)
             .await
@@ -1616,9 +1768,7 @@ mod tests {
             .expect_err("reject raft state ahead of WAL");
 
         assert!(
-            error
-                .to_string()
-                .contains("reports 1 applied normal records but WAL has 0 records"),
+            error.to_string().contains("verify WAL prefix"),
             "unexpected error: {error}"
         );
     }
@@ -1688,7 +1838,7 @@ mod tests {
             last_purged_log_id: None,
             applied_normal_count: 0,
             applied_wal_len: Some(0),
-            rejections: BTreeMap::new(),
+            rejections: Some(BTreeMap::new()),
         };
 
         let value = serde_json::to_value(&persisted).expect("encode raft state");
@@ -2203,7 +2353,10 @@ mod tests {
                     .await
                     .expect("create follower");
                 let follower = Arc::new(follower);
+                follower.raft.runtime_config().elect(false);
                 follower.initialize_single_node().await.expect("init");
+                let retained_before = follower.store.state.0.lock().await.logs.get(&0).cloned();
+                assert!(retained_before.is_some(), "initial membership is retained");
                 let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
                 // A higher-term leader's chunked snapshot RPC reaches the real handler: the follower
@@ -2235,6 +2388,10 @@ mod tests {
                     "follower should have adopted the leader vote, got {}",
                     metrics.vote
                 );
+                assert_eq!(
+                    retained_before,
+                    follower.store.state.0.lock().await.logs.get(&0).cloned()
+                );
 
                 follower.shutdown().await.expect("shutdown");
             })
@@ -2255,6 +2412,7 @@ mod tests {
             .await
             .expect("create follower");
         let follower = Arc::new(follower);
+        follower.raft.runtime_config().elect(false);
         follower.initialize_single_node().await.expect("init");
         let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
