@@ -113,3 +113,7 @@ Every P1 has a regression test.
 - [x] **Residual limits (P2, inherited engine behaviour, unchanged here)**: partially NULL composite UNIQUE keys are treated differently from PostgreSQL; forward/self-referencing FKs differ from PostgreSQL; secondary UNIQUE validation scans quadratically over imported rows.
 - [x] Note: the materialized charge is stricter than the decoded charge (names and overhead), so one existing test budget was raised to 286.
 - [ ] Re-review by ChatGPT after these commits.
+
+## Review round 4 (ChatGPT)
+
+- [x] **P1 — Identity at commit** follows the table across buffered renames. When a concurrent transaction replaces the original, `COMMIT` fails with `55000` and rolls back the rename and COPY. A table created and renamed in the same transaction still accepts COPY if concurrent DDL shifts its allocated identity. Both cases have session regression tests.
