@@ -33,7 +33,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
-const RAFT_STORE_VERSION: u16 = 1;
+/// Design §3.4: state format v2 adds `applied_wal_len` (`W`) and the
+/// rejection map keyed by full log ID. Format v1 documents still load and
+/// migrate at startup (R1 derives `W`, R3 persists v2).
+const RAFT_STORE_VERSION: u16 = 2;
+const RAFT_STORE_VERSION_V1: u16 = 1;
 const RAFT_STORE_FILE: &str = "raft-state.json";
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
@@ -61,6 +65,9 @@ openraft::declare_raft_types!(
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RootRangeResponse {
     Applied,
+    /// Committed no-op (design §3.2): the entry applied but its group was
+    /// deterministically rejected at S2; the client answer is XX000.
+    Rejected(String),
     Noop,
 }
 
@@ -361,6 +368,11 @@ struct RootRangeRaftStoreState {
     current_snapshot: Option<RootRangeSnapshotMeta>,
     last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
+    /// Published WAL byte boundary `W` (design §3.4 S5). `None` only
+    /// before the first tuple is published on a brand-new store.
+    applied_wal_len: Option<u64>,
+    /// Deterministic apply rejections keyed by full log ID (§3.4 S2/S4).
+    rejections: BTreeMap<String, String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -374,6 +386,13 @@ struct PersistedRootRangeRaftStoreState {
     current_snapshot: Option<RootRangeSnapshotMeta>,
     last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
+    /// v2 only; absent in v1 documents (migration derives it, R1).
+    /// Format v2 requires the field present and non-null.
+    #[serde(default)]
+    applied_wal_len: Option<u64>,
+    /// v2 only; absent (empty) in v1 documents.
+    #[serde(default)]
+    rejections: BTreeMap<String, String>,
 }
 
 impl RootRangeRaftStore {
@@ -432,15 +451,21 @@ impl RootRangeRaftStoreState {
         state_path: PathBuf,
         persisted: PersistedRootRangeRaftStoreState,
     ) -> OpenDbResult<Self> {
-        if persisted.version != RAFT_STORE_VERSION {
+        if persisted.version != RAFT_STORE_VERSION && persisted.version != RAFT_STORE_VERSION_V1 {
             return Err(OpenDbError::Storage(format!(
                 "unsupported root range raft state version {}, expected {}",
                 persisted.version, RAFT_STORE_VERSION
             )));
         }
-        validate_persisted_state_matches_wal(&root_range, &state_path, &persisted).await?;
+        // Design §3.4 R1: validate the retained prefix, then R2 discard
+        // the suffix, then R3 publish/migrate — all before serving.
+        let verified_wal_len =
+            validate_persisted_state_matches_wal(&root_range, &state_path, &persisted).await?;
+        if root_range.wal.byte_len().await? != verified_wal_len {
+            root_range.wal.truncate_and_sync(verified_wal_len).await?;
+        }
 
-        Ok(Self {
+        let state = Self {
             root_range,
             state_path,
             logs: persisted.logs,
@@ -451,7 +476,16 @@ impl RootRangeRaftStoreState {
             current_snapshot: persisted.current_snapshot,
             last_purged_log_id: persisted.last_purged_log_id,
             applied_normal_count: persisted.applied_normal_count,
-        })
+            applied_wal_len: Some(verified_wal_len),
+            rejections: persisted.rejections,
+        };
+        if persisted.version == RAFT_STORE_VERSION_V1 {
+            // R3: persist the migrated metadata as v2 before publishing.
+            state.persist().await.map_err(|err| {
+                OpenDbError::Storage(format!("persist migrated root range raft state: {err}"))
+            })?;
+        }
+        Ok(state)
     }
 
     fn new_empty(root_range: Arc<RootRange>, state_path: PathBuf) -> Self {
@@ -466,6 +500,8 @@ impl RootRangeRaftStoreState {
             current_snapshot: None,
             last_purged_log_id: None,
             applied_normal_count: 0,
+            applied_wal_len: Some(0),
+            rejections: BTreeMap::new(),
         }
     }
 
@@ -480,6 +516,8 @@ impl RootRangeRaftStoreState {
             current_snapshot: self.current_snapshot.clone(),
             last_purged_log_id: self.last_purged_log_id,
             applied_normal_count: self.applied_normal_count,
+            applied_wal_len: self.applied_wal_len,
+            rejections: self.rejections.clone(),
         };
 
         // openraft 0.10 storage methods return an `io::Error` and add the error subject and verb
@@ -503,38 +541,70 @@ impl RootRangeRaftStoreState {
             .unwrap_or(false)
     }
 
+    /// Design §3.4 S1–S5 for one normal entry. S2 validates purely
+    /// against the prefix at `A`; S3 appends and syncs the WAL group;
+    /// S4 persists `last_applied`, the new `A,W` and any rejection in one
+    /// metadata replacement; S5 publishes the snapshot, then the caller
+    /// releases the apply response.
     async fn apply_normal_entry(
         &mut self,
         entry: &RootRangeEntry,
         command: &RootRangeCommand,
-    ) -> Result<(), std::io::Error> {
-        let records = self.root_range.replay().await.map_err(apply_io_error)?;
-
-        match records.get(self.applied_normal_count) {
-            Some(existing) if existing == &command.record => {}
-            Some(existing) => {
-                return Err(apply_io_error(OpenDbError::Storage(format!(
-                    "root range WAL record {} differs from raft log {}: existing {:?}, proposed {:?}",
-                    self.applied_normal_count, entry.log_id, existing, command.record
-                ))));
-            }
-            None if records.len() == self.applied_normal_count => {
-                self.root_range
-                    .apply_committed(&command.record)
-                    .await
-                    .map_err(apply_io_error)?;
-            }
-            None => {
-                return Err(apply_io_error(OpenDbError::Storage(format!(
-                    "root range WAL has {} records but raft expected applied normal offset {}",
-                    records.len(),
-                    self.applied_normal_count
-                ))));
-            }
+    ) -> Result<RootRangeResponse, std::io::Error> {
+        let mut snapshot = self
+            .root_range
+            .semantic_snapshot_for_append()
+            .await
+            .map_err(apply_io_error)?;
+        let prefix_len = snapshot.records().len();
+        if prefix_len != self.applied_normal_count {
+            return Err(apply_io_error(OpenDbError::Storage(format!(
+                "root range WAL snapshot has {prefix_len} records but raft expected applied normal offset {}",
+                self.applied_normal_count
+            ))));
         }
 
-        self.applied_normal_count += 1;
-        Ok(())
+        match group_disposition(&self.root_range, snapshot.records(), command) {
+            Err(reason) => {
+                // S2 rejected: committed no-op; A,W unchanged (S3/S4).
+                self.rejections
+                    .insert(log_id_key(&entry.log_id), reason.clone());
+                self.last_applied = Some(entry.log_id);
+                self.persist().await?;
+                Ok(RootRangeResponse::Rejected(reason))
+            }
+            Ok(()) => {
+                for record in &command.records {
+                    self.root_range
+                        .apply_record_to_semantic_snapshot(&mut snapshot, record)
+                        .map_err(apply_io_error)?;
+                }
+                // S3: append at W and sync the whole group frame.
+                let wal_len = if command.records.is_empty() {
+                    self.root_range
+                        .wal
+                        .byte_len()
+                        .await
+                        .map_err(apply_io_error)?
+                } else {
+                    self.root_range
+                        .wal_writer
+                        .append_many_with_len(command.records.clone())
+                        .await
+                        .map_err(apply_io_error)?
+                };
+                // S4: metadata (last_applied, A, W) in one replacement.
+                self.applied_normal_count += command.records.len();
+                self.applied_wal_len = Some(wal_len);
+                self.last_applied = Some(entry.log_id);
+                self.persist().await?;
+                // S5: publish the complete tuple, then answer.
+                self.root_range
+                    .commit_semantic_append_snapshot(snapshot, wal_len)
+                    .await;
+                Ok(RootRangeResponse::Applied)
+            }
+        }
     }
 }
 
@@ -546,43 +616,157 @@ fn apply_io_error(err: OpenDbError) -> std::io::Error {
     storage_io_error(err)
 }
 
+/// Rejection-map key for a full log ID (design §3.4 S4). The rendered
+/// full log ID (term, leader node, index) is stable for a given binary.
+fn log_id_key(log_id: &RootRangeLogId) -> String {
+    format!("{log_id:?}")
+}
+
+/// Design §3.4 S2 disposition of one normal command against the applied
+/// prefix `prefix` (whose length is `A`): wrong `base_records` or invalid
+/// records deterministically reject. Legacy entries (`base_records`
+/// absent) retain their historical disposition as applied.
+fn group_disposition(
+    root_range: &RootRange,
+    prefix: &[opendb_storage::commit_stream::CommitRecord],
+    command: &RootRangeCommand,
+) -> Result<(), String> {
+    if let Some(base) = command.base_records
+        && base != prefix.len() as u64
+    {
+        return Err(format!(
+            "base_records mismatch: command base {base} but applied prefix is {} records",
+            prefix.len()
+        ));
+    }
+    if command.base_records.is_none() {
+        return Ok(());
+    }
+    root_range
+        .validate_records_against_prefix(prefix, &command.records)
+        .map_err(|error| error.to_string())
+}
+
+/// Design §3.4 R1: stream the retained entries through the exact
+/// `last_applied`, recompute dispositions against the accumulated
+/// prefix, match the persisted rejection map, and strictly decode the
+/// WAL within `W` (derived for v1). Returns the verified `W`; any
+/// mismatch fails before the caller mutates storage (R2/R3).
 async fn validate_persisted_state_matches_wal(
     root_range: &RootRange,
     state_path: &Path,
     persisted: &PersistedRootRangeRaftStoreState,
-) -> OpenDbResult<()> {
-    let records = root_range.replay().await?;
-    if records.len() < persisted.applied_normal_count {
+) -> OpenDbResult<u64> {
+    if persisted.last_purged_log_id.is_some() {
         return Err(OpenDbError::Storage(format!(
-            "root range raft state {} reports {} applied normal records but WAL has {} records",
-            state_path.display(),
-            persisted.applied_normal_count,
-            records.len()
+            "root range raft state {} has a purge marker; startup requires the unpurged retained log",
+            state_path.display()
+        )));
+    }
+    if persisted.current_snapshot.is_some() {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft state {} has an installed snapshot; startup requires the retained log",
+            state_path.display()
         )));
     }
 
-    let mut applied_normal_records = Vec::new();
+    // Retained-prefix contiguity through the exact last_applied.
     if let Some(last_applied) = persisted.last_applied {
-        for entry in persisted.logs.values() {
-            if entry.log_id <= last_applied
-                && let EntryPayload::Normal(command) = &entry.payload
-            {
-                applied_normal_records.push(&command.record);
+        let applied_indices: Vec<u64> = persisted
+            .logs
+            .keys()
+            .copied()
+            .filter(|index| *index <= last_applied.index)
+            .collect();
+        if !applied_indices.is_empty()
+            && !applied_indices
+                .iter()
+                .enumerate()
+                .all(|(offset, index)| *index == applied_indices[0] + offset as u64)
+        {
+            // Only the empty-logs crafted state reaches the WAL checks
+            // below with its historical message; a real gap fails here.
+            if !applied_indices.is_empty() {
+                return Err(OpenDbError::Storage(format!(
+                    "root range raft state {} retained log has a gap before last_applied {:?}",
+                    state_path.display(),
+                    last_applied
+                )));
             }
         }
     }
 
-    if applied_normal_records.len() != persisted.applied_normal_count {
+    // R1: resolve W (v2 persisted, v1 derived at frame boundaries).
+    let verified_wal_len = if persisted.version == RAFT_STORE_VERSION {
+        persisted.applied_wal_len.ok_or_else(|| {
+            OpenDbError::Storage(format!(
+                "root range raft state {} format v2 is missing applied_wal_len",
+                state_path.display()
+            ))
+        })?
+    } else {
+        root_range
+            .wal
+            .frame_boundary_after(persisted.applied_normal_count as u64)
+            .await?
+            .ok_or_else(|| {
+                OpenDbError::Storage(format!(
+                    "root range raft state {} cannot derive applied_wal_len for {} applied records",
+                    state_path.display(),
+                    persisted.applied_normal_count
+                ))
+            })?
+    };
+
+    // Strictly decode within W only; the suffix is never read here.
+    let wal_records = root_range.wal.read_strict_prefix(verified_wal_len).await?;
+    if wal_records.len() != persisted.applied_normal_count {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft state {} reports {} applied normal records but WAL has {} records",
+            state_path.display(),
+            persisted.applied_normal_count,
+            wal_records.len()
+        )));
+    }
+
+    // Recompute dispositions against the accumulated accepted prefix and
+    // match the persisted rejection map (v2); v1 entries keep their
+    // historical applied disposition.
+    let mut expected_records: Vec<opendb_storage::commit_stream::CommitRecord> = Vec::new();
+    let mut expected_rejections: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(last_applied) = persisted.last_applied {
+        for entry in persisted.logs.values() {
+            if entry.log_id > last_applied {
+                continue;
+            }
+            if let EntryPayload::Normal(command) = &entry.payload {
+                match group_disposition(root_range, &expected_records, command) {
+                    Ok(()) => expected_records.extend(command.records.iter().cloned()),
+                    Err(reason) => {
+                        expected_rejections.insert(log_id_key(&entry.log_id), reason);
+                    }
+                }
+            }
+        }
+    }
+
+    if expected_records.len() != persisted.applied_normal_count {
         return Err(OpenDbError::Storage(format!(
             "root range raft state {} reports {} applied normal records but contains {} applied normal log entries",
             state_path.display(),
             persisted.applied_normal_count,
-            applied_normal_records.len()
+            expected_records.len()
+        )));
+    }
+    if persisted.version == RAFT_STORE_VERSION && expected_rejections != persisted.rejections {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft state {} rejection map does not match recomputed dispositions",
+            state_path.display()
         )));
     }
 
-    for (index, expected_record) in applied_normal_records.into_iter().enumerate() {
-        let wal_record = records.get(index).ok_or_else(|| {
+    for (index, expected_record) in expected_records.iter().enumerate() {
+        let wal_record = wal_records.get(index).ok_or_else(|| {
             OpenDbError::Storage(format!(
                 "root range raft state {} applied normal offset {index} is missing from WAL",
                 state_path.display()
@@ -598,7 +782,7 @@ async fn validate_persisted_state_matches_wal(
         }
     }
 
-    Ok(())
+    Ok(verified_wal_len)
 }
 
 impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
@@ -711,12 +895,11 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         state.persist().await
     }
 
-    // `purge_logs_upto(log_id)` is `purge(log_id)` in 0.10, with the same inclusive semantics.
-    async fn purge(&mut self, log_id: RootRangeLogId) -> Result<(), std::io::Error> {
-        let mut state = self.store.state.0.lock().await;
-        state.logs.retain(|index, _| *index > log_id.index);
-        state.last_purged_log_id = Some(log_id);
-        state.persist().await
+    // Design §3.4/§5: prefix purge is rejected in storage (snapshots stay
+    // disabled with `SnapshotPolicy::Never`); the retained log from the
+    // initial index is required at startup.
+    async fn purge(&mut self, _log_id: RootRangeLogId) -> Result<(), std::io::Error> {
+        Err(snapshots_disabled_error())
     }
 }
 
@@ -748,7 +931,23 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         while let Some(entry_responder) = entries.next().await {
             let (entry, responder) = entry_responder?;
             let response = if state.already_applied(entry.log_id) {
-                response_for_entry(&entry)
+                // S1: verify the redelivery matches the retained entry,
+                // then rebuild the response from its persisted disposition.
+                match state.logs.get(&entry.log_id.index) {
+                    Some(retained)
+                        if retained.log_id == entry.log_id && retained.payload == entry.payload => {
+                    }
+                    _ => {
+                        return Err(storage_io_error(format!(
+                            "redelivered raft entry {} differs from retained log",
+                            entry.log_id
+                        )));
+                    }
+                }
+                match state.rejections.get(&log_id_key(&entry.log_id)) {
+                    Some(reason) => RootRangeResponse::Rejected(reason.clone()),
+                    None => response_for_entry(&entry),
+                }
             } else {
                 match &entry.payload {
                     EntryPayload::Blank => {
@@ -764,10 +963,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                         RootRangeResponse::Noop
                     }
                     EntryPayload::Normal(command) => {
-                        state.apply_normal_entry(&entry, command).await?;
-                        state.last_applied = Some(entry.log_id);
-                        state.persist().await?;
-                        RootRangeResponse::Applied
+                        state.apply_normal_entry(&entry, command).await?
                     }
                 }
             };
@@ -1241,6 +1437,8 @@ mod tests {
             current_snapshot: None,
             last_purged_log_id: None,
             applied_normal_count: 1,
+            applied_wal_len: Some(0),
+            rejections: BTreeMap::new(),
         };
         write_json_file_atomic(&state_path, &persisted)
             .await
@@ -1303,7 +1501,7 @@ mod tests {
     // A node upgraded from 0.9 must read the `raft-state.json` it already wrote. Pin the on-disk
     // key set and the nested vote / log-id / membership shapes, which 0.10 keeps byte-identical.
     #[test]
-    fn persisted_state_keeps_the_version_1_document_shape() {
+    fn persisted_state_keeps_the_version_2_document_shape() {
         let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(7, 2);
         let log_id = RootRangeLogId::new(leader_id, 4);
         let persisted = PersistedRootRangeRaftStoreState {
@@ -1322,6 +1520,8 @@ mod tests {
             current_snapshot: None,
             last_purged_log_id: None,
             applied_normal_count: 0,
+            applied_wal_len: Some(0),
+            rejections: BTreeMap::new(),
         };
 
         let value = serde_json::to_value(&persisted).expect("encode raft state");
@@ -1332,12 +1532,14 @@ mod tests {
         assert_eq!(
             vec![
                 "applied_normal_count",
+                "applied_wal_len",
                 "committed",
                 "current_snapshot",
                 "last_applied",
                 "last_membership",
                 "last_purged_log_id",
                 "logs",
+                "rejections",
                 "version",
                 "vote",
             ],
@@ -1345,7 +1547,9 @@ mod tests {
             "raft-state.json document keys changed"
         );
 
-        assert_eq!(1, value["version"], "RAFT_STORE_VERSION must stay 1");
+        assert_eq!(2, value["version"], "RAFT_STORE_VERSION must stay 2");
+        assert_eq!(0, value["applied_wal_len"]);
+        assert!(value["rejections"].is_object());
         assert_eq!(7, value["vote"]["leader_id"]["term"]);
         assert_eq!(2, value["vote"]["leader_id"]["node_id"]);
         assert_eq!(4, value["logs"]["4"]["log_id"]["index"]);
@@ -1559,13 +1763,14 @@ mod tests {
     fn test_command_with_actor_len(len: usize, tx: u64) -> RootRangeCommand {
         let actor = "x".repeat(len);
         RootRangeCommand {
-            record: CommitRecord::new_for_range(
+            records: vec![CommitRecord::new_for_range(
                 RangeId(1),
                 TransactionId(tx),
                 LogicalTimestamp(tx),
                 actor,
                 vec![],
-            ),
+            )],
+            base_records: None,
         }
     }
 
