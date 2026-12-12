@@ -546,7 +546,20 @@ async fn run_copy_from_stdin(
                 }
                 payload.extend_from_slice(&frame);
             }
-            b'c' => break,
+            b'c' if frame.is_empty() => break,
+            // A CopyDone carries no body; accepting one would commit an
+            // import the client did not properly terminate (PostgreSQL
+            // `08P01`, protocol violation).
+            b'c' => {
+                return fail_copy(
+                    stream,
+                    database,
+                    OpenDbError::InvalidInput(
+                        "08P01: CopyDone message must have an empty body".to_owned(),
+                    ),
+                )
+                .await;
+            }
             b'f' => {
                 let message = cstring_payload(&frame).unwrap_or("COPY from stdin failed");
                 database.fail_transaction();
@@ -589,13 +602,25 @@ async fn run_copy_from_stdin(
     Ok(false)
 }
 
+/// Physical line breaks in `bytes`: one per LF, plus one per lone CR, so a
+/// CR-only payload counts exactly like an LF one (CRLF counts once).
+fn count_line_breaks(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n')) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// PostgreSQL's `22021` for COPY data that is not valid UTF-8, with the line
 /// of the first bad byte.
 fn invalid_utf8_error(table: &str, error: &std::string::FromUtf8Error) -> OpenDbError {
     let bytes = error.as_bytes();
     let valid = error.utf8_error().valid_up_to();
     let bad = bytes.get(valid).copied().unwrap_or(0);
-    let line = 1 + bytes[..valid].iter().filter(|&&byte| byte == b'\n').count();
+    let line = 1 + count_line_breaks(&bytes[..valid]);
     OpenDbError::InvalidInput(format!(
         "22021: invalid byte sequence for encoding \"UTF8\": 0x{bad:02x}\nCONTEXT:  COPY {table}, line {line}"
     ))
@@ -866,9 +891,9 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 }
 
 /// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 16] = [
+const PREFIXED_SQLSTATES: [&str; 17] = [
     "54001", "54000", "22P02", "22P04", "22003", "22007", "22021", "23502", "23503", "23505",
-    "25P02", "42701", "42883", "55000", "57014", "0A000",
+    "25P02", "42701", "42883", "55000", "57014", "0A000", "08P01",
 ];
 
 /// An error decoded into its wire fields.
@@ -2062,6 +2087,48 @@ mod tests {
             response.field(b'W').as_deref(),
             Some("COPY accounts, line 2")
         );
+        assert_eq!(response.status, b'I');
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+    }
+
+    /// Review round 2 (P2): the invalid-UTF-8 line counts CR-only and CRLF
+    /// terminators, not only LF.
+    #[test]
+    fn invalid_utf8_line_counts_cr_only_and_crlf_terminators() {
+        for (payload, line) in [
+            (b"1\tAda\n2\tbad\xff\n".as_slice(), 2),
+            (b"1\tAda\r2\tbad\xff".as_slice(), 2),
+            (b"1\tAda\r\n2\tbad\xff".as_slice(), 2),
+            (b"1\r2\r3\tbad\xff".as_slice(), 3),
+            (b"bad\xff".as_slice(), 1),
+        ] {
+            let error = String::from_utf8(payload.to_vec()).expect_err("invalid UTF-8");
+            let text = invalid_utf8_error("accounts", &error).to_string();
+            assert!(text.contains("22021"), "{payload:?}: {text}");
+            assert!(
+                text.contains(&format!("COPY accounts, line {line}")),
+                "{payload:?}: {text}"
+            );
+        }
+    }
+
+    /// Review round 2: a CopyDone with a body is a protocol violation
+    /// (`08P01`) and commits nothing.
+    #[tokio::test]
+    async fn copy_done_with_a_body_is_a_protocol_violation() {
+        let (addr, _temp_dir) = serve_temp_node().await;
+        let mut client = accounts_client(addr).await;
+
+        start_copy(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start");
+        send_copy_data(&mut client, "1\tAda\n").await.expect("data");
+        write_copy_frame(&mut client, b'c', b"unexpected body")
+            .await
+            .expect("done with body");
+        let response = read_response(&mut client).await.expect("response");
+
+        assert_eq!(response.code().as_deref(), Some("08P01"));
         assert_eq!(response.status, b'I');
         assert_eq!(count_rows(&mut client, "accounts").await, 0);
     }

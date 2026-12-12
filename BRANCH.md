@@ -98,7 +98,7 @@ Every item below has a regression test; PostgreSQL behaviour is matched where th
 - [x] **P1 — Memory bound**: the expected column count is enforced during decoding, and decoded memory is bounded in bytes (content plus per-field overhead) with `54000`, not only by rows.
 - [x] **P1 — Target identity**: `CopyBinding` pins a stable table generation (OID-equivalent); a DROP/CREATE with identical columns before `CopyDone` fails `55000` instead of redirecting into the replacement.
 - [x] **P1 — Constraint diagnostics**: NOT NULL violations are `23502`; secondary UNIQUE/FK failures are `23505`/`23503` with COPY line context.
-- [ ] **P1 — Malformed CopyDone**: a `CopyDone` with a body is refused (`08P01`) instead of committing the import.
-- [ ] **P2 — pgwire**: invalid-UTF-8 diagnostics count CR-only record terminators.
+- [x] **P1 — Malformed CopyDone**: a `CopyDone` with a body is refused (`08P01`) instead of committing the import.
+- [x] **P2 — pgwire**: invalid-UTF-8 diagnostics count CR-only record terminators.
 - [ ] **P2 — Parser**: delimiter and NULL-marker compatibility checks completed.
 - [ ] Re-review by ChatGPT after these commits.
