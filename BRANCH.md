@@ -58,28 +58,28 @@ ODB-RAFT-11).
 - [x] **Lot 1 — Error codes + SQL clock parameter (design §3.6, §3.3)**
   - [x] Typed SQLSTATE errors (40001, 08007, 54000, 22003, 25P01) in `error.rs` + pgwire mapping.
   - [x] `parse_at` / `prepare_at` / engine clock so `now()`, `CURRENT_TIMESTAMP`, `DEFAULT now()` use the captured clock.
-  - [ ] Lot gate: `make lint` + `make test` (sql tests pass; full run pending Lot 2 retest).
+  - [x] Lot gate: `make lint` + `make test` (green at Lot 6).
 - [x] **Lot 2 — WAL v2 group frames + raft state v2 (design §3.3–§3.5)**
   - [x] One v2 WAL frame per accepted command; keep v1 frame decoding.
   - [x] `raft-state.json` v2 with `applied_wal_len` + rejection map; v1 migration derives `W`.
   - [x] `base_records` on new commands; checked ID allocation (`Proposal::commit`).
   - [x] Startup R1–R3: validate within `W`, truncate suffix to `W`, reject purge/snapshot/gaps.
-  - [ ] Lot gate: `make lint` + `make test` (storage/sql pass; consensus election tests time out under host load >30, rerun at Lot 6).
+  - [x] Lot gate: `make lint` + `make test` (green at Lot 6; earlier timeouts were host load, not code).
 - [x] **Lot 3 — Leader lane fences Rule P / Rule N (design §3.1–§3.2, §3.8)**
   - [x] `begin_proposal` lane: reserve by `S`, sample `(E,A,W)` under the store mutex, pin the snapshot, release before execution.
   - [x] Rule P via `client_write_many` + `WriteOption::expect_leader((T,L)).with_last_log_id(B)`; `Proposal::commit` stamps checked IDs.
   - [x] Rule N via fresh `get_read_linearizer(ReadIndex)` barrier check.
-  - [ ] Lot gate: `make lint` + `make test` (`make test` green at this lot; lint at Lot 6).
+  - [x] Lot gate: `make lint` + `make test` (green at Lot 6).
 - [x] **Lot 4 — Retry policy + forward RPC + production gate (design §3.7, §3.10)**
   - [x] Carry `not_leader_retry` policy (bounded unknown-leader retry, then 57P03 + hint).
   - [x] Forward ingress/client with Hello, budgets, origin binding behind `test-forward-auth`.
   - [x] `OPENDB_FORWARD_WRITES=on` fails startup; test flag rejected in the release binary.
-  - [ ] Lot gate: `make lint` + `make test` (feature build green; election tests pending a low-load rerun).
+  - [x] Lot gate: `make lint` + `make test` (green at Lot 6, incl. `test-test-forward`).
 - [x] **Lot 5 — pgwire transaction replay (design §3.6, §3.9)**
   - [x] Follower transaction buffer records SQL + results with the BEGIN clock; COMMIT replays and compares (40001 on change).
   - [x] Session states `I/T/E`, repeated COMMIT warns 25P01, 08007 closes the session.
-  - [ ] Lot gate: `make lint` + `make test` (`test-test-forward` green at this lot; default gates at Lot 6).
-- [ ] **Lot 6 — Acceptance tests + final validation (design §4)**
-  - [ ] Deterministic §4 checks alongside each lot; record unimplemented points in `.h2a/REPORT.md`.
-  - [ ] `make lint`, `make test`, `make check-no-python`, `make scope-check`.
+  - [x] Lot gate: `make lint` + `make test` (green at Lot 6, incl. `test-test-forward`).
+- [x] **Lot 6 — Acceptance tests + final validation (design §4)**
+  - [x] Deterministic §4 checks alongside each lot; record unimplemented points in `.h2a/REPORT.md`.
+  - [x] `make lint`, `make test`, `make check-no-python`, `make scope-check` — all green (plus `test-test-forward`).
   - [ ] PR body = this `BRANCH.md`; owner sign-off; remove `BRANCH.md` in the last commit before merge.
