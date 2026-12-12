@@ -10,7 +10,7 @@ need their own milestone.
 
 ## Runner
 
-`tools/pgbench-runner.sh` — spawns opendb-node + a PG 16-alpine
+`tools/pgbench-runner.ts` — spawns opendb-node + a PG 16-alpine
 container side-by-side, runs `pgbench -i` and `pgbench` against both,
 captures all four logs into `docs/bench/`. Env knobs: `SCALE`,
 `CLIENTS`, `THREADS`, `DURATION`, `MODE`, `INIT_STEPS`, `SKIP_PG`.
@@ -27,7 +27,7 @@ captures all four logs into `docs/bench/`. Env knobs: `SCALE`,
 | 6 | `CREATE TABLE ... ) WITH (fillfactor=100)` (post-column-list modifiers): `rfind(')')` mis-bound | ✅ fixed | Balanced-paren walk to find the column-list's matching close; `WITH`, `WITHOUT OIDS`, `INHERITS`, `TABLESPACE` accepted as no-op modifiers after the close |
 | 7 | `TRUNCATE TABLE t1, t2, ...` (multi-list + `RESTART/CONTINUE IDENTITY` + `CASCADE/RESTRICT` modifiers) | ✅ fixed | `Mutation::TruncateTable` + `Statement::TruncateTable` + parser + executor + projection apply (clears rows, keeps schema) |
 | 8 | `INSERT INTO ...(cols) values(a,b)` — no space between `VALUES` and `(` | ✅ fixed | `parse_insert` finds ` VALUES` then verifies the next char is whitespace or `(`; accepts `VALUES(`, `VALUES\n`, `VALUES ` |
-| 9 | `COPY pgbench_accounts FROM STDIN WITH (freeze on)` (pgbench `-i` default uses COPY) | ⚠ workaround | pgbench `-I dtGvp` forces `INSERT INTO ... SELECT` data generation instead of COPY. `tools/pgbench-runner.sh` defaults to that. Real COPY support is a pgwire-protocol-level feature: CopyInResponse / CopyData / CopyDone messages — multi-day work, deferred. |
+| 9 | `COPY pgbench_accounts FROM STDIN WITH (freeze on)` (pgbench `-i` default uses COPY) | ⚠ workaround | pgbench `-I dtGvp` forces `INSERT INTO ... SELECT` data generation instead of COPY. `tools/pgbench-runner.ts` defaults to that. Real COPY support is a pgwire-protocol-level feature: CopyInResponse / CopyData / CopyDone messages — multi-day work, deferred. |
 | 10 | `INSERT INTO ...(cols) SELECT bid, 0 FROM generate_series(1, 1) AS bid` — INSERT-from-SELECT + set-returning `generate_series()` function | ❌ cliff | Two architectural features. INSERT-from-SELECT pipes a query result into a write path; `generate_series()` is a built-in set-returning function. Both are PG primitives we have no analog for. **This is where Phase A stops today.** |
 
 ## Tests
@@ -65,4 +65,4 @@ Option 1 is recommended because the *next* finding we expect — even if pgbench
 - 8 fixed end-to-end with tests
 - ~600 LOC across `commit_stream.rs`, `row_projection.rs`, `range_catalog.rs`, `archive_manifest.rs`, `ast.rs`, `parser.rs`, `executor.rs`, `database.rs`
 - 4 new parser tests, 1 updated test
-- 1 new runner script (`tools/pgbench-runner.sh`)
+- 1 new runner script (`tools/pgbench-runner.ts`)

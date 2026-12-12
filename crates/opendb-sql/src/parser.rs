@@ -1,8 +1,8 @@
 use crate::ast::{
     AggregateArg, AggregateExpr, AggregateFunction, AggregateOrColumn, AggregateProjection,
-    AggregateSelectItem, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy, JoinedPredicate,
-    OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns, SelectExpr, SelectExprItem,
-    SelectFunction, Statement, WhereOp,
+    AggregateSelectItem, ConflictTarget, HavingPredicate, JoinClause, JoinKind, JoinedOrderBy,
+    JoinedPredicate, OrderBy, OrderDirection, Predicate, ReturningClause, SelectColumns,
+    SelectExpr, SelectExprItem, SelectFunction, Statement, WhereOp,
 };
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::{
@@ -541,7 +541,11 @@ fn parse_alter_table(sql: &str) -> OpenDbResult<Statement> {
         }
         return Ok(Statement::AlterTable {
             table: unquote_identifier(table_name),
-            op: AlterTableOp::RenameTable { to: new_name },
+            op: AlterTableOp::RenameTable {
+                to: new_name,
+                preserve_primary_key_name: true,
+                update_foreign_key_references: true,
+            },
         });
     }
     Err(OpenDbError::Sql(format!(
@@ -991,8 +995,15 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
     // contains commas. We must split at top-level commas only.
     let entries = split_top_level_commas(&rest[open + 1..close])?;
     let mut columns: Vec<ColumnDefinition> = Vec::with_capacity(entries.len());
+    let mut table_primary_key = None;
     for entry in entries {
-        if let Some(column) = parse_table_member(entry)? {
+        if let Some(key) = parse_table_primary_key(entry)? {
+            if table_primary_key.replace(key).is_some() {
+                return Err(OpenDbError::Sql(
+                    "multiple primary keys for table".to_owned(),
+                ));
+            }
+        } else if let Some(column) = parse_table_member(entry)? {
             columns.push(column);
         }
     }
@@ -1003,15 +1014,43 @@ fn parse_create_table(sql: &str) -> OpenDbResult<Statement> {
     }
     // Phase A 2026-05-22: PG accepts CREATE TABLE without an explicit
     // PRIMARY KEY (heap tables with internal ctid). opendb requires
-    // exactly one PK column, so when the parser sees no PK declared we
+    // a row identity, so when the parser sees no PK declared we
     // inject a synthetic `__opendb_rowid BIGINT NOT NULL PRIMARY KEY
     // DEFAULT <auto>` at the end of the column list. The executor
     // materializes the default from a monotonic atomic counter on
     // INSERT. SELECT * stays unaffected because the column name is
     // unambiguously internal; clients that don't reference it never see
     // it.
-    let has_explicit_pk = columns.iter().any(|c| c.primary_key);
-    if !has_explicit_pk {
+    let inline_keys = columns.iter().filter(|column| column.primary_key).count();
+    if inline_keys > 1 || (inline_keys == 1 && table_primary_key.is_some()) {
+        return Err(OpenDbError::Sql(
+            "multiple primary keys for table".to_owned(),
+        ));
+    }
+    if let Some((constraint, key)) = table_primary_key {
+        let composite = key.len() > 1;
+        for (position, name) in key.into_iter().enumerate() {
+            let column = columns
+                .iter_mut()
+                .find(|column| column.name == name)
+                .ok_or_else(|| {
+                    OpenDbError::Sql(format!(
+                        "unknown primary key column {name} on table {table}"
+                    ))
+                })?;
+            if column.primary_key {
+                return Err(OpenDbError::Sql(format!(
+                    "duplicate primary key column {name}"
+                )));
+            }
+            column.primary_key = true;
+            column.primary_key_position = composite.then_some(position);
+            if position == 0 {
+                column.primary_key_name = constraint.clone();
+            }
+            column.nullable = false;
+        }
+    } else if inline_keys == 0 {
         let synthetic = ColumnDefinition::primary_key("__opendb_rowid", ColumnType::Int64)
             .with_default(DefaultExpr::AutoRowId);
         columns.push(synthetic);
@@ -1038,20 +1077,19 @@ fn find_matching_close_paren(input: &str, open_index: usize) -> OpenDbResult<usi
     }
     let mut depth: usize = 0;
     let mut i = open_index;
-    let mut in_single_quote = false;
+    let mut quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            in_single_quote = !in_single_quote;
-        } else if !in_single_quote {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
+        match bytes[i] {
+            byte if quote == Some(byte) => quote = None,
+            byte @ (b'\'' | b'"') if quote.is_none() => quote = Some(byte),
+            b'(' if quote.is_none() => depth += 1,
+            b')' if quote.is_none() => {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(i);
                 }
             }
+            _ => {}
         }
         i += 1;
     }
@@ -1103,12 +1141,49 @@ fn strip_if_exists(rest: &str) -> (&str, bool) {
     }
 }
 
-/// Sprint 18.A.1.3: dispatch a single comma-separated entry from a CREATE
-/// TABLE column list. Returns `None` for table-level CONSTRAINT clauses
-/// (`CONSTRAINT "..." UNIQUE/CHECK/FOREIGN KEY/PRIMARY KEY (...)`) and bare
-/// constraints (`UNIQUE (...)`, `CHECK (...)`, `FOREIGN KEY (...)`,
-/// `PRIMARY KEY (...)`) — opendb does not yet enforce these at the storage
-/// layer, so they're silently dropped to let Drizzle migrations land. The
+type TablePrimaryKey = (Option<String>, Vec<String>);
+
+fn parse_table_primary_key(entry: &str) -> OpenDbResult<Option<TablePrimaryKey>> {
+    let (name, clause) = match keyword_tail(entry, "CONSTRAINT") {
+        Some(rest) => {
+            let (name, clause) = split_first_word(rest)?;
+            (Some(unquote_identifier(name)), clause)
+        }
+        None => (None, entry),
+    };
+    let Some(rest) = keyword_tail(clause, "PRIMARY").and_then(|rest| keyword_tail(rest, "KEY"))
+    else {
+        return Ok(None);
+    };
+    let invalid = || OpenDbError::Sql("expected PRIMARY KEY (column, ...)".to_owned());
+    if !rest.starts_with('(') {
+        return Err(invalid());
+    }
+    let close = find_matching_close_paren(rest, 0)?;
+    if !rest[close + 1..].trim().is_empty() {
+        return Err(invalid());
+    }
+    let columns: Vec<_> = split_top_level_commas(&rest[1..close])?
+        .into_iter()
+        .map(unquote_identifier)
+        .collect();
+    if columns.iter().any(String::is_empty) {
+        return Err(invalid());
+    }
+    Ok(Some((name, columns)))
+}
+
+fn keyword_tail<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let upper = input.to_ascii_uppercase();
+    let tail = strip_keyword(input, &upper, keyword)?;
+    match tail.chars().next() {
+        None | Some('(' | '"') => Some(tail),
+        Some(first) if first.is_whitespace() => Some(tail.trim_start()),
+        _ => None,
+    }
+}
+
+/// Other table-level constraints are dropped to let Drizzle migrations land. The
 /// FK constraints are typically re-added later via
 /// `ALTER TABLE ADD CONSTRAINT` (which IS supported), so referential
 /// integrity is preserved end-to-end on a full migration replay.
@@ -1125,9 +1200,7 @@ fn parse_table_member(raw: &str) -> OpenDbResult<Option<ColumnDefinition>> {
         || upper.starts_with("CHECK ")
         || upper.starts_with("CHECK(")
         || upper.starts_with("FOREIGN KEY ")
-        || upper.starts_with("FOREIGN KEY(")
-        || upper.starts_with("PRIMARY KEY ")
-        || upper.starts_with("PRIMARY KEY(");
+        || upper.starts_with("FOREIGN KEY(");
     if is_table_constraint {
         return Ok(None);
     }
@@ -1189,7 +1262,13 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
                     default = Some(DefaultExpr::Now);
                     index += 2;
                 } else {
-                    default = Some(DefaultExpr::Const(parse_value(candidate)?));
+                    let mut value = parse_value(candidate)?;
+                    if data_type == ColumnType::Json
+                        && let Value::Text(text) = &value
+                    {
+                        value = opendb_storage::jsonb::Jsonb::parse(text)?.into_value();
+                    }
+                    default = Some(DefaultExpr::Const(value));
                     index += 2;
                 }
             }
@@ -1253,6 +1332,8 @@ fn parse_column_definition(raw: &str) -> OpenDbResult<ColumnDefinition> {
             name: bare_name,
             data_type,
             primary_key: false,
+            primary_key_position: None,
+            primary_key_name: None,
             nullable: !not_null,
             default,
         }
@@ -1406,59 +1487,25 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
     // so the rest of the parser keeps its strict "trailing input is an error"
     // contract.
     let (values_part, returning) = split_off_returning(values_part)?;
-    // Sprint 18.B: also peel an optional `ON CONFLICT ... DO NOTHING` /
-    // `ON CONFLICT ... DO UPDATE SET ...` suffix. opendb does not yet
-    // implement upsert semantics; we ignore the clause and let the
-    // underlying INSERT either succeed (no duplicate) or fail at the PK
-    // uniqueness check. Drizzle migrations use `DO NOTHING` to seed default
-    // rows idempotently — wrap the parsed INSERT in a DoBlock with
-    // swallow_duplicate so a re-run is a no-op.
-    let (values_part, swallow_conflict) = split_off_on_conflict(values_part);
-    let values_part = values_part.trim();
-    // Sprint 18.B: support multi-row INSERT `VALUES (a,b),(c,d),...`.
-    // Drizzle uses this any time `db.insert(t).values([...])` is called with
-    // an array. Extract each top-level `(...)` tuple as a separate row.
-    let row_tuples = extract_value_tuples(values_part)?;
-    if row_tuples.is_empty() {
-        return Err(OpenDbError::Sql("missing values open paren".to_owned()));
-    }
-    // Single-row path keeps the legacy behaviour. Multi-row path emits a
-    // DoBlock of single-row Inserts so the downstream pipeline (which
-    // assumes one statement / one mutation per `Insert`) works unchanged.
-    if row_tuples.len() > 1 {
-        let mut inner: Vec<Statement> = Vec::with_capacity(row_tuples.len());
-        for tuple in &row_tuples {
-            let raw_values = split_values(tuple)?;
-            let (filtered_values, filtered_columns) =
-                filter_default_columns(&raw_values, columns.as_ref())?;
-            inner.push(Statement::Insert {
-                table: table.clone(),
-                columns: filtered_columns,
-                values: filtered_values,
-                returning: returning.clone(),
-            });
-        }
-        return Ok(Statement::DoBlock {
-            inner,
-            swallow_duplicate: swallow_conflict,
+    let (row_tuples, on_conflict) = extract_value_tuples(values_part)?;
+    let mut rows = Vec::with_capacity(row_tuples.len());
+    for tuple in row_tuples {
+        let raw_values = split_values(tuple)?;
+        let (values, value_exprs, filtered_columns) =
+            filter_default_columns(&raw_values, columns.as_ref())?;
+        rows.push(Statement::Insert {
+            table: table.clone(),
+            columns: filtered_columns.or_else(|| columns.clone()),
+            values,
+            value_exprs,
+            returning: returning.clone(),
+            on_conflict: on_conflict.clone(),
         });
     }
-    let raw_values = split_values(row_tuples[0])?;
-    let (values, filtered_columns) = filter_default_columns(&raw_values, columns.as_ref())?;
-    let columns = filtered_columns.or(columns);
-    let inner = Statement::Insert {
-        table,
-        columns,
-        values,
-        returning,
-    };
-    if swallow_conflict {
-        Ok(Statement::DoBlock {
-            inner: vec![inner],
-            swallow_duplicate: true,
-        })
-    } else {
-        Ok(inner)
+    match rows.len() {
+        0 => Err(OpenDbError::Sql("missing values open paren".to_owned())),
+        1 => Ok(rows.pop().expect("one INSERT row")),
+        _ => Ok(Statement::InsertBatch(rows)),
     }
 }
 
@@ -1467,11 +1514,16 @@ fn parse_insert(sql: &str) -> OpenDbResult<Statement> {
 /// vector and the named-column list so `materialize_insert_values` re-fills
 /// the gap from the column's DEFAULT clause. Used by both single-row and
 /// multi-row insert paths.
+/// `(values, value_exprs, columns)` triple returned by
+/// `filter_default_columns`.
+type FilteredValues = (Vec<Value>, Vec<Option<SelectExpr>>, Option<Vec<String>>);
+
 fn filter_default_columns(
     raw_values: &[&str],
     columns: Option<&Vec<String>>,
-) -> OpenDbResult<(Vec<Value>, Option<Vec<String>>)> {
+) -> OpenDbResult<FilteredValues> {
     let mut filtered_values: Vec<Value> = Vec::with_capacity(raw_values.len());
+    let mut filtered_exprs: Vec<Option<SelectExpr>> = Vec::with_capacity(raw_values.len());
     let mut filtered_columns: Option<Vec<String>> = columns.map(|c| Vec::with_capacity(c.len()));
     for (idx, raw) in raw_values.iter().enumerate() {
         let trimmed = raw.trim();
@@ -1483,98 +1535,94 @@ fn filter_default_columns(
             }
             continue;
         }
-        filtered_values.push(parse_value(raw)?);
+        // Deferred: runtime errors (odd jsonb_build_object count, invalid
+        // JSON input) surface in the executor after table resolution.
+        let (value, expr) = parse_value_deferred(raw, false)?;
+        filtered_values.push(value);
+        filtered_exprs.push(expr);
         if let (Some(src), Some(dst)) = (columns, filtered_columns.as_mut())
             && let Some(name) = src.get(idx)
         {
             dst.push(name.clone());
         }
     }
-    Ok((filtered_values, filtered_columns))
+    Ok((filtered_values, filtered_exprs, filtered_columns))
 }
 
-/// Sprint 18.B: parse the VALUES tail into individual row tuples. Accepts
-/// `(a,b)`, `(a,b),(c,d)`, optional whitespace between tuples, and returns
-/// each tuple's interior content (without the surrounding parens). The
-/// caller is responsible for further parsing each tuple via `split_values`.
-fn extract_value_tuples(input: &str) -> OpenDbResult<Vec<&str>> {
-    let trimmed = input.trim();
-    let bytes = trimmed.as_bytes();
-    let mut tuples: Vec<&str> = Vec::new();
-    let mut i = 0usize;
-    let mut in_quote = false;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
-            i += 1;
+/// Split INSERT VALUES into row tuples and its optional conflict clause.
+fn extract_value_tuples(input: &str) -> OpenDbResult<(Vec<&str>, Option<ConflictTarget>)> {
+    let mut rest = input.trim_start();
+    let mut tuples = Vec::new();
+    loop {
+        let close = find_matching_close_paren(rest, 0)?;
+        tuples.push(&rest[1..close]);
+        rest = rest[close + 1..].trim_start();
+        if rest.is_empty() {
+            return Ok((tuples, None));
         }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] != b'(' {
+        if let Some(tail) = rest.strip_prefix(',') {
+            rest = tail.trim_start();
+        } else if let Some(conflict) =
+            keyword_tail(rest, "ON").and_then(|tail| keyword_tail(tail, "CONFLICT"))
+        {
+            return Ok((tuples, Some(parse_conflict_clause(conflict)?)));
+        } else {
             return Err(OpenDbError::Sql(format!(
-                "trailing input after INSERT VALUES tuples: {}",
-                &trimmed[i..]
+                "trailing input after INSERT VALUES tuples: {rest}"
             )));
         }
-        let start = i + 1;
-        i += 1;
-        let mut depth = 1i32;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b'\'' => in_quote = !in_quote,
-                b'(' if !in_quote => depth += 1,
-                b')' if !in_quote => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        if depth != 0 {
-            return Err(OpenDbError::Sql(
-                "unterminated VALUES tuple (unbalanced parens)".to_owned(),
-            ));
-        }
-        let end = i - 1;
-        tuples.push(&trimmed[start..end]);
     }
-    if in_quote {
-        return Err(OpenDbError::Sql(
-            "unterminated quoted literal in VALUES".to_owned(),
-        ));
-    }
-    Ok(tuples)
 }
 
-/// Sprint 18.B: split an SQL fragment on a trailing `ON CONFLICT ...` clause
-/// (case-insensitive, outside quotes/parens). Treats both `DO NOTHING` and
-/// `DO UPDATE SET ...` forms as a single boolean flag — we don't actually
-/// upsert, we just swallow duplicate-key errors at execute time.
-fn split_off_on_conflict(input: &str) -> (&str, bool) {
-    let upper = input.to_ascii_uppercase();
-    let bytes = upper.as_bytes();
-    let mut depth: i32 = 0;
-    let mut in_quote = false;
-    let needle = b" ON CONFLICT";
-    let mut found: Option<usize> = None;
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'\'' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth -= 1,
-            _ => {}
-        }
-        if !in_quote
-            && depth == 0
-            && i + needle.len() <= bytes.len()
-            && &bytes[i..i + needle.len()] == needle
-        {
-            found = Some(i);
-            break;
-        }
+fn parse_conflict_clause(input: &str) -> OpenDbResult<ConflictTarget> {
+    let unsupported = || {
+        OpenDbError::Sql(
+            "0A000: ON CONFLICT supports DO NOTHING with a column list or named constraint"
+                .to_owned(),
+        )
+    };
+    let (target, action) = if input.starts_with('(') {
+        let close = find_matching_close_paren(input, 0)?;
+        let columns = split_top_level_commas(&input[1..close])?
+            .into_iter()
+            .map(|column| parse_conflict_identifier(column).ok_or_else(unsupported))
+            .collect::<OpenDbResult<_>>()?;
+        (
+            ConflictTarget::Columns(columns),
+            input[close + 1..].trim_start(),
+        )
+    } else if let Some(rest) =
+        keyword_tail(input, "ON").and_then(|tail| keyword_tail(tail, "CONSTRAINT"))
+    {
+        let (name, action) = split_first_word(rest)?;
+        let name = parse_conflict_identifier(name).ok_or_else(unsupported)?;
+        (ConflictTarget::Constraint(name), action)
+    } else {
+        (ConflictTarget::Any, input)
+    };
+    if keyword_tail(action, "DO")
+        .and_then(|tail| keyword_tail(tail, "NOTHING"))
+        .is_some_and(str::is_empty)
+    {
+        Ok(target)
+    } else {
+        Err(unsupported())
     }
-    match found {
-        Some(pos) => (&input[..pos], true),
-        None => (input, false),
+}
+
+fn parse_conflict_identifier(input: &str) -> Option<String> {
+    if let Some((name, "")) = strip_quoted_segment(input) {
+        return (!name.is_empty()).then(|| name.to_owned());
     }
+    let mut chars = input.chars();
+    if chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+    {
+        return Some(input.to_owned());
+    }
+    None
 }
 
 /// Sprint 16.A: split an SQL fragment on the trailing `RETURNING ...` clause
@@ -1582,34 +1630,33 @@ fn split_off_on_conflict(input: &str) -> (&str, bool) {
 /// `RETURNING` is present. The returned `rest` is left un-trimmed because
 /// callers reuse their own trim/strip semantics.
 fn split_off_returning(input: &str) -> OpenDbResult<(&str, Option<ReturningClause>)> {
-    let upper = input.to_ascii_uppercase();
-    // Look for ` RETURNING ` outside quotes/parens; scan right-to-left so we
-    // pick the actual top-level clause if a literal contains the substring.
-    let bytes = upper.as_bytes();
-    let mut depth: i32 = 0;
-    let mut in_quote = false;
-    let mut found: Option<usize> = None;
-    let needle = b" RETURNING ";
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'\'' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth -= 1,
+    let mut depth = 0;
+    let mut quote = None;
+    let mut previous_whitespace = false;
+    let mut found = None;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            ch if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '(' if quote.is_none() => depth += 1,
+            ')' if quote.is_none() => depth -= 1,
             _ => {}
         }
-        if !in_quote
+        if quote.is_none()
             && depth == 0
-            && i + needle.len() <= bytes.len()
-            && &bytes[i..i + needle.len()] == needle
+            && previous_whitespace
+            && let Some(tail) = strip_keyword_prefix(&input[index..], "RETURNING")
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
         {
-            found = Some(i);
+            found = Some((index, tail.trim()));
+            break;
         }
+        previous_whitespace = ch.is_whitespace();
     }
-    let Some(pos) = found else {
+    let Some((pos, tail)) = found else {
         return Ok((input, None));
     };
     let head = &input[..pos];
-    let tail = input[pos + needle.len()..].trim();
     if tail.is_empty() {
         return Err(OpenDbError::Sql(
             "RETURNING requires at least one column or *".to_owned(),
@@ -1640,11 +1687,16 @@ fn split_values(raw: &str) -> OpenDbResult<Vec<&str>> {
     let mut values = Vec::new();
     let mut start = 0;
     let mut in_quote = false;
+    // Track parenthesis depth so commas inside a call such as
+    // `jsonb_build_object('a', 1)` stay within a single VALUES slot.
+    let mut depth: i32 = 0;
 
     for (index, ch) in raw.char_indices() {
         match ch {
             '\'' => in_quote = !in_quote,
-            ',' if !in_quote => {
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => depth = (depth - 1).max(0),
+            ',' if !in_quote && depth == 0 => {
                 values.push(raw[start..index].trim());
                 start = index + ch.len_utf8();
             }
@@ -1660,7 +1712,41 @@ fn split_values(raw: &str) -> OpenDbResult<Vec<&str>> {
     Ok(values)
 }
 
+/// Maximum nesting depth for parsed expressions (parentheses, casts,
+/// nested calls). Client-supplied SQL drives this recursion, so it is
+/// bounded: exceeding it raises PostgreSQL SQLSTATE 54001 instead of
+/// exhausting the stack.
+const MAX_EXPR_DEPTH: usize = 100;
+
+/// Parse a literal value. Constant-foldable jsonb expressions
+/// (`a || b`, `jsonb_build_object(...)`, `::jsonb` casts) are evaluated
+/// here so they can appear wherever a literal is accepted (VALUES, SET,
+/// WHERE RHS in immediate contexts, defaults); everything else goes
+/// through `parse_literal_value`. INSERT VALUES and WHERE predicates use
+/// `parse_value_deferred` instead so evaluation happens in the executor
+/// after relation resolution.
 fn parse_value(value: &str) -> OpenDbResult<Value> {
+    let (parsed, expr) = parse_value_deferred(value, false)?;
+    match expr {
+        Some(expr) => crate::executor::eval_select_expr(&expr),
+        None => Ok(parsed),
+    }
+}
+
+/// Parse a value position into either a plain literal (`expr` is `None`)
+/// or a deferred expression the executor evaluates later. The returned
+/// `Value` is a `Null` placeholder in the deferred case.
+fn parse_value_deferred(
+    value: &str,
+    allow_columns: bool,
+) -> OpenDbResult<(Value, Option<SelectExpr>)> {
+    match parse_select_expr_depth(value, 0, allow_columns)? {
+        SelectExpr::Literal(literal) => Ok((literal, None)),
+        expr => Ok((Value::Null, Some(expr))),
+    }
+}
+
+fn parse_literal_value(value: &str) -> OpenDbResult<Value> {
     let trimmed = strip_cast_suffix(value.trim());
     if trimmed.eq_ignore_ascii_case("NULL") {
         return Ok(Value::Null);
@@ -1695,23 +1781,35 @@ fn parse_value(value: &str) -> OpenDbResult<Value> {
         return Ok(Value::Int64(int_value));
     }
     if let Ok(float_value) = trimmed.parse::<f64>() {
+        if !float_value.is_finite() {
+            return Err(OpenDbError::Sql(format!(
+                "22003: value {trimmed} is out of range for double precision"
+            )));
+        }
         return Ok(Value::Float64(float_value));
     }
     Err(OpenDbError::Sql(format!("unsupported literal: {trimmed}")))
 }
 
-/// Strips a trailing PostgreSQL cast suffix (`::jsonb`, `::json`) from a
-/// literal. Other casts pass through unchanged so unsupported forms surface
-/// as parse errors and demand explicit support.
+/// Strips a trailing PostgreSQL cast suffix (`::jsonb`, `::json`, any
+/// casing) from a literal. Other casts pass through unchanged so
+/// unsupported forms surface as parse errors and demand explicit support.
 fn strip_cast_suffix(value: &str) -> &str {
-    for suffix in [
-        "::jsonb", "::JSONB", "::Jsonb", "::json", "::JSON", "::Json",
-    ] {
-        if let Some(stripped) = value.strip_suffix(suffix) {
-            return stripped.trim_end();
+    strip_json_cast_suffix(value).unwrap_or(value)
+}
+
+/// If `value` ends with a `::jsonb` / `::json` cast suffix (any casing),
+/// return the text before it. The suffix is ASCII, so the byte index is
+/// always a char boundary.
+fn strip_json_cast_suffix(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["::jsonb", "::json"] {
+        if lower.ends_with(suffix) {
+            return Some(trimmed[..trimmed.len() - suffix.len()].trim_end());
         }
     }
-    value
+    None
 }
 
 fn parse_select_all(sql: &str) -> OpenDbResult<Statement> {
@@ -2104,7 +2202,78 @@ fn parse_select_expr_item(raw: &str) -> OpenDbResult<SelectExprItem> {
 }
 
 fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
-    let upper = raw.to_ascii_uppercase();
+    parse_select_expr_depth(raw, 0, false)
+}
+
+/// Depth-bounded expression parser shared by SELECT items, literal
+/// positions, and WHERE predicate expressions. `depth` counts paren,
+/// cast, and call nesting (client-controlled recursion) and is capped at
+/// `MAX_EXPR_DEPTH` with a SQLSTATE 54001 error. `allow_columns` permits
+/// bare column references (WHERE predicates only; SELECT items have no
+/// row to resolve them against).
+fn parse_select_expr_depth(
+    raw: &str,
+    depth: usize,
+    allow_columns: bool,
+) -> OpenDbResult<SelectExpr> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(crate::executor::statement_too_complex_error());
+    }
+    let trimmed = raw.trim();
+    // PostgreSQL `expr::jsonb`: the cast binds tighter than `||`, so a
+    // trailing cast applies to the whole expression only when the prefix
+    // has no top-level `||` (a parenthesized prefix qualifies, which is
+    // what makes `(a || b)::jsonb` work). Otherwise the concat split
+    // below hands each operand its own cast.
+    if let Some(inner) = strip_json_cast_suffix(trimmed)
+        && split_top_level_concat(inner).is_none()
+    {
+        let inner = inner.trim();
+        if inner.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-')
+            && inner
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b"-+.eE".contains(&byte))
+        {
+            return Ok(SelectExpr::CastJson(Box::new(SelectExpr::Literal(
+                Value::Text(inner.to_owned()),
+            ))));
+        }
+        return Ok(SelectExpr::CastJson(Box::new(parse_select_expr_depth(
+            inner,
+            depth + 1,
+            allow_columns,
+        )?)));
+    }
+    // PostgreSQL `||`: split at top-level operators (outside quotes and
+    // parentheses). The chain stays flat; the evaluator folds it left
+    // and decides jsonb vs text per step from operand types.
+    if let Some(parts) = split_top_level_concat(trimmed) {
+        let operands = parts
+            .into_iter()
+            .map(|part| parse_select_expr_depth(part, depth + 1, allow_columns))
+            .collect::<OpenDbResult<Vec<SelectExpr>>>()?;
+        return Ok(SelectExpr::Concat(operands));
+    }
+    // Fully parenthesized expression: unwrap and reparse the inside.
+    if trimmed.starts_with('(') && matching_paren_close(trimmed, 0) == Some(trimmed.len() - 1) {
+        return parse_select_expr_depth(
+            trimmed[1..trimmed.len() - 1].trim(),
+            depth + 1,
+            allow_columns,
+        );
+    }
+    // PostgreSQL `jsonb_build_object(key, value, ...)` (any casing).
+    if let Some(inner) = jsonb_build_object_args(trimmed) {
+        if inner.trim().is_empty() {
+            return Ok(SelectExpr::JsonbBuildObject(Vec::new()));
+        }
+        let args = split_top_level_commas(inner)?
+            .into_iter()
+            .map(|arg| parse_select_expr_depth(arg, depth + 1, allow_columns))
+            .collect::<OpenDbResult<Vec<SelectExpr>>>()?;
+        return Ok(SelectExpr::JsonbBuildObject(args));
+    }
+    let upper = trimmed.to_ascii_uppercase();
     if upper == "VERSION()" {
         return Ok(SelectExpr::Function(SelectFunction::Version));
     }
@@ -2114,10 +2283,115 @@ fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
     if upper == "CURRENT_TIMESTAMP" || upper == "CURRENT_TIMESTAMP()" {
         return Ok(SelectExpr::Function(SelectFunction::CurrentTimestamp));
     }
-    // Fallback: any literal accepted by parse_value (int / float / 'text' /
-    // TRUE / FALSE / NULL).
-    let value = parse_value(raw)?;
-    Ok(SelectExpr::Literal(value))
+    // Fallback: any literal accepted by parse_literal_value (int / float /
+    // 'text' / TRUE / FALSE / NULL). Expression forms are handled above.
+    // In predicate contexts a bare identifier becomes a column reference.
+    match parse_literal_value(trimmed) {
+        Ok(value) => Ok(SelectExpr::Literal(value)),
+        Err(error) => {
+            if allow_columns && is_plain_column_ref(trimmed) {
+                Ok(SelectExpr::Column(unqualified_column_name(trimmed)))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Whether `raw` is a single bare (optionally qualified or quoted)
+/// identifier token, as opposed to an expression.
+fn is_plain_column_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.split_whitespace().count() == 1
+        && !trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"')
+}
+
+/// Whether an error is the depth-bound (SQLSTATE 54001) error, which
+/// predicate LHS wrapping must not mask behind a generic message.
+fn is_too_complex_error(error: &OpenDbError) -> bool {
+    match error {
+        OpenDbError::Sql(message) => message.starts_with("54001:"),
+        _ => false,
+    }
+}
+
+/// Split `raw` at top-level `||` operators (outside quotes and parentheses).
+/// Returns `None` when there is no top-level operator.
+fn split_top_level_concat(raw: &str) -> Option<Vec<&str>> {
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => depth -= 1,
+            b'|' if !in_quote && depth == 0 && bytes.get(i + 1) == Some(&b'|') => {
+                parts.push(raw[start..i].trim());
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push(raw[start..].trim());
+        Some(parts)
+    }
+}
+
+/// Byte index of the `)` matching the `(` at `open`, respecting quoted
+/// literals. `None` when the parentheses are unbalanced.
+fn matching_paren_close(raw: &str, open: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut in_quote = false;
+    let mut depth: i32 = 0;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If `raw` is exactly a `jsonb_build_object(...)` call, return the text
+/// between its outer parentheses.
+fn jsonb_build_object_args(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let open_index = trimmed.find('(')?;
+    // Function names are case-insensitive in PostgreSQL, like VERSION().
+    if !trimmed[..open_index]
+        .trim()
+        .eq_ignore_ascii_case("jsonb_build_object")
+    {
+        return None;
+    }
+    let close = matching_paren_close(trimmed, open_index)?;
+    if close == trimmed.len() - 1 {
+        Some(&trimmed[open_index + 1..close])
+    } else {
+        None
+    }
 }
 
 /// Split a comma-separated list at the top level (respecting quoted text
@@ -2125,21 +2399,22 @@ fn parse_select_expr(raw: &str) -> OpenDbResult<SelectExpr> {
 fn split_top_level_commas(raw: &str) -> OpenDbResult<Vec<&str>> {
     let mut tokens = Vec::new();
     let mut start = 0;
-    let mut in_quote = false;
+    let mut quote = None;
     let mut paren_depth: i32 = 0;
     for (index, ch) in raw.char_indices() {
         match ch {
-            '\'' => in_quote = !in_quote,
-            '(' if !in_quote => paren_depth += 1,
-            ')' if !in_quote => paren_depth -= 1,
-            ',' if !in_quote && paren_depth == 0 => {
+            ch if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '(' if quote.is_none() => paren_depth += 1,
+            ')' if quote.is_none() => paren_depth -= 1,
+            ',' if quote.is_none() && paren_depth == 0 => {
                 tokens.push(raw[start..index].trim());
                 start = index + ch.len_utf8();
             }
             _ => {}
         }
     }
-    if in_quote {
+    if quote.is_some() {
         return Err(OpenDbError::Sql("unterminated quoted literal".to_owned()));
     }
     tokens.push(raw[start..].trim());
@@ -2443,6 +2718,11 @@ fn parse_joined_predicate(raw: &str) -> OpenDbResult<JoinedPredicate> {
             "joined SELECT WHERE requires column and literal".to_owned(),
         ));
     }
+    if !is_plain_column_ref(column) {
+        return Err(OpenDbError::Sql(format!(
+            "unsupported JOIN predicate LHS expression: {column}"
+        )));
+    }
     let qualified = parse_qualified_column(column)?;
     Ok(JoinedPredicate {
         qualifier: qualified.qualifier,
@@ -2553,27 +2833,36 @@ fn parse_predicate(raw: &str) -> OpenDbResult<Predicate> {
         if values.is_empty() {
             return Err(OpenDbError::Sql("IN list must not be empty".to_owned()));
         }
+        let (column, lhs_expr) = predicate_lhs(column_text)?;
         return Ok(Predicate {
-            column: unqualified_column_name(column_text),
+            column,
             value: Value::Null,
             op: crate::ast::WhereOp::In(values),
+            lhs_expr,
+            value_expr: None,
         });
     }
     if let Some(is_pos) = find_keyword_outside_quotes(trimmed, " IS ") {
         let column_text = trimmed[..is_pos].trim();
         let rest_upper = upper[is_pos + " IS ".len()..].trim();
         if rest_upper == "NULL" {
+            let (column, lhs_expr) = predicate_lhs(column_text)?;
             return Ok(Predicate {
-                column: unqualified_column_name(column_text),
+                column,
                 value: Value::Null,
                 op: crate::ast::WhereOp::IsNull,
+                lhs_expr,
+                value_expr: None,
             });
         }
         if rest_upper == "NOT NULL" {
+            let (column, lhs_expr) = predicate_lhs(column_text)?;
             return Ok(Predicate {
-                column: unqualified_column_name(column_text),
+                column,
                 value: Value::Null,
                 op: crate::ast::WhereOp::IsNotNull,
+                lhs_expr,
+                value_expr: None,
             });
         }
         return Err(OpenDbError::Sql(format!(
@@ -2640,18 +2929,48 @@ fn split_top_level_and(raw: &str) -> OpenDbResult<Vec<&str>> {
 /// `parse_predicate` for backwards compatibility.
 fn parse_predicate_with_op(raw: &str) -> OpenDbResult<Predicate> {
     let (op, op_pos, op_len) = find_first_comparison_op(raw)?;
-    let column = raw[..op_pos].trim();
+    let lhs_text = raw[..op_pos].trim();
     let value_text = raw[op_pos + op_len..].trim();
-    if column.is_empty() || value_text.is_empty() {
+    if lhs_text.is_empty() || value_text.is_empty() {
         return Err(OpenDbError::Sql(format!(
             "WHERE predicate requires column and literal: {raw}"
         )));
     }
+    let (column, lhs_expr) = predicate_lhs(lhs_text)?;
+    // Deferred RHS: `||` / build_object / cast errors surface in the
+    // executor after table resolution, and column references evaluate
+    // per row. Plain literals stay plain values.
+    let (value, value_expr) = parse_value_deferred(value_text, true)?;
     Ok(Predicate {
-        column: unqualified_column_name(column),
-        value: parse_value(value_text)?,
+        column,
+        value,
         op,
+        lhs_expr,
+        value_expr,
     })
+}
+
+/// Split a predicate LHS into the plain-column shape or a deferred
+/// expression. PostgreSQL binds `||` (and casts, calls, literals) on the
+/// LHS, so `data || '{"b":2}'::jsonb = ...` is an expression predicate,
+/// not a column named after the whole text. LHS forms the expression
+/// parser cannot handle get a clear unsupported error (the SQLSTATE
+/// 54001 depth error passes through unchanged).
+fn predicate_lhs(lhs_text: &str) -> OpenDbResult<(String, Option<SelectExpr>)> {
+    let trimmed = lhs_text.trim();
+    if is_plain_column_ref(trimmed) {
+        return Ok((unqualified_column_name(trimmed), None));
+    }
+    let expr = parse_select_expr_depth(trimmed, 0, true).map_err(|error| {
+        if is_too_complex_error(&error) {
+            error
+        } else {
+            OpenDbError::Sql(format!(
+                "unsupported WHERE predicate LHS expression: {trimmed}"
+            ))
+        }
+    })?;
+    Ok((String::new(), Some(expr)))
 }
 
 fn find_first_comparison_op(raw: &str) -> OpenDbResult<(crate::ast::WhereOp, usize, usize)> {
@@ -2825,7 +3144,9 @@ mod tests {
                 table: "accounts".to_owned(),
                 columns: None,
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
         assert_eq!(
@@ -2854,7 +3175,9 @@ mod tests {
                 table: "accounts".to_owned(),
                 columns: None,
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
         assert_eq!(
@@ -2871,7 +3194,9 @@ mod tests {
                 table: "accounts".to_owned(),
                 columns: None,
                 values: vec![Value::Int64(1), Value::Text("Ada, Lovelace".to_owned())],
+                value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
     }
@@ -3011,6 +3336,51 @@ mod tests {
     }
 
     #[test]
+    fn parses_ordered_table_primary_key_without_reordering_columns() {
+        let Statement::CreateTable { columns, .. } = parse(
+            "CREATE TABLE pairs (PRIMARY\nKEY (\"b\", a, c), a INT, b TEXT DEFAULT 'x', c BOOL, payload TEXT)",
+        )
+        .expect("parse composite key") else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "payload"]
+        );
+        assert_eq!(
+            columns
+                .iter()
+                .map(|c| c.primary_key_position)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(0), Some(2), None]
+        );
+        assert!(columns[..3].iter().all(|c| c.primary_key && !c.nullable));
+        assert_eq!(
+            columns[1].default,
+            Some(DefaultExpr::Const(Value::Text("x".to_owned())))
+        );
+        assert!(columns[3].nullable);
+    }
+
+    #[test]
+    fn rejects_invalid_table_primary_key_declarations() {
+        for clause in [
+            "a INT, b INT, PRIMARY KEY ()",
+            "a INT, b INT, PRIMARY KEY (a,)",
+            "a INT, b INT, PRIMARY KEY (a,a)",
+            "a INT, PRIMARY KEY (a,b)",
+            "a INT, b INT, PRIMARY KEY (a,b), PRIMARY KEY (b)",
+            "a INT PRIMARY KEY, b INT, PRIMARY KEY (a,b)",
+            "a INT PRIMARY KEY, b INT PRIMARY KEY",
+        ] {
+            assert!(
+                parse(&format!("CREATE TABLE pairs ({clause})")).is_err(),
+                "{clause}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_extended_column_types_with_not_null_and_default() {
         let stmt = parse(
             "CREATE TABLE typed (id INT PRIMARY KEY, completed BOOL DEFAULT false, ratio FLOAT8, label TEXT NOT NULL DEFAULT 'completed', created_at TIMESTAMP NOT NULL DEFAULT NOW())",
@@ -3068,7 +3438,9 @@ mod tests {
                 table: "accounts".to_owned(),
                 columns: Some(vec!["id".to_owned(), "name".to_owned()]),
                 values: vec![Value::Int64(1), Value::Text("Ada".to_owned())],
+                value_exprs: vec![None, None],
                 returning: None,
+                on_conflict: None,
             }
         );
     }
@@ -3369,7 +3741,7 @@ mod tests {
         assert!(matches!(columns[1].data_type, ColumnType::Json));
         assert_eq!(
             columns[1].default,
-            Some(DefaultExpr::Const(Value::Text("{}".to_owned())))
+            Some(DefaultExpr::Const(Value::Json(serde_json::json!({}))))
         );
     }
 
@@ -3388,16 +3760,137 @@ mod tests {
         let stmt =
             parse("INSERT INTO t (id, data) VALUES (1, '{\"k\":\"v\"}'::jsonb)").expect("insert");
         let Statement::Insert {
-            values, columns, ..
+            values,
+            value_exprs,
+            columns,
+            ..
         } = stmt
         else {
             panic!("expected Insert");
         };
         assert_eq!(columns, Some(vec!["id".to_owned(), "data".to_owned()]));
+        // The cast is deferred: values carry a Null placeholder and the
+        // executor evaluates the cast after resolving the table.
+        assert_eq!(values, vec![Value::Int64(1), Value::Null]);
         assert_eq!(
-            values,
-            vec![Value::Int64(1), Value::Text("{\"k\":\"v\"}".to_owned()),]
+            value_exprs[1],
+            Some(SelectExpr::CastJson(Box::new(SelectExpr::Literal(
+                Value::Text("{\"k\":\"v\"}".to_owned())
+            ))))
         );
+    }
+
+    #[test]
+    fn parses_jsonb_concat_select_expr() {
+        let stmt = parse(r#"SELECT '{"a": 1}'::jsonb || '{"b": 2}'::jsonb"#).expect("select");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::Concat(vec![
+                SelectExpr::CastJson(Box::new(SelectExpr::Literal(Value::Text(
+                    "{\"a\": 1}".to_owned()
+                )))),
+                SelectExpr::CastJson(Box::new(SelectExpr::Literal(Value::Text(
+                    "{\"b\": 2}".to_owned()
+                )))),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_jsonb_build_object_select_expr() {
+        let stmt = parse("SELECT jsonb_build_object('a', 1, 'b', 'x')").expect("select");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::JsonbBuildObject(vec![
+                SelectExpr::Literal(Value::Text("a".to_owned())),
+                SelectExpr::Literal(Value::Int64(1)),
+                SelectExpr::Literal(Value::Text("b".to_owned())),
+                SelectExpr::Literal(Value::Text("x".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_jsonb_concat_and_build_object_in_insert_values() {
+        // VALUES expressions are deferred: `values` holds placeholders
+        // and the executor evaluates `value_exprs` after resolving the
+        // table (covered end to end in the executor tests).
+        let stmt =
+            parse(r#"INSERT INTO t (id, data) VALUES (1, '{"a": 1}'::jsonb || '{"b": 2}'::jsonb)"#)
+                .expect("insert concat");
+        let Statement::Insert {
+            values,
+            value_exprs,
+            ..
+        } = stmt
+        else {
+            panic!("expected Insert");
+        };
+        assert_eq!(values, vec![Value::Int64(1), Value::Null]);
+        assert!(matches!(
+            value_exprs[1],
+            Some(SelectExpr::Concat(ref operands)) if operands.len() == 2
+        ));
+
+        let stmt = parse("INSERT INTO t (id, data) VALUES (1, jsonb_build_object('a', 1, 'b', 2))")
+            .expect("insert build_object");
+        let Statement::Insert {
+            values,
+            value_exprs,
+            ..
+        } = stmt
+        else {
+            panic!("expected Insert");
+        };
+        assert_eq!(values, vec![Value::Int64(1), Value::Null]);
+        assert!(matches!(
+            value_exprs[1],
+            Some(SelectExpr::JsonbBuildObject(ref args)) if args.len() == 4
+        ));
+    }
+
+    #[test]
+    fn parses_text_concat_and_mixed_case_build_object_and_cast_after_concat() {
+        // Untyped text operands stay plain literals (text concatenation).
+        let stmt = parse("SELECT 'a' || 'b'").expect("select text concat");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert_eq!(
+            items[0].expr,
+            SelectExpr::Concat(vec![
+                SelectExpr::Literal(Value::Text("a".to_owned())),
+                SelectExpr::Literal(Value::Text("b".to_owned())),
+            ])
+        );
+
+        // Function names are case-insensitive in PostgreSQL.
+        let stmt = parse("SELECT Jsonb_Build_Object('a', 1)").expect("select mixed case");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert!(matches!(
+            items[0].expr,
+            SelectExpr::JsonbBuildObject(ref args) if args.len() == 2
+        ));
+
+        // A cast suffix after a parenthesized concatenation applies to
+        // the whole concatenation.
+        let stmt = parse(r#"SELECT ('{"a": 1}'::jsonb || '{"b": 2}'::jsonb)::jsonb"#)
+            .expect("select cast after concat");
+        let Statement::SelectExpr { items } = stmt else {
+            panic!("expected SelectExpr");
+        };
+        assert!(matches!(
+            items[0].expr,
+            SelectExpr::CastJson(ref inner) if matches!(&**inner, SelectExpr::Concat(_))
+        ));
     }
 
     #[test]

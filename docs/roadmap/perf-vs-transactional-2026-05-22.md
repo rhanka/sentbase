@@ -158,7 +158,7 @@ Effort estimates are calendar-week (one senior engineer, including tests and ben
 
 ### Phase A — bench-driven baseline (1 week)
 - Stand up `pgbench -i -s 1` against opendb. Document what breaks (likely: §3.9 — concurrent BEGIN — and one or two parser gaps).
-- Add a `bench/pgbench-runner.sh` and a `docs/bench/pgbench-2026-MM-DD.md` template.
+- Add a `tools/pgbench-runner.ts` and a `docs/bench/pgbench-2026-MM-DD.md` template.
 - Run `-c 1, 4, 16, 32 -T 60 -M simple` against opendb and PG 16 on the same hardware. Publish the cliff.
 - Output: a number to beat. **Acceptance**: `pgbench -c 1` runs to completion against opendb.
 - Risk: low. Most likely outcome: opendb is 10–30× slower at `c=1`, gets **worse** at `c=16` (because of §3.1).

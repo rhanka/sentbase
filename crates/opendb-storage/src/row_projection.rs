@@ -1,6 +1,6 @@
 use crate::commit_stream::{
-    AlterTableOp, ColumnDefinition, ColumnType, CommitRecord, ConstraintKind, IndexDescriptor,
-    Mutation, NamedConstraint, ReferentialAction, Value,
+    AlterTableOp, ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind,
+    IndexDescriptor, Mutation, NamedConstraint, ReferentialAction, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -8,11 +8,25 @@ struct FkDependent {
     table: String,
     key: String,
     columns: Vec<String>,
+    update_values: Vec<Value>,
     constraint_name: String,
     action: ReferentialAction,
 }
+use crate::jsonb::{Jsonb, canonical_json_number};
 use opendb_common::{OpenDbError, OpenDbResult};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write;
+
+type RowUpdate = ((String, String), Vec<ColumnValue>);
+pub type ReserveUpdateKeys<'a> = dyn FnMut(Vec<WriteKey>) -> OpenDbResult<()> + 'a;
+
+#[derive(Default)]
+struct CascadingUpdate<'a, 'reserve> {
+    changed: Vec<(String, String)>,
+    pending: VecDeque<RowUpdate>,
+    reserve: Option<&'a mut ReserveUpdateKeys<'reserve>>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Table {
@@ -20,7 +34,16 @@ pub struct Table {
     pub rows: BTreeMap<String, BTreeMap<String, Value>>,
     pub constraints: Vec<NamedConstraint>,
     pub indexes: Vec<IndexDescriptor>,
+    legacy_json_keys: bool,
 }
+
+pub enum ConflictArbiter {
+    PrimaryKey,
+    Unique(usize),
+}
+
+/// A primary or unique key in a table's constraint namespace.
+pub type WriteKey = (String, String, String);
 
 impl Table {
     pub fn column_names(&self) -> Vec<String> {
@@ -37,13 +60,199 @@ impl Table {
             .collect()
     }
 
+    pub fn primary_key_columns(&self) -> Vec<(usize, &ColumnDefinition)> {
+        let mut columns: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.primary_key)
+            .collect();
+        columns.sort_unstable_by_key(|(_, column)| column.primary_key_position);
+        columns
+    }
+
     pub fn primary_key_index(&self) -> Option<usize> {
         self.columns.iter().position(|column| column.primary_key)
     }
 
     pub fn primary_key_column(&self) -> Option<&ColumnDefinition> {
-        self.primary_key_index()
-            .and_then(|index| self.columns.get(index))
+        self.primary_key_index().map(|index| &self.columns[index])
+    }
+
+    pub fn is_composite(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| column.primary_key_position.is_some())
+    }
+
+    pub fn row_key<'a>(
+        &self,
+        mut value_for: impl FnMut(usize, &ColumnDefinition) -> Option<&'a Value>,
+    ) -> Option<String> {
+        if !self.is_composite() {
+            let index = self.primary_key_index()?;
+            return Some(constraint_key(value_for(index, &self.columns[index])?));
+        }
+        let mut key = String::new();
+        for (index, column) in self.primary_key_columns() {
+            let value = value_for(index, column)?;
+            if value.is_null() {
+                return None;
+            }
+            let part = match value {
+                Value::Float64(value) if *value == 0.0 => "0".to_owned(),
+                value => constraint_key(value),
+            };
+            // Length-prefix each value so separators inside text cannot collide.
+            write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
+        }
+        Some(key)
+    }
+
+    pub fn primary_key_name(&self, table: &str) -> String {
+        self.columns
+            .iter()
+            .find_map(|column| column.primary_key_name.clone())
+            .unwrap_or_else(|| format!("{table}_pkey"))
+    }
+
+    pub fn write_keys<'a>(
+        &self,
+        table: &str,
+        value_for: impl Fn(&str) -> Option<&'a Value>,
+    ) -> Vec<WriteKey> {
+        let mut keys = Vec::new();
+        if let Some(key) = self.row_key(|_, column| value_for(&column.name)) {
+            keys.push((table.to_owned(), self.primary_key_name(table), key));
+        }
+        for constraint in &self.constraints {
+            let ConstraintKind::Unique { columns } = &constraint.kind else {
+                continue;
+            };
+            let mut key = String::new();
+            for column in columns {
+                let value = value_for(column).unwrap_or(&Value::Null);
+                if value.is_null() {
+                    key.clear();
+                    break;
+                }
+                let part = match value {
+                    Value::Float64(value) if *value == 0.0 => "0".to_owned(),
+                    value => constraint_key(value),
+                };
+                write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
+            }
+            if !key.is_empty() {
+                keys.push((table.to_owned(), constraint.name.clone(), key));
+            }
+        }
+        keys
+    }
+
+    pub fn is_constraint_column(&self, name: &str) -> bool {
+        self.columns
+            .iter()
+            .any(|column| column.primary_key && column.name == name)
+            || self
+                .constraints
+                .iter()
+                .any(|constraint| match &constraint.kind {
+                    ConstraintKind::Unique { columns }
+                    | ConstraintKind::ForeignKey { columns, .. } => {
+                        columns.iter().any(|column| column == name)
+                    }
+                })
+    }
+
+    pub fn has_legacy_json_keys(&self) -> bool {
+        self.legacy_json_keys
+    }
+
+    fn has_primary_key_conflict(&self, key: &str, excluded: Option<&str>) -> bool {
+        (Some(key) != excluded && self.rows.contains_key(key))
+            || (self.legacy_json_keys
+                && self.rows.iter().any(|(stored, row)| {
+                    Some(stored.as_str()) != excluded
+                        && self.row_key(|_, column| row.get(&column.name)).as_deref() == Some(key)
+                }))
+    }
+
+    pub fn has_insert_conflict(
+        &self,
+        key: &str,
+        values: &[crate::commit_stream::ColumnValue],
+        arbiters: &[ConflictArbiter],
+    ) -> bool {
+        arbiters.iter().any(|arbiter| match *arbiter {
+            ConflictArbiter::PrimaryKey => self.has_primary_key_conflict(key, None),
+            ConflictArbiter::Unique(index) => {
+                let Some(NamedConstraint {
+                    kind: ConstraintKind::Unique { columns },
+                    ..
+                }) = self.constraints.get(index)
+                else {
+                    return false;
+                };
+                let candidate = columns
+                    .iter()
+                    .map(|name| {
+                        values
+                            .iter()
+                            .find(|cv| &cv.column == name)
+                            .map_or(&Value::Null, |cv| &cv.value)
+                    })
+                    .collect::<Vec<_>>();
+                has_unique_conflict(&self.rows, None, columns, &candidate, values_equal)
+            }
+        })
+    }
+
+    /// Translate physical keys written before JSON numbers were canonicalized.
+    fn normalize_stored_key(&self, mut stored: &str) -> Option<String> {
+        if !self.is_composite() {
+            if self.primary_key_column()?.data_type != ColumnType::Json {
+                return None;
+            }
+            return Jsonb::parse_wal(stored)
+                .ok()
+                .map(|value| value.canonical_key());
+        }
+        if !self
+            .columns
+            .iter()
+            .any(|column| column.primary_key && column.data_type == ColumnType::Json)
+        {
+            return None;
+        }
+        let mut key = String::new();
+        for (_, column) in self.primary_key_columns() {
+            let (len, rest) = stored.split_once(':')?;
+            let (part, tail) = rest.split_at_checked(len.parse().ok()?)?;
+            stored = tail;
+            if column.data_type == ColumnType::Json {
+                let canonical = Jsonb::parse_wal(part).ok()?.canonical_key();
+                write!(&mut key, "{}:{canonical}", canonical.len()).expect("writing to String");
+            } else {
+                write!(&mut key, "{}:{part}", part.len()).expect("writing to String");
+            }
+        }
+        stored.is_empty().then_some(key)
+    }
+
+    fn duplicate_key(&self, table: &str, row: &BTreeMap<String, Value>) -> OpenDbError {
+        let (names, values): (Vec<_>, Vec<_>) = self
+            .primary_key_columns()
+            .into_iter()
+            .map(|(_, column)| (column.name.as_str(), value_to_key(&row[&column.name])))
+            .unzip();
+        OpenDbError::DuplicateKey {
+            constraint: self.primary_key_name(table),
+            detail: format!(
+                "Key ({})=({}) already exists.",
+                names.join(", "),
+                values.join(", ")
+            ),
+        }
     }
 }
 
@@ -53,15 +262,93 @@ pub struct RowProjection {
 }
 
 impl RowProjection {
+    pub fn write_keys_since(&self, previous: &Self, records: &[CommitRecord]) -> Vec<WriteKey> {
+        let mut keys = Vec::new();
+        let mut check_row_changes = false;
+        for mutation in records.iter().flat_map(|record| &record.mutations) {
+            if let Mutation::InsertRow { table, values, .. } = mutation
+                && let Some(state) = self
+                    .tables
+                    .get(table)
+                    .or_else(|| previous.tables.get(table))
+            {
+                keys.extend(state.write_keys(table, |column| {
+                    values
+                        .iter()
+                        .find(|value| value.column == column)
+                        .map(|value| &value.value)
+                }));
+            } else {
+                check_row_changes = true;
+            }
+        }
+        if !check_row_changes {
+            return keys;
+        }
+        // Updates and deletes may also change rows through referential actions.
+        for (from, to) in [(previous, self), (self, previous)] {
+            for (name, table) in &from.tables {
+                let other = to.tables.get(name);
+                for (physical_key, row) in &table.rows {
+                    if other.and_then(|table| table.rows.get(physical_key)) == Some(row) {
+                        continue;
+                    }
+                    keys.extend(table.write_keys(name, |column| row.get(column)));
+                }
+            }
+        }
+        keys
+    }
+
+    fn replay_key<'a>(
+        &self,
+        table: &str,
+        key: &'a str,
+        semantic_keys: bool,
+    ) -> std::borrow::Cow<'a, str> {
+        if semantic_keys {
+            return key.into();
+        }
+        if let Some(table) = self.table(table)
+            && table.is_composite()
+            && !table.rows.contains_key(key)
+            && let Some(normalized) = table.normalize_stored_key(key)
+        {
+            return normalized.into();
+        }
+        key.into()
+    }
+
     pub fn apply(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+        self.apply_with_update_reservations(record, None)
+    }
+
+    pub fn apply_with_update_reservations(
+        &mut self,
+        record: &CommitRecord,
+        mut reserve: Option<&mut ReserveUpdateKeys<'_>>,
+    ) -> OpenDbResult<()> {
         let mut next = self.clone();
-        next.apply_inner(record)?;
+        next.apply_inner(record, &mut reserve)?;
         *self = next;
         Ok(())
     }
 
-    fn apply_inner(&mut self, record: &CommitRecord) -> OpenDbResult<()> {
+    fn apply_inner(
+        &mut self,
+        record: &CommitRecord,
+        reserve: &mut Option<&mut ReserveUpdateKeys<'_>>,
+    ) -> OpenDbResult<()> {
+        let semantic_keys = record.semantic_jsonb_keys;
+        let equal: KeyEquality = if semantic_keys {
+            values_equal
+        } else {
+            Value::eq
+        };
         for mutation in &record.mutations {
+            if record.enforce_relation_namespace && !self.check_relation_namespace(mutation)? {
+                continue;
+            }
             match mutation {
                 Mutation::CreateTable { table, columns } => {
                     if self.tables.contains_key(table) {
@@ -75,7 +362,7 @@ impl RowProjection {
                         )));
                     }
                     let mut seen_columns = BTreeMap::new();
-                    let mut primary_key_count = 0_usize;
+                    let mut positions = Vec::new();
                     for column in columns {
                         if column.name.trim().is_empty() {
                             return Err(OpenDbError::InvalidInput(format!(
@@ -89,21 +376,44 @@ impl RowProjection {
                             )));
                         }
                         if column.primary_key {
-                            primary_key_count += 1;
+                            if column.primary_key_position.is_some() && column.nullable {
+                                return Err(OpenDbError::InvalidInput(format!(
+                                    "primary key column {} on table {table} must be NOT NULL",
+                                    column.name
+                                )));
+                            }
+                            positions.push(column.primary_key_position);
+                        } else if column.primary_key_position.is_some() {
+                            return Err(OpenDbError::InvalidInput(format!(
+                                "non-key column {} on table {table} has a primary key position",
+                                column.name
+                            )));
                         }
                     }
-                    if primary_key_count != 1 {
+                    positions.sort_unstable();
+                    if positions != [None]
+                        && (positions.len() < 2
+                            || positions.iter().copied().ne((0..positions.len()).map(Some)))
+                    {
                         return Err(OpenDbError::InvalidInput(format!(
-                            "table {table} requires exactly one primary key column"
+                            "table {table} requires a valid primary key"
                         )));
+                    }
+                    if !record.enforce_relation_namespace
+                        && semantic_keys
+                        && let Some(name) =
+                            columns.iter().find_map(|c| c.primary_key_name.as_deref())
+                    {
+                        self.ensure_relation_name_available(name)?;
+                        if name == table {
+                            return Err(relation_exists(name));
+                        }
                     }
                     self.tables.insert(
                         table.clone(),
                         Table {
                             columns: columns.clone(),
-                            rows: BTreeMap::new(),
-                            constraints: Vec::new(),
-                            indexes: Vec::new(),
+                            ..Table::default()
                         },
                     );
                 }
@@ -111,11 +421,6 @@ impl RowProjection {
                     let table_state = self.tables.get_mut(table).ok_or_else(|| {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
-                    if table_state.rows.contains_key(key) {
-                        return Err(OpenDbError::InvalidInput(format!(
-                            "row already exists: {table}/{key}"
-                        )));
-                    }
                     if values.len() != table_state.columns.len() {
                         return Err(OpenDbError::InvalidInput(format!(
                             "column set does not match table {table}"
@@ -150,38 +455,58 @@ impl RowProjection {
                         }
                     }
                     for column in &table_state.columns {
-                        if !row.contains_key(&column.name) {
-                            return Err(OpenDbError::InvalidInput(format!(
-                                "missing column {} on table {table}",
-                                column.name
-                            )));
+                        match row.get(&column.name) {
+                            None => {
+                                return Err(OpenDbError::InvalidInput(format!(
+                                    "missing column {} on table {table}",
+                                    column.name
+                                )));
+                            }
+                            Some(Value::Null) if column.primary_key || !column.nullable => {
+                                return Err(OpenDbError::NotNullViolation {
+                                    table: table.clone(),
+                                    column: column.name.clone(),
+                                });
+                            }
+                            _ => {}
                         }
                     }
-                    let primary_key = table_state.primary_key_column().ok_or_else(|| {
-                        OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-                    })?;
-                    let projected_key = row.get(&primary_key.name).ok_or_else(|| {
-                        OpenDbError::InvalidInput(format!(
-                            "missing primary key column {} on table {table}",
-                            primary_key.name
-                        ))
-                    })?;
-                    if value_to_key(projected_key) != *key {
+                    let projected_key = table_state
+                        .row_key(|_, column| row.get(&column.name))
+                        .ok_or_else(|| {
+                            OpenDbError::InvalidInput(format!(
+                                "primary key on table {table} must not contain NULL"
+                            ))
+                        })?;
+                    if projected_key != *key
+                        && (semantic_keys
+                            || table_state.normalize_stored_key(key).as_deref()
+                                != Some(&projected_key))
+                    {
                         return Err(OpenDbError::InvalidInput(format!(
-                            "row key {key} does not match primary key column {} on table {table}",
-                            primary_key.name
+                            "row key {key} does not match primary key on table {table}"
                         )));
+                    }
+                    let physical_key = if semantic_keys { &projected_key } else { key };
+                    let duplicate = if semantic_keys {
+                        table_state.has_primary_key_conflict(&projected_key, None)
+                    } else {
+                        table_state.rows.contains_key(physical_key)
+                    };
+                    if duplicate {
+                        return Err(table_state.duplicate_key(table, &row));
                     }
                     // Enforce UNIQUE / FK constraints before insertion.
                     {
                         let table_ref = self.tables.get(table).ok_or_else(|| {
                             OpenDbError::NotFound(format!("table not found: {table}"))
                         })?;
-                        self.enforce_unique_constraints(table_ref, key, &row)?;
-                        self.enforce_fk_constraints(table_ref, &row)?;
+                        self.enforce_unique_constraints(table_ref, physical_key, &row, equal)?;
+                        self.enforce_fk_constraints(table, table_ref, &row, equal)?;
                     }
                     let table_state = self.tables.get_mut(table).expect("table existed above");
-                    table_state.rows.insert(key.clone(), row);
+                    table_state.legacy_json_keys |= physical_key != &projected_key;
+                    table_state.rows.insert(physical_key.clone(), row);
                 }
                 Mutation::PutRangeDescriptor { .. }
                 | Mutation::SplitRange { .. }
@@ -189,17 +514,23 @@ impl RowProjection {
                 | Mutation::PutArchiveObjectPointer { .. }
                 | Mutation::PutRecoveryArtifactPointer { .. } => {}
                 Mutation::AlterTable { table, op } => {
-                    self.apply_alter_table(table, op)?;
+                    self.apply_alter_table(table, op, semantic_keys)?;
                 }
                 Mutation::DeleteRow { table, key } => {
-                    self.apply_delete_row(table, key)?;
+                    let key = self.replay_key(table, key, semantic_keys);
+                    self.apply_delete_row(table, &key, equal)?;
                 }
                 Mutation::UpdateRow {
                     table,
                     key,
                     assignments,
                 } => {
-                    self.apply_update_row(table, key, assignments)?;
+                    let key = self.replay_key(table, key, semantic_keys);
+                    let cascade = CascadingUpdate {
+                        reserve: reserve.as_deref_mut(),
+                        ..CascadingUpdate::default()
+                    };
+                    self.apply_update_row(table, &key, assignments, semantic_keys, equal, cascade)?;
                 }
                 Mutation::DropTable { table } => {
                     if self.tables.remove(table).is_none() {
@@ -211,6 +542,7 @@ impl RowProjection {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
                     table_state.rows.clear();
+                    table_state.legacy_json_keys = false;
                 }
             }
         }
@@ -222,7 +554,40 @@ impl RowProjection {
         table: &str,
         key: &str,
         assignments: &[crate::commit_stream::ColumnValue],
+        semantic_keys: bool,
+        equal: KeyEquality,
+        mut cascade: CascadingUpdate<'_, '_>,
     ) -> OpenDbResult<()> {
+        self.stage_row_update(table, key, assignments, semantic_keys, equal, &mut cascade)?;
+        while let Some(((table, key), assignments)) = cascade.pending.pop_front() {
+            self.stage_row_update(
+                &table,
+                &key,
+                &assignments,
+                semantic_keys,
+                equal,
+                &mut cascade,
+            )?;
+        }
+        for (table_name, key) in cascade.changed {
+            let table = &self.tables[&table_name];
+            if let Some(row) = table.rows.get(&key) {
+                self.enforce_fk_constraints(&table_name, table, row, equal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_row_update(
+        &mut self,
+        table: &str,
+        key: &str,
+        assignments: &[ColumnValue],
+        semantic_keys: bool,
+        equal: KeyEquality,
+        cascade: &mut CascadingUpdate<'_, '_>,
+    ) -> OpenDbResult<()> {
+        let cascading = !cascade.changed.is_empty();
         let updated_row = {
             let table_state = self
                 .tables
@@ -233,7 +598,6 @@ impl RowProjection {
                     OpenDbError::NotFound(format!("row not found: {table}/{key}"))
                 })?;
             let mut next = existing;
-            let primary_key_name = table_state.primary_key_column().map(|c| c.name.clone());
             for assignment in assignments {
                 let column = table_state
                     .columns
@@ -245,17 +609,17 @@ impl RowProjection {
                             assignment.column
                         ))
                     })?;
-                if Some(&column.name) == primary_key_name.as_ref() {
+                if column.primary_key && column.primary_key_position.is_none() && !cascading {
                     return Err(OpenDbError::InvalidInput(format!(
                         "UPDATE cannot change primary key column {}",
                         column.name
                     )));
                 }
-                if !column.nullable && matches!(assignment.value, Value::Null) {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "column {} on table {table} is NOT NULL",
-                        column.name
-                    )));
+                if (column.primary_key || !column.nullable) && assignment.value.is_null() {
+                    return Err(OpenDbError::NotNullViolation {
+                        table: table.to_owned(),
+                        column: column.name.clone(),
+                    });
                 }
                 if !matches!(assignment.value, Value::Null)
                     && !value_matches_type(&assignment.value, &column.data_type)
@@ -269,19 +633,106 @@ impl RowProjection {
             }
             next
         };
-        // Re-run UNIQUE / FK enforcement on the candidate row.
+        // Reserve the keys of the updated row, including cascades, before checking
+        // for a conflict. A reservation wait discards this staged projection.
         let table_ref = self
             .tables
             .get(table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
-        self.enforce_unique_constraints(table_ref, key, &updated_row)?;
-        self.enforce_fk_constraints(table_ref, &updated_row)?;
+        if let Some(reserve) = &mut cascade.reserve {
+            let mut keys = table_ref.write_keys(table, |column| table_ref.rows[key].get(column));
+            keys.extend(table_ref.write_keys(table, |column| updated_row.get(column)));
+            reserve(keys)?;
+        }
+        let next_key = if table_ref.is_composite() || cascading {
+            let next_key = table_ref
+                .row_key(|_, column| updated_row.get(&column.name))
+                .ok_or_else(|| {
+                    OpenDbError::InvalidInput(format!(
+                        "primary key on table {table} must not contain NULL"
+                    ))
+                })?;
+            let previous_key = table_ref.row_key(|_, column| table_ref.rows[key].get(&column.name));
+            let duplicate = if semantic_keys {
+                table_ref.has_primary_key_conflict(&next_key, Some(key))
+            } else {
+                next_key != key && table_ref.rows.contains_key(&next_key)
+            };
+            if previous_key.as_deref() == Some(&next_key) {
+                key.to_owned()
+            } else if duplicate {
+                return Err(table_ref.duplicate_key(table, &updated_row));
+            } else {
+                next_key
+            }
+        } else {
+            key.to_owned()
+        };
+        self.enforce_unique_constraints(table_ref, key, &updated_row, equal)?;
+        let dependents = if next_key != key || cascading {
+            self.collect_fk_dependents(table, key, &table_ref.rows[key], Some(&updated_row), equal)?
+        } else {
+            Vec::new()
+        };
+        let mut updates = BTreeMap::<_, Vec<ColumnValue>>::new();
+        for dependent in dependents {
+            if !semantic_keys
+                || matches!(
+                    dependent.action,
+                    ReferentialAction::NoAction | ReferentialAction::Restrict
+                )
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "UPDATE on {table}/{key} violates FK {} on table {}",
+                    dependent.constraint_name, dependent.table
+                )));
+            }
+            let child = &self.tables[&dependent.table];
+            let child_key = if dependent.table == table && dependent.key == key {
+                next_key.clone()
+            } else {
+                dependent.key
+            };
+            for (column, new_value) in dependent.columns.into_iter().zip(dependent.update_values) {
+                let value = match dependent.action {
+                    ReferentialAction::Cascade => new_value,
+                    ReferentialAction::SetDefault => child
+                        .columns
+                        .iter()
+                        .find(|definition| definition.name == column)
+                        .and_then(|definition| match &definition.default {
+                            Some(crate::commit_stream::DefaultExpr::Const(value)) => {
+                                Some(value.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                updates
+                    .entry((dependent.table.clone(), child_key.clone()))
+                    .or_default()
+                    .push(ColumnValue { column, value });
+            }
+        }
+        // The outer apply stages the entire record. Validate the final FK
+        // state after cascading, so self-references can follow the new key.
         let table_state = self.tables.get_mut(table).expect("table existed above");
-        table_state.rows.insert(key.to_owned(), updated_row);
+        if next_key != key {
+            table_state.rows.remove(key);
+            for ((pending_table, pending_key), _) in &mut cascade.pending {
+                if pending_table == table && pending_key == key {
+                    pending_key.clone_from(&next_key);
+                }
+            }
+        }
+        table_state.rows.insert(next_key.clone(), updated_row);
+        cascade.changed.push((table.to_owned(), next_key));
+        cascade.pending.extend(updates);
         Ok(())
     }
 
-    fn apply_delete_row(&mut self, table: &str, key: &str) -> OpenDbResult<()> {
+    fn apply_delete_row(&mut self, table: &str, key: &str, equal: KeyEquality) -> OpenDbResult<()> {
         let target_row = {
             let table_state = self
                 .tables
@@ -296,11 +747,11 @@ impl RowProjection {
         // Walk every other table looking for FKs that point at this table.
         // Sprint 9 restricts cascades to one hop and references that map onto
         // the parent's primary key column.
-        let dependents = self.collect_fk_dependents(table, &target_row)?;
+        let dependents = self.collect_fk_dependents(table, key, &target_row, None, equal)?;
         for dependent in dependents {
             match dependent.action {
                 ReferentialAction::Cascade => {
-                    self.apply_delete_row(&dependent.table, &dependent.key)?;
+                    self.apply_delete_row(&dependent.table, &dependent.key, equal)?;
                 }
                 ReferentialAction::NoAction | ReferentialAction::Restrict => {
                     return Err(OpenDbError::InvalidInput(format!(
@@ -312,7 +763,7 @@ impl RowProjection {
                     self.apply_set_null(&dependent)?;
                 }
                 ReferentialAction::SetDefault => {
-                    self.apply_set_default(&dependent)?;
+                    self.apply_set_default(&dependent, equal)?;
                 }
             }
         }
@@ -327,7 +778,10 @@ impl RowProjection {
     fn collect_fk_dependents(
         &self,
         parent_table: &str,
+        parent_key: &str,
         parent_row: &BTreeMap<String, Value>,
+        updated_row: Option<&BTreeMap<String, Value>>,
+        equal: KeyEquality,
     ) -> OpenDbResult<Vec<FkDependent>> {
         let mut dependents = Vec::new();
         for (child_table_name, child_table) in &self.tables {
@@ -337,12 +791,21 @@ impl RowProjection {
                     references_table,
                     references_columns,
                     on_delete,
-                    ..
+                    on_update,
                 } = &constraint.kind
                 else {
                     continue;
                 };
-                if references_table != parent_table {
+                if references_table != parent_table
+                    || updated_row.is_some_and(|row| {
+                        references_columns.iter().all(|column| {
+                            equal(
+                                row.get(column).unwrap_or(&Value::Null),
+                                parent_row.get(column).unwrap_or(&Value::Null),
+                            )
+                        })
+                    })
+                {
                     continue;
                 }
                 if columns.len() != references_columns.len() {
@@ -356,18 +819,36 @@ impl RowProjection {
                     .map(|column| parent_row.get(column).unwrap_or(&Value::Null))
                     .collect();
                 for (child_key, child_row) in &child_table.rows {
+                    let child_row = if child_table_name == parent_table && child_key == parent_key {
+                        let Some(updated_row) = updated_row else {
+                            continue;
+                        };
+                        updated_row
+                    } else {
+                        child_row
+                    };
                     let matches = columns.iter().enumerate().all(|(i, column)| {
                         let parent_value = parent_values[i];
                         let child_value = child_row.get(column).unwrap_or(&Value::Null);
-                        child_value == parent_value
+                        !child_value.is_null() && equal(child_value, parent_value)
                     });
                     if matches {
                         dependents.push(FkDependent {
                             table: child_table_name.clone(),
                             key: child_key.clone(),
                             columns: columns.clone(),
+                            update_values: updated_row.map_or_else(Vec::new, |row| {
+                                references_columns
+                                    .iter()
+                                    .map(|column| row.get(column).unwrap_or(&Value::Null).clone())
+                                    .collect()
+                            }),
                             constraint_name: constraint.name.clone(),
-                            action: *on_delete,
+                            action: if updated_row.is_some() {
+                                *on_update
+                            } else {
+                                *on_delete
+                            },
                         });
                     }
                 }
@@ -406,7 +887,11 @@ impl RowProjection {
         Ok(())
     }
 
-    fn apply_set_default(&mut self, dependent: &FkDependent) -> OpenDbResult<()> {
+    fn apply_set_default(
+        &mut self,
+        dependent: &FkDependent,
+        equal: KeyEquality,
+    ) -> OpenDbResult<()> {
         let table_state = self.tables.get_mut(&dependent.table).ok_or_else(|| {
             OpenDbError::NotFound(format!("table not found: {}", dependent.table))
         })?;
@@ -432,6 +917,17 @@ impl RowProjection {
                     )));
                 }
             };
+            if column_def.primary_key_position.is_some()
+                && table_state
+                    .rows
+                    .get(&dependent.key)
+                    .is_some_and(|row| !equal(row.get(column_name).unwrap_or(&Value::Null), &value))
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "SET DEFAULT cannot change primary key column {} on {}",
+                    column_name, dependent.table
+                )));
+            }
             updates.push((column_name.clone(), value));
         }
         if let Some(row) = table_state.rows.get_mut(&dependent.key) {
@@ -447,6 +943,7 @@ impl RowProjection {
         table_state: &Table,
         key: &str,
         row: &BTreeMap<String, Value>,
+        equal: KeyEquality,
     ) -> OpenDbResult<()> {
         for constraint in &table_state.constraints {
             let ConstraintKind::Unique { columns } = &constraint.kind else {
@@ -456,23 +953,19 @@ impl RowProjection {
                 .iter()
                 .map(|column| row.get(column).unwrap_or(&Value::Null))
                 .collect();
-            if candidate.iter().all(|value| matches!(value, Value::Null)) {
-                continue;
-            }
-            for (existing_key, existing_row) in &table_state.rows {
-                if existing_key == key {
-                    continue;
-                }
-                let existing: Vec<&Value> = columns
-                    .iter()
-                    .map(|column| existing_row.get(column).unwrap_or(&Value::Null))
-                    .collect();
-                if candidate == existing {
-                    return Err(OpenDbError::InvalidInput(format!(
-                        "UNIQUE constraint {} violated on table",
-                        constraint.name
-                    )));
-                }
+            if has_unique_conflict(&table_state.rows, Some(key), columns, &candidate, equal) {
+                return Err(OpenDbError::DuplicateKey {
+                    constraint: constraint.name.clone(),
+                    detail: format!(
+                        "Key ({})=({}) already exists.",
+                        columns.join(", "),
+                        candidate
+                            .into_iter()
+                            .map(value_to_key)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
             }
         }
         Ok(())
@@ -480,8 +973,10 @@ impl RowProjection {
 
     fn enforce_fk_constraints(
         &self,
+        table_name: &str,
         table_state: &Table,
         row: &BTreeMap<String, Value>,
+        equal: KeyEquality,
     ) -> OpenDbResult<()> {
         for constraint in &table_state.constraints {
             let ConstraintKind::ForeignKey {
@@ -509,12 +1004,14 @@ impl RowProjection {
                     constraint.name
                 )));
             };
-            let exists = parent_table.rows.values().any(|parent_row| {
+            let references = |parent_row: &BTreeMap<String, Value>| {
                 references_columns.iter().enumerate().all(|(i, column)| {
                     let parent_value = parent_row.get(column).unwrap_or(&Value::Null);
-                    child_values[i] == parent_value
+                    equal(child_values[i], parent_value)
                 })
-            });
+            };
+            let exists = (table_name == references_table && references(row))
+                || parent_table.rows.values().any(references);
             if !exists {
                 return Err(OpenDbError::InvalidInput(format!(
                     "FK {} on table not satisfied: parent row missing in {references_table}",
@@ -525,10 +1022,20 @@ impl RowProjection {
         Ok(())
     }
 
-    fn apply_alter_table(&mut self, table: &str, op: &AlterTableOp) -> OpenDbResult<()> {
+    fn apply_alter_table(
+        &mut self,
+        table: &str,
+        op: &AlterTableOp,
+        semantic_keys: bool,
+    ) -> OpenDbResult<()> {
         // Sprint 18.A.1.6: RenameTable mutates the tables map itself, so it
         // can't be handled inside the per-table mutable borrow below.
-        if let AlterTableOp::RenameTable { to } = op {
+        if let AlterTableOp::RenameTable {
+            to,
+            preserve_primary_key_name,
+            update_foreign_key_references,
+        } = op
+        {
             if to.trim().is_empty() {
                 return Err(OpenDbError::InvalidInput(
                     "ALTER TABLE RENAME TO requires a target name".to_owned(),
@@ -539,11 +1046,35 @@ impl RowProjection {
                     "table {to} already exists; cannot RENAME TO it"
                 )));
             }
-            let state = self
+            let mut state = self
                 .tables
                 .remove(table)
                 .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+            if *preserve_primary_key_name
+                && state
+                    .columns
+                    .iter()
+                    .all(|column| column.primary_key_name.is_none())
+                && let Some(column) = state.columns.iter_mut().find(|column| column.primary_key)
+            {
+                column.primary_key_name = Some(format!("{table}_pkey"));
+            }
             self.tables.insert(to.clone(), state);
+            if *update_foreign_key_references {
+                for constraint in self
+                    .tables
+                    .values_mut()
+                    .flat_map(|table| &mut table.constraints)
+                {
+                    if let ConstraintKind::ForeignKey {
+                        references_table, ..
+                    } = &mut constraint.kind
+                        && references_table == table
+                    {
+                        references_table.clone_from(to);
+                    }
+                }
+            }
             return Ok(());
         }
         let table_state = self
@@ -567,7 +1098,7 @@ impl RowProjection {
                         column.name
                     )));
                 }
-                if column.primary_key {
+                if column.primary_key || column.primary_key_position.is_some() {
                     return Err(OpenDbError::InvalidInput(format!(
                         "ALTER TABLE {table} cannot add a new primary key column"
                     )));
@@ -631,6 +1162,12 @@ impl RowProjection {
                 }
             }
             AlterTableOp::AddConstraint(constraint) => {
+                if semantic_keys
+                    && matches!(constraint.kind, ConstraintKind::Unique { .. })
+                    && constraint.name == table_state.primary_key_name(table)
+                {
+                    return Err(relation_exists(&constraint.name));
+                }
                 if table_state
                     .constraints
                     .iter()
@@ -671,6 +1208,92 @@ impl RowProjection {
         Ok(())
     }
 
+    /// Returns false for CREATE INDEX IF NOT EXISTS when the name is taken.
+    fn check_relation_namespace(&self, mutation: &Mutation) -> OpenDbResult<bool> {
+        match mutation {
+            Mutation::CreateTable { table, columns } => {
+                if self.tables.contains_key(table) {
+                    return Ok(true);
+                }
+                self.ensure_relation_name_available(table)?;
+                let name = columns
+                    .iter()
+                    .find_map(|column| column.primary_key_name.clone())
+                    .unwrap_or_else(|| format!("{table}_pkey"));
+                if name == *table {
+                    return Err(relation_exists(&name));
+                }
+                self.ensure_relation_name_available(&name)?;
+            }
+            Mutation::AlterTable { table, op } => match op {
+                AlterTableOp::AddIndex(index) => {
+                    if index.if_not_exists && self.relation_name_exists(&index.name) {
+                        return Ok(false);
+                    }
+                    self.ensure_relation_name_available(&index.name)?;
+                }
+                AlterTableOp::AddConstraint(NamedConstraint {
+                    name,
+                    kind: ConstraintKind::Unique { .. },
+                }) => self.ensure_relation_name_available(name)?,
+                AlterTableOp::RenameTable {
+                    to,
+                    preserve_primary_key_name,
+                    ..
+                } => {
+                    self.ensure_relation_name_available(to)?;
+                    if !preserve_primary_key_name
+                        && let Some(state) = self.tables.get(table)
+                        && state
+                            .columns
+                            .iter()
+                            .all(|column| column.primary_key_name.is_none())
+                    {
+                        self.ensure_relation_name_available(&format!("{to}_pkey"))?;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn ensure_relation_name_available(&self, name: &str) -> OpenDbResult<()> {
+        if self.relation_name_exists(name) {
+            return Err(relation_exists(name));
+        }
+        Ok(())
+    }
+
+    pub fn allocate_primary_key_name(&self, table: &str) -> String {
+        const MAX_IDENTIFIER_BYTES: usize = 63;
+        let mut suffix = "_pkey".to_owned();
+        let mut counter = 1;
+        loop {
+            let end = table.floor_char_boundary(MAX_IDENTIFIER_BYTES - suffix.len());
+            let name = format!("{}{suffix}", &table[..end]);
+            if name != table && !self.relation_name_exists(&name) {
+                return name;
+            }
+            suffix = format!("_pkey{counter}");
+            counter += 1;
+        }
+    }
+
+    fn relation_name_exists(&self, name: &str) -> bool {
+        // OpenDB has one implicit schema, so these relations share a namespace.
+        self.tables.contains_key(name)
+            || self.tables.iter().any(|(table, state)| {
+                state.primary_key_name(table) == name
+                    || state.indexes.iter().any(|index| index.name == name)
+                    || state.constraints.iter().any(|constraint| {
+                        constraint.name == name
+                            && matches!(constraint.kind, ConstraintKind::Unique { .. })
+                    })
+            })
+    }
+
     pub fn rebuild(records: &[CommitRecord]) -> OpenDbResult<Self> {
         let mut projection = Self::default();
         for record in records {
@@ -688,6 +1311,10 @@ impl RowProjection {
     }
 }
 
+fn relation_exists(name: &str) -> OpenDbError {
+    OpenDbError::Sql(format!("42P07: relation \"{name}\" already exists"))
+}
+
 fn value_matches_type(value: &Value, data_type: &ColumnType) -> bool {
     matches!(
         (value, data_type),
@@ -696,7 +1323,7 @@ fn value_matches_type(value: &Value, data_type: &ColumnType) -> bool {
             | (Value::Bool(_), ColumnType::Bool)
             | (Value::Float64(_), ColumnType::Float64)
             | (Value::Timestamp(_), ColumnType::Timestamp)
-            | (Value::Json(_), ColumnType::Json)
+            | (Value::Json(_) | Value::JsonKey { .. }, ColumnType::Json)
             | (Value::Null, _)
     )
 }
@@ -709,8 +1336,185 @@ fn value_to_key(value: &Value) -> String {
         Value::Float64(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
         Value::Json(value) => value.to_string(),
+        Value::JsonKey { canonical, json } => json.as_ref().unwrap_or(canonical).clone(),
         Value::Null => "null".to_string(),
     }
+}
+
+fn constraint_key(value: &Value) -> String {
+    match value {
+        Value::Json(value) => jsonb_key(value),
+        Value::JsonKey { canonical, .. } => canonical.clone(),
+        value => value_to_key(value),
+    }
+}
+
+type KeyEquality = fn(&Value, &Value) -> bool;
+
+fn has_unique_conflict(
+    rows: &BTreeMap<String, BTreeMap<String, Value>>,
+    excluded_key: Option<&str>,
+    columns: &[String],
+    candidate: &[&Value],
+    equal: KeyEquality,
+) -> bool {
+    !candidate.iter().any(|value| value.is_null())
+        && rows.iter().any(|(key, row)| {
+            Some(key.as_str()) != excluded_key
+                && columns
+                    .iter()
+                    .zip(candidate)
+                    .all(|(column, value)| equal(row.get(column).unwrap_or(&Value::Null), value))
+        })
+}
+
+pub fn values_equal(left: &Value, right: &Value) -> bool {
+    if left.is_json() && right.is_json() {
+        constraint_key(left) == constraint_key(right)
+    } else {
+        left == right
+    }
+}
+
+pub fn jsonb_key(value: &serde_json::Value) -> String {
+    let mut key = String::new();
+    write_json_key(value, &mut key);
+    key
+}
+
+fn write_json_key(value: &serde_json::Value, key: &mut String) {
+    use serde_json::Value as Json;
+
+    match value {
+        Json::Number(number) => {
+            let text = number.to_string();
+            key.push_str(&canonical_json_number(&text).unwrap_or(text));
+        }
+        Json::Array(values) => {
+            key.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                write_json_key(value, key);
+            }
+            key.push(']');
+        }
+        Json::Object(entries) => {
+            key.push('{');
+            for (index, (name, value)) in entries.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                key.push_str(&serde_json::to_string(name).expect("serializing JSON string"));
+                key.push(':');
+                write_json_key(value, key);
+            }
+            key.push('}');
+        }
+        _ => key.push_str(&value.to_string()),
+    }
+}
+
+pub fn compare_jsonb(left: &Jsonb, right: &Jsonb) -> Ordering {
+    // PostgreSQL represents a top-level scalar as a one-element array.
+    match (left, right) {
+        (Jsonb::Array(array), Jsonb::Scalar(_) | Jsonb::Number(_)) if array.is_empty() => {
+            Ordering::Less
+        }
+        (Jsonb::Scalar(_) | Jsonb::Number(_), Jsonb::Array(array)) if array.is_empty() => {
+            Ordering::Greater
+        }
+        _ => compare_jsonb_values(left, right),
+    }
+}
+
+fn compare_jsonb_values(left: &Jsonb, right: &Jsonb) -> Ordering {
+    match (left, right) {
+        (Jsonb::Number(a), Jsonb::Number(b)) => compare_json_numbers(a, b),
+        (Jsonb::Array(a), Jsonb::Array(b)) => a.len().cmp(&b.len()).then_with(|| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| compare_jsonb_values(a, b))
+                .find(|ordering| !ordering.is_eq())
+                .unwrap_or(Ordering::Equal)
+        }),
+        (Jsonb::Object(a), Jsonb::Object(b)) => a.len().cmp(&b.len()).then_with(|| {
+            let storage_order = |object: &BTreeMap<String, Jsonb>| {
+                let mut keys: Vec<_> = object.keys().cloned().collect();
+                keys.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                keys
+            };
+            storage_order(a)
+                .into_iter()
+                .zip(storage_order(b))
+                .map(|(a_key, b_key)| {
+                    a_key
+                        .cmp(&b_key)
+                        .then_with(|| compare_jsonb_values(&a[&a_key], &b[&b_key]))
+                })
+                .find(|ordering| !ordering.is_eq())
+                .unwrap_or(Ordering::Equal)
+        }),
+        (
+            Jsonb::Scalar(serde_json::Value::String(a)),
+            Jsonb::Scalar(serde_json::Value::String(b)),
+        ) => a.cmp(b),
+        (Jsonb::Scalar(serde_json::Value::Bool(a)), Jsonb::Scalar(serde_json::Value::Bool(b))) => {
+            a.cmp(b)
+        }
+        (a, b) => jsonb_type_rank(a).cmp(&jsonb_type_rank(b)),
+    }
+}
+
+fn jsonb_type_rank(value: &Jsonb) -> u8 {
+    match value {
+        Jsonb::Scalar(serde_json::Value::String(_)) => 1,
+        Jsonb::Number(_) => 2,
+        Jsonb::Scalar(serde_json::Value::Bool(_)) => 3,
+        Jsonb::Array(_) => 4,
+        Jsonb::Object(_) => 5,
+        Jsonb::Scalar(_) => 0,
+    }
+}
+
+fn compare_json_numbers(left: &str, right: &str) -> Ordering {
+    let (left, right) = match (canonical_json_number(left), canonical_json_number(right)) {
+        (Some(left), Some(right)) => (left, right),
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (None, None) => return left.cmp(right),
+    };
+    let parts = |text: &str| {
+        if text == "0" {
+            0
+        } else if text.starts_with('-') {
+            -1
+        } else {
+            1
+        }
+    };
+    let left_sign = parts(&left);
+    let right_sign = parts(&right);
+    left_sign.cmp(&right_sign).then_with(|| {
+        let (left_exponent, left_digits) = json_number_magnitude(&left);
+        let (right_exponent, right_digits) = json_number_magnitude(&right);
+        let magnitude = (left_exponent, left_digits).cmp(&(right_exponent, right_digits));
+        if left_sign < 0 {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    })
+}
+
+fn json_number_magnitude(canonical: &str) -> (i128, &str) {
+    let unsigned = canonical.trim_start_matches('-');
+    let (digits, exponent) = unsigned.split_once('e').unwrap_or((unsigned, "0"));
+    (
+        digits.len() as i128 + exponent.parse::<i128>().expect("canonical exponent"),
+        digits,
+    )
 }
 
 #[cfg(test)]
@@ -726,6 +1530,32 @@ mod tests {
     };
     use crate::range_catalog::RangeDescriptor;
     use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+
+    #[test]
+    fn jsonb_numeric_fallback_keeps_exact_order_and_equality() {
+        assert_eq!(
+            canonical_json_number("79228162514264337593543950336.00"),
+            Some("79228162514264337593543950336".to_owned())
+        );
+        assert_eq!(compare_json_numbers("1e100", "10e99"), Ordering::Equal);
+        assert_eq!(compare_json_numbers("-1e100", "-9e99"), Ordering::Less);
+        assert_eq!(compare_json_numbers("1e-100", "2e-100"), Ordering::Less);
+        assert_eq!(compare_json_numbers("0", "1e-100"), Ordering::Less);
+    }
+
+    #[test]
+    fn jsonb_order_follows_postgres_container_comparison() {
+        let json = |text| Jsonb::parse(text).unwrap();
+        assert_eq!(compare_jsonb(&json("[]"), &json("null")), Ordering::Less);
+        assert_eq!(
+            compare_jsonb(&json("[[]]"), &json("[null]")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_jsonb(&json(r#"{"aa":1,"c":1}"#), &json(r#"{"b":1,"d":1}"#)),
+            Ordering::Greater,
+        );
+    }
 
     fn create_accounts_record(tx_id: u64) -> CommitRecord {
         CommitRecord::new(
@@ -998,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn create_table_requires_exactly_one_primary_key() {
+    fn create_table_requires_one_declared_primary_key() {
         let missing_key = CommitRecord::new(
             TransactionId(1),
             LogicalTimestamp(1),
@@ -1024,6 +1854,78 @@ mod tests {
 
         assert!(RowProjection::rebuild(&[missing_key]).is_err());
         assert!(RowProjection::rebuild(&[duplicate_key]).is_err());
+    }
+
+    #[test]
+    fn composite_primary_key_constraints_hold_during_projection_and_rebuild() {
+        let mut columns = vec![
+            ColumnDefinition::primary_key("a", ColumnType::Int64),
+            ColumnDefinition::primary_key("b", ColumnType::Int64),
+        ];
+        columns[0].primary_key_position = Some(1);
+        columns[1].primary_key_position = Some(0);
+        let make_record =
+            |mutations| CommitRecord::new(TransactionId(1), LogicalTimestamp(1), mutations);
+        let create = make_record(vec![Mutation::CreateTable {
+            table: "pairs".to_owned(),
+            columns,
+        }]);
+        let insert = |key: &str, a, b| Mutation::InsertRow {
+            table: "pairs".to_owned(),
+            key: key.to_owned(),
+            values: vec![
+                ColumnValue {
+                    column: "a".to_owned(),
+                    value: a,
+                },
+                ColumnValue {
+                    column: "b".to_owned(),
+                    value: b,
+                },
+            ],
+        };
+        let first = insert("1:21:1", Value::Int64(1), Value::Int64(2));
+        let mut applied = vec![create, make_record(vec![first.clone()])];
+        let mut projection = RowProjection::rebuild(&applied).unwrap();
+        for bad_insert in [
+            insert("1:31:1", Value::Null, Value::Int64(3)),
+            insert("1:21:1", Value::Int64(1), Value::Null),
+            insert("1:21:3", Value::Int64(3), Value::Int64(3)),
+        ] {
+            assert!(projection.apply(&make_record(vec![bad_insert])).is_err());
+        }
+        let second = insert("1:31:1", Value::Int64(1), Value::Int64(3));
+        assert!(matches!(
+            projection.apply(&make_record(vec![second.clone(), first])),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+        assert_eq!(projection.table("pairs").unwrap().rows.len(), 1);
+        let update = Mutation::UpdateRow {
+            table: "pairs".to_owned(),
+            key: "1:21:1".to_owned(),
+            assignments: vec![ColumnValue {
+                column: "a".to_owned(),
+                value: Value::Int64(4),
+            }],
+        };
+        let delete = Mutation::DeleteRow {
+            table: "pairs".to_owned(),
+            key: "1:21:4".to_owned(),
+        };
+        let change = make_record(vec![second, update, delete]);
+        projection.apply(&change).unwrap();
+        applied.push(change);
+        assert_eq!(projection, RowProjection::rebuild(&applied).unwrap());
+        assert_eq!(
+            projection
+                .table("pairs")
+                .unwrap()
+                .rows
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["1:31:1"]
+        );
     }
 
     #[test]
@@ -1262,7 +2164,7 @@ mod tests {
         ]);
         assert!(matches!(
             projection_result,
-            Err(OpenDbError::InvalidInput(_))
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "accounts_name_unique"
         ));
     }
 

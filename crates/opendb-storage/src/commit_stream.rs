@@ -9,13 +9,80 @@ pub enum Value {
     Int64(i64),
     Text(String),
     Bool(bool),
-    Float64(f64),
+    Float64(
+        #[serde(
+            serialize_with = "serialize_finite_float",
+            deserialize_with = "deserialize_finite_float"
+        )]
+        f64,
+    ),
     Timestamp(i64),
     Json(serde_json::Value),
+    /// Canonical JSON text with exact numbers for equality and replay.
+    JsonKey {
+        canonical: String,
+        /// Keep the displayed JSON separately when its spelling differs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        json: Option<String>,
+    },
     Null,
 }
 
+fn serialize_finite_float<S: serde::Serializer>(
+    value: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !value.is_finite() {
+        return Err(serde::ser::Error::custom(
+            "non-finite Float64 cannot be persisted",
+        ));
+    }
+    serializer.serialize_f64(*value)
+}
+
+fn deserialize_finite_float<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Float {
+        Decimal(String),
+        Number(f64),
+    }
+    let value = match Float::deserialize(deserializer)? {
+        Float::Decimal(decimal) => decimal.parse().map_err(serde::de::Error::custom)?,
+        Float::Number(value) => value,
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("expected a finite Float64"))
+    }
+}
+
 impl Value {
+    pub fn json_key(canonical: String, json: String) -> Self {
+        Self::JsonKey {
+            json: (canonical != json).then_some(json),
+            canonical,
+        }
+    }
+
+    pub fn as_jsonb(&self) -> Option<crate::jsonb::Jsonb> {
+        use crate::jsonb::Jsonb;
+        match self {
+            Self::Json(value) => Some(Jsonb::from(value)),
+            Self::JsonKey { canonical, json } => {
+                Jsonb::parse_wal(json.as_ref().unwrap_or(canonical)).ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_json(&self) -> bool {
+        matches!(self, Self::Json(_) | Self::JsonKey { .. })
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
@@ -42,12 +109,16 @@ pub enum DefaultExpr {
     /// `__opendb_rowid` column with this default; the executor populates
     /// it from a global atomic counter at INSERT time so PG-style
     /// "heap table without explicit PK" workloads (pgbench_history etc.)
-    /// don't fail the "exactly one primary key column" check.
+    /// have a row identity.
     AutoRowId,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +127,12 @@ pub struct ColumnDefinition {
     pub name: String,
     pub data_type: ColumnType,
     pub primary_key: bool,
+    /// Position in a composite primary key. Legacy single-column keys omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_position: Option<usize>,
+    /// Explicit name of a table-level primary key, stored on its first column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_name: Option<String>,
     #[serde(default = "default_true")]
     pub nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +145,8 @@ impl ColumnDefinition {
             name: name.into(),
             data_type,
             primary_key: false,
+            primary_key_position: None,
+            primary_key_name: None,
             nullable: true,
             default: None,
         }
@@ -78,6 +157,8 @@ impl ColumnDefinition {
             name: name.into(),
             data_type,
             primary_key: true,
+            primary_key_position: None,
+            primary_key_name: None,
             nullable: false,
             default: None,
         }
@@ -186,12 +267,15 @@ pub enum AlterTableOp {
     },
     AddConstraint(NamedConstraint),
     AddIndex(IndexDescriptor),
-    /// Sprint 18.A.1.6: rename the table itself. The catalog re-keys both
-    /// the table-state map and any FK/index references whose `table` field
-    /// matches the old name. Used by Drizzle migrations like
-    /// `use_cases → initiatives`.
+    /// Rename the table while keeping its existing key and index names.
     RenameTable {
         to: String,
+        /// Historical records derived unnamed primary keys from the new name.
+        #[serde(default, skip_serializing_if = "is_false")]
+        preserve_primary_key_name: bool,
+        /// Historical records left foreign keys pointing to the old name.
+        #[serde(default, skip_serializing_if = "is_false")]
+        update_foreign_key_references: bool,
     },
 }
 
@@ -246,6 +330,11 @@ pub struct CommitRecord {
     pub range_id: RangeId,
     pub ts: LogicalTimestamp,
     pub actor: String,
+    /// Unmarked WAL records retain the original constraint comparisons.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub semantic_jsonb_keys: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enforce_relation_namespace: bool,
     pub mutations: Vec<Mutation>,
 }
 
@@ -273,12 +362,45 @@ impl CommitRecord {
         actor: impl Into<String>,
         mutations: Vec<Mutation>,
     ) -> Self {
+        let semantic_jsonb_keys = mutations.iter().any(|mutation| match mutation {
+            Mutation::CreateTable { columns, .. } => columns
+                .iter()
+                .any(|column| column.primary_key_name.is_some()),
+            // INSERT carries every column, so its key comparisons can only
+            // involve JSONB when one of the supplied values is JSON.
+            Mutation::InsertRow { values, .. } => {
+                values.iter().any(|column| column.value.is_json())
+            }
+            Mutation::UpdateRow { .. }
+            | Mutation::DeleteRow { .. }
+            | Mutation::AlterTable {
+                op: AlterTableOp::AddConstraint(_),
+                ..
+            } => true,
+            _ => false,
+        });
+        let enforce_relation_namespace = mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                Mutation::CreateTable { .. }
+                    | Mutation::AlterTable {
+                        op: AlterTableOp::AddConstraint(NamedConstraint {
+                            kind: ConstraintKind::Unique { .. },
+                            ..
+                        }) | AlterTableOp::AddIndex(_)
+                            | AlterTableOp::RenameTable { .. },
+                        ..
+                    }
+            )
+        });
         Self {
             version: Self::VERSION,
             tx_id,
             range_id,
             ts,
             actor: actor.into(),
+            semantic_jsonb_keys,
+            enforce_relation_namespace,
             mutations,
         }
     }
