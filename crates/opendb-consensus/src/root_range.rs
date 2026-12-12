@@ -201,21 +201,57 @@ pub struct RootRange {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SemanticAppendCache {
-    snapshot: Option<SemanticAppendSnapshot>,
+    snapshot: Option<Arc<SemanticAppendSnapshot>>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SemanticAppendSnapshot {
+#[derive(Clone, Debug, Default)]
+pub struct SemanticAppendSnapshot {
     wal_len: u64,
-    records: Vec<CommitRecord>,
+    replay: SemanticReplay,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SemanticReplay {
     projection: RowProjection,
-    range_catalog: RangeCatalog,
-    archive_manifest: ArchiveManifest,
+    range_catalog: Arc<RangeCatalog>,
+    archive_manifest: Arc<ArchiveManifest>,
+    pub(crate) count: usize,
+    tail: Option<(
+        opendb_common::TransactionId,
+        opendb_common::LogicalTimestamp,
+    )>,
+    last_split: Option<u64>,
+    last_merge: Option<u64>,
 }
 
 impl SemanticAppendSnapshot {
-    pub(crate) fn records(&self) -> &[CommitRecord] {
-        &self.records
+    pub fn sql_state(&self) -> (&RowProjection, Arc<RangeCatalog>, u64, u64) {
+        (
+            &self.replay.projection,
+            Arc::clone(&self.replay.range_catalog),
+            self.replay.tail.map_or(0, |(tx_id, _)| tx_id.0),
+            self.wal_len,
+        )
+    }
+
+    pub(crate) fn replay(&self) -> &SemanticReplay {
+        &self.replay
+    }
+
+    pub(crate) fn replace_replay(&mut self, replay: SemanticReplay) {
+        self.replay = replay;
+    }
+
+    pub fn range_catalog(&self) -> &RangeCatalog {
+        &self.replay.range_catalog
+    }
+
+    pub fn last_applied_ids(&self) -> Option<(u64, u64)> {
+        self.replay.tail.map(|(tx_id, ts)| (tx_id.0, ts.0))
+    }
+
+    pub fn last_range_changes(&self) -> (Option<u64>, Option<u64>) {
+        (self.replay.last_split, self.replay.last_merge)
     }
 }
 
@@ -323,13 +359,12 @@ impl RootRange {
 
     pub async fn ensure_bootstrapped(&self) -> OpenDbResult<()> {
         match &self.proposal_path {
-            RootRangeProposalPath::OpenRaft(_) => {
-                let records = self.replay().await?;
-                if !records.is_empty() {
-                    return self.validate_bootstrap_records(&records);
+            RootRangeProposalPath::OpenRaft(raft) => {
+                if raft.published_prefix().records != 0 {
+                    return Ok(());
                 }
                 let proposal = self.begin_proposal(self.write_deadline()).await?;
-                if proposal.snapshot_records().is_empty() {
+                if proposal.base_records() == 0 {
                     proposal
                         .submit_fenced(
                             vec![self.expected_bootstrap_record()],
@@ -337,10 +372,8 @@ impl RootRange {
                         )
                         .await?
                         .into_applied()?;
-                    Ok(())
-                } else {
-                    self.validate_bootstrap_records(proposal.snapshot_records())
                 }
+                Ok(())
             }
             RootRangeProposalPath::Local(_) => {
                 let _guard = self.semantic_append_lock.lock().await;
@@ -562,11 +595,13 @@ impl RootRange {
     }
 
     pub async fn replay_with_wal_len(&self) -> OpenDbResult<(Vec<CommitRecord>, u64)> {
-        let snapshot = self.load_semantic_snapshot_from_wal().await?;
-        Ok((snapshot.records, snapshot.wal_len))
+        let (records, snapshot) = self.load_semantic_snapshot_from_wal().await?;
+        Ok((records, snapshot.wal_len))
     }
 
-    async fn load_semantic_snapshot_from_wal(&self) -> OpenDbResult<SemanticAppendSnapshot> {
+    async fn load_semantic_snapshot_from_wal(
+        &self,
+    ) -> OpenDbResult<(Vec<CommitRecord>, SemanticAppendSnapshot)> {
         let (records, wal_len) = match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => {
                 let prefix = raft.published_prefix();
@@ -597,13 +632,19 @@ impl RootRange {
             ))
         })?;
         validate_record_routes(&records)?;
-        Ok(SemanticAppendSnapshot {
-            wal_len,
-            records,
+        let mut replay = SemanticReplay {
+            count: records.len(),
+            tail: records.last().map(|record| (record.tx_id, record.ts)),
             projection,
-            range_catalog,
-            archive_manifest,
-        })
+            range_catalog: Arc::new(range_catalog),
+            archive_manifest: Arc::new(archive_manifest),
+            last_split: None,
+            last_merge: None,
+        };
+        for record in &records {
+            replay.record_range_change(record);
+        }
+        Ok((records, SemanticAppendSnapshot { wal_len, replay }))
     }
 
     pub async fn wal_byte_len(&self) -> OpenDbResult<u64> {
@@ -639,6 +680,13 @@ impl RootRange {
     pub(crate) async fn semantic_snapshot_for_append(
         &self,
     ) -> OpenDbResult<SemanticAppendSnapshot> {
+        Ok((*self.pin_semantic_snapshot().await?).clone())
+    }
+
+    pub async fn pin_semantic_snapshot(&self) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
+        if let RootRangeProposalPath::OpenRaft(raft) = &self.proposal_path {
+            return raft.applied_semantic_snapshot().await;
+        }
         let wal_len = self.wal_byte_len().await?;
         {
             let cache = self.semantic_append_cache.lock().await;
@@ -649,12 +697,19 @@ impl RootRange {
             }
         }
 
-        let snapshot = self.load_semantic_snapshot_from_wal().await?;
+        let (_, snapshot) = self.load_semantic_snapshot_from_wal().await?;
+        let snapshot = Arc::new(snapshot);
         #[cfg(test)]
         self.semantic_validation_rebuild_count
             .fetch_add(1, Ordering::SeqCst);
         let mut cache = self.semantic_append_cache.lock().await;
-        cache.snapshot = Some(snapshot.clone());
+        if cache
+            .snapshot
+            .as_ref()
+            .is_none_or(|current| current.wal_len <= snapshot.wal_len)
+        {
+            cache.snapshot = Some(Arc::clone(&snapshot));
+        }
         Ok(snapshot)
     }
 
@@ -665,7 +720,26 @@ impl RootRange {
     ) {
         snapshot.wal_len = wal_len;
         let mut cache = self.semantic_append_cache.lock().await;
-        cache.snapshot = Some(snapshot);
+        cache.snapshot = Some(Arc::new(snapshot));
+    }
+
+    pub(crate) async fn install_recovered_projection(&self, replay: SemanticReplay, wal_len: u64) {
+        self.commit_semantic_append_snapshot(SemanticAppendSnapshot { wal_len, replay }, wal_len)
+            .await;
+    }
+
+    pub(crate) async fn cached_applied_projection(
+        &self,
+        wal_len: u64,
+    ) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
+        let cache = self.semantic_append_cache.lock().await;
+        match &cache.snapshot {
+            Some(snapshot) if snapshot.wal_len == wal_len => Ok(Arc::clone(snapshot)),
+            None if wal_len == 0 => Ok(Arc::new(SemanticAppendSnapshot::default())),
+            _ => Err(OpenDbError::Storage(
+                "published WAL boundary differs from semantic projection".into(),
+            )),
+        }
     }
 
     async fn validate_semantic_append(
@@ -676,41 +750,19 @@ impl RootRange {
             .await
     }
 
-    /// Pure synchronous validation of a group against an explicit record
-    /// prefix (design §3.4 S2/R1): rebuilds the semantic snapshot from
-    /// `prefix` alone and applies the group to a clone, touching no
-    /// storage. Startup recomputes dispositions with this so the reason
-    /// strings match the apply path byte for byte.
-    pub(crate) fn validate_records_against_prefix(
+    /// Validate against the projected prefix without retaining or replaying
+    /// historical records. A rejected group leaves the prefix untouched.
+    pub(crate) fn validate_records_against_projection(
         &self,
-        prefix: &[CommitRecord],
+        prefix: &SemanticReplay,
         group: &[CommitRecord],
-    ) -> OpenDbResult<()> {
-        let mut snapshot = SemanticAppendSnapshot {
-            wal_len: 0,
-            records: prefix.to_vec(),
-            projection: RowProjection::rebuild(prefix).map_err(|error| {
-                OpenDbError::Storage(format!(
-                    "root range WAL failed semantic replay validation: {error}"
-                ))
-            })?,
-            range_catalog: RangeCatalog::rebuild(prefix).map_err(|error| {
-                OpenDbError::Storage(format!(
-                    "root range WAL failed range catalog replay validation: {error}"
-                ))
-            })?,
-            archive_manifest: ArchiveManifest::rebuild(prefix).map_err(|error| {
-                OpenDbError::Storage(format!(
-                    "root range WAL failed archive manifest replay validation: {error}"
-                ))
-            })?,
-        };
-        validate_record_routes(prefix)?;
+    ) -> OpenDbResult<SemanticReplay> {
+        let mut replay = prefix.clone();
         for record in group {
             self.validate_apply_record(record)?;
-            self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
+            self.apply_record_to_projection(&mut replay, record)?;
         }
-        Ok(())
+        Ok(replay)
     }
 
     /// Pure validation of a whole command group against the snapshot at
@@ -738,20 +790,47 @@ impl RootRange {
         snapshot: &mut SemanticAppendSnapshot,
         record: &CommitRecord,
     ) -> OpenDbResult<()> {
+        self.apply_record_to_projection(&mut snapshot.replay, record)
+    }
+
+    pub(crate) fn apply_record_to_projection(
+        &self,
+        replay: &mut SemanticReplay,
+        record: &CommitRecord,
+    ) -> OpenDbResult<()> {
         validate_metadata_record_range(record).map_err(sequence_validation_error_for_append)?;
-        if snapshot.records.is_empty() && !record.is_root_bootstrap() {
+        if replay.count == 0 && !record.is_root_bootstrap() {
             return Err(OpenDbError::InvalidInput(
                 "root descriptor bootstrap must be committed before user records".to_string(),
             ));
         }
-        self.validate_next_replay_record(&snapshot.records, record)
+        self.validate_next_replay_record(replay, record)
             .map_err(sequence_validation_error_for_append)?;
-        snapshot.projection.apply(record)?;
-        snapshot.range_catalog.apply(record)?;
-        snapshot.archive_manifest.apply(record)?;
-        validate_record_route_with_catalog(&snapshot.range_catalog, record)
+        replay.projection.apply(record)?;
+        if record.mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                Mutation::PutRangeDescriptor { .. }
+                    | Mutation::SplitRange { .. }
+                    | Mutation::MergeRanges { .. }
+            )
+        }) {
+            Arc::make_mut(&mut replay.range_catalog).apply(record)?;
+        }
+        if record.mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                Mutation::PutArchiveObjectPointer { .. }
+                    | Mutation::PutRecoveryArtifactPointer { .. }
+            )
+        }) {
+            Arc::make_mut(&mut replay.archive_manifest).apply(record)?;
+        }
+        validate_record_route_with_catalog(&replay.range_catalog, record)
             .map_err(sequence_validation_error_for_append)?;
-        snapshot.records.push(record.clone());
+        replay.count += 1;
+        replay.tail = Some((record.tx_id, record.ts));
+        replay.record_range_change(record);
         Ok(())
     }
 
@@ -845,10 +924,10 @@ impl RootRange {
 
     fn validate_next_replay_record(
         &self,
-        records: &[CommitRecord],
+        replay: &SemanticReplay,
         record: &CommitRecord,
     ) -> OpenDbResult<()> {
-        let index = records.len();
+        let index = replay.count;
         if index == 0 {
             return self.validate_replay_sequence(std::slice::from_ref(record));
         }
@@ -874,21 +953,33 @@ impl RootRange {
             )));
         }
 
-        let previous = records
-            .last()
+        let (previous_tx_id, previous_ts) = replay
+            .tail
             .expect("non-empty records have a previous record");
-        if record.tx_id <= previous.tx_id {
+        if record.tx_id <= previous_tx_id {
             return Err(OpenDbError::Storage(format!(
                 "root range record {index} must have strictly increasing tx_id"
             )));
         }
-        if record.ts <= previous.ts {
+        if record.ts <= previous_ts {
             return Err(OpenDbError::Storage(format!(
                 "root range record {index} must have strictly increasing ts"
             )));
         }
 
         Ok(())
+    }
+}
+
+impl SemanticReplay {
+    fn record_range_change(&mut self, record: &CommitRecord) {
+        for mutation in &record.mutations {
+            match mutation {
+                Mutation::SplitRange { .. } => self.last_split = Some(record.tx_id.0),
+                Mutation::MergeRanges { .. } => self.last_merge = Some(record.tx_id.0),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -952,13 +1043,13 @@ impl Drop for ProposalWaiter<'_> {
 /// A reserved leader proposal (design §3.1): the lane reservation plus
 /// the immutable applied snapshot pinned at base `B` (full last log ID),
 /// its record count and WAL boundary. Execution happens on a private
-/// checkpoint built from `snapshot_records`; `commit` stamps IDs from
+/// checkpoint built from that projection; `commit` stamps IDs from
 /// the pinned tail and submits under the Rule P fence.
 #[derive(Debug)]
 pub struct Proposal {
     root_range: Arc<RootRange>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
-    snapshot_records: Arc<[CommitRecord]>,
+    snapshot: Arc<SemanticAppendSnapshot>,
     snapshot_wal_len: u64,
     submission_deadline: Instant,
     expected_leader: Option<RootRangeCommittedLeaderId>,
@@ -970,13 +1061,10 @@ pub struct Proposal {
 /// with both upper endpoints checked before any record is stamped.
 /// Overflow discards the group with a fenced 22003.
 fn stamp_group_ids(
-    tail: &[CommitRecord],
+    tail: (u64, u64),
     records: Vec<CommitRecord>,
 ) -> OpenDbResult<Vec<CommitRecord>> {
-    let (tail_tx, tail_ts) = tail
-        .last()
-        .map(|record| (record.tx_id.0, record.ts.0))
-        .unwrap_or((0, 0));
+    let (tail_tx, tail_ts) = tail;
     let count = u64::try_from(records.len()).map_err(|_| {
         OpenDbError::NumericValueOutOfRange("tx_id allocation overflow: group too large".to_owned())
     })?;
@@ -1066,42 +1154,43 @@ impl RootRange {
             if self.proposal_lane_degraded() {
                 return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
             }
-            let (records, snapshot_wal_len, expected_leader, expected_last_log_id) =
-                match &self.proposal_path {
-                    RootRangeProposalPath::Local(_) => {
-                        let snapshot = self.semantic_snapshot_for_append().await?;
-                        (snapshot.records, snapshot.wal_len, None, None)
+            let (snapshot, expected_leader, expected_last_log_id) = match &self.proposal_path {
+                RootRangeProposalPath::Local(_) => {
+                    (self.pin_semantic_snapshot().await?, None, None)
+                }
+                RootRangeProposalPath::OpenRaft(raft) => loop {
+                    let changed = raft.wait_for_store_change();
+                    tokio::pin!(changed);
+                    // Watch registration precedes the sample to avoid losing apply or leadership changes.
+                    let already_changed = futures::poll!(&mut changed).is_ready();
+                    let leader = raft.as_leader_id()?;
+                    let (last_log_id, prefix) = raft.sample_store_fence().await;
+                    if let Some(base) = last_log_id
+                        && Some(base) == prefix.last_applied
+                        && base.leader_id == leader
+                        && raft.as_leader_id()? == leader
+                    {
+                        let snapshot = self.pin_semantic_snapshot().await?;
+                        if snapshot.wal_len != prefix.wal_len {
+                            continue;
+                        }
+                        if snapshot.replay.count as u64 != prefix.records {
+                            return Err(OpenDbError::Storage(
+                                "published WAL record count differs from prefix".to_owned(),
+                            ));
+                        }
+                        break (snapshot, Some(leader), Some(base));
                     }
-                    RootRangeProposalPath::OpenRaft(raft) => loop {
-                        let changed = raft.wait_for_store_change();
-                        tokio::pin!(changed);
-                        // Watch registration precedes the sample to avoid losing apply or leadership changes.
-                        let already_changed = futures::poll!(&mut changed).is_ready();
-                        let leader = raft.as_leader_id()?;
-                        let (last_log_id, prefix) = raft.sample_store_fence().await;
-                        if let Some(base) = last_log_id
-                            && Some(base) == prefix.last_applied
-                            && base.leader_id == leader
-                            && raft.as_leader_id()? == leader
-                        {
-                            let records = self.wal.read_strict_prefix(prefix.wal_len).await?;
-                            if records.len() as u64 != prefix.records {
-                                return Err(OpenDbError::Storage(
-                                    "published WAL record count differs from prefix".to_owned(),
-                                ));
-                            }
-                            break (records, prefix.wal_len, Some(leader), Some(base));
-                        }
-                        if !already_changed {
-                            changed.await;
-                        }
-                    },
-                };
+                    if !already_changed {
+                        changed.await;
+                    }
+                },
+            };
             Ok(Proposal {
                 root_range: Arc::new(self.clone()),
                 _guard: guard,
-                snapshot_wal_len,
-                snapshot_records: records.into(),
+                snapshot_wal_len: snapshot.wal_len,
+                snapshot,
                 submission_deadline: deadline,
                 expected_leader,
                 expected_last_log_id,
@@ -1115,16 +1204,16 @@ impl RootRange {
 
 impl Proposal {
     /// The pinned applied prefix (immutable snapshot at base `A`).
-    pub fn snapshot_records(&self) -> &[CommitRecord] {
-        &self.snapshot_records
+    pub fn range_catalog(&self) -> &RangeCatalog {
+        self.snapshot.range_catalog()
     }
 
-    pub fn shared_snapshot(&self) -> Arc<[CommitRecord]> {
-        Arc::clone(&self.snapshot_records)
+    pub fn shared_snapshot(&self) -> Arc<SemanticAppendSnapshot> {
+        Arc::clone(&self.snapshot)
     }
 
     pub fn base_records(&self) -> u64 {
-        self.snapshot_records.len() as u64
+        self.snapshot.replay.count as u64
     }
 
     pub fn snapshot_wal_len(&self) -> u64 {
@@ -1170,14 +1259,15 @@ impl Proposal {
                 wal_len: self.snapshot_wal_len,
             });
         }
-        let stamped = match stamp_group_ids(&self.snapshot_records, records) {
-            Ok(stamped) => stamped,
-            Err(error) => {
-                self.confirm_read_index(self.root_range.write_deadline())
-                    .await?;
-                return Err(error);
-            }
-        };
+        let stamped =
+            match stamp_group_ids(self.snapshot.last_applied_ids().unwrap_or((0, 0)), records) {
+                Ok(stamped) => stamped,
+                Err(error) => {
+                    self.confirm_read_index(self.root_range.write_deadline())
+                        .await?;
+                    return Err(error);
+                }
+            };
         self.submit_fenced_until(stamped, outcome_deadline).await
     }
 
@@ -1213,8 +1303,10 @@ impl Proposal {
                 let base = self.expected_last_log_id.expect("reserved applied log ID");
                 let command = RootRangeCommand::group(records, Some(self.base_records()));
                 let validated = crate::raft::validate_proposal_size(&command).and_then(|()| {
-                    self.root_range
-                        .validate_records_against_prefix(&self.snapshot_records, &command.records)
+                    self.root_range.validate_records_against_projection(
+                        self.snapshot.replay(),
+                        &command.records,
+                    )
                 });
                 if let Err(error) = validated {
                     self.confirm_read_index(self.root_range.write_deadline())
@@ -2570,7 +2662,7 @@ mod tests {
     fn stamp_group_ids_checks_tx_and_ts_endpoints() {
         // Design §3.3/§4 ID overflow: last fitting range stamps, tx-only
         // and ts-only overflows fail fenced before enqueue.
-        let tail = vec![CommitRecord::new(
+        let one = vec![CommitRecord::new(
             TransactionId(u64::MAX - 1),
             LogicalTimestamp(u64::MAX - 1),
             vec![Mutation::CreateTable {
@@ -2578,25 +2670,17 @@ mod tests {
                 columns: id_columns(),
             }],
         )];
-        let one = vec![tail[0].clone()];
-        let stamped = stamp_group_ids(&tail, one.clone()).expect("last fitting id stamps");
+        let tail = (u64::MAX - 1, u64::MAX - 1);
+        let stamped = stamp_group_ids(tail, one.clone()).expect("last fitting id stamps");
         assert_eq!(stamped[0].tx_id.0, u64::MAX);
         assert_eq!(stamped[0].ts.0, u64::MAX);
         assert!(matches!(
-            stamp_group_ids(&tail, vec![one[0].clone(), one[0].clone()]),
+            stamp_group_ids(tail, vec![one[0].clone(), one[0].clone()]),
             Err(OpenDbError::NumericValueOutOfRange(_))
         ));
 
-        let ts_tail = vec![CommitRecord::new(
-            TransactionId(5),
-            LogicalTimestamp(u64::MAX),
-            vec![Mutation::CreateTable {
-                table: "t".to_string(),
-                columns: id_columns(),
-            }],
-        )];
         assert!(matches!(
-            stamp_group_ids(&ts_tail, one),
+            stamp_group_ids((5, u64::MAX), one),
             Err(OpenDbError::NumericValueOutOfRange(_))
         ));
     }

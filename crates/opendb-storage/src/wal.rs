@@ -230,31 +230,43 @@ impl Wal {
     /// Decode only complete frames within the published byte boundary.
     pub async fn read_strict_prefix(&self, len: u64) -> OpenDbResult<Vec<CommitRecord>> {
         let mut records = Vec::new();
-        self.scan_prefix(Some(len), None, |frame| records.extend(frame))
-            .await?;
+        self.scan_prefix(len, |frame| records.extend(frame)).await?;
         Ok(records)
     }
 
-    /// Verify the retained groups without reading any part of an uncommitted suffix.
-    /// Without a byte boundary (v1 metadata), the last expected frame determines it.
-    pub async fn verify_prefix(
-        &self,
-        len: Option<u64>,
-        groups: &[&[CommitRecord]],
-    ) -> OpenDbResult<u64> {
-        self.scan_prefix(len, Some(groups), |_| {}).await
+    pub fn retained_verifier(&self, len: Option<u64>) -> OpenDbResult<RetainedWalVerifier<'_>> {
+        let file = match std::fs::File::open(&self.path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(storage_error(&self.path, "verify WAL prefix", error)),
+        };
+        let physical = file
+            .as_ref()
+            .map_or(Ok(0), |file| file.metadata().map(|meta| meta.len()))
+            .map_err(|error| storage_error(&self.path, "verify WAL prefix", error))?;
+        let bound = len.unwrap_or(physical);
+        if bound > physical {
+            return Err(storage_error(
+                &self.path,
+                "verify WAL prefix",
+                "prefix boundary exceeds physical WAL length",
+            ));
+        }
+        Ok(RetainedWalVerifier {
+            path: &self.path,
+            file,
+            bound,
+            exact: len.is_some(),
+            offset: 0,
+        })
     }
 
     async fn scan_prefix(
         &self,
-        len: Option<u64>,
-        groups: Option<&[&[CommitRecord]]>,
+        bound: u64,
         mut consume: impl FnMut(Vec<CommitRecord>),
     ) -> OpenDbResult<u64> {
-        if len == Some(0) && groups.is_none_or(<[_]>::is_empty) {
-            return Ok(0);
-        }
-        if len.is_none() && groups.is_some_and(<[_]>::is_empty) {
+        if bound == 0 {
             return Ok(0);
         }
         let invalid = |message: &str| storage_error(&self.path, "verify WAL prefix", message);
@@ -266,14 +278,12 @@ impl Wal {
             .await
             .map_err(|error| invalid(&error.to_string()))?
             .len();
-        let bound = len.unwrap_or(physical);
         if bound > physical {
             return Err(invalid("prefix boundary exceeds physical WAL length"));
         }
         let mut offset = 0;
-        let mut group_index = 0;
-        let mut group_offset = 0;
-        while offset < bound && groups.is_none_or(|groups| group_index < groups.len()) {
+        let mut record_index = 0;
+        while offset < bound {
             let mut header = [0; FRAME_HEADER_LEN];
             if bound - offset < FRAME_HEADER_LEN as u64 {
                 return Err(invalid("incomplete prefix frame header"));
@@ -296,7 +306,6 @@ impl Wal {
             if frame_len as u64 > bound - offset {
                 return Err(invalid("frame crosses prefix boundary"));
             }
-            let expected_group = groups.map(|groups| &groups[group_index][group_offset..]);
             let mut count_bytes = [0; GROUP_COUNT_LEN];
             let (count, json_len) = if version == WAL_FRAME_VERSION_V2 {
                 if frame_len > MAX_WAL_FRAME_LEN || payload_len < GROUP_COUNT_LEN {
@@ -306,23 +315,11 @@ impl Wal {
                     .await
                     .map_err(|error| invalid(&error.to_string()))?;
                 let count = u32::from_le_bytes(count_bytes) as usize;
-                if count == 0
-                    || count > payload_len - GROUP_COUNT_LEN
-                    || expected_group
-                        .is_some_and(|expected| group_offset != 0 || count != expected.len())
-                {
-                    return Err(invalid("v2 frame count differs from retained group"));
+                if count == 0 || count > payload_len - GROUP_COUNT_LEN {
+                    return Err(invalid("invalid v2 frame count"));
                 }
                 (count, payload_len - GROUP_COUNT_LEN)
             } else {
-                if let Some(expected) = expected_group {
-                    // Historical JSON spellings may use escaped characters and legacy value tags.
-                    let encoded = serde_json::to_vec(&expected[0])
-                        .map_err(|error| invalid(&error.to_string()))?;
-                    if payload_len > encoded.len().saturating_mul(6).saturating_add(64) {
-                        return Err(invalid("legacy frame length exceeds retained record size"));
-                    }
-                }
                 (1, payload_len)
             };
             let mut json = vec![0; json_len];
@@ -346,27 +343,11 @@ impl Wal {
                 decoder.end().map_err(|error| invalid(&error.to_string()))?;
                 records
             } else {
-                vec![decode_frame(&self.path, &json, group_offset)?]
+                vec![decode_frame(&self.path, &json, record_index)?]
             };
-            if let Some(expected) = expected_group {
-                if frame != expected[..count] {
-                    return Err(invalid("frame differs from retained Raft records"));
-                }
-                group_offset += count;
-                if group_offset == groups.unwrap()[group_index].len() {
-                    group_index += 1;
-                    group_offset = 0;
-                }
-            }
+            record_index += count;
             consume(frame);
             offset += frame_len as u64;
-        }
-        if len.is_some_and(|len| len != offset)
-            || groups.is_some_and(|groups| group_index != groups.len())
-        {
-            return Err(invalid(
-                "prefix does not contain exactly the retained groups",
-            ));
         }
         Ok(offset)
     }
@@ -433,6 +414,206 @@ fn durable_len_cache_for_path(path: &PathBuf) -> Arc<Mutex<Option<u64>>> {
 
 #[derive(Debug)]
 struct ExactRecordCount(usize);
+
+pub struct RetainedWalVerifier<'a> {
+    path: &'a std::path::Path,
+    file: Option<std::fs::File>,
+    bound: u64,
+    exact: bool,
+    offset: u64,
+}
+
+impl RetainedWalVerifier<'_> {
+    pub fn verify_group(&mut self, group: &[CommitRecord]) -> OpenDbResult<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let invalid = |message| storage_error(self.path, "verify WAL prefix", message);
+        let mut remaining = group;
+        while let Some(first) = remaining.first() {
+            let mut header = [0; FRAME_HEADER_LEN];
+            let available = self.bound - self.offset;
+            if available < FRAME_HEADER_LEN as u64 {
+                return Err(invalid("incomplete prefix frame header"));
+            }
+            let file = self
+                .file
+                .as_mut()
+                .expect("nonempty verified WAL has a file");
+            file.read_exact(&mut header)
+                .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+            let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+            let reserved = u16::from_le_bytes(header[6..8].try_into().unwrap());
+            if &header[..4] != WAL_MAGIC
+                || reserved != FRAME_RESERVED
+                || !matches!(version, WAL_FRAME_VERSION | WAL_FRAME_VERSION_V2)
+            {
+                return Err(invalid("invalid prefix frame header"));
+            }
+            let payload_len = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+            let frame_len = FRAME_HEADER_LEN as u64 + payload_len;
+            if frame_len > available {
+                return Err(invalid("frame crosses prefix boundary"));
+            }
+            let mut checksum = crc32fast::Hasher::new();
+            checksum.update(&header[4..12]);
+            let mut json_len = payload_len;
+            if version == WAL_FRAME_VERSION_V2 {
+                if frame_len > MAX_WAL_FRAME_LEN as u64 || payload_len < GROUP_COUNT_LEN as u64 {
+                    return Err(invalid("invalid v2 frame size"));
+                }
+                let mut count_bytes = [0; GROUP_COUNT_LEN];
+                file.read_exact(&mut count_bytes)
+                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                json_len -= GROUP_COUNT_LEN as u64;
+                let count = u32::from_le_bytes(count_bytes) as usize;
+                if remaining.len() != group.len() || count != group.len() || count as u64 > json_len
+                {
+                    return Err(invalid("v2 frame count differs from retained group"));
+                }
+                checksum.update(&count_bytes);
+            } else {
+                let encoded = bounded_json_len(first, usize::MAX)? as u64;
+                if payload_len > encoded.saturating_mul(6).saturating_add(64) {
+                    return Err(invalid("legacy frame length exceeds retained record size"));
+                }
+            }
+            let mut checked = ChecksummedRead {
+                reader: file.by_ref().take(json_len),
+                checksum,
+                legacy_tags: (version == WAL_FRAME_VERSION).then(LegacyTags::default),
+            };
+            let mut decoder =
+                serde_json::Deserializer::from_reader(std::io::BufReader::new(&mut checked));
+            let legacy_record = if version == WAL_FRAME_VERSION_V2 {
+                serde::de::Deserializer::deserialize_seq(&mut decoder, MatchingRecords(remaining))
+                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                remaining = &[];
+                None
+            } else {
+                let decoded = <CommitRecord as serde::Deserialize>::deserialize(&mut decoder)
+                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                remaining = &remaining[1..];
+                Some(decoded)
+            };
+            decoder
+                .end()
+                .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+            drop(decoder);
+            if checked.reader.limit() != 0
+                || checked.checksum.finalize()
+                    != u32::from_le_bytes(header[12..16].try_into().unwrap())
+            {
+                return Err(invalid("frame checksum mismatch or truncated frame"));
+            }
+            if let Some(mut record) = legacy_record {
+                if checked.legacy_tags.is_some_and(|tags| tags.found) {
+                    // Keep the historical exact-decimal decoder for the
+                    // legacy encodings that require it. The frame size has
+                    // already been checked against the retained record.
+                    let len = usize::try_from(json_len)
+                        .map_err(|_| invalid("legacy frame length overflow"))?;
+                    file.seek(SeekFrom::Start(self.offset + FRAME_HEADER_LEN as u64))
+                        .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                    let mut payload = vec![0; len];
+                    file.read_exact(&mut payload)
+                        .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                    record = decode_frame(self.path, &payload, group.len() - remaining.len() - 1)?;
+                }
+                if &record != first {
+                    return Err(invalid("frame differs from retained Raft record"));
+                }
+            }
+            self.offset += frame_len;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> OpenDbResult<u64> {
+        if self.exact && self.offset != self.bound {
+            return Err(storage_error(
+                self.path,
+                "verify WAL prefix",
+                "prefix does not contain exactly the retained groups",
+            ));
+        }
+        Ok(self.offset)
+    }
+}
+
+struct ChecksummedRead<R> {
+    reader: R,
+    checksum: crc32fast::Hasher,
+    legacy_tags: Option<LegacyTags>,
+}
+
+impl<R: std::io::Read> std::io::Read for ChecksummedRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.checksum.update(&buffer[..count]);
+        if let Some(tags) = &mut self.legacy_tags {
+            tags.scan(&buffer[..count]);
+        }
+        Ok(count)
+    }
+}
+
+const LEGACY_VALUE_TAGS: [&[u8]; 2] = [b"\"Json\"", b"\"Float64\""];
+
+#[derive(Default)]
+struct LegacyTags {
+    tail: [u8; 8],
+    len: usize,
+    found: bool,
+}
+
+impl LegacyTags {
+    fn scan(&mut self, chunk: &[u8]) {
+        if self.found || chunk.is_empty() {
+            return;
+        }
+        let mut boundary = [0; 16];
+        let prefix = chunk.len().min(self.tail.len());
+        boundary[..self.len].copy_from_slice(&self.tail[..self.len]);
+        boundary[self.len..self.len + prefix].copy_from_slice(&chunk[..prefix]);
+        self.found =
+            has_legacy_value_tag(&boundary[..self.len + prefix]) || has_legacy_value_tag(chunk);
+        if chunk.len() >= self.tail.len() {
+            self.tail.copy_from_slice(&chunk[chunk.len() - 8..]);
+            self.len = 8;
+        } else {
+            let end = self.len + prefix;
+            self.len = end.min(8);
+            self.tail[..self.len].copy_from_slice(&boundary[end - self.len..end]);
+        }
+    }
+}
+
+fn has_legacy_value_tag(payload: &[u8]) -> bool {
+    LEGACY_VALUE_TAGS
+        .iter()
+        .any(|tag| payload.windows(tag.len()).any(|window| window == *tag))
+}
+
+struct MatchingRecords<'a>(&'a [CommitRecord]);
+
+impl<'de> serde::de::Visitor<'de> for MatchingRecords<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "exactly {} retained WAL records", self.0.len())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut values: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        for expected in self.0 {
+            let value = values.next_element::<CommitRecord>()?;
+            if value.as_ref() != Some(expected) {
+                return Err(Error::custom("frame differs from retained Raft record"));
+            }
+        }
+        // The JSON deserializer checks the closing bracket when the visitor returns.
+        Ok(())
+    }
+}
 
 impl<'de> serde::de::DeserializeSeed<'de> for ExactRecordCount {
     type Value = Vec<CommitRecord>;
@@ -773,10 +954,7 @@ fn decode_frame(
     };
     // Decode new records directly. Legacy JSONB and Float64 values can
     // contain decimal tokens that the workspace JSON parser rounds.
-    if [b"\"Json\"".as_slice(), b"\"Float64\"".as_slice()]
-        .iter()
-        .any(|tag| payload.windows(tag.len()).any(|window| window == *tag))
-    {
+    if has_legacy_value_tag(payload) {
         let text = std::str::from_utf8(payload).map_err(|error| decode_error(&error))?;
         let mut raw = crate::jsonb::Jsonb::parse_wal(text).map_err(|error| decode_error(&error))?;
         normalize_legacy_values(&mut raw);

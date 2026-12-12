@@ -1,4 +1,7 @@
-use crate::root_range::{OpenDbRaftNodeId, RootRange, RootRangeCommand};
+use crate::root_range::{
+    OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
+};
+mod retained_log;
 use futures::{Stream, StreamExt};
 use opendb_common::{OpenDbError, OpenDbResult};
 use openraft::error::{
@@ -20,6 +23,7 @@ use openraft::{BasicNode, Config, EntryPayload, LogState, Raft, SnapshotPolicy, 
 use openraft_legacy::network_v1::{
     AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
 };
+use retained_log::RetainedLog;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
@@ -28,7 +32,7 @@ use std::net::SocketAddr;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs::{self, OpenOptions};
+use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -200,6 +204,16 @@ impl RootRangeRaftHarness {
         (state.last_log_id(), self.published_prefix())
     }
 
+    pub(crate) async fn applied_semantic_snapshot(
+        &self,
+    ) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
+        let state = self.store.state.0.lock().await;
+        state
+            .root_range
+            .cached_applied_projection(self.published_prefix().wal_len)
+            .await
+    }
+
     pub(crate) async fn wait_for_store_change(&self) {
         let mut published = self.published.clone();
         published.borrow_and_update();
@@ -223,8 +237,8 @@ impl RootRangeRaftHarness {
                 let applied = published.borrow_and_update().last_applied;
                 if applied.is_some_and(|id| id.index >= floor.index) {
                     let state = self.store.state.0.lock().await;
-                    return match state.logs.get(&floor.index) {
-                        Some(entry) if entry.log_id == floor => Ok(()),
+                    return match state.logs.id(floor.index) {
+                        Some(id) if id == floor => Ok(()),
                         _ => Err(OpenDbError::Storage(
                             "session floor differs from retained Raft log".to_owned(),
                         )),
@@ -583,7 +597,7 @@ type RootRangeRaftStateMachine = RootRangeRaftStore;
 struct RootRangeRaftStoreState {
     root_range: Arc<RootRange>,
     state_path: PathBuf,
-    logs: BTreeMap<u64, RootRangeEntry>,
+    logs: RetainedLog,
     vote: Option<RootRangeVote>,
     committed: Option<RootRangeLogId>,
     last_applied: Option<RootRangeLogId>,
@@ -601,9 +615,9 @@ struct RootRangeRaftStoreState {
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct PersistedRootRangeRaftStoreState {
+struct PersistedRootRangeRaftStoreState<Logs = BTreeMap<u64, RootRangeEntry>> {
     version: u16,
-    logs: BTreeMap<u64, RootRangeEntry>,
+    logs: Logs,
     vote: Option<RootRangeVote>,
     committed: Option<RootRangeLogId>,
     last_applied: Option<RootRangeLogId>,
@@ -618,6 +632,24 @@ struct PersistedRootRangeRaftStoreState {
     /// v2 only; absent (empty) in v1 documents.
     #[serde(default)]
     rejections: Option<BTreeMap<String, String>>,
+}
+
+impl<Logs> PersistedRootRangeRaftStoreState<Logs> {
+    fn with_logs<NewLogs>(self, logs: NewLogs) -> PersistedRootRangeRaftStoreState<NewLogs> {
+        PersistedRootRangeRaftStoreState {
+            version: self.version,
+            logs,
+            vote: self.vote,
+            committed: self.committed,
+            last_applied: self.last_applied,
+            last_membership: self.last_membership,
+            current_snapshot: self.current_snapshot,
+            last_purged_log_id: self.last_purged_log_id,
+            applied_normal_count: self.applied_normal_count,
+            applied_wal_len: self.applied_wal_len,
+            rejections: self.rejections,
+        }
+    }
 }
 
 impl RootRangeRaftStore {
@@ -650,7 +682,7 @@ impl RootRangeRaftStoreState {
                     ));
                 }
             };
-            serde_json::from_reader(std::io::BufReader::new(file))
+            RetainedLog::load(file)
                 .map(Some)
                 .map_err(|error| storage_file_error(&state_file, "decode retained state", error))
         })
@@ -675,7 +707,7 @@ impl RootRangeRaftStoreState {
     async fn from_persisted(
         root_range: Arc<RootRange>,
         state_path: PathBuf,
-        persisted: PersistedRootRangeRaftStoreState,
+        persisted: PersistedRootRangeRaftStoreState<RetainedLog>,
     ) -> OpenDbResult<Self> {
         if persisted.version != RAFT_STORE_VERSION && persisted.version != RAFT_STORE_VERSION_V1 {
             return Err(OpenDbError::Storage(format!(
@@ -685,11 +717,20 @@ impl RootRangeRaftStoreState {
         }
         // Design §3.4 R1: validate the retained prefix, then R2 discard
         // the suffix, then R3 publish/migrate — all before serving.
-        let verified_wal_len =
-            validate_persisted_state_matches_wal(&root_range, &state_path, &persisted).await?;
+        let recovery_root = Arc::clone(&root_range);
+        let recovery_path = state_path.clone();
+        let ((verified_wal_len, replay), persisted) = tokio::task::spawn_blocking(move || {
+            let verified =
+                validate_persisted_state_matches_wal(&recovery_root, &recovery_path, &persisted)?;
+            Ok::<_, OpenDbError>((verified, persisted))
+        })
+        .await
+        .map_err(|error| {
+            storage_file_error(&state_path, "validate retained state task", error)
+        })??;
         root_range.wal.truncate_and_sync(verified_wal_len).await?;
 
-        let state = Self {
+        let mut state = Self {
             root_range,
             state_path,
             logs: persisted.logs,
@@ -719,6 +760,10 @@ impl RootRangeRaftStoreState {
                 .map_err(|err| storage_file_error(&state.state_path, "sync retained state", err))?;
             sync_directory(&state.state_path, containing_dir(&state.state_path)).await?;
         }
+        state
+            .root_range
+            .install_recovered_projection(replay, verified_wal_len)
+            .await;
         state.publish();
         Ok(state)
     }
@@ -727,7 +772,7 @@ impl RootRangeRaftStoreState {
         Self {
             root_range,
             state_path,
-            logs: BTreeMap::new(),
+            logs: RetainedLog::default(),
             vote: None,
             committed: None,
             last_applied: None,
@@ -750,7 +795,7 @@ impl RootRangeRaftStoreState {
         });
     }
 
-    async fn persist(&self) -> Result<(), std::io::Error> {
+    async fn persist(&mut self) -> Result<(), std::io::Error> {
         if self.apply_failed {
             return Err(storage_io_error(
                 "Raft apply failed and the store requires recovery",
@@ -772,17 +817,16 @@ impl RootRangeRaftStoreState {
 
         // openraft 0.10 storage methods return an `io::Error` and add the error subject and verb
         // themselves, so the message here names the state file only.
-        write_json_file_atomic(&self.state_path, &persisted)
-            .await
-            .map_err(|err| storage_io_error(err.to_string()))
+        self.logs = write_state_file_atomic(&self.state_path, move |file| {
+            RetainedLog::write_state(file, persisted)
+        })
+        .await
+        .map_err(storage_io_error)?;
+        Ok(())
     }
 
     fn last_log_id(&self) -> Option<RootRangeLogId> {
-        self.logs
-            .values()
-            .next_back()
-            .map(|entry| entry.log_id)
-            .or(self.last_purged_log_id)
+        self.logs.last_id().or(self.last_purged_log_id)
     }
 
     fn already_applied(&self, log_id: RootRangeLogId) -> bool {
@@ -806,7 +850,7 @@ impl RootRangeRaftStoreState {
             .semantic_snapshot_for_append()
             .await
             .map_err(apply_io_error)?;
-        let prefix_len = snapshot.records().len();
+        let prefix_len = snapshot.replay().count;
         if prefix_len != self.applied_normal_count {
             return Err(apply_io_error(OpenDbError::Storage(format!(
                 "root range WAL snapshot has {prefix_len} records but raft expected applied normal offset {}",
@@ -814,7 +858,7 @@ impl RootRangeRaftStoreState {
             ))));
         }
 
-        match group_disposition(&self.root_range, snapshot.records(), command) {
+        match group_disposition(&self.root_range, snapshot.replay(), command) {
             Err(reason) => {
                 // S2 rejected: committed no-op; A,W unchanged (S3/S4).
                 self.rejections
@@ -823,11 +867,15 @@ impl RootRangeRaftStoreState {
                 self.persist().await?;
                 Ok(RootRangeResponse::Rejected(reason))
             }
-            Ok(()) => {
-                for record in &command.records {
-                    self.root_range
-                        .apply_record_to_semantic_snapshot(&mut snapshot, record)
-                        .map_err(apply_io_error)?;
+            Ok(projected) => {
+                if let Some(projected) = projected {
+                    snapshot.replace_replay(projected);
+                } else {
+                    for record in &command.records {
+                        self.root_range
+                            .apply_record_to_semantic_snapshot(&mut snapshot, record)
+                            .map_err(apply_io_error)?;
+                    }
                 }
                 // S3: append at W and sync the whole group frame.
                 let wal_len = if command.records.is_empty() {
@@ -878,24 +926,25 @@ fn log_id_key(log_id: &RootRangeLogId) -> String {
 /// absent) retain their historical disposition as applied.
 fn group_disposition(
     root_range: &RootRange,
-    prefix: &[opendb_storage::commit_stream::CommitRecord],
+    prefix: &SemanticReplay,
     command: &RootRangeCommand,
-) -> Result<(), String> {
+) -> Result<Option<SemanticReplay>, String> {
     if let Some(base) = command.base_records
-        && base != prefix.len() as u64
+        && base != prefix.count as u64
     {
         return Err(format!(
             "base_records mismatch: command base {base} but applied prefix is {} records",
-            prefix.len()
+            prefix.count
         ));
     }
     if command.base_records.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     opendb_storage::wal::validate_group_frame_size(&command.records)
         .map_err(|error| error.to_string())?;
     root_range
-        .validate_records_against_prefix(prefix, &command.records)
+        .validate_records_against_projection(prefix, &command.records)
+        .map(Some)
         .map_err(|error| error.to_string())
 }
 
@@ -904,11 +953,11 @@ fn group_disposition(
 /// prefix, match the persisted rejection map, and strictly decode the
 /// WAL within `W` (derived for v1). Returns the verified `W`; any
 /// mismatch fails before the caller mutates storage (R2/R3).
-async fn validate_persisted_state_matches_wal(
+fn validate_persisted_state_matches_wal(
     root_range: &RootRange,
     state_path: &Path,
-    persisted: &PersistedRootRangeRaftStoreState,
-) -> OpenDbResult<u64> {
+    persisted: &PersistedRootRangeRaftStoreState<RetainedLog>,
+) -> OpenDbResult<(u64, SemanticReplay)> {
     if persisted.last_purged_log_id.is_some() {
         return Err(OpenDbError::Storage(format!(
             "root range raft state {} has a purge marker; startup requires the unpurged retained log",
@@ -922,14 +971,39 @@ async fn validate_persisted_state_matches_wal(
         )));
     }
 
-    let mut expected_records = Vec::new();
-    let mut groups = Vec::new();
-    let mut expected_rejections = BTreeMap::new();
+    let (bound, rejections) = if persisted.version == RAFT_STORE_VERSION {
+        let rejections = persisted.rejections.as_ref().ok_or_else(|| {
+            OpenDbError::Storage(format!(
+                "root range raft state {} format v2 is missing rejections",
+                state_path.display()
+            ))
+        })?;
+        let bound = persisted.applied_wal_len.ok_or_else(|| {
+            OpenDbError::Storage(format!(
+                "root range raft state {} format v2 is missing applied_wal_len",
+                state_path.display()
+            ))
+        })?;
+        (Some(bound), Some(rejections))
+    } else {
+        (None, None)
+    };
+    let mut wal = root_range.wal.retained_verifier(bound)?;
+    let mut prefix = SemanticReplay::default();
+    let mut matched_rejections = 0usize;
+    let wrong_rejections = || {
+        OpenDbError::Storage(format!(
+            "root range raft state {} rejection map does not match recomputed dispositions",
+            state_path.display()
+        ))
+    };
     if let Some(last_applied) = persisted.last_applied {
         let mut last = None;
-        for (expected_index, (&index, entry)) in
-            (0..).zip(persisted.logs.range(..=last_applied.index))
+        for (expected_index, (index, entry)) in
+            (0..).zip(persisted.logs.read_range(..=last_applied.index))
         {
+            let entry = entry
+                .map_err(|error| storage_file_error(state_path, "decode retained entry", error))?;
             if index != expected_index || entry.log_id.index != index {
                 return Err(OpenDbError::Storage(format!(
                     "root range raft state {} retained log is missing index {expected_index}",
@@ -938,14 +1012,33 @@ async fn validate_persisted_state_matches_wal(
             }
             last = Some(entry.log_id);
             if let EntryPayload::Normal(command) = &entry.payload {
-                match group_disposition(root_range, &expected_records, command) {
-                    Ok(()) if !command.records.is_empty() => {
-                        groups.push(command.records.as_slice());
-                        expected_records.extend(command.records.iter().cloned());
+                match group_disposition(root_range, &prefix, command) {
+                    Ok(projected) => {
+                        if command.records.len()
+                            > persisted.applied_normal_count.saturating_sub(prefix.count)
+                        {
+                            return Err(OpenDbError::Storage(
+                                "verify WAL prefix: retained group exceeds applied record count"
+                                    .into(),
+                            ));
+                        }
+                        wal.verify_group(&command.records)?;
+                        if let Some(projected) = projected {
+                            prefix = projected;
+                        } else {
+                            for record in &command.records {
+                                root_range.validate_apply_record(record)?;
+                                root_range.apply_record_to_projection(&mut prefix, record)?;
+                            }
+                        }
                     }
-                    Ok(()) => {}
                     Err(reason) => {
-                        expected_rejections.insert(log_id_key(&entry.log_id), reason);
+                        if let Some(rejections) = rejections {
+                            if rejections.get(&log_id_key(&entry.log_id)) != Some(&reason) {
+                                return Err(wrong_rejections());
+                            }
+                            matched_rejections += 1;
+                        }
                     }
                 }
             }
@@ -957,38 +1050,19 @@ async fn validate_persisted_state_matches_wal(
             )));
         }
     }
-    if expected_records.len() != persisted.applied_normal_count {
+    if prefix.count != persisted.applied_normal_count {
         return Err(OpenDbError::Storage(format!(
             "root range raft state {} reports {} applied normal records but retained log contains {}",
             state_path.display(),
             persisted.applied_normal_count,
-            expected_records.len()
+            prefix.count
         )));
     }
 
-    let bound = if persisted.version == RAFT_STORE_VERSION {
-        let rejections = persisted.rejections.as_ref().ok_or_else(|| {
-            OpenDbError::Storage(format!(
-                "root range raft state {} format v2 is missing rejections",
-                state_path.display()
-            ))
-        })?;
-        if rejections != &expected_rejections {
-            return Err(OpenDbError::Storage(format!(
-                "root range raft state {} rejection map does not match recomputed dispositions",
-                state_path.display()
-            )));
-        }
-        Some(persisted.applied_wal_len.ok_or_else(|| {
-            OpenDbError::Storage(format!(
-                "root range raft state {} format v2 is missing applied_wal_len",
-                state_path.display()
-            ))
-        })?)
-    } else {
-        None
-    };
-    root_range.wal.verify_prefix(bound, &groups).await
+    if rejections.is_some_and(|rejections| rejections.len() != matched_rejections) {
+        return Err(wrong_rejections());
+    }
+    Ok((wal.finish()?, prefix))
 }
 
 impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
@@ -996,12 +1070,13 @@ impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<RootRangeEntry>, std::io::Error> {
-        let state = self.0.lock().await;
-        Ok(state
-            .logs
-            .range(range)
-            .map(|(_, entry)| entry.clone())
-            .collect())
+        let range = (range.start_bound().cloned(), range.end_bound().cloned());
+        let logs = self.0.lock().await.logs.clone();
+        tokio::task::spawn_blocking(move || {
+            logs.read_range(range).map(|(_, entry)| entry).collect()
+        })
+        .await
+        .map_err(storage_io_error)?
     }
 
     // openraft 0.10 moved `read_vote()` from the log storage to the log reader: openraft reads the
@@ -1094,8 +1169,8 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         last_log_id: Option<RootRangeLogId>,
     ) -> Result<(), std::io::Error> {
         let mut state = self.store.state.0.lock().await;
-        state.logs.retain(|index, _| match last_log_id {
-            Some(last_log_id) => *index <= last_log_id.index,
+        state.logs.retain(|index| match last_log_id {
+            Some(last_log_id) => index <= last_log_id.index,
             None => false,
         });
         state.persist().await
@@ -1146,7 +1221,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 let response = if state.already_applied(entry.log_id) {
                     // S1: verify the redelivery matches the retained entry,
                     // then rebuild the response from its persisted disposition.
-                    match state.logs.get(&entry.log_id.index) {
+                    match state.logs.read(entry.log_id.index)? {
                         Some(retained)
                             if retained.log_id == entry.log_id
                                 && retained.payload == entry.payload => {}
@@ -1572,10 +1647,24 @@ where
         .map_err(|err| std::io::Error::other(format!("encode root range raft RPC frame: {err}")))
 }
 
-async fn write_json_file_atomic<T>(path: &Path, value: &T) -> OpenDbResult<()>
+#[cfg(test)]
+async fn write_json_file_atomic<T>(path: &Path, value: T) -> OpenDbResult<()>
 where
-    T: serde::Serialize,
+    T: serde::Serialize + Send + 'static,
 {
+    write_state_file_atomic(path, move |file| {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(file.as_ref());
+        serde_json::to_writer(&mut writer, &value)?;
+        writer.flush()
+    })
+    .await
+}
+
+async fn write_state_file_atomic<T: Send + 'static>(
+    path: &Path,
+    write: impl FnOnce(Arc<std::fs::File>) -> std::io::Result<T> + Send + 'static,
+) -> OpenDbResult<T> {
     let parent = containing_dir(path);
     fs::create_dir_all(&parent).await.map_err(|err| {
         OpenDbError::Storage(format!(
@@ -1585,23 +1674,25 @@ where
     })?;
 
     let temp_path = temp_state_path(path);
-    let payload = serde_json::to_vec(value)
-        .map_err(|err| OpenDbError::Storage(format!("encode root range raft state json: {err}")))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp_path)
-        .await
-        .map_err(|err| storage_file_error(&temp_path, "open temp state file", err))?;
-
-    file.write_all(&payload)
-        .await
-        .map_err(|err| storage_file_error(&temp_path, "write temp state file", err))?;
-    file.sync_all()
-        .await
-        .map_err(|err| storage_file_error(&temp_path, "sync temp state file", err))?;
-    drop(file);
+    let temp_file = temp_path.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&temp_file)
+                .map_err(|err| storage_file_error(&temp_file, "open temp state file", err))?,
+        );
+        let written = write(Arc::clone(&file))
+            .map_err(|err| storage_file_error(&temp_file, "write temp state file", err))?;
+        file.sync_all()
+            .map_err(|err| storage_file_error(&temp_file, "sync temp state file", err))?;
+        Ok::<_, OpenDbError>(written)
+    })
+    .await
+    .map_err(|err| storage_file_error(&temp_path, "write temp state task", err))??;
 
     fs::rename(&temp_path, path).await.map_err(|err| {
         OpenDbError::Storage(format!(
@@ -1610,7 +1701,8 @@ where
             temp_path.display()
         ))
     })?;
-    sync_directory(path, parent).await
+    sync_directory(path, parent).await?;
+    Ok(written)
 }
 
 fn temp_state_path(path: &Path) -> PathBuf {
@@ -1668,6 +1760,36 @@ mod tests {
     use openraft::vote::RaftLeaderIdExt;
 
     #[tokio::test]
+    async fn round_2_recovery_rejects_an_oversized_retained_entry_before_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = RootRange::new(tmp.path());
+        let path = tmp.path().join("root-range").join(RAFT_STORE_FILE);
+        let mut state = RootRangeRaftStoreState::new_empty(root.clone(), path.clone());
+        state.persist().await.unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+        json["logs"]["0"] = serde_json::to_value(RootRangeEntry {
+            log_id: RootRangeLogId::new(LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1), 0),
+            payload: EntryPayload::Blank,
+        })
+        .unwrap();
+        json["logs"]["0"]["padding"] =
+            serde_json::Value::String("x".repeat(MAX_RAFT_RPC_FRAME_LEN));
+        fs::write(&path, serde_json::to_vec(&json).unwrap())
+            .await
+            .unwrap();
+        let before = fs::read(&path).await.unwrap();
+        let error = RootRangeRaftStore::open(root, tmp.path())
+            .await
+            .expect_err("oversized entry");
+        assert!(
+            error.to_string().contains("exceeds decoding bound"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn recovery_requires_initial_entry_exact_applied_id_and_v2_rejections() {
         let temp = tempfile::tempdir().unwrap();
         let range = RootRange::new(temp.path());
@@ -1703,7 +1825,7 @@ mod tests {
         let mut json: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
         json.as_object_mut().unwrap().remove("rejections");
-        write_json_file_atomic(&path, &json).await.unwrap();
+        write_json_file_atomic(&path, json).await.unwrap();
         let missing_rejections = RootRangeRaftStore::open(range, temp.path()).await;
         assert!(
             missing_initial.is_err(),
@@ -1759,7 +1881,7 @@ mod tests {
             applied_wal_len: Some(0),
             rejections: Some(BTreeMap::new()),
         };
-        write_json_file_atomic(&state_path, &persisted)
+        write_json_file_atomic(&state_path, persisted)
             .await
             .expect("write raft state");
 
@@ -2355,7 +2477,7 @@ mod tests {
                 let follower = Arc::new(follower);
                 follower.raft.runtime_config().elect(false);
                 follower.initialize_single_node().await.expect("init");
-                let retained_before = follower.store.state.0.lock().await.logs.get(&0).cloned();
+                let retained_before = follower.store.state.0.lock().await.logs.read(0).unwrap();
                 assert!(retained_before.is_some(), "initial membership is retained");
                 let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
@@ -2390,7 +2512,7 @@ mod tests {
                 );
                 assert_eq!(
                     retained_before,
-                    follower.store.state.0.lock().await.logs.get(&0).cloned()
+                    follower.store.state.0.lock().await.logs.read(0).unwrap()
                 );
 
                 follower.shutdown().await.expect("shutdown");
