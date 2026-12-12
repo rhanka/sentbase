@@ -270,6 +270,7 @@ impl SqlEngine {
                 &options,
                 &data,
                 binding.as_ref(),
+                &mut reserve,
             ),
             Statement::SelectAll {
                 table,
@@ -849,6 +850,7 @@ impl SqlEngine {
         options: &crate::ast::CopyOptions,
         data: &str,
         binding: Option<&crate::ast::CopyBinding>,
+        reserve: &mut impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<PreparedQuery> {
         let (table_state, target_columns) = self.copy_layout(table, columns)?;
         let (max_rows, max_decoded_bytes) = match binding {
@@ -962,9 +964,19 @@ impl SqlEngine {
             }
             let column_values =
                 materialize_insert_values(table, &schema, &named_columns, values, now_microseconds)
-                    .map_err(|error| append_context(error, &row_context))?;
-            let row_key = row_key_for_insert(table, table_state, &column_values)
-                .map_err(|error| append_context(error, &row_context))?;
+                    .map_err(|error| append_copy_context(error, &row_context))?;
+            let row_key = copy_row_key(table, table_state, &column_values, &row_context)?;
+            // Same point as INSERT: the keys this row writes are reserved
+            // before any conflict is read. A concurrent uncommitted writer of
+            // one of those keys therefore makes the COPY wait and re-prepare
+            // against the durable stream, instead of this row reporting a
+            // conflict from a projection the writer has already replaced.
+            reserve(table_state.write_keys(table, |name| {
+                column_values
+                    .iter()
+                    .find(|column| column.column == name)
+                    .map(|column| &column.value)
+            }))?;
             if table_state.rows.contains_key(&row_key) || !seen_keys.insert(row_key.clone()) {
                 return Err(duplicate_key_error(
                     table,
@@ -2903,6 +2915,23 @@ fn not_null_violation(table: &str, column: &ColumnDefinition) -> OpenDbError {
     }
 }
 
+/// `append_context` for the COPY path, with PostgreSQL's `23502` wording for a
+/// NOT NULL violation: the structured error is rendered into the SQLSTATE
+/// prefix and text the wire layer decodes, so a failed COPY row reports the
+/// offending input line like every other COPY error.
+fn append_copy_context(error: OpenDbError, row_context: &str) -> OpenDbError {
+    match error {
+        OpenDbError::NotNullViolation { table, column } => copy_error(
+            "23502",
+            format!(
+                "null value in column \"{column}\" of relation \"{table}\" violates not-null constraint\n\
+                 CONTEXT:  {row_context}"
+            ),
+        ),
+        other => append_context(other, row_context),
+    }
+}
+
 fn conflict_arbiters(
     table: &str,
     state: &Table,
@@ -3138,33 +3167,16 @@ fn materialize_insert_values(
     }
 }
 
-/// Primary key of a freshly-materialized row, as the storage row key. Shared by
-/// single-row INSERT and COPY so both report the same validation errors.
-fn row_key_for_insert(
+/// Storage row key of a freshly-materialized COPY row. Composite keys are
+/// composed exactly as the projection does, so a COPY and a single-row INSERT
+/// of the same values address the same row; a NULL key column reports
+/// PostgreSQL `23502` with the offending input line as context.
+fn copy_row_key(
     table: &str,
-    table_state: &opendb_storage::row_projection::Table,
+    table_state: &Table,
     column_values: &[ColumnValue],
+    row_context: &str,
 ) -> OpenDbResult<String> {
-    let primary_key_index = table_state
-        .primary_key_index()
-        .ok_or_else(|| OpenDbError::InvalidInput(format!("table {table} has no primary key")))?;
-    let primary_key_column = table_state
-        .columns
-        .get(primary_key_index)
-        .ok_or_else(|| OpenDbError::InvalidInput(format!("table {table} has no primary key")))?;
-    let primary_key_value = column_values
-        .get(primary_key_index)
-        .map(|value| &value.value)
-        .ok_or_else(|| OpenDbError::Sql("INSERT requires a primary key".to_owned()))?;
-    if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
-        return Err(OpenDbError::InvalidInput(format!(
-            "value for primary key column {} on table {} does not match {:?}",
-            primary_key_column.name, table, primary_key_column.data_type
-        )));
-    }
-    if primary_key_value.is_null() {
-        return Err(not_null_violation(table, primary_key_column));
-    }
     table_state
         .row_key(|index, _| {
             column_values
@@ -3173,9 +3185,18 @@ fn row_key_for_insert(
                 .filter(|value| !value.is_null())
         })
         .ok_or_else(|| {
-            OpenDbError::InvalidInput(format!(
-                "primary key on table {table} must not contain NULL"
-            ))
+            let missing = table_state
+                .primary_key_columns()
+                .into_iter()
+                .find(|(index, _)| match column_values.get(*index) {
+                    Some(value) => value.value.is_null(),
+                    None => true,
+                });
+            let error = match missing {
+                Some((_, column)) => not_null_violation(table, column),
+                None => OpenDbError::InvalidInput(format!("table {table} has no primary key")),
+            };
+            append_copy_context(error, row_context)
         })
 }
 
