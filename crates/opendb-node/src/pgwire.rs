@@ -89,6 +89,10 @@ struct PreparedStatement {
     sql: String,
     /// Parameter type OIDs (0 = unspecified), one per parameter.
     param_oids: Vec<i32>,
+    /// Types reported by ParameterDescription and used for binary values: the
+    /// declared OID, else the type inferred from the comparison column, else
+    /// text (25). Never 0.
+    reported_oids: Vec<i32>,
     /// Result shape promised by a statement Describe, kept by every portal
     /// bound afterwards.
     described: Option<Described>,
@@ -97,7 +101,7 @@ struct PreparedStatement {
 impl PreparedStatement {
     fn retained_bytes(&self) -> usize {
         64 + self.sql.len()
-            + self.param_oids.len() * std::mem::size_of::<i32>()
+            + (self.param_oids.len() + self.reported_oids.len()) * std::mem::size_of::<i32>()
             + self.described.as_ref().map_or(0, Described::retained_bytes)
     }
 }
@@ -561,9 +565,11 @@ async fn handle_parse(
         Shape::NoRows | Shape::Constant(_) => None,
     };
 
+    let reported_oids = infer_param_oids(database, sql, &parsed, &param_oids);
     let prepared = PreparedStatement {
         sql: sql.to_owned(),
         param_oids,
+        reported_oids,
         described,
     };
     let replaced = session
@@ -730,8 +736,13 @@ async fn handle_bind(
             format!("too many portals (limit {MAX_PORTALS})"),
         ));
     }
-    let sql_substituted =
-        substitute_parameters(&statement.sql, &values, &formats, &statement.param_oids)?;
+    let sql_substituted = substitute_parameters(
+        &statement.sql,
+        &values,
+        &formats,
+        &statement.param_oids,
+        &statement.reported_oids,
+    )?;
     let analyzed = parse(&sql_substituted).and_then(|parsed| {
         let shape = analyze(database, &parsed)?;
         Ok((parsed, shape))
@@ -838,6 +849,17 @@ async fn materialize(
         MAX_RETAINED_BYTES.saturating_sub(session.retained_bytes() + portal.retained_bytes());
     bound_read(&mut statement, remaining / MIN_BUFFERED_ROW_BYTES);
     ensure_transaction(database, session).await?;
+    // The catalog may have changed since the shape was promised (another
+    // session's committed DDL): names, arity and types must all still match.
+    if let Some(promised) = &portal.described
+        && let Shape::Known(current) = analyze(database, &statement)?
+        && promised.columns != current.columns
+    {
+        session.note_error();
+        return Err(OpenDbError::Sql(
+            "0A000: cached plan must not change result type".to_owned(),
+        ));
+    }
     match run_statement(database, session, statement).await? {
         QueryResult::Command { tag } => portal.state = PortalState::Done { tag },
         QueryResult::Rows {
@@ -1278,6 +1300,69 @@ fn param_column_oids(sql: &str, param_oids: &[i32], arity: usize) -> Vec<Option<
         .collect()
 }
 
+fn statement_arity(statement: &Statement) -> usize {
+    match statement {
+        Statement::SelectExpr { items } => items.len(),
+        _ => 0,
+    }
+}
+
+/// Type of every parameter for ParameterDescription: declared, else the type of
+/// the column it is compared with (`col = $1`), else text.
+fn infer_param_oids(
+    database: &Session,
+    sql: &str,
+    parsed: &Statement,
+    declared: &[i32],
+) -> Vec<i32> {
+    let table = match parsed {
+        Statement::SelectAll { table, .. }
+        | Statement::UpdateWhere { table, .. }
+        | Statement::UpdateRow { table, .. }
+        | Statement::DeleteWhere { table, .. }
+        | Statement::DeleteRow { table, .. } => Some(table),
+        _ => None,
+    };
+    let catalog = table.and_then(|table| database.table_columns(table));
+    let mut inferred = vec![0; declared.len()];
+    if let (Some(catalog), Ok(placeholders)) = (&catalog, scan_placeholders(sql)) {
+        for placeholder in placeholders {
+            let before = sql[..placeholder.start]
+                .trim_end()
+                .trim_end_matches(['=', '<', '>', '!'])
+                .trim_end();
+            let name: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if before.len() == sql[..placeholder.start].trim_end().len() || name.is_empty() {
+                continue;
+            }
+            if let Some((_, ty)) = catalog
+                .iter()
+                .find(|(column, _)| column == bare_name(&name))
+                && let Some(slot) = inferred.get_mut(placeholder.index - 1)
+                && *slot == 0
+            {
+                *slot = oid_for_column_type(ty);
+            }
+        }
+    }
+    declared
+        .iter()
+        .zip(inferred)
+        .map(|(declared, inferred)| match (declared, inferred) {
+            (0, 0) => OID_TEXT,
+            (0, inferred) => inferred,
+            (declared, _) => *declared,
+        })
+        .collect()
+}
+
 /// Result shape for Describe: catalog shapes need no execution; the only
 /// probe left is a table-less constant SELECT, which touches no table.
 async fn describe_shape(
@@ -1296,7 +1381,25 @@ async fn describe_shape(
                         .to_owned(),
                 ));
             }
-            match database.execute(statement.clone()).await? {
+            let executed = match database.execute(statement.clone()).await {
+                Ok(result) => result,
+                // Metadata that cannot be derived without evaluating dummy
+                // values must not fail a valid statement: describe it from
+                // the declared or inferred types (text otherwise).
+                Err(_) => {
+                    let arity = statement_arity(statement);
+                    let mut oids = vec![OID_TEXT; arity];
+                    apply_param_oids(&mut oids, param_columns);
+                    return Ok(Some(Described {
+                        columns: oids
+                            .into_iter()
+                            .map(|oid| ("?column?".to_owned(), oid))
+                            .collect(),
+                        exact_names: false,
+                    }));
+                }
+            };
+            match executed {
                 QueryResult::Rows {
                     columns,
                     column_types,
@@ -1356,14 +1459,15 @@ async fn handle_describe(
                     format!("prepared statement \"{name}\" does not exist"),
                 )
             })?;
-            let (sql, oids, promised) = (
+            let (sql, oids, reported, promised) = (
                 statement.sql.clone(),
                 statement.param_oids.clone(),
+                statement.reported_oids.clone(),
                 statement.described.clone(),
             );
             let mut body = Vec::new();
-            body.extend_from_slice(&(oids.len() as u16).to_be_bytes());
-            for oid in &oids {
+            body.extend_from_slice(&(reported.len() as u16).to_be_bytes());
+            for oid in &reported {
                 body.extend_from_slice(&oid.to_be_bytes());
             }
             push_message(&mut buffer, b't', &body)?;
@@ -1693,6 +1797,7 @@ fn substitute_parameters(
     values: &[Option<Vec<u8>>],
     formats: &[u16],
     param_oids: &[i32],
+    reported_oids: &[i32],
 ) -> anyhow::Result<String> {
     let mut output = String::with_capacity(sql.len());
     let mut copied = 0usize;
@@ -1709,7 +1814,19 @@ fn substitute_parameters(
         })?;
         let format = format_for(formats, placeholder.index - 1);
         let oid = param_oids.get(placeholder.index - 1).copied().unwrap_or(0);
-        let rendered = render_bind_value(value.as_deref(), format, oid, placeholder.index)?;
+        // A binary value of an unspecified parameter takes its reported type.
+        let binary_oid = match oid {
+            0 => reported_oids
+                .get(placeholder.index - 1)
+                .copied()
+                .unwrap_or(0),
+            declared => declared,
+        };
+        let rendered = if format == 0 {
+            render_bind_value(value.as_deref(), format, oid, placeholder.index)?
+        } else {
+            render_bind_value(value.as_deref(), format, binary_oid, placeholder.index)?
+        };
         output.push_str(&sql[copied..placeholder.start]);
         // `1-$1` with `$1 = -5` must not fuse into a `--` comment.
         if rendered.starts_with(['-', '+']) && output.ends_with(['-', '+']) {
@@ -3658,8 +3775,8 @@ mod tests {
     #[test]
     fn substitution_skips_comments_and_never_fuses_signs() {
         let values = vec![Some(b"-5".to_vec())];
-        let out =
-            substitute_parameters("SELECT 1-$1 -- $1\n", &values, &[0], &[]).expect("substitute");
+        let out = substitute_parameters("SELECT 1-$1 -- $1\n", &values, &[0], &[], &[])
+            .expect("substitute");
         assert_eq!(out, "SELECT 1- -5 -- $1\n");
     }
 
@@ -3667,7 +3784,8 @@ mod tests {
     fn expansion_is_bounded() {
         let sql = "$1 ".repeat(8);
         let big = vec![Some(vec![b'a'; 700 * 1024])];
-        let error = substitute_parameters(&sql, &big, &[0], &[OID_TEXT]).expect_err("budget");
+        let error =
+            substitute_parameters(&sql, &big, &[0], &[OID_TEXT], &[OID_TEXT]).expect_err("budget");
         assert_eq!(
             error.downcast_ref::<ProtocolError>().expect("pe").code,
             "54000"
@@ -3840,7 +3958,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn binary_parameter_without_declared_type_is_rejected() {
+    async fn binary_parameter_without_declared_type_is_read_as_text() {
         let (addr, _guard) = start_server().await;
         let (mut stream, _state) = connect(addr).await;
         let frames = roundtrip(
@@ -3851,8 +3969,8 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(tags(&frames), "1EZ");
-        assert_eq!(error_code(&frames), "42P18");
+        // The unspecified parameter is reported as text (25), so it binds.
+        assert_eq!(tags(&frames), "12Z");
     }
 
     #[tokio::test]
@@ -4718,6 +4836,95 @@ mod tests {
         assert_eq!(row_description_names(&frames), vec!["id", "v", "extra"]);
     }
 
+    fn parameter_description_oids(frames: &Frames) -> Vec<i32> {
+        let (_, payload) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b't')
+            .expect("t frame");
+        let count = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+        (0..count)
+            .map(|i| {
+                let at = 2 + i * 4;
+                i32::from_be_bytes(payload[at..at + 4].try_into().expect("oid"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_a_catalog_change_after_bind() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE sc (id INT PRIMARY KEY, v TEXT)").await;
+        let (mut other, _other_state) = connect(addr).await;
+        query_status(&mut stream, "BEGIN").await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT * FROM sc", &[]),
+                describe_msg(b'S', "s"),
+                bind_msg("p", "s", &[], &[], &[]),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        // Another session commits DDL between Bind and Execute.
+        table(&mut other, "ALTER TABLE sc ADD COLUMN extra TEXT").await;
+        let frames = roundtrip(&mut stream, vec![execute_msg("p", 0)]).await;
+        assert_eq!(error_code(&frames), "0A000");
+        assert!(!tags(&frames).contains('D'));
+    }
+
+    #[tokio::test]
+    async fn parameter_description_never_reports_oid_zero() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE pd (id INT PRIMARY KEY, v TEXT)").await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("a", "SELECT $1", &[]),
+                describe_msg(b'S', "a"),
+                parse_msg("b", "SELECT v FROM pd WHERE id = $1", &[]),
+                describe_msg(b'S', "b"),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        let all: Vec<Vec<i32>> = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b't')
+            .map(|(tag, payload)| parameter_description_oids(&vec![(*tag, payload.clone())]))
+            .collect();
+        assert_eq!(all, vec![vec![25], vec![20]]);
+        // A binary value for an unspecified parameter takes the reported type.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg("p", "a", &[1], &[some(b"hi")], &[]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(rows_of(&frames), vec![vec![some(b"hi")]]);
+    }
+
+    #[tokio::test]
+    async fn describe_does_not_fail_when_dummy_evaluation_fails() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("j", "SELECT jsonb_build_object($1, 1)", &[OID_TEXT]),
+                describe_msg(b'S', "j"),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(row_description_oids(&frames).len(), 1);
+    }
+
     #[tokio::test]
     async fn bound_text_containing_as_is_a_plain_string() {
         let (addr, _guard) = start_server().await;
@@ -4856,6 +5063,7 @@ mod tests {
                 sql: "SELECT 1".to_owned(),
                 param_oids: vec![0; 1000],
                 described: None,
+                reported_oids: vec![25; 1000],
             },
         );
         session.portals.insert(
