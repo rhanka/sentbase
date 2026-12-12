@@ -544,6 +544,7 @@ fn parse_alter_table(sql: &str) -> OpenDbResult<Statement> {
             op: AlterTableOp::RenameTable {
                 to: new_name,
                 preserve_primary_key_name: true,
+                update_foreign_key_references: true,
             },
         });
     }

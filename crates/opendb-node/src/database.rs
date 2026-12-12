@@ -1793,7 +1793,7 @@ mod session_txn {
         ast::{QueryResult, Statement},
         parser::parse,
     };
-    use opendb_storage::commit_stream::Value;
+    use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
 
     fn statement(sql: &str) -> Statement {
@@ -2075,6 +2075,99 @@ mod session_txn {
             .execute(statement("INSERT INTO entries VALUES (3)"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn composite_foreign_keys_follow_table_renames_through_wal_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE parent (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE child (a INT, b INT, PRIMARY KEY (a,b))",
+            "CREATE TABLE grandchild (a INT, b INT, PRIMARY KEY (a,b))",
+            "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (a,b) REFERENCES parent (a,b) ON UPDATE CASCADE",
+            "ALTER TABLE grandchild ADD CONSTRAINT child_fk FOREIGN KEY (a,b) REFERENCES child (a,b) ON UPDATE CASCADE",
+            "INSERT INTO parent VALUES (1, 2)",
+            "INSERT INTO child VALUES (1, 2)",
+            "INSERT INTO grandchild VALUES (1, 2)",
+            "ALTER TABLE parent RENAME TO renamed_parent",
+            "ALTER TABLE child RENAME TO renamed_child",
+            "UPDATE renamed_parent SET a = 3, b = 4 WHERE a = 1 AND b = 2",
+        ] {
+            database
+                .execute(statement(sql))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let select = "SELECT * FROM grandchild";
+        assert_eq!(
+            rows_of(database.execute(statement(select)).await.unwrap()),
+            [vec![Value::Int64(3), Value::Int64(4)]]
+        );
+
+        drop(database);
+        let mut reopened = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(reopened.execute(statement(select)).await.unwrap()),
+            [vec![Value::Int64(3), Value::Int64(4)]]
+        );
+        reopened
+            .execute(statement(
+                "UPDATE renamed_parent SET a = 5, b = 6 WHERE a = 3 AND b = 4",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(reopened.execute(statement(select)).await.unwrap()),
+            [vec![Value::Int64(5), Value::Int64(6)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_table_rename_replays_with_the_original_foreign_key_reference() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        for stmt in [
+            statement("CREATE TABLE parent (id INT PRIMARY KEY)"),
+            statement("CREATE TABLE child (id INT PRIMARY KEY)"),
+            statement(
+                "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (id) REFERENCES parent (id)",
+            ),
+            Statement::AlterTable {
+                table: "parent".to_owned(),
+                op: AlterTableOp::RenameTable {
+                    to: "renamed_parent".to_owned(),
+                    preserve_primary_key_name: true,
+                    update_foreign_key_references: false,
+                },
+            },
+            // An older writer could reuse the original name and insert children against it.
+            statement("CREATE TABLE parent (id INT PRIMARY KEY)"),
+            statement("INSERT INTO parent VALUES (1)"),
+            statement("INSERT INTO child VALUES (1)"),
+        ] {
+            database.execute(stmt).await.unwrap();
+        }
+
+        drop(database);
+        let mut reopened = Session::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(
+                reopened
+                    .execute(statement("SELECT * FROM child"))
+                    .await
+                    .unwrap()
+            ),
+            [vec![Value::Int64(1)]]
+        );
     }
 
     #[tokio::test]

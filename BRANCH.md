@@ -108,3 +108,8 @@ The WAL marker is optional for reads and absent from legacy records. Older binar
 - [x] **P2** Allocate the first available PostgreSQL-style implicit primary key name in the shared namespace and persist it in the CREATE TABLE record.
 
 The new rename WAL field defaults to historical behavior when replaying an older record. Readers need the updated binary to replay records containing the new field.
+
+## Review round 6 (ChatGPT)
+
+- [x] **P1** Update foreign key references atomically on table rename. A WAL regression renames both the parent and the child, rekeys the composite parent, reopens the database, and rekeys it again.
+- [x] Preserve historical replay for rename records written before the foreign key update was recorded.
