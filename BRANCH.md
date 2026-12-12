@@ -137,3 +137,8 @@ Scope decision: no planner or streaming executor on this branch; residual limits
 ## Review round 6 (ChatGPT) (`.h2a/REVIEW-sql26-chatgpt-r6.md`)
 - [x] P1 successful dummy evaluation lost JSONB typing: `describe_shape` now overrides the evaluated OID with JSONB for any jsonb-typed expression (`expr_is_jsonb_typed`, e.g. `$1::jsonb`) before parameter OIDs apply, so a NULL dummy no longer demotes it to text. Test: `explicit_jsonb_cast_on_a_text_parameter_is_described_and_sent_as_jsonb` (alias, OID 3802, binary version byte).
 - [ ] P2 commit size and PostgreSQL differential testing: out of scope (unchanged; source-gap).
+
+## Merge review (ChatGPT)
+
+- [x] Validate each insert in a batch and describe its `RETURNING` columns without executing it. Test `merge_review_describe_reports_batch_insert_returning_columns` reproduces the `NoData` response and checks the metadata against the rows returned by Execute.
+- [x] Count canonical and optional display strings in buffered `JsonKey` values. Test `merge_review_buffered_rows_count_json_key_strings` reproduces the undercount with both value forms.
