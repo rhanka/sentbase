@@ -1021,7 +1021,10 @@ mod tests {
         let extra = bounded(&text_options(), "1\ta\n2\tb\tc\n").expect_err("extra field");
         let text = extra.to_string();
         assert!(text.contains("22P04"), "{text}");
-        assert!(text.contains("extra data after last expected column"), "{text}");
+        assert!(
+            text.contains("extra data after last expected column"),
+            "{text}"
+        );
         assert!(text.contains("CONTEXT:  COPY t, line 2"), "{text}");
 
         let missing = bounded(&csv_options(), "1,a\n2\n").expect_err("missing field");
@@ -1034,7 +1037,9 @@ mod tests {
         let mut options = csv_options();
         options.header = true;
         assert_eq!(
-            bounded(&options, "only-one\n1,a\n").expect("header skipped").len(),
+            bounded(&options, "only-one\n1,a\n")
+                .expect("header skipped")
+                .len(),
             1
         );
     }

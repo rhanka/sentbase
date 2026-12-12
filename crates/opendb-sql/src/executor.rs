@@ -2825,9 +2825,7 @@ fn check_copy_unique(
                 .map(|column| existing.get(column).unwrap_or(&Value::Null))
                 .eq(candidate.iter().copied())
         };
-        if table_state.rows.values().any(|existing| conflicts(existing))
-            || seen_rows.iter().any(|existing| conflicts(existing))
-        {
+        if table_state.rows.values().any(&conflicts) || seen_rows.iter().any(&conflicts) {
             let (names, values) = constraint_key_text(columns, &candidate);
             return Err(copy_error(
                 "23505",
@@ -2875,17 +2873,17 @@ fn check_copy_foreign_keys(
             continue;
         }
         let matches_parent = |parent: &std::collections::BTreeMap<String, Value>| {
-            references_columns.iter().enumerate().all(|(index, column)| {
-                parent.get(column).unwrap_or(&Value::Null) == child[index]
-            })
+            references_columns
+                .iter()
+                .enumerate()
+                .all(|(index, column)| parent.get(column).unwrap_or(&Value::Null) == child[index])
         };
         let exists = if references_table == table {
-            table_state.rows.values().any(|parent| matches_parent(parent))
-                || seen_rows.iter().any(|parent| matches_parent(parent))
+            table_state.rows.values().any(&matches_parent) || seen_rows.iter().any(&matches_parent)
         } else {
             projection
                 .table(references_table)
-                .is_some_and(|parent| parent.rows.values().any(|row| matches_parent(row)))
+                .is_some_and(|parent| parent.rows.values().any(&matches_parent))
         };
         if !exists {
             let (names, values) = constraint_key_text(columns, &child);
@@ -5326,7 +5324,10 @@ mod tests {
             copy_into(&mut engine, "COPY accounts FROM STDIN", "1\ta\tb\n").expect_err("extra");
         let text = extra.to_string();
         assert!(text.contains("22P04"), "{text}");
-        assert!(text.contains("extra data after last expected column"), "{text}");
+        assert!(
+            text.contains("extra data after last expected column"),
+            "{text}"
+        );
         assert!(text.contains("CONTEXT:  COPY accounts, line 1"), "{text}");
 
         let missing =
@@ -5574,9 +5575,7 @@ mod tests {
             .execute(parse("DROP TABLE accounts").expect("parse"))
             .expect("drop");
         engine
-            .execute(
-                parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"),
-            )
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
             .expect("recreate identical");
 
         let error = engine
@@ -5643,12 +5642,8 @@ mod tests {
             )
             .expect("create");
 
-        let error = copy_into(
-            &mut engine,
-            "COPY people FROM STDIN",
-            "1\tAda\n2\t\\N\n",
-        )
-        .expect_err("null into a NOT NULL column");
+        let error = copy_into(&mut engine, "COPY people FROM STDIN", "1\tAda\n2\t\\N\n")
+            .expect_err("null into a NOT NULL column");
         let text = error.to_string();
         assert!(text.contains("23502"), "{text}");
         assert!(
@@ -5683,15 +5678,24 @@ mod tests {
             .expect("add unique");
         copy_into(&mut engine, "COPY accounts FROM STDIN", "1\tAda\n").expect("seed");
 
-        let stored = copy_into(&mut engine, "COPY accounts FROM STDIN", "2\tGrace\n3\tAda\n")
-            .expect_err("name already stored");
+        let stored = copy_into(
+            &mut engine,
+            "COPY accounts FROM STDIN",
+            "2\tGrace\n3\tAda\n",
+        )
+        .expect_err("name already stored");
         let text = stored.to_string();
         assert!(text.contains("23505"), "{text}");
         assert!(
-            text.contains("duplicate key value violates unique constraint \"accounts_name_unique\""),
+            text.contains(
+                "duplicate key value violates unique constraint \"accounts_name_unique\""
+            ),
             "{text}"
         );
-        assert!(text.contains("DETAIL:  Key (name)=(Ada) already exists."), "{text}");
+        assert!(
+            text.contains("DETAIL:  Key (name)=(Ada) already exists."),
+            "{text}"
+        );
         assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
 
         let repeated = copy_into(&mut engine, "COPY accounts FROM STDIN", "4\tX\n5\tX\n")
@@ -5716,9 +5720,7 @@ mod tests {
             .execute(parse("CREATE TABLE orgs (id INT PRIMARY KEY, name TEXT)").expect("parse"))
             .expect("create orgs");
         engine
-            .execute(
-                parse("CREATE TABLE orders (id INT PRIMARY KEY, org_id INT)").expect("parse"),
-            )
+            .execute(parse("CREATE TABLE orders (id INT PRIMARY KEY, org_id INT)").expect("parse"))
             .expect("create orders");
         engine
             .execute(
