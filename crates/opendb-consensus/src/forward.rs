@@ -18,23 +18,21 @@
 
 use crate::not_leader_retry::clamp_remote_budgets;
 use opendb_common::{OpenDbError, OpenDbResult};
-use opendb_storage::commit_stream::Value;
 use std::{
-    collections::HashSet,
-    future::Future,
-    net::SocketAddr,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
+    collections::HashSet, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
+    time::Instant,
 };
 
 pub const FORWARD_FRAME_VERSION: u8 = 1;
 const FRAME_HEADER_LEN: usize = 13;
+const MAX_PENDING_HANDSHAKES: usize = 32;
+const MAX_HELLO_LEN: usize = 128;
+const MAX_DECODERS: usize = 4;
 /// Complete forward request cap (design §3.5/§3.7).
 pub const MAX_FORWARD_REQUEST_LEN: usize = 4 * 1024 * 1024;
 /// Complete forward response cap (design §3.5).
@@ -49,62 +47,7 @@ pub const MAX_FORWARD_SLOTS: usize = 16;
 /// Maximum statements in one forwarded unit (design §3.5).
 pub const MAX_FORWARD_STATEMENTS: usize = 128;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum UnitMode {
-    DryRun,
-    Commit,
-}
-
-/// One atomic SQL unit forwarded to the leader (design §3.6). The clock
-/// is captured by the origin at BEGIN or autocommit receipt and drives
-/// execution and replay identically.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct WriteUnit {
-    pub clock_micros: i64,
-    pub statements: Vec<String>,
-    pub mode: UnitMode,
-}
-
-/// One statement result inside a forwarded unit, mirroring the SQL
-/// layer's `QueryResult` without depending on it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ForwardResult {
-    Command {
-        tag: String,
-    },
-    Rows {
-        columns: Vec<String>,
-        rows: Vec<Vec<Value>>,
-        command_tag: Option<String>,
-    },
-}
-
-/// The leader's definite (or explicitly unknown) answer for one unit
-/// (design §3.2/§3.7 outcome table).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ForwardOutcome {
-    /// Committed, durable and published on the leader; carries the
-    /// stamped tx-id range and every statement result.
-    Committed {
-        first_tx_id: Option<u64>,
-        last_tx_id: Option<u64>,
-        record_count: u64,
-        results: Vec<ForwardResult>,
-    },
-    /// Fenced result without a log entry (Rule N path).
-    Completed { results: Vec<ForwardResult> },
-    /// Definite outcome: the unit was not applied. `statement_index`
-    /// names the failing statement in a replayed prefix when known.
-    Rejected {
-        sqlstate: String,
-        message: String,
-        hint: Option<String>,
-        statement_index: Option<usize>,
-    },
-    /// Possible enqueue with no definitive result: maps to 08007 and
-    /// suppresses automatic retry (design §3.2).
-    Unknown { message: String },
-}
+pub use crate::write_unit::{ForwardOutcome, ForwardResult, UnitMode, WriteUnit};
 
 /// Handler input after authentication, origin verification and budget
 /// clamping at the leader.
@@ -114,10 +57,9 @@ pub struct ForwardEnvelope {
     pub clock_micros: i64,
     pub mode: UnitMode,
     pub statements: Vec<String>,
-    /// Clamped submission budget `S'` in milliseconds.
-    pub submission_ms: u64,
-    /// Clamped client-outcome budget `D'` in milliseconds.
-    pub deadline_ms: u64,
+    pub expect: Option<Vec<ForwardResult>>,
+    pub submission_deadline: Instant,
+    pub outcome_deadline: Instant,
 }
 
 pub type ForwardHandlerFuture = Pin<Box<dyn Future<Output = ForwardOutcome> + Send>>;
@@ -191,41 +133,64 @@ async fn read_frame(
     cap: usize,
     timeout: Duration,
 ) -> OpenDbResult<(FrameHeader, Vec<u8>)> {
-    let read = async {
-        let mut header = [0_u8; FRAME_HEADER_LEN];
-        stream
-            .read_exact(&mut header)
-            .await
-            .map_err(|err| OpenDbError::Storage(format!("read forward frame header: {err}")))?;
-        if header[0] != FORWARD_FRAME_VERSION {
-            return Err(OpenDbError::InvalidInput(format!(
-                "unsupported forward frame version {}",
-                header[0]
-            )));
-        }
-        let body_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-        // Length and budgets are checked before allocating the body.
-        if body_len > cap {
-            return Err(OpenDbError::InvalidInput(format!(
-                "forward frame body length {body_len} exceeds cap {cap}"
-            )));
-        }
-        let mut body = vec![0_u8; body_len];
-        stream
-            .read_exact(&mut body)
-            .await
-            .map_err(|err| OpenDbError::Storage(format!("read forward frame body: {err}")))?;
-        Ok((
-            FrameHeader {
-                submission_ms: u32::from_be_bytes([header[5], header[6], header[7], header[8]]),
-                deadline_ms: u32::from_be_bytes([header[9], header[10], header[11], header[12]]),
-            },
-            body,
-        ))
-    };
-    tokio::time::timeout(timeout, read)
+    read_frame_until(stream, cap, Instant::now() + timeout, |_| Ok(None)).await
+}
+
+async fn read_frame_until(
+    stream: &mut TcpStream,
+    cap: usize,
+    stage_deadline: Instant,
+    submission: impl FnOnce(&FrameHeader) -> OpenDbResult<Option<Instant>>,
+) -> OpenDbResult<(FrameHeader, Vec<u8>)> {
+    let timeout_error = || OpenDbError::Busy("forward frame deadline expired".to_owned());
+    let mut bytes = [0_u8; FRAME_HEADER_LEN];
+    tokio::time::timeout_at(stage_deadline, stream.read_exact(&mut bytes))
         .await
-        .map_err(|_| OpenDbError::Storage("read forward frame timed out".to_owned()))?
+        .map_err(|_| timeout_error())?
+        .map_err(|err| OpenDbError::Storage(format!("read forward frame header: {err}")))?;
+    if bytes[0] != FORWARD_FRAME_VERSION {
+        return Err(OpenDbError::InvalidInput(
+            "unsupported forward frame version".to_owned(),
+        ));
+    }
+    let body_len = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if body_len > cap {
+        return Err(OpenDbError::InvalidInput(format!(
+            "forward frame body length {body_len} exceeds cap {cap}"
+        )));
+    }
+    let header = FrameHeader {
+        submission_ms: u32::from_be_bytes(bytes[5..9].try_into().unwrap()),
+        deadline_ms: u32::from_be_bytes(bytes[9..13].try_into().unwrap()),
+    };
+    let deadline = submission(&header)?.map_or(stage_deadline, |remote| stage_deadline.min(remote));
+    if Instant::now() >= deadline {
+        return Err(timeout_error());
+    }
+    let mut body = vec![0; body_len];
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut body))
+        .await
+        .map_err(|_| timeout_error())?
+        .map_err(|err| OpenDbError::Storage(format!("read forward frame body: {err}")))?;
+    Ok((header, body))
+}
+
+fn remote_deadlines(
+    header: &FrameHeader,
+    hello: Instant,
+    max: Duration,
+) -> OpenDbResult<(Instant, Instant)> {
+    if header.submission_ms == 0 || header.submission_ms > header.deadline_ms {
+        return Err(OpenDbError::InvalidInput(
+            "invalid forward frame budgets".to_owned(),
+        ));
+    }
+    let (submission, outcome) = clamp_remote_budgets(
+        Duration::from_millis(u64::from(header.submission_ms)),
+        Duration::from_millis(u64::from(header.deadline_ms)),
+        max,
+    );
+    Ok((hello + submission, hello + outcome))
 }
 
 /// Fixture-authenticated forward ingress (design §3.7/§3.10). Own socket
@@ -237,6 +202,8 @@ pub struct ForwardServer {
     handler: ForwardHandler,
     max_write_deadline: Duration,
     slots: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
 }
 
 impl ForwardServer {
@@ -252,6 +219,8 @@ impl ForwardServer {
             handler,
             max_write_deadline,
             slots: Arc::new(Semaphore::new(MAX_FORWARD_SLOTS)),
+            handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            decoders: Arc::new(Semaphore::new(MAX_DECODERS)),
         }
     }
 
@@ -268,115 +237,122 @@ impl ForwardServer {
                 .accept()
                 .await
                 .map_err(|err| OpenDbError::Storage(format!("accept forward connection: {err}")))?;
+            let Ok(handshake) = Arc::clone(&self.handshakes).try_acquire_owned() else {
+                continue;
+            };
             let server = Arc::clone(&self);
             tokio::spawn(async move {
-                let _ = server.handle_connection(stream).await;
+                let _ = server.handle_connection(stream, handshake).await;
             });
         }
     }
 
-    async fn handle_connection(&self, mut stream: TcpStream) -> OpenDbResult<()> {
-        // One slot per connection, claimed before Hello (design §3.10).
+    async fn handle_connection(
+        &self,
+        mut stream: TcpStream,
+        handshake: tokio::sync::OwnedSemaphorePermit,
+    ) -> OpenDbResult<()> {
+        let _ = stream.set_nodelay(true);
+        let (_, hello_body) = read_frame(&mut stream, MAX_HELLO_LEN, HANDSHAKE_TIMEOUT).await?;
+        let hello_node_id = match serde_json::from_slice::<ClientMessage>(&hello_body) {
+            Ok(ClientMessage::Hello { node_id }) if self.members.contains(&node_id) => node_id,
+            _ => return Ok(()),
+        };
         let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
             return Ok(());
         };
-        let _ = stream.set_nodelay(true);
-
-        // Authenticate the transport first: Hello must name a current
-        // member; anything else closes without a slot beyond this point.
-        let (_, hello_body) =
-            read_frame(&mut stream, MAX_FORWARD_REQUEST_LEN, HANDSHAKE_TIMEOUT).await?;
-        let hello_node_id = match serde_json::from_slice::<ClientMessage>(&hello_body) {
-            Ok(ClientMessage::Hello { node_id }) => node_id,
-            _ => return Ok(()),
-        };
-        if !self.members.contains(&hello_node_id) {
-            return Ok(());
-        }
-        // `t_h` anchor: the leader records receipt immediately before
-        // sending HelloAck; budgets are clamped against it at dispatch.
-        let hello_received_at = Instant::now();
+        drop(handshake);
         let ack = serde_json::to_vec(&ServerMessage::HelloAck {
             node_id: self.node_id,
         })
         .map_err(|err| OpenDbError::Storage(format!("encode forward hello ack: {err}")))?;
-        write_frame(&mut stream, 0, 0, &ack, MAX_FORWARD_RESPONSE_LEN).await?;
-
-        loop {
-            let (header, body) =
-                read_frame(&mut stream, MAX_FORWARD_REQUEST_LEN, FRAME_READ_TIMEOUT).await?;
-            let sent = ClientMessage::deserialize_unit(&body);
-            let Some((request_id, origin_node_id, unit)) = sent else {
-                return Ok(());
-            };
-            if origin_node_id != hello_node_id {
-                // Origin binding failure: definite reject, then close.
-                let outcome = ServerMessage::Outcome {
-                    request_id,
-                    outcome: ForwardOutcome::Rejected {
-                        sqlstate: "57P03".to_owned(),
-                        message: "forward origin does not match authenticated peer".to_owned(),
-                        hint: None,
-                        statement_index: None,
-                    },
-                };
-                let _ = write_json(&mut stream, &outcome).await;
-                return Ok(());
-            }
-            if unit.statements.len() > MAX_FORWARD_STATEMENTS {
-                let outcome = ServerMessage::Outcome {
-                    request_id,
-                    outcome: ForwardOutcome::Rejected {
-                        sqlstate: "54000".to_owned(),
-                        message: format!(
-                            "forward unit has {} statements, cap is {MAX_FORWARD_STATEMENTS}",
-                            unit.statements.len()
-                        ),
-                        hint: None,
-                        statement_index: None,
-                    },
-                };
-                write_json(&mut stream, &outcome).await?;
-                continue;
-            }
-            // Anchor both budgets at t_h and clamp to the local maximum
-            // with S' <= D' (design §3.8): transit time already spent
-            // since Hello receipt counts against the origin budgets.
-            let elapsed = hello_received_at.elapsed();
-            let (submission, deadline) = clamp_remote_budgets(
-                Duration::from_millis(u64::from(header.submission_ms)).saturating_sub(elapsed),
-                Duration::from_millis(u64::from(header.deadline_ms)).saturating_sub(elapsed),
-                self.max_write_deadline,
-            );
-            let envelope = ForwardEnvelope {
+        // The shared fixture clock has a unit rate ratio.
+        let hello = Instant::now();
+        tokio::time::timeout_at(
+            hello + HANDSHAKE_TIMEOUT,
+            write_frame(&mut stream, 0, 0, &ack, MAX_HELLO_LEN),
+        )
+        .await
+        .map_err(|_| OpenDbError::Busy("forward Hello deadline expired".to_owned()))??;
+        let (header, body) = read_frame_until(
+            &mut stream,
+            MAX_FORWARD_REQUEST_LEN,
+            hello + FRAME_READ_TIMEOUT,
+            |header| {
+                remote_deadlines(header, hello, self.max_write_deadline)
+                    .map(|(submission, _)| Some(submission))
+            },
+        )
+        .await?;
+        let (submission_deadline, outcome_deadline) =
+            remote_deadlines(&header, hello, self.max_write_deadline)?;
+        let decoder = tokio::time::timeout_at(
+            submission_deadline,
+            Arc::clone(&self.decoders).acquire_owned(),
+        )
+        .await
+        .map_err(|_| OpenDbError::Busy("forward decoder deadline expired".to_owned()))?
+        .map_err(|_| OpenDbError::Busy("forward decoder stopped".to_owned()))?;
+        let decode = tokio::task::spawn_blocking(move || {
+            let _decoder = decoder;
+            ClientMessage::deserialize_unit(&body)
+        });
+        let decoded = tokio::time::timeout_at(submission_deadline, decode)
+            .await
+            .map_err(|_| OpenDbError::Busy("forward decode deadline expired".to_owned()))?
+            .map_err(|error| OpenDbError::Storage(format!("forward decode worker: {error}")))?;
+        let Some((request_id, origin_node_id, unit)) = decoded else {
+            return Ok(());
+        };
+        let outcome = if origin_node_id != hello_node_id {
+            rejected("57P03", "forward origin does not match authenticated peer")
+        } else if unit.statements.len() > MAX_FORWARD_STATEMENTS {
+            rejected("54000", "forward unit exceeds the statement limit")
+        } else if Instant::now() >= submission_deadline {
+            rejected("57P03", "forward submission deadline expired")
+        } else {
+            (self.handler)(ForwardEnvelope {
                 origin_node_id,
                 clock_micros: unit.clock_micros,
                 mode: unit.mode,
                 statements: unit.statements,
-                submission_ms: submission.as_millis() as u64,
-                deadline_ms: deadline.as_millis() as u64,
-            };
-            let outcome = match tokio::time::timeout(deadline, (self.handler)(envelope)).await {
-                Ok(outcome) => outcome,
-                Err(_) => ForwardOutcome::Unknown {
-                    message: "forward execution exceeded the clamped deadline; outcome unknown"
-                        .to_owned(),
-                },
-            };
-            let message = ServerMessage::Outcome {
+                expect: unit.expect,
+                submission_deadline,
+                outcome_deadline,
+            })
+            .await
+        };
+        write_json(
+            &mut stream,
+            &ServerMessage::Outcome {
                 request_id,
                 outcome,
-            };
-            write_json(&mut stream, &message).await?;
-        }
+            },
+            outcome_deadline,
+        )
+        .await
     }
 }
 
-async fn write_json(stream: &mut TcpStream, message: &ServerMessage) -> OpenDbResult<()> {
+fn rejected(sqlstate: &str, message: &str) -> ForwardOutcome {
+    ForwardOutcome::Rejected {
+        sqlstate: sqlstate.to_owned(),
+        message: message.to_owned(),
+        hint: None,
+        statement_index: None,
+    }
+}
+
+async fn write_json(
+    stream: &mut TcpStream,
+    message: &ServerMessage,
+    deadline: Instant,
+) -> OpenDbResult<()> {
+    opendb_storage::wal::bounded_json_len(message, MAX_FORWARD_RESPONSE_LEN)?;
     let payload = serde_json::to_vec(message)
         .map_err(|err| OpenDbError::Storage(format!("encode forward message: {err}")))?;
-    tokio::time::timeout(
-        RESPONSE_WRITE_TIMEOUT,
+    tokio::time::timeout_at(
+        deadline.min(Instant::now() + RESPONSE_WRITE_TIMEOUT),
         write_frame(stream, 0, 0, &payload, MAX_FORWARD_RESPONSE_LEN),
     )
     .await
@@ -420,7 +396,29 @@ pub async fn forward_unit(
     deadline: Duration,
     request_id: u64,
 ) -> Result<ForwardOutcome, ForwardClientError> {
-    let mut stream = tokio::time::timeout(submission, TcpStream::connect(addr))
+    let now = Instant::now();
+    forward_unit_until(
+        addr,
+        self_node_id,
+        expected_leader_id,
+        unit,
+        now + submission,
+        now + deadline,
+        request_id,
+    )
+    .await
+}
+
+pub async fn forward_unit_until(
+    addr: &str,
+    self_node_id: u64,
+    expected_leader_id: u64,
+    unit: &WriteUnit,
+    submission: Instant,
+    deadline: Instant,
+    request_id: u64,
+) -> Result<ForwardOutcome, ForwardClientError> {
+    let mut stream = tokio::time::timeout_at(submission, TcpStream::connect(addr))
         .await
         .map_err(|_| ForwardClientError::NotSent("forward connect timed out".to_owned()))?
         .map_err(|err| ForwardClientError::NotSent(format!("forward connect failed: {err}")))?;
@@ -430,10 +428,7 @@ pub async fn forward_unit(
         node_id: self_node_id,
     })
     .map_err(|err| ForwardClientError::NotSent(format!("encode forward hello: {err}")))?;
-    // t_h precedes the leader's budget measurement, so the clamped
-    // leader cutoffs cannot extend the origin deadlines (§3.8).
-    let _hello_sent_at = Instant::now();
-    tokio::time::timeout(
+    tokio::time::timeout_at(
         submission,
         write_frame(&mut stream, 0, 0, &hello, MAX_FORWARD_REQUEST_LEN),
     )
@@ -441,9 +436,13 @@ pub async fn forward_unit(
     .map_err(|_| ForwardClientError::NotSent("forward hello timed out".to_owned()))?
     .map_err(|err| ForwardClientError::NotSent(format!("forward hello failed: {err}")))?;
 
-    let (_, ack_body) = tokio::time::timeout(
+    let (_, ack_body) = tokio::time::timeout_at(
         submission,
-        read_frame(&mut stream, MAX_FORWARD_RESPONSE_LEN, submission),
+        read_frame(
+            &mut stream,
+            MAX_FORWARD_RESPONSE_LEN,
+            submission.saturating_duration_since(Instant::now()),
+        ),
     )
     .await
     .map_err(|_| ForwardClientError::NotSent("forward hello ack timed out".to_owned()))?
@@ -462,15 +461,26 @@ pub async fn forward_unit(
         )));
     }
 
-    let message = serde_json::to_vec(&ClientMessage::Unit {
+    let request = ClientMessage::Unit {
         request_id,
         origin_node_id: self_node_id,
         unit: unit.clone(),
-    })
-    .map_err(|err| ForwardClientError::AfterSend(format!("encode forward unit: {err}")))?;
-    let submission_ms = u32::try_from(submission.as_millis()).unwrap_or(u32::MAX);
-    let deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
-    tokio::time::timeout(
+    };
+    opendb_storage::wal::bounded_json_len(&request, MAX_FORWARD_REQUEST_LEN)
+        .map_err(|error| ForwardClientError::NotSent(error.to_string()))?;
+    let message = serde_json::to_vec(&request)
+        .map_err(|err| ForwardClientError::NotSent(format!("encode forward unit: {err}")))?;
+    let now = Instant::now();
+    let submission_ms =
+        u32::try_from(submission.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
+    let deadline_ms =
+        u32::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
+    if submission_ms == 0 || message.len() > MAX_FORWARD_REQUEST_LEN {
+        return Err(ForwardClientError::NotSent(
+            "forward request exceeds its deadline or frame limit".to_owned(),
+        ));
+    }
+    tokio::time::timeout_at(
         submission,
         write_frame(
             &mut stream,
@@ -484,9 +494,13 @@ pub async fn forward_unit(
     .map_err(|_| ForwardClientError::AfterSend("forward unit write timed out".to_owned()))?
     .map_err(|err| ForwardClientError::AfterSend(format!("forward unit write failed: {err}")))?;
 
-    let (_, body) = tokio::time::timeout(
+    let (_, body) = tokio::time::timeout_at(
         deadline,
-        read_frame(&mut stream, MAX_FORWARD_RESPONSE_LEN, deadline),
+        read_frame(
+            &mut stream,
+            MAX_FORWARD_RESPONSE_LEN,
+            deadline.saturating_duration_since(Instant::now()),
+        ),
     )
     .await
     .map_err(|_| ForwardClientError::AfterSend("forward response timed out".to_owned()))?
@@ -514,7 +528,7 @@ mod tests {
         Arc::new(|envelope: ForwardEnvelope| {
             Box::pin(async move {
                 assert_eq!(envelope.origin_node_id, 7);
-                assert!(envelope.submission_ms <= envelope.deadline_ms);
+                assert!(envelope.submission_deadline <= envelope.outcome_deadline);
                 ForwardOutcome::Completed {
                     results: envelope
                         .statements
@@ -546,6 +560,7 @@ mod tests {
             clock_micros: 42,
             statements: vec!["INSERT INTO t VALUES (1)".to_owned()],
             mode: UnitMode::Commit,
+            expect: None,
         }
     }
 
