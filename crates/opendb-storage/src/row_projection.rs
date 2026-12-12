@@ -113,7 +113,7 @@ impl RowProjection {
                     })?;
                     if table_state.rows.contains_key(key) {
                         return Err(OpenDbError::InvalidInput(format!(
-                            "row already exists: {table}/{key}"
+                            "23505: row already exists: {table}/{key}"
                         )));
                     }
                     if values.len() != table_state.columns.len() {
@@ -304,7 +304,7 @@ impl RowProjection {
                 }
                 ReferentialAction::NoAction | ReferentialAction::Restrict => {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "DELETE on {table}/{key} violates FK {} on table {}",
+                        "23503: DELETE on {table}/{key} violates FK {} on table {}",
                         dependent.constraint_name, dependent.table
                     )));
                 }
@@ -469,7 +469,7 @@ impl RowProjection {
                     .collect();
                 if candidate == existing {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "UNIQUE constraint {} violated on table",
+                        "23505: UNIQUE constraint {} violated on table",
                         constraint.name
                     )));
                 }
@@ -517,7 +517,7 @@ impl RowProjection {
             });
             if !exists {
                 return Err(OpenDbError::InvalidInput(format!(
-                    "FK {} on table not satisfied: parent row missing in {references_table}",
+                    "23503: FK {} on table not satisfied: parent row missing in {references_table}",
                     constraint.name
                 )));
             }

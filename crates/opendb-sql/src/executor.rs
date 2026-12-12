@@ -162,13 +162,13 @@ impl SqlEngine {
                     .ok_or_else(|| OpenDbError::Sql("INSERT requires a primary key".to_owned()))?;
                 if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "value for primary key column {} on table {} does not match {:?}",
+                        "42804: value for primary key column {} on table {} does not match {:?}",
                         primary_key_column.name, table, primary_key_column.data_type
                     )));
                 }
                 if primary_key_value.is_null() {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "primary key column {} on table {table} must not be NULL",
+                        "23502: primary key column {} on table {table} must not be NULL",
                         primary_key_column.name
                     )));
                 }
@@ -243,9 +243,12 @@ impl SqlEngine {
                     result,
                     route: RouteIntent::Root,
                 }),
-            Statement::InsertSelect { .. } => Err(OpenDbError::Sql(
-                "INSERT ... SELECT execution is not yet implemented".to_owned(),
-            )),
+            Statement::InsertSelect {
+                table,
+                columns,
+                query,
+                returning,
+            } => self.prepare_insert_select(table, columns, *query, returning),
             Statement::AlterTable { table, op } => self.prepare_write(
                 vec![Mutation::AlterTable { table, op }],
                 "ALTER TABLE",
@@ -573,6 +576,125 @@ impl SqlEngine {
             RouteIntent::Scan {
                 table: table.clone(),
             },
+            returning_result,
+        )
+    }
+
+    /// ODB-SQL-23: `INSERT INTO <table> [(columns)] SELECT ...`. The
+    /// source query runs against the current projection first
+    /// (snapshot semantics, including self-inserts); its rows then bind
+    /// positionally to the target columns through the same
+    /// materialization as INSERT VALUES. All rows go into one commit
+    /// record, so any width, type, or constraint failure writes nothing.
+    fn prepare_insert_select(
+        &self,
+        table: String,
+        named_columns: Option<Vec<String>>,
+        query: Statement,
+        returning: Option<crate::ast::ReturningClause>,
+    ) -> OpenDbResult<PreparedQuery> {
+        let table_state = self
+            .projection
+            .table(&table)
+            .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+        let schema = table_state.columns.clone();
+        let primary_key_index = table_state.primary_key_index().ok_or_else(|| {
+            OpenDbError::InvalidInput(format!("table {table} has no primary key"))
+        })?;
+        let (source_columns, source_rows) = match self.prepare(query)? {
+            PreparedQuery::Read { result, .. } => match result {
+                QueryResult::Rows { columns, rows, .. } => (columns, rows),
+                QueryResult::Command { .. } => {
+                    return Err(OpenDbError::Sql(
+                        "42601: INSERT ... SELECT requires a SELECT query".to_owned(),
+                    ));
+                }
+            },
+            PreparedQuery::Write { .. } => {
+                return Err(OpenDbError::Sql(
+                    "42601: INSERT ... SELECT requires a SELECT query".to_owned(),
+                ));
+            }
+        };
+        // Column-count is an analysis-time check in PostgreSQL, so it
+        // applies even when the source yields zero rows.
+        let target_count = named_columns.as_ref().map_or(schema.len(), Vec::len);
+        if source_columns.len() > target_count {
+            return Err(OpenDbError::Sql(format!(
+                "42601: INSERT has more expressions than target columns ({} expressions for {} target columns)",
+                source_columns.len(),
+                target_count
+            )));
+        }
+        if source_columns.len() < target_count {
+            return Err(OpenDbError::Sql(format!(
+                "42601: INSERT has more target columns than expressions ({} target columns for {} expressions)",
+                target_count,
+                source_columns.len()
+            )));
+        }
+        if source_rows.len() > self.max_source_rows {
+            return Err(materialized_source_too_large_error(self.max_source_rows));
+        }
+        let now_microseconds = wall_clock_microseconds();
+        let mut mutations: Vec<Mutation> = Vec::with_capacity(source_rows.len());
+        let mut returning_maps: Vec<std::collections::BTreeMap<String, Value>> =
+            Vec::with_capacity(source_rows.len());
+        for source_row in source_rows {
+            let column_values = materialize_insert_values(
+                &table,
+                &schema,
+                &named_columns,
+                source_row,
+                now_microseconds,
+            )?;
+            let primary_key_column = &schema[primary_key_index];
+            let primary_key_value = &column_values[primary_key_index].value;
+            if primary_key_value.is_null() {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "23502: primary key column {} on table {table} must not be NULL",
+                    primary_key_column.name
+                )));
+            }
+            if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "42804: value for primary key column {} on table {} does not match {:?}",
+                    primary_key_column.name, table, primary_key_column.data_type
+                )));
+            }
+            let row_key = value_to_key(primary_key_value);
+            let mut row_map: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            for column_value in &column_values {
+                row_map.insert(column_value.column.clone(), column_value.value.clone());
+            }
+            returning_maps.push(row_map);
+            mutations.push(Mutation::InsertRow {
+                table: table.clone(),
+                key: row_key,
+                values: column_values,
+            });
+        }
+        let row_count = mutations.len();
+        let returning_result = match &returning {
+            Some(spec) => Some(project_returning_rows(&schema, &returning_maps, spec)?),
+            None => None,
+        };
+        // Zero rows: storage rejects empty mutation lists, so mirror the
+        // DELETE/UPDATE ... WHERE short-circuit with a read result.
+        if row_count == 0 {
+            let result = returning_result.unwrap_or_else(|| QueryResult::Command {
+                tag: format!("INSERT 0 {row_count}"),
+            });
+            return Ok(PreparedQuery::Read {
+                result,
+                route: RouteIntent::Scan { table },
+            });
+        }
+        self.prepare_write_with_returning(
+            mutations,
+            &format!("INSERT 0 {row_count}"),
+            RouteIntent::Scan { table },
             returning_result,
         )
     }
@@ -2625,7 +2747,7 @@ fn materialize_insert_values(
         None => {
             if values.len() != schema.len() {
                 return Err(OpenDbError::Sql(format!(
-                    "expected {} values, got {}",
+                    "42601: expected {} values, got {}",
                     schema.len(),
                     values.len()
                 )));
@@ -2635,13 +2757,13 @@ fn materialize_insert_values(
                 let value = coerce_value(value, &column.data_type);
                 if value.is_null() && !column.nullable {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "column {} on table {table} is NOT NULL",
+                        "23502: column {} on table {table} is NOT NULL",
                         column.name
                     )));
                 }
                 if !value.is_null() && !value_matches_type(&value, &column.data_type) {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "value for column {} on table {table} does not match {:?}",
+                        "42804: value for column {} on table {table} does not match {:?}",
                         column.name, column.data_type
                     )));
                 }
@@ -2655,7 +2777,7 @@ fn materialize_insert_values(
         Some(names) => {
             if names.len() != values.len() {
                 return Err(OpenDbError::Sql(format!(
-                    "INSERT column list ({} columns) does not match values ({} values)",
+                    "42601: INSERT column list ({} columns) does not match values ({} values)",
                     names.len(),
                     values.len()
                 )));
@@ -2684,7 +2806,7 @@ fn materialize_insert_values(
                         if value.is_null() {
                             if !column.nullable {
                                 return Err(OpenDbError::InvalidInput(format!(
-                                    "column {} on table {table} is NOT NULL",
+                                    "23502: column {} on table {table} is NOT NULL",
                                     column.name
                                 )));
                             }
@@ -2692,7 +2814,7 @@ fn materialize_insert_values(
                         } else {
                             if !value_matches_type(&value, &column.data_type) {
                                 return Err(OpenDbError::InvalidInput(format!(
-                                    "value for column {} on table {table} does not match {:?}",
+                                    "42804: value for column {} on table {table} does not match {:?}",
                                     column.name, column.data_type
                                 )));
                             }
@@ -2826,14 +2948,14 @@ fn default_value_for_column(
         Some(DefaultExpr::Const(value)) => {
             if value.is_null() && !column.nullable {
                 return Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL but DEFAULT NULL",
+                    "23502: column {} on table {table} is NOT NULL but DEFAULT NULL",
                     column.name
                 )));
             }
             let coerced = coerce_value(value.clone(), &column.data_type);
             if !coerced.is_null() && !value_matches_type(&coerced, &column.data_type) {
                 return Err(OpenDbError::InvalidInput(format!(
-                    "DEFAULT for column {} on table {table} does not match {:?}",
+                    "42804: DEFAULT for column {} on table {table} does not match {:?}",
                     column.name, column.data_type
                 )));
             }
@@ -2862,7 +2984,7 @@ fn default_value_for_column(
                 Ok(Value::Null)
             } else {
                 Err(OpenDbError::InvalidInput(format!(
-                    "column {} on table {table} is NOT NULL and has no DEFAULT; INSERT must provide a value",
+                    "23502: column {} on table {table} is NOT NULL and has no DEFAULT; INSERT must provide a value",
                     column.name
                 )))
             }
@@ -4993,5 +5115,362 @@ mod tests {
             panic!("expected Rows");
         };
         assert_eq!(rows.len(), 10);
+    }
+
+    #[test]
+    fn insert_select_from_table_with_where_order_limit() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create accounts");
+        for id in 1..=3 {
+            engine
+                .execute(
+                    parse(&format!("INSERT INTO staging VALUES ({id}, 'n{id}')")).expect("parse"),
+                )
+                .expect("seed staging");
+        }
+        let result = engine
+            .execute(
+                parse(
+                    "INSERT INTO accounts SELECT * FROM staging WHERE id > 1 ORDER BY id DESC LIMIT 1",
+                )
+                .expect("parse"),
+            )
+            .expect("insert select");
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "INSERT 0 1".to_owned()
+            }
+        );
+        let result = engine
+            .execute(parse("SELECT * FROM accounts").expect("parse"))
+            .expect("select accounts");
+        assert_eq!(
+            result,
+            QueryResult::Rows {
+                columns: vec!["id".to_owned(), "name".to_owned()],
+                column_types: vec![],
+                rows: vec![vec![Value::Int64(3), Value::Text("n3".to_owned())]],
+            }
+        );
+
+        // A no-FROM expression SELECT is a one-row source.
+        let result = engine
+            .execute(parse("INSERT INTO accounts SELECT 7, 'Solo'").expect("parse"))
+            .expect("insert select expr");
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "INSERT 0 1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn insert_select_from_generate_series() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE t (bid INT PRIMARY KEY, aid INT)").expect("parse"))
+            .expect("create");
+        let result = engine
+            .execute(
+                parse("INSERT INTO t (bid, aid) SELECT bid, 0 FROM generate_series(1, 3) AS bid")
+                    .expect("parse"),
+            )
+            .expect("insert select");
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "INSERT 0 3".to_owned()
+            }
+        );
+        let result = engine
+            .execute(parse("SELECT * FROM t ORDER BY bid").expect("parse"))
+            .expect("select");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1), Value::Int64(0)],
+                vec![Value::Int64(2), Value::Int64(0)],
+                vec![Value::Int64(3), Value::Int64(0)]
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_select_from_joined_query() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE orgs (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create orgs");
+        engine
+            .execute(parse("CREATE TABLE users (id INT PRIMARY KEY, org_id INT)").expect("parse"))
+            .expect("create users");
+        engine
+            .execute(
+                parse("CREATE TABLE summary (id INT PRIMARY KEY, org_name TEXT)").expect("parse"),
+            )
+            .expect("create summary");
+        engine
+            .execute(parse("INSERT INTO orgs VALUES (10, 'Acme')").expect("parse"))
+            .expect("seed org");
+        engine
+            .execute(parse("INSERT INTO users VALUES (1, 10)").expect("parse"))
+            .expect("seed user");
+        let result = engine
+            .execute(
+                parse(
+                    "INSERT INTO summary SELECT users.id, orgs.name FROM users INNER JOIN orgs ON users.org_id = orgs.id",
+                )
+                .expect("parse"),
+            )
+            .expect("insert select");
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "INSERT 0 1".to_owned()
+            }
+        );
+        let result = engine
+            .execute(parse("SELECT * FROM summary").expect("parse"))
+            .expect("select");
+        assert_eq!(
+            result,
+            QueryResult::Rows {
+                columns: vec!["id".to_owned(), "org_name".to_owned()],
+                column_types: vec![],
+                rows: vec![vec![Value::Int64(1), Value::Text("Acme".to_owned())]],
+            }
+        );
+    }
+
+    #[test]
+    fn insert_select_column_count_mismatch_is_42601_even_when_empty() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create accounts");
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT id FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::Sql(ref message)) if message.starts_with("42601:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn insert_select_type_mismatch_is_42804_and_atomic() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name INT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create accounts");
+        engine
+            .execute(parse("INSERT INTO staging VALUES (1, 42)").expect("parse"))
+            .expect("seed");
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT * FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.starts_with("42804:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn insert_select_not_null_violation_is_23502_and_atomic() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(
+                parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT NOT NULL)")
+                    .expect("parse"),
+            )
+            .expect("create accounts");
+        engine
+            .execute(parse("INSERT INTO staging VALUES (1, NULL)").expect("parse"))
+            .expect("seed");
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT * FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.starts_with("23502:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn insert_select_duplicate_pk_is_23505_and_atomic() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create accounts");
+        engine
+            .execute(parse("INSERT INTO accounts VALUES (2, 'existing')").expect("parse"))
+            .expect("seed target");
+        for (id, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            engine
+                .execute(
+                    parse(&format!("INSERT INTO staging VALUES ({id}, '{name}')")).expect("parse"),
+                )
+                .expect("seed staging");
+        }
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT * FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.starts_with("23505:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
+        let result = engine
+            .execute(parse("SELECT * FROM accounts").expect("parse"))
+            .expect("select");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int64(2), Value::Text("existing".to_owned())]]
+        );
+
+        // A self-insert duplicates every key and also writes nothing.
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT * FROM accounts").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.starts_with("23505:")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn insert_select_fk_violation_is_23503_and_atomic() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE orgs (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create orgs");
+        engine
+            .execute(parse("CREATE TABLE users (id INT PRIMARY KEY, org_id INT)").expect("parse"))
+            .expect("create users");
+        engine
+            .execute(
+                parse(
+                    "ALTER TABLE users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES orgs (id)",
+                )
+                .expect("parse"),
+            )
+            .expect("add fk");
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, org_id INT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("INSERT INTO staging VALUES (1, 99)").expect("parse"))
+            .expect("seed");
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO users SELECT * FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::InvalidInput(ref message)) if message.starts_with("23503:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn insert_select_returning_and_empty_source() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create");
+        let result = engine
+            .execute(
+                parse(
+                    "INSERT INTO t (id) SELECT * FROM generate_series(1, 2) AS g(n) RETURNING id",
+                )
+                .expect("parse"),
+            )
+            .expect("insert select");
+        assert_eq!(
+            result,
+            QueryResult::Rows {
+                columns: vec!["id".to_owned()],
+                column_types: vec![],
+                rows: vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+            }
+        );
+
+        let result = engine
+            .execute(
+                parse(
+                    "INSERT INTO t (id) SELECT * FROM generate_series(1, 2) AS g(n) WHERE n > 10",
+                )
+                .expect("parse"),
+            )
+            .expect("empty insert select");
+        assert_eq!(
+            result,
+            QueryResult::Command {
+                tag: "INSERT 0 0".to_owned()
+            }
+        );
+
+        let result = engine
+            .execute(
+                parse("INSERT INTO t (id) SELECT * FROM generate_series(1, 2) AS g(n) WHERE n > 10 RETURNING id")
+                    .expect("parse"),
+            )
+            .expect("empty returning");
+        assert!(
+            matches!(result, QueryResult::Rows { ref rows, .. } if rows.is_empty()),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn insert_select_source_bound_is_54000() {
+        let mut engine = SqlEngine::default().with_max_source_rows(2);
+        engine
+            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create staging");
+        engine
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .expect("create accounts");
+        for id in 1..=3 {
+            engine
+                .execute(
+                    parse(&format!("INSERT INTO staging VALUES ({id}, 'n{id}')")).expect("parse"),
+                )
+                .expect("seed staging");
+        }
+        let commits_before = engine.commits().len();
+        let result =
+            engine.execute(parse("INSERT INTO accounts SELECT * FROM staging").expect("parse"));
+        assert!(
+            matches!(result, Err(OpenDbError::Sql(ref message)) if message.starts_with("54000:")),
+            "got {result:?}"
+        );
+        assert_eq!(engine.commits().len(), commits_before);
     }
 }
