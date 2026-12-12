@@ -147,6 +147,14 @@ test-release-forward-gates: toolchain ## Check both forward flags against the re
 	    test ! -e "$$test_dir/data"; \
 	  done'
 
+.PHONY: test-release-fixture-rejection
+test-release-fixture-rejection: toolchain ## Verify release refuses the forwarding fixture without the shipping marker
+	$(TOOLCHAIN_RUN) bash -ec '\
+	  if message=$$(env -u OPENDB_SHIPPING_BUILD $(CARGO) check -p opendb-node --release --locked --features test-forward-auth 2>&1); then \
+	    printf "%s\n" "$$message"; exit 1; \
+	  fi; \
+	  printf "%s\n" "$$message"; printf "%s\n" "$$message" | grep -Fq "a release build cannot enable test-forward-auth"'
+
 .PHONY: build-test-forward
 build-test-forward: toolchain ## Build with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
 	$(TOOLCHAIN_RUN) $(CARGO) build --workspace --locked --features test-forward-auth
