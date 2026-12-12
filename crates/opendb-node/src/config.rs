@@ -1,7 +1,11 @@
 use clap::Parser;
 use opendb_common::{OpenDbError, OpenDbResult};
-use opendb_consensus::not_leader_retry::{NotLeaderRetryPolicy, DEFAULT_NOT_LEADER_RETRY_MS};
-use opendb_consensus::root_range::{OpenDbRaftNodeId, RootRangeAuthority, RootRangePeer};
+use opendb_consensus::not_leader_retry::{
+    DEFAULT_NOT_LEADER_RETRY_MS, NotLeaderRetryPolicy, parse_on_off,
+};
+use opendb_consensus::root_range::{
+    OpenDbRaftNodeId, RootRangeAuthority, RootRangeOptions, RootRangePeer,
+};
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
 const DEFAULT_ADVERTISE_ADDR: &str = "127.0.0.1:7000";
@@ -38,10 +42,32 @@ pub struct NodeConfig {
 
     /// How long a client write that reaches a node with no known leader
     /// waits (with exponential backoff) for a leader before failing with
-    /// `NotLeader` (SQLSTATE 57P03). Writes reaching a node that knows the
-    /// leader are forwarded once instead. Set to 0 to fail immediately.
+    /// `NotLeader` (SQLSTATE 57P03). The deadline also bounds a follower
+    /// that knows the leader while forwarding is off. Set to 0 to fail
+    /// immediately.
     #[arg(long, env = "OPENDB_NOT_LEADER_RETRY_MS", default_value_t = DEFAULT_NOT_LEADER_RETRY_MS)]
     pub not_leader_retry_ms: u64,
+
+    /// Forward client writes that reach a follower to the leader over
+    /// the peer RPC, instead of failing them with 57P03 after the retry
+    /// deadline. Off by default: the peer transport is not authenticated
+    /// yet (ODB-RAFT-11), so `on` requires
+    /// `OPENDB_PEER_NETWORK_AUTHENTICATED=on` and an authenticated peer
+    /// network. The node refuses to start with forwarding on and peer
+    /// authentication not configured.
+    #[arg(long, env = "OPENDB_FORWARD_WRITES", value_parser = parse_on_off_value, default_value_t = false, action = clap::ArgAction::Set)]
+    pub forward_writes: bool,
+
+    /// Operator attestation that the peer network authenticates nodes
+    /// (for example a private authenticated mesh). Required before
+    /// `OPENDB_FORWARD_WRITES=on` is accepted.
+    #[arg(long, env = "OPENDB_PEER_NETWORK_AUTHENTICATED", value_parser = parse_on_off_value, default_value_t = false, action = clap::ArgAction::Set)]
+    pub peer_network_authenticated: bool,
+}
+
+fn parse_on_off_value(value: &str) -> Result<bool, String> {
+    parse_on_off(Some(value))
+        .ok_or_else(|| format!("value {value:?} must be one of on/off, true/false, 1/0, yes/no"))
 }
 
 impl NodeConfig {
@@ -51,6 +77,34 @@ impl NodeConfig {
 
     pub fn not_leader_retry_policy(&self) -> NotLeaderRetryPolicy {
         NotLeaderRetryPolicy::from_deadline_ms(self.not_leader_retry_ms)
+    }
+
+    /// Submit options for the root range. Forwarding is enabled only
+    /// when both switches are on; `validate_forward_writes` rejects the
+    /// forward-only combination at startup with a clear error.
+    pub fn root_range_options(&self) -> RootRangeOptions {
+        RootRangeOptions::new(
+            self.not_leader_retry_policy(),
+            self.forward_writes && self.peer_network_authenticated,
+        )
+    }
+
+    /// Startup gate for forwarded client writes (review round 1, P0):
+    /// the peer transport accepts durable client mutations when
+    /// forwarding is on, and it is not authenticated yet (ODB-RAFT-11),
+    /// so an authenticated peer network must be configured first.
+    pub fn validate_forward_writes(&self) -> OpenDbResult<()> {
+        if self.forward_writes && !self.peer_network_authenticated {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_FORWARD_WRITES=on requires an authenticated peer network, but peer \
+                 authentication is not configured: set OPENDB_PEER_NETWORK_AUTHENTICATED=on \
+                 only when the peer network authenticates nodes, or unset \
+                 OPENDB_FORWARD_WRITES (forwarding stays off until peer authentication lands, \
+                 ODB-RAFT-11)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn root_range_peers(&self) -> Vec<RootRangePeer> {
@@ -487,12 +541,9 @@ mod tests {
             Duration::from_millis(2000)
         );
 
-        let config = NodeConfig::try_parse_from([
-            "opendb-node",
-            "--node-id=0",
-            "--not-leader-retry-ms=250",
-        ])
-        .unwrap();
+        let config =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--not-leader-retry-ms=250"])
+                .unwrap();
         assert_eq!(config.not_leader_retry_ms, 250);
         assert_eq!(
             config.not_leader_retry_policy().deadline(),
@@ -503,6 +554,56 @@ mod tests {
             let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
             assert_eq!(config.not_leader_retry_ms, 0);
         });
+    }
+
+    #[test]
+    fn forward_writes_defaults_off_and_requires_peer_authentication() {
+        let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+        assert!(!config.forward_writes);
+        assert!(!config.peer_network_authenticated);
+        assert!(!config.root_range_options().forward_writes_enabled);
+        config
+            .validate_forward_writes()
+            .expect("defaults are valid");
+
+        let config =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--forward-writes=on"])
+                .unwrap();
+        assert!(config.forward_writes);
+        let result = config.validate_forward_writes();
+        assert!(matches!(
+            result,
+            Err(OpenDbError::InvalidInput(message))
+                if message.contains("OPENDB_FORWARD_WRITES=on")
+                    && message.contains("OPENDB_PEER_NETWORK_AUTHENTICATED=on")
+        ));
+        assert!(
+            !config.root_range_options().forward_writes_enabled,
+            "forwarding must stay off while peer authentication is missing"
+        );
+
+        let config = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--forward-writes=on",
+            "--peer-network-authenticated=on",
+        ])
+        .unwrap();
+        config
+            .validate_forward_writes()
+            .expect("both switches on is valid");
+        assert!(config.root_range_options().forward_writes_enabled);
+
+        with_env_var("OPENDB_FORWARD_WRITES", "on", || {
+            let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+            assert!(config.forward_writes);
+            assert!(config.validate_forward_writes().is_err());
+        });
+
+        assert!(
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--forward-writes=enabled",])
+                .is_err()
+        );
     }
 
     #[test]

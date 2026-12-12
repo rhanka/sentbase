@@ -20,6 +20,9 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = NodeConfig::parse();
+    config
+        .validate_forward_writes()
+        .context("validate forwarded client writes config")?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
@@ -44,6 +47,8 @@ async fn main() -> anyhow::Result<()> {
         advertise_addr = %config.advertise_addr,
         bootstrap_node_id = config.bootstrap_node_id,
         not_leader_retry_ms = config.not_leader_retry_ms,
+        forward_writes = config.forward_writes,
+        peer_network_authenticated = config.peer_network_authenticated,
         "starting opendb node"
     );
     let admin_state = AdminState {
@@ -164,11 +169,11 @@ async fn open_root_range(
         config
             .validate_openraft_runtime()
             .context("validate root range openraft runtime config")?;
-        let (root_range, peer_server) = RootRange::new_raft_backed_with_retry(
+        let (root_range, peer_server) = RootRange::new_raft_backed_with_options(
             &config.data_dir,
             config.node_id,
             config.root_range_peers(),
-            config.not_leader_retry_policy(),
+            config.root_range_options(),
         )
         .await
         .context("open raft-backed root range")?;
@@ -180,12 +185,12 @@ async fn open_root_range(
     }
 
     Ok((
-        RootRange::new_with_authority_and_retry(
+        RootRange::new_with_authority_and_options(
             &config.data_dir,
             config
                 .root_range_authority()
                 .context("derive root range authority")?,
-            config.not_leader_retry_policy(),
+            config.root_range_options(),
         ),
         None,
     ))

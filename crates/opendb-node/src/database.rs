@@ -1,6 +1,8 @@
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 use opendb_consensus::commit_worker::CommitWorker;
-use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
+use opendb_consensus::root_range::{
+    LeaderStatus, RootRange, RootRangeCommand, RootRangePeerServer,
+};
 use opendb_sql::{
     ast::{QueryResult, Statement},
     executor::{PreparedQuery, RouteIntent, SqlEngine},
@@ -219,7 +221,9 @@ impl SharedDatabase {
             opendb_common::LogicalTimestamp(tx_id),
             mutations,
         );
-        self.root_range.submit(RootRangeCommand { record }).await?;
+        self.root_range
+            .submit(RootRangeCommand::single(record))
+            .await?;
         Ok(tx_id)
     }
 
@@ -386,7 +390,7 @@ impl Database {
                 && inner.iter().all(|s| matches!(s, Statement::Insert { .. }));
             if try_batch_fast_path {
                 // No upfront leadership gate for writes: the durable append
-                // below goes through consensus, which forwards the batch to
+                // below goes through consensus, which forwards the batch (when forwarding is enabled) to
                 // the leader once when known, or retries until the
                 // not-leader deadline when no leader is known (ODB-RAFT-08).
                 // Reads keep the gate in the read branch below.
@@ -398,6 +402,13 @@ impl Database {
                 for inner_statement in inner {
                     let prepared = match self.engine.prepare(inner_statement) {
                         Ok(prepared) => prepared,
+                        Err(error @ OpenDbError::NotFound(_)) => {
+                            self.restore_opener(checkpoint);
+                            if let Some(not_leader) = self.follower_not_leader_error().await {
+                                return Err(not_leader);
+                            }
+                            return Err(error);
+                        }
                         Err(error) => {
                             self.restore_opener(checkpoint);
                             return Err(error);
@@ -521,7 +532,23 @@ impl Database {
             self.ensure_leader_for_client_query().await?;
         }
 
-        match self.engine.prepare(statement)? {
+        // A `NotFound` from preparation on a known follower may only
+        // mean the table has not replicated here yet: it is not an
+        // authoritative answer. Return the `NotLeader` hint (57P03) so
+        // the client retries on the leader, whose preparation decides
+        // (review round 1, P1). Shape errors such as `InvalidInput`
+        // stay as they are on every node.
+        let prepared = match self.engine.prepare(statement) {
+            Ok(prepared) => prepared,
+            Err(error @ OpenDbError::NotFound(_)) => {
+                if let Some(not_leader) = self.follower_not_leader_error().await {
+                    return Err(not_leader);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        match prepared {
             PreparedQuery::Read { result, route } => {
                 let _target_range_id = self.resolve_route(&route)?;
                 Ok(result)
@@ -534,7 +561,7 @@ impl Database {
             } => {
                 // No upfront leadership gate for writes (see the DoBlock
                 // fast path): `apply_write` reaches consensus through the
-                // shared append, which forwards to the leader once or
+                // shared append, which forwards to the leader once when forwarding is enabled, or
                 // retries until the not-leader deadline. Buffered
                 // (in-transaction) writes only apply in memory here; the
                 // COMMIT append applies the same rules at flush time.
@@ -585,7 +612,7 @@ impl Database {
     ) -> OpenDbResult<RangeSplitProposalResult> {
         self.refresh_engine_from_wal().await?;
         // No upfront leadership gate: `submit_renumbered` reaches consensus,
-        // which forwards to the leader once or retries until the not-leader
+        // which forwards to the leader once when forwarding is enabled, or retries until the not-leader
         // deadline (ODB-RAFT-08).
 
         let source = self
@@ -871,6 +898,16 @@ impl Database {
     #[cfg(test)]
     fn refresh_replay_count_for_test(&self) -> usize {
         self.refresh_engine_from_wal_replay_count
+    }
+
+    /// The `NotLeader` error for this node when it is a known follower,
+    /// else `None`. Used to keep stale follower preparation results from
+    /// being reported as authoritative semantic errors.
+    async fn follower_not_leader_error(&self) -> Option<OpenDbError> {
+        match self.shared.root_range.leader_status().await {
+            status @ LeaderStatus::NotLeader { .. } => Some(status.not_leader_error()),
+            LeaderStatus::Leader | LeaderStatus::Unknown => None,
+        }
     }
 
     async fn ensure_leader_for_client_query(&self) -> OpenDbResult<()> {
@@ -1290,6 +1327,36 @@ mod tests {
         );
     }
 
+    /// Review round 1, P1: a table missing from the follower projection
+    /// is not an authoritative `NotFound`; the follower returns the
+    /// `NotLeader` hint so the client retries on the leader.
+    #[tokio::test]
+    async fn follower_insert_into_unknown_table_returns_not_leader_hint() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new_with_authority(
+            temp_dir.path(),
+            RootRangeAuthority::follower(0, Some("opendb-0.opendb-peer:7000".to_string())),
+        );
+        let mut database = Database::open_with_root_range(root_range)
+            .await
+            .expect("open database");
+
+        let result = database
+            .execute(parse("INSERT INTO missing_table VALUES (1)").expect("parse"))
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(OpenDbError::NotLeader {
+                    leader_id: Some(0),
+                    leader_addr: Some(ref addr),
+                }) if addr == "opendb-0.opendb-peer:7000"
+            ),
+            "expected NotLeader hint, got {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn invalid_write_is_rejected_before_follower_leader_check() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -1358,9 +1425,7 @@ mod tests {
                 },
             }],
         );
-        let split_command = RootRangeCommand {
-            record: split_record,
-        };
+        let split_command = RootRangeCommand::single(split_record);
         let local_root_range = RootRange::new(temp_dir.path());
         local_root_range
             .submit(split_command)
@@ -1593,22 +1658,25 @@ mod tests {
     /// the leader over the peer RPC, and the row reads back from the leader.
     #[tokio::test]
     async fn raft_backed_follower_database_write_forwards_and_leader_reads_back() {
-        use opendb_consensus::root_range::RootRangePeer;
+        use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
+        use opendb_consensus::root_range::{RootRangeOptions, RootRangePeer};
         use opendb_sql::ast::QueryResult;
         use opendb_storage::commit_stream::Value;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        fn reserve_loopback_addr() -> std::net::SocketAddr {
-            let listener =
-                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-            let addr = listener.local_addr().expect("read reserved loopback addr");
-            drop(listener);
-            addr
+        // Retained listeners: the address is never released between
+        // reservation and serve (review round 1, P2). Election and
+        // replication waits poll observable state with a generous bound.
+        fn bound_loopback_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+            let addr = listener.local_addr().expect("read bound loopback addr");
+            (listener, addr)
         }
+        const CLUSTER_WAIT: Duration = Duration::from_secs(60);
 
-        let addr_0 = reserve_loopback_addr();
-        let addr_1 = reserve_loopback_addr();
+        let (listener_0, addr_0) = bound_loopback_listener();
+        let (listener_1, addr_1) = bound_loopback_listener();
         let temp_dir_0 = tempfile::tempdir().expect("create node 0 temp dir");
         let temp_dir_1 = tempfile::tempdir().expect("create node 1 temp dir");
         let peers = vec![
@@ -1621,20 +1689,22 @@ mod tests {
                 addr: addr_1.to_string(),
             },
         ];
+        let options = RootRangeOptions::new(NotLeaderRetryPolicy::from_deadline_ms(2000), true);
         let (root_range_0, peer_server_0) =
-            RootRange::new_raft_backed(temp_dir_0.path(), 0, peers.clone())
+            RootRange::new_raft_backed_with_options(temp_dir_0.path(), 0, peers.clone(), options)
                 .await
                 .expect("create node 0 raft-backed root range");
-        let (root_range_1, peer_server_1) = RootRange::new_raft_backed(temp_dir_1.path(), 1, peers)
-            .await
-            .expect("create node 1 raft-backed root range");
+        let (root_range_1, peer_server_1) =
+            RootRange::new_raft_backed_with_options(temp_dir_1.path(), 1, peers, options)
+                .await
+                .expect("create node 1 raft-backed root range");
         let serve_0 = tokio::spawn({
             let peer_server = peer_server_0.clone();
-            async move { peer_server.serve(addr_0).await }
+            async move { peer_server.serve_with_listener(listener_0).await }
         });
         let serve_1 = tokio::spawn({
             let peer_server = peer_server_1.clone();
-            async move { peer_server.serve(addr_1).await }
+            async move { peer_server.serve_with_listener(listener_1).await }
         });
         peer_server_0
             .initialize_cluster()
@@ -1645,7 +1715,7 @@ mod tests {
             .await
             .expect("initialize node 1 root range raft");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + CLUSTER_WAIT;
         let leader_id = loop {
             if peer_server_0.is_leader(0).await {
                 break 0;
@@ -1691,6 +1761,22 @@ mod tests {
             )
         };
 
+        // `open` swallows a `NotLeader` bootstrap (the node binary
+        // retries it in a maintenance loop), so drive it here until the
+        // root descriptor is observable on the leader instead of
+        // assuming the open-time attempt landed.
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        loop {
+            match leader_shared.ensure_root_range_bootstrapped().await {
+                Ok(()) => break,
+                Err(OpenDbError::NotLeader { .. }) => {
+                    assert!(Instant::now() < deadline, "leader never bootstrapped");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("bootstrap leader: {error}"),
+            }
+        }
+
         let mut leader_db = Database::attach(leader_shared.clone())
             .await
             .expect("attach leader database");
@@ -1704,7 +1790,7 @@ mod tests {
 
         // Wait until the create has replicated to the follower WAL
         // (bootstrap + create), so the follower can prepare the insert.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + CLUSTER_WAIT;
         loop {
             let records = follower_range.replay().await.expect("replay follower");
             if records.len() >= 2 {
@@ -1721,7 +1807,9 @@ mod tests {
             .await
             .expect("attach follower database");
         follower_db
-            .execute(parse("INSERT INTO forwarded_accounts VALUES (7, 'Ada')").expect("parse insert"))
+            .execute(
+                parse("INSERT INTO forwarded_accounts VALUES (7, 'Ada')").expect("parse insert"),
+            )
             .await
             .expect("insert through follower forwards to leader");
 
@@ -1752,8 +1840,14 @@ mod tests {
         drop(leader_shared);
         serve_0.abort();
         serve_1.abort();
-        peer_server_0.shutdown().await.expect("shutdown node 0 raft");
-        peer_server_1.shutdown().await.expect("shutdown node 1 raft");
+        peer_server_0
+            .shutdown()
+            .await
+            .expect("shutdown node 0 raft");
+        peer_server_1
+            .shutdown()
+            .await
+            .expect("shutdown node 1 raft");
     }
 }
 
