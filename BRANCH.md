@@ -266,6 +266,40 @@ without a prompt in every mode, so "no grant" never prompted for them.
 
 Final shape: 63 allow entries, 10 ask entries, 63 deny entries, 35 tests (10 matcher, 25 policy).
 
+## Review round 5 (ChatGPT)
+
+Verdict CHANGES in `.h2a/REVIEW-gov10-chatgpt-r5.md`: no P0, two P1 and two P2. The conductor's convergence
+decision governs this last round: fix what a static settings file can fix, document the rest as residual
+limits, and add no new mechanism (no hook, no runtime working-directory check).
+
+- [x] **P1-1 — recursive secret reads.** Seven ask entries now prompt for the tree-walking content
+  searches that never name a secret file: `grep -r*`, `grep -R*` and `grep --recursive*` (first
+  position), `grep -*r *` and `grep -*R *` (last letter of a combined cluster, `-nr` / `-iR`), `rg *`
+  (also the bare command) and `rgrep *`. `grep` is in the built-in read-only set, so absence from the
+  allow list never prompted for it; the ask entries win over that set, and a dedicated test probes all
+  ten spellings. The Grep tool stays the silent path because it goes through the `Read` deny rules. A
+  cluster with the letter in the middle (`-irn`), options after the operands, absolute program paths
+  and other tree-walking readers match no entry and are documented as residual limits.
+- [x] **P1-2 — make grants and the working directory.** Documented, with the guard half that a static
+  test can check: the grants assume the session runs at the repository root, where the reviewed
+  Makefile lives, because a text pattern cannot bind the working directory or the selected makefile.
+  A new guard test finds exactly one Makefile in the source tree, at the root (`GNUmakefile`,
+  `makefile` and `Makefile`, skipping the ignored `tmp/`, `target/`, `node_modules/` and `dist/`
+  trees), so no nested source makefile exists for a subdirectory invocation of the same exact
+  `make <target>` text to pick up. Binding the directory at runtime would need a hook; none is added.
+- [x] **P2-1 — the `BRANCH.md` waiver accepted a directory.** The staging probe now classifies a path
+  as file, absent, directory or other, and the lifecycle waiver covers absence only: a directory (or
+  any other present non-file) at `BRANCH.md` fails the guard, while absence and a regular file pass.
+- [x] **P2-2 — one-level substitution analysis.** Deny and ask detection now expands substitutions
+  level by level, so a forbidden command two levels deep (`echo $(echo $(git clean -fdx))`) is found
+  and denied instead of hiding behind the outer command. Nesting deeper than one level is rejected as
+  runnable text in the replay regardless: `allowed` and `runsWithoutPrompt` return false for it even
+  when every inner command is benign, and probes for both shapes sit in `MUST_DENY` / `MUST_NOT_RUN`.
+- [x] Guard: `make vitest` runs the guard file at 38 tests (11 matcher, 27 policy) against 63 allow
+  entries, 17 ask entries and 63 deny entries, one test keeping the three documented counts in sync.
+
+Final shape: 63 allow entries, 17 ask entries, 63 deny entries, 38 tests (11 matcher, 27 policy).
+
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
@@ -292,6 +326,12 @@ Final shape: 63 allow entries, 10 ask entries, 63 deny entries, 35 tests (10 mat
   them; the guard now models that outcome order and the engine's own git subcommand list (binary
   2.1.346). `BRANCH.md` became a named optional lifecycle file so the merged tree passes the guard, and
   the substitution scanner honours quoting context. Same four files, no path exception.
+- 2026-12-12 builder (review round 5): took the two P1 and two P2 as the conductor's list under the
+  convergence decision. Recursive `grep`/`rg` searches prompt through seven new ask entries; the make
+  grants document the repository-root assumption and the guard asserts exactly one source Makefile at
+  the root; the `BRANCH.md` waiver covers absence only; substitution nesting deeper than one level is
+  rejected as runnable text while deny and ask detection expands every level. Same four files, no path
+  exception, no new mechanism.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -373,3 +413,15 @@ Final shape: 63 allow entries, 10 ask entries, 63 deny entries, 35 tests (10 mat
     `Bash(git log -p*)` from deny, removing the single-quote guard in the substitution scanner, and
     removing the lifecycle exemption each made the guard file fail; the tree was restored byte-identical
     after each (settings compared against a saved copy).
+- [x] **Lot 9 — Review round 5 (ChatGPT)**
+  - [x] Answer P1-1 and P1-2 and P2-1 and P2-2 (see the section above); every item needed an edit.
+  - [x] `make lint` (fmt-check + clippy, exit 0; one pre-existing cargo warning for the unused
+    `rust_decimal` workspace dependency, in a file this branch may not touch), `make check-ts`
+    (5 tsc projects, exit 0), `make check-no-python` ("No Python files found").
+  - [x] `make vitest MAXWORKERS=2`: 78 files / 1407 tests passed, with
+    `tests/tools/agent-settings.test.ts` at 38 tests. Four earlier runs on the same tree each failed
+    only `tests/parity/sql-smoke.test.ts` on its pgwire readiness window at host load 34–40, the file
+    rounds 1 to 4 recorded with the same signature; the fifth run was green. Environment flake; CI
+    stays the authority for that suite.
+  - [x] `make scope-check`: OK, 4 paths (`main...HEAD` plus staged, unstaged and untracked).
+  - [ ] Owner review; `BRANCH.md` removed in the last commit before merge.
