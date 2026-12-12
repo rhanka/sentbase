@@ -6804,8 +6804,12 @@ mod tests {
             )
             .expect("add unique");
 
-        copy_into(&mut engine, "COPY slots FROM STDIN", "1\t1\t\\N\n2\t1\t\\N\n")
-            .expect("a candidate holding a NULL never conflicts");
+        copy_into(
+            &mut engine,
+            "COPY slots FROM STDIN",
+            "1\t1\t\\N\n2\t1\t\\N\n",
+        )
+        .expect("a candidate holding a NULL never conflicts");
         engine
             .execute(parse("INSERT INTO slots VALUES (3, 1, NULL)").expect("parse"))
             .expect("the INSERT path accepts the same candidate");
