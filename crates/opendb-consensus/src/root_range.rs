@@ -1074,7 +1074,7 @@ impl Proposal {
         match &self.root_range.proposal_path {
             RootRangeProposalPath::Local(_) => Ok(()),
             RootRangeProposalPath::OpenRaft(raft) => {
-                let leader = self.expected_leader.clone().ok_or_else(|| {
+                let leader = self.expected_leader.ok_or_else(|| {
                     OpenDbError::Storage("proposal missing leader fence".to_owned())
                 })?;
                 raft.confirm_read_index(&leader, self.expected_last_log_id.as_ref(), timeout)
@@ -1117,7 +1117,7 @@ impl Proposal {
             RootRangeProposalPath::OpenRaft(raft) => {
                 self.root_range
                     .validate_records_against_prefix(&self.snapshot_records, &stamped)?;
-                let leader = self.expected_leader.clone().ok_or_else(|| {
+                let leader = self.expected_leader.ok_or_else(|| {
                     OpenDbError::Storage("proposal missing leader fence".to_owned())
                 })?;
                 let command =

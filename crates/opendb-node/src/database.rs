@@ -87,6 +87,7 @@ pub struct SharedDatabase {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct ForwardRuntimeConfig {
     write_deadline_ms: std::sync::atomic::AtomicU64,
     not_leader_retry_ms: std::sync::atomic::AtomicU64,
@@ -354,6 +355,7 @@ impl SharedDatabase {
 
     /// Enables test-fixture forwarding (design §3.10): only ever called
     /// from `main` behind the `test-forward-auth` feature gate.
+    #[allow(dead_code)]
     pub fn configure_test_forwarding(&self, self_node_id: u64, peers: BTreeMap<u64, String>) {
         self.forward_config
             .test_enabled
@@ -368,6 +370,7 @@ impl SharedDatabase {
             .expect("forward peer map lock poisoned") = peers;
     }
 
+    #[allow(dead_code)]
     pub fn test_forwarding_enabled(&self) -> bool {
         self.forward_config
             .test_enabled

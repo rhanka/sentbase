@@ -52,6 +52,7 @@ impl HealthState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_forward_test_mode(&self, enabled: bool) {
         self.forward_test_mode.store(enabled, Ordering::Release);
     }

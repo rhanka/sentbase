@@ -1755,7 +1755,7 @@ mod tests {
         let first = insert_record(1, 10, "1", "Ada");
         let second = insert_record(2, 11, "2", "Grace");
         let first_len = wal.append_with_len(&first).await.expect("append first");
-        let _ = wal.append(&second).await.expect("append second");
+        wal.append(&second).await.expect("append second");
         let physical = wal.byte_len().await.expect("byte len");
         assert!(physical > first_len);
 
