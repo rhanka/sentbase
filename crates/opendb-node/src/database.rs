@@ -3909,6 +3909,166 @@ mod session_txn {
         .expect("the waiting INSERT must resume after the ROLLBACK");
     }
 
+    /// Merge review round 2 P1: COPY takes a row's reservations before it reads
+    /// any conflict, so a composite key that an open transaction deleted
+    /// without committing blocks the COPY instead of making it report `23505`
+    /// from the stale projection. The COPY waits, then re-reads the durable
+    /// stream and lands once the DELETE commits.
+    #[tokio::test]
+    async fn copy_waits_for_an_uncommitted_delete_of_a_composite_key() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut deleting = open_session(&shared).await;
+        let mut copier = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, name TEXT, PRIMARY KEY (a,b))",
+            "INSERT INTO pairs VALUES (1, 2, 'Original')",
+            "BEGIN",
+            "DELETE FROM pairs WHERE a = 1 AND b = 2",
+        ] {
+            deleting.execute(statement(sql)).await.expect(sql);
+        }
+
+        let mut blocked = Box::pin(copy_in(
+            &mut copier,
+            "COPY pairs FROM STDIN",
+            "1\t2\tCopied\n",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the COPY overtook an uncommitted DELETE: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            deleting.execute(Statement::Commit).await.expect("commit");
+            assert_eq!(
+                blocked
+                    .as_mut()
+                    .await
+                    .expect("the deleted key is free again"),
+                command("COPY 1")
+            );
+        })
+        .await
+        .expect("the waiting COPY must resume after the COMMIT");
+
+        let mut observer = open_session(&shared).await;
+        let rows = rows_of(
+            observer
+                .execute(statement("SELECT * FROM pairs"))
+                .await
+                .expect("read"),
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Text("Copied".to_owned()),
+            ]],
+            "the deleting transaction's row is gone and the COPY's row landed"
+        );
+    }
+
+    /// Merge review round 2 P1, UPDATE shape: an open transaction that moves a
+    /// composite key away holds it until it ends, so a COPY reusing the key it
+    /// is moving away from waits like an INSERT instead of reporting `23505`
+    /// from the projection the UPDATE has already replaced.
+    #[tokio::test]
+    async fn copy_waits_for_an_uncommitted_update_moving_a_composite_key_away() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut updating = open_session(&shared).await;
+        let mut copier = open_session(&shared).await;
+        for sql in [
+            "CREATE TABLE pairs (a INT, b INT, name TEXT, PRIMARY KEY (a,b))",
+            "INSERT INTO pairs VALUES (1, 2, 'Original')",
+            "BEGIN",
+            "UPDATE pairs SET a = 3, b = 4 WHERE a = 1 AND b = 2",
+        ] {
+            updating.execute(statement(sql)).await.expect(sql);
+        }
+
+        let mut blocked = Box::pin(copy_in(
+            &mut copier,
+            "COPY pairs FROM STDIN",
+            "1\t2\tCopied\n",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the COPY overtook an uncommitted UPDATE: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            updating.execute(Statement::Commit).await.expect("commit");
+            assert_eq!(
+                blocked.as_mut().await.expect("the moved key is free again"),
+                command("COPY 1")
+            );
+        })
+        .await
+        .expect("the waiting COPY must resume after the COMMIT");
+    }
+
+    /// Merge review P2: the reservation INSERT takes on a COPY's composite key
+    /// is the same one it takes on a sibling INSERT's, not a single-column
+    /// special case.
+    #[tokio::test]
+    async fn insert_waits_for_a_copy_holding_a_composite_key() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut copier = open_session(&shared).await;
+        let mut inserter = open_session(&shared).await;
+        copier
+            .execute(statement(
+                "CREATE TABLE pairs (a INT, b INT, name TEXT, PRIMARY KEY (a,b))",
+            ))
+            .await
+            .expect("create");
+
+        copier.execute(statement("BEGIN")).await.expect("begin");
+        copy_in(&mut copier, "COPY pairs FROM STDIN", "1\t2\tCopier\n")
+            .await
+            .expect("copy buffered");
+        let mut blocked =
+            Box::pin(inserter.execute(statement("INSERT INTO pairs VALUES (1, 2, 'Inserter')")));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut blocked => {
+                        panic!("the INSERT overtook the COPY holding the key: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if !shared.reservations.state.lock().unwrap().waiting.is_empty() {
+                    break;
+                }
+            }
+            copier.execute(Statement::Rollback).await.expect("rollback");
+            assert_eq!(
+                blocked.as_mut().await.expect("the key is free again"),
+                command("INSERT 0 1")
+            );
+        })
+        .await
+        .expect("the waiting INSERT must resume after the ROLLBACK");
+    }
+
     /// Merge review P1: a deadlock abort rolls the transaction back and leaves
     /// the session refused with no buffer, so COPY FROM STDIN must refuse the
     /// statement itself before any `CopyInResponse`.

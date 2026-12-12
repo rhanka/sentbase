@@ -135,3 +135,9 @@ INSERT on current main. Every item below has a regression test that fails before
 - [x] **P1 — Aborted session**: after a deadlock abort with no transaction buffer, COPY FROM STDIN returns `25P02` instead of `CopyInResponse` (`copy_from_stdin_refuses_the_session_aborted_by_a_deadlock`).
 - [x] **P2 — Concurrency coverage**: the concurrent COPY test no longer assumes the bypass (`concurrent_copy_waits_for_the_key_holder_and_reports_its_own_line`), and COPY/INSERT concurrency is covered in both directions.
 - [ ] Merge commit of `origin/main` (never rebase) and gates `make lint`, `make test`, `make check-no-python`, `make scope-check`.
+
+## Merge review round 2 (ChatGPT) — `.h2a/REVIEW-sql22-chatgpt-merge-r2.md`, verdict CHANGES
+`origin/main` is not merged again. See `.h2a/FIX-MERGE-R2-REPORT.md`.
+- [x] **P1 — Reservation point**: COPY takes its keys at the point INSERT takes them, inside preparation and before the primary-key, secondary UNIQUE and FK checks of that row, instead of after preparation returned. An uncommitted DELETE or UPDATE of a key therefore makes a COPY of that key wait and re-read the durable stream rather than report `23505` from a replaced projection (`copy_waits_for_an_uncommitted_delete_of_a_composite_key`, `copy_waits_for_an_uncommitted_update_moving_a_composite_key_away`; both fail on the previous head with the immediate `23505`).
+- [x] **P2 — Concurrency coverage**: reservations are covered in both directions on composite keys, not only on single-column integer keys (`insert_waits_for_a_copy_holding_a_composite_key`).
+- [ ] Re-review by ChatGPT after this commit.
