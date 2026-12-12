@@ -1021,7 +1021,6 @@ impl RowProjection {
         let table_state = self.table_mut(&dependent.table, budget)?.ok_or_else(|| {
             OpenDbError::NotFound(format!("table not found: {}", dependent.table))
         })?;
-        let mut updates: Vec<(String, Value)> = Vec::new();
         for column_name in &dependent.columns {
             let column_def = table_state
                 .columns
@@ -1034,8 +1033,8 @@ impl RowProjection {
                     ))
                 })?;
             let value = match &column_def.default {
-                Some(crate::commit_stream::DefaultExpr::Const(value)) => value.clone(),
-                _ if column_def.nullable => Value::Null,
+                Some(crate::commit_stream::DefaultExpr::Const(value)) => value,
+                _ if column_def.nullable => &Value::Null,
                 _ => {
                     return Err(OpenDbError::InvalidInput(format!(
                         "SET DEFAULT on {} has no DEFAULT for column {}",
@@ -1047,18 +1046,23 @@ impl RowProjection {
                 && table_state
                     .rows
                     .get(&dependent.key)
-                    .is_some_and(|row| !equal(row.get(column_name).unwrap_or(&Value::Null), &value))
+                    .is_some_and(|row| !equal(row.get(column_name).unwrap_or(&Value::Null), value))
             {
                 return Err(OpenDbError::InvalidInput(format!(
                     "SET DEFAULT cannot change primary key column {} on {}",
                     column_name, dependent.table
                 )));
             }
-            updates.push((column_name.clone(), value));
-        }
-        if let Some(row) = table_state.rows.get_mut(&dependent.key) {
-            for (column, value) in updates {
-                row.insert(column, value);
+            if let Some(row) = table_state.rows.get_mut(&dependent.key) {
+                let reservation = charge(
+                    budget,
+                    ProjectionAllocation::ForeignKeyDependent {
+                        metadata_bytes: 0,
+                        values: &mut std::iter::once(value),
+                    },
+                )?;
+                row.insert(column_name.clone(), value.clone());
+                table_state.reservations.0.extend(reservation);
             }
         }
         Ok(())
@@ -1584,42 +1588,45 @@ pub fn fk_reference_matches(
 }
 
 pub fn jsonb_key(value: &serde_json::Value) -> String {
-    let mut key = String::new();
-    write_json_key(value, &mut key);
-    key
+    let mut key = Vec::new();
+    write_json_key(value, &mut key).expect("writing JSON to Vec");
+    String::from_utf8(key).expect("JSON key is UTF-8")
 }
 
-fn write_json_key(value: &serde_json::Value, key: &mut String) {
+pub fn write_json_key(
+    value: &serde_json::Value,
+    key: &mut impl std::io::Write,
+) -> std::io::Result<()> {
     use serde_json::Value as Json;
 
     match value {
         Json::Number(number) => {
             let text = number.to_string();
-            key.push_str(&canonical_json_number(&text).unwrap_or(text));
+            key.write_all(canonical_json_number(&text).unwrap_or(text).as_bytes())
         }
         Json::Array(values) => {
-            key.push('[');
+            key.write_all(b"[")?;
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
-                    key.push(',');
+                    key.write_all(b",")?;
                 }
-                write_json_key(value, key);
+                write_json_key(value, key)?;
             }
-            key.push(']');
+            key.write_all(b"]")
         }
         Json::Object(entries) => {
-            key.push('{');
+            key.write_all(b"{")?;
             for (index, (name, value)) in entries.iter().enumerate() {
                 if index != 0 {
-                    key.push(',');
+                    key.write_all(b",")?;
                 }
-                key.push_str(&serde_json::to_string(name).expect("serializing JSON string"));
-                key.push(':');
-                write_json_key(value, key);
+                serde_json::to_writer(&mut *key, name)?;
+                key.write_all(b":")?;
+                write_json_key(value, key)?;
             }
-            key.push('}');
+            key.write_all(b"}")
         }
-        _ => key.push_str(&value.to_string()),
+        _ => serde_json::to_writer(key, value).map_err(Into::into),
     }
 }
 
