@@ -17,6 +17,13 @@ static WAL_SYNC: PerfCounter = PerfCounter::new("wal.sync_data");
 static WAL_PREFIX_SCAN: PerfCounter = PerfCounter::new("wal.durable_prefix_len_cold");
 static WAL_ENCODE: PerfCounter = PerfCounter::new("wal.encode_frame_serde_json");
 static WAL_APPEND_DUMP_COUNT: AtomicU64 = AtomicU64::new(0);
+static WAL_COALESCED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_coalesced_requests(additional_requests: usize) {
+    if additional_requests > 0 && perf_enabled() {
+        WAL_COALESCED_REQUESTS.fetch_add(additional_requests as u64, Ordering::Relaxed);
+    }
+}
 
 const WAL_MAGIC: &[u8; 4] = b"ODW1";
 const WAL_FRAME_VERSION: u16 = 1;
@@ -139,6 +146,8 @@ impl Wal {
             let after = before + records.len() as u64;
             if before / 100 < after / 100 {
                 dump_perf_counters_to_stderr();
+                let coalesced = WAL_COALESCED_REQUESTS.load(Ordering::Relaxed);
+                eprintln!("OPENDB_PERF count=wal.coalesced_requests total={coalesced}");
             }
         }
 
