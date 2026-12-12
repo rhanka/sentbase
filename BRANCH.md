@@ -17,10 +17,12 @@ ODB-RAFT-11).
   - `BRANCH.md`
   - `Makefile` (BR08-EX2 fixture targets and BR08-EX3 release guard)
   - `crates/opendb-node/Cargo.toml` (BR08-EX1 passthrough only)
+  - `crates/opendb-node/build.rs` (BR08-EX4 release profile guard)
   - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
   - `crates/opendb-common/src/error.rs`
   - `crates/opendb-sql/src/**`
   - `crates/opendb-storage/src/wal.rs`
+  - `crates/opendb-storage/src/row_projection.rs` (BR08-EX5 shared SQL checkpoints)
   - `crates/opendb-storage/src/wal_writer.rs`
   - `crates/opendb-storage/src/commit_stream.rs`
   - `crates/opendb-storage/tests/wal_golden.rs`
@@ -52,6 +54,14 @@ ODB-RAFT-11).
   Reason: design §3.10 requires release builds to refuse fixture authentication and to exercise both startup flags on the release executable.
   Impact: shipping builds set a compile-time marker, and a separate target tests the executable.
   Rollback: remove the marker from both build targets and remove the executable test target.
+- BR08-EX4: check the node's Cargo release profile before compiling the forwarding fixture.
+  Reason: a release profile selected outside Make must also reject `test-forward-auth`.
+  Impact: one dependency-free build script and one regression target under BR08-EX3.
+  Rollback: remove the build script and regression target.
+- BR08-EX5: share projected tables across pinned SQL checkpoints.
+  Reason: replay must allocate for tentative changes without copying the historical projection.
+  Impact: copy-on-write tables in the projection and memory reservations at the executor.
+  Rollback: restore owned projected tables and checkpoint construction from records.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -97,3 +107,11 @@ ODB-RAFT-11).
 - [x] Verify that the built release executable refuses both forwarding flags before opening storage.
 - [x] Pass `make lint`, `make test`, `make test-test-forward`, `make check-no-python` and `make scope-check`.
 - [ ] Complete the deterministic acceptance matrix. The report records open memory accounting, recovery decoding and fault coverage.
+
+## Review round 2 (ChatGPT)
+
+- [x] Fetch and merge `origin/main`.
+- [x] Verify the transaction clock and executor ordering evidence regressions against the baseline and corrected code.
+- [x] Verify incremental execution memory accounting and recovery decoding against the baseline and corrected code.
+- [x] Verify the release profile rejects the forwarding fixture.
+- [x] Pass the build dossier gates and record the results in `.h2a/FIX-CHATGPT-R2-REPORT.md`.
