@@ -9,6 +9,9 @@ use std::ops::RangeBounds;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+const MAX_LEGACY_RECORD_LEN: u64 = u32::MAX as u64;
+const MAX_LEGACY_ENTRY_LEN: u64 = MAX_LEGACY_RECORD_LEN + MAX_RAFT_RPC_FRAME_LEN as u64;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct RetainedLog {
     file: Option<Arc<File>>,
@@ -41,7 +44,20 @@ impl RetainedLog {
                 read_object(reader, |reader, key| {
                     let index = key.parse::<u64>().map_err(invalid)?;
                     let offset = reader.stream_position()?;
-                    let len = skip_value(reader, MAX_RAFT_RPC_FRAME_LEN as u64)?;
+                    let len = skip_value(reader, MAX_LEGACY_ENTRY_LEN)?;
+                    if len > MAX_RAFT_RPC_FRAME_LEN as u64 {
+                        // The historical single-record command could be committed by
+                        // a one-node Raft group without crossing the RPC frame limit.
+                        let mut records = legacy_records(&file, offset, len)
+                            .map_err(|_| invalid("retained state value exceeds decoding bound"))?;
+                        if records.array {
+                            return Err(invalid("retained state value exceeds decoding bound"));
+                        }
+                        let (record_len, _) = records.next_record()?;
+                        if len - record_len > MAX_RAFT_RPC_FRAME_LEN as u64 {
+                            return Err(invalid("retained state value exceeds decoding bound"));
+                        }
+                    }
                     let entry: RootRangeEntry = decode(&file, offset, len)?;
                     if entries
                         .insert(
@@ -115,6 +131,13 @@ impl RetainedLog {
             .map(|(index, entry)| (*index, self.decode(entry)))
     }
 
+    pub(super) fn legacy_records(&self, index: u64) -> io::Result<LegacyRecords<'_>> {
+        let Some(RetainedEntry::OnDisk { offset, len, .. }) = self.entries.get(&index) else {
+            return Err(invalid("missing on-disk retained entry"));
+        };
+        legacy_records(self.file.as_ref().expect("indexed log file"), *offset, *len)
+    }
+
     pub(super) fn insert(&mut self, index: u64, entry: RootRangeEntry) {
         Arc::make_mut(&mut self.entries).insert(index, RetainedEntry::Pending(Arc::new(entry)));
     }
@@ -159,6 +182,9 @@ impl RetainedLog {
             match entry {
                 RetainedEntry::Pending(entry) => {
                     serde_json::to_writer(&mut writer, entry.as_ref()).map_err(invalid)?;
+                    if writer.bytes - offset > MAX_RAFT_RPC_FRAME_LEN as u64 {
+                        return Err(invalid("retained state value exceeds decoding bound"));
+                    }
                 }
                 RetainedEntry::OnDisk { offset, len, .. } => {
                     let mut bytes = FileSpan {
@@ -172,9 +198,6 @@ impl RetainedLog {
                 }
             }
             let len = writer.bytes - offset;
-            if len > MAX_RAFT_RPC_FRAME_LEN as u64 {
-                return Err(invalid("retained state value exceeds decoding bound"));
-            }
             entries.insert(
                 *index,
                 RetainedEntry::OnDisk {
@@ -191,6 +214,48 @@ impl RetainedLog {
             file: Some(file),
             entries: Arc::new(entries),
         })
+    }
+}
+
+pub(super) struct LegacyRecords<'a> {
+    reader: BufReader<io::Take<FileSpan<'a>>>,
+    array: bool,
+}
+
+fn legacy_records(file: &File, offset: u64, len: u64) -> io::Result<LegacyRecords<'_>> {
+    let mut reader = BufReader::new(
+        FileSpan {
+            file,
+            position: offset,
+        }
+        .take(len),
+    );
+    find_field(&mut reader, &["payload"])?;
+    find_field(&mut reader, &["Normal"])?;
+    let array = find_field(&mut reader, &["record", "records"])? == "records";
+    if array {
+        expect(&mut reader, b'[')?;
+    }
+    Ok(LegacyRecords { reader, array })
+}
+
+impl<'a> LegacyRecords<'a> {
+    pub(super) fn next_record(&mut self) -> io::Result<(u64, io::Take<FileSpan<'a>>)> {
+        expect_token(&mut self.reader, b'{')?;
+        let span = self.reader.get_ref().get_ref();
+        let record = FileSpan {
+            file: span.file,
+            position: span.position - self.reader.buffer().len() as u64,
+        };
+        let len = skip_value(&mut self.reader, MAX_LEGACY_RECORD_LEN)?;
+        if self.array {
+            if token(&mut self.reader)? == Some(b',') {
+                self.reader.consume(1);
+            }
+        } else {
+            expect(&mut self.reader, b'}')?;
+        }
+        Ok((len, record.take(len)))
     }
 }
 
@@ -270,14 +335,39 @@ fn token(reader: &mut impl BufRead) -> io::Result<Option<u8>> {
 }
 
 fn expect(reader: &mut impl BufRead, expected: u8) -> io::Result<()> {
+    expect_token(reader, expected)?;
+    reader.consume(1);
+    Ok(())
+}
+
+fn expect_token(reader: &mut impl BufRead, expected: u8) -> io::Result<()> {
     if token(reader)? != Some(expected) {
         return Err(invalid(format!(
             "expected {:?} in retained state",
             char::from(expected)
         )));
     }
-    reader.consume(1);
     Ok(())
+}
+
+fn find_field<'a>(reader: &mut impl BufRead, fields: &[&'a str]) -> io::Result<&'a str> {
+    expect(reader, b'{')?;
+    while token(reader)? == Some(b'"') {
+        let name = String::deserialize(&mut serde_json::Deserializer::from_reader(
+            (&mut *reader).take(4096),
+        ))
+        .map_err(invalid)?;
+        expect(reader, b':')?;
+        if let Some(field) = fields.iter().find(|field| **field == name) {
+            return Ok(field);
+        }
+        skip_value(reader, MAX_RAFT_RPC_FRAME_LEN as u64)?;
+        if token(reader)? != Some(b',') {
+            break;
+        }
+        reader.consume(1);
+    }
+    Err(invalid(format!("missing retained field from {fields:?}")))
 }
 
 // Find a JSON value's byte span without buffering its payload. Typed decode
@@ -294,7 +384,7 @@ fn skip_value(reader: &mut impl BufRead, max: u64) -> io::Result<u64> {
         }
         let mut consumed = 0;
         for &byte in bytes {
-            if !quoted && depth == 0 && matches!(byte, b',' | b'}') {
+            if !quoted && depth == 0 && matches!(byte, b',' | b'}' | b']') {
                 reader.consume(consumed);
                 return Ok(len);
             }
@@ -339,7 +429,7 @@ fn decode<T: serde::de::DeserializeOwned>(file: &File, offset: u64, len: u64) ->
     .map_err(invalid)
 }
 
-struct FileSpan<'a> {
+pub(super) struct FileSpan<'a> {
     file: &'a File,
     position: u64,
 }
