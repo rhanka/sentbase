@@ -11,6 +11,7 @@ use opendb_storage::row_projection::{
     ConflictArbiter, ReserveUpdateKeys, RowProjection, Table, WriteKey, compare_jsonb,
     fk_reference_matches, has_unique_conflict, jsonb_key, values_equal,
 };
+use std::borrow::Cow;
 
 type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
 type SelectedRows = (QueryResult, RouteIntent, Option<Vec<Value>>);
@@ -1592,7 +1593,6 @@ impl SqlEngine {
         // aggregate expressions (used by Sprint 15.C).
         let mut groups: std::collections::BTreeMap<String, AggregateGroup> =
             std::collections::BTreeMap::new();
-        let mut matched_any = false;
         let mut group_memory = self.memory();
         for row in table_state.rows.values() {
             self.check_execution()?;
@@ -1604,8 +1604,10 @@ impl SqlEngine {
             if !predicates_match(row, predicates, self.clock_micros)? {
                 continue;
             }
-            matched_any = true;
-            let key_values: Vec<Value> = group_by.iter().map(|g| row_lookup(row, g)).collect();
+            let key_values: Vec<Value> = group_by
+                .iter()
+                .map(|g| row_lookup(row, g).clone())
+                .collect();
             let key_str = group_key_string(&key_values);
             if !groups.contains_key(&key_str) {
                 group_memory.grow(
@@ -1617,7 +1619,7 @@ impl SqlEngine {
             }
             let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
                 (
-                    key_values.clone(),
+                    key_values,
                     projection
                         .items
                         .iter()
@@ -1629,18 +1631,18 @@ impl SqlEngine {
             for (slot, item) in states.iter_mut().zip(projection.items.iter()) {
                 if let AggregateOrColumn::Aggregate(expr) = &item.expr {
                     let value = match &expr.arg {
-                        AggregateArg::Star => Value::Int64(1),
+                        AggregateArg::Star => &Value::Int64(1),
                         AggregateArg::Column(name) => row_lookup(row, name),
                     };
-                    slot.accumulate(expr.func, &value);
+                    slot.accumulate(expr.func, value, self)?;
                 }
             }
             for (slot, expr) in having_states.iter_mut().zip(having_aggs.iter()) {
                 let value = match &expr.arg {
-                    AggregateArg::Star => Value::Int64(1),
+                    AggregateArg::Star => &Value::Int64(1),
                     AggregateArg::Column(name) => row_lookup(row, name),
                 };
-                slot.accumulate(expr.func, &value);
+                slot.accumulate(expr.func, value, self)?;
             }
         }
 
@@ -1648,79 +1650,30 @@ impl SqlEngine {
         // still return a single row with the aggregate's empty-set semantics
         // (COUNT(*) = 0, others = NULL) — matches PostgreSQL behaviour.
         let mut output_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-        let mut column_names: Vec<String> = projection
+        let column_names: Vec<String> = projection
             .items
             .iter()
             .enumerate()
             .map(|(idx, item)| aggregate_item_default_name(item, idx))
             .collect();
-        let _ = &mut column_names;
         if groups.is_empty() && group_by.is_empty() {
-            let states: Vec<AggregateState> = projection
-                .items
-                .iter()
-                .map(|_| AggregateState::new())
-                .collect();
-            let row = projection
-                .items
-                .iter()
-                .zip(states.iter())
-                .map(|(item, state)| match &item.expr {
-                    AggregateOrColumn::Column(_) => Value::Null,
-                    AggregateOrColumn::Aggregate(expr) => state.finalize(expr.func),
-                })
-                .collect();
-            output_rows.push(row);
-            let _ = matched_any;
+            let having_states: Vec<_> = having_aggs.iter().map(|_| AggregateState::new()).collect();
+            if having_matches(having, &having_aggs, group_by, &[], &having_states) {
+                output_rows.push(empty_aggregate_row(projection));
+            }
         } else {
-            for (key_values, states, _) in groups.values() {
+            for (key_values, states, having_states) in groups.values() {
                 self.check_execution()?;
-                group_memory.row(key_values)?;
-                let row: Vec<Value> = projection
-                    .items
-                    .iter()
-                    .zip(states.iter())
-                    .map(|(item, state)| match &item.expr {
-                        AggregateOrColumn::Column(name) => {
-                            let bare = column_basename(name);
-                            let pos = group_by
-                                .iter()
-                                .position(|g| g == name || column_basename(g) == name || g == bare)
-                                .expect("validated above");
-                            key_values.get(pos).cloned().unwrap_or(Value::Null)
-                        }
-                        AggregateOrColumn::Aggregate(expr) => state.finalize(expr.func),
-                    })
-                    .collect();
-                output_rows.push(row);
-            }
-        }
-
-        // Sprint 15.C: HAVING filters AFTER aggregation. Each predicate's LHS
-        // is evaluated against the per-group `having_states` slot computed
-        // during the main fold (or against the GROUP BY key for bare-column
-        // predicates).
-        if !having.is_empty() {
-            let groups_vec: Vec<(&String, &AggregateGroup)> = groups.iter().collect();
-            let mut kept: Vec<Vec<Value>> = Vec::with_capacity(output_rows.len());
-            if group_by.is_empty() && groups.is_empty() {
-                let empty_having_states: Vec<AggregateState> =
-                    having_aggs.iter().map(|_| AggregateState::new()).collect();
-                if output_rows.len() == 1
-                    && having_matches(having, &having_aggs, group_by, &[], &empty_having_states)
-                {
-                    kept.push(output_rows[0].clone());
-                }
-            } else {
-                for (row, (_, (key_values, _, having_states))) in
-                    output_rows.iter().zip(groups_vec.iter())
-                {
-                    if having_matches(having, &having_aggs, group_by, key_values, having_states) {
-                        kept.push(row.clone());
-                    }
+                if having_matches(having, &having_aggs, group_by, key_values, having_states) {
+                    output_rows.push(aggregate_output_row(
+                        projection,
+                        group_by,
+                        key_values,
+                        states,
+                        &mut group_memory,
+                    )?);
                 }
             }
-            output_rows = kept;
         }
 
         // Optional ORDER BY against the aggregated column names.
@@ -1798,16 +1751,14 @@ impl SqlEngine {
 /// Sprint 15: per-aggregate-slot running state. We keep a small Sum-of-Int /
 /// Sum-of-Float / Count / Max / Min view; the right field is picked at
 /// `finalize` time based on the aggregate function.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct AggregateState {
     count: i64,
     sum_int: i128,
     sum_float: f64,
     sum_float_seen: bool,
     sum_int_seen: bool,
-    max: Option<Value>,
-    min: Option<Value>,
-    any_non_null: bool,
+    extremum: Option<(Value, ExecutionMemory)>,
 }
 
 impl AggregateState {
@@ -1815,7 +1766,12 @@ impl AggregateState {
         Self::default()
     }
 
-    fn accumulate(&mut self, func: crate::ast::AggregateFunction, value: &Value) {
+    fn accumulate(
+        &mut self,
+        func: crate::ast::AggregateFunction,
+        value: &Value,
+        engine: &SqlEngine,
+    ) -> OpenDbResult<()> {
         use crate::ast::AggregateFunction as F;
         match func {
             F::Count => {
@@ -1829,13 +1785,11 @@ impl AggregateState {
                         self.sum_int += *n as i128;
                         self.sum_int_seen = true;
                         self.count += 1;
-                        self.any_non_null = true;
                     }
                     Value::Float64(f) => {
                         self.sum_float += *f;
                         self.sum_float_seen = true;
                         self.count += 1;
-                        self.any_non_null = true;
                     }
                     Value::Null => {}
                     _ => {
@@ -1844,42 +1798,29 @@ impl AggregateState {
                     }
                 }
             }
-            F::Max => {
-                if !matches!(value, Value::Null) {
-                    self.any_non_null = true;
-                    self.max = Some(match &self.max {
-                        None => value.clone(),
-                        Some(current) => {
-                            if compare_values(value, current).is_gt() {
-                                value.clone()
-                            } else {
-                                current.clone()
-                            }
+            F::Min | F::Max => {
+                if !value.is_null()
+                    && self.extremum.as_ref().is_none_or(|(current, _)| {
+                        let order = compare_values(value, current);
+                        if matches!(func, F::Min) {
+                            order.is_lt()
+                        } else {
+                            order.is_gt()
                         }
-                    });
-                }
-            }
-            F::Min => {
-                if !matches!(value, Value::Null) {
-                    self.any_non_null = true;
-                    self.min = Some(match &self.min {
-                        None => value.clone(),
-                        Some(current) => {
-                            if compare_values(value, current).is_lt() {
-                                value.clone()
-                            } else {
-                                current.clone()
-                            }
-                        }
-                    });
+                    })
+                {
+                    let mut memory = engine.memory();
+                    memory.value(value)?;
+                    self.extremum = Some((value.clone(), memory));
                 }
             }
         }
+        Ok(())
     }
 
-    fn finalize(&self, func: crate::ast::AggregateFunction) -> Value {
+    fn finalize(&self, func: crate::ast::AggregateFunction) -> Cow<'_, Value> {
         use crate::ast::AggregateFunction as F;
-        match func {
+        Cow::Owned(match func {
             F::Count => Value::Int64(self.count),
             F::Sum => {
                 if self.sum_float_seen {
@@ -1898,9 +1839,14 @@ impl AggregateState {
                     Value::Float64(total / self.count as f64)
                 }
             }
-            F::Max => self.max.clone().unwrap_or(Value::Null),
-            F::Min => self.min.clone().unwrap_or(Value::Null),
-        }
+            F::Min | F::Max => {
+                return Cow::Borrowed(
+                    self.extremum
+                        .as_ref()
+                        .map_or(&Value::Null, |(value, _)| value),
+                );
+            }
+        })
     }
 }
 
@@ -1908,17 +1854,17 @@ impl AggregateState {
 /// name first, then strips a `qualifier.` prefix and retries. Lets the
 /// aggregate fold accept Drizzle-style `"table"."col"` references against
 /// bare-keyed row maps.
-fn row_lookup(row: &std::collections::BTreeMap<String, Value>, name: &str) -> Value {
+fn row_lookup<'a>(row: &'a std::collections::BTreeMap<String, Value>, name: &str) -> &'a Value {
     if let Some(v) = row.get(name) {
-        return v.clone();
+        return v;
     }
     if let Some(idx) = name.find('.') {
         let bare = &name[idx + 1..];
         if let Some(v) = row.get(bare) {
-            return v.clone();
+            return v;
         }
     }
-    Value::Null
+    &Value::Null
 }
 
 /// Sprint 15.F: bare column name from a qualified `qualifier.column` form.
@@ -2098,7 +2044,7 @@ fn aggregate_joined_rows(
         }
         let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
             (
-                key_values.clone(),
+                key_values,
                 projection
                     .items
                     .iter()
@@ -2110,24 +2056,20 @@ fn aggregate_joined_rows(
         for (slot_idx, item) in projection.items.iter().enumerate() {
             if let AggregateOrColumn::Aggregate(expr) = &item.expr {
                 let value = match (&expr.arg, item_arg_idx[slot_idx]) {
-                    (AggregateArg::Star, _) => Value::Int64(1),
-                    (AggregateArg::Column(_), Some(idx)) => {
-                        row.get(idx).cloned().unwrap_or(Value::Null)
-                    }
-                    (AggregateArg::Column(_), None) => Value::Null,
+                    (AggregateArg::Star, _) => &Value::Int64(1),
+                    (AggregateArg::Column(_), Some(idx)) => row.get(idx).unwrap_or(&Value::Null),
+                    (AggregateArg::Column(_), None) => &Value::Null,
                 };
-                states[slot_idx].accumulate(expr.func, &value);
+                states[slot_idx].accumulate(expr.func, value, engine)?;
             }
         }
         for (slot_idx, expr) in having_aggs.iter().enumerate() {
             let value = match (&expr.arg, having_arg_idx[slot_idx]) {
-                (AggregateArg::Star, _) => Value::Int64(1),
-                (AggregateArg::Column(_), Some(idx)) => {
-                    row.get(idx).cloned().unwrap_or(Value::Null)
-                }
-                (AggregateArg::Column(_), None) => Value::Null,
+                (AggregateArg::Star, _) => &Value::Int64(1),
+                (AggregateArg::Column(_), Some(idx)) => row.get(idx).unwrap_or(&Value::Null),
+                (AggregateArg::Column(_), None) => &Value::Null,
             };
-            having_states[slot_idx].accumulate(expr.func, &value);
+            having_states[slot_idx].accumulate(expr.func, value, engine)?;
         }
     }
 
@@ -2140,39 +2082,20 @@ fn aggregate_joined_rows(
         .map(|(idx, item)| aggregate_item_default_name(item, idx))
         .collect();
     if groups.is_empty() && group_by.is_empty() {
-        let row = projection
-            .items
-            .iter()
-            .map(|item| match &item.expr {
-                AggregateOrColumn::Column(_) => Value::Null,
-                AggregateOrColumn::Aggregate(expr) => AggregateState::new().finalize(expr.func),
-            })
-            .collect();
-        output_rows.push(row);
+        output_rows.push(empty_aggregate_row(projection));
     } else {
         for (key_values, states, having_states) in groups.values() {
             engine.check_execution()?;
-            memory.row(key_values)?;
             if !having_matches(having, &having_aggs, group_by, key_values, having_states) {
                 continue;
             }
-            let row: Vec<Value> = projection
-                .items
-                .iter()
-                .zip(states.iter())
-                .map(|(item, state)| match &item.expr {
-                    AggregateOrColumn::Column(name) => {
-                        let bare = column_basename(name);
-                        let pos = group_by
-                            .iter()
-                            .position(|g| g == name || column_basename(g) == name || g == bare)
-                            .expect("validated above");
-                        key_values.get(pos).cloned().unwrap_or(Value::Null)
-                    }
-                    AggregateOrColumn::Aggregate(expr) => state.finalize(expr.func),
-                })
-                .collect();
-            output_rows.push(row);
+            output_rows.push(aggregate_output_row(
+                projection,
+                group_by,
+                key_values,
+                states,
+                &mut memory,
+            )?);
         }
     }
 
@@ -2186,6 +2109,55 @@ fn aggregate_joined_rows(
         offset,
         left_table.to_owned(),
     )
+}
+
+fn empty_aggregate_row(projection: &crate::ast::AggregateProjection) -> Vec<Value> {
+    use crate::ast::AggregateOrColumn;
+    let state = AggregateState::new();
+    projection
+        .items
+        .iter()
+        .map(|item| match &item.expr {
+            AggregateOrColumn::Column(_) => Value::Null,
+            AggregateOrColumn::Aggregate(expr) => state.finalize(expr.func).into_owned(),
+        })
+        .collect()
+}
+
+fn aggregate_output_row(
+    projection: &crate::ast::AggregateProjection,
+    group_by: &[String],
+    key_values: &[Value],
+    states: &[AggregateState],
+    memory: &mut ExecutionMemory,
+) -> OpenDbResult<Vec<Value>> {
+    use crate::ast::AggregateOrColumn;
+    memory.grow(
+        2 * std::mem::size_of::<Vec<Value>>()
+            + projection
+                .items
+                .len()
+                .saturating_mul(std::mem::size_of::<Value>()),
+    )?;
+    let mut row = Vec::with_capacity(projection.items.len());
+    for (item, state) in projection.items.iter().zip(states) {
+        let value = match &item.expr {
+            AggregateOrColumn::Column(name) => {
+                let bare = column_basename(name);
+                let pos = group_by
+                    .iter()
+                    .position(|g| g == name || column_basename(g) == name || g == bare)
+                    .expect("validated above");
+                Cow::Borrowed(key_values.get(pos).unwrap_or(&Value::Null))
+            }
+            AggregateOrColumn::Aggregate(expr) => state.finalize(expr.func),
+        };
+        if let Cow::Borrowed(value) = &value {
+            memory.value(value)?;
+        }
+        row.push(value.into_owned());
+    }
+    Ok(row)
 }
 
 /// Sprint 15.C: evaluate the conjunction of HAVING predicates against a
@@ -2210,7 +2182,7 @@ fn having_matches(
                 else {
                     return false;
                 };
-                key_values.get(pos).cloned().unwrap_or(Value::Null)
+                Cow::Borrowed(key_values.get(pos).unwrap_or(&Value::Null))
             }
             AggregateOrColumn::Aggregate(_expr) => {
                 let slot = having_states
@@ -4029,6 +4001,96 @@ fn value_matches_type(value: &Value, data_type: &ColumnType) -> bool {
 mod tests {
     use super::*;
     use crate::parser::parse;
+
+    #[test]
+    fn round4_grouped_extrema_reserve_before_cloning() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)".to_owned(),
+            format!("INSERT INTO items VALUES (1, '{}')", "z".repeat(32 * 1024)),
+        ] {
+            engine.execute(parse(&sql).unwrap()).unwrap();
+        }
+        let budget =
+            ExecutionBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let mut held = budget.memory();
+        held.grow(64 * 1024 * 1024 - 16 * 1024).unwrap();
+        let mut checkpoint = SqlEngine::checkpoint(&engine.projection, engine.next_tx, 0, budget);
+        for aggregate in ["min", "max"] {
+            let sql =
+                format!("SELECT count(*) FROM items GROUP BY id HAVING {aggregate}(payload) > 'a'");
+            let result = checkpoint.execute(parse(&sql).unwrap());
+            assert!(
+                matches!(result, Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")),
+                "{sql}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round4_fk_cascade_reserves_each_dependent_during_collection() {
+        use opendb_storage::row_projection::ProjectionAllocation;
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a,b))",
+            "CREATE TABLE child (id INT PRIMARY KEY, a INT, b TEXT)",
+            "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (a,b) REFERENCES parent (a,b) ON UPDATE CASCADE",
+            "INSERT INTO parent VALUES (1, 'old')",
+            "INSERT INTO child VALUES (1, 1, 'old'), (2, 1, 'old'), (3, 1, 'old')",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let key = engine
+            .projection
+            .table("parent")
+            .unwrap()
+            .rows
+            .keys()
+            .next()
+            .unwrap();
+        let record = CommitRecord::new(
+            TransactionId(10),
+            LogicalTimestamp(10),
+            vec![Mutation::UpdateRow {
+                table: "parent".to_owned(),
+                key: key.clone(),
+                assignments: vec![ColumnValue {
+                    column: "b".to_owned(),
+                    value: Value::Text("n".repeat(32 * 1024)),
+                }],
+            }],
+        );
+        let mut projection = engine.projection.clone();
+        let mut dependents = 0;
+        let mut reserve = |allocation: ProjectionAllocation<'_>| {
+            match allocation {
+                ProjectionAllocation::Table(_) | ProjectionAllocation::TableIndex(_) => {
+                    panic!("the dependent budget should fail before the table is copied");
+                }
+                ProjectionAllocation::Row(_) | ProjectionAllocation::Values(_) => {}
+                ProjectionAllocation::ForeignKeyDependent {
+                    metadata_bytes,
+                    values,
+                } => {
+                    assert!(metadata_bytes > 0);
+                    assert!(
+                        matches!(values.nth(1), Some(Value::Text(text)) if text.len() == 32 * 1024)
+                    );
+                    dependents += 1;
+                    if dependents == 2 {
+                        return Err(OpenDbError::Sql("54000: test budget exhausted".to_owned()));
+                    }
+                }
+            }
+            Ok(Box::new(()) as opendb_storage::row_projection::ProjectionReservation)
+        };
+        let result = projection.apply_with_reservations(&record, None, Some(&mut reserve));
+        assert!(matches!(result, Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")));
+        assert_eq!(dependents, 2);
+        for table in ["parent", "child"] {
+            assert_eq!(projection.table(table), engine.projection.table(table));
+        }
+    }
 
     #[test]
     fn bounded_join_rejects_intermediate_rows_with_a_small_aggregate_result() {
