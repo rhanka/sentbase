@@ -106,7 +106,7 @@ The shapes that are deliberately absent:
 Nothing grants an undocumented `rtk` proxy: `make` and `git` are granted directly, so a wrapper spelling
 would only add a path around the deny entries.
 
-## The ask list (13 entries)
+## The ask list (14 entries)
 
 An ask entry prompts even where the built-in read-only set or an allow rule would otherwise run the
 command silently. Review round 4 added this list because the sensitive reads below are read-only forms
@@ -129,6 +129,7 @@ documented-workflow command.
 | `Bash(gh pr diff *)` | Renders the patch of every file the pull request touches. Not a built-in read-only command, so absence already prompted; the entry makes the prompt explicit in every mode. |
 | `Bash(grep *)` | A recursive search walks a tree without naming the files it reads, so a `.env` inside it reaches the transcript without ever matching a `Read` deny. GNU grep accepts the recursive flag in any position (`-rn`, `-irn`, `grep x . -r`), so every shell `grep` prompts; the Grep tool searches without a prompt. |
 | `Bash(rg *)`, `Bash(rgrep *)` | Ripgrep searches recursively by default, and `rgrep` is recursive `grep` by definition. The trailing `*` also matches the bare command. |
+| `Bash(diff *)` | `diff -r` (and `diff` on two directories) prints the differing lines of every file pair it compares, so a `.env` in either tree reaches the transcript without being named. `diff` is in the built-in read-only set, so only this entry makes it prompt. |
 
 ## The deny list (63 entries)
 
@@ -191,7 +192,7 @@ documented-workflow command.
   checked only from v2.1.269 are likewise outside what this file covers. The built-in read-only set
   (`ls`, `cat`, `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`, `du`, `cd`,
   read-only `git`) runs without a prompt in every mode and is not configurable. The ask list above narrows
-  its git forms to the ones that print content and its `grep` form to the recursive spellings listed; the
+  its git forms to the ones that print content, and every shell `grep` and `diff` prompts; the
   `Read` denies are what narrow the file readers, the Grep tool goes through those same `Read` rules, and
   the sandbox is the boundary for the rest.
 - **The guard test replays the matcher, it is not the matcher.** It splits on the documented operators

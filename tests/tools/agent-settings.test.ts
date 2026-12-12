@@ -146,7 +146,8 @@ const ASK_RULES: string[] = [
   "Bash(gh pr diff *)",
   "Bash(grep *)",
   "Bash(rg *)",
-  "Bash(rgrep *)"
+  "Bash(rgrep *)",
+  "Bash(diff *)"
 ];
 
 // Force push, history rewrite and working-tree deletion. `git push` has no allow entry at all, so these
@@ -510,7 +511,9 @@ const RECURSIVE_SEARCH_PROBES: string[] = [
   "rg SECRET .",
   "rg SECRET",
   "rg",
-  "rgrep SECRET ."
+  "rgrep SECRET .",
+  "diff -r config-a config-b",
+  "diff config-a config-b"
 ];
 
 // Suffixes appended to every allow entry. An entry is only acceptable when none of them is reachable: this
