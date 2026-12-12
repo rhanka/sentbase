@@ -132,6 +132,6 @@ INSERT on current main. Every item below has a regression test that fails before
 - [ ] **P1 — Key reservations**: COPY takes the reservations INSERT takes. Removing the exemption makes a concurrent uncommitted writer of a key block a COPY exactly as it blocks another INSERT.
 - [x] **P1 — Composite UNIQUE**: a candidate carrying any NULL never conflicts, through main's `has_unique_conflict` (`copy_lets_a_composite_unique_candidate_holding_a_null_repeat`).
 - [x] **P1 — Foreign keys**: the check includes the current row and main's semantic equality, so a composite self-reference INSERT accepts is accepted by COPY (`copy_accepts_the_composite_self_reference_insert_accepts`).
-- [ ] **P1 — Aborted session**: after a deadlock abort with no transaction buffer, COPY FROM STDIN returns `25P02` instead of `CopyInResponse`.
+- [x] **P1 — Aborted session**: after a deadlock abort with no transaction buffer, COPY FROM STDIN returns `25P02` instead of `CopyInResponse` (`copy_from_stdin_refuses_the_session_aborted_by_a_deadlock`).
 - [ ] **P2 — Concurrency coverage**: the concurrent COPY test no longer assumes the bypass, and COPY/INSERT concurrency tests cover both directions.
 - [ ] Merge commit of `origin/main` (never rebase) and gates `make lint`, `make test`, `make check-no-python`, `make scope-check`.
