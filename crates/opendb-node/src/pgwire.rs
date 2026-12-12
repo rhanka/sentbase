@@ -3104,10 +3104,10 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 }
 
 /// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 24] = [
-    "54001", "54000", "22P02", "22P04", "22003", "22007", "22008", "22021", "23502", "23503",
-    "23505", "25P02", "42701", "42703", "42704", "42883", "42P01", "42P07", "40001", "40P01",
-    "55000", "57014", "0A000", "08P01",
+const PREFIXED_SQLSTATES: [&str; 27] = [
+    "54001", "54000", "08007", "57P03", "22P02", "22P04", "22003", "22007", "22008", "22021",
+    "23502", "23503", "23505", "25P01", "25P02", "42701", "42703", "42704", "42883", "42P01",
+    "42P07", "40001", "40P01", "55000", "57014", "0A000", "08P01",
 ];
 
 /// An error decoded into its wire fields.
@@ -3136,6 +3136,25 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
 /// of part of the message. Errors without a prefix keep the variant mapping and
 /// the rendered text.
 fn decode_error(error: &OpenDbError) -> DecodedError {
+    // Design §3.10: 57P03 carries the leader hint so clients can redirect.
+    if let OpenDbError::NotLeader {
+        leader_id,
+        leader_addr,
+    } = error
+    {
+        let hint = match (leader_addr, leader_id) {
+            (Some(addr), _) => Some(format!("leader at {addr}")),
+            (None, Some(id)) => Some(format!("leader node {id}")),
+            (None, None) => None,
+        };
+        return DecodedError {
+            code: "57P03",
+            message: "the database system is starting up".to_owned(),
+            detail: None,
+            hint,
+            context: None,
+        };
+    }
     let rendered = error.to_string();
     let inner = [
         "invalid input: ",
@@ -3193,7 +3212,10 @@ fn split_fields(message: &str) -> (String, Option<String>, Option<String>, Optio
 
 fn sqlstate(error: &OpenDbError) -> &'static str {
     match error {
-        OpenDbError::NotLeader { .. } => "57P03",
+        OpenDbError::NotLeader { .. } | OpenDbError::Busy(_) => "57P03",
+        OpenDbError::OutcomeUnknown(_) => "08007",
+        OpenDbError::SerializationFailure(_) => "40001",
+        OpenDbError::NumericValueOutOfRange(_) => "22003",
         OpenDbError::Sql(_) => "42601",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
