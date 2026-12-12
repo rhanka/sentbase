@@ -287,7 +287,7 @@ lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
 .PHONY: check
-check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-admission check-ci scope-check ## Full check pipeline
+check: lint test test-release-fixture-rejection check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
 .PHONY: check-license
 check-license: toolchain ## Check every workspace package and the npm manifest declare MIT
