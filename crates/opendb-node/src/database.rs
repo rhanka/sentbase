@@ -268,7 +268,7 @@ impl Drop for ReservationWait<'_> {
 pub struct Database {
     shared: SharedDatabase,
     engine: SqlEngine,
-    range_catalog: RangeCatalog,
+    range_catalog: Arc<RangeCatalog>,
     last_replayed_wal_len: u64,
     /// Guard of the COPY the last write belonged to, taken by the caller that
     /// owns the commit (autocommit here, `Session` for a transaction).
@@ -282,7 +282,7 @@ pub struct Database {
 #[derive(Debug)]
 struct OpenerSnapshot {
     engine: SqlEngine,
-    range_catalog: RangeCatalog,
+    range_catalog: Arc<RangeCatalog>,
     wal_len: u64,
 }
 
@@ -301,32 +301,6 @@ pub struct RangeCatalogStatusSnapshot {
     pub active_range_count: usize,
     pub last_split_tx_id: Option<u64>,
     pub last_merge_tx_id: Option<u64>,
-}
-
-impl RangeCatalogStatusSnapshot {
-    fn from_replayed_records(records: &[CommitRecord]) -> Self {
-        let mut last_split_tx_id = None;
-        let mut last_merge_tx_id = None;
-        for record in records {
-            for mutation in &record.mutations {
-                match mutation {
-                    Mutation::SplitRange { .. } => {
-                        last_split_tx_id = Some(record.tx_id.0);
-                    }
-                    Mutation::MergeRanges { .. } => {
-                        last_merge_tx_id = Some(record.tx_id.0);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let catalog = RangeCatalog::rebuild(records).unwrap_or_default();
-        Self {
-            active_range_count: catalog.active_range_ids().len(),
-            last_split_tx_id,
-            last_merge_tx_id,
-        }
-    }
 }
 
 impl SharedDatabase {
@@ -529,14 +503,13 @@ impl SharedDatabase {
                 Err(_) => return rejected_outcome("57P03", "query worker is busy", None),
             };
             let snapshot = proposal.shared_snapshot();
-            let wal_len = proposal.snapshot_wal_len();
             let shared = self.clone();
             let budget = ExecutionBudget::new(deadlines.submission.into_std());
             let _cancel = CancelExecution(budget.clone());
             let work = unit.clone();
             let execute = tokio::task::spawn_blocking(move || {
                 let _worker = worker;
-                work.prepare(shared, &snapshot, wal_len, budget)
+                work.prepare(shared, &snapshot, budget)
             });
             let prepared = match tokio::time::timeout_at(deadlines.submission, execute).await {
                 Ok(Ok(prepared)) => prepared,
@@ -708,8 +681,7 @@ impl SharedDatabase {
                     .root_range
                     .begin_proposal_until(deadlines.submission)
                     .await?;
-                let prepared = RangeCatalog::rebuild(proposal.snapshot_records())
-                    .and_then(|catalog| prepare(&catalog));
+                let prepared = prepare(proposal.range_catalog());
                 let (mutation, result) = match prepared {
                     Ok(value) => value,
                     Err(error) => {
@@ -832,33 +804,37 @@ impl Database {
     /// checkpoint; the pinned records stay immutable for stamping.
     fn checkpoint_database(
         shared: SharedDatabase,
-        snapshot_records: &[CommitRecord],
-        wal_len: u64,
+        snapshot: &opendb_consensus::root_range::SemanticAppendSnapshot,
         clock_micros: i64,
         budget: ExecutionBudget,
-        projection_bytes: usize,
-    ) -> OpenDbResult<Self> {
-        let mut engine = SqlEngine::default();
-        engine.use_execution_budget(budget, projection_bytes);
-        for record in snapshot_records {
-            engine.check_execution()?;
-            engine.apply_committed(record.clone())?;
-        }
-        engine.set_clock_micros(Some(clock_micros));
-        Ok(Self {
+    ) -> Self {
+        let (projection, range_catalog, next_tx, wal_len) = snapshot.sql_state();
+        Self {
             shared,
-            engine,
-            range_catalog: RangeCatalog::rebuild(snapshot_records)?,
+            engine: SqlEngine::checkpoint(projection, next_tx, clock_micros, budget),
+            range_catalog,
             last_replayed_wal_len: wal_len,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
-        })
+        }
     }
 
     /// Builds a session-local `Database` projection (engine + range catalog)
     /// over shared storage. The projection is rebuilt from the commit stream at
     /// attach time; later appends are picked up by `refresh_engine_from_wal`.
     pub async fn attach(shared: SharedDatabase) -> OpenDbResult<Self> {
+        if shared.root_range.is_raft_backed() {
+            let snapshot = shared.root_range.pin_semantic_snapshot().await?;
+            let (projection, range_catalog, next_tx, last_replayed_wal_len) = snapshot.sql_state();
+            return Ok(Self {
+                shared,
+                engine: SqlEngine::from_projection(projection, next_tx),
+                range_catalog,
+                last_replayed_wal_len,
+                #[cfg(test)]
+                refresh_engine_from_wal_replay_count: 0,
+            });
+        }
         let (records, last_replayed_wal_len) = shared.root_range.replay_with_wal_len().await?;
         let range_catalog = RangeCatalog::rebuild(&records)?;
         let engine = SqlEngine::from_commits(records)?;
@@ -866,7 +842,7 @@ impl Database {
         Ok(Self {
             shared,
             engine,
-            range_catalog,
+            range_catalog: Arc::new(range_catalog),
             last_replayed_wal_len,
             last_copy_guard: None,
             #[cfg(test)]
@@ -1046,6 +1022,16 @@ impl Database {
         produced_records: &mut Vec<CommitRecord>,
         reserve: &mut impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<QueryResult> {
+        self.execute_buffered_with_order_keys(statement, produced_records, reserve, &mut None)
+    }
+
+    fn execute_buffered_with_order_keys(
+        &mut self,
+        statement: Statement,
+        produced_records: &mut Vec<CommitRecord>,
+        reserve: &mut impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
+        sort_keys: &mut Option<Vec<opendb_storage::commit_stream::Value>>,
+    ) -> OpenDbResult<QueryResult> {
         // Transaction control is owned by `Session`, which holds the open
         // buffer. Letting `BEGIN`/`COMMIT`/`ROLLBACK` reach the engine here
         // would make them no-op command tags that silently bypass that buffer.
@@ -1060,7 +1046,6 @@ impl Database {
 
         self.engine.check_execution()?;
         if let Statement::InsertBatch(rows) = statement {
-            let _checkpoint_copy = self.engine.reserve_checkpoint_clone()?;
             let checkpoint = self.transaction_opener();
             let mut records = Vec::with_capacity(rows.len());
             let mut results = Vec::with_capacity(rows.len());
@@ -1088,7 +1073,6 @@ impl Database {
             // handed to the transaction buffer (`buffered`); a statement failing
             // halfway through therefore leaves neither the WAL nor the engine
             // with the rows its predecessors produced.
-            let _checkpoint_copy = self.engine.reserve_checkpoint_clone()?;
             let checkpoint = self.transaction_opener();
             let mut block_records: Vec<CommitRecord> = Vec::new();
             for inner_statement in inner {
@@ -1111,8 +1095,13 @@ impl Database {
         }
 
         match self.engine.prepare_with_reservation(statement, reserve)? {
-            PreparedQuery::Read { result, route } => {
+            PreparedQuery::Read {
+                result,
+                route,
+                order_keys,
+            } => {
                 let _target_range_id = self.resolve_route(&route)?;
+                *sort_keys = order_keys;
                 Ok(result)
             }
             PreparedQuery::SkippedInsert { result, route, .. } => {
@@ -1130,7 +1119,7 @@ impl Database {
                 // A COPY record carries the guard the commit path re-validates
                 // against the durable stream; other writes carry none.
                 self.last_copy_guard = copy_guard;
-                self.engine.apply_committed(record.clone())?;
+                self.engine.apply_buffered_record(&record)?;
                 produced_records.push(record);
                 if let Some(rows) = returning_result {
                     Ok(rows)
@@ -1386,6 +1375,16 @@ impl Database {
         {
             self.refresh_engine_from_wal_replay_count += 1;
         }
+        if self.shared.root_range.is_raft_backed() {
+            let snapshot = self.shared.root_range.pin_semantic_snapshot().await?;
+            let (projection, range_catalog, next_tx, wal_len) = snapshot.sql_state();
+            let clock = self.engine.clock_micros();
+            self.engine = SqlEngine::from_projection(projection, next_tx);
+            self.engine.set_clock_micros(clock);
+            self.range_catalog = range_catalog;
+            self.last_replayed_wal_len = wal_len;
+            return Ok(());
+        }
         let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
         #[cfg(test)]
         let records = {
@@ -1400,8 +1399,10 @@ impl Database {
             }
             injected
         };
-        self.range_catalog = RangeCatalog::rebuild(&records)?;
+        self.range_catalog = Arc::new(RangeCatalog::rebuild(&records)?);
+        let clock = self.engine.clock_micros();
         self.engine = SqlEngine::from_commits(records)?;
+        self.engine.set_clock_micros(clock);
         self.last_replayed_wal_len = wal_len;
         Ok(())
     }
@@ -1821,11 +1822,6 @@ fn replay_results_match(expected: &ForwardResult, actual: &ForwardResult) -> boo
                         }
                         true
                     }
-                    (Some(keys), Some(actual_keys))
-                        if keys.is_empty() && actual_keys.is_empty() =>
-                    {
-                        lr == rr
-                    }
                     _ => false,
                 }
         }
@@ -1897,24 +1893,11 @@ impl LeaderUnit {
     fn prepare(
         self,
         shared: SharedDatabase,
-        snapshot: &[CommitRecord],
-        wal_len: u64,
+        snapshot: &opendb_consensus::root_range::SemanticAppendSnapshot,
         budget: ExecutionBudget,
     ) -> Result<PreparedUnit, (OpenDbError, Option<usize>)> {
         use opendb_storage::wal::bounded_json_len;
         let mut retained = budget.memory();
-        let mut projection_bytes = 0usize;
-        for record in snapshot {
-            let bytes =
-                bounded_json_len(record, 64 * 1024 * 1024).map_err(|error| (error, None))?;
-            // The persisted JSON undercounts the map nodes and copies in the
-            // private projection and its commit history.
-            projection_bytes =
-                projection_bytes.saturating_add(bytes.saturating_mul(5).saturating_add(256));
-        }
-        retained
-            .grow(projection_bytes)
-            .map_err(|error| (error, None))?;
         if let Some(expect) = &self.expect {
             let bytes =
                 bounded_json_len(expect, MAX_REPLAY_BYTES).map_err(|error| (error, None))?;
@@ -1922,15 +1905,8 @@ impl LeaderUnit {
                 .grow(bytes.saturating_mul(4))
                 .map_err(|error| (error, None))?;
         }
-        let mut checkpoint = Database::checkpoint_database(
-            shared,
-            snapshot,
-            wal_len,
-            self.clock_micros,
-            budget.clone(),
-            projection_bytes,
-        )
-        .map_err(|error| (error, None))?;
+        let mut checkpoint =
+            Database::checkpoint_database(shared, snapshot, self.clock_micros, budget.clone());
         let mut records = Vec::new();
         let mut results = Vec::new();
         let mut remaining = MAX_REPLAY_BYTES;
@@ -1960,10 +1936,15 @@ impl LeaderUnit {
                     ),
                 )));
             }
-            let order = replay_order_column(&statement);
+            let mut sort_keys = None;
             let prior_records = records.len();
             let result = checkpoint
-                .execute_buffered(statement, &mut records, &mut |_| Ok(()))
+                .execute_buffered_with_order_keys(
+                    statement,
+                    &mut records,
+                    &mut |_| Ok(()),
+                    &mut sort_keys,
+                )
                 .map_err(|error| failure(replay_statement_error(expected, error)))?;
             for record in &records[prior_records..] {
                 let bytes = bounded_json_len(record, 15 * 1024 * 1024).map_err(failure)?;
@@ -1972,7 +1953,9 @@ impl LeaderUnit {
                     .map_err(failure)?;
             }
             let mut forwarded = to_forward_result(result);
-            set_replay_order_keys(&mut forwarded, order);
+            if let ForwardResult::Rows { order_keys, .. } = &mut forwarded {
+                *order_keys = sort_keys;
+            }
             if self.limit_results || self.expect.is_some() {
                 let bytes = bounded_json_len(&forwarded, remaining).map_err(failure)?;
                 remaining -= bytes;
@@ -1998,49 +1981,6 @@ fn replay_statement_error(expected: Option<&ForwardResult>, error: OpenDbError) 
         ))
     } else {
         error
-    }
-}
-
-fn replay_order_column(statement: &Statement) -> Option<String> {
-    match statement {
-        Statement::SelectAll {
-            order_by: Some(order),
-            ..
-        } => Some(order.column.clone()),
-        Statement::Select {
-            order_by: Some(order),
-            ..
-        } => Some(match &order.qualifier {
-            Some(table) => format!("{table}.{}", order.column),
-            None => order.column.clone(),
-        }),
-        _ => None,
-    }
-}
-
-fn set_replay_order_keys(result: &mut ForwardResult, order: Option<String>) {
-    if let (
-        Some(order),
-        ForwardResult::Rows {
-            columns,
-            rows,
-            order_keys,
-            ..
-        },
-    ) = (order, result)
-    {
-        *order_keys = Some(
-            columns
-                .iter()
-                .position(|column| *column == order)
-                .or_else(|| {
-                    order
-                        .rsplit_once('.')
-                        .and_then(|(_, name)| columns.iter().position(|column| column == name))
-                })
-                .map(|index| rows.iter().map(|row| row[index].clone()).collect())
-                .unwrap_or_default(),
-        );
     }
 }
 
@@ -2482,7 +2422,10 @@ impl Session {
             ));
         }
         match &statement {
-            Statement::Begin => return self.begin_transaction().await,
+            Statement::Begin => {
+                let clock = autocommit_clock.unwrap_or_else(opendb_sql::executor::now_micros);
+                return self.begin_transaction(clock).await;
+            }
             Statement::Commit => return self.commit_transaction().await,
             _ => {}
         }
@@ -2649,7 +2592,7 @@ impl Session {
 
     /// Opens a transaction on this session. Errors if it already has one open
     /// (no nested transactions yet — Drizzle uses savepoints for nesting).
-    async fn begin_transaction(&mut self) -> OpenDbResult<QueryResult> {
+    async fn begin_transaction(&mut self, clock_micros: i64) -> OpenDbResult<QueryResult> {
         if self.transaction.is_some() {
             return Err(OpenDbError::Sql(
                 "BEGIN: a transaction is already open".to_owned(),
@@ -2657,7 +2600,6 @@ impl Session {
         }
         // No projection capture here: the transaction's read view is only
         // meaningful once its first statement has replayed the commit stream.
-        let clock_micros = opendb_sql::executor::now_micros();
         self.txn_clock_micros = Some(clock_micros);
         self.transaction = Some(TransactionBuffer {
             opener: None,
@@ -2760,19 +2702,21 @@ impl Session {
 impl DatabaseRecoveryStatus {
     /// Reports the live durable state without holding a session projection.
     async fn compute(root_range: &RootRange) -> OpenDbResult<Self> {
-        let (records, _) = root_range.replay_with_wal_len().await?;
-        Ok(Self::from_replayed_records(&records))
-    }
-
-    fn from_replayed_records(records: &[CommitRecord]) -> Self {
-        Self {
-            root_descriptor_known: records.first().is_some_and(CommitRecord::is_root_bootstrap),
+        let snapshot = root_range.pin_semantic_snapshot().await?;
+        let tail = snapshot.last_applied_ids();
+        let (last_split_tx_id, last_merge_tx_id) = snapshot.last_range_changes();
+        Ok(Self {
+            root_descriptor_known: tail.is_some(),
             wal_replay_completed: true,
-            last_replayed_tx_id: records.last().map(|record| record.tx_id.0),
-            last_replayed_ts: records.last().map(|record| record.ts.0),
+            last_replayed_tx_id: tail.map(|(tx_id, _)| tx_id),
+            last_replayed_ts: tail.map(|(_, ts)| ts),
             archive_metadata_replayed: true,
-            range_catalog: RangeCatalogStatusSnapshot::from_replayed_records(records),
-        }
+            range_catalog: RangeCatalogStatusSnapshot {
+                active_range_count: snapshot.range_catalog().active_range_ids().len(),
+                last_split_tx_id,
+                last_merge_tx_id,
+            },
+        })
     }
 }
 
@@ -3342,6 +3286,112 @@ mod session_txn {
     };
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn round_2_replay_compares_hidden_sort_key_ties() {
+        use super::{ForwardOutcome, Instant, LeaderUnit, UnitMode, UnitStatement};
+
+        let directory = tempfile::tempdir().unwrap();
+        let shared = SharedDatabase::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        let mut writer = Session::open(shared.clone()).await.unwrap();
+        writer
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT, rank INT)")
+            .await
+            .unwrap();
+        writer
+            .execute_sql("INSERT INTO items VALUES (1, 'A', 2), (2, 'B', 2), (3, 'C', 3)")
+            .await
+            .unwrap();
+        let mut unit = LeaderUnit {
+            clock_micros: 123,
+            statements: vec![UnitStatement::Sql(
+                "SELECT name FROM items ORDER BY rank".into(),
+            )],
+            expect: Some(vec![]),
+            mode: UnitMode::DryRun,
+            limit_results: true,
+        };
+        let run = |unit: LeaderUnit| {
+            let shared = shared.clone();
+            async move {
+                shared
+                    .execute_leader_unit(&unit, shared.unit_deadlines(Instant::now()))
+                    .await
+            }
+        };
+        let result = run(unit.clone()).await;
+        let ForwardOutcome::Completed { results } = result else {
+            panic!("dry-run SELECT failed: {result:?}");
+        };
+        writer
+            .execute_sql("UPDATE items SET name = 'B' WHERE id = 1")
+            .await
+            .unwrap();
+        writer
+            .execute_sql("UPDATE items SET name = 'A' WHERE id = 2")
+            .await
+            .unwrap();
+        unit.expect = Some(results);
+        unit.mode = UnitMode::Commit;
+        assert!(matches!(
+            run(unit.clone()).await,
+            ForwardOutcome::Completed { .. }
+        ));
+
+        writer
+            .execute_sql("UPDATE items SET rank = 1 WHERE id = 3")
+            .await
+            .unwrap();
+        assert!(
+            matches!(run(unit).await, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "40001")
+        );
+    }
+
+    #[tokio::test]
+    async fn round_2_small_write_after_large_history() {
+        use super::{ForwardOutcome, Instant, LeaderUnit, UnitStatement};
+
+        let directory = tempfile::tempdir().unwrap();
+        let shared = SharedDatabase::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        let mut writer = Session::open(shared.clone()).await.unwrap();
+        writer
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)")
+            .await
+            .unwrap();
+        writer
+            .execute_sql("INSERT INTO items VALUES (1, '')")
+            .await
+            .unwrap();
+        let payload = "x".repeat(1024 * 1024);
+        for _ in 0..13 {
+            writer
+                .execute_sql(&format!(
+                    "UPDATE items SET payload = '{payload}' WHERE id = 1"
+                ))
+                .await
+                .unwrap();
+        }
+        writer
+            .execute_sql("DELETE FROM items WHERE id = 1")
+            .await
+            .unwrap();
+        let unit = LeaderUnit::autocommit(
+            UnitStatement::Sql("INSERT INTO items VALUES (2, '')".into()),
+            123,
+            true,
+        );
+        let result = shared
+            .execute_leader_unit(&unit, shared.unit_deadlines(Instant::now()))
+            .await;
+        assert!(
+            matches!(result, ForwardOutcome::Committed { .. }),
+            "{result:?}"
+        );
+    }
 
     #[tokio::test]
     async fn raft_recovers_local_sql_writes_after_reopen() {
