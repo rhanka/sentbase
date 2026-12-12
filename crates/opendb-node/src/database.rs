@@ -1,9 +1,13 @@
 use crate::pgwire::CopyLimits;
 use opendb_common::{OpenDbError, OpenDbResult, RangeId};
 use opendb_consensus::commit_worker::CommitWorker;
-use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
+use opendb_consensus::root_range::{
+    RootRange, RootRangeCommand, RootRangeLogId, RootRangePeerServer,
+};
+use opendb_consensus::write_unit::{ForwardOutcome, ForwardResult, UnitMode};
 use opendb_sql::{
     ast::{CopyBinding, QueryResult, Statement},
+    execution_budget::ExecutionBudget,
     executor::{CopyCommitGuard, PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
 };
 use opendb_storage::{
@@ -15,7 +19,47 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{Notify, OwnedMutexGuard};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
+use tokio::time::Instant;
+
+const MAX_REPLAY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_REPLAY_STATEMENTS: usize = 128;
+
+#[derive(Clone, Copy)]
+struct UnitDeadlines {
+    started: Instant,
+    submission: Instant,
+    outcome: Instant,
+    retry: std::time::Duration,
+}
+
+#[derive(Clone, Debug)]
+enum UnitStatement {
+    Sql(String),
+    Parsed(Box<Statement>),
+}
+
+#[derive(Clone, Debug)]
+struct LeaderUnit {
+    clock_micros: i64,
+    statements: Vec<UnitStatement>,
+    expect: Option<Vec<ForwardResult>>,
+    mode: UnitMode,
+    limit_results: bool,
+}
+
+struct CancelExecution(ExecutionBudget);
+
+impl Drop for CancelExecution {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct PreparedUnit {
+    records: Vec<CommitRecord>,
+    results: Vec<ForwardResult>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProposedRangeSplit {
@@ -53,25 +97,8 @@ pub struct RangeMergeProposalResult {
 #[derive(Clone, Debug)]
 pub struct SharedDatabase {
     root_range: Arc<RootRange>,
-    /// Phase E.2 (2026-05-24) — funnel all autocommit / batch writes
-    /// through a single tokio task that drains the queue, validates,
-    /// and coalesces fsync across concurrent clients. Falls back to
-    /// `root_range.apply_committed*` directly only for the raft path
-    /// (which has its own consensus serialization).
-    commit_worker: CommitWorker,
-    /// The node's single write serialisation point. Every durable append a
-    /// client can trigger — autocommit statements, `DO` batches, transaction
-    /// COMMIT and admin split/merge — takes this lock, re-derives the next
-    /// `tx_id` from the canonical commit stream while holding it, and hands
-    /// the already-numbered records to the commit worker *before* releasing it.
-    ///
-    /// Without it two sessions sitting on the same WAL tail stamp the same
-    /// `tx_id` and the loser aborts a valid transaction (the worker rejects
-    /// the batch on the "strictly increasing tx_id" replay invariant). With
-    /// it, ids are allocated and records are queued in one atomic step, so
-    /// concurrent writers coalesce into a single commit-worker round instead
-    /// of colliding, and each record is validated against the tail it is
-    /// actually appended to.
+    /// Standalone WAL writer and its session reservation state.
+    commit_worker: Option<CommitWorker>,
     write_sequencer: Arc<tokio::sync::Mutex<()>>,
     reservations: Arc<KeyReservations>,
     peer_server: Option<Arc<RootRangePeerServer>>,
@@ -79,6 +106,7 @@ pub struct SharedDatabase {
     /// Shared through an `Arc` so every session clone observes the same
     /// deadlines once `main` configures them at startup.
     forward_config: Arc<ForwardRuntimeConfig>,
+    query_worker: Arc<Semaphore>,
     /// Test-only switch that makes the next durable append land a record the
     /// SQL projection cannot rebuild. Lets the tests drive the post-durability
     /// failure path (a record that reached the WAL but cannot be replayed into
@@ -324,7 +352,8 @@ impl SharedDatabase {
             Err(OpenDbError::NotLeader { .. }) => {}
             Err(error) => return Err(error),
         }
-        let commit_worker = CommitWorker::spawn(Arc::clone(&root_range));
+        let commit_worker =
+            (!root_range.is_raft_backed()).then(|| CommitWorker::spawn(Arc::clone(&root_range)));
         Ok(Self {
             root_range,
             commit_worker,
@@ -332,6 +361,7 @@ impl SharedDatabase {
             reservations: Arc::new(KeyReservations::default()),
             peer_server,
             forward_config: Arc::new(ForwardRuntimeConfig::default()),
+            query_worker: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             fail_next_projection: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -394,6 +424,16 @@ impl SharedDatabase {
         )
     }
 
+    fn unit_deadlines(&self, started: Instant) -> UnitDeadlines {
+        let budgets = self.write_budgets();
+        UnitDeadlines {
+            started,
+            submission: started + budgets.submission,
+            outcome: started + budgets.deadline,
+            retry: budgets.discovery,
+        }
+    }
+
     pub fn not_leader_retry_ms(&self) -> u64 {
         self.forward_config
             .not_leader_retry_ms
@@ -405,15 +445,13 @@ impl SharedDatabase {
     /// failures never sent SQL and may re-enter leader resolution
     /// within `R`; `AfterSend` failures follow the mode table in §3.7.
     #[cfg(feature = "test-forward-auth")]
-    pub async fn forward_to_leader(
+    async fn forward_to_leader(
         &self,
         leader_id: u64,
         unit: &opendb_consensus::forward::WriteUnit,
         request_id: u64,
-    ) -> Result<
-        opendb_consensus::forward::ForwardOutcome,
-        opendb_consensus::forward::ForwardClientError,
-    > {
+        deadlines: UnitDeadlines,
+    ) -> Result<ForwardOutcome, opendb_consensus::forward::ForwardClientError> {
         use opendb_consensus::forward::ForwardClientError;
         let addr = {
             let peers = self
@@ -432,216 +470,135 @@ impl SharedDatabase {
             .forward_config
             .self_node_id
             .load(std::sync::atomic::Ordering::SeqCst);
-        let budgets = self.write_budgets();
-        opendb_consensus::forward::forward_unit(
+        opendb_consensus::forward::forward_unit_until(
             &addr,
             self_node_id,
             leader_id,
             unit,
-            budgets.submission,
-            budgets.deadline,
+            deadlines.submission,
+            deadlines.outcome,
             request_id,
         )
         .await
     }
 
-    /// Leader-side execution of one forwarded unit (design §3.1): pin
-    /// the snapshot at `B`, execute on a private checkpoint with the
-    /// captured clock, fence state-dependent answers through Rule N,
-    /// and submit writes through Rule P. A stale base reprepares within
-    /// `S'`; an outcome-unknown submission never retries.
     #[cfg(feature = "test-forward-auth")]
     pub async fn execute_forward_unit(
         &self,
         envelope: opendb_consensus::forward::ForwardEnvelope,
-    ) -> opendb_consensus::forward::ForwardOutcome {
-        use opendb_consensus::forward::{ForwardOutcome, UnitMode};
-        const MAX_SERIALIZED: usize = 3 * 1024 * 1024;
-        if envelope.statements.is_empty() {
-            return rejected_outcome("54000", "forward unit has no statements", None);
-        }
-        let mut serialized_prefix = 0usize;
-        for sql in &envelope.statements {
-            serialized_prefix += sql.len() + 16;
-            if serialized_prefix > MAX_SERIALIZED {
-                return rejected_outcome(
-                    "54000",
-                    "forward unit exceeds the 3 MiB cumulative cap",
-                    None,
-                );
-            }
-        }
-        let submission_deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(envelope.submission_ms);
+    ) -> ForwardOutcome {
+        let unit = LeaderUnit {
+            clock_micros: envelope.clock_micros,
+            statements: envelope
+                .statements
+                .into_iter()
+                .map(UnitStatement::Sql)
+                .collect(),
+            expect: envelope.expect,
+            mode: envelope.mode,
+            limit_results: true,
+        };
+        let deadlines = UnitDeadlines {
+            started: Instant::now(),
+            submission: envelope.submission_deadline,
+            outcome: envelope.outcome_deadline,
+            retry: std::time::Duration::ZERO,
+        };
+        self.execute_leader_unit(&unit, deadlines).await
+    }
 
-        'reprepare: loop {
-            let budget = submission_deadline.saturating_duration_since(std::time::Instant::now());
-            if budget.is_zero() {
-                return rejected_outcome(
-                    "57P03",
-                    "submission budget exhausted before execution",
-                    None,
-                );
-            }
-            let proposal = match self.root_range.begin_proposal(budget).await {
+    async fn execute_leader_unit(
+        &self,
+        unit: &LeaderUnit,
+        deadlines: UnitDeadlines,
+    ) -> ForwardOutcome {
+        if let Err(error) = unit.validate() {
+            return error_to_rejected(&error, None);
+        }
+        loop {
+            let proposal = match self
+                .root_range
+                .begin_proposal_until(deadlines.submission)
+                .await
+            {
                 Ok(proposal) => proposal,
                 Err(error) => return error_to_rejected(&error, None),
             };
-            let mut checkpoint = match Database::checkpoint_database(
-                self.clone(),
-                proposal.snapshot_records(),
-                proposal.snapshot_wal_len(),
-            ) {
-                Ok(database) => database,
-                Err(error) => {
-                    return rejected_outcome(
-                        "XX000",
-                        format!("leader checkpoint rebuild failed: {error}"),
-                        None,
-                    );
+            let worker = match Arc::clone(&self.query_worker).try_acquire_owned() {
+                Ok(worker) => worker,
+                Err(_) => return rejected_outcome("57P03", "query worker is busy", None),
+            };
+            let snapshot = proposal.shared_snapshot();
+            let wal_len = proposal.snapshot_wal_len();
+            let shared = self.clone();
+            let budget = ExecutionBudget::new(deadlines.submission.into_std());
+            let _cancel = CancelExecution(budget.clone());
+            let work = unit.clone();
+            let execute = tokio::task::spawn_blocking(move || {
+                let _worker = worker;
+                work.prepare(shared, &snapshot, wal_len, budget)
+            });
+            let prepared = match tokio::time::timeout_at(deadlines.submission, execute).await {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(error)) => return rejected_outcome("XX000", error.to_string(), None),
+                Err(_) => {
+                    return rejected_outcome("57P03", "SQL preparation deadline expired", None);
                 }
             };
-            let last_index = envelope.statements.len() - 1;
-            let mut records: Vec<CommitRecord> = Vec::new();
-            let mut results: Vec<opendb_consensus::forward::ForwardResult> = Vec::new();
-            let mut failure: Option<ForwardOutcome> = None;
-            for (index, sql) in envelope.statements.iter().enumerate() {
-                if std::time::Instant::now() >= submission_deadline {
-                    failure = Some(
-                        match proposal
-                            .confirm_read_index(
-                                submission_deadline
-                                    .saturating_duration_since(std::time::Instant::now()),
-                            )
-                            .await
-                        {
-                            Ok(()) => rejected_outcome(
-                                "54000",
-                                "submission budget exceeded during execution",
-                                Some(index),
-                            ),
-                            Err(fence) => error_to_rejected(&fence, Some(index)),
-                        },
-                    );
-                    break;
-                }
-                let statement = match opendb_sql::parser::parse_at(sql, envelope.clock_micros) {
-                    Ok(statement) => statement,
-                    Err(error) => {
-                        failure = Some(error_to_rejected(&error, Some(index)));
-                        break;
-                    }
-                };
-                if envelope.mode == UnitMode::DryRun
-                    && !forward_replay_allowed(&statement, &checkpoint.engine)
-                {
-                    failure = Some(rejected_outcome(
-                        if index < last_index { "40001" } else { "0A000" },
-                        "statement is not allowed in transaction replay",
-                        Some(index),
-                    ));
-                    break;
-                }
-                match checkpoint.execute_buffered(statement, &mut records, &mut |_| Ok(())) {
-                    Ok(result) => {
-                        let forwarded = to_forward_result(&result);
-                        let encoded = serde_json::to_vec(&forwarded)
-                            .map(|bytes| bytes.len())
-                            .unwrap_or(usize::MAX);
-                        if encoded > MAX_SERIALIZED {
-                            failure = Some(
-                                match proposal
-                                    .confirm_read_index(
-                                        submission_deadline
-                                            .saturating_duration_since(std::time::Instant::now()),
-                                    )
-                                    .await
-                                {
-                                    Ok(()) => rejected_outcome(
-                                        "54000",
-                                        "forwarded result exceeds the 3 MiB cap",
-                                        Some(index),
-                                    ),
-                                    Err(fence) => error_to_rejected(&fence, Some(index)),
-                                },
+            let error = match prepared {
+                Ok(prepared) if unit.mode == UnitMode::Commit && !prepared.records.is_empty() => {
+                    match proposal
+                        .commit_until(prepared.records, deadlines.outcome)
+                        .await
+                    {
+                        Ok(outcome) if outcome.applied => {
+                            return ForwardOutcome::Committed {
+                                log_id: outcome.log_id,
+                                first_tx_id: outcome.first_tx_id,
+                                last_tx_id: outcome.last_tx_id,
+                                record_count: outcome.record_count,
+                                results: prepared.results,
+                            };
+                        }
+                        Ok(outcome) => {
+                            return rejected_outcome(
+                                "XX000",
+                                outcome
+                                    .rejected_reason
+                                    .unwrap_or_else(|| "committed no-op".to_owned()),
+                                None,
                             );
-                            break;
                         }
-                        results.push(forwarded);
-                    }
-                    Err(error) => {
-                        failure = Some(
-                            match proposal
-                                .confirm_read_index(
-                                    submission_deadline
-                                        .saturating_duration_since(std::time::Instant::now()),
-                                )
-                                .await
-                            {
-                                Ok(()) => error_to_rejected(&error, Some(index)),
-                                Err(fence) => error_to_rejected(&fence, Some(index)),
-                            },
-                        );
-                        break;
+                        Err(OpenDbError::OutcomeUnknown(message)) => {
+                            return ForwardOutcome::Unknown { message };
+                        }
+                        Err(error) => error,
                     }
                 }
-            }
-            if let Some(failure) = failure {
-                return failure;
-            }
-            if envelope.mode == UnitMode::DryRun || records.is_empty() {
-                return match proposal
-                    .confirm_read_index(
-                        submission_deadline.saturating_duration_since(std::time::Instant::now()),
-                    )
-                    .await
-                {
-                    Ok(()) => ForwardOutcome::Completed { results },
-                    Err(fence) => error_to_rejected(&fence, None),
-                };
-            }
-            match proposal.commit(records).await {
-                Ok(outcome) if outcome.applied => {
-                    return ForwardOutcome::Committed {
-                        first_tx_id: outcome.first_tx_id,
-                        last_tx_id: outcome.last_tx_id,
-                        record_count: outcome.record_count,
-                        results,
-                    };
-                }
-                Ok(outcome) => {
-                    return rejected_outcome(
-                        "XX000",
-                        outcome
-                            .rejected_reason
-                            .unwrap_or_else(|| "committed no-op".to_owned()),
-                        None,
-                    );
-                }
-                Err(OpenDbError::Busy(message)) if message == "stale proposal base" => {
-                    continue 'reprepare;
-                }
-                Err(OpenDbError::OutcomeUnknown(message)) => {
-                    return ForwardOutcome::Unknown { message };
-                }
-                Err(error) => {
-                    // State-dependent submission failures (for example
-                    // the fenced 22003 overflow) answer through Rule N.
-                    let remaining =
-                        submission_deadline.saturating_duration_since(std::time::Instant::now());
-                    let fenced = match self.root_range.begin_proposal(remaining).await {
-                        Ok(fresh) => {
-                            let fenced = fresh.confirm_read_index(remaining).await;
-                            drop(fresh);
-                            fenced
+                prepared => {
+                    match proposal
+                        .confirm_read_index(
+                            deadlines
+                                .submission
+                                .saturating_duration_since(Instant::now()),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            return match prepared {
+                                Ok(prepared) => ForwardOutcome::Completed {
+                                    results: prepared.results,
+                                },
+                                Err((error, index)) => error_to_rejected(&error, index),
+                            };
                         }
-                        Err(fence_error) => Err(fence_error),
-                    };
-                    return match fenced {
-                        Ok(()) => error_to_rejected(&error, None),
-                        Err(fence) => error_to_rejected(&fence, None),
-                    };
+                        Err(error) => error,
+                    }
                 }
+            };
+            match error {
+                OpenDbError::Busy(ref message) if message == "stale proposal base" => continue,
+                error => return error_to_rejected(&error, None),
             }
         }
     }
@@ -685,7 +642,13 @@ impl SharedDatabase {
         } else {
             records
         };
-        self.commit_worker.commit(batch).await
+        self.commit_worker
+            .as_ref()
+            .ok_or_else(|| {
+                OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
+            })?
+            .commit(batch)
+            .await
     }
 
     /// `append` for a batch carrying COPY records. Under the same write
@@ -718,41 +681,89 @@ impl SharedDatabase {
             .last()
             .map(|record| record.tx_id.0)
             .unwrap_or_default();
-        let batch: Vec<CommitRecord> = records
-            .into_iter()
-            .enumerate()
-            .map(|(offset, record)| renumber_record(record, base + 1 + offset as u64))
-            .collect();
+        let mut batch = Vec::with_capacity(records.len());
+        for (offset, record) in records.into_iter().enumerate() {
+            let tx_id = checked_tx_id(base, offset)?;
+            batch.push(renumber_record(record, tx_id));
+        }
         let mut canonical = SqlEngine::from_commits(durable)?;
         canonical.validate_copy_commits(&batch, &guards)?;
-        self.commit_worker.commit(batch).await
+        self.commit_worker
+            .as_ref()
+            .ok_or_else(|| {
+                OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
+            })?
+            .commit(batch)
+            .await
     }
 
-    /// Submit one consensus-routed metadata command with a tx id allocated
-    /// against the live WAL tail under the write sequencer. Same serialisation
-    /// point as every other append, so a concurrent `CREATE TABLE` or admin
-    /// split cannot take the id this command is about to stamp.
-    async fn submit_renumbered(&self, mutations: Vec<Mutation>) -> OpenDbResult<u64> {
+    async fn submit_admin<T>(
+        &self,
+        prepare: impl Fn(&RangeCatalog) -> OpenDbResult<(Mutation, T)>,
+    ) -> OpenDbResult<(u64, T)> {
+        if self.root_range.is_raft_backed() {
+            let deadlines = self.unit_deadlines(Instant::now());
+            loop {
+                let proposal = self
+                    .root_range
+                    .begin_proposal_until(deadlines.submission)
+                    .await?;
+                let prepared = RangeCatalog::rebuild(proposal.snapshot_records())
+                    .and_then(|catalog| prepare(&catalog));
+                let (mutation, result) = match prepared {
+                    Ok(value) => value,
+                    Err(error) => {
+                        match proposal
+                            .confirm_read_index(
+                                deadlines
+                                    .submission
+                                    .saturating_duration_since(Instant::now()),
+                            )
+                            .await
+                        {
+                            Err(OpenDbError::Busy(message)) if message == "stale proposal base" => {
+                                continue;
+                            }
+                            fence => fence?,
+                        }
+                        return Err(error);
+                    }
+                };
+                let record = CommitRecord::new(
+                    opendb_common::TransactionId(0),
+                    opendb_common::LogicalTimestamp(0),
+                    vec![mutation],
+                );
+                match proposal.commit_until(vec![record], deadlines.outcome).await {
+                    Err(OpenDbError::Busy(message)) if message == "stale proposal base" => continue,
+                    outcome => {
+                        return Ok((
+                            outcome?
+                                .into_applied()?
+                                .first_tx_id
+                                .expect("admin write allocated an ID"),
+                            result,
+                        ));
+                    }
+                }
+            }
+        }
+
         let _sequencer = self.write_sequencer.lock().await;
-        let (tail_records, _) = self.root_range.replay_with_wal_len().await?;
-        let base_tx = tail_records
-            .last()
-            .map(|record| record.tx_id.0)
-            .unwrap_or_default();
-        let tx_id = checked_tx_id(base_tx, 0)?;
+        self.root_range.check_proposal_leader()?;
+        let records = self.root_range.replay().await?;
+        let catalog = RangeCatalog::rebuild(&records)?;
+        let (mutation, result) = prepare(&catalog)?;
+        let tx_id = checked_tx_id(records.last().map_or(0, |record| record.tx_id.0), 0)?;
         let record = CommitRecord::new(
             opendb_common::TransactionId(tx_id),
             opendb_common::LogicalTimestamp(tx_id),
-            mutations,
+            vec![mutation],
         );
-        // New entries carry the applied-record base A (design §3.3).
         self.root_range
-            .submit(RootRangeCommand {
-                records: vec![record],
-                base_records: Some(tail_records.len() as u64),
-            })
+            .submit(RootRangeCommand::single(record))
             .await?;
-        Ok(tx_id)
+        Ok((tx_id, result))
     }
 
     /// Tx id of the last record already in the WAL. Only meaningful under the
@@ -819,15 +830,24 @@ impl Database {
     /// Builds a private checkpoint `Database` over a pinned leader
     /// snapshot (design §3.1 step 3): execution mutates only this
     /// checkpoint; the pinned records stay immutable for stamping.
-    #[cfg(feature = "test-forward-auth")]
     fn checkpoint_database(
         shared: SharedDatabase,
         snapshot_records: &[CommitRecord],
         wal_len: u64,
+        clock_micros: i64,
+        budget: ExecutionBudget,
+        projection_bytes: usize,
     ) -> OpenDbResult<Self> {
+        let mut engine = SqlEngine::default();
+        engine.use_execution_budget(budget, projection_bytes);
+        for record in snapshot_records {
+            engine.check_execution()?;
+            engine.apply_committed(record.clone())?;
+        }
+        engine.set_clock_micros(Some(clock_micros));
         Ok(Self {
             shared,
-            engine: SqlEngine::from_commits(snapshot_records.to_vec())?,
+            engine,
             range_catalog: RangeCatalog::rebuild(snapshot_records)?,
             last_replayed_wal_len: wal_len,
             #[cfg(test)]
@@ -887,6 +907,20 @@ impl Database {
         if statement.is_read() {
             self.refresh_engine_from_wal().await?;
             return self.execute_read(statement).await;
+        }
+        if self.shared.root_range.is_raft_backed() {
+            let unit = LeaderUnit::autocommit(
+                UnitStatement::Parsed(Box::new(statement)),
+                self.engine
+                    .clock_micros()
+                    .unwrap_or_else(opendb_sql::executor::now_micros),
+                false,
+            );
+            let outcome = self
+                .shared
+                .execute_leader_unit(&unit, self.shared.unit_deadlines(Instant::now()))
+                .await;
+            return unit_result(outcome);
         }
         let owner = Arc::new(ReservationOwner::new(self.shared.reservations.clone()));
         self.execute_reserved(statement, owner, None)
@@ -1024,7 +1058,9 @@ impl Database {
             ));
         }
 
+        self.engine.check_execution()?;
         if let Statement::InsertBatch(rows) = statement {
+            let _checkpoint_copy = self.engine.reserve_checkpoint_clone()?;
             let checkpoint = self.transaction_opener();
             let mut records = Vec::with_capacity(rows.len());
             let mut results = Vec::with_capacity(rows.len());
@@ -1052,6 +1088,7 @@ impl Database {
             // handed to the transaction buffer (`buffered`); a statement failing
             // halfway through therefore leaves neither the WAL nor the engine
             // with the rows its predecessors produced.
+            let _checkpoint_copy = self.engine.reserve_checkpoint_clone()?;
             let checkpoint = self.transaction_opener();
             let mut block_records: Vec<CommitRecord> = Vec::new();
             for inner_statement in inner {
@@ -1143,11 +1180,23 @@ impl Database {
         &mut self,
         request: ProposedRangeSplit,
     ) -> OpenDbResult<RangeSplitProposalResult> {
-        self.refresh_engine_from_wal().await?;
-        self.ensure_leader_for_client_query().await?;
+        let (tx_id, (left_range_id, right_range_id)) = self
+            .shared
+            .submit_admin(|catalog| Self::prepare_range_split(catalog, request.clone()))
+            .await?;
+        self.invalidate_replay_watermark();
+        Ok(RangeSplitProposalResult {
+            left_range_id,
+            right_range_id,
+            tx_id,
+        })
+    }
 
-        let source = self
-            .range_catalog
+    fn prepare_range_split(
+        catalog: &RangeCatalog,
+        request: ProposedRangeSplit,
+    ) -> OpenDbResult<(Mutation, (RangeId, RangeId))> {
+        let source = catalog
             .descriptor(request.source_range_id)
             .cloned()
             .ok_or_else(|| {
@@ -1156,8 +1205,7 @@ impl Database {
                     request.source_range_id
                 ))
             })?;
-        if !self
-            .range_catalog
+        if !catalog
             .active_range_ids()
             .contains(&request.source_range_id)
         {
@@ -1169,10 +1217,10 @@ impl Database {
 
         let left_range_id = request
             .left_range_id
-            .unwrap_or_else(|| self.range_catalog.allocate_range_id());
+            .unwrap_or_else(|| catalog.allocate_range_id());
         let right_range_id = request.right_range_id.unwrap_or_else(|| {
             let next_after_left = RangeId(left_range_id.0 + 1);
-            let allocated = self.range_catalog.allocate_range_id();
+            let allocated = catalog.allocate_range_id();
             if allocated == left_range_id {
                 next_after_left
             } else {
@@ -1212,26 +1260,31 @@ impl Database {
             },
         };
 
-        let tx_id = self
-            .shared
-            .submit_renumbered(vec![Mutation::SplitRange { split }])
-            .await?;
-        self.rebuild_engine_from_wal().await?;
-
-        Ok(RangeSplitProposalResult {
-            left_range_id,
-            right_range_id,
-            tx_id,
-        })
+        Ok((
+            Mutation::SplitRange { split },
+            (left_range_id, right_range_id),
+        ))
     }
 
     pub async fn propose_range_merge(
         &mut self,
         request: ProposedRangeMerge,
     ) -> OpenDbResult<RangeMergeProposalResult> {
-        self.refresh_engine_from_wal().await?;
-        self.ensure_leader_for_client_query().await?;
+        let (tx_id, merged_range_id) = self
+            .shared
+            .submit_admin(|catalog| Self::prepare_range_merge(catalog, request.clone()))
+            .await?;
+        self.invalidate_replay_watermark();
+        Ok(RangeMergeProposalResult {
+            merged_range_id,
+            tx_id,
+        })
+    }
 
+    fn prepare_range_merge(
+        catalog: &RangeCatalog,
+        request: ProposedRangeMerge,
+    ) -> OpenDbResult<(Mutation, RangeId)> {
         if request.source_range_ids.len() < 2 {
             return Err(OpenDbError::InvalidInput(
                 "range merge requires at least two source ranges".to_string(),
@@ -1239,8 +1292,7 @@ impl Database {
         }
         let mut source_descriptors = Vec::with_capacity(request.source_range_ids.len());
         for source_range_id in &request.source_range_ids {
-            let descriptor = self
-                .range_catalog
+            let descriptor = catalog
                 .descriptor(*source_range_id)
                 .cloned()
                 .ok_or_else(|| {
@@ -1249,11 +1301,7 @@ impl Database {
                         source_range_id
                     ))
                 })?;
-            if !self
-                .range_catalog
-                .active_range_ids()
-                .contains(source_range_id)
-            {
+            if !catalog.active_range_ids().contains(source_range_id) {
                 return Err(OpenDbError::InvalidInput(format!(
                     "merge source range {:?} is not active",
                     source_range_id
@@ -1271,7 +1319,7 @@ impl Database {
 
         let merged_range_id = request
             .merged_range_id
-            .unwrap_or_else(|| self.range_catalog.allocate_range_id());
+            .unwrap_or_else(|| catalog.allocate_range_id());
 
         let mut ordered = source_descriptors.clone();
         ordered.sort_by(|left, right| {
@@ -1308,16 +1356,7 @@ impl Database {
             },
         };
 
-        let tx_id = self
-            .shared
-            .submit_renumbered(vec![Mutation::MergeRanges { merge }])
-            .await?;
-        self.rebuild_engine_from_wal().await?;
-
-        Ok(RangeMergeProposalResult {
-            merged_range_id,
-            tx_id,
-        })
+        Ok((Mutation::MergeRanges { merge }, merged_range_id))
     }
 
     fn resolve_route(&self, route: &RouteIntent) -> OpenDbResult<RangeId> {
@@ -1533,7 +1572,6 @@ fn transaction_aborted_error() -> OpenDbError {
 
 /// SQLSTATE for a node-side error, mirroring the pgwire mapping
 /// (including `<SQLSTATE>: ` message prefixes) for forward outcomes.
-#[cfg(feature = "test-forward-auth")]
 fn forward_sqlstate(error: &OpenDbError) -> &'static str {
     let rendered = error.to_string();
     let inner = [
@@ -1583,7 +1621,6 @@ fn forward_sqlstate(error: &OpenDbError) -> &'static str {
     }
 }
 
-#[cfg(feature = "test-forward-auth")]
 fn clean_error_message(error: &OpenDbError) -> String {
     let rendered = error.to_string();
     let inner = [
@@ -1613,12 +1650,7 @@ fn clean_error_message(error: &OpenDbError) -> String {
         .to_owned()
 }
 
-#[cfg(feature = "test-forward-auth")]
-fn error_to_rejected(
-    error: &OpenDbError,
-    statement_index: Option<usize>,
-) -> opendb_consensus::forward::ForwardOutcome {
-    use opendb_consensus::forward::ForwardOutcome;
+fn error_to_rejected(error: &OpenDbError, statement_index: Option<usize>) -> ForwardOutcome {
     let hint = match error {
         OpenDbError::NotLeader {
             leader_id,
@@ -1632,56 +1664,63 @@ fn error_to_rejected(
     };
     ForwardOutcome::Rejected {
         sqlstate: forward_sqlstate(error).to_owned(),
-        message: clean_error_message(error),
+        message: bounded_error_text(clean_error_message(error)),
         hint,
         statement_index,
     }
 }
 
-#[cfg(feature = "test-forward-auth")]
+fn bounded_error_text(mut message: String) -> String {
+    const MAX_ERROR_BYTES: usize = 4096;
+    if message.len() > MAX_ERROR_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_ERROR_BYTES));
+    }
+    message
+}
+
 fn rejected_outcome(
     sqlstate: &str,
     message: impl Into<String>,
     statement_index: Option<usize>,
-) -> opendb_consensus::forward::ForwardOutcome {
-    opendb_consensus::forward::ForwardOutcome::Rejected {
+) -> ForwardOutcome {
+    ForwardOutcome::Rejected {
         sqlstate: sqlstate.to_owned(),
-        message: message.into(),
+        message: bounded_error_text(message.into()),
         hint: None,
         statement_index,
     }
 }
 
-#[cfg(feature = "test-forward-auth")]
-fn to_forward_result(result: &QueryResult) -> opendb_consensus::forward::ForwardResult {
-    use opendb_consensus::forward::ForwardResult;
+fn to_forward_result(result: QueryResult) -> ForwardResult {
     match result {
-        QueryResult::Command { tag } => ForwardResult::Command { tag: tag.clone() },
+        QueryResult::Command { tag } => ForwardResult::Command { tag },
         QueryResult::Rows {
             columns,
+            column_types,
             rows,
             command_tag,
-            ..
         } => ForwardResult::Rows {
-            columns: columns.clone(),
-            rows: rows.clone(),
-            command_tag: command_tag.clone(),
+            columns,
+            column_types,
+            order_keys: None,
+            rows,
+            command_tag,
         },
     }
 }
 
-#[cfg(feature = "test-forward-auth")]
-fn from_forward_result(result: &opendb_consensus::forward::ForwardResult) -> QueryResult {
-    use opendb_consensus::forward::ForwardResult;
+fn from_forward_result(result: &ForwardResult) -> QueryResult {
     match result {
         ForwardResult::Command { tag } => QueryResult::Command { tag: tag.clone() },
         ForwardResult::Rows {
             columns,
+            column_types,
             rows,
             command_tag,
+            ..
         } => QueryResult::Rows {
             columns: columns.clone(),
-            column_types: Vec::new(),
+            column_types: column_types.clone(),
             rows: rows.clone(),
             command_tag: command_tag.clone(),
         },
@@ -1693,7 +1732,6 @@ fn from_forward_result(result: &opendb_consensus::forward::ForwardResult) -> Que
 /// inserts never allocate a synthetic auto-rowid from the global
 /// counter. Everything else (DO, DDL, transaction control, sequences)
 /// is rejected before any evaluation.
-#[cfg(feature = "test-forward-auth")]
 fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
     match statement {
         Statement::SelectAll { .. }
@@ -1709,61 +1747,308 @@ fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
     }
 }
 
-/// Compare a follower's expected results with the leader's replay
-/// evidence (design §3.6): command tags must match and rows must match
-/// as multisets (ORDER BY tie groups may reorder equal keys).
-#[cfg(feature = "test-forward-auth")]
-fn results_match(expected: &[QueryResult], actual: &[QueryResult]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual.iter())
-            .all(|(left, right)| query_results_match(left, right))
-}
-
-#[cfg(feature = "test-forward-auth")]
-fn query_results_match(left: &QueryResult, right: &QueryResult) -> bool {
-    fn effective_tag(
-        tag: &Option<String>,
-        rows: &[Vec<opendb_storage::commit_stream::Value>],
-    ) -> String {
-        tag.clone()
-            .unwrap_or_else(|| format!("SELECT {}", rows.len()))
+fn replay_results_match(expected: &ForwardResult, actual: &ForwardResult) -> bool {
+    use opendb_sql::executor::compare_values;
+    use opendb_storage::{commit_stream::Value, row_projection::values_equal};
+    fn compare_rows(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| compare_values(left, right))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| left.len().cmp(&right.len()))
     }
-    fn rows_multiset(rows: &[Vec<opendb_storage::commit_stream::Value>]) -> Vec<String> {
-        let mut rendered: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
-        rendered.sort();
-        rendered
+    fn same_rows(left: &[Vec<Value>], right: &[Vec<Value>]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut left: Vec<_> = left.iter().collect();
+        let mut right: Vec<_> = right.iter().collect();
+        left.sort_unstable_by(|left, right| compare_rows(left, right));
+        right.sort_unstable_by(|left, right| compare_rows(left, right));
+        left.into_iter().zip(right).all(|(left, right)| {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| values_equal(left, right))
+        })
     }
-    match (left, right) {
-        (QueryResult::Command { tag: a }, QueryResult::Command { tag: b }) => a == b,
+    match (expected, actual) {
+        (ForwardResult::Command { tag: left }, ForwardResult::Command { tag: right }) => {
+            left == right
+        }
         (
-            QueryResult::Rows {
-                columns: ca,
-                rows: ra,
-                command_tag: ta,
-                ..
+            ForwardResult::Rows {
+                columns: lc,
+                column_types: lt,
+                order_keys: lk,
+                rows: lr,
+                command_tag: ltag,
             },
-            QueryResult::Rows {
-                columns: cb,
-                rows: rb,
-                command_tag: tb,
-                ..
+            ForwardResult::Rows {
+                columns: rc,
+                column_types: rt,
+                order_keys: rk,
+                rows: rr,
+                command_tag: rtag,
             },
         ) => {
-            ca == cb
-                && effective_tag(ta, ra) == effective_tag(tb, rb)
-                && rows_multiset(ra) == rows_multiset(rb)
+            lc == rc
+                && lt == rt
+                && ltag == rtag
+                && match (lk, rk) {
+                    (None, None) => same_rows(lr, rr),
+                    (Some(keys), Some(actual_keys))
+                        if keys.len() == lr.len()
+                            && lr.len() == rr.len()
+                            && keys.len() == actual_keys.len()
+                            && keys
+                                .iter()
+                                .zip(actual_keys)
+                                .all(|(left, right)| compare_values(left, right).is_eq()) =>
+                    {
+                        let mut start = 0;
+                        while start < keys.len() {
+                            let end = start
+                                + keys[start..]
+                                    .iter()
+                                    .take_while(|key| compare_values(key, &keys[start]).is_eq())
+                                    .count();
+                            if !same_rows(&lr[start..end], &rr[start..end]) {
+                                return false;
+                            }
+                            start = end;
+                        }
+                        true
+                    }
+                    (Some(keys), Some(actual_keys))
+                        if keys.is_empty() && actual_keys.is_empty() =>
+                    {
+                        lr == rr
+                    }
+                    _ => false,
+                }
         }
         _ => false,
     }
 }
 
-#[cfg(feature = "test-forward-auth")]
+fn unit_result(outcome: ForwardOutcome) -> OpenDbResult<QueryResult> {
+    match outcome {
+        ForwardOutcome::Committed { results, .. } | ForwardOutcome::Completed { results } => {
+            results.last().map(from_forward_result).ok_or_else(|| {
+                OpenDbError::Storage("SQL unit returned no statement result".to_owned())
+            })
+        }
+        ForwardOutcome::Rejected {
+            sqlstate,
+            message,
+            hint,
+            ..
+        } => Err(rejected_to_error(&sqlstate, &message, hint)),
+        ForwardOutcome::Unknown { message } => Err(OpenDbError::OutcomeUnknown(message)),
+    }
+}
+
+impl LeaderUnit {
+    fn autocommit(statement: UnitStatement, clock_micros: i64, limit_results: bool) -> Self {
+        Self {
+            clock_micros,
+            statements: vec![statement],
+            expect: None,
+            mode: UnitMode::Commit,
+            limit_results,
+        }
+    }
+
+    fn validate(&self) -> OpenDbResult<()> {
+        use opendb_storage::wal::bounded_json_len;
+        let len = self.statements.len();
+        if len == 0 || len > MAX_REPLAY_STATEMENTS {
+            return Err(OpenDbError::Sql(
+                "54000: invalid SQL unit statement count".to_owned(),
+            ));
+        }
+        if let Some(expect) = &self.expect {
+            let required = if self.mode == UnitMode::DryRun {
+                len - 1
+            } else {
+                len
+            };
+            if expect.len() != required {
+                return Err(OpenDbError::Sql(
+                    "0A000: missing transaction replay evidence".to_owned(),
+                ));
+            }
+            let mut remaining = MAX_REPLAY_BYTES - bounded_json_len(expect, MAX_REPLAY_BYTES)?;
+            for statement in &self.statements {
+                if let UnitStatement::Sql(sql) = statement {
+                    remaining -= bounded_json_len(sql, remaining)?;
+                }
+            }
+        } else if len != 1 || self.mode != UnitMode::Commit {
+            return Err(OpenDbError::Sql(
+                "0A000: missing transaction replay evidence".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        self,
+        shared: SharedDatabase,
+        snapshot: &[CommitRecord],
+        wal_len: u64,
+        budget: ExecutionBudget,
+    ) -> Result<PreparedUnit, (OpenDbError, Option<usize>)> {
+        use opendb_storage::wal::bounded_json_len;
+        let mut retained = budget.memory();
+        let mut projection_bytes = 0usize;
+        for record in snapshot {
+            let bytes =
+                bounded_json_len(record, 64 * 1024 * 1024).map_err(|error| (error, None))?;
+            // The persisted JSON undercounts the map nodes and copies in the
+            // private projection and its commit history.
+            projection_bytes =
+                projection_bytes.saturating_add(bytes.saturating_mul(5).saturating_add(256));
+        }
+        retained
+            .grow(projection_bytes)
+            .map_err(|error| (error, None))?;
+        if let Some(expect) = &self.expect {
+            let bytes =
+                bounded_json_len(expect, MAX_REPLAY_BYTES).map_err(|error| (error, None))?;
+            retained
+                .grow(bytes.saturating_mul(4))
+                .map_err(|error| (error, None))?;
+        }
+        let mut checkpoint = Database::checkpoint_database(
+            shared,
+            snapshot,
+            wal_len,
+            self.clock_micros,
+            budget.clone(),
+            projection_bytes,
+        )
+        .map_err(|error| (error, None))?;
+        let mut records = Vec::new();
+        let mut results = Vec::new();
+        let mut remaining = MAX_REPLAY_BYTES;
+        for (index, input) in self.statements.into_iter().enumerate() {
+            let expected = self.expect.as_ref().and_then(|expect| expect.get(index));
+            let failure = |error| (error, Some(index));
+            budget.check().map_err(failure)?;
+            let mut parsing = budget.memory();
+            let statement = match input {
+                UnitStatement::Sql(sql) => {
+                    parsing
+                        .grow(sql.len().saturating_mul(16))
+                        .map_err(failure)?;
+                    if self.expect.is_some() {
+                        remaining -= bounded_json_len(&sql, remaining).map_err(failure)?;
+                    }
+                    opendb_sql::parser::parse_at(&sql, self.clock_micros)
+                        .map_err(|error| failure(replay_statement_error(expected, error)))?
+                }
+                UnitStatement::Parsed(statement) => *statement,
+            };
+            if self.expect.is_some() && !forward_replay_allowed(&statement, &checkpoint.engine) {
+                return Err(failure(replay_statement_error(
+                    expected,
+                    OpenDbError::Sql(
+                        "0A000: statement is not allowed in transaction replay".to_owned(),
+                    ),
+                )));
+            }
+            let order = replay_order_column(&statement);
+            let prior_records = records.len();
+            let result = checkpoint
+                .execute_buffered(statement, &mut records, &mut |_| Ok(()))
+                .map_err(|error| failure(replay_statement_error(expected, error)))?;
+            for record in &records[prior_records..] {
+                let bytes = bounded_json_len(record, 15 * 1024 * 1024).map_err(failure)?;
+                retained
+                    .grow(bytes.saturating_mul(5).saturating_add(256))
+                    .map_err(failure)?;
+            }
+            let mut forwarded = to_forward_result(result);
+            set_replay_order_keys(&mut forwarded, order);
+            if self.limit_results || self.expect.is_some() {
+                let bytes = bounded_json_len(&forwarded, remaining).map_err(failure)?;
+                remaining -= bytes;
+                retained.grow(bytes.saturating_mul(4)).map_err(failure)?;
+            }
+            if expected.is_some_and(|expected| !replay_results_match(expected, &forwarded)) {
+                return Err(failure(OpenDbError::SerializationFailure(
+                    "transaction replay result changed".to_owned(),
+                )));
+            }
+            results.push(forwarded);
+        }
+        Ok(PreparedUnit { records, results })
+    }
+}
+
+fn replay_statement_error(expected: Option<&ForwardResult>, error: OpenDbError) -> OpenDbError {
+    if expected.is_some()
+        && !matches!(&error, OpenDbError::Sql(message) if message.starts_with("54000:"))
+    {
+        OpenDbError::SerializationFailure(format!(
+            "previous transaction statement failed during replay: {error}"
+        ))
+    } else {
+        error
+    }
+}
+
+fn replay_order_column(statement: &Statement) -> Option<String> {
+    match statement {
+        Statement::SelectAll {
+            order_by: Some(order),
+            ..
+        } => Some(order.column.clone()),
+        Statement::Select {
+            order_by: Some(order),
+            ..
+        } => Some(match &order.qualifier {
+            Some(table) => format!("{table}.{}", order.column),
+            None => order.column.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn set_replay_order_keys(result: &mut ForwardResult, order: Option<String>) {
+    if let (
+        Some(order),
+        ForwardResult::Rows {
+            columns,
+            rows,
+            order_keys,
+            ..
+        },
+    ) = (order, result)
+    {
+        *order_keys = Some(
+            columns
+                .iter()
+                .position(|column| *column == order)
+                .or_else(|| {
+                    order
+                        .rsplit_once('.')
+                        .and_then(|(_, name)| columns.iter().position(|column| column == name))
+                })
+                .map(|index| rows.iter().map(|row| row[index].clone()).collect())
+                .unwrap_or_default(),
+        );
+    }
+}
+
 fn rejected_to_error(sqlstate: &str, message: &str, hint: Option<String>) -> OpenDbError {
     match sqlstate {
         "40001" => OpenDbError::SerializationFailure(message.to_owned()),
         "08007" => OpenDbError::OutcomeUnknown(message.to_owned()),
+        "22003" => OpenDbError::NumericValueOutOfRange(message.to_owned()),
         _ => {
             let mut text = format!("{sqlstate}: {message}");
             if let Some(hint) = hint {
@@ -1820,23 +2105,17 @@ pub struct Session {
     /// `None` outside a transaction (autocommit captures per statement
     /// in `execute_sql`).
     txn_clock_micros: Option<i64>,
-    /// Highest tx id this session learned was committed on the leader
-    /// through forwarding (§3.9 `min_applied` floor, by tx id locally).
-    min_applied_tx_id: u64,
-    /// Forwarded-transaction replay buffer on a follower (§3.6): the
-    /// statements and their leader-returned results since BEGIN.
-    #[cfg(feature = "test-forward-auth")]
-    forward_txn: Option<ForwardTxnBuffer>,
+    min_applied: Option<RootRangeLogId>,
+    replay_txn: Option<ReplayTransaction>,
     #[cfg(feature = "test-forward-auth")]
     forward_request_seq: u64,
 }
 
-#[cfg(feature = "test-forward-auth")]
 #[derive(Clone, Debug)]
-struct ForwardTxnBuffer {
+struct ReplayTransaction {
     clock_micros: i64,
-    statements: Vec<String>,
-    results: Vec<QueryResult>,
+    statements: Vec<UnitStatement>,
+    results: Vec<ForwardResult>,
 }
 
 /// An in-memory transaction buffer owned by a single `Session`.
@@ -1868,15 +2147,11 @@ impl Session {
     /// transaction a failed COPY aborted, `T` inside a healthy transaction and
     /// `I` outside one.
     pub(crate) fn transaction_status(&self) -> u8 {
-        #[cfg(feature = "test-forward-auth")]
-        let forwarded = self.forward_txn.is_some();
-        #[cfg(not(feature = "test-forward-auth"))]
-        let forwarded = false;
         if self.aborted {
             b'F'
         } else if matches!(&self.transaction, Some(buffer) if buffer.failed) {
             b'E'
-        } else if self.transaction.is_some() || forwarded {
+        } else if self.transaction.is_some() || self.replay_txn.is_some() {
             b'T'
         } else {
             b'I'
@@ -1889,9 +2164,8 @@ impl Session {
             transaction: None,
             aborted: false,
             txn_clock_micros: None,
-            min_applied_tx_id: 0,
-            #[cfg(feature = "test-forward-auth")]
-            forward_txn: None,
+            min_applied: None,
+            replay_txn: None,
             #[cfg(feature = "test-forward-auth")]
             forward_request_seq: 0,
         })
@@ -1911,393 +2185,287 @@ impl Session {
     }
 
     /// Wait until this node's WAL tail reaches the session's
-    /// `min_applied` floor (design §3.9), bounded by the configured
-    /// write deadline `D`; expiry is a definite Busy (57P03).
-    async fn wait_for_min_applied(&self) -> OpenDbResult<()> {
-        if self.min_applied_tx_id == 0 {
-            return Ok(());
-        }
-        let deadline = std::time::Instant::now() + self.database.shared.write_budgets().deadline;
-        loop {
-            let (records, _) = self
-                .database
+    /// `min_applied` floor (design §3.9); expiry is a definite Busy (57P03).
+    async fn wait_for_min_applied(&self, deadline: Instant) -> OpenDbResult<()> {
+        if let Some(floor) = self.min_applied {
+            self.database
                 .shared
                 .root_range
-                .replay_with_wal_len()
+                .wait_for_applied(floor, deadline)
                 .await?;
-            let tail_tx = records.last().map(|record| record.tx_id.0).unwrap_or(0);
-            if tail_tx >= self.min_applied_tx_id {
-                return Ok(());
+        }
+        Ok(())
+    }
+
+    fn uses_replay(&self) -> bool {
+        self.database.shared.root_range.is_raft_backed()
+            || cfg!(feature = "test-forward-auth")
+                && self.database.shared.test_forwarding_enabled()
+                && self
+                    .database
+                    .shared
+                    .root_range
+                    .follower_leader_hint()
+                    .is_some()
+    }
+
+    async fn dispatch_unit(
+        &mut self,
+        unit: &LeaderUnit,
+        deadlines: UnitDeadlines,
+    ) -> OpenDbResult<ForwardOutcome> {
+        use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
+        unit.validate()?;
+        let policy = NotLeaderRetryPolicy::from_deadline_ms(deadlines.retry.as_millis() as u64);
+        let mut attempt = 0;
+        loop {
+            let shared = &self.database.shared;
+            let definite = match shared.root_range.check_proposal_leader() {
+                Ok(()) => {
+                    self.wait_for_min_applied(deadlines.submission).await?;
+                    let outcome = shared.execute_leader_unit(unit, deadlines).await;
+                    if !matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03")
+                    {
+                        return Ok(outcome);
+                    }
+                    Ok(outcome)
+                }
+                #[cfg(feature = "test-forward-auth")]
+                Err(
+                    error @ OpenDbError::NotLeader {
+                        leader_id: Some(leader_id),
+                        ..
+                    },
+                ) if shared.test_forwarding_enabled() => {
+                    use opendb_consensus::forward::{ForwardClientError, WriteUnit};
+                    let statements = unit
+                        .statements
+                        .iter()
+                        .map(|statement| match statement {
+                            UnitStatement::Sql(sql) => Some(sql.clone()),
+                            UnitStatement::Parsed(_) => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    let Some(statements) = statements else {
+                        return Err(error);
+                    };
+                    let request = WriteUnit {
+                        clock_micros: unit.clock_micros,
+                        statements,
+                        mode: unit.mode,
+                        expect: unit.expect.clone(),
+                    };
+                    self.forward_request_seq = self.forward_request_seq.saturating_add(1);
+                    match shared
+                        .forward_to_leader(leader_id, &request, self.forward_request_seq, deadlines)
+                        .await
+                    {
+                        Ok(outcome) if matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03") => {
+                            Ok(outcome)
+                        }
+                        Ok(outcome) => return Ok(outcome),
+                        Err(ForwardClientError::AfterSend(message))
+                            if unit.mode == UnitMode::Commit =>
+                        {
+                            return Err(OpenDbError::OutcomeUnknown(message));
+                        }
+                        Err(_) => Err(error),
+                    }
+                }
+                Err(
+                    error @ OpenDbError::NotLeader {
+                        leader_id: Some(_), ..
+                    },
+                ) => return Err(error),
+                Err(error) => Err(error),
+            };
+
+            let elapsed = deadlines.started.elapsed();
+            let delay = policy.delay_for_attempt(attempt, elapsed);
+            if !policy.should_retry(elapsed) || delay.is_zero() {
+                return definite;
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(OpenDbError::Busy(
-                    "local apply has not reached the session floor before the deadline".to_owned(),
+            tokio::time::sleep(delay).await;
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    async fn note_committed(&mut self, outcome: &ForwardOutcome, deadline: Instant) {
+        if let ForwardOutcome::Committed {
+            log_id: Some(log_id),
+            ..
+        } = outcome
+            && self
+                .min_applied
+                .is_none_or(|floor| floor.index < log_id.index)
+        {
+            self.min_applied = Some(*log_id);
+            let _ = self.wait_for_min_applied(deadline).await;
+        }
+    }
+
+    async fn execute_replay(
+        &mut self,
+        input: UnitStatement,
+        statement: Statement,
+        clock: i64,
+        deadlines: UnitDeadlines,
+    ) -> OpenDbResult<QueryResult> {
+        match statement {
+            Statement::Rollback => return self.rollback_transaction().await,
+            Statement::Commit if self.aborted => {
+                self.aborted = false;
+                self.txn_clock_micros = None;
+                return Ok(QueryResult::Command {
+                    tag: "ROLLBACK".to_owned(),
+                });
+            }
+            _ if self.aborted => {
+                return Err(OpenDbError::Sql(
+                    "25P02: current transaction is aborted, commands ignored until ROLLBACK"
+                        .to_owned(),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    }
-
-    /// Known leader `(id, addr)` when this node is a follower in test
-    /// forwarding mode; `None` when local execution applies (leader,
-    /// standalone, forwarding off, or leadership unknown).
-    #[cfg(feature = "test-forward-auth")]
-    async fn leader_hint(&self) -> Option<(u64, Option<String>)> {
-        if !self.database.shared.test_forwarding_enabled() {
-            return None;
-        }
-        let Some(peer_server) = self.database.shared.peer_server.as_ref() else {
-            return self.database.shared.root_range.follower_leader_hint();
-        };
-        match peer_server.ensure_leader().await {
-            Ok(()) => None,
-            Err(OpenDbError::NotLeader {
-                leader_id: Some(id),
-                leader_addr,
-            }) => Some((id, leader_addr)),
-            Err(_) => None,
-        }
-    }
-
-    /// Forward with definite-failure re-resolution bounded by `R`
-    /// (design §3.7/§3.8): `NotSent` and DryRun transport failures are
-    /// definite and re-enter leader resolution; a Commit transport
-    /// failure after send is outcome-unknown (08007 path upstream).
-    #[cfg(feature = "test-forward-auth")]
-    async fn forward_with_resolution(
-        &mut self,
-        unit: &opendb_consensus::forward::WriteUnit,
-    ) -> OpenDbResult<opendb_consensus::forward::ForwardOutcome> {
-        use opendb_consensus::forward::{ForwardClientError, UnitMode};
-        use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
-        let budgets = self.database.shared.write_budgets();
-        let policy = NotLeaderRetryPolicy::from_deadline_ms(budgets.discovery.as_millis() as u64);
-        let started = std::time::Instant::now();
-        let mut attempt: u32 = 0;
-        loop {
-            let Some((leader_id, _)) = self.leader_hint().await else {
-                let elapsed = started.elapsed();
-                if !policy.should_retry(elapsed) {
-                    return Err(OpenDbError::NotLeader {
-                        leader_id: None,
-                        leader_addr: None,
-                    });
+            Statement::Begin => {
+                if self.replay_txn.is_some() {
+                    return Err(OpenDbError::Sql(
+                        "BEGIN: a transaction is already open".to_owned(),
+                    ));
                 }
-                let delay = policy.delay_for_attempt(attempt, elapsed);
-                attempt = attempt.saturating_add(1);
-                if delay.is_zero() {
-                    return Err(OpenDbError::NotLeader {
-                        leader_id: None,
-                        leader_addr: None,
-                    });
-                }
-                tokio::time::sleep(delay).await;
-                continue;
-            };
-            self.forward_request_seq = self.forward_request_seq.saturating_add(1);
-            let request_id = self.forward_request_seq;
-            match self
-                .database
-                .shared
-                .forward_to_leader(leader_id, unit, request_id)
-                .await
-            {
-                Ok(outcome) => return Ok(outcome),
-                Err(ForwardClientError::NotSent(_)) => {
-                    let elapsed = started.elapsed();
-                    if !policy.should_retry(elapsed) {
-                        return Err(OpenDbError::NotLeader {
-                            leader_id: Some(leader_id),
-                            leader_addr: None,
-                        });
-                    }
-                    let delay = policy.delay_for_attempt(attempt, elapsed);
-                    attempt = attempt.saturating_add(1);
-                    if delay.is_zero() {
-                        return Err(OpenDbError::NotLeader {
-                            leader_id: Some(leader_id),
-                            leader_addr: None,
-                        });
-                    }
-                    tokio::time::sleep(delay).await;
-                }
-                Err(ForwardClientError::AfterSend(message)) => {
-                    if unit.mode == UnitMode::Commit {
-                        return Err(OpenDbError::OutcomeUnknown(message));
-                    }
-                    // DryRun transport failure is definite (§3.7): fall
-                    // through to re-resolution within R.
-                    let elapsed = started.elapsed();
-                    if !policy.should_retry(elapsed) {
-                        return Err(OpenDbError::NotLeader {
-                            leader_id: Some(leader_id),
-                            leader_addr: None,
-                        });
-                    }
-                    tokio::time::sleep(policy.delay_for_attempt(attempt, elapsed)).await;
-                    attempt = attempt.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "test-forward-auth")]
-    async fn note_forward_committed(&mut self, last_tx_id: Option<u64>) {
-        if let Some(last) = last_tx_id {
-            self.min_applied_tx_id = self.min_applied_tx_id.max(last);
-            let _ = self.wait_for_min_applied().await;
-        }
-    }
-
-    /// Forwarding interception for `execute_sql` (design §3.6). Returns
-    /// `Some` when the statement was handled by forwarding; `None` lets
-    /// the local path run.
-    #[cfg(feature = "test-forward-auth")]
-    async fn execute_sql_forwarded(
-        &mut self,
-        sql: &str,
-        statement: &Statement,
-    ) -> OpenDbResult<Option<QueryResult>> {
-        use opendb_consensus::forward::{ForwardOutcome, UnitMode, WriteUnit};
-        if matches!(statement, Statement::Rollback) {
-            return Ok(None);
-        }
-        if self.aborted {
-            if matches!(statement, Statement::Commit) {
-                // E state: COMMIT returns ROLLBACK and enters I (§3.6).
-                self.aborted = false;
-                self.forward_txn = None;
-                self.txn_clock_micros = None;
-                return Ok(Some(QueryResult::Command {
-                    tag: "ROLLBACK".to_owned(),
-                }));
-            }
-            return Ok(None);
-        }
-        if matches!(statement, Statement::Begin) {
-            if self.transaction.is_some() || self.forward_txn.is_some() {
-                return Ok(None);
-            }
-            if self.leader_hint().await.is_some() {
-                let clock_micros = opendb_sql::executor::now_micros();
-                self.txn_clock_micros = Some(clock_micros);
-                self.forward_txn = Some(ForwardTxnBuffer {
-                    clock_micros,
-                    statements: Vec::new(),
-                    results: Vec::new(),
+                self.txn_clock_micros = Some(clock);
+                self.replay_txn = Some(ReplayTransaction {
+                    clock_micros: clock,
+                    statements: vec![],
+                    results: vec![],
                 });
-                return Ok(Some(QueryResult::Command {
+                return Ok(QueryResult::Command {
                     tag: "BEGIN".to_owned(),
-                }));
+                });
             }
-            return Ok(None);
-        }
-        if matches!(statement, Statement::Commit) {
-            let Some(buffer) = self.forward_txn.clone() else {
-                return Ok(None);
-            };
-            if buffer.statements.is_empty() {
-                self.forward_txn = None;
+            Statement::Commit => {
                 self.txn_clock_micros = None;
-                return Ok(Some(QueryResult::Command {
+                let buffer = self.replay_txn.take().ok_or_else(|| {
+                    OpenDbError::Sql("25P01: there is no transaction in progress".to_owned())
+                })?;
+                if !buffer.statements.is_empty() {
+                    let unit = LeaderUnit {
+                        clock_micros: buffer.clock_micros,
+                        statements: buffer.statements,
+                        expect: Some(buffer.results),
+                        mode: UnitMode::Commit,
+                        limit_results: true,
+                    };
+                    let outcome = self.dispatch_unit(&unit, deadlines).await?;
+                    self.note_committed(&outcome, deadlines.outcome).await;
+                    unit_result(outcome)?;
+                }
+                return Ok(QueryResult::Command {
                     tag: "COMMIT".to_owned(),
-                }));
+                });
             }
-            let unit = WriteUnit {
+            _ => {}
+        }
+        if let Some(mut buffer) = self.replay_txn.take() {
+            buffer.statements.push(input);
+            let unit = LeaderUnit {
                 clock_micros: buffer.clock_micros,
                 statements: buffer.statements.clone(),
-                mode: UnitMode::Commit,
-            };
-            // The buffer detaches only on a definite remote outcome
-            // (design §3.6); discovery expiry retains it for the client.
-            return match self.forward_with_resolution(&unit).await {
-                Ok(ForwardOutcome::Committed {
-                    results,
-                    last_tx_id,
-                    ..
-                }) => {
-                    self.forward_txn = None;
-                    self.txn_clock_micros = None;
-                    let actual: Vec<QueryResult> =
-                        results.iter().map(from_forward_result).collect();
-                    if !results_match(&buffer.results, &actual) {
-                        return Err(OpenDbError::SerializationFailure(
-                            "transaction replay results changed at COMMIT".to_owned(),
-                        ));
-                    }
-                    self.note_forward_committed(last_tx_id).await;
-                    Ok(Some(QueryResult::Command {
-                        tag: "COMMIT".to_owned(),
-                    }))
-                }
-                Ok(ForwardOutcome::Completed { results }) => {
-                    self.forward_txn = None;
-                    self.txn_clock_micros = None;
-                    let actual: Vec<QueryResult> =
-                        results.iter().map(from_forward_result).collect();
-                    if !results_match(&buffer.results, &actual) {
-                        return Err(OpenDbError::SerializationFailure(
-                            "transaction replay results changed at COMMIT".to_owned(),
-                        ));
-                    }
-                    Ok(Some(QueryResult::Command {
-                        tag: "COMMIT".to_owned(),
-                    }))
-                }
-                Ok(ForwardOutcome::Rejected {
-                    sqlstate,
-                    message,
-                    hint,
-                    ..
-                }) => {
-                    self.forward_txn = None;
-                    self.txn_clock_micros = None;
-                    Err(rejected_to_error(&sqlstate, &message, hint))
-                }
-                Ok(ForwardOutcome::Unknown { message }) => {
-                    self.forward_txn = None;
-                    self.txn_clock_micros = None;
-                    Err(OpenDbError::OutcomeUnknown(message))
-                }
-                Err(error) => Err(error),
-            };
-        }
-        if self.forward_txn.is_some() {
-            let (clock_micros, mut statements, expected) = {
-                let buffer = self.forward_txn.as_ref().expect("forward buffer");
-                (
-                    buffer.clock_micros,
-                    buffer.statements.clone(),
-                    buffer.results.clone(),
-                )
-            };
-            statements.push(sql.to_owned());
-            let unit = WriteUnit {
-                clock_micros,
-                statements: statements.clone(),
+                expect: Some(buffer.results.clone()),
                 mode: UnitMode::DryRun,
+                limit_results: true,
             };
-            return match self.forward_with_resolution(&unit).await {
-                Ok(ForwardOutcome::Completed { results })
-                | Ok(ForwardOutcome::Committed { results, .. }) => {
-                    let actual: Vec<QueryResult> =
-                        results.iter().map(from_forward_result).collect();
-                    if actual.len() != statements.len()
-                        || !results_match(&expected, &actual[..expected.len()])
-                    {
-                        self.forward_txn = None;
-                        self.txn_clock_micros = None;
-                        self.aborted = true;
-                        return Err(OpenDbError::SerializationFailure(
-                            "transaction replay results changed".to_owned(),
-                        ));
-                    }
-                    let final_result = actual.last().cloned().unwrap_or(QueryResult::Command {
-                        tag: "OK".to_owned(),
-                    });
-                    let buffer = self.forward_txn.as_mut().expect("forward buffer");
-                    buffer.statements = statements;
-                    buffer.results = actual;
-                    Ok(Some(final_result))
+            return match self.dispatch_unit(&unit, deadlines).await {
+                Ok(ForwardOutcome::Completed { mut results })
+                    if results.len() == buffer.statements.len() =>
+                {
+                    let last = results.pop().expect("dry-run result");
+                    let result = from_forward_result(&last);
+                    buffer.results.push(last);
+                    self.replay_txn = Some(buffer);
+                    Ok(result)
                 }
-                Ok(ForwardOutcome::Rejected {
-                    sqlstate,
-                    message,
-                    hint,
-                    ..
-                }) => {
-                    self.forward_txn = None;
-                    self.txn_clock_micros = None;
+                response => {
                     self.aborted = true;
-                    Err(rejected_to_error(&sqlstate, &message, hint))
+                    self.txn_clock_micros = None;
+                    match response {
+                        Ok(outcome @ ForwardOutcome::Rejected { .. }) => unit_result(outcome),
+                        Ok(_) => Err(OpenDbError::Storage(
+                            "invalid transaction dry-run response".to_owned(),
+                        )),
+                        Err(error) => Err(error),
+                    }
                 }
-                Ok(ForwardOutcome::Unknown { message }) => {
-                    Err(OpenDbError::OutcomeUnknown(message))
-                }
-                Err(error) => Err(error),
             };
         }
-        if self.transaction.is_none() && self.leader_hint().await.is_some() {
-            let unit = WriteUnit {
-                clock_micros: opendb_sql::executor::now_micros(),
-                statements: vec![sql.to_owned()],
-                mode: UnitMode::Commit,
+        if statement.is_read() {
+            let read = async {
+                self.database.ensure_leader_for_client_query().await?;
+                self.wait_for_min_applied(deadlines.outcome).await?;
+                self.database.refresh_engine_from_wal().await?;
+                self.database.engine.set_clock_micros(Some(clock));
+                let result =
+                    self.database
+                        .execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()));
+                self.database.engine.set_clock_micros(None);
+                result
             };
-            return match self.forward_with_resolution(&unit).await {
-                Ok(ForwardOutcome::Committed {
-                    results,
-                    last_tx_id,
-                    ..
-                }) => {
-                    self.note_forward_committed(last_tx_id).await;
-                    Ok(Some(results.last().map(from_forward_result).unwrap_or(
-                        QueryResult::Command {
-                            tag: "OK".to_owned(),
-                        },
-                    )))
-                }
-                Ok(ForwardOutcome::Completed { results }) => {
-                    Ok(Some(results.last().map(from_forward_result).unwrap_or(
-                        QueryResult::Command {
-                            tag: "OK".to_owned(),
-                        },
-                    )))
-                }
-                Ok(ForwardOutcome::Rejected {
-                    sqlstate,
-                    message,
-                    hint,
-                    ..
-                }) => Err(rejected_to_error(&sqlstate, &message, hint)),
-                Ok(ForwardOutcome::Unknown { message }) => {
-                    Err(OpenDbError::OutcomeUnknown(message))
-                }
-                Err(error) => Err(error),
-            };
+            return tokio::time::timeout_at(deadlines.outcome, read)
+                .await
+                .map_err(|_| OpenDbError::Busy("read deadline expired".to_owned()))?;
         }
-        Ok(None)
+
+        let unit = LeaderUnit::autocommit(input, clock, false);
+        let outcome = self.dispatch_unit(&unit, deadlines).await?;
+        self.note_committed(&outcome, deadlines.outcome).await;
+        unit_result(outcome)
     }
 
     #[allow(dead_code)]
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        if self.uses_replay() {
+            let deadlines = self.database.shared.unit_deadlines(Instant::now());
+            let clock = self
+                .txn_clock_micros
+                .unwrap_or_else(opendb_sql::executor::now_micros);
+            let input = UnitStatement::Parsed(Box::new(statement.clone()));
+            return self
+                .execute_replay(input, statement, clock, deadlines)
+                .await;
+        }
         self.execute_at(statement, self.txn_clock_micros).await
     }
 
-    /// Execute SQL text with the origin clock captured for this
-    /// statement (at BEGIN for a transaction, else at receipt) —
-    /// design §3.6. The pgwire layer calls this; `execute(Statement)`
-    /// remains for programmatic callers.
     pub async fn execute_sql(&mut self, sql: &str) -> OpenDbResult<QueryResult> {
-        let provisional = self
+        let deadlines = self.database.shared.unit_deadlines(Instant::now());
+        let clock = self
             .txn_clock_micros
             .unwrap_or_else(opendb_sql::executor::now_micros);
-        let statement = opendb_sql::parser::parse_at(sql, provisional)?;
-        #[cfg(feature = "test-forward-auth")]
-        {
-            if let Some(result) = self.execute_sql_forwarded(sql, &statement).await? {
-                return Ok(result);
+        let statement = match opendb_sql::parser::parse_at(sql, clock) {
+            Ok(statement) => statement,
+            Err(error) => {
+                if self.replay_txn.take().is_some() {
+                    self.aborted = true;
+                    self.txn_clock_micros = None;
+                }
+                return Err(error);
             }
+        };
+        if self.uses_replay() {
+            return self
+                .execute_replay(
+                    UnitStatement::Sql(sql.to_owned()),
+                    statement,
+                    clock,
+                    deadlines,
+                )
+                .await;
         }
-        // Repeated COMMIT warns 25P01 and proposes nothing (design §3.6);
-        // the statement-API COMMIT outside a transaction stays a no-op
-        // tag for existing programmatic callers.
         if matches!(statement, Statement::Commit) && self.transaction.is_none() && !self.aborted {
-            #[cfg(feature = "test-forward-auth")]
-            if self.forward_txn.is_some() {
-                return Err(OpenDbError::Sql(
-                    "25P01: there is no transaction in progress".to_owned(),
-                ));
-            }
             return Err(OpenDbError::Sql(
                 "25P01: there is no transaction in progress".to_owned(),
             ));
         }
-        let clock = if matches!(statement, Statement::Begin) {
-            None
-        } else {
-            Some(provisional)
-        };
-        self.execute_at(statement, clock).await
+        self.execute_at(statement, Some(clock)).await
     }
 
     async fn execute_at(
@@ -2318,7 +2486,6 @@ impl Session {
             Statement::Commit => return self.commit_transaction().await,
             _ => {}
         }
-        self.wait_for_min_applied().await?;
         let Some(buffer) = self.transaction.as_mut() else {
             return self
                 .database
@@ -2578,10 +2745,7 @@ impl Session {
     async fn rollback_transaction(&mut self) -> OpenDbResult<QueryResult> {
         self.aborted = false;
         self.txn_clock_micros = None;
-        #[cfg(feature = "test-forward-auth")]
-        {
-            self.forward_txn = None;
-        }
+        self.replay_txn = None;
         if let Some(buffer) = self.transaction.take()
             && let Some(opener) = buffer.opener
         {
@@ -3179,6 +3343,198 @@ mod session_txn {
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn raft_recovers_local_sql_writes_after_reopen() {
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let peers = vec![RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_owned(),
+        }];
+        let (root, server) = RootRange::new_raft_backed(directory.path(), 0, peers.clone())
+            .await
+            .unwrap();
+        server.initialize_cluster().await.unwrap();
+        #[cfg(feature = "test-forward-auth")]
+        server.elect_fixture().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !server.is_leader(0).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let shared = SharedDatabase::open_with_root_range_peer_server(root, server.clone())
+            .await
+            .unwrap();
+        let mut session = Session::open(shared).await.unwrap();
+        session
+            .execute_sql("CREATE TABLE local_write (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        session.execute_sql("BEGIN").await.unwrap();
+        session
+            .execute_sql("INSERT INTO local_write VALUES (1)")
+            .await
+            .unwrap();
+        session.execute_sql("COMMIT").await.unwrap();
+        drop(session);
+        server.shutdown().await.unwrap();
+
+        let (reopened, server) = RootRange::new_raft_backed(directory.path(), 0, peers)
+            .await
+            .unwrap();
+        assert_eq!(reopened.replay().await.unwrap().len(), 3);
+        server.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn forwarded_session_keeps_its_log_floor_when_the_follower_becomes_leader() {
+        use opendb_consensus::forward::{ForwardHandler, ForwardServer};
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut listeners = Vec::new();
+        for _ in 0..3 {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let peers: Vec<_> = listeners
+            .iter()
+            .enumerate()
+            .map(|(id, listener)| RootRangePeer {
+                node_id: id as u64,
+                addr: listener.local_addr().unwrap().to_string(),
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        let mut tasks = Vec::new();
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let (root, peer) = RootRange::new_raft_backed(
+                directory.path().join(id.to_string()),
+                id as u64,
+                peers.clone(),
+            )
+            .await
+            .unwrap();
+            let peer = Arc::new(peer);
+            let server = peer.clone();
+            tasks.push(tokio::spawn(async move {
+                server.serve_fixture_on(listener).await
+            }));
+            nodes.push((root, peer));
+        }
+        nodes[0].1.initialize_cluster().await.unwrap();
+        let leader = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((id, _)) = nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (root, _))| root.check_proposal_leader().is_ok())
+                {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let follower = (leader + 1) % nodes.len();
+        let leader_shared = SharedDatabase::open_with_root_range_peer_server(
+            nodes[leader].0.clone(),
+            nodes[leader].1.clone(),
+        )
+        .await
+        .unwrap();
+        let mut leader_session = Session::open(leader_shared.clone()).await.unwrap();
+        leader_session
+            .execute_sql("CREATE TABLE promotion (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        nodes[follower]
+            .0
+            .wait_for_applied(
+                leader_session.min_applied.unwrap(),
+                super::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forward_addr = listener.local_addr().unwrap();
+        let handler: ForwardHandler = Arc::new(move |unit| {
+            let database = leader_shared.clone();
+            Box::pin(async move { database.execute_forward_unit(unit).await })
+        });
+        let forward = Arc::new(ForwardServer::new(
+            leader as u64,
+            HashSet::from([0, 1, 2]),
+            handler,
+            Duration::from_secs(10),
+        ));
+        tasks.push(tokio::spawn(
+            async move { forward.serve_on(listener).await },
+        ));
+
+        let shared = SharedDatabase::open_with_root_range_peer_server(
+            nodes[follower].0.clone(),
+            nodes[follower].1.clone(),
+        )
+        .await
+        .unwrap();
+        shared.configure_test_forwarding(
+            follower as u64,
+            BTreeMap::from([(leader as u64, forward_addr.to_string())]),
+        );
+        shared.configure_write_deadline(1000);
+        let mut session = Session::open(shared.clone()).await.unwrap();
+        let apply = nodes[follower].1.pause_fixture_apply().await;
+        let inserted = session
+            .execute_sql("INSERT INTO promotion VALUES (1) RETURNING id")
+            .await
+            .unwrap();
+        assert!(
+            matches!(inserted, QueryResult::Rows { ref rows, .. } if rows == &vec![vec![Value::Int64(1)]])
+        );
+        assert!(session.min_applied.is_some());
+        assert_eq!(nodes[follower].0.replay().await.unwrap().len(), 2);
+
+        nodes[leader].1.shutdown().await.unwrap();
+        nodes[follower].1.elect_fixture().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while nodes[follower].0.check_proposal_leader().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shared.configure_write_deadline(10_000);
+        let read = session.execute_sql("SELECT * FROM promotion");
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => panic!("read answered before the session floor was applied: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(apply);
+        assert!(
+            matches!(read.await.unwrap(), QueryResult::Rows { ref rows, .. } if rows == &vec![vec![Value::Int64(1)]])
+        );
+        for (id, (_, peer)) in nodes.iter().enumerate() {
+            if id != leader {
+                peer.shutdown().await.unwrap();
+            }
+        }
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     #[cfg(feature = "test-forward-auth")]
     #[tokio::test]
     async fn follower_session_forwards_autocommit_and_transaction_to_leader() {
@@ -3291,7 +3647,36 @@ mod session_txn {
         // create (autocommit on leader) + forwarded insert + forwarded txn insert.
         assert_eq!(records.len(), 4, "bootstrap + create + 2 forwarded inserts");
 
+        session.execute_sql("BEGIN").await.unwrap();
+        session
+            .execute_sql("INSERT INTO t VALUES (3)")
+            .await
+            .unwrap();
+        session
+            .execute_sql("SELECT * FROM t ORDER BY id")
+            .await
+            .unwrap();
+        let mut local = Session::open((*leader_shared).clone()).await.unwrap();
+        local.execute_sql("INSERT INTO t VALUES (4)").await.unwrap();
+        let result = session.execute_sql("COMMIT").await;
+        assert!(matches!(result, Err(OpenDbError::SerializationFailure(_))));
+        assert_eq!(
+            leader_root.replay().await.unwrap().len(),
+            5,
+            "conflicting replay wrote to WAL"
+        );
+        assert_eq!(session.transaction_status(), b'I');
+
+        session.execute_sql("BEGIN").await.unwrap();
+        session
+            .execute_sql("INSERT INTO t VALUES (5)")
+            .await
+            .unwrap();
         forward_task.abort();
+        forward_task.await.unwrap_err();
+        session.database.shared.configure_not_leader_retry(0);
+        assert!(session.execute_sql("COMMIT").await.is_err());
+        assert_eq!(session.transaction_status(), b'I');
     }
 
     #[cfg(feature = "test-forward-auth")]
@@ -3310,9 +3695,16 @@ mod session_txn {
             origin_node_id: 1,
             clock_micros: 1_700_000_000_000_000,
             mode,
-            statements: statements.into_iter().map(str::to_owned).collect(),
-            submission_ms: 5_000,
-            deadline_ms: 8_000,
+            statements: statements.iter().map(|sql| (*sql).to_owned()).collect(),
+            expect: (mode == UnitMode::DryRun).then(|| {
+                (1..statements.len())
+                    .map(|_| super::ForwardResult::Command {
+                        tag: "INSERT 0 1".to_owned(),
+                    })
+                    .collect()
+            }),
+            submission_deadline: super::Instant::now() + std::time::Duration::from_secs(5),
+            outcome_deadline: super::Instant::now() + std::time::Duration::from_secs(8),
         };
 
         let created = shared
@@ -3390,6 +3782,42 @@ mod session_txn {
             3,
             "bootstrap + create + insert only"
         );
+
+        let created = shared
+            .execute_forward_unit(envelope(
+                UnitMode::Commit,
+                vec!["CREATE TABLE time_check (id INT PRIMARY KEY, at TIMESTAMP DEFAULT now())"],
+            ))
+            .await;
+        assert!(matches!(created, ForwardOutcome::Committed { .. }));
+        let inserted = shared
+            .execute_forward_unit(envelope(
+                UnitMode::Commit,
+                vec!["INSERT INTO time_check (id) VALUES (1) RETURNING at"],
+            ))
+            .await;
+        assert!(matches!(inserted, ForwardOutcome::Committed { results, .. }
+            if matches!(&results[..], [super::ForwardResult::Rows { rows, .. }]
+                if rows == &vec![vec![Value::Timestamp(1_700_000_000_000_000)]])));
+    }
+
+    #[test]
+    fn replay_compares_types_and_order_but_permits_sort_ties() {
+        use opendb_storage::commit_stream::ColumnType;
+        let result = |keys: &[i64], rows: &[i64], data_type| super::ForwardResult::Rows {
+            columns: vec!["v".to_owned()],
+            column_types: vec![data_type],
+            order_keys: Some(keys.iter().map(|id| Value::Int64(*id)).collect()),
+            rows: rows.iter().map(|id| vec![Value::Int64(*id)]).collect(),
+            command_tag: None,
+        };
+        let expected = result(&[1, 1, 2], &[1, 2, 3], ColumnType::Int64);
+        let ties = result(&[1, 1, 2], &[2, 1, 3], ColumnType::Int64);
+        let reordered = result(&[2, 1, 1], &[3, 1, 2], ColumnType::Int64);
+        let mistyped = result(&[1, 1, 2], &[1, 2, 3], ColumnType::Text);
+        assert!(super::replay_results_match(&expected, &ties));
+        assert!(!super::replay_results_match(&expected, &reordered));
+        assert!(!super::replay_results_match(&expected, &mistyped));
     }
 
     #[test]
