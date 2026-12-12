@@ -176,7 +176,27 @@ impl SqlEngine {
     pub fn prepare_with_reservation(
         &self,
         statement: Statement,
+        reserve: impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
+    ) -> OpenDbResult<PreparedQuery> {
+        self.prepare_statement(statement, reserve, None)
+    }
+
+    /// ODB-SQL-23: prepare the query feeding a materialized source, with
+    /// the row bound applied while it runs. A plain SELECT passes no bound
+    /// and keeps materializing whatever it matches.
+    fn prepare_source(
+        &self,
+        statement: Statement,
+        row_bound: usize,
+    ) -> OpenDbResult<PreparedQuery> {
+        self.prepare_statement(statement, |_| Ok(()), Some(row_bound))
+    }
+
+    fn prepare_statement(
+        &self,
+        statement: Statement,
         mut reserve: impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
+        row_bound: Option<usize>,
     ) -> OpenDbResult<PreparedQuery> {
         match statement {
             Statement::CreateTable { table, mut columns } => {
@@ -323,9 +343,11 @@ impl SqlEngine {
                     &columns,
                     &group_by,
                     &having,
+                    row_bound,
                 )
                 .map(|(result, route)| PreparedQuery::Read { result, route }),
             Statement::SelectExpr { items } => {
+                enforce_row_bound(row_bound, 1)?;
                 self.select_expr(items).map(|result| PreparedQuery::Read {
                     result,
                     route: RouteIntent::Root,
@@ -462,6 +484,7 @@ impl SqlEngine {
                     columns,
                     group_by,
                     having,
+                    row_bound,
                 )
                 .map(|(result, route)| PreparedQuery::Read { result, route }),
             Statement::Begin => Ok(PreparedQuery::Read {
@@ -713,12 +736,18 @@ impl SqlEngine {
                 .map(|column| (column.name.clone(), column.data_type.clone()))
                 .collect()
         })
+    }
+
     /// ODB-SQL-23: `INSERT INTO <table> [(columns)] SELECT ...`. The
     /// source query runs against the current projection first
     /// (snapshot semantics, including self-inserts); its rows then bind
     /// positionally to the target columns through the same
     /// materialization as INSERT VALUES. All rows go into one commit
     /// record, so any width, type, or constraint failure writes nothing.
+    ///
+    /// PostgreSQL resolves the target list and the source types at
+    /// analysis time, so every check below runs before the rows are bound
+    /// and therefore also fires when the source yields no row at all.
     fn prepare_insert_select(
         &self,
         table: String,
@@ -730,78 +759,73 @@ impl SqlEngine {
             .projection
             .table(&table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
-        let schema = table_state.columns.clone();
-        let primary_key_index = table_state.primary_key_index().ok_or_else(|| {
-            OpenDbError::InvalidInput(format!("table {table} has no primary key"))
-        })?;
-        let (source_columns, source_rows) = match self.prepare(query)? {
-            PreparedQuery::Read { result, .. } => match result {
-                QueryResult::Rows { columns, rows, .. } => (columns, rows),
-                QueryResult::Command { .. } => {
-                    return Err(OpenDbError::Sql(
-                        "42601: INSERT ... SELECT requires a SELECT query".to_owned(),
-                    ));
-                }
-            },
-            PreparedQuery::Write { .. } | PreparedQuery::SkippedInsert { .. } => {
-                return Err(OpenDbError::Sql(
-                    "42601: INSERT ... SELECT requires a SELECT query".to_owned(),
-                ));
+        let schema = &table_state.columns;
+        let source_types = self.insert_source_types(&query)?;
+        let targets =
+            insert_select_targets(&table, schema, named_columns.as_deref(), source_types.len())?;
+        for (source_type, target) in source_types.iter().zip(&targets) {
+            if let Some(source_type) = source_type
+                && !assignment_compatible(source_type, &target.data_type)
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "42804: column \"{}\" is of type {} but expression is of type {}",
+                    target.name,
+                    column_type_name(&target.data_type),
+                    column_type_name(source_type)
+                )));
             }
+        }
+        let PreparedQuery::Read {
+            result: QueryResult::Rows {
+                rows: source_rows, ..
+            },
+            ..
+        } = self.prepare_source(query, self.max_source_rows)?
+        else {
+            return Err(insert_select_requires_select());
         };
-        // Column-count is an analysis-time check in PostgreSQL, so it
-        // applies even when the source yields zero rows.
-        let target_count = named_columns.as_ref().map_or(schema.len(), Vec::len);
-        if source_columns.len() > target_count {
-            return Err(OpenDbError::Sql(format!(
-                "42601: INSERT has more expressions than target columns ({} expressions for {} target columns)",
-                source_columns.len(),
-                target_count
-            )));
-        }
-        if source_columns.len() < target_count {
-            return Err(OpenDbError::Sql(format!(
-                "42601: INSERT has more target columns than expressions ({} target columns for {} expressions)",
-                target_count,
-                source_columns.len()
-            )));
-        }
-        if source_rows.len() > self.max_source_rows {
-            return Err(materialized_source_too_large_error(self.max_source_rows));
-        }
+        enforce_row_bound(Some(self.max_source_rows), source_rows.len())?;
+        // Without a column list a shorter source binds the first N table
+        // columns and the rest take their defaults, exactly like the
+        // explicit list, so both forms share one materialization path.
+        let binding: Option<Vec<String>> = match named_columns {
+            Some(names) => Some(names),
+            None if targets.len() < schema.len() => {
+                Some(targets.iter().map(|column| column.name.clone()).collect())
+            }
+            None => None,
+        };
         let now_microseconds = wall_clock_microseconds();
         let mut mutations: Vec<Mutation> = Vec::with_capacity(source_rows.len());
-        let mut returning_maps: Vec<std::collections::BTreeMap<String, Value>> =
-            Vec::with_capacity(source_rows.len());
-        for source_row in source_rows {
-            let column_values = materialize_insert_values(
-                &table,
-                &schema,
-                &named_columns,
-                source_row,
-                now_microseconds,
-            )?;
-            let primary_key_column = &schema[primary_key_index];
-            let primary_key_value = &column_values[primary_key_index].value;
-            if primary_key_value.is_null() {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "23502: primary key column {} on table {table} must not be NULL",
-                    primary_key_column.name
-                )));
+        let mut returning_maps = Vec::new();
+        for mut source_row in source_rows {
+            for (value, target) in source_row.iter_mut().zip(&targets) {
+                if let (Value::Float64(number), ColumnType::Int64) = (&*value, &target.data_type) {
+                    *value = Value::Int64(float_to_int64(*number)?);
+                }
             }
-            if !value_matches_type(primary_key_value, &primary_key_column.data_type) {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "42804: value for primary key column {} on table {} does not match {:?}",
-                    primary_key_column.name, table, primary_key_column.data_type
-                )));
+            let column_values =
+                materialize_insert_values(&table, schema, &binding, source_row, now_microseconds)?;
+            let row_key = table_state
+                .row_key(|index, _| {
+                    column_values
+                        .get(index)
+                        .map(|value| &value.value)
+                        .filter(|value| !value.is_null())
+                })
+                .ok_or_else(|| {
+                    OpenDbError::InvalidInput(format!(
+                        "23502: primary key on table {table} must not contain NULL"
+                    ))
+                })?;
+            if returning.is_some() {
+                returning_maps.push(
+                    column_values
+                        .iter()
+                        .map(|value| (value.column.clone(), value.value.clone()))
+                        .collect(),
+                );
             }
-            let row_key = value_to_key(primary_key_value);
-            let mut row_map: std::collections::BTreeMap<String, Value> =
-                std::collections::BTreeMap::new();
-            for column_value in &column_values {
-                row_map.insert(column_value.column.clone(), column_value.value.clone());
-            }
-            returning_maps.push(row_map);
             mutations.push(Mutation::InsertRow {
                 table: table.clone(),
                 key: row_key,
@@ -809,16 +833,20 @@ impl SqlEngine {
             });
         }
         let row_count = mutations.len();
-        let returning_result = match &returning {
-            Some(spec) => Some(project_returning_rows(&schema, &returning_maps, spec)?),
+        // A row-bearing RETURNING result keeps the INSERT command tag:
+        // PostgreSQL answers `INSERT 0 n` even when rows come back.
+        let command = format!("INSERT 0 {row_count}");
+        let mut returning_result = match &returning {
+            Some(spec) => Some(project_returning_rows(schema, &returning_maps, spec)?),
             None => None,
         };
+        if let Some(QueryResult::Rows { command_tag, .. }) = returning_result.as_mut() {
+            *command_tag = Some(command.clone());
+        }
         // Zero rows: storage rejects empty mutation lists, so mirror the
         // DELETE/UPDATE ... WHERE short-circuit with a read result.
         if row_count == 0 {
-            let result = returning_result.unwrap_or_else(|| QueryResult::Command {
-                tag: format!("INSERT 0 {row_count}"),
-            });
+            let result = returning_result.unwrap_or(QueryResult::Command { tag: command });
             return Ok(PreparedQuery::Read {
                 result,
                 route: RouteIntent::Scan { table },
@@ -826,11 +854,102 @@ impl SqlEngine {
         }
         self.prepare_write_with_returning(
             mutations,
-            &format!("INSERT 0 {row_count}"),
+            &command,
             RouteIntent::Scan { table },
             returning_result,
             None,
         )
+    }
+
+    fn insert_source_types(&self, query: &Statement) -> OpenDbResult<Vec<Option<ColumnType>>> {
+        use crate::ast::SelectColumns;
+        let relation = |table: &str| {
+            self.projection
+                .table(table)
+                .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))
+        };
+        let (columns, schema, joined) = match query {
+            Statement::SelectExpr { items } | Statement::SelectSeries { items, .. } => {
+                return Ok(items
+                    .iter()
+                    .map(|item| expression_type(&item.expr))
+                    .collect());
+            }
+            Statement::SelectAll { table, columns, .. } => (
+                columns,
+                relation(table)?
+                    .columns
+                    .iter()
+                    .map(|column| (column.name.clone(), &column.data_type))
+                    .collect::<Vec<_>>(),
+                false,
+            ),
+            Statement::Select {
+                left,
+                joins,
+                columns,
+                ..
+            } => {
+                let mut schema = Vec::new();
+                for table in std::iter::once(left).chain(joins.iter().map(|join| &join.right)) {
+                    schema.extend(
+                        relation(table)?
+                            .columns
+                            .iter()
+                            .map(|column| (format!("{table}.{}", column.name), &column.data_type)),
+                    );
+                }
+                (columns, schema, true)
+            }
+            _ => return Err(insert_select_requires_select()),
+        };
+        let lookup = |name: &str| {
+            schema
+                .iter()
+                .find(|(column, _)| {
+                    column == name
+                        || if joined {
+                            column_basename(column) == name
+                        } else {
+                            column == column_basename(name)
+                        }
+                })
+                .map(|(_, ty)| (*ty).clone())
+                .ok_or_else(|| OpenDbError::Sql(format!("column {name} not in source projection")))
+        };
+        match columns {
+            SelectColumns::Star => Ok(schema.iter().map(|(_, ty)| Some((*ty).clone())).collect()),
+            SelectColumns::Explicit(names) => {
+                names.iter().map(|name| lookup(name).map(Some)).collect()
+            }
+            SelectColumns::Aggregated(projection) => {
+                use crate::ast::{AggregateArg, AggregateFunction, AggregateOrColumn};
+                projection
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let ty = match &item.expr {
+                            AggregateOrColumn::Column(name) => lookup(name)?,
+                            AggregateOrColumn::Aggregate(expr) => {
+                                let input = match &expr.arg {
+                                    AggregateArg::Star => ColumnType::Int64,
+                                    AggregateArg::Column(name) => lookup(name)?,
+                                };
+                                match expr.func {
+                                    AggregateFunction::Count => ColumnType::Int64,
+                                    AggregateFunction::Avg => ColumnType::Float64,
+                                    AggregateFunction::Sum if input != ColumnType::Float64 => {
+                                        ColumnType::Int64
+                                    }
+                                    _ => input,
+                                }
+                            }
+                        };
+                        Ok(Some(ty))
+                    })
+                    .collect()
+            }
+        }
     }
 
     pub fn commits(&self) -> &[CommitRecord] {
@@ -1314,6 +1433,7 @@ impl SqlEngine {
         columns: &crate::ast::SelectColumns,
         group_by: &[String],
         having: &[crate::ast::HavingPredicate],
+        row_bound: Option<usize>,
     ) -> OpenDbResult<(QueryResult, RouteIntent)> {
         let table_state = self
             .projection
@@ -1334,6 +1454,7 @@ impl SqlEngine {
                 order_by,
                 limit,
                 offset,
+                row_bound,
             );
         }
         if !group_by.is_empty() {
@@ -1367,55 +1488,52 @@ impl SqlEngine {
             }
             crate::ast::SelectColumns::Aggregated(_) => unreachable!("handled above"),
         };
-        let (rows, route) = if predicates.is_empty() {
-            let rows = table_state
-                .rows
-                .values()
-                .map(|row| project_row(table, &column_names, row))
-                .collect::<OpenDbResult<Vec<_>>>()?;
-            (
-                rows,
-                RouteIntent::Scan {
-                    table: table.to_owned(),
-                },
-            )
-        } else {
-            validate_where_predicates(table, &table_state.columns, predicates)?;
-            let lookup_key = table_state.row_key(|_, column| {
-                predicates
-                    .iter()
-                    .find(|p| {
-                        p.lhs_expr.is_none()
-                            && p.value_expr.is_none()
-                            && p.column == column.name
-                            && matches!(p.op, crate::ast::WhereOp::Eq)
-                    })
-                    .map(|p| &p.value)
-            });
-            let lookup_key = lookup_key.filter(|_| !table_state.has_legacy_json_keys());
-            let route = match &lookup_key {
-                Some(key) => RouteIntent::Key {
-                    table: table.to_owned(),
-                    key: route_key(table, key),
-                },
-                None => RouteIntent::Scan {
-                    table: table.to_owned(),
-                },
-            };
-            use std::ops::Bound::{Included, Unbounded};
-            let bounds = match lookup_key.as_ref().filter(|_| table_state.is_composite()) {
-                Some(key) => (Included(key), Included(key)),
-                None => (Unbounded, Unbounded),
-            };
-            let mut rows = Vec::new();
-            for (_, row) in table_state.rows.range::<String, _>(bounds) {
-                if predicates_match(row, predicates)? {
-                    rows.push(project_row(table, &column_names, row)?);
-                }
-            }
-            (rows, route)
+        validate_where_predicates(table, &table_state.columns, predicates)?;
+        let lookup_key = table_state.row_key(|_, column| {
+            predicates
+                .iter()
+                .find(|p| {
+                    p.lhs_expr.is_none()
+                        && p.value_expr.is_none()
+                        && p.column == column.name
+                        && matches!(p.op, crate::ast::WhereOp::Eq)
+                })
+                .map(|p| &p.value)
+        });
+        let lookup_key = lookup_key.filter(|_| !table_state.has_legacy_json_keys());
+        let route = match &lookup_key {
+            Some(key) => RouteIntent::Key {
+                table: table.to_owned(),
+                key: route_key(table, key),
+            },
+            None => RouteIntent::Scan {
+                table: table.to_owned(),
+            },
         };
-        let mut rows = rows;
+        use std::ops::Bound::{Included, Unbounded};
+        let bounds = match lookup_key.as_ref().filter(|_| table_state.is_composite()) {
+            Some(key) => (Included(key), Included(key)),
+            None => (Unbounded, Unbounded),
+        };
+        let mut offset_count = offset.unwrap_or(0) as usize;
+        let limit_count = limit.unwrap_or(u64::MAX) as usize;
+        // A bounded unordered source can apply OFFSET and LIMIT while scanning.
+        let stream_window = row_bound.is_some() && order_by.is_none();
+        let mut rows = Vec::new();
+        for (_, row) in table_state.rows.range::<String, _>(bounds) {
+            if stream_window && rows.len() == limit_count {
+                break;
+            }
+            if !predicates_match(row, predicates)? {
+                continue;
+            }
+            if stream_window && offset_count > 0 {
+                offset_count -= 1;
+                continue;
+            }
+            enforce_row_bound(row_bound, rows.len() + 1)?;
+            rows.push(project_row(table, &column_names, row)?);
+        }
         if let Some(order_by) = order_by {
             let position = column_names
                 .iter()
@@ -1436,8 +1554,7 @@ impl SqlEngine {
                 }
             });
         }
-        let offset_count = offset.unwrap_or(0) as usize;
-        let limit_count = limit.unwrap_or(u64::MAX) as usize;
+        let offset_count = if stream_window { 0 } else { offset_count };
         let final_rows: Vec<_> = rows
             .into_iter()
             .skip(offset_count)
@@ -1470,6 +1587,7 @@ impl SqlEngine {
         order_by: Option<&crate::ast::OrderBy>,
         limit: Option<u64>,
         offset: Option<u64>,
+        row_bound: Option<usize>,
     ) -> OpenDbResult<(QueryResult, RouteIntent)> {
         use crate::ast::{AggregateArg, AggregateOrColumn};
         // Sprint 15.C: collect the aggregate expressions referenced by HAVING
@@ -1561,6 +1679,11 @@ impl SqlEngine {
             matched_any = true;
             let key_values: Vec<Value> = group_by.iter().map(|g| row_lookup(row, g)).collect();
             let key_str = group_key_string(&key_values);
+            if row_bound.is_some_and(|bound| groups.len() == bound)
+                && !groups.contains_key(&key_str)
+            {
+                enforce_row_bound(row_bound, groups.len() + 1)?;
+            }
             let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
                 (
                     key_values.clone(),
@@ -2255,6 +2378,60 @@ fn series_value_count(source: &crate::ast::SeriesSource) -> u128 {
     }
 }
 
+// A NULL literal can be assigned to any target type.
+fn expression_type(expr: &crate::ast::SelectExpr) -> Option<ColumnType> {
+    use crate::ast::{SelectExpr, SelectFunction};
+    Some(match expr {
+        SelectExpr::Column(_) => ColumnType::Int64,
+        SelectExpr::Function(SelectFunction::Version) => ColumnType::Text,
+        SelectExpr::Function(SelectFunction::Now | SelectFunction::CurrentTimestamp) => {
+            ColumnType::Timestamp
+        }
+        SelectExpr::Literal(value) => match value {
+            Value::Int64(_) => ColumnType::Int64,
+            Value::Float64(_) => ColumnType::Float64,
+            Value::Bool(_) => ColumnType::Bool,
+            Value::Timestamp(_) => ColumnType::Timestamp,
+            Value::Json(_) | Value::JsonKey { .. } => ColumnType::Json,
+            Value::Text(_) => ColumnType::Text,
+            Value::Null => return None,
+        },
+        expr if expr_is_jsonb_typed(expr) => ColumnType::Json,
+        _ => ColumnType::Text,
+    })
+}
+
+/// ODB-SQL-23: resolve one series column reference the way PostgreSQL
+/// does. A bare name may be the series column or the table alias (both
+/// name the single value); a `qualifier.column` reference must name the
+/// table alias (42P01 otherwise) and the series column (42703 otherwise).
+fn resolve_series_column(source: &crate::ast::SeriesSource, name: &str) -> OpenDbResult<()> {
+    match name.split_once('.') {
+        Some((qualifier, column)) => {
+            if source.qualifier.as_deref() != Some(qualifier) {
+                return Err(OpenDbError::Sql(format!(
+                    "42P01: missing FROM-clause entry for table \"{qualifier}\""
+                )));
+            }
+            if column != source.column {
+                return Err(OpenDbError::Sql(format!(
+                    "42703: column {qualifier}.{column} does not exist"
+                )));
+            }
+            Ok(())
+        }
+        None => {
+            if name == source.column || source.qualifier.as_deref() == Some(name) {
+                Ok(())
+            } else {
+                Err(OpenDbError::Sql(format!(
+                    "42703: column {name} does not exist"
+                )))
+            }
+        }
+    }
+}
+
 /// Output column name for one series projection item. Mirrors the
 /// `select_expr` naming: explicit alias first, then the function name,
 /// then `?column?_<index>`. A validated column reference resolves to
@@ -2281,6 +2458,16 @@ fn series_item_column_name(
 /// value that cannot be parsed as JSON where a jsonb input is required.
 fn invalid_json_input_error() -> OpenDbError {
     OpenDbError::Sql("22P02: invalid input syntax for type json".to_owned())
+}
+
+/// ODB-SQL-23: fail as soon as a materialized source passes its row
+/// bound, so an oversized scan stops at the bound instead of finishing
+/// first. SQLSTATE 54000; a plain SELECT passes no bound.
+fn enforce_row_bound(row_bound: Option<usize>, materialized: usize) -> OpenDbResult<()> {
+    match row_bound {
+        Some(bound) if materialized > bound => Err(materialized_source_too_large_error(bound)),
+        _ => Ok(()),
+    }
 }
 
 /// PostgreSQL SQLSTATE 42883 (undefined operator), with the standard hint.
@@ -2654,18 +2841,17 @@ impl SqlEngine {
             .enumerate()
             .map(|(index, item)| series_item_column_name(item, index, source))
             .collect();
+        let column_types: Vec<ColumnType> = items
+            .iter()
+            .map(|item| expression_type(&item.expr).unwrap_or(ColumnType::Text))
+            .collect();
         // Validate references up front so unknown names error even when
         // the series is empty (PostgreSQL resolves at analysis time).
-        let allowed = |name: &str| -> bool {
-            name == source.column || source.qualifier.as_deref() == Some(name)
-        };
         for item in items {
             let mut refs = Vec::new();
             collect_column_refs(&item.expr, &mut refs);
             for name in &refs {
-                if !allowed(name) {
-                    return Err(OpenDbError::Sql(format!("column {name} does not exist")));
-                }
+                resolve_series_column(source, name)?;
             }
         }
         for pred in predicate {
@@ -2677,43 +2863,37 @@ impl SqlEngine {
                 collect_column_refs(rhs, &mut refs);
             }
             for name in &refs {
-                if !allowed(name) {
-                    return Err(OpenDbError::Sql(format!("column {name} does not exist")));
-                }
+                resolve_series_column(source, name)?;
             }
-            if pred.lhs_expr.is_none() && !pred.column.is_empty() && !allowed(&pred.column) {
-                return Err(OpenDbError::Sql(format!(
-                    "column {} does not exist",
-                    pred.column
-                )));
+            if pred.lhs_expr.is_none() && !pred.column.is_empty() {
+                resolve_series_column(source, &pred.column)?;
             }
         }
         let order_key = match order_by {
             Some(order) => Some(match column_names.iter().position(|n| n == &order.column) {
                 Some(pos) => SeriesOrderKey::Projection(pos),
-                None if allowed(&order.column) => SeriesOrderKey::SeriesValue,
                 None => {
-                    return Err(OpenDbError::Sql(format!(
-                        "ORDER BY column {} not in projection",
-                        order.column
-                    )));
+                    resolve_series_column(source, &order.column)?;
+                    SeriesOrderKey::SeriesValue
                 }
             }),
             None => None,
         };
+        let bound = self.max_source_rows;
         let total = series_value_count(source);
-        let max = self.max_source_rows as u128;
+        let max = bound as u128;
         let needed: Option<u128> = match (order_by.is_none(), limit) {
             (true, Some(limit)) => Some(offset.unwrap_or(0) as u128 + limit as u128),
             _ => None,
         };
         if needed.is_none() && total > max {
-            return Err(materialized_source_too_large_error(self.max_source_rows));
+            return Err(materialized_source_too_large_error(bound));
         }
         if needed == Some(0) {
             return Ok(QueryResult::Rows {
                 columns: column_names,
-                column_types: Vec::new(),
+                column_types,
+                command_tag: None,
                 rows: Vec::new(),
             });
         }
@@ -2732,6 +2912,12 @@ impl SqlEngine {
             row.insert(source.column.clone(), Value::Int64(current));
             if let Some(qualifier) = &source.qualifier {
                 row.insert(qualifier.clone(), Value::Int64(current));
+                // A validated `g.n` reference resolves through the same
+                // row, so qualified projection and WHERE references work.
+                row.insert(
+                    format!("{qualifier}.{}", source.column),
+                    Value::Int64(current),
+                );
             }
             if predicates_match(&row, predicate)? {
                 let mut projected = Vec::with_capacity(items.len());
@@ -2740,14 +2926,14 @@ impl SqlEngine {
                 }
                 passing.push((current, projected));
                 if passing.len() as u128 > max {
-                    return Err(materialized_source_too_large_error(self.max_source_rows));
+                    return Err(materialized_source_too_large_error(bound));
                 }
                 if needed.is_some_and(|n| passing.len() as u128 >= n) {
                     break;
                 }
             }
             if needed.is_some() && scanned > max {
-                return Err(materialized_source_too_large_error(self.max_source_rows));
+                return Err(materialized_source_too_large_error(bound));
             }
             match current.checked_add(source.step) {
                 Some(next) => current = next,
@@ -2780,7 +2966,8 @@ impl SqlEngine {
             .collect();
         Ok(QueryResult::Rows {
             columns: column_names,
-            column_types: Vec::new(),
+            column_types,
+            command_tag: None,
             rows,
         })
     }
@@ -2814,6 +3001,7 @@ impl SqlEngine {
         columns: crate::ast::SelectColumns,
         group_by: Vec<String>,
         having: Vec<crate::ast::HavingPredicate>,
+        row_bound: Option<usize>,
     ) -> OpenDbResult<(QueryResult, RouteIntent)> {
         if joins.is_empty() {
             return Err(OpenDbError::Sql(
@@ -2835,19 +3023,10 @@ impl SqlEngine {
             .iter()
             .map(|column| format!("{left_table}.{}", column.name))
             .collect();
-        let mut joined_rows: Vec<Vec<Value>> = left_state
-            .rows
-            .values()
-            .map(|row| {
-                left_state
-                    .column_names()
-                    .iter()
-                    .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
-                    .collect()
-            })
-            .collect();
+        let left_columns = left_state.column_names();
+        let mut joined_rows = Vec::new();
 
-        for join in &joins {
+        for (join_index, join) in joins.iter().enumerate() {
             let right_state = self
                 .projection
                 .table(&join.right)
@@ -2867,8 +3046,18 @@ impl SqlEngine {
                         join.left_column
                     ))
                 })?;
-            let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(joined_rows.len());
-            for row in &joined_rows {
+            let input: Box<dyn Iterator<Item = Vec<Value>>> = if join_index == 0 {
+                Box::new(left_state.rows.values().map(|row| {
+                    left_columns
+                        .iter()
+                        .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
+                        .collect()
+                }))
+            } else {
+                Box::new(std::mem::take(&mut joined_rows).into_iter())
+            };
+            let mut next_rows = Vec::new();
+            for row in input {
                 let left_value = row.get(left_idx).cloned().unwrap_or(Value::Null);
                 let mut matched = false;
                 for right_row in right_state.rows.values() {
@@ -2911,6 +3100,7 @@ impl SqlEngine {
                         continue;
                     }
                     matched = true;
+                    enforce_row_bound(row_bound, next_rows.len() + 1)?;
                     let mut extended = row.clone();
                     for name in &right_column_names {
                         extended.push(right_row.get(name).cloned().unwrap_or(Value::Null));
@@ -2918,7 +3108,8 @@ impl SqlEngine {
                     next_rows.push(extended);
                 }
                 if !matched && matches!(join.kind, crate::ast::JoinKind::Left) {
-                    let mut extended = row.clone();
+                    enforce_row_bound(row_bound, next_rows.len() + 1)?;
+                    let mut extended = row;
                     for _ in &right_column_names {
                         extended.push(Value::Null);
                     }
@@ -3280,6 +3471,20 @@ fn coerce_value(value: Value, target: &ColumnType) -> OpenDbResult<Value> {
     })
 }
 
+/// PostgreSQL assignment cast from a numeric value to BIGINT: round half
+/// away from zero (as `numeric` -> `bigint` does), and report SQLSTATE
+/// 22003 instead of saturating when the value does not fit.
+fn float_to_int64(value: f64) -> OpenDbResult<i64> {
+    // 2^63 is exactly representable as f64, so this half-open bound rejects
+    // i64::MAX + 1 and everything above it once rounding is done.
+    const UPPER: f64 = 9_223_372_036_854_775_808.0;
+    let rounded = value.round();
+    if !(-UPPER..UPPER).contains(&rounded) {
+        return Err(OpenDbError::Sql("22003: bigint out of range".to_owned()));
+    }
+    Ok(rounded as i64)
+}
+
 /// Sprint 12.1: accept ISO-8601 (RFC 3339) and PostgreSQL
 /// `YYYY-MM-DD HH:MM:SS[.uuuuuu]` text literals as `TIMESTAMP` values.
 /// Returns microseconds since the Unix epoch (UTC, no timezone).
@@ -3466,6 +3671,98 @@ pub fn merge_insert_results(results: Vec<QueryResult>) -> QueryResult {
             command_tag: Some(tag),
         },
         None => QueryResult::Command { tag },
+    }
+}
+
+/// ODB-SQL-23: the only source an INSERT ... SELECT can bind is a
+/// row-bearing SELECT; anything else keeps PostgreSQL's 42601 wording.
+fn insert_select_requires_select() -> OpenDbError {
+    OpenDbError::Sql("42601: INSERT ... SELECT requires a SELECT query".to_owned())
+}
+
+/// ODB-SQL-23: resolve the table columns an INSERT ... SELECT source binds
+/// to, the way PostgreSQL resolves the target list at analysis time. With
+/// an explicit list every name must exist (42703) and be listed once
+/// (42701), and the widths must match (42601). Without a list the first N
+/// table columns are filled in order, so a shorter source is legal and the
+/// trailing columns take their defaults.
+fn insert_select_targets(
+    table: &str,
+    schema: &[ColumnDefinition],
+    named_columns: Option<&[String]>,
+    source_count: usize,
+) -> OpenDbResult<Vec<ColumnDefinition>> {
+    match named_columns {
+        Some(names) => {
+            if source_count > names.len() {
+                return Err(OpenDbError::Sql(format!(
+                    "42601: INSERT has more expressions than target columns ({source_count} expressions for {} target columns)",
+                    names.len()
+                )));
+            }
+            if source_count < names.len() {
+                return Err(OpenDbError::Sql(format!(
+                    "42601: INSERT has more target columns than expressions ({} target columns for {source_count} expressions)",
+                    names.len()
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut targets = Vec::with_capacity(names.len());
+            for name in names {
+                if !seen.insert(name) {
+                    return Err(OpenDbError::Sql(format!(
+                        "42701: column \"{name}\" specified more than once"
+                    )));
+                }
+                let column = schema
+                    .iter()
+                    .find(|column| &column.name == name)
+                    .ok_or_else(|| {
+                        OpenDbError::Sql(format!(
+                            "42703: column \"{name}\" of relation \"{table}\" does not exist"
+                        ))
+                    })?;
+                targets.push(column.clone());
+            }
+            Ok(targets)
+        }
+        None => {
+            if source_count > schema.len() {
+                return Err(OpenDbError::Sql(format!(
+                    "42601: INSERT has more expressions than target columns ({source_count} expressions for {} target columns)",
+                    schema.len()
+                )));
+            }
+            Ok(schema[..source_count].to_vec())
+        }
+    }
+}
+
+/// ODB-SQL-23: whether a source column type can be assigned to a target
+/// column, mirroring what `coerce_value` accepts. Anything else is the
+/// PostgreSQL 42804 datatype mismatch.
+fn assignment_compatible(source: &ColumnType, target: &ColumnType) -> bool {
+    source == target
+        || matches!(
+            (source, target),
+            (ColumnType::Int64, ColumnType::Float64)
+                | (ColumnType::Float64, ColumnType::Int64)
+                | (ColumnType::Int64, ColumnType::Timestamp)
+                | (ColumnType::Text, ColumnType::Timestamp)
+                | (ColumnType::Text, ColumnType::Json)
+        )
+}
+
+/// PostgreSQL spelling of a column type, used by the 42804 message
+/// (`column "x" is of type bigint but expression is of type text`).
+fn column_type_name(column_type: &ColumnType) -> &'static str {
+    match column_type {
+        ColumnType::Int64 => "bigint",
+        ColumnType::Text => "text",
+        ColumnType::Bool => "boolean",
+        ColumnType::Float64 => "double precision",
+        ColumnType::Timestamp => "timestamp without time zone",
+        ColumnType::Json => "jsonb",
     }
 }
 
@@ -3929,6 +4226,20 @@ fn project_returning_rows(
     spec: &crate::ast::ReturningClause,
 ) -> OpenDbResult<QueryResult> {
     let column_names = column_names_for_returning(columns, spec)?;
+    // The described types come from the table schema, so an empty
+    // RETURNING result still advertises the column types instead of
+    // falling back to TEXT.
+    let column_types: Vec<ColumnType> = column_names
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .find(|column| &column.name == name)
+                .expect("resolved RETURNING column")
+                .data_type
+                .clone()
+        })
+        .collect();
     let materialized: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
@@ -3940,7 +4251,7 @@ fn project_returning_rows(
         .collect();
     Ok(QueryResult::Rows {
         columns: column_names,
-        column_types: Vec::new(),
+        column_types,
         command_tag: None,
         rows: materialized,
     })
@@ -7417,7 +7728,8 @@ mod tests {
             result,
             QueryResult::Rows {
                 columns: vec!["n".to_owned()],
-                column_types: vec![],
+                column_types: vec![ColumnType::Int64],
+                command_tag: None,
                 rows: vec![
                     vec![Value::Int64(1)],
                     vec![Value::Int64(2)],
@@ -7445,7 +7757,7 @@ mod tests {
         let QueryResult::Rows { columns, rows, .. } = result else {
             panic!("expected Rows");
         };
-        assert_eq!(columns, vec!["generate_series".to_owned()]);
+        assert_eq!(columns, vec!["g".to_owned()]);
         assert_eq!(
             rows,
             vec![
@@ -7702,8 +8014,9 @@ mod tests {
             .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
             .expect("create accounts");
         let commits_before = engine.commits().len();
-        let result =
-            engine.execute(parse("INSERT INTO accounts SELECT id FROM staging").expect("parse"));
+        let result = engine.execute(
+            parse("INSERT INTO accounts (id, name) SELECT id FROM staging").expect("parse"),
+        );
         assert!(
             matches!(result, Err(OpenDbError::Sql(ref message)) if message.starts_with("42601:")),
             "got {result:?}"
@@ -7861,11 +8174,16 @@ mod tests {
                 .expect("parse"),
             )
             .expect("insert select");
+        assert!(matches!(
+            &result,
+            QueryResult::Rows { command_tag: Some(tag), .. } if tag == "INSERT 0 2"
+        ));
         assert_eq!(
             result,
             QueryResult::Rows {
                 columns: vec!["id".to_owned()],
-                column_types: vec![],
+                column_types: vec![ColumnType::Int64],
+                command_tag: Some("INSERT 0 2".to_owned()),
                 rows: vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
             }
         );
@@ -7891,10 +8209,151 @@ mod tests {
                     .expect("parse"),
             )
             .expect("empty returning");
-        assert!(
-            matches!(result, QueryResult::Rows { ref rows, .. } if rows.is_empty()),
-            "got {result:?}"
+        assert_eq!(
+            result,
+            QueryResult::Rows {
+                columns: vec!["id".to_owned()],
+                column_types: vec![ColumnType::Int64],
+                command_tag: Some("INSERT 0 0".to_owned()),
+                rows: vec![],
+            }
         );
+    }
+
+    #[test]
+    fn review_sql23_implicit_targets_use_defaults_and_nulls() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT DEFAULT 'default', note TEXT)",
+            "INSERT INTO t SELECT 1",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let QueryResult::Rows { rows, .. } =
+            engine.execute(parse("SELECT * FROM t").unwrap()).unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::Text("default".into()),
+                Value::Null
+            ]]
+        );
+    }
+
+    #[test]
+    fn review_sql23_empty_source_checks_types_and_targets() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE src (id BIGINT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE dst (id BIGINT PRIMARY KEY)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let before = engine.commits().len();
+        for (sql, code) in [
+            ("INSERT INTO dst SELECT label FROM src", "42804"),
+            ("INSERT INTO dst (missing) SELECT id FROM src", "42703"),
+            ("INSERT INTO dst (id, id) SELECT id, id FROM src", "42701"),
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("{code}:")),
+                "{sql}: {error}"
+            );
+        }
+        assert_eq!(engine.commits().len(), before);
+    }
+
+    #[test]
+    fn review_sql23_numeric_assignment_rounds_and_checks_range() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap())
+            .unwrap();
+        for (source, expected) in [("1.0", 1), ("-2.5", -3)] {
+            let sql = format!("INSERT INTO t SELECT {source} RETURNING id");
+            let QueryResult::Rows { rows, .. } = engine.execute(parse(&sql).unwrap()).unwrap()
+            else {
+                panic!("expected rows");
+            };
+            assert_eq!(rows, vec![vec![Value::Int64(expected)]]);
+        }
+        let before = engine.commits().len();
+        let error = engine
+            .execute(parse("INSERT INTO t SELECT 9223372036854775808").unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("22003:"), "{error}");
+        assert_eq!(engine.commits().len(), before);
+    }
+
+    #[test]
+    fn review_sql23_table_source_stops_at_the_bound() {
+        let mut engine = SqlEngine::default().with_max_source_rows(2);
+        for sql in [
+            "CREATE TABLE src (id BIGINT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE dst (id BIGINT PRIMARY KEY)",
+            "INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let sql =
+            "INSERT INTO dst SELECT id FROM src WHERE jsonb_build_object(label, id) IS NOT NULL";
+        let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("54000:"), "{error}");
+        let sql = "INSERT INTO dst SELECT id FROM src LIMIT 2 OFFSET 1";
+        assert_eq!(
+            engine.execute(parse(sql).unwrap()).unwrap(),
+            QueryResult::Command {
+                tag: "INSERT 0 2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn review_sql23_series_validates_qualified_references() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "SELECT wrong.n FROM generate_series(1, 3) AS g(n)",
+            "SELECT (wrong.n) FROM generate_series(3, 1) AS g(n)",
+            "SELECT n FROM generate_series(1, 3) AS g(n) WHERE wrong.n > 1",
+            "SELECT n FROM generate_series(1, 3) AS g(n) ORDER BY wrong.n",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("42P01:"), "{sql}: {error}");
+        }
+        let QueryResult::Rows { columns, rows, .. } = engine
+            .execute(parse("SELECT g.n FROM generate_series(1, 3) AS g(n) WHERE g.n > 2").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(columns, vec!["n"]);
+        assert_eq!(rows, vec![vec![Value::Int64(3)]]);
+    }
+
+    #[test]
+    fn review_sql23_empty_results_keep_bigint_metadata() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap())
+            .unwrap();
+        for sql in [
+            "SELECT * FROM generate_series(3, 1)",
+            "INSERT INTO t SELECT * FROM generate_series(3, 1) RETURNING id",
+        ] {
+            let QueryResult::Rows {
+                column_types, rows, ..
+            } = engine.execute(parse(sql).unwrap()).unwrap()
+            else {
+                panic!("expected rows");
+            };
+            assert!(rows.is_empty());
+            assert_eq!(column_types, vec![ColumnType::Int64], "{sql}");
+        }
     }
 
     #[test]
