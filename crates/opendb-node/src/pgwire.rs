@@ -653,7 +653,7 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .unwrap_or(&rendered);
     for code in [
         "54001", "54000", "22P02", "42883", "42601", "42804", "23505", "23502", "23503", "22003",
-        "0A000", "42704", "42P07", "40001", "40P01", "25P02",
+        "0A000", "42701", "42703", "42704", "42P01", "42P07", "40001", "40P01", "25P02",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -1343,11 +1343,38 @@ mod tests {
             "the failed batch must not change the table"
         );
         assert_eq!(
-            query(&mut client, "INSERT INTO nums SELECT 1")
+            query(&mut client, "INSERT INTO nums (id, label) SELECT 1")
                 .await
                 .expect("width mismatch"),
             (0, Some("42601".to_owned()))
         );
+        for (sql, count) in [
+            ("INSERT INTO nums SELECT 4.0 RETURNING id", 1),
+            (
+                "INSERT INTO nums SELECT * FROM generate_series(1, 0) RETURNING id",
+                0,
+            ),
+        ] {
+            assert_eq!(
+                query_with_tag(&mut client, sql).await.expect("returning"),
+                (count, None, Some(format!("INSERT 0 {count}")))
+            );
+        }
+        for (sql, code) in [
+            ("INSERT INTO nums SELECT 9223372036854775808", "22003"),
+            ("SELECT wrong.n FROM generate_series(1, 3) AS g(n)", "42P01"),
+            (
+                "SELECT g.missing FROM generate_series(1, 3) AS g(n)",
+                "42703",
+            ),
+            ("INSERT INTO nums (id, id) SELECT 5, 6", "42701"),
+        ] {
+            assert_eq!(
+                query(&mut client, sql).await.expect("SQLSTATE"),
+                (0, Some(code.to_owned())),
+                "{sql}"
+            );
+        }
     }
 
     /// A connection that disappears mid-transaction must not leave its buffer
