@@ -4,7 +4,7 @@ use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{RootRange, RootRangeCommand, RootRangePeerServer};
 use opendb_sql::{
     ast::{CopyBinding, QueryResult, Statement},
-    executor::{PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
+    executor::{CopyCommitGuard, PreparedQuery, RouteIntent, SqlEngine, merge_insert_results},
 };
 use opendb_storage::{
     commit_stream::{ColumnType, CommitRecord, Mutation, RangeMerge, RangeSplit},
@@ -212,6 +212,9 @@ pub struct Database {
     engine: SqlEngine,
     range_catalog: RangeCatalog,
     last_replayed_wal_len: u64,
+    /// Guard of the COPY the last write belonged to, taken by the caller that
+    /// owns the commit (autocommit here, `Session` for a transaction).
+    last_copy_guard: Option<CopyCommitGuard>,
     #[cfg(test)]
     refresh_engine_from_wal_replay_count: usize,
 }
@@ -346,6 +349,46 @@ impl SharedDatabase {
         self.commit_worker.commit(batch).await
     }
 
+    /// `append` for a batch carrying COPY records. Under the same write
+    /// sequencer, the canonical stream is replayed into a fresh engine and the
+    /// batch is validated against it before anything is written: every COPY
+    /// target must still be the table it pinned (`55000`), and every row must
+    /// still satisfy the key and constraints (`23505`/`23503` with the COPY
+    /// line). A session projection can be stale by a concurrent DDL or a
+    /// sibling COPY; this is the one place that sees the durable truth.
+    async fn append_guarded(
+        &self,
+        records: Vec<CommitRecord>,
+        guards: Vec<(usize, CopyCommitGuard)>,
+    ) -> OpenDbResult<u64> {
+        let sequencer = Arc::clone(&self.write_sequencer).lock_owned().await;
+        self.append_guarded_sequenced(records, guards, &sequencer)
+            .await
+    }
+
+    /// The body of `append_guarded` for a caller that already holds the write
+    /// sequencer, like `append_sequenced`.
+    async fn append_guarded_sequenced(
+        &self,
+        records: Vec<CommitRecord>,
+        guards: Vec<(usize, CopyCommitGuard)>,
+        _sequencer: &OwnedMutexGuard<()>,
+    ) -> OpenDbResult<u64> {
+        let (durable, _) = self.root_range.replay_with_wal_len().await?;
+        let base = durable
+            .last()
+            .map(|record| record.tx_id.0)
+            .unwrap_or_default();
+        let batch: Vec<CommitRecord> = records
+            .into_iter()
+            .enumerate()
+            .map(|(offset, record)| renumber_record(record, base + 1 + offset as u64))
+            .collect();
+        let mut canonical = SqlEngine::from_commits(durable)?;
+        canonical.validate_copy_commits(&batch, &guards)?;
+        self.commit_worker.commit(batch).await
+    }
+
     /// Submit one consensus-routed metadata command with a tx id allocated
     /// against the live WAL tail under the write sequencer. Same serialisation
     /// point as every other append, so a concurrent `CREATE TABLE` or admin
@@ -437,6 +480,7 @@ impl Database {
             engine,
             range_catalog,
             last_replayed_wal_len,
+            last_copy_guard: None,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
         })
@@ -545,7 +589,15 @@ impl Database {
                 self.restore_opener(staged);
                 return Ok((result, records));
             }
-            self.finish_autocommit_batch(records, sequencer, owner.clone())
+            // A COPY guard belongs to the record the statement prepared last;
+            // anything else leaves the batch unguarded.
+            let guards: Vec<(usize, CopyCommitGuard)> = self
+                .last_copy_guard
+                .take()
+                .map(|guard| (records.len().saturating_sub(1), guard))
+                .into_iter()
+                .collect();
+            self.finish_autocommit_batch(records, guards, sequencer, owner.clone())
                 .await?;
             return Ok((result, Vec::new()));
         }
@@ -632,8 +684,12 @@ impl Database {
                 tag,
                 route,
                 returning_result,
+                copy_guard,
             } => {
                 record.range_id = self.resolve_route(&route)?;
+                // A COPY record carries the guard the commit path re-validates
+                // against the durable stream; other writes carry none.
+                self.last_copy_guard = copy_guard;
                 self.engine.apply_committed(record.clone())?;
                 produced_records.push(record);
                 if let Some(rows) = returning_result {
@@ -648,6 +704,7 @@ impl Database {
     async fn finish_autocommit_batch(
         &mut self,
         records: Vec<CommitRecord>,
+        guards: Vec<(usize, CopyCommitGuard)>,
         sequencer: OwnedMutexGuard<()>,
         owner: Arc<ReservationOwner>,
     ) -> OpenDbResult<()> {
@@ -657,7 +714,14 @@ impl Database {
         let shared = self.shared.clone();
         tokio::spawn(async move {
             let _owner = owner;
-            shared.append_sequenced(records, true, &sequencer).await
+            if guards.is_empty() {
+                return shared.append_sequenced(records, true, &sequencer).await;
+            }
+            // A COPY batch is pinned and re-validated against the durable
+            // stream before it lands, under the sequencer already held.
+            shared
+                .append_guarded_sequenced(records, guards, &sequencer)
+                .await
         })
         .await
         .map_err(|error| OpenDbError::Storage(error.to_string()))??;
@@ -947,6 +1011,7 @@ impl Database {
     async fn commit_transaction_records(
         &mut self,
         records: Vec<CommitRecord>,
+        guards: Vec<(usize, CopyCommitGuard)>,
         owner: Arc<ReservationOwner>,
     ) -> OpenDbResult<()> {
         if records.is_empty() {
@@ -955,7 +1020,10 @@ impl Database {
         let shared = self.shared.clone();
         tokio::spawn(async move {
             let _owner = owner;
-            shared.append(records, true).await.map(|_| ())
+            if guards.is_empty() {
+                return shared.append(records, true).await.map(|_| ());
+            }
+            shared.append_guarded(records, guards).await.map(|_| ())
         })
         .await
         .map_err(|error| OpenDbError::Storage(error.to_string()))?
@@ -1057,6 +1125,8 @@ struct TransactionBuffer {
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
     owner: Arc<ReservationOwner>,
+    /// COPY guards of the pending batch: (index in `pending_records`, guard).
+    pending_guards: Vec<(usize, CopyCommitGuard)>,
     /// Set by a COPY that failed inside the transaction. Like PostgreSQL, a
     /// failed transaction refuses every statement but ROLLBACK (and COMMIT,
     /// which then rolls back) with `25P02`, and ReadyForQuery reports status `E`.
@@ -1274,6 +1344,7 @@ impl Session {
             owner: Arc::new(ReservationOwner::new(
                 self.database.shared.reservations.clone(),
             )),
+            pending_guards: Vec::new(),
             failed: false,
         });
         Ok(QueryResult::Command {
@@ -1300,6 +1371,7 @@ impl Session {
             opener,
             pending_records,
             owner,
+            pending_guards,
             failed,
         } = buffer;
         // COMMIT of a failed transaction rolls it back, and says so.
@@ -1322,7 +1394,7 @@ impl Session {
             self.database.restore_opener(opener);
         }
         self.database
-            .commit_transaction_records(pending_records, owner)
+            .commit_transaction_records(pending_records, pending_guards, owner)
             .await?;
         // Durable from here on: catch the view up with what actually landed,
         // and force a full replay on the next statement if even that fails.
@@ -3491,5 +3563,113 @@ mod session_txn {
             ),
             Vec::<Vec<Value>>::new()
         );
+    }
+
+    /// COPY inside an explicit transaction: `BEGIN`, bind, copy, and leave the
+    /// transaction open for the caller to COMMIT.
+    async fn copy_in(
+        session: &mut Session,
+        sql: &str,
+        data: &str,
+    ) -> opendb_common::OpenDbResult<QueryResult> {
+        let (bound, _) = session
+            .begin_copy(statement(sql), crate::pgwire::CopyLimits::default())
+            .await?;
+        session.execute(bound.with_copy_data(data.to_owned())).await
+    }
+
+    /// Review round 3 P1: an explicit transaction keeps its old projection, so
+    /// a sibling that renames the target away and recreates it must make the
+    /// COMMIT fail (55000) instead of landing the rows in the replacement.
+    #[tokio::test]
+    async fn commit_refuses_a_copy_whose_target_was_replaced_concurrently() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut copier = open_session(&shared).await;
+        let mut ddl = open_session(&shared).await;
+        copier
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create");
+
+        copier.execute(statement("BEGIN")).await.expect("begin");
+        copy_in(&mut copier, "COPY accounts FROM STDIN", "1\tAda\n")
+            .await
+            .expect("copy buffered");
+
+        ddl.execute(statement("ALTER TABLE accounts RENAME TO old_accounts"))
+            .await
+            .expect("rename");
+        ddl.execute(statement(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+        ))
+        .await
+        .expect("recreate");
+
+        let error = copier
+            .execute(statement("COMMIT"))
+            .await
+            .expect_err("replaced target");
+        assert!(error.to_string().contains("55000"), "{error}");
+
+        let mut observer = open_session(&shared).await;
+        for table in ["accounts", "old_accounts"] {
+            assert!(
+                rows_of(
+                    observer
+                        .execute(statement(&format!("SELECT * FROM {table}")))
+                        .await
+                        .expect("read")
+                )
+                .is_empty(),
+                "{table} must hold no row of the refused copy"
+            );
+        }
+    }
+
+    /// Review round 3 P1: two COPY operations into the same key both pass
+    /// their local checks; the loser reports 23505 with its COPY line.
+    #[tokio::test]
+    async fn concurrent_copy_loser_reports_a_unique_violation_with_copy_context() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut winner = open_session(&shared).await;
+        let mut loser = open_session(&shared).await;
+        winner
+            .execute(statement(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)",
+            ))
+            .await
+            .expect("create");
+
+        loser.execute(statement("BEGIN")).await.expect("begin");
+        copy_in(
+            &mut loser,
+            "COPY accounts FROM STDIN",
+            "7\tLoser\n8\tOther\n",
+        )
+        .await
+        .expect("loser copy buffered");
+        copy_in(&mut winner, "COPY accounts FROM STDIN", "8\tWinner\n")
+            .await
+            .expect("winner autocommit");
+
+        let error = loser.execute(statement("COMMIT")).await.expect_err("loser");
+        let text = error.to_string();
+        assert!(text.contains("23505"), "{text}");
+        assert!(text.contains("CONTEXT:  COPY accounts, line 2"), "{text}");
+
+        let mut observer = open_session(&shared).await;
+        let rows = rows_of(
+            observer
+                .execute(statement("SELECT * FROM accounts"))
+                .await
+                .expect("read"),
+        );
+        assert_eq!(rows.len(), 1, "only the winner landed: {rows:?}");
     }
 }
