@@ -1290,9 +1290,7 @@ impl Session {
             return Err(transaction_aborted_error());
         }
         let in_transaction = self.transaction.is_some();
-        if in_transaction
-            && let Err(error) = self.open_transaction_view().await
-        {
+        if in_transaction && let Err(error) = self.open_transaction_view().await {
             self.fail_transaction();
             return Err(error);
         }
