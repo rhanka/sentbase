@@ -74,12 +74,41 @@ pub struct SharedDatabase {
     write_sequencer: Arc<tokio::sync::Mutex<()>>,
     reservations: Arc<KeyReservations>,
     peer_server: Option<Arc<RootRangePeerServer>>,
+    /// Forwarding budgets and test-fixture peer map (design §3.7–§3.10).
+    /// Shared through an `Arc` so every session clone observes the same
+    /// deadlines once `main` configures them at startup.
+    forward_config: Arc<ForwardRuntimeConfig>,
     /// Test-only switch that makes the next durable append land a record the
     /// SQL projection cannot rebuild. Lets the tests drive the post-durability
     /// failure path (a record that reached the WAL but cannot be replayed into
     /// a session's engine) without a fault-injection layer in storage.
     #[cfg(test)]
     fail_next_projection: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug)]
+pub struct ForwardRuntimeConfig {
+    write_deadline_ms: std::sync::atomic::AtomicU64,
+    not_leader_retry_ms: std::sync::atomic::AtomicU64,
+    test_enabled: std::sync::atomic::AtomicBool,
+    self_node_id: std::sync::atomic::AtomicU64,
+    peers: Mutex<BTreeMap<u64, String>>,
+}
+
+impl Default for ForwardRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            write_deadline_ms: std::sync::atomic::AtomicU64::new(
+                opendb_consensus::not_leader_retry::DEFAULT_WRITE_DEADLINE_MS,
+            ),
+            not_leader_retry_ms: std::sync::atomic::AtomicU64::new(
+                opendb_consensus::not_leader_retry::DEFAULT_NOT_LEADER_RETRY_MS,
+            ),
+            test_enabled: std::sync::atomic::AtomicBool::new(false),
+            self_node_id: std::sync::atomic::AtomicU64::new(u64::MAX),
+            peers: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -297,6 +326,7 @@ impl SharedDatabase {
             write_sequencer: Arc::new(tokio::sync::Mutex::new(())),
             reservations: Arc::new(KeyReservations::default()),
             peer_server,
+            forward_config: Arc::new(ForwardRuntimeConfig::default()),
             #[cfg(test)]
             fail_next_projection: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -304,6 +334,309 @@ impl SharedDatabase {
 
     pub fn root_range(&self) -> &Arc<RootRange> {
         &self.root_range
+    }
+
+    /// Applies the configured write deadline `D` to this node and to the
+    /// consensus proposal lane (design §3.8).
+    pub fn configure_write_deadline(&self, write_deadline_ms: u64) {
+        self.forward_config
+            .write_deadline_ms
+            .store(write_deadline_ms, std::sync::atomic::Ordering::SeqCst);
+        self.root_range
+            .set_write_deadline(std::time::Duration::from_millis(write_deadline_ms));
+    }
+
+    pub fn configure_not_leader_retry(&self, not_leader_retry_ms: u64) {
+        self.forward_config
+            .not_leader_retry_ms
+            .store(not_leader_retry_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Enables test-fixture forwarding (design §3.10): only ever called
+    /// from `main` behind the `test-forward-auth` feature gate.
+    pub fn configure_test_forwarding(&self, self_node_id: u64, peers: BTreeMap<u64, String>) {
+        self.forward_config
+            .test_enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forward_config
+            .self_node_id
+            .store(self_node_id, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .forward_config
+            .peers
+            .lock()
+            .expect("forward peer map lock poisoned") = peers;
+    }
+
+    pub fn test_forwarding_enabled(&self) -> bool {
+        self.forward_config
+            .test_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The originating-node `(D, S, R)` budgets for one statement
+    /// (design §3.8) from the configured millisecond values.
+    pub fn write_budgets(&self) -> opendb_consensus::not_leader_retry::WriteBudgets {
+        opendb_consensus::not_leader_retry::write_budgets(
+            self.forward_config
+                .write_deadline_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.forward_config
+                .not_leader_retry_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    pub fn not_leader_retry_ms(&self) -> u64 {
+        self.forward_config
+            .not_leader_retry_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Forward one unit to the leader named by `leader_id` through the
+    /// configured fixture peer map (design §3.7). Definite `NotSent`
+    /// failures never sent SQL and may re-enter leader resolution
+    /// within `R`; `AfterSend` failures follow the mode table in §3.7.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn forward_to_leader(
+        &self,
+        leader_id: u64,
+        unit: &opendb_consensus::forward::WriteUnit,
+        request_id: u64,
+    ) -> Result<
+        opendb_consensus::forward::ForwardOutcome,
+        opendb_consensus::forward::ForwardClientError,
+    > {
+        use opendb_consensus::forward::ForwardClientError;
+        let addr = {
+            let peers = self
+                .forward_config
+                .peers
+                .lock()
+                .expect("forward peer map lock poisoned");
+            peers.get(&leader_id).cloned()
+        }
+        .ok_or_else(|| {
+            ForwardClientError::NotSent(format!(
+                "no forward peer configured for leader {leader_id}"
+            ))
+        })?;
+        let self_node_id = self
+            .forward_config
+            .self_node_id
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let budgets = self.write_budgets();
+        opendb_consensus::forward::forward_unit(
+            &addr,
+            self_node_id,
+            leader_id,
+            unit,
+            budgets.submission,
+            budgets.deadline,
+            request_id,
+        )
+        .await
+    }
+
+    /// Leader-side execution of one forwarded unit (design §3.1): pin
+    /// the snapshot at `B`, execute on a private checkpoint with the
+    /// captured clock, fence state-dependent answers through Rule N,
+    /// and submit writes through Rule P. A stale base reprepares within
+    /// `S'`; an outcome-unknown submission never retries.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn execute_forward_unit(
+        &self,
+        envelope: opendb_consensus::forward::ForwardEnvelope,
+    ) -> opendb_consensus::forward::ForwardOutcome {
+        use opendb_consensus::forward::{ForwardOutcome, UnitMode};
+        const MAX_SERIALIZED: usize = 3 * 1024 * 1024;
+        if envelope.statements.is_empty() {
+            return rejected_outcome("54000", "forward unit has no statements", None);
+        }
+        let mut serialized_prefix = 0usize;
+        for sql in &envelope.statements {
+            serialized_prefix += sql.len() + 16;
+            if serialized_prefix > MAX_SERIALIZED {
+                return rejected_outcome(
+                    "54000",
+                    "forward unit exceeds the 3 MiB cumulative cap",
+                    None,
+                );
+            }
+        }
+        let submission_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(envelope.submission_ms);
+
+        'reprepare: loop {
+            let budget = submission_deadline.saturating_duration_since(std::time::Instant::now());
+            if budget.is_zero() {
+                return rejected_outcome(
+                    "57P03",
+                    "submission budget exhausted before execution",
+                    None,
+                );
+            }
+            let proposal = match self.root_range.begin_proposal(budget).await {
+                Ok(proposal) => proposal,
+                Err(error) => return error_to_rejected(&error, None),
+            };
+            let mut checkpoint = match Database::checkpoint_database(
+                self.clone(),
+                proposal.snapshot_records(),
+                proposal.snapshot_wal_len(),
+            ) {
+                Ok(database) => database,
+                Err(error) => {
+                    return rejected_outcome(
+                        "XX000",
+                        format!("leader checkpoint rebuild failed: {error}"),
+                        None,
+                    );
+                }
+            };
+            let last_index = envelope.statements.len() - 1;
+            let mut records: Vec<CommitRecord> = Vec::new();
+            let mut results: Vec<opendb_consensus::forward::ForwardResult> = Vec::new();
+            let mut failure: Option<ForwardOutcome> = None;
+            for (index, sql) in envelope.statements.iter().enumerate() {
+                if std::time::Instant::now() >= submission_deadline {
+                    failure = Some(
+                        match proposal
+                            .confirm_read_index(
+                                submission_deadline
+                                    .saturating_duration_since(std::time::Instant::now()),
+                            )
+                            .await
+                        {
+                            Ok(()) => rejected_outcome(
+                                "54000",
+                                "submission budget exceeded during execution",
+                                Some(index),
+                            ),
+                            Err(fence) => error_to_rejected(&fence, Some(index)),
+                        },
+                    );
+                    break;
+                }
+                let statement = match opendb_sql::parser::parse_at(sql, envelope.clock_micros) {
+                    Ok(statement) => statement,
+                    Err(error) => {
+                        failure = Some(error_to_rejected(&error, Some(index)));
+                        break;
+                    }
+                };
+                if envelope.mode == UnitMode::DryRun
+                    && !forward_replay_allowed(&statement, &checkpoint.engine)
+                {
+                    failure = Some(rejected_outcome(
+                        if index < last_index { "40001" } else { "0A000" },
+                        "statement is not allowed in transaction replay",
+                        Some(index),
+                    ));
+                    break;
+                }
+                match checkpoint.execute_buffered(statement, &mut records, &mut |_| Ok(())) {
+                    Ok(result) => {
+                        let forwarded = to_forward_result(&result);
+                        let encoded = serde_json::to_vec(&forwarded)
+                            .map(|bytes| bytes.len())
+                            .unwrap_or(usize::MAX);
+                        if encoded > MAX_SERIALIZED {
+                            failure = Some(
+                                match proposal
+                                    .confirm_read_index(
+                                        submission_deadline
+                                            .saturating_duration_since(std::time::Instant::now()),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => rejected_outcome(
+                                        "54000",
+                                        "forwarded result exceeds the 3 MiB cap",
+                                        Some(index),
+                                    ),
+                                    Err(fence) => error_to_rejected(&fence, Some(index)),
+                                },
+                            );
+                            break;
+                        }
+                        results.push(forwarded);
+                    }
+                    Err(error) => {
+                        failure = Some(
+                            match proposal
+                                .confirm_read_index(
+                                    submission_deadline
+                                        .saturating_duration_since(std::time::Instant::now()),
+                                )
+                                .await
+                            {
+                                Ok(()) => error_to_rejected(&error, Some(index)),
+                                Err(fence) => error_to_rejected(&fence, Some(index)),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+            if let Some(failure) = failure {
+                return failure;
+            }
+            if envelope.mode == UnitMode::DryRun || records.is_empty() {
+                return match proposal
+                    .confirm_read_index(
+                        submission_deadline.saturating_duration_since(std::time::Instant::now()),
+                    )
+                    .await
+                {
+                    Ok(()) => ForwardOutcome::Completed { results },
+                    Err(fence) => error_to_rejected(&fence, None),
+                };
+            }
+            match proposal.commit(records).await {
+                Ok(outcome) if outcome.applied => {
+                    return ForwardOutcome::Committed {
+                        first_tx_id: outcome.first_tx_id,
+                        last_tx_id: outcome.last_tx_id,
+                        record_count: outcome.record_count,
+                        results,
+                    };
+                }
+                Ok(outcome) => {
+                    return rejected_outcome(
+                        "XX000",
+                        outcome
+                            .rejected_reason
+                            .unwrap_or_else(|| "committed no-op".to_owned()),
+                        None,
+                    );
+                }
+                Err(OpenDbError::Busy(message)) if message == "stale proposal base" => {
+                    continue 'reprepare;
+                }
+                Err(OpenDbError::OutcomeUnknown(message)) => {
+                    return ForwardOutcome::Unknown { message };
+                }
+                Err(error) => {
+                    // State-dependent submission failures (for example
+                    // the fenced 22003 overflow) answer through Rule N.
+                    let remaining =
+                        submission_deadline.saturating_duration_since(std::time::Instant::now());
+                    let fenced = match self.root_range.begin_proposal(remaining).await {
+                        Ok(fresh) => {
+                            let fenced = fresh.confirm_read_index(remaining).await;
+                            drop(fresh);
+                            fenced
+                        }
+                        Err(fence_error) => Err(fence_error),
+                    };
+                    return match fenced {
+                        Ok(()) => error_to_rejected(&error, None),
+                        Err(fence) => error_to_rejected(&fence, None),
+                    };
+                }
+            }
+        }
     }
 
     /// Append `records` durably and return the WAL byte length once the round
@@ -434,6 +767,25 @@ impl Database {
     #[cfg(test)]
     pub async fn open_with_root_range(root_range: Arc<RootRange>) -> OpenDbResult<Self> {
         Self::attach(SharedDatabase::open_with_root_range(root_range).await?).await
+    }
+
+    /// Builds a private checkpoint `Database` over a pinned leader
+    /// snapshot (design §3.1 step 3): execution mutates only this
+    /// checkpoint; the pinned records stay immutable for stamping.
+    #[cfg(feature = "test-forward-auth")]
+    fn checkpoint_database(
+        shared: SharedDatabase,
+        snapshot_records: &[CommitRecord],
+        wal_len: u64,
+    ) -> OpenDbResult<Self> {
+        Ok(Self {
+            shared,
+            engine: SqlEngine::from_commits(snapshot_records.to_vec())?,
+            range_catalog: RangeCatalog::rebuild(snapshot_records)?,
+            last_replayed_wal_len: wal_len,
+            #[cfg(test)]
+            refresh_engine_from_wal_replay_count: 0,
+        })
     }
 
     /// Builds a session-local `Database` projection (engine + range catalog)
@@ -997,9 +1349,226 @@ impl Database {
 
     async fn ensure_leader_for_client_query(&self) -> OpenDbResult<()> {
         match &self.shared.peer_server {
-            Some(peer_server) => peer_server.ensure_leader().await,
+            Some(peer_server) => {
+                // Design §3.10: with forwarding off, retry unknown
+                // leadership until R, then 57P03 with the latest leader
+                // hint. A known leader answers immediately (there is no
+                // local attempt to retry), and a zero budget allows the
+                // initial attempt only.
+                let policy =
+                    opendb_consensus::not_leader_retry::NotLeaderRetryPolicy::from_deadline_ms(
+                        self.shared.not_leader_retry_ms(),
+                    );
+                let started = std::time::Instant::now();
+                let mut attempt: u32 = 0;
+                loop {
+                    match peer_server.ensure_leader().await {
+                        Ok(()) => return Ok(()),
+                        Err(OpenDbError::NotLeader {
+                            leader_id: Some(leader_id),
+                            leader_addr,
+                        }) => {
+                            return Err(OpenDbError::NotLeader {
+                                leader_id: Some(leader_id),
+                                leader_addr,
+                            });
+                        }
+                        Err(error @ OpenDbError::NotLeader { .. }) => {
+                            let elapsed = started.elapsed();
+                            if !policy.should_retry(elapsed) {
+                                return Err(error);
+                            }
+                            let delay = policy.delay_for_attempt(attempt, elapsed);
+                            attempt = attempt.saturating_add(1);
+                            if delay.is_zero() {
+                                return Err(error);
+                            }
+                            tokio::time::sleep(delay).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
             None => self.shared.root_range.ensure_client_query_leader().await,
         }
+    }
+}
+
+/// SQLSTATE for a node-side error, mirroring the pgwire mapping
+/// (including `<SQLSTATE>: ` message prefixes) for forward outcomes.
+#[cfg(feature = "test-forward-auth")]
+fn forward_sqlstate(error: &OpenDbError) -> &'static str {
+    let rendered = error.to_string();
+    let inner = [
+        "invalid input: ",
+        "sql error: ",
+        "not found: ",
+        "storage error: ",
+    ]
+    .iter()
+    .find_map(|prefix| rendered.strip_prefix(prefix))
+    .unwrap_or(&rendered);
+    for code in [
+        "54001", "54000", "08007", "57P03", "22P02", "42883", "22003", "0A000", "42704", "42P07",
+        "40001", "40P01", "25P01", "25P02",
+    ] {
+        if inner.starts_with(&format!("{code}: ")) {
+            return match code {
+                "54001" => "54001",
+                "54000" => "54000",
+                "08007" => "08007",
+                "57P03" => "57P03",
+                "22P02" => "22P02",
+                "42883" => "42883",
+                "22003" => "22003",
+                "0A000" => "0A000",
+                "42704" => "42704",
+                "42P07" => "42P07",
+                "40001" => "40001",
+                "40P01" => "40P01",
+                "25P01" => "25P01",
+                _ => "25P02",
+            };
+        }
+    }
+    match error {
+        OpenDbError::NotLeader { .. } | OpenDbError::Busy(_) => "57P03",
+        OpenDbError::OutcomeUnknown(_) => "08007",
+        OpenDbError::SerializationFailure(_) => "40001",
+        OpenDbError::NumericValueOutOfRange(_) => "22003",
+        OpenDbError::DuplicateKey { .. } => "23505",
+        OpenDbError::InvalidConflictTarget => "42P10",
+        OpenDbError::NotNullViolation { .. } => "23502",
+        OpenDbError::NotFound(_) => "42P01",
+        OpenDbError::InvalidInput(_) => "22023",
+        OpenDbError::Sql(_) => "42601",
+        OpenDbError::Storage(_) => "XX000",
+    }
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn clean_error_message(error: &OpenDbError) -> String {
+    let rendered = error.to_string();
+    let inner = [
+        "invalid input: ",
+        "sql error: ",
+        "not found: ",
+        "storage error: ",
+    ]
+    .iter()
+    .find_map(|prefix| rendered.strip_prefix(prefix))
+    .unwrap_or(&rendered);
+    let stripped = match inner.split_once(": ") {
+        Some((code, rest))
+            if code.len() == 5
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => inner,
+    };
+    stripped
+        .split_once("\nHINT:  ")
+        .map(|(head, _)| head)
+        .unwrap_or(stripped)
+        .to_owned()
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn error_to_rejected(
+    error: &OpenDbError,
+    statement_index: Option<usize>,
+) -> opendb_consensus::forward::ForwardOutcome {
+    use opendb_consensus::forward::ForwardOutcome;
+    let hint = match error {
+        OpenDbError::NotLeader {
+            leader_id,
+            leader_addr,
+        } => match (leader_addr, leader_id) {
+            (Some(addr), _) => Some(format!("leader at {addr}")),
+            (None, Some(id)) => Some(format!("leader node {id}")),
+            (None, None) => None,
+        },
+        _ => None,
+    };
+    ForwardOutcome::Rejected {
+        sqlstate: forward_sqlstate(error).to_owned(),
+        message: clean_error_message(error),
+        hint,
+        statement_index,
+    }
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn rejected_outcome(
+    sqlstate: &str,
+    message: impl Into<String>,
+    statement_index: Option<usize>,
+) -> opendb_consensus::forward::ForwardOutcome {
+    opendb_consensus::forward::ForwardOutcome::Rejected {
+        sqlstate: sqlstate.to_owned(),
+        message: message.into(),
+        hint: None,
+        statement_index,
+    }
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn to_forward_result(result: &QueryResult) -> opendb_consensus::forward::ForwardResult {
+    use opendb_consensus::forward::ForwardResult;
+    match result {
+        QueryResult::Command { tag } => ForwardResult::Command { tag: tag.clone() },
+        QueryResult::Rows {
+            columns,
+            rows,
+            command_tag,
+            ..
+        } => ForwardResult::Rows {
+            columns: columns.clone(),
+            rows: rows.clone(),
+            command_tag: command_tag.clone(),
+        },
+    }
+}
+
+#[cfg(feature = "test-forward-auth")]
+fn from_forward_result(result: &opendb_consensus::forward::ForwardResult) -> QueryResult {
+    use opendb_consensus::forward::ForwardResult;
+    match result {
+        ForwardResult::Command { tag } => QueryResult::Command { tag: tag.clone() },
+        ForwardResult::Rows {
+            columns,
+            rows,
+            command_tag,
+        } => QueryResult::Rows {
+            columns: columns.clone(),
+            column_types: Vec::new(),
+            rows: rows.clone(),
+            command_tag: command_tag.clone(),
+        },
+    }
+}
+
+/// Replay isolation for dry-run prefixes (design §3.6): only plain
+/// SELECT/INSERT/UPDATE/DELETE on the private checkpoint replay, and
+/// inserts never allocate a synthetic auto-rowid from the global
+/// counter. Everything else (DO, DDL, transaction control, sequences)
+/// is rejected before any evaluation.
+#[cfg(feature = "test-forward-auth")]
+fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
+    match statement {
+        Statement::SelectAll { .. }
+        | Statement::SelectExpr { .. }
+        | Statement::Select { .. }
+        | Statement::UpdateRow { .. }
+        | Statement::DeleteRow { .. }
+        | Statement::UpdateWhere { .. }
+        | Statement::DeleteWhere { .. } => true,
+        Statement::Insert { table, .. } => !engine.table_uses_auto_rowid(table),
+        Statement::InsertBatch(rows) => rows.iter().all(|row| forward_replay_allowed(row, engine)),
+        _ => false,
     }
 }
 
@@ -1828,6 +2397,104 @@ mod session_txn {
     };
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn forwarded_unit_executes_on_leader_and_fences_replay_violations() {
+        // Design §3.1/§3.6: the leader executes on a private checkpoint
+        // at the captured clock, commits through the proposal lane, and
+        // dry-run replay rejects unsupported operations before evaluation.
+        use opendb_consensus::forward::{ForwardEnvelope, ForwardOutcome, UnitMode};
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootRange::new(directory.path());
+        let shared = SharedDatabase::open_with_root_range(root.clone())
+            .await
+            .unwrap();
+        let envelope = |mode: UnitMode, statements: Vec<&str>| ForwardEnvelope {
+            origin_node_id: 1,
+            clock_micros: 1_700_000_000_000_000,
+            mode,
+            statements: statements.into_iter().map(str::to_owned).collect(),
+            submission_ms: 5_000,
+            deadline_ms: 8_000,
+        };
+
+        let created = shared
+            .execute_forward_unit(envelope(
+                UnitMode::Commit,
+                vec!["CREATE TABLE t (id INT PRIMARY KEY)"],
+            ))
+            .await;
+        assert!(
+            matches!(
+                created,
+                ForwardOutcome::Committed {
+                    first_tx_id: Some(1),
+                    ..
+                }
+            ),
+            "create outcome: {created:?}"
+        );
+
+        let inserted = shared
+            .execute_forward_unit(envelope(UnitMode::Commit, vec!["INSERT INTO t VALUES (1)"]))
+            .await;
+        assert!(
+            matches!(
+                inserted,
+                ForwardOutcome::Committed {
+                    first_tx_id: Some(2),
+                    ..
+                }
+            ),
+            "insert outcome: {inserted:?}"
+        );
+
+        // Duplicate key is state-dependent: fenced and definite.
+        let duplicate = shared
+            .execute_forward_unit(envelope(UnitMode::Commit, vec!["INSERT INTO t VALUES (1)"]))
+            .await;
+        assert!(
+            matches!(&duplicate, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "23505"),
+            "duplicate outcome: {duplicate:?}"
+        );
+
+        // Dry-run replay of a DO block is unsupported before evaluation.
+        let replay_do = shared
+            .execute_forward_unit(envelope(
+                UnitMode::DryRun,
+                vec!["DO $$ BEGIN INSERT INTO t VALUES (2); END; $$"],
+            ))
+            .await;
+        assert!(
+            matches!(
+                replay_do,
+                ForwardOutcome::Rejected {
+                    ref sqlstate,
+                    statement_index: Some(0),
+                    ..
+                } if sqlstate == "0A000"
+            ),
+            "replay DO outcome: {replay_do:?}"
+        );
+
+        // A valid dry run completes without touching the WAL.
+        let dry = shared
+            .execute_forward_unit(envelope(
+                UnitMode::DryRun,
+                vec!["INSERT INTO t VALUES (2)", "SELECT * FROM t"],
+            ))
+            .await;
+        assert!(
+            matches!(dry, ForwardOutcome::Completed { ref results } if results.len() == 2),
+            "dry run outcome: {dry:?}"
+        );
+        assert_eq!(
+            root.replay().await.expect("replay after dry run").len(),
+            3,
+            "bootstrap + create + insert only"
+        );
+    }
 
     #[test]
     fn checked_tx_id_accepts_last_fitting_and_rejects_overflow() {

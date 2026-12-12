@@ -8,6 +8,11 @@ license.workspace = true
 name = "opendb-node"
 path = "src/main.rs"
 
+[features]
+# Passthrough of the consensus fixture-auth feature (BR08-EX1) so the
+# node binary can gate its forward ingress wiring behind the same flag.
+test-forward-auth = ["opendb-consensus/test-forward-auth"]
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true

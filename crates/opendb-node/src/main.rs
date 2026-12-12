@@ -20,6 +20,10 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = NodeConfig::parse();
+    // Design §3.10 production gate: refused before any socket is bound.
+    config
+        .validate_forwarding_gates()
+        .context("validate forwarding gates")?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
@@ -33,7 +37,24 @@ async fn main() -> anyhow::Result<()> {
     // is shared. The health and bootstrap loops read the durable stream through
     // the shared handle directly — opening a session there would replay the
     // whole WAL into a projection nothing uses.
+    opened_database.configure_write_deadline(config.write_deadline_ms);
+    opened_database.configure_not_leader_retry(config.not_leader_retry_ms);
+    #[cfg(feature = "test-forward-auth")]
+    if config.forward_test_enabled().unwrap_or(false) {
+        opened_database.configure_test_forwarding(
+            config.node_id,
+            config
+                .forward_peers()
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        );
+        opened_database
+            .root_range()
+            .set_write_deadline(std::time::Duration::from_millis(config.write_deadline_ms));
+    }
     health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
+    #[cfg(feature = "test-forward-auth")]
+    health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
     let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
@@ -45,6 +66,40 @@ async fn main() -> anyhow::Result<()> {
         bootstrap_node_id = config.bootstrap_node_id,
         "starting opendb node"
     );
+    // Design §3.10: with forwarding off, no forward socket is opened.
+    // In the fixture build the dedicated ingress runs beside raft RPC
+    // with its own slot bound; the node handler executes units locally.
+    #[cfg(feature = "test-forward-auth")]
+    if config.forward_test_enabled().unwrap_or(false) {
+        use opendb_consensus::forward::{ForwardHandler, ForwardServer};
+        use std::collections::HashSet;
+        let handler_shared = Arc::clone(&shared);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            Box::pin(async move { shared.execute_forward_unit(envelope).await })
+        });
+        let mut members: HashSet<u64> = config
+            .initial_peers
+            .0
+            .iter()
+            .map(|peer| peer.node_id)
+            .collect();
+        members.insert(config.node_id);
+        let server = Arc::new(ForwardServer::new(
+            config.node_id,
+            members,
+            handler,
+            std::time::Duration::from_millis(config.write_deadline_ms),
+        ));
+        let forward_addr = config.forward_addr;
+        tracing::info!(%forward_addr, test_forward_mode = true, "forward ingress listening (test fixture build)");
+        tokio::spawn(async move {
+            if let Err(error) = server.serve(forward_addr).await {
+                tracing::error!(?error, %forward_addr, "forward ingress stopped");
+            }
+        });
+    }
+
     let admin_state = AdminState {
         session: Arc::new(tokio::sync::Mutex::new(
             Session::open((*shared).clone()).await?,
@@ -222,6 +277,7 @@ impl From<DatabaseRecoveryStatus> for health::RecoveryStatus {
             last_replayed_ts: status.last_replayed_ts,
             archive_metadata_replayed: status.archive_metadata_replayed,
             latest_recovery_artifact: None,
+            forward_test_mode: false,
             range_catalog: health::RangeCatalogStatus {
                 active_range_count: status.range_catalog.active_range_count,
                 last_split_tx_id: status.range_catalog.last_split_tx_id,

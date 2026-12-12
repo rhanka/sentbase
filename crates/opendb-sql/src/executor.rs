@@ -54,6 +54,19 @@ pub struct SqlEngine {
 }
 
 impl SqlEngine {
+    /// Whether `table` carries a synthetic auto-rowid default column.
+    /// Replay isolation (design §3.6) rejects inserts into such tables
+    /// during transaction replay: the global counter allocation is an
+    /// effect outside the checkpoint that replay cannot reproduce.
+    pub fn table_uses_auto_rowid(&self, table: &str) -> bool {
+        self.projection.table(table).is_some_and(|table| {
+            table
+                .columns
+                .iter()
+                .any(|column| column.default == Some(DefaultExpr::AutoRowId))
+        })
+    }
+
     pub fn write_keys_since(&self, previous: &Self, records: &[CommitRecord]) -> Vec<WriteKey> {
         self.projection
             .write_keys_since(&previous.projection, records)

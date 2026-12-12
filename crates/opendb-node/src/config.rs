@@ -34,6 +34,34 @@ pub struct NodeConfig {
 
     #[arg(long, env = "OPENDB_BOOTSTRAP_NODE_ID", default_value_t = 0)]
     pub bootstrap_node_id: OpenDbRaftNodeId,
+
+    /// Production forward switch (design §3.10): `on` fails startup
+    /// until ODB-RAFT-11 peer authentication ships.
+    #[arg(long, env = "OPENDB_FORWARD_WRITES", default_value = "")]
+    pub forward_writes: String,
+
+    /// Test-only forward switch: honoured only in a `test-forward-auth`
+    /// fixture build; the release binary rejects it at startup.
+    #[arg(long, env = "OPENDB_TEST_FORWARD_WRITES", default_value = "")]
+    pub test_forward_writes: String,
+
+    /// Write deadline `D` in milliseconds (design §3.8).
+    #[arg(long, env = "OPENDB_WRITE_DEADLINE_MS", default_value_t = 10000)]
+    pub write_deadline_ms: u64,
+
+    /// Bounded unknown-leader discovery window `R` in milliseconds;
+    /// zero allows the initial attempt only (design §3.8/§3.10).
+    #[arg(long, env = "OPENDB_NOT_LEADER_RETRY_MS", default_value_t = 2000)]
+    pub not_leader_retry_ms: u64,
+
+    /// Dedicated forward ingress listen address (test fixture builds).
+    #[arg(long, env = "OPENDB_FORWARD_ADDR", default_value = "0.0.0.0:7400")]
+    pub forward_addr: SocketAddr,
+
+    /// Forward peer map `node_id=host:port,...`; derived from the
+    /// initial peers and the forward port when unset.
+    #[arg(long, env = "OPENDB_FORWARD_PEERS", value_parser = parse_initial_peers_value, default_value = "")]
+    pub forward_peers: InitialPeers,
 }
 
 impl NodeConfig {
@@ -88,6 +116,69 @@ impl NodeConfig {
         }
 
         Ok(())
+    }
+
+    fn parse_switch(value: &str, env: &str) -> OpenDbResult<bool> {
+        opendb_consensus::not_leader_retry::parse_on_off(Some(value)).ok_or_else(|| {
+            OpenDbError::InvalidInput(format!("{env} must be on or off, got {value:?}"))
+        })
+    }
+
+    /// Production gate (design §3.10): forwarding stays off until
+    /// ODB-RAFT-11, and the test switch is refused outside the fixture
+    /// build. Called before any socket is bound.
+    pub fn validate_forwarding_gates(&self) -> OpenDbResult<()> {
+        if Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")? {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_FORWARD_WRITES=on is refused until ODB-RAFT-11 peer authentication ships"
+                    .to_owned(),
+            ));
+        }
+        if Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
+            && !opendb_consensus::TEST_FORWARD_AUTH_ENABLED
+        {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether test forwarding is active in this process (fixture build
+    /// plus the test switch on). With forwarding off, no forward socket
+    /// is opened (design §3.10).
+    pub fn forward_test_enabled(&self) -> OpenDbResult<bool> {
+        Ok(
+            Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
+                && opendb_consensus::TEST_FORWARD_AUTH_ENABLED,
+        )
+    }
+
+    /// Forward ingress address per peer node id: explicit
+    /// `OPENDB_FORWARD_PEERS` when set, otherwise each initial peer's
+    /// host with this node's forward port.
+    pub fn forward_peers(&self) -> Vec<(OpenDbRaftNodeId, String)> {
+        if !self.forward_peers.0.is_empty() {
+            return self
+                .forward_peers
+                .0
+                .iter()
+                .map(|peer| (peer.node_id, peer.addr.clone()))
+                .collect();
+        }
+        let port = self.forward_addr.port();
+        self.initial_peers
+            .0
+            .iter()
+            .map(|peer| {
+                let host = peer
+                    .addr
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(peer.addr.as_str());
+                (peer.node_id, format!("{host}:{port}"))
+            })
+            .collect()
     }
 
     pub fn root_range_authority(&self) -> OpenDbResult<RootRangeAuthority> {
@@ -481,6 +572,61 @@ mod tests {
                 if message.contains("bootstrap node id 9")
                     && message.contains("OPENDB_INITIAL_PEERS")
         ));
+    }
+
+    #[test]
+    fn production_forward_switch_fails_startup_gate() {
+        // Design §3.10: OPENDB_FORWARD_WRITES=on is refused before bind.
+        let config =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--forward-writes=on"])
+                .unwrap();
+        let error = config
+            .validate_forwarding_gates()
+            .expect_err("prod forward refused");
+        assert!(
+            error.to_string().contains("ODB-RAFT-11"),
+            "unexpected error: {error}"
+        );
+
+        let off = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+        off.validate_forwarding_gates()
+            .expect("forwarding off passes the gate");
+        assert!(!off.forward_test_enabled().expect("test flag off"));
+    }
+
+    #[cfg(not(feature = "test-forward-auth"))]
+    #[test]
+    fn test_forward_switch_is_refused_in_the_release_binary() {
+        // Design §3.10/§4: the shipped binary rejects the test flag.
+        let config =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--test-forward-writes=on"])
+                .unwrap();
+        let error = config
+            .validate_forwarding_gates()
+            .expect_err("fixture build required");
+        assert!(
+            error.to_string().contains("test-forward-auth"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn forward_peers_derive_from_initial_peers_and_forward_port() {
+        let config = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=1",
+            "--initial-peers",
+            "0=host-a:7000,1=host-b:7000",
+            "--forward-addr=0.0.0.0:7401",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.forward_peers(),
+            vec![
+                (0, "host-a:7401".to_string()),
+                (1, "host-b:7401".to_string()),
+            ]
+        );
     }
 
     fn with_env_var<R>(key: &'static str, value: &str, test: impl FnOnce() -> R) -> R {
