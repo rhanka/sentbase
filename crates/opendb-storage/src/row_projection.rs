@@ -755,7 +755,7 @@ impl RowProjection {
                 }
                 ReferentialAction::NoAction | ReferentialAction::Restrict => {
                     return Err(OpenDbError::InvalidInput(format!(
-                        "DELETE on {table}/{key} violates FK {} on table {}",
+                        "23503: DELETE on {table}/{key} violates FK {} on table {}",
                         dependent.constraint_name, dependent.table
                     )));
                 }
@@ -1011,7 +1011,7 @@ impl RowProjection {
                 || parent_table.rows.values().any(references);
             if !exists {
                 return Err(OpenDbError::InvalidInput(format!(
-                    "FK {} on table not satisfied: parent row missing in {references_table}",
+                    "23503: FK {} on table not satisfied: parent row missing in {references_table}",
                     constraint.name
                 )));
             }
