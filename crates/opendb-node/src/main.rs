@@ -14,18 +14,22 @@ use crate::database::{DatabaseRecoveryStatus, Session, SharedDatabase};
 use crate::health::HealthState;
 use opendb_common::OpenDbError;
 use opendb_consensus::root_range::{RootRange, RootRangePeerServer};
+use opendb_storage::wal_writer::WalCommitDelay;
+
+const WAL_COMMIT_DELAY_ENV: &str = "OPENDB_WAL_COMMIT_DELAY_MICROS";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = NodeConfig::parse();
+    let commit_delay = parse_wal_commit_delay(std::env::var(WAL_COMMIT_DELAY_ENV))?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
 
     let health_state = HealthState::new(!config.uses_openraft());
-    let (root_range, peer_server) = open_root_range(&config).await?;
+    let (root_range, peer_server) = open_root_range(&config, commit_delay).await?;
     let peer_server = peer_server.map(Arc::new);
     let opened_database = open_database(root_range, peer_server.clone(), &config).await?;
     // B.4: durable state is node-wide; every pgwire connection and the admin
@@ -156,17 +160,32 @@ async fn maintain_recovery_status(
     }
 }
 
+fn parse_wal_commit_delay(
+    value: Result<String, std::env::VarError>,
+) -> anyhow::Result<WalCommitDelay> {
+    match value {
+        Ok(value) => value.parse().context(WAL_COMMIT_DELAY_ENV),
+        Err(std::env::VarError::NotPresent) => Ok(WalCommitDelay::default()),
+        Err(error) => Err(error).context(WAL_COMMIT_DELAY_ENV),
+    }
+}
+
 async fn open_root_range(
     config: &NodeConfig,
+    commit_delay: WalCommitDelay,
 ) -> anyhow::Result<(Arc<RootRange>, Option<RootRangePeerServer>)> {
     if config.uses_openraft() {
         config
             .validate_openraft_runtime()
             .context("validate root range openraft runtime config")?;
-        let (root_range, peer_server) =
-            RootRange::new_raft_backed(&config.data_dir, config.node_id, config.root_range_peers())
-                .await
-                .context("open raft-backed root range")?;
+        let (root_range, peer_server) = RootRange::new_raft_backed_with_commit_delay(
+            &config.data_dir,
+            config.node_id,
+            config.root_range_peers(),
+            commit_delay,
+        )
+        .await
+        .context("open raft-backed root range")?;
         peer_server
             .initialize_cluster()
             .await
@@ -175,11 +194,12 @@ async fn open_root_range(
     }
 
     Ok((
-        RootRange::new_with_authority(
+        RootRange::new_with_commit_delay(
             &config.data_dir,
             config
                 .root_range_authority()
                 .context("derive root range authority")?,
+            commit_delay,
         ),
         None,
     ))
@@ -228,5 +248,35 @@ impl From<DatabaseRecoveryStatus> for health::RecoveryStatus {
                 last_merge_tx_id: status.range_catalog.last_merge_tx_id,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_commit_delay_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_zero_and_accepts_values_through_the_maximum() {
+        assert_eq!(
+            parse_wal_commit_delay(Err(std::env::VarError::NotPresent)).unwrap(),
+            "0".parse().unwrap()
+        );
+        for value in ["0", "50", "1000"] {
+            assert_eq!(
+                parse_wal_commit_delay(Ok(value.to_owned())).unwrap(),
+                value.parse().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_values_at_startup() {
+        for value in ["", "-1", "50.5", "no", "1001", "18446744073709551616"] {
+            let error = parse_wal_commit_delay(Ok(value.to_owned())).unwrap_err();
+            assert!(error.to_string().contains(WAL_COMMIT_DELAY_ENV));
+        }
+        let error =
+            parse_wal_commit_delay(Err(std::env::VarError::NotUnicode("bad".into()))).unwrap_err();
+        assert!(error.to_string().contains(WAL_COMMIT_DELAY_ENV));
     }
 }

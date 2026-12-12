@@ -14,7 +14,7 @@ use opendb_storage::{
     range_catalog::RangeCatalog,
     row_projection::RowProjection,
     wal::Wal,
-    wal_writer::WalWriter,
+    wal_writer::{WalCommitDelay, WalWriter},
 };
 use openraft::BasicNode;
 use std::collections::BTreeMap;
@@ -145,18 +145,40 @@ impl RootRange {
         data_dir: impl AsRef<Path>,
         authority: RootRangeAuthority,
     ) -> Arc<Self> {
-        Self::new_with_authority_and_bootstrap_replicas(data_dir, authority, vec![0])
+        Self::new_with_commit_delay(data_dir, authority, WalCommitDelay::default())
+    }
+
+    pub fn new_with_commit_delay(
+        data_dir: impl AsRef<Path>,
+        authority: RootRangeAuthority,
+        commit_delay: WalCommitDelay,
+    ) -> Arc<Self> {
+        Self::new_local(data_dir, authority, vec![0], commit_delay)
     }
 
     pub(crate) fn new_with_authority_and_bootstrap_replicas(
         data_dir: impl AsRef<Path>,
         authority: RootRangeAuthority,
+        bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+    ) -> Arc<Self> {
+        Self::new_local(
+            data_dir,
+            authority,
+            bootstrap_replica_node_ids,
+            WalCommitDelay::default(),
+        )
+    }
+
+    fn new_local(
+        data_dir: impl AsRef<Path>,
+        authority: RootRangeAuthority,
         mut bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+        commit_delay: WalCommitDelay,
     ) -> Arc<Self> {
         bootstrap_replica_node_ids.sort_unstable();
         bootstrap_replica_node_ids.dedup();
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
-        let wal_writer = WalWriter::spawn(wal.clone());
+        let wal_writer = WalWriter::spawn_with_commit_delay(wal.clone(), commit_delay);
         Arc::new(Self {
             range_id: RangeId::ROOT,
             wal,
@@ -176,6 +198,16 @@ impl RootRange {
         node_id: OpenDbRaftNodeId,
         peers: Vec<RootRangePeer>,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::new_raft_backed_with_commit_delay(data_dir, node_id, peers, WalCommitDelay::default())
+            .await
+    }
+
+    pub async fn new_raft_backed_with_commit_delay(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        peers: Vec<RootRangePeer>,
+        commit_delay: WalCommitDelay,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         let members = peers
             .into_iter()
             .map(|peer| (peer.node_id, BasicNode::new(peer.addr)))
@@ -193,7 +225,7 @@ impl RootRange {
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let raft = Arc::new(RootRangeRaftHarness::new(node_id, data_dir.as_ref(), members).await?);
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
-        let wal_writer = WalWriter::spawn(wal.clone());
+        let wal_writer = WalWriter::spawn_with_commit_delay(wal.clone(), commit_delay);
         let root_range = Arc::new(Self {
             range_id: RangeId::ROOT,
             wal,
