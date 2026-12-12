@@ -1,0 +1,357 @@
+use super::{
+    MAX_RAFT_RPC_FRAME_LEN, PersistedRootRangeRaftStoreState, RootRangeEntry, RootRangeLogId,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::RangeBounds;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct RetainedLog {
+    file: Option<Arc<File>>,
+    entries: Arc<BTreeMap<u64, RetainedEntry>>,
+}
+
+#[derive(Clone, Debug)]
+enum RetainedEntry {
+    OnDisk {
+        offset: u64,
+        len: u64,
+        log_id: RootRangeLogId,
+    },
+    Pending(Arc<RootRangeEntry>),
+}
+
+impl RetainedLog {
+    pub(super) fn load(file: File) -> io::Result<PersistedRootRangeRaftStoreState<Self>> {
+        let file = Arc::new(file);
+        let mut metadata = serde_json::Map::new();
+        let mut logs = None;
+        let mut reader = BufReader::new(file.try_clone()?);
+        reader.seek(SeekFrom::Start(0))?;
+        read_object(&mut reader, |reader, name| {
+            if name == "logs" {
+                if logs.is_some() {
+                    return Err(invalid("duplicate retained log"));
+                }
+                let mut entries = BTreeMap::new();
+                read_object(reader, |reader, key| {
+                    let index = key.parse::<u64>().map_err(invalid)?;
+                    let offset = reader.stream_position()?;
+                    let len = skip_value(reader, MAX_RAFT_RPC_FRAME_LEN as u64)?;
+                    let entry: RootRangeEntry = decode(&file, offset, len)?;
+                    if entries
+                        .insert(
+                            index,
+                            RetainedEntry::OnDisk {
+                                offset,
+                                len,
+                                log_id: entry.log_id,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(invalid("duplicate retained log index"));
+                    }
+                    Ok(())
+                })?;
+                logs = Some(Self {
+                    file: Some(Arc::clone(&file)),
+                    entries: Arc::new(entries),
+                });
+                return Ok(());
+            }
+            let value = if name == "rejections" && token(reader)? == Some(b'{') {
+                let mut reasons = serde_json::Map::new();
+                read_object(reader, |reader, key| {
+                    let value = read_value(reader, &file)?;
+                    if reasons.insert(key, value).is_some() {
+                        return Err(invalid("duplicate retained rejection key"));
+                    }
+                    Ok(())
+                })?;
+                serde_json::Value::Object(reasons)
+            } else {
+                read_value(reader, &file)?
+            };
+            if metadata.insert(name, value).is_some() {
+                return Err(invalid("duplicate retained state field"));
+            }
+            Ok(())
+        })?;
+        if token(&mut reader)?.is_some() {
+            return Err(invalid("trailing data after retained state"));
+        }
+        metadata.insert("logs".to_owned(), serde_json::Value::Null);
+        let state: PersistedRootRangeRaftStoreState<()> =
+            serde_json::from_value(serde_json::Value::Object(metadata)).map_err(invalid)?;
+        Ok(state.with_logs(logs.ok_or_else(|| invalid("missing retained log"))?))
+    }
+
+    pub(super) fn read(&self, index: u64) -> io::Result<Option<RootRangeEntry>> {
+        self.entries
+            .get(&index)
+            .map(|entry| self.decode(entry))
+            .transpose()
+    }
+
+    pub(super) fn id(&self, index: u64) -> Option<RootRangeLogId> {
+        self.entries.get(&index).map(RetainedEntry::id)
+    }
+
+    pub(super) fn last_id(&self) -> Option<RootRangeLogId> {
+        self.entries.values().next_back().map(RetainedEntry::id)
+    }
+
+    pub(super) fn read_range(
+        &self,
+        range: impl RangeBounds<u64>,
+    ) -> impl Iterator<Item = (u64, io::Result<RootRangeEntry>)> {
+        self.entries
+            .range(range)
+            .map(|(index, entry)| (*index, self.decode(entry)))
+    }
+
+    pub(super) fn insert(&mut self, index: u64, entry: RootRangeEntry) {
+        Arc::make_mut(&mut self.entries).insert(index, RetainedEntry::Pending(Arc::new(entry)));
+    }
+
+    pub(super) fn retain(&mut self, mut retain: impl FnMut(u64) -> bool) {
+        Arc::make_mut(&mut self.entries).retain(|&index, _| retain(index));
+    }
+
+    fn decode(&self, entry: &RetainedEntry) -> io::Result<RootRangeEntry> {
+        match entry {
+            RetainedEntry::OnDisk { offset, len, .. } => {
+                decode(self.file.as_ref().expect("indexed log file"), *offset, *len)
+            }
+            RetainedEntry::Pending(entry) => Ok((**entry).clone()),
+        }
+    }
+
+    pub(super) fn write_state(
+        file: Arc<File>,
+        state: PersistedRootRangeRaftStoreState<Self>,
+    ) -> io::Result<Self> {
+        let logs = state.logs.clone();
+        let mut metadata = serde_json::to_value(state.with_logs(())).map_err(invalid)?;
+        metadata
+            .as_object_mut()
+            .expect("Raft state is an object")
+            .remove("logs");
+        let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
+        let mut writer = CountBytes {
+            inner: BufWriter::new(file.as_ref()),
+            bytes: 0,
+        };
+        writer.write_all(&metadata[..metadata.len() - 1])?;
+        writer.write_all(b",\"logs\":{")?;
+        let mut entries = BTreeMap::new();
+        for (index, entry) in logs.entries.iter() {
+            if !entries.is_empty() {
+                writer.write_all(b",")?;
+            }
+            write!(writer, "\"{index}\":")?;
+            let offset = writer.bytes;
+            match entry {
+                RetainedEntry::Pending(entry) => {
+                    serde_json::to_writer(&mut writer, entry.as_ref()).map_err(invalid)?;
+                }
+                RetainedEntry::OnDisk { offset, len, .. } => {
+                    let mut bytes = FileSpan {
+                        file: logs.file.as_ref().expect("indexed log file"),
+                        position: *offset,
+                    }
+                    .take(*len);
+                    if io::copy(&mut bytes, &mut writer)? != *len {
+                        return Err(invalid("truncated retained log entry"));
+                    }
+                }
+            }
+            let len = writer.bytes - offset;
+            if len > MAX_RAFT_RPC_FRAME_LEN as u64 {
+                return Err(invalid("retained state value exceeds decoding bound"));
+            }
+            entries.insert(
+                *index,
+                RetainedEntry::OnDisk {
+                    offset,
+                    len,
+                    log_id: entry.id(),
+                },
+            );
+        }
+        writer.write_all(b"}}")?;
+        writer.flush()?;
+        drop(writer);
+        Ok(Self {
+            file: Some(file),
+            entries: Arc::new(entries),
+        })
+    }
+}
+
+impl RetainedEntry {
+    fn id(&self) -> RootRangeLogId {
+        match self {
+            Self::OnDisk { log_id, .. } => *log_id,
+            Self::Pending(entry) => entry.log_id,
+        }
+    }
+}
+
+struct CountBytes<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountBytes<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buffer)?;
+        self.bytes += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn read_object(
+    reader: &mut BufReader<File>,
+    mut field: impl FnMut(&mut BufReader<File>, String) -> io::Result<()>,
+) -> io::Result<()> {
+    expect(reader, b'{')?;
+    if token(reader)? != Some(b'}') {
+        loop {
+            if token(reader)? != Some(b'"') {
+                return Err(invalid("expected a retained state field name"));
+            }
+            let name = String::deserialize(&mut serde_json::Deserializer::from_reader(
+                (&mut *reader).take(4096),
+            ))
+            .map_err(invalid)?;
+            expect(reader, b':')?;
+            field(reader, name)?;
+            if token(reader)? == Some(b'}') {
+                break;
+            }
+            expect(reader, b',')?;
+        }
+    }
+    expect(reader, b'}')
+}
+
+fn read_value(reader: &mut BufReader<File>, file: &File) -> io::Result<serde_json::Value> {
+    let offset = reader.stream_position()?;
+    let len = skip_value(reader, MAX_RAFT_RPC_FRAME_LEN as u64)?;
+    decode(file, offset, len)
+}
+
+fn token(reader: &mut impl BufRead) -> io::Result<Option<u8>> {
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let whitespace = bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+        let token = bytes.get(whitespace).copied();
+        reader.consume(whitespace);
+        if token.is_some() {
+            return Ok(token);
+        }
+    }
+}
+
+fn expect(reader: &mut impl BufRead, expected: u8) -> io::Result<()> {
+    if token(reader)? != Some(expected) {
+        return Err(invalid(format!(
+            "expected {:?} in retained state",
+            char::from(expected)
+        )));
+    }
+    reader.consume(1);
+    Ok(())
+}
+
+// Find a JSON value's byte span without buffering its payload. Typed decode
+// checks syntax, nesting and field shapes within that span.
+fn skip_value(reader: &mut impl BufRead, max: u64) -> io::Result<u64> {
+    let mut len = 0;
+    let mut depth = 0u64;
+    let mut quoted = false;
+    let mut escaped = false;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Err(invalid("incomplete retained state value"));
+        }
+        let mut consumed = 0;
+        for &byte in bytes {
+            if !quoted && depth == 0 && matches!(byte, b',' | b'}') {
+                reader.consume(consumed);
+                return Ok(len);
+            }
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = false;
+                }
+            } else {
+                match byte {
+                    b'"' => quoted = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth
+                            .checked_sub(1)
+                            .ok_or_else(|| invalid("unmatched JSON delimiter"))?
+                    }
+                    _ => {}
+                }
+            }
+            consumed += 1;
+            len += 1;
+            if len > max || depth > 128 {
+                return Err(invalid("retained state value exceeds decoding bound"));
+            }
+        }
+        reader.consume(consumed);
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(file: &File, offset: u64, len: u64) -> io::Result<T> {
+    serde_json::from_reader(BufReader::new(
+        FileSpan {
+            file,
+            position: offset,
+        }
+        .take(len),
+    ))
+    .map_err(invalid)
+}
+
+struct FileSpan<'a> {
+    file: &'a File,
+    position: u64,
+}
+
+impl Read for FileSpan<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read_at(buffer, self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
