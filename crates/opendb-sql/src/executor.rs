@@ -46,6 +46,11 @@ pub struct SqlEngine {
     next_tx: u64,
     projection: RowProjection,
     commits: Vec<CommitRecord>,
+    /// Captured transaction/unit clock in microseconds (design §3.6).
+    /// `None` reads the wall clock. `prepare_at`/`execute_at` set it on a
+    /// private clone so replay on the leader reproduces `now()`,
+    /// `CURRENT_TIMESTAMP` and `DEFAULT now()` exactly.
+    clock_micros: Option<i64>,
 }
 
 impl SqlEngine {
@@ -114,6 +119,49 @@ impl SqlEngine {
         self.prepare_with_reservation(statement, |_| Ok(()))
     }
 
+    /// Sets the captured unit clock (design §3.6). `None` restores the
+    /// wall clock.
+    pub fn set_clock_micros(&mut self, clock_micros: Option<i64>) {
+        self.clock_micros = clock_micros;
+    }
+
+    pub fn clock_micros(&self) -> Option<i64> {
+        self.clock_micros
+    }
+
+    /// The effective clock for this execution: the captured unit clock
+    /// when present, otherwise wall-clock microseconds.
+    fn clock(&self) -> i64 {
+        self.clock_micros.unwrap_or_else(wall_clock_microseconds)
+    }
+
+    /// Prepare against the captured clock (design §3.1/§3.6): the same
+    /// clock the origin captured at BEGIN or autocommit receipt drives
+    /// `now()`, `CURRENT_TIMESTAMP` and `DEFAULT now()` throughout
+    /// execution and replay.
+    pub fn prepare_at(
+        &self,
+        statement: Statement,
+        clock_micros: i64,
+    ) -> OpenDbResult<PreparedQuery> {
+        let mut engine = self.clone();
+        engine.clock_micros = Some(clock_micros);
+        engine.prepare(statement)
+    }
+
+    /// Execute a statement against the captured clock (design §3.6).
+    pub fn execute_at(
+        &mut self,
+        statement: Statement,
+        clock_micros: i64,
+    ) -> OpenDbResult<QueryResult> {
+        let previous = self.clock_micros;
+        self.clock_micros = Some(clock_micros);
+        let result = self.execute(statement);
+        self.clock_micros = previous;
+        result
+    }
+
     pub fn prepare_with_reservation(
         &self,
         statement: Statement,
@@ -159,13 +207,13 @@ impl SqlEngine {
                     .enumerate()
                     .map(
                         |(index, value)| match value_exprs.get(index).and_then(Option::as_ref) {
-                            Some(expr) => eval_select_expr(expr),
+                            Some(expr) => eval_select_expr_at(expr, self.clock_micros),
                             None => Ok(value),
                         },
                     )
                     .collect::<OpenDbResult<Vec<Value>>>()?;
                 let columns = table_state.columns.clone();
-                let now_microseconds = wall_clock_microseconds();
+                let now_microseconds = self.clock();
                 let column_values = materialize_insert_values(
                     &table,
                     &columns,
@@ -1678,11 +1726,28 @@ pub(crate) fn eval_select_expr(expr: &crate::ast::SelectExpr) -> OpenDbResult<Va
     eval_select_expr_with_row(expr, None)
 }
 
+/// Clock-aware variant (design §3.6): a captured unit clock drives
+/// `now()`/`CURRENT_TIMESTAMP`; `None` reads the wall clock.
+pub(crate) fn eval_select_expr_at(
+    expr: &crate::ast::SelectExpr,
+    clock_micros: Option<i64>,
+) -> OpenDbResult<Value> {
+    eval_select_expr_with_row_and_clock(expr, None, clock_micros)
+}
+
 /// Row-aware evaluation: `Column` references resolve against `row` when
 /// present (WHERE predicate expressions).
 pub(crate) fn eval_select_expr_with_row(
     expr: &crate::ast::SelectExpr,
     row: Option<&std::collections::BTreeMap<String, Value>>,
+) -> OpenDbResult<Value> {
+    eval_select_expr_with_row_and_clock(expr, row, None)
+}
+
+pub(crate) fn eval_select_expr_with_row_and_clock(
+    expr: &crate::ast::SelectExpr,
+    row: Option<&std::collections::BTreeMap<String, Value>>,
+    clock_micros: Option<i64>,
 ) -> OpenDbResult<Value> {
     use crate::ast::{SelectExpr, SelectFunction};
     match expr {
@@ -1690,15 +1755,15 @@ pub(crate) fn eval_select_expr_with_row(
         SelectExpr::Function(SelectFunction::Version) => Ok(Value::Text(
             "opendb-node 0.1.0 on PostgreSQL 16.0 compatible".to_owned(),
         )),
-        SelectExpr::Function(SelectFunction::Now | SelectFunction::CurrentTimestamp) => {
-            Ok(Value::Timestamp(wall_clock_microseconds()))
-        }
+        SelectExpr::Function(SelectFunction::Now | SelectFunction::CurrentTimestamp) => Ok(
+            Value::Timestamp(clock_micros.unwrap_or_else(wall_clock_microseconds)),
+        ),
         SelectExpr::Column(name) => row
             .and_then(|row| row.get(name))
             .cloned()
             .ok_or_else(|| OpenDbError::Sql(format!("column {name} does not exist"))),
         SelectExpr::CastJson(inner) => {
-            let value = eval_select_expr_with_row(inner, row)?;
+            let value = eval_select_expr_with_row_and_clock(inner, row, clock_micros)?;
             let json = match value {
                 Value::Null => return Ok(Value::Null),
                 Value::Json(_) | Value::JsonKey { .. } => return Ok(value),
@@ -1713,11 +1778,11 @@ pub(crate) fn eval_select_expr_with_row(
             };
             Ok(Value::Json(json))
         }
-        SelectExpr::Concat(operands) => eval_concat(operands, row),
+        SelectExpr::Concat(operands) => eval_concat(operands, row, clock_micros),
         SelectExpr::JsonbBuildObject(args) => {
             let values = args
                 .iter()
-                .map(|arg| eval_select_expr_with_row(arg, row))
+                .map(|arg| eval_select_expr_with_row_and_clock(arg, row, clock_micros))
                 .collect::<OpenDbResult<Vec<Value>>>()?;
             jsonb_build_object_values(&values)
         }
@@ -1733,6 +1798,7 @@ pub(crate) fn eval_select_expr_with_row(
 fn eval_concat(
     operands: &[crate::ast::SelectExpr],
     row: Option<&std::collections::BTreeMap<String, Value>>,
+    clock_micros: Option<i64>,
 ) -> OpenDbResult<Value> {
     let mut acc: Option<Value> = None;
     let mut acc_jsonb = false;
@@ -1740,7 +1806,7 @@ fn eval_concat(
     for operand in operands {
         let operand_jsonb = expr_is_jsonb_typed(operand);
         let operand_text_typed = expr_is_text_typed(operand);
-        let value = eval_select_expr_with_row(operand, row)?;
+        let value = eval_select_expr_with_row_and_clock(operand, row, clock_micros)?;
         let Some(previous) = acc else {
             acc = Some(value);
             acc_jsonb = operand_jsonb;
@@ -1946,7 +2012,7 @@ impl SqlEngine {
                 }
                 _ => "?column?".to_owned(),
             };
-            let value = eval_select_expr(&item.expr)?;
+            let value = eval_select_expr_at(&item.expr, self.clock_micros)?;
             let name = item.alias.unwrap_or_else(|| {
                 if default_name == "?column?" {
                     format!("?column?_{index}")
@@ -2740,6 +2806,12 @@ fn column_names_for_returning(
 /// Sprint 15.G: real wall-clock microseconds-since-epoch for `DEFAULT NOW()`
 /// on omitted INSERT columns. Falls back to 0 if SystemTime panics, which is
 /// only theoretical (e.g., a clock running before UNIX_EPOCH).
+/// Current wall-clock microseconds since the epoch. Node code captures
+/// this at BEGIN / autocommit receipt to build a unit clock (design §3.6).
+pub fn now_micros() -> i64 {
+    wall_clock_microseconds()
+}
+
 fn wall_clock_microseconds() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -4280,6 +4352,56 @@ mod tests {
             t >= before_micros && t <= after_micros,
             "DEFAULT NOW() value {t} not in [{before_micros}, {after_micros}]"
         );
+    }
+
+    #[test]
+    fn captured_clock_drives_now_and_default_now_deterministically() {
+        // Design §3.6: the clock captured at BEGIN / autocommit receipt is
+        // used throughout execution and replay.
+        let clock = 1_700_000_000_000_000i64;
+        let mut engine = SqlEngine::default();
+        engine
+            .execute_at(
+                parse("CREATE TABLE t (id INT PRIMARY KEY, created_at TIMESTAMP NOT NULL DEFAULT NOW())")
+                    .expect("parse"),
+                clock,
+            )
+            .expect("create");
+        engine
+            .execute_at(
+                parse("INSERT INTO t (id) VALUES (1)").expect("parse"),
+                clock,
+            )
+            .expect("insert");
+
+        let last = engine.commits().last().expect("commit");
+        let Mutation::InsertRow { values, .. } = &last.mutations[0] else {
+            panic!("expected InsertRow");
+        };
+        let created_at = values
+            .iter()
+            .find(|cv| cv.column == "created_at")
+            .expect("created_at column");
+        assert_eq!(created_at.value, Value::Timestamp(clock));
+
+        let result = engine
+            .execute_at(parse("SELECT now()").expect("parse"), clock)
+            .expect("select now");
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected rows, got {result:?}");
+        };
+        assert_eq!(rows, vec![vec![Value::Timestamp(clock)]]);
+
+        // Replay on a fresh engine against the same captured clock
+        // reproduces the identical timestamp (the follower COMMIT path).
+        let mut replayed = SqlEngine::from_commits(engine.commits().to_vec()).expect("replay");
+        let replay_result = replayed
+            .execute_at(parse("SELECT CURRENT_TIMESTAMP").expect("parse"), clock)
+            .expect("replay current_timestamp");
+        let QueryResult::Rows { rows, .. } = replay_result else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows, vec![vec![Value::Timestamp(clock)]]);
     }
 
     #[test]

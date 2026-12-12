@@ -641,6 +641,23 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
 /// the protocol HINT field instead of part of the message. Errors
 /// without a prefix keep the variant mapping and the rendered text.
 fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option<String>) {
+    // Design §3.10: 57P03 carries the leader hint so clients can redirect.
+    if let OpenDbError::NotLeader {
+        leader_id,
+        leader_addr,
+    } = error
+    {
+        let hint = match (leader_addr, leader_id) {
+            (Some(addr), _) => Some(format!("leader at {addr}")),
+            (None, Some(id)) => Some(format!("leader node {id}")),
+            (None, None) => None,
+        };
+        return (
+            "57P03",
+            "the database system is starting up".to_owned(),
+            hint,
+        );
+    }
     let rendered = error.to_string();
     let inner = [
         "invalid input: ",
@@ -652,7 +669,8 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "22P02", "42883", "22003", "0A000", "42704", "42P07", "40001", "40P01", "25P02",
+        "54001", "54000", "08007", "57P03", "22P02", "42883", "22003", "0A000", "42704", "42P07",
+        "40001", "40P01", "25P01", "25P02",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
@@ -672,7 +690,10 @@ fn split_hint(message: &str) -> (&str, Option<String>) {
 
 fn sqlstate(error: &OpenDbError) -> &'static str {
     match error {
-        OpenDbError::NotLeader { .. } => "57P03",
+        OpenDbError::NotLeader { .. } | OpenDbError::Busy(_) => "57P03",
+        OpenDbError::OutcomeUnknown(_) => "08007",
+        OpenDbError::SerializationFailure(_) => "40001",
+        OpenDbError::NumericValueOutOfRange(_) => "22003",
         OpenDbError::Sql(_) => "42601",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",

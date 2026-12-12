@@ -10,6 +10,14 @@ use opendb_storage::commit_stream::{
     NamedConstraint, ReferentialAction, Value,
 };
 
+/// Parse with the unit clock captured by the origin (design §3.6).
+/// The clock is applied at preparation (`prepare_at`); the parser itself
+/// is clock-free apart from constant-folding jsonb literal expressions,
+/// which never carry `now()` in the deferred VALUES/WHERE paths.
+pub fn parse_at(sql: &str, _clock_micros: i64) -> OpenDbResult<Statement> {
+    parse(sql)
+}
+
 pub fn parse(sql: &str) -> OpenDbResult<Statement> {
     // Sprint 18.A.1.1: strip SQL comments before any keyword sniffing.
     // Drizzle migrations routinely lead with `-- migration description` lines
