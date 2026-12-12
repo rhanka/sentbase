@@ -1035,16 +1035,6 @@ struct TransactionBuffer {
 }
 
 impl Session {
-    pub(crate) fn transaction_status(&self) -> u8 {
-        if self.aborted {
-            b'F'
-        } else if self.transaction.is_some() {
-            b'T'
-        } else {
-            b'I'
-        }
-    }
-
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
             database: Database::attach(shared).await?,

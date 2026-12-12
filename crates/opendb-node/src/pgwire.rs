@@ -204,6 +204,9 @@ enum PortalState {
         rows: Vec<Vec<Value>>,
         next: usize,
         bytes: usize,
+        /// Completion tag the engine computed for a write that returned rows
+        /// (`INSERT 0 n` under ON CONFLICT), kept over the statement's family.
+        command_tag: Option<String>,
     },
     Done {
         tag: String,
@@ -410,15 +413,26 @@ async fn handle_connection(
                 if error.downcast_ref::<std::io::Error>().is_some() {
                     return Err(error);
                 }
-                let (code, message, hint) = match error.downcast_ref::<ProtocolError>() {
-                    Some(protocol) => (protocol.code, protocol.message.clone(), None),
-                    None => match error.downcast_ref::<OpenDbError>() {
-                        Some(db) => error_code_message_hint(db),
-                        None => ("08P01", format!("{error:#}"), None),
-                    },
-                };
                 let mut buffer = Vec::new();
-                push_error_response_with_sqlstate(&mut buffer, code, &message, None, hint.as_deref())?;
+                match error.downcast_ref::<ProtocolError>() {
+                    Some(protocol) => push_error_response_with_sqlstate(
+                        &mut buffer,
+                        protocol.code,
+                        &protocol.message,
+                        None,
+                        None,
+                    )?,
+                    None => match error.downcast_ref::<OpenDbError>() {
+                        Some(db) => push_open_db_error_response(&mut buffer, db)?,
+                        None => push_error_response_with_sqlstate(
+                            &mut buffer,
+                            "08P01",
+                            &format!("{error:#}"),
+                            None,
+                            None,
+                        )?,
+                    },
+                }
                 stream.write_all(&buffer).await?;
                 session.failed = true;
                 session.note_error();
@@ -874,7 +888,7 @@ async fn materialize(
             columns,
             column_types,
             rows,
-            command_tag: _,
+            command_tag,
         } => {
             if let Some(promised) = &portal.described {
                 let renamed = promised.exact_names
@@ -924,6 +938,7 @@ async fn materialize(
                 rows,
                 next: 0,
                 bytes,
+                command_tag,
             };
         }
     }
@@ -1442,7 +1457,7 @@ async fn describe_shape(
                     columns,
                     column_types,
                     rows,
-                    command_tag: _,
+                    ..
                 } => {
                     let mut oids = derive_oids(&resolve_row_description_types(
                         &columns,
@@ -1623,7 +1638,11 @@ async fn handle_execute(
     let mut encoded = Ok(());
     match &mut portal.state {
         PortalState::Rows {
-            types, rows, next, ..
+            types,
+            rows,
+            next,
+            command_tag,
+            ..
         } => {
             // Execute never sends a RowDescription: Describe does.
             let remaining = rows.len() - *next;
@@ -1644,7 +1663,8 @@ async fn handle_execute(
             if max_rows > 0 && take == max_rows {
                 push_message(&mut buffer, b's', &[])?;
             } else {
-                push_command_complete(&mut buffer, &tag.tag(take))?;
+                let completion = command_tag.clone().unwrap_or_else(|| tag.tag(take));
+                push_command_complete(&mut buffer, &completion)?;
                 portal.state = PortalState::Done { tag: tag.tag(0) };
             }
         }
@@ -2492,11 +2512,7 @@ fn value_to_binary(value: &Value, announced: Option<i32>) -> anyhow::Result<Vec<
             Value::Float64(value) => value.to_be_bytes().to_vec(),
             Value::Timestamp(value) => timestamp_to_pg(*value)?,
             Value::Json(value) => jsonb_bytes(value),
-            Value::JsonKey { canonical, json } => {
-                let mut out = vec![1_u8];
-                out.extend_from_slice(json.as_deref().unwrap_or(canonical).as_bytes());
-                out
-            }
+            Value::JsonKey { canonical, json } => jsonb_text(json.as_deref().unwrap_or(canonical)),
             Value::Null => Vec::new(),
         });
     };
@@ -2539,9 +2555,7 @@ fn value_to_binary(value: &Value, announced: Option<i32>) -> anyhow::Result<Vec<
         (OID_JSONB, Value::Json(value)) => jsonb_bytes(value),
         (OID_JSON, Value::Json(value)) => json_text(value).into_bytes(),
         (OID_JSONB, Value::JsonKey { canonical, json }) => {
-            let mut out = vec![1_u8];
-            out.extend_from_slice(json.as_deref().unwrap_or(canonical).as_bytes());
-            out
+            jsonb_text(json.as_deref().unwrap_or(canonical))
         }
         (OID_JSON, Value::JsonKey { canonical, json }) => {
             json.as_deref().unwrap_or(canonical).as_bytes().to_vec()
@@ -2563,8 +2577,14 @@ fn json_text(value: &serde_json::Value) -> String {
 }
 
 fn jsonb_bytes(value: &serde_json::Value) -> Vec<u8> {
+    jsonb_text(&json_text(value))
+}
+
+/// JSONB wire format: a version byte followed by the JSON text. A `JsonKey`
+/// value keeps its exact decimal spelling, so it is encoded from that text.
+fn jsonb_text(text: &str) -> Vec<u8> {
     let mut out = vec![1_u8];
-    out.extend_from_slice(json_text(value).as_bytes());
+    out.extend_from_slice(text.as_bytes());
     out
 }
 
@@ -2670,8 +2690,8 @@ fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option
     .find_map(|prefix| rendered.strip_prefix(prefix))
     .unwrap_or(&rendered);
     for code in [
-        "54001", "22P02", "42883", "22003", "0A000", "42704", "42703", "42P01", "42P07", "40001", "40P01",
-        "25P02", "08P01", "54000", "22008",
+        "54001", "54000", "22P02", "22003", "22008", "0A000", "42883", "42703", "42704", "42P01",
+        "42P07", "40001", "40P01", "25P02", "08P01",
     ] {
         if let Some(rest) = inner.strip_prefix(&format!("{code}: ")) {
             let (message, hint) = split_hint(rest);
