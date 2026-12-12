@@ -1005,10 +1005,7 @@ impl RowProjection {
                 )));
             };
             let references = |parent_row: &BTreeMap<String, Value>| {
-                references_columns.iter().enumerate().all(|(i, column)| {
-                    let parent_value = parent_row.get(column).unwrap_or(&Value::Null);
-                    equal(child_values[i], parent_value)
-                })
+                fk_reference_matches(references_columns, &child_values, parent_row, equal)
             };
             let exists = (table_name == references_table && references(row))
                 || parent_table.rows.values().any(references);
@@ -1349,9 +1346,15 @@ fn constraint_key(value: &Value) -> String {
     }
 }
 
-type KeyEquality = fn(&Value, &Value) -> bool;
+/// Row-value comparison a record's constraint checks use: the record's
+/// `semantic_jsonb_keys` picks `values_equal` (JSONB keys compare semantically)
+/// or `Value::eq`.
+pub type KeyEquality = fn(&Value, &Value) -> bool;
 
-fn has_unique_conflict(
+/// Whether `candidate` collides with a row of `rows` on `columns`, which is the
+/// semantic every write path shares: a candidate carrying any NULL never
+/// conflicts, because PostgreSQL treats NULLs as distinct in a UNIQUE key.
+pub fn has_unique_conflict(
     rows: &BTreeMap<String, BTreeMap<String, Value>>,
     excluded_key: Option<&str>,
     columns: &[String],
@@ -1374,6 +1377,26 @@ pub fn values_equal(left: &Value, right: &Value) -> bool {
     } else {
         left == right
     }
+}
+
+/// Whether `parent_row` carries, at the referenced columns, the values
+/// `child_values` point to, compared with the record's key equality. A caller
+/// looks for a parent among the referenced table's rows and, for a
+/// self-referencing constraint, also among the row being written — the
+/// composite self-reference PostgreSQL accepts.
+pub fn fk_reference_matches(
+    references_columns: &[String],
+    child_values: &[&Value],
+    parent_row: &BTreeMap<String, Value>,
+    equal: KeyEquality,
+) -> bool {
+    references_columns
+        .iter()
+        .enumerate()
+        .all(|(index, column)| {
+            let parent_value = parent_row.get(column).unwrap_or(&Value::Null);
+            equal(child_values[index], parent_value)
+        })
 }
 
 pub fn jsonb_key(value: &serde_json::Value) -> String {
