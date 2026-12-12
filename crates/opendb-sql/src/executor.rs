@@ -378,7 +378,7 @@ impl SqlEngine {
                 columns,
                 query,
                 returning,
-            } => self.prepare_insert_select(table, columns, *query, returning),
+            } => self.prepare_insert_select(table, columns, *query, returning, reserve),
             Statement::AlterTable { table, op } => self.prepare_write(
                 vec![Mutation::AlterTable { table, op }],
                 "ALTER TABLE",
@@ -751,13 +751,15 @@ impl SqlEngine {
     /// Assignment follows PostgreSQL's rules: an `unknown` literal takes
     /// the target type's input function, a bare decimal constant rounds
     /// like `numeric`, and a typed value only accepts an existing
-    /// assignment cast.
+    /// assignment cast. Every primary and unique key is reserved before
+    /// the record is validated, exactly as INSERT VALUES does.
     fn prepare_insert_select(
         &self,
         table: String,
         named_columns: Option<Vec<String>>,
         query: Statement,
         returning: Option<crate::ast::ReturningClause>,
+        mut reserve: impl FnMut(Vec<WriteKey>) -> OpenDbResult<()>,
     ) -> OpenDbResult<PreparedQuery> {
         let table_state = self
             .projection
@@ -808,6 +810,16 @@ impl SqlEngine {
             }
             let column_values =
                 materialize_insert_values(&table, schema, &binding, source_row, now_microseconds)?;
+            // Reserve before the record is validated, as INSERT VALUES
+            // does: a key another transaction deleted without committing
+            // yet makes this statement wait for it instead of failing with
+            // 23505.
+            reserve(table_state.write_keys(&table, |name| {
+                column_values
+                    .iter()
+                    .find(|column| column.column == name)
+                    .map(|column| &column.value)
+            }))?;
             let row_key = table_state
                 .row_key(|index, _| {
                     column_values
@@ -8596,5 +8608,68 @@ mod tests {
             panic!("expected rows");
         };
         assert_eq!(rows, vec![vec![Value::Int64(3)]]);
+    }
+
+    #[test]
+    fn review_r2_insert_select_reserves_keys_before_validation() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE staging (id BIGINT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, label TEXT)",
+            "ALTER TABLE accounts ADD CONSTRAINT accounts_label_unique UNIQUE (label)",
+            "INSERT INTO accounts VALUES (2, 'existing')",
+            "INSERT INTO staging VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let mut requested: Vec<(String, String, String)> = Vec::new();
+        let result = engine.prepare_with_reservation(
+            parse("INSERT INTO accounts SELECT * FROM staging").unwrap(),
+            |keys| {
+                requested.extend(keys);
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(OpenDbError::DuplicateKey { ref constraint, .. })
+                    if constraint == "accounts_pkey"
+            ),
+            "got {result:?}"
+        );
+        // Every row reserves its primary and unique keys before the record
+        // is validated, so the duplicate surfaces only afterwards. A unique
+        // key length-prefixes each part, hence `1:a` for the label `a`.
+        let key = |constraint: &str, value: &str| {
+            (
+                "accounts".to_owned(),
+                constraint.to_owned(),
+                value.to_owned(),
+            )
+        };
+        assert_eq!(
+            requested,
+            vec![
+                key("accounts_pkey", "1"),
+                key("accounts_label_unique", "1:a"),
+                key("accounts_pkey", "2"),
+                key("accounts_label_unique", "1:b"),
+                key("accounts_pkey", "3"),
+                key("accounts_label_unique", "1:c"),
+            ]
+        );
+        // A reservation that has to wait stops the statement before the
+        // duplicate check, exactly like INSERT VALUES.
+        let error = engine
+            .prepare_with_reservation(
+                parse("INSERT INTO accounts SELECT * FROM staging").unwrap(),
+                |_| Err(OpenDbError::Sql("waiting for key reservation".to_owned())),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("waiting for key reservation"),
+            "{error}"
+        );
     }
 }
