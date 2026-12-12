@@ -42,7 +42,9 @@ const RAFT_STORE_FILE: &str = "raft-state.json";
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
 type RootRangeEntry = EntryOf<RootRangeTypeConfig>;
-type RootRangeLogId = LogIdOf<RootRangeTypeConfig>;
+pub(crate) type RootRangeLogId = LogIdOf<RootRangeTypeConfig>;
+pub(crate) type RootRangeCommittedLeaderId =
+    openraft::type_config::alias::CommittedLeaderIdOf<RootRangeTypeConfig>;
 type RootRangeSnapshotMeta = SnapshotMetaOf<RootRangeTypeConfig>;
 type RootRangeVote = VoteOf<RootRangeTypeConfig>;
 
@@ -74,6 +76,7 @@ pub(crate) enum RootRangeResponse {
 pub(crate) struct RootRangeRaftHarness {
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+    store: RootRangeRaftStore,
 }
 
 impl RootRangeRaftHarness {
@@ -90,6 +93,7 @@ impl RootRangeRaftHarness {
             bootstrap_replica_node_ids,
         );
         let store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
+        let harness_store = store.clone();
         let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
         let config = Arc::new(root_range_raft_config()?);
         let raft = Raft::new(
@@ -102,7 +106,11 @@ impl RootRangeRaftHarness {
         .await
         .map_err(|err| OpenDbError::Storage(format!("start root range raft: {err}")))?;
 
-        Ok(Self { raft, members })
+        Ok(Self {
+            raft,
+            members,
+            store: harness_store,
+        })
     }
 
     #[cfg(test)]
@@ -147,6 +155,165 @@ impl RootRangeRaftHarness {
             .await
             .map_err(map_client_write_error)?;
         Ok(response.data)
+    }
+
+    /// Current committed leader `(T,L)` when this node runs as leader
+    /// (design §3.1 step 1); otherwise the definite `NotLeader` error.
+    pub(crate) fn as_leader_id(&self) -> OpenDbResult<RootRangeCommittedLeaderId> {
+        match self.raft.as_leader() {
+            Ok(leader) => Ok(leader.to_committed_leader_id()),
+            Err(forward) => Err(OpenDbError::NotLeader {
+                leader_id: forward.leader_id,
+                leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+            }),
+        }
+    }
+
+    /// Sample `(E, A, W)` together under the store mutex (design §3.1
+    /// step 2): last log ID, applied-record count and the published WAL
+    /// byte boundary. The lock is released on return; callers resample
+    /// rather than holding it across execution or waits.
+    pub(crate) async fn sample_store_fence(&self) -> (Option<RootRangeLogId>, u64, Option<u64>) {
+        let state = self.store.state.0.lock().await;
+        (
+            state.last_log_id(),
+            state.applied_normal_count as u64,
+            state.applied_wal_len,
+        )
+    }
+
+    /// Rule P submission (design §3.2): one command through
+    /// `client_write_many` with `expect_leader((T,L))` and the pinned
+    /// last log ID `B`. Definite pre-append rejections map to
+    /// `NotLeader` (forward) or `Busy` (stale base); any unresolved
+    /// possible enqueue maps to `OutcomeUnknown` (08007) and marks the
+    /// lane degraded until the spawned observer sees a definitive result.
+    pub(crate) async fn submit_expect(
+        &self,
+        command: RootRangeCommand,
+        expected_leader: RootRangeCommittedLeaderId,
+        expected_last_log_id: Option<RootRangeLogId>,
+        timeout: std::time::Duration,
+        degraded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> OpenDbResult<(RootRangeResponse, RootRangeLogId)> {
+        use openraft::raft::WriteOption;
+        let mut option = WriteOption::expect_leader(expected_leader);
+        if let Some(last) = expected_last_log_id {
+            option = option.with_last_log_id(last);
+        }
+        let call = self.raft.client_write_many([command], option);
+        let mut stream = match tokio::time::timeout(timeout, call).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                return Err(OpenDbError::OutcomeUnknown(format!(
+                    "root range raft core stopped before admission: {err}"
+                )));
+            }
+            Err(_) => {
+                return Err(OpenDbError::OutcomeUnknown(
+                    "root range raft write admission timed out; outcome unknown".to_owned(),
+                ));
+            }
+        };
+        match tokio::time::timeout(timeout, stream.next()).await {
+            Ok(Some(Ok(Ok(write_response)))) => {
+                Ok((write_response.response, write_response.log_id))
+            }
+            Ok(Some(Ok(Err(err)))) => Err(match err {
+                ClientWriteError::ForwardToLeader(forward) => OpenDbError::NotLeader {
+                    leader_id: forward.leader_id,
+                    leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+                },
+                ClientWriteError::PreconditionFailed(_) => {
+                    OpenDbError::Busy("stale proposal base".to_owned())
+                }
+                other => OpenDbError::OutcomeUnknown(format!(
+                    "root range raft write outcome unknown: {other}"
+                )),
+            }),
+            Ok(Some(Err(err))) => Err(OpenDbError::OutcomeUnknown(format!(
+                "root range raft write stream failed: {err}"
+            ))),
+            Ok(None) => Err(OpenDbError::OutcomeUnknown(
+                "root range raft write stream ended without a result; outcome unknown".to_owned(),
+            )),
+            Err(_) => {
+                // Possible enqueue with no definitive result: degrade the
+                // lane and observe the original stream exactly once.
+                degraded.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    while let Some(item) = stream.next().await {
+                        let definitive = matches!(
+                            item,
+                            Ok(Ok(_)
+                                | Err(ClientWriteError::ForwardToLeader(_)
+                                    | ClientWriteError::PreconditionFailed(_)))
+                        );
+                        if definitive {
+                            degraded.store(false, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        if matches!(item, Ok(Err(_)) | Err(_)) {
+                            // Discarded/fatal: outcome stays unknown; the
+                            // lane needs core recovery (design §3.8).
+                            break;
+                        }
+                    }
+                });
+                Err(OpenDbError::OutcomeUnknown(
+                    "root range raft write timed out after possible enqueue; outcome unknown"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Rule N fence (design §3.2): a fresh ReadIndex barrier for the same
+    /// leader at the same pinned log ID `B`, ready on this node. Any
+    /// mismatch is a definite 57P03 (`NotLeader`/`Busy`).
+    pub(crate) async fn confirm_read_index(
+        &self,
+        expected_leader: &RootRangeCommittedLeaderId,
+        expected_last_log_id: Option<&RootRangeLogId>,
+        timeout: std::time::Duration,
+    ) -> OpenDbResult<()> {
+        let linearizer = self
+            .raft
+            .get_read_linearizer(ReadPolicy::ReadIndex)
+            .await
+            .map_err(|err| {
+                if let Some(forward) = err.forward_to_leader() {
+                    OpenDbError::NotLeader {
+                        leader_id: forward.leader_id,
+                        leader_addr: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+                    }
+                } else {
+                    OpenDbError::Busy(format!("read index barrier unavailable: {err}"))
+                }
+            })?;
+        let barrier_leader = format!("{:?}", linearizer.noop_log_id().leader_id);
+        if barrier_leader != format!("{expected_leader:?}") {
+            return Err(OpenDbError::Busy(
+                "read index barrier leader mismatch".to_owned(),
+            ));
+        }
+        if let Some(expected) = expected_last_log_id {
+            let barrier_at = format!("{:?}", linearizer.read_log_id().log_id());
+            if barrier_at != format!("{expected:?}") {
+                return Err(OpenDbError::Busy(
+                    "read index barrier log id mismatch".to_owned(),
+                ));
+            }
+        }
+        match linearizer.try_await_ready(&self.raft, Some(timeout)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(OpenDbError::Busy(
+                "read index barrier not ready before deadline".to_owned(),
+            )),
+            Err(err) => Err(OpenDbError::Storage(format!(
+                "root range read index barrier failed: {err}"
+            ))),
+        }
     }
 
     pub(crate) async fn is_leader(&self, node_id: OpenDbRaftNodeId) -> bool {
