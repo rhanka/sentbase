@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 static WAL_APPEND_OUTER: PerfCounter = PerfCounter::new("wal.append_with_len");
@@ -30,6 +30,58 @@ const GROUP_COUNT_LEN: usize = 4;
 pub const MAX_WAL_FRAME_LEN: usize = 16 * 1024 * 1024;
 const FRAME_HEADER_LEN: usize = 16;
 const FRAME_RESERVED: u16 = 0;
+
+/// Verify the v2 group size without allocating its encoded representation.
+pub fn validate_group_frame_size(records: &[CommitRecord]) -> OpenDbResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    u32::try_from(records.len())
+        .map_err(|_| OpenDbError::Sql("54000: WAL group record count exceeds u32".to_owned()))?;
+    bounded_json_len(
+        records,
+        MAX_WAL_FRAME_LEN - FRAME_HEADER_LEN - GROUP_COUNT_LEN,
+    )?;
+    Ok(())
+}
+
+/// Measure an encoded JSON value, stopping as soon as it exceeds the caller's limit.
+pub fn bounded_json_len<T: serde::Serialize + ?Sized>(
+    value: &T,
+    max: usize,
+) -> OpenDbResult<usize> {
+    struct Counter {
+        remaining: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(remaining) = self.remaining.checked_sub(bytes.len()) {
+                self.remaining = remaining;
+                Ok(bytes.len())
+            } else {
+                self.exceeded = true;
+                Err(std::io::Error::other("JSON length limit exceeded"))
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        remaining: max,
+        exceeded: false,
+    };
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        if counter.exceeded {
+            OpenDbError::Sql(format!("54000: encoded value exceeds {max} bytes"))
+        } else {
+            OpenDbError::Storage(format!("encode JSON: {error}"))
+        }
+    })?;
+    Ok(max - counter.remaining)
+}
 
 #[derive(Clone, Debug)]
 pub struct Wal {
@@ -175,106 +227,148 @@ impl Wal {
         }
     }
 
-    /// Strictly decode exactly the first `len` bytes (design §3.4 R1):
-    /// every frame inside the verified prefix must be complete and valid,
-    /// and the frames must consume the prefix exactly. Used at startup to
-    /// validate `W` before discarding any suffix (R2).
+    /// Decode only complete frames within the published byte boundary.
     pub async fn read_strict_prefix(&self, len: u64) -> OpenDbResult<Vec<CommitRecord>> {
-        let bytes = match fs::read(&self.path).await {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                if len == 0 {
-                    return Ok(Vec::new());
-                }
-                return Err(storage_error(&self.path, "read wal prefix", error));
-            }
-            Err(error) => return Err(storage_error(&self.path, "read wal prefix", error)),
-        };
-        let len = usize::try_from(len).map_err(|_| {
-            OpenDbError::Storage(format!(
-                "read wal {} prefix: length does not fit usize",
-                self.path.display()
-            ))
-        })?;
-        if bytes.len() < len {
-            return Err(OpenDbError::Storage(format!(
-                "read wal {} prefix: verified length {len} exceeds physical length {}",
-                self.path.display(),
-                bytes.len()
-            )));
-        }
-        let decoded = decode_frames(&self.path, &bytes[..len], true)?;
-        if decoded.durable_prefix_len != len as u64 {
-            return Err(OpenDbError::Storage(format!(
-                "read wal {} prefix: frames end at {} within verified length {len}",
-                self.path.display(),
-                decoded.durable_prefix_len
-            )));
-        }
-        Ok(decoded.records)
+        let mut records = Vec::new();
+        self.scan_prefix(Some(len), None, |frame| records.extend(frame))
+            .await?;
+        Ok(records)
     }
 
-    /// Byte offset just after the frame that completes `record_count`
-    /// records, or `None` when the file holds fewer records or a group
-    /// frame straddles the count (design §3.4 R1 v1 migration derives `W`
-    /// this way). Walks header lengths and group counts only; callers
-    /// strict-decode the derived prefix to validate contents.
-    pub async fn frame_boundary_after(&self, record_count: u64) -> OpenDbResult<Option<u64>> {
-        if record_count == 0 {
-            return Ok(Some(0));
+    /// Verify the retained groups without reading any part of an uncommitted suffix.
+    /// Without a byte boundary (v1 metadata), the last expected frame determines it.
+    pub async fn verify_prefix(
+        &self,
+        len: Option<u64>,
+        groups: &[&[CommitRecord]],
+    ) -> OpenDbResult<u64> {
+        self.scan_prefix(len, Some(groups), |_| {}).await
+    }
+
+    async fn scan_prefix(
+        &self,
+        len: Option<u64>,
+        groups: Option<&[&[CommitRecord]]>,
+        mut consume: impl FnMut(Vec<CommitRecord>),
+    ) -> OpenDbResult<u64> {
+        if len == Some(0) && groups.is_none_or(<[_]>::is_empty) {
+            return Ok(0);
         }
-        let bytes = match fs::read(&self.path).await {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(storage_error(&self.path, "read wal file", error)),
-        };
-        let mut offset = 0usize;
-        let mut seen: u64 = 0;
-        while offset < bytes.len() {
-            let remaining = bytes.len() - offset;
-            if remaining < FRAME_HEADER_LEN {
-                return Ok(None);
+        if len.is_none() && groups.is_some_and(<[_]>::is_empty) {
+            return Ok(0);
+        }
+        let invalid = |message: &str| storage_error(&self.path, "verify WAL prefix", message);
+        let mut file = fs::File::open(&self.path)
+            .await
+            .map_err(|error| invalid(&error.to_string()))?;
+        let physical = file
+            .metadata()
+            .await
+            .map_err(|error| invalid(&error.to_string()))?
+            .len();
+        let bound = len.unwrap_or(physical);
+        if bound > physical {
+            return Err(invalid("prefix boundary exceeds physical WAL length"));
+        }
+        let mut offset = 0;
+        let mut group_index = 0;
+        let mut group_offset = 0;
+        while offset < bound && groups.is_none_or(|groups| group_index < groups.len()) {
+            let mut header = [0; FRAME_HEADER_LEN];
+            if bound - offset < FRAME_HEADER_LEN as u64 {
+                return Err(invalid("incomplete prefix frame header"));
             }
-            let header = &bytes[offset..offset + FRAME_HEADER_LEN];
-            if &header[0..4] != WAL_MAGIC {
-                return Ok(None);
+            file.read_exact(&mut header)
+                .await
+                .map_err(|error| invalid(&error.to_string()))?;
+            let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+            let reserved = u16::from_le_bytes(header[6..8].try_into().unwrap());
+            if &header[..4] != WAL_MAGIC
+                || reserved != FRAME_RESERVED
+                || !matches!(version, WAL_FRAME_VERSION | WAL_FRAME_VERSION_V2)
+            {
+                return Err(invalid("invalid prefix frame header"));
             }
-            let version = u16::from_le_bytes([header[4], header[5]]);
-            let payload_len =
-                u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-            let frame_len = match FRAME_HEADER_LEN.checked_add(payload_len) {
-                Some(len) if len <= remaining => len,
-                _ => return Ok(None),
-            };
-            let in_frame = match version {
-                WAL_FRAME_VERSION => 1u64,
-                WAL_FRAME_VERSION_V2 => {
-                    if payload_len < GROUP_COUNT_LEN {
-                        return Ok(None);
-                    }
-                    let start = offset + FRAME_HEADER_LEN;
-                    u64::from(u32::from_le_bytes([
-                        bytes[start],
-                        bytes[start + 1],
-                        bytes[start + 2],
-                        bytes[start + 3],
-                    ]))
+            let payload_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+            let frame_len = FRAME_HEADER_LEN
+                .checked_add(payload_len)
+                .ok_or_else(|| invalid("frame length overflow"))?;
+            if frame_len as u64 > bound - offset {
+                return Err(invalid("frame crosses prefix boundary"));
+            }
+            let expected_group = groups.map(|groups| &groups[group_index][group_offset..]);
+            let mut count_bytes = [0; GROUP_COUNT_LEN];
+            let (count, json_len) = if version == WAL_FRAME_VERSION_V2 {
+                if frame_len > MAX_WAL_FRAME_LEN || payload_len < GROUP_COUNT_LEN {
+                    return Err(invalid("invalid v2 frame size"));
                 }
-                _ => return Ok(None),
+                file.read_exact(&mut count_bytes)
+                    .await
+                    .map_err(|error| invalid(&error.to_string()))?;
+                let count = u32::from_le_bytes(count_bytes) as usize;
+                if count == 0
+                    || count > payload_len - GROUP_COUNT_LEN
+                    || expected_group
+                        .is_some_and(|expected| group_offset != 0 || count != expected.len())
+                {
+                    return Err(invalid("v2 frame count differs from retained group"));
+                }
+                (count, payload_len - GROUP_COUNT_LEN)
+            } else {
+                if let Some(expected) = expected_group {
+                    // Historical JSON spellings may use escaped characters and legacy value tags.
+                    let encoded = serde_json::to_vec(&expected[0])
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    if payload_len > encoded.len().saturating_mul(6).saturating_add(64) {
+                        return Err(invalid("legacy frame length exceeds retained record size"));
+                    }
+                }
+                (1, payload_len)
             };
-            seen = seen.saturating_add(in_frame);
-            offset += frame_len;
-            if seen == record_count {
-                return Ok(Some(offset as u64));
+            let mut json = vec![0; json_len];
+            file.read_exact(&mut json)
+                .await
+                .map_err(|error| invalid(&error.to_string()))?;
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&header[4..12]);
+            if version == WAL_FRAME_VERSION_V2 {
+                hasher.update(&count_bytes);
             }
-            if seen > record_count {
-                return Ok(None);
+            hasher.update(&json);
+            if hasher.finalize() != u32::from_le_bytes(header[12..16].try_into().unwrap()) {
+                return Err(invalid("frame checksum mismatch"));
             }
+            let frame = if version == WAL_FRAME_VERSION_V2 {
+                let mut decoder = serde_json::Deserializer::from_slice(&json);
+                let records =
+                    serde::de::DeserializeSeed::deserialize(ExactRecordCount(count), &mut decoder)
+                        .map_err(|error| invalid(&error.to_string()))?;
+                decoder.end().map_err(|error| invalid(&error.to_string()))?;
+                records
+            } else {
+                vec![decode_frame(&self.path, &json, group_offset)?]
+            };
+            if let Some(expected) = expected_group {
+                if frame != expected[..count] {
+                    return Err(invalid("frame differs from retained Raft records"));
+                }
+                group_offset += count;
+                if group_offset == groups.unwrap()[group_index].len() {
+                    group_index += 1;
+                    group_offset = 0;
+                }
+            }
+            consume(frame);
+            offset += frame_len as u64;
         }
-        if record_count == 0 {
-            return Ok(Some(0));
+        if len.is_some_and(|len| len != offset)
+            || groups.is_some_and(|groups| group_index != groups.len())
+        {
+            return Err(invalid(
+                "prefix does not contain exactly the retained groups",
+            ));
         }
-        Ok(None)
+        Ok(offset)
     }
 
     /// Truncate the WAL to `len` bytes and sync file and directory
@@ -285,7 +379,6 @@ impl Wal {
         fs::create_dir_all(&parent)
             .await
             .map_err(|error| storage_error(&self.path, "create parent directory", error))?;
-        let existed_before = fs::try_exists(&self.path).await.unwrap_or(false);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -300,9 +393,7 @@ impl Wal {
             .await
             .map_err(|error| storage_error(&self.path, "sync truncated wal", error))?;
         drop(file);
-        if !existed_before {
-            sync_directory(&self.path, parent).await?;
-        }
+        sync_directory(&self.path, parent).await?;
         let mut cached = self.durable_len.lock().await;
         *cached = Some(len);
         Ok(())
@@ -341,6 +432,53 @@ fn durable_len_cache_for_path(path: &PathBuf) -> Arc<Mutex<Option<u64>>> {
 }
 
 #[derive(Debug)]
+struct ExactRecordCount(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ExactRecordCount {
+    type Value = Vec<CommitRecord>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ExactRecordCount {
+    type Value = Vec<CommitRecord>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "exactly {} WAL records", self.0)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut array: A,
+    ) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, Unexpected};
+        let mut records = Vec::new();
+        for index in 0..self.0 {
+            records.push(
+                array
+                    .next_element()?
+                    .ok_or_else(|| Error::invalid_length(index, &self))?,
+            );
+        }
+        // serde_json checks the closing delimiter when the visitor returns.
+        // Inspect one additional token without allocating a decoded record.
+        struct Extra;
+        impl<'de> serde::de::DeserializeSeed<'de> for Extra {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+                Err(Error::invalid_value(
+                    Unexpected::Seq,
+                    &"the end of the WAL record array",
+                ))
+            }
+        }
+        array.next_element_seed(Extra)?;
+        Ok(records)
+    }
+}
+
 struct DecodedWal {
     records: Vec<CommitRecord>,
     durable_prefix_len: u64,
