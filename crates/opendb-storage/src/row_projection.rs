@@ -2,6 +2,7 @@ use crate::commit_stream::{
     AlterTableOp, ColumnDefinition, ColumnType, ColumnValue, CommitRecord, ConstraintKind,
     IndexDescriptor, Mutation, NamedConstraint, ReferentialAction, Value,
 };
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 struct FkDependent {
@@ -20,12 +21,39 @@ use std::fmt::Write;
 
 type RowUpdate = ((String, String), Vec<ColumnValue>);
 pub type ReserveUpdateKeys<'a> = dyn FnMut(Vec<WriteKey>) -> OpenDbResult<()> + 'a;
+pub type ProjectionReservation = Box<dyn std::fmt::Debug + Send + Sync>;
+pub type ReserveProjection<'a> =
+    dyn FnMut(ProjectionAllocation<'_>) -> OpenDbResult<ProjectionReservation> + 'a;
+
+// A clone receives its own reservation when the executor copies data.
+#[derive(Debug, Default)]
+struct ProjectionReservations(Vec<ProjectionReservation>);
+
+impl Clone for ProjectionReservations {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for ProjectionReservations {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+pub enum ProjectionAllocation<'a> {
+    TableIndex(&'a BTreeMap<String, Arc<Table>>),
+    Table(&'a Table),
+    Row(&'a BTreeMap<String, Value>),
+    Values(&'a [ColumnValue]),
+}
 
 #[derive(Default)]
-struct CascadingUpdate<'a, 'reserve> {
+struct CascadingUpdate<'a, 'reserve, 'budget> {
     changed: Vec<(String, String)>,
     pending: VecDeque<RowUpdate>,
     reserve: Option<&'a mut ReserveUpdateKeys<'reserve>>,
+    budget: Option<&'a mut ReserveProjection<'budget>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,6 +63,7 @@ pub struct Table {
     pub constraints: Vec<NamedConstraint>,
     pub indexes: Vec<IndexDescriptor>,
     legacy_json_keys: bool,
+    reservations: ProjectionReservations,
 }
 
 pub enum ConflictArbiter {
@@ -258,7 +287,21 @@ impl Table {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RowProjection {
-    tables: BTreeMap<String, Table>,
+    tables: Arc<ProjectedTables>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ProjectedTables {
+    entries: BTreeMap<String, Arc<Table>>,
+    reservations: ProjectionReservations,
+}
+
+impl std::ops::Deref for ProjectedTables {
+    type Target = BTreeMap<String, Arc<Table>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
 }
 
 impl RowProjection {
@@ -287,7 +330,7 @@ impl RowProjection {
         }
         // Updates and deletes may also change rows through referential actions.
         for (from, to) in [(previous, self), (self, previous)] {
-            for (name, table) in &from.tables {
+            for (name, table) in from.tables.iter() {
                 let other = to.tables.get(name);
                 for (physical_key, row) in &table.rows {
                     if other.and_then(|table| table.rows.get(physical_key)) == Some(row) {
@@ -326,10 +369,19 @@ impl RowProjection {
     pub fn apply_with_update_reservations(
         &mut self,
         record: &CommitRecord,
+        reserve: Option<&mut ReserveUpdateKeys<'_>>,
+    ) -> OpenDbResult<()> {
+        self.apply_with_reservations(record, reserve, None)
+    }
+
+    pub fn apply_with_reservations(
+        &mut self,
+        record: &CommitRecord,
         mut reserve: Option<&mut ReserveUpdateKeys<'_>>,
+        mut budget: Option<&mut ReserveProjection<'_>>,
     ) -> OpenDbResult<()> {
         let mut next = self.clone();
-        next.apply_inner(record, &mut reserve)?;
+        next.apply_inner(record, &mut reserve, &mut budget)?;
         *self = next;
         Ok(())
     }
@@ -338,6 +390,7 @@ impl RowProjection {
         &mut self,
         record: &CommitRecord,
         reserve: &mut Option<&mut ReserveUpdateKeys<'_>>,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
     ) -> OpenDbResult<()> {
         let semantic_keys = record.semantic_jsonb_keys;
         let equal: KeyEquality = if semantic_keys {
@@ -409,16 +462,16 @@ impl RowProjection {
                             return Err(relation_exists(name));
                         }
                     }
-                    self.tables.insert(
+                    self.table_index_mut(budget)?.insert(
                         table.clone(),
-                        Table {
+                        Arc::new(Table {
                             columns: columns.clone(),
                             ..Table::default()
-                        },
+                        }),
                     );
                 }
                 Mutation::InsertRow { table, key, values } => {
-                    let table_state = self.tables.get_mut(table).ok_or_else(|| {
+                    let table_state = self.table(table).ok_or_else(|| {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
                     if values.len() != table_state.columns.len() {
@@ -426,6 +479,7 @@ impl RowProjection {
                             "column set does not match table {table}"
                         )));
                     }
+                    let row_reservation = charge(budget, ProjectionAllocation::Values(values))?;
                     let mut row = BTreeMap::new();
                     for column_value in values {
                         let column_definition = table_state
@@ -504,9 +558,10 @@ impl RowProjection {
                         self.enforce_unique_constraints(table_ref, physical_key, &row, equal)?;
                         self.enforce_fk_constraints(table, table_ref, &row, equal)?;
                     }
-                    let table_state = self.tables.get_mut(table).expect("table existed above");
+                    let table_state = self.table_mut(table, budget)?.expect("table existed above");
                     table_state.legacy_json_keys |= physical_key != &projected_key;
                     table_state.rows.insert(physical_key.clone(), row);
+                    table_state.reservations.0.extend(row_reservation);
                 }
                 Mutation::PutRangeDescriptor { .. }
                 | Mutation::SplitRange { .. }
@@ -514,11 +569,11 @@ impl RowProjection {
                 | Mutation::PutArchiveObjectPointer { .. }
                 | Mutation::PutRecoveryArtifactPointer { .. } => {}
                 Mutation::AlterTable { table, op } => {
-                    self.apply_alter_table(table, op, semantic_keys)?;
+                    self.apply_alter_table(table, op, semantic_keys, budget)?;
                 }
                 Mutation::DeleteRow { table, key } => {
                     let key = self.replay_key(table, key, semantic_keys);
-                    self.apply_delete_row(table, &key, equal)?;
+                    self.apply_delete_row(table, &key, equal, budget)?;
                 }
                 Mutation::UpdateRow {
                     table,
@@ -528,17 +583,18 @@ impl RowProjection {
                     let key = self.replay_key(table, key, semantic_keys);
                     let cascade = CascadingUpdate {
                         reserve: reserve.as_deref_mut(),
+                        budget: budget.as_deref_mut(),
                         ..CascadingUpdate::default()
                     };
                     self.apply_update_row(table, &key, assignments, semantic_keys, equal, cascade)?;
                 }
                 Mutation::DropTable { table } => {
-                    if self.tables.remove(table).is_none() {
+                    if self.table_index_mut(budget)?.remove(table).is_none() {
                         return Err(OpenDbError::NotFound(format!("table not found: {table}")));
                     }
                 }
                 Mutation::TruncateTable { table } => {
-                    let table_state = self.tables.get_mut(table).ok_or_else(|| {
+                    let table_state = self.table_mut(table, budget)?.ok_or_else(|| {
                         OpenDbError::NotFound(format!("table not found: {table}"))
                     })?;
                     table_state.rows.clear();
@@ -556,7 +612,7 @@ impl RowProjection {
         assignments: &[crate::commit_stream::ColumnValue],
         semantic_keys: bool,
         equal: KeyEquality,
-        mut cascade: CascadingUpdate<'_, '_>,
+        mut cascade: CascadingUpdate<'_, '_, '_>,
     ) -> OpenDbResult<()> {
         self.stage_row_update(table, key, assignments, semantic_keys, equal, &mut cascade)?;
         while let Some(((table, key), assignments)) = cascade.pending.pop_front() {
@@ -585,19 +641,24 @@ impl RowProjection {
         assignments: &[ColumnValue],
         semantic_keys: bool,
         equal: KeyEquality,
-        cascade: &mut CascadingUpdate<'_, '_>,
+        cascade: &mut CascadingUpdate<'_, '_, '_>,
     ) -> OpenDbResult<()> {
         let cascading = !cascade.changed.is_empty();
-        let updated_row = {
+        let values_reservation = charge(
+            &mut cascade.budget,
+            ProjectionAllocation::Values(assignments),
+        )?;
+        let (updated_row, row_reservation) = {
             let table_state = self
                 .tables
                 .get(table)
                 .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
-            let existing =
-                table_state.rows.get(key).cloned().ok_or_else(|| {
-                    OpenDbError::NotFound(format!("row not found: {table}/{key}"))
-                })?;
-            let mut next = existing;
+            let existing = table_state
+                .rows
+                .get(key)
+                .ok_or_else(|| OpenDbError::NotFound(format!("row not found: {table}/{key}")))?;
+            let reservation = charge(&mut cascade.budget, ProjectionAllocation::Row(existing))?;
+            let mut next = existing.clone();
             for assignment in assignments {
                 let column = table_state
                     .columns
@@ -631,7 +692,7 @@ impl RowProjection {
                 }
                 next.insert(column.name.clone(), assignment.value.clone());
             }
-            next
+            (next, reservation)
         };
         // Reserve the keys of the updated row, including cascades, before checking
         // for a conflict. A reservation wait discards this staged projection.
@@ -717,7 +778,9 @@ impl RowProjection {
         }
         // The outer apply stages the entire record. Validate the final FK
         // state after cascading, so self-references can follow the new key.
-        let table_state = self.tables.get_mut(table).expect("table existed above");
+        let table_state = self
+            .table_mut(table, &mut cascade.budget)?
+            .expect("table existed above");
         if next_key != key {
             table_state.rows.remove(key);
             for ((pending_table, pending_key), _) in &mut cascade.pending {
@@ -727,31 +790,38 @@ impl RowProjection {
             }
         }
         table_state.rows.insert(next_key.clone(), updated_row);
+        table_state.reservations.0.extend(row_reservation);
+        table_state.reservations.0.extend(values_reservation);
         cascade.changed.push((table.to_owned(), next_key));
         cascade.pending.extend(updates);
         Ok(())
     }
 
-    fn apply_delete_row(&mut self, table: &str, key: &str, equal: KeyEquality) -> OpenDbResult<()> {
-        let target_row = {
+    fn apply_delete_row(
+        &mut self,
+        table: &str,
+        key: &str,
+        equal: KeyEquality,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
+    ) -> OpenDbResult<()> {
+        let dependents = {
             let table_state = self
                 .tables
                 .get(table)
                 .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
-            table_state
+            let target_row = table_state
                 .rows
                 .get(key)
-                .cloned()
-                .ok_or_else(|| OpenDbError::NotFound(format!("row not found: {table}/{key}")))?
+                .ok_or_else(|| OpenDbError::NotFound(format!("row not found: {table}/{key}")))?;
+            self.collect_fk_dependents(table, key, target_row, None, equal)?
         };
         // Walk every other table looking for FKs that point at this table.
         // Sprint 9 restricts cascades to one hop and references that map onto
         // the parent's primary key column.
-        let dependents = self.collect_fk_dependents(table, key, &target_row, None, equal)?;
         for dependent in dependents {
             match dependent.action {
                 ReferentialAction::Cascade => {
-                    self.apply_delete_row(&dependent.table, &dependent.key, equal)?;
+                    self.apply_delete_row(&dependent.table, &dependent.key, equal, budget)?;
                 }
                 ReferentialAction::NoAction | ReferentialAction::Restrict => {
                     return Err(OpenDbError::InvalidInput(format!(
@@ -760,16 +830,15 @@ impl RowProjection {
                     )));
                 }
                 ReferentialAction::SetNull => {
-                    self.apply_set_null(&dependent)?;
+                    self.apply_set_null(&dependent, budget)?;
                 }
                 ReferentialAction::SetDefault => {
-                    self.apply_set_default(&dependent, equal)?;
+                    self.apply_set_default(&dependent, equal, budget)?;
                 }
             }
         }
         let table_state = self
-            .tables
-            .get_mut(table)
+            .table_mut(table, budget)?
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         table_state.rows.remove(key);
         Ok(())
@@ -784,7 +853,7 @@ impl RowProjection {
         equal: KeyEquality,
     ) -> OpenDbResult<Vec<FkDependent>> {
         let mut dependents = Vec::new();
-        for (child_table_name, child_table) in &self.tables {
+        for (child_table_name, child_table) in self.tables.iter() {
             for constraint in &child_table.constraints {
                 let ConstraintKind::ForeignKey {
                     columns,
@@ -857,8 +926,12 @@ impl RowProjection {
         Ok(dependents)
     }
 
-    fn apply_set_null(&mut self, dependent: &FkDependent) -> OpenDbResult<()> {
-        let table_state = self.tables.get_mut(&dependent.table).ok_or_else(|| {
+    fn apply_set_null(
+        &mut self,
+        dependent: &FkDependent,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
+    ) -> OpenDbResult<()> {
+        let table_state = self.table_mut(&dependent.table, budget)?.ok_or_else(|| {
             OpenDbError::NotFound(format!("table not found: {}", dependent.table))
         })?;
         for column_name in &dependent.columns {
@@ -891,8 +964,9 @@ impl RowProjection {
         &mut self,
         dependent: &FkDependent,
         equal: KeyEquality,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
     ) -> OpenDbResult<()> {
-        let table_state = self.tables.get_mut(&dependent.table).ok_or_else(|| {
+        let table_state = self.table_mut(&dependent.table, budget)?.ok_or_else(|| {
             OpenDbError::NotFound(format!("table not found: {}", dependent.table))
         })?;
         let mut updates: Vec<(String, Value)> = Vec::new();
@@ -1024,6 +1098,7 @@ impl RowProjection {
         table: &str,
         op: &AlterTableOp,
         semantic_keys: bool,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
     ) -> OpenDbResult<()> {
         // Sprint 18.A.1.6: RenameTable mutates the tables map itself, so it
         // can't be handled inside the per-table mutable borrow below.
@@ -1043,8 +1118,8 @@ impl RowProjection {
                     "table {to} already exists; cannot RENAME TO it"
                 )));
             }
-            let mut state = self
-                .tables
+            let tables = self.table_index_mut(budget)?;
+            let mut state = tables
                 .remove(table)
                 .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
             if *preserve_primary_key_name
@@ -1052,31 +1127,35 @@ impl RowProjection {
                     .columns
                     .iter()
                     .all(|column| column.primary_key_name.is_none())
-                && let Some(column) = state.columns.iter_mut().find(|column| column.primary_key)
+                && let Some(index) = state.columns.iter().position(|column| column.primary_key)
             {
-                column.primary_key_name = Some(format!("{table}_pkey"));
+                copy_table(&mut state, budget)?.columns[index].primary_key_name =
+                    Some(format!("{table}_pkey"));
             }
-            self.tables.insert(to.clone(), state);
+            tables.insert(to.clone(), state);
             if *update_foreign_key_references {
-                for constraint in self
-                    .tables
-                    .values_mut()
-                    .flat_map(|table| &mut table.constraints)
-                {
-                    if let ConstraintKind::ForeignKey {
-                        references_table, ..
-                    } = &mut constraint.kind
-                        && references_table == table
+                for state in tables.values_mut() {
+                    if state
+                        .constraints
+                        .iter()
+                        .any(|constraint| references_table(&constraint.kind, table))
                     {
-                        references_table.clone_from(to);
+                        for constraint in &mut copy_table(state, budget)?.constraints {
+                            if let ConstraintKind::ForeignKey {
+                                references_table, ..
+                            } = &mut constraint.kind
+                                && references_table == table
+                            {
+                                references_table.clone_from(to);
+                            }
+                        }
                     }
                 }
             }
             return Ok(());
         }
         let table_state = self
-            .tables
-            .get_mut(table)
+            .table_mut(table, budget)?
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         match op {
             AlterTableOp::AddColumn(column) => {
@@ -1300,12 +1379,65 @@ impl RowProjection {
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.get(name)
+        self.tables.get(name).map(Arc::as_ref)
+    }
+
+    fn table_index_mut(
+        &mut self,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
+    ) -> OpenDbResult<&mut BTreeMap<String, Arc<Table>>> {
+        let reservation = if Arc::strong_count(&self.tables) > 1 {
+            charge(budget, ProjectionAllocation::TableIndex(&self.tables))?
+        } else {
+            None
+        };
+        let tables = Arc::make_mut(&mut self.tables);
+        tables.reservations.0.extend(reservation);
+        Ok(&mut tables.entries)
+    }
+
+    fn table_mut(
+        &mut self,
+        name: &str,
+        budget: &mut Option<&mut ReserveProjection<'_>>,
+    ) -> OpenDbResult<Option<&mut Table>> {
+        self.table_index_mut(budget)?
+            .get_mut(name)
+            .map(|table| copy_table(table, budget))
+            .transpose()
     }
 
     pub fn has_table(&self, name: &str) -> bool {
         self.tables.contains_key(name)
     }
+}
+
+fn references_table(kind: &ConstraintKind, table: &str) -> bool {
+    matches!(kind, ConstraintKind::ForeignKey { references_table, .. } if references_table == table)
+}
+
+fn charge(
+    budget: &mut Option<&mut ReserveProjection<'_>>,
+    allocation: ProjectionAllocation<'_>,
+) -> OpenDbResult<Option<ProjectionReservation>> {
+    budget
+        .as_deref_mut()
+        .map(|reserve| reserve(allocation))
+        .transpose()
+}
+
+fn copy_table<'table>(
+    table: &'table mut Arc<Table>,
+    budget: &mut Option<&mut ReserveProjection<'_>>,
+) -> OpenDbResult<&'table mut Table> {
+    let reservation = if Arc::strong_count(table) > 1 {
+        charge(budget, ProjectionAllocation::Table(table))?
+    } else {
+        None
+    };
+    let table = Arc::make_mut(table);
+    table.reservations.0.extend(reservation);
+    Ok(table)
 }
 
 fn relation_exists(name: &str) -> OpenDbError {
