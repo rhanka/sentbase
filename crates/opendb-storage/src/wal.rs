@@ -19,12 +19,6 @@ static WAL_ENCODE: PerfCounter = PerfCounter::new("wal.encode_frame_serde_json")
 static WAL_APPEND_DUMP_COUNT: AtomicU64 = AtomicU64::new(0);
 static WAL_COALESCED_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn record_coalesced_requests(additional_requests: usize) {
-    if additional_requests > 0 && perf_enabled() {
-        WAL_COALESCED_REQUESTS.fetch_add(additional_requests as u64, Ordering::Relaxed);
-    }
-}
-
 const WAL_MAGIC: &[u8; 4] = b"ODW1";
 const WAL_FRAME_VERSION: u16 = 1;
 const FRAME_HEADER_LEN: usize = 16;
@@ -33,20 +27,28 @@ const FRAME_RESERVED: u16 = 0;
 #[derive(Clone, Debug)]
 pub struct Wal {
     path: PathBuf,
-    append_lock: Arc<Mutex<()>>,
-    durable_len: Arc<Mutex<Option<u64>>>,
+    state: Arc<WalState>,
+}
+
+#[derive(Debug, Default)]
+struct WalState {
+    durable_len: Mutex<Option<u64>>,
+    failure: OnceLock<OpenDbError>,
+    #[cfg(test)]
+    sync_count: AtomicU64,
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
 }
 
 impl Wal {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let append_lock = append_lock_for_path(&path);
-        let durable_len = durable_len_cache_for_path(&path);
-        Self {
-            path,
-            append_lock,
-            durable_len,
-        }
+        let state = state_for_path(&path);
+        Self { path, state }
+    }
+
+    pub fn failure(&self) -> Option<&OpenDbError> {
+        self.state.failure.get()
     }
 
     pub async fn append(&self, record: &CommitRecord) -> OpenDbResult<()> {
@@ -63,13 +65,23 @@ impl Wal {
     /// Group-commit primitive: callers that have N records to durably append
     /// (typically a multi-row INSERT statement exploded into N CommitRecords)
     /// should use this rather than calling `append_with_len` N times. On
-    /// success returns the WAL byte length after the batch. On error any
-    /// partially-written tail is left in place but does not corrupt the
-    /// prefix: the next caller's `set_len(durable_len)` truncates it before
-    /// writing.
+    /// success returns the WAL byte length after the batch. A persistence
+    /// failure fences all handles for this WAL. Readers retain the previous
+    /// durable prefix and the writer attempts to remove the failed tail.
     pub async fn append_many_with_len(&self, records: &[CommitRecord]) -> OpenDbResult<u64> {
+        self.append_group_with_len(records, 0).await
+    }
+
+    pub(crate) async fn append_group_with_len(
+        &self,
+        records: &[CommitRecord],
+        coalesced_requests: usize,
+    ) -> OpenDbResult<u64> {
         let _outer_span = Span::start(&WAL_APPEND_OUTER);
-        let _guard = self.append_lock.lock().await;
+        let mut cached = self.state.durable_len.lock().await;
+        if let Some(error) = self.failure() {
+            return Err(error.clone());
+        }
         let parent = containing_dir(&self.path);
 
         fs::create_dir_all(&parent)
@@ -81,10 +93,10 @@ impl Wal {
             Err(error) => return Err(storage_error(&self.path, "check wal existence", error)),
         };
 
-        let mut cached = self.durable_len.lock().await;
         let append_offset = match *cached {
             Some(len) => len,
             None => {
+                self.require_recovered_tail().await?;
                 let _scan_span = Span::start(&WAL_PREFIX_SCAN);
                 let len = durable_prefix_len(&self.path).await?;
                 *cached = Some(len);
@@ -121,27 +133,62 @@ impl Wal {
             .await
             .map_err(|error| storage_error(&self.path, "seek wal for append", error))?;
         drop(open_span);
-        {
-            let _write_span = Span::start(&WAL_WRITE);
-            file.write_all(&buffer)
-                .await
-                .map_err(|error| storage_error(&self.path, "write wal frame", error))?;
+        let persistence = async {
+            {
+                let _write_span = Span::start(&WAL_WRITE);
+                file.write_all(&buffer)
+                    .await
+                    .map_err(|error| storage_error(&self.path, "write wal frame", error))?;
+            }
+            {
+                let _sync_span = Span::start(&WAL_SYNC);
+                self.sync_data(&mut file)
+                    .await
+                    .map_err(|error| storage_error(&self.path, "sync wal file data", error))?;
+            }
+            if !existed_before {
+                sync_directory(&self.path, parent.clone()).await?;
+            }
+            Ok::<(), OpenDbError>(())
         }
-        {
-            let _sync_span = Span::start(&WAL_SYNC);
-            file.sync_data()
-                .await
-                .map_err(|error| storage_error(&self.path, "sync wal file data", error))?;
-        }
-
-        if !existed_before {
-            sync_directory(&self.path, parent).await?;
+        .await;
+        if let Err(error) = persistence {
+            let _ = self.state.failure.set(error.clone());
+            // Flush any in-flight buffered write before truncating. The fence
+            // still protects live readers if cleanup itself fails.
+            let _ = file.flush().await;
+            let truncate = async {
+                file.set_len(append_offset).await?;
+                file.sync_data().await
+            }
+            .await;
+            let cleanup = match truncate {
+                Err(error) => Err(storage_error(&self.path, "discard failed wal tail", error)),
+                Ok(()) if !existed_before => sync_directory(&self.path, parent).await,
+                Ok(()) => Ok(()),
+            };
+            if let Err(cleanup) = cleanup {
+                if let Err(fence_error) = self.write_recovery_fence(append_offset).await {
+                    eprintln!(
+                        "WAL {} could not persist its recovery fence: {fence_error}",
+                        self.path.display()
+                    );
+                }
+                eprintln!(
+                    "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
+                    self.path.display()
+                );
+            }
+            return Err(error);
         }
 
         let new_len = append_offset + buffer.len() as u64;
         *cached = Some(new_len);
 
         if perf_enabled() {
+            if coalesced_requests > 0 {
+                WAL_COALESCED_REQUESTS.fetch_add(coalesced_requests as u64, Ordering::Relaxed);
+            }
             let before = WAL_APPEND_DUMP_COUNT.fetch_add(records.len() as u64, Ordering::Relaxed);
             let after = before + records.len() as u64;
             if before / 100 < after / 100 {
@@ -154,22 +201,91 @@ impl Wal {
         Ok(new_len)
     }
 
+    async fn sync_data(&self, file: &mut fs::File) -> std::io::Result<()> {
+        #[cfg(test)]
+        {
+            self.state.sync_count.fetch_add(1, Ordering::Relaxed);
+            if self.state.fail_next_sync.swap(false, Ordering::Relaxed) {
+                file.flush().await?;
+                return Err(std::io::Error::other("injected WAL fsync failure"));
+            }
+        }
+        file.sync_data().await
+    }
+
+    fn recovery_fence_path(&self) -> PathBuf {
+        let mut path = self.path.clone().into_os_string();
+        path.push(".recovery-required");
+        path.into()
+    }
+
+    async fn write_recovery_fence(&self, durable_len: u64) -> OpenDbResult<()> {
+        let path = self.recovery_fence_path();
+        let write = async {
+            let mut fence = fs::File::create(&path).await?;
+            fence.write_all(durable_len.to_string().as_bytes()).await?;
+            fence.sync_all().await
+        };
+        write
+            .await
+            .map_err(|error| storage_error(&path, "persist WAL recovery fence", error))?;
+        sync_directory(&path, containing_dir(&path)).await
+    }
+
+    async fn require_recovered_tail(&self) -> OpenDbResult<()> {
+        let path = self.recovery_fence_path();
+        if fs::try_exists(&path)
+            .await
+            .map_err(|error| storage_error(&path, "check WAL recovery fence", error))?
+        {
+            return Err(OpenDbError::Storage(format!(
+                "recover WAL {} before reopening it (fence {})",
+                self.path.display(),
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync(&self) {
+        self.state.fail_next_sync.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.state.sync_count.load(Ordering::Relaxed)
+    }
+
     pub async fn read_all(&self) -> OpenDbResult<Vec<CommitRecord>> {
         Ok(self.read_all_with_len().await?.0)
     }
 
     pub async fn read_all_with_len(&self) -> OpenDbResult<(Vec<CommitRecord>, u64)> {
-        let bytes = match fs::read(&self.path).await {
+        let cached = self.state.durable_len.lock().await;
+        if cached.is_none() {
+            self.require_recovered_tail().await?;
+        }
+        let mut bytes = match fs::read(&self.path).await {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(error) => return Err(storage_error(&self.path, "read wal file", error)),
         };
 
+        if let Some(len) = *cached {
+            bytes.truncate(len as usize);
+        }
+        drop(cached);
         let byte_len = bytes.len() as u64;
         Ok((decode_records(&self.path, &bytes)?.records, byte_len))
     }
 
     pub async fn byte_len(&self) -> OpenDbResult<u64> {
+        let cached = self.state.durable_len.lock().await;
+        if let Some(len) = *cached {
+            return Ok(len);
+        }
+        self.require_recovered_tail().await?;
         match fs::metadata(&self.path).await {
             Ok(metadata) => Ok(metadata.len()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
@@ -178,35 +294,16 @@ impl Wal {
     }
 }
 
-static WAL_APPEND_LOCKS: OnceLock<std::sync::Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> =
-    OnceLock::new();
-
-type DurableLenCaches = std::sync::Mutex<BTreeMap<PathBuf, Weak<Mutex<Option<u64>>>>>;
-
-static WAL_DURABLE_LEN_CACHES: OnceLock<DurableLenCaches> = OnceLock::new();
-
-fn append_lock_for_path(path: &PathBuf) -> Arc<Mutex<()>> {
-    let locks = WAL_APPEND_LOCKS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    let mut locks = locks.lock().expect("wal append lock registry poisoned");
-    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
-        return lock;
+fn state_for_path(path: &PathBuf) -> Arc<WalState> {
+    static STATES: OnceLock<std::sync::Mutex<BTreeMap<PathBuf, Weak<WalState>>>> = OnceLock::new();
+    let states = STATES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let mut states = states.lock().expect("wal state registry poisoned");
+    if let Some(state) = states.get(path).and_then(Weak::upgrade) {
+        return state;
     }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(path.clone(), Arc::downgrade(&lock));
-    lock
-}
-
-fn durable_len_cache_for_path(path: &PathBuf) -> Arc<Mutex<Option<u64>>> {
-    let caches = WAL_DURABLE_LEN_CACHES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    let mut caches = caches
-        .lock()
-        .expect("wal durable len cache registry poisoned");
-    if let Some(cache) = caches.get(path).and_then(Weak::upgrade) {
-        return cache;
-    }
-    let cache = Arc::new(Mutex::new(None));
-    caches.insert(path.clone(), Arc::downgrade(&cache));
-    cache
+    let state = Arc::new(WalState::default());
+    states.insert(path.clone(), Arc::downgrade(&state));
+    state
 }
 
 #[derive(Debug)]
@@ -853,6 +950,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wal_recovery_fence_prevents_replaying_an_unremoved_complete_tail() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let first = insert_record(1, 10, "1", "Ada");
+        let tail = insert_record(2, 11, "2", "Grace");
+        {
+            let wal = Wal::new(&path);
+            let durable_len = wal.append_with_len(&first).await.expect("durable prefix");
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .await
+                .expect("open WAL");
+            file.write_all(&encode_frame(&tail).expect("encode tail"))
+                .await
+                .expect("write tail");
+            file.flush().await.expect("flush tail");
+            wal.write_recovery_fence(durable_len)
+                .await
+                .expect("record prefix for recovery");
+            assert_eq!(
+                wal.read_all_with_len().await.expect("live durable prefix"),
+                (vec![first], durable_len)
+            );
+        }
+        let reopened = Wal::new(&path);
+        let error = reopened
+            .read_all()
+            .await
+            .expect_err("reopening requires recovery");
+        assert!(error.to_string().contains("before reopening"));
+        assert!(reopened.byte_len().await.is_err());
+        assert!(reopened.append(&tail).await.is_err());
+    }
+
+    #[tokio::test]
     async fn wal_ignores_torn_final_frame() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let wal_path = temp_dir.path().join("root-range.wal");
@@ -929,7 +1062,7 @@ mod tests {
                 .await
                 .expect("append returns cached len");
             assert_eq!(returned, expected_len);
-            let cached = wal.durable_len.lock().await;
+            let cached = wal.state.durable_len.lock().await;
             assert_eq!(*cached, Some(expected_len));
         }
         assert_eq!(
@@ -952,7 +1085,7 @@ mod tests {
 
         let wal_b = Wal::new(&wal_path);
         {
-            let cached = wal_b.durable_len.lock().await;
+            let cached = wal_b.state.durable_len.lock().await;
             assert!(
                 cached.is_none(),
                 "fresh Wal instance should start with empty cache"
@@ -985,7 +1118,7 @@ mod tests {
             .expect("batch append");
         assert_eq!(returned, expected_len);
         {
-            let cached = wal.durable_len.lock().await;
+            let cached = wal.state.durable_len.lock().await;
             assert_eq!(*cached, Some(expected_len));
         }
         assert_eq!(
