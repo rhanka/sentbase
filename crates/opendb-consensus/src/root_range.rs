@@ -31,22 +31,91 @@ use tokio::sync::Mutex;
 // not depend directly on OpenRaft types.
 pub type OpenDbRaftNodeId = u64;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// One proposed raft entry (design §3.2/§3.3): a group of commit records
+/// prepared on the leader against the pinned base `base_records` (the
+/// applied-record count `A` at preparation). New entries carry
+/// `base_records: Some(A)`; legacy entries decode an absent field as
+/// `None` and keep their historical disposition as applied.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct RootRangeCommand {
-    pub record: CommitRecord,
+    pub records: Vec<CommitRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_records: Option<u64>,
+}
+
+impl RootRangeCommand {
+    pub fn single(record: CommitRecord) -> Self {
+        Self {
+            records: vec![record],
+            base_records: None,
+        }
+    }
+
+    pub fn group(records: Vec<CommitRecord>, base_records: Option<u64>) -> Self {
+        Self {
+            records,
+            base_records,
+        }
+    }
+
+    /// Legacy single-record accessor used by older call sites/tests.
+    pub fn record(&self) -> Option<&CommitRecord> {
+        self.records.first()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RootRangeCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Current {
+                records: Vec<CommitRecord>,
+                #[serde(default)]
+                base_records: Option<u64>,
+            },
+            Legacy {
+                record: CommitRecord,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Current {
+                records,
+                base_records,
+            } => Self {
+                records,
+                base_records,
+            },
+            Repr::Legacy { record } => Self::single(record),
+        })
+    }
 }
 
 // openraft 0.10 requires `Display` on the application data type (it summaries log entries in
 // traces). The rendering names the transaction and the range only; the mutations stay out of it.
 impl fmt::Display for RootRangeCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (tx_id, ts, range_id) = self
+            .records
+            .first()
+            .map(|record| (record.tx_id.0, record.ts.0, record.range_id))
+            .unwrap_or((0, 0, RangeId::ROOT));
+        let mutations: usize = self
+            .records
+            .iter()
+            .map(|record| record.mutations.len())
+            .sum();
         write!(
             formatter,
-            "RootRangeCommand(tx={}, ts={}, range={:?}, mutations={})",
-            self.record.tx_id.0,
-            self.record.ts.0,
-            self.record.range_id,
-            self.record.mutations.len()
+            "RootRangeCommand(tx={}, ts={}, range={:?}, mutations={}, records={})",
+            tx_id,
+            ts,
+            range_id,
+            mutations,
+            self.records.len()
         )
     }
 }
@@ -134,6 +203,12 @@ pub(crate) struct SemanticAppendSnapshot {
     projection: RowProjection,
     range_catalog: RangeCatalog,
     archive_manifest: ArchiveManifest,
+}
+
+impl SemanticAppendSnapshot {
+    pub(crate) fn records(&self) -> &[CommitRecord] {
+        &self.records
+    }
 }
 
 impl RootRange {
@@ -224,7 +299,9 @@ impl RootRange {
                     None => {
                         self.validate_apply_record(&expected)?;
                         self.validate_replay_sequence(std::slice::from_ref(&expected))?;
-                        let response = raft.submit(RootRangeCommand { record: expected }).await?;
+                        let response = raft
+                            .submit(RootRangeCommand::group(vec![expected], Some(0)))
+                            .await?;
                         if response == RootRangeResponse::Applied {
                             Ok(())
                         } else {
@@ -373,11 +450,15 @@ impl RootRange {
     /// `wal_byte_len()` round-trip). On the OpenRaft path the returned
     /// length is read from the local WAL after the apply settles.
     pub async fn submit(&self, command: RootRangeCommand) -> OpenDbResult<u64> {
-        self.validate_apply_record(&command.record)?;
+        for record in &command.records {
+            self.validate_apply_record(record)?;
+        }
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => {
                 let _guard = self.openraft_submit_lock.lock().await;
-                let _semantic_snapshot = self.validate_semantic_append(&command.record).await?;
+                let _semantic_snapshot = self
+                    .validate_semantic_append_group(&command.records)
+                    .await?;
                 let response = raft.submit(command).await?;
                 if response == RootRangeResponse::Applied {
                     self.wal.byte_len().await
@@ -389,7 +470,7 @@ impl RootRange {
             }
             RootRangeProposalPath::Local(authority) => match authority {
                 RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
-                    self.apply_committed(&command.record).await
+                    self.apply_committed_batch(&command.records).await
                 }
                 RootRangeAuthority::Follower {
                     leader_id,
@@ -421,8 +502,10 @@ impl RootRange {
             }
             RootRangeProposalPath::Local(authority) => match authority {
                 RootRangeAuthority::Standalone | RootRangeAuthority::Leader { .. } => {
-                    let records: Vec<CommitRecord> =
-                        commands.into_iter().map(|c| c.record).collect();
+                    let records: Vec<CommitRecord> = commands
+                        .into_iter()
+                        .flat_map(|command| command.records)
+                        .collect();
                     self.apply_committed_batch(&records).await
                 }
                 RootRangeAuthority::Follower {
@@ -539,8 +622,60 @@ impl RootRange {
         &self,
         record: &CommitRecord,
     ) -> OpenDbResult<SemanticAppendSnapshot> {
+        self.validate_semantic_append_group(std::slice::from_ref(record))
+            .await
+    }
+
+    /// Pure synchronous validation of a group against an explicit record
+    /// prefix (design §3.4 S2/R1): rebuilds the semantic snapshot from
+    /// `prefix` alone and applies the group to a clone, touching no
+    /// storage. Startup recomputes dispositions with this so the reason
+    /// strings match the apply path byte for byte.
+    pub(crate) fn validate_records_against_prefix(
+        &self,
+        prefix: &[CommitRecord],
+        group: &[CommitRecord],
+    ) -> OpenDbResult<()> {
+        let mut snapshot = SemanticAppendSnapshot {
+            wal_len: 0,
+            records: prefix.to_vec(),
+            projection: RowProjection::rebuild(prefix).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed semantic replay validation: {error}"
+                ))
+            })?,
+            range_catalog: RangeCatalog::rebuild(prefix).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed range catalog replay validation: {error}"
+                ))
+            })?,
+            archive_manifest: ArchiveManifest::rebuild(prefix).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed archive manifest replay validation: {error}"
+                ))
+            })?,
+        };
+        validate_record_routes(prefix)?;
+        for record in group {
+            self.validate_apply_record(record)?;
+            self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
+        }
+        Ok(())
+    }
+
+    /// Pure validation of a whole command group against the snapshot at
+    /// the current applied count (design §3.4 S2). The caller owns the
+    /// returned snapshot and publishes it only after the WAL group and
+    /// the metadata are durable (S3–S5).
+    pub(crate) async fn validate_semantic_append_group(
+        &self,
+        records: &[CommitRecord],
+    ) -> OpenDbResult<SemanticAppendSnapshot> {
         let mut snapshot = self.semantic_snapshot_for_append().await?;
-        self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
+        for record in records {
+            self.validate_apply_record(record)?;
+            self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
+        }
         Ok(snapshot)
     }
 
@@ -1551,7 +1686,8 @@ mod tests {
 
         let result = root_range
             .submit(RootRangeCommand {
-                record: forged_record,
+                records: vec![forged_record],
+                base_records: None,
             })
             .await;
 
@@ -1577,7 +1713,8 @@ mod tests {
 
         let result = root_range
             .submit(RootRangeCommand {
-                record: invalid_record,
+                records: vec![invalid_record],
+                base_records: None,
             })
             .await;
 
@@ -1608,7 +1745,8 @@ mod tests {
 
         let result = root_range
             .submit(RootRangeCommand {
-                record: invalid_record,
+                records: vec![invalid_record],
+                base_records: None,
             })
             .await;
 
@@ -1640,7 +1778,8 @@ mod tests {
 
         root_range
             .submit(RootRangeCommand {
-                record: record.clone(),
+                records: vec![record.clone()],
+                base_records: None,
             })
             .await
             .expect("leader submit");
@@ -1670,7 +1809,8 @@ mod tests {
 
         root_range
             .submit(RootRangeCommand {
-                record: record.clone(),
+                records: vec![record.clone()],
+                base_records: None,
             })
             .await
             .expect("submit root command");
@@ -1697,7 +1837,7 @@ mod tests {
             }],
         );
 
-        let result = root_range.submit(RootRangeCommand { record }).await;
+        let result = root_range.submit(RootRangeCommand::single(record)).await;
 
         assert!(matches!(
             result,
@@ -1734,7 +1874,8 @@ mod tests {
         let bootstrap_record = CommitRecord::root_bootstrap(vec![0]);
         harness
             .submit(RootRangeCommand {
-                record: bootstrap_record.clone(),
+                records: vec![bootstrap_record.clone()],
+                base_records: None,
             })
             .await
             .expect("client_write root bootstrap");
@@ -1750,7 +1891,8 @@ mod tests {
 
         let response = harness
             .submit(RootRangeCommand {
-                record: record.clone(),
+                records: vec![record.clone()],
+                base_records: None,
             })
             .await
             .expect("client_write root range command");
@@ -1804,7 +1946,8 @@ mod tests {
 
         root_range
             .submit(RootRangeCommand {
-                record: record.clone(),
+                records: vec![record.clone()],
+                base_records: None,
             })
             .await
             .expect("submit through raft-backed root range");
@@ -1867,10 +2010,12 @@ mod tests {
 
         let (left_result, right_result) = tokio::join!(
             left.submit(RootRangeCommand {
-                record: first.clone(),
+                records: vec![first.clone()],
+                base_records: None
             }),
             right.submit(RootRangeCommand {
-                record: second.clone(),
+                records: vec![second.clone()],
+                base_records: None
             })
         );
 
@@ -1935,7 +2080,8 @@ mod tests {
         );
         root_range
             .submit(RootRangeCommand {
-                record: first_record.clone(),
+                records: vec![first_record.clone()],
+                base_records: None,
             })
             .await
             .expect("submit first root range command");
@@ -1971,7 +2117,8 @@ mod tests {
         );
         restarted_root_range
             .submit(RootRangeCommand {
-                record: second_record.clone(),
+                records: vec![second_record.clone()],
+                base_records: None,
             })
             .await
             .expect("submit second root range command after restart");
@@ -1988,6 +2135,115 @@ mod tests {
             .shutdown()
             .await
             .expect("shutdown restarted raft instance");
+    }
+
+    #[tokio::test]
+    async fn raft_apply_rejects_bad_base_and_recovers_rejected_after_restart() {
+        // Design §3.4 S2/R1 + §4 Dispositions: a command with a wrong
+        // base_records is a committed no-op (Rejected, no WAL group),
+        // its disposition survives restart, and later valid groups apply.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let peer = RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_string(),
+        };
+        let (root_range, peer_server) =
+            RootRange::new_raft_backed(temp_dir.path(), 0, vec![peer.clone()])
+                .await
+                .expect("create raft-backed root range");
+        peer_server
+            .initialize_cluster()
+            .await
+            .expect("initialize single-node root range raft");
+        peer_server
+            .wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .expect("single-node root range leader");
+        bootstrap(&root_range).await;
+
+        let good = CommitRecord::new(
+            TransactionId(16),
+            LogicalTimestamp(20),
+            vec![Mutation::CreateTable {
+                table: "ledger".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        // A = bootstrap only (1 record) at preparation.
+        root_range
+            .submit(RootRangeCommand {
+                records: vec![good.clone()],
+                base_records: Some(1),
+            })
+            .await
+            .expect("submit good group at base 1");
+
+        let bad_base = CommitRecord::new(
+            TransactionId(17),
+            LogicalTimestamp(21),
+            vec![Mutation::CreateTable {
+                table: "shadow".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        let rejected = root_range
+            .submit(RootRangeCommand {
+                records: vec![bad_base],
+                base_records: Some(99),
+            })
+            .await
+            .expect_err("wrong base_records must not apply");
+        assert!(
+            rejected.to_string().contains("Rejected")
+                || rejected.to_string().contains("base_records"),
+            "unexpected rejection error: {rejected}"
+        );
+        assert_eq!(
+            root_range.replay().await.expect("replay after rejection"),
+            with_bootstrap(&root_range, vec![good.clone()])
+        );
+
+        peer_server.shutdown().await.expect("shutdown raft");
+
+        // Restart: R1 recomputes the rejection and matches the persisted
+        // map; startup succeeds and the WAL still holds only the good group.
+        let (restarted, restarted_peer) =
+            RootRange::new_raft_backed(temp_dir.path(), 0, vec![peer])
+                .await
+                .expect("restart raft-backed root range");
+        restarted_peer
+            .wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .expect("restarted leader");
+        assert_eq!(
+            restarted.replay().await.expect("replay after restart"),
+            with_bootstrap(&restarted, vec![good.clone()])
+        );
+
+        // A following valid group at the recovered base applies cleanly.
+        let second = CommitRecord::new(
+            TransactionId(17),
+            LogicalTimestamp(21),
+            vec![Mutation::CreateTable {
+                table: "shadow".to_string(),
+                columns: id_columns(),
+            }],
+        );
+        restarted
+            .submit(RootRangeCommand {
+                records: vec![second.clone()],
+                base_records: Some(2),
+            })
+            .await
+            .expect("submit valid group after restart");
+        assert_eq!(
+            restarted.replay().await.expect("final replay"),
+            with_bootstrap(&restarted, vec![good, second])
+        );
+        restarted_peer
+            .shutdown()
+            .await
+            .expect("shutdown restarted raft");
     }
 
     #[tokio::test]
@@ -2050,7 +2306,8 @@ mod tests {
         );
         writer
             .submit(RootRangeCommand {
-                record: record.clone(),
+                records: vec![record.clone()],
+                base_records: None,
             })
             .await
             .expect("submit through elected root range leader");

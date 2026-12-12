@@ -334,11 +334,14 @@ impl SharedDatabase {
     ) -> OpenDbResult<u64> {
         let batch = if renumber {
             let base = self.durable_tail_tx_id().await?;
-            records
-                .into_iter()
-                .enumerate()
-                .map(|(offset, record)| renumber_record(record, base + 1 + offset as u64))
-                .collect()
+            // Design §3.3: Proposal::commit allocates IDs from the pinned
+            // tail with checked arithmetic; overflow discards the batch.
+            let mut batch = Vec::with_capacity(records.len());
+            for (offset, record) in records.into_iter().enumerate() {
+                let tx_id = checked_tx_id(base, offset)?;
+                batch.push(renumber_record(record, tx_id));
+            }
+            batch
         } else {
             records
         };
@@ -351,14 +354,24 @@ impl SharedDatabase {
     /// split cannot take the id this command is about to stamp.
     async fn submit_renumbered(&self, mutations: Vec<Mutation>) -> OpenDbResult<u64> {
         let _sequencer = self.write_sequencer.lock().await;
-        let base = self.durable_tail_tx_id().await?;
-        let tx_id = base + 1;
+        let (tail_records, _) = self.root_range.replay_with_wal_len().await?;
+        let base_tx = tail_records
+            .last()
+            .map(|record| record.tx_id.0)
+            .unwrap_or_default();
+        let tx_id = checked_tx_id(base_tx, 0)?;
         let record = CommitRecord::new(
             opendb_common::TransactionId(tx_id),
             opendb_common::LogicalTimestamp(tx_id),
             mutations,
         );
-        self.root_range.submit(RootRangeCommand { record }).await?;
+        // New entries carry the applied-record base A (design §3.3).
+        self.root_range
+            .submit(RootRangeCommand {
+                records: vec![record],
+                base_records: Some(tail_records.len() as u64),
+            })
+            .await?;
         Ok(tx_id)
     }
 
@@ -990,6 +1003,25 @@ impl Database {
     }
 }
 
+/// Checked tx-id allocation from the pinned tail (design §3.3): the id
+/// for the `offset`-th record of a group is `tail + 1 + offset`, computed
+/// with checked arithmetic. Overflow is a fenced 22003, never a wrap.
+fn checked_tx_id(tail_tx_id: u64, offset: usize) -> OpenDbResult<u64> {
+    let offset = u64::try_from(offset).map_err(|_| {
+        OpenDbError::NumericValueOutOfRange(format!(
+            "tx_id allocation overflow at tail {tail_tx_id} + {offset}"
+        ))
+    })?;
+    tail_tx_id
+        .checked_add(1)
+        .and_then(|first| first.checked_add(offset))
+        .ok_or_else(|| {
+            OpenDbError::NumericValueOutOfRange(format!(
+                "tx_id allocation overflow at tail {tail_tx_id} + 1 + {offset}"
+            ))
+        })
+}
+
 /// Overrides a prepared record's tx id and timestamp with the pair assigned at
 /// COMMIT time. Everything else (range, actor, mutations) is kept as prepared.
 fn renumber_record(record: CommitRecord, tx_id: u64) -> CommitRecord {
@@ -1544,7 +1576,8 @@ mod tests {
             }],
         );
         let split_command = RootRangeCommand {
-            record: split_record,
+            records: vec![split_record],
+            base_records: None,
         };
         let local_root_range = RootRange::new(temp_dir.path());
         local_root_range
@@ -1795,6 +1828,26 @@ mod session_txn {
     };
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
+
+    #[test]
+    fn checked_tx_id_accepts_last_fitting_and_rejects_overflow() {
+        // Design §3.3/§4 ID overflow: the last fitting id is accepted and
+        // the next allocation is a fenced 22003, never a wrap.
+        use super::checked_tx_id;
+        assert_eq!(checked_tx_id(41, 0).expect("first id"), 42);
+        assert_eq!(
+            checked_tx_id(u64::MAX - 2, 1).expect("last fitting"),
+            u64::MAX
+        );
+        assert!(matches!(
+            checked_tx_id(u64::MAX - 1, 1),
+            Err(OpenDbError::NumericValueOutOfRange(_))
+        ));
+        assert!(matches!(
+            checked_tx_id(u64::MAX, 0),
+            Err(OpenDbError::NumericValueOutOfRange(_))
+        ));
+    }
 
     fn statement(sql: &str) -> Statement {
         parse(sql).expect("parse")
