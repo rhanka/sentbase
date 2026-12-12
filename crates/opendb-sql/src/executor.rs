@@ -9,11 +9,17 @@ use opendb_storage::commit_stream::{
 use opendb_storage::jsonb::Jsonb;
 use opendb_storage::row_projection::{
     ConflictArbiter, ReserveUpdateKeys, RowProjection, Table, WriteKey, compare_jsonb,
-    fk_reference_matches, has_unique_conflict, jsonb_key, values_equal,
+    fk_reference_matches, has_unique_conflict, jsonb_key, values_equal, write_json_key,
 };
 use std::borrow::Cow;
+use std::io::{self, Write};
 
-type AggregateGroup = (Vec<Value>, Vec<AggregateState>, Vec<AggregateState>);
+type AggregateGroup = (
+    Vec<Value>,
+    Vec<AggregateState>,
+    Vec<AggregateState>,
+    ExecutionMemory,
+);
 type SelectedRows = (QueryResult, RouteIntent, Option<Vec<Value>>);
 type RowsWithOrderKeys = (Vec<Vec<Value>>, Option<Vec<Value>>);
 
@@ -1608,16 +1614,16 @@ impl SqlEngine {
                 .iter()
                 .map(|g| row_lookup(row, g).clone())
                 .collect();
-            let key_str = group_key_string(&key_values);
+            let (key_str, key_memory) = group_key_string(&key_values, self.memory())?;
             if !groups.contains_key(&key_str) {
                 group_memory.grow(
-                    key_str.len().saturating_add(128).saturating_add(
+                    128usize.saturating_add(
                         (projection.items.len() + having_aggs.len())
                             .saturating_mul(std::mem::size_of::<AggregateState>()),
                     ),
                 )?;
             }
-            let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
+            let (_, states, having_states, _) = groups.entry(key_str).or_insert_with(|| {
                 (
                     key_values,
                     projection
@@ -1626,6 +1632,7 @@ impl SqlEngine {
                         .map(|_| AggregateState::new())
                         .collect(),
                     having_aggs.iter().map(|_| AggregateState::new()).collect(),
+                    key_memory,
                 )
             });
             for (slot, item) in states.iter_mut().zip(projection.items.iter()) {
@@ -1662,7 +1669,7 @@ impl SqlEngine {
                 output_rows.push(empty_aggregate_row(projection));
             }
         } else {
-            for (key_values, states, having_states) in groups.values() {
+            for (key_values, states, having_states, _) in groups.values() {
                 self.check_execution()?;
                 if having_matches(having, &having_aggs, group_by, key_values, having_states) {
                     output_rows.push(aggregate_output_row(
@@ -2033,16 +2040,16 @@ fn aggregate_joined_rows(
             .iter()
             .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
             .collect();
-        let key_str = group_key_string(&key_values);
+        let (key_str, key_memory) = group_key_string(&key_values, engine.memory())?;
         if !groups.contains_key(&key_str) {
             memory.grow(
-                key_str.len().saturating_add(128).saturating_add(
+                128usize.saturating_add(
                     (projection.items.len() + having_aggs.len())
                         .saturating_mul(std::mem::size_of::<AggregateState>()),
                 ),
             )?;
         }
-        let (_, states, having_states) = groups.entry(key_str).or_insert_with(|| {
+        let (_, states, having_states, _) = groups.entry(key_str).or_insert_with(|| {
             (
                 key_values,
                 projection
@@ -2051,6 +2058,7 @@ fn aggregate_joined_rows(
                     .map(|_| AggregateState::new())
                     .collect(),
                 having_aggs.iter().map(|_| AggregateState::new()).collect(),
+                key_memory,
             )
         });
         for (slot_idx, item) in projection.items.iter().enumerate() {
@@ -2084,7 +2092,7 @@ fn aggregate_joined_rows(
     if groups.is_empty() && group_by.is_empty() {
         output_rows.push(empty_aggregate_row(projection));
     } else {
-        for (key_values, states, having_states) in groups.values() {
+        for (key_values, states, having_states, _) in groups.values() {
             engine.check_execution()?;
             if !having_matches(having, &having_aggs, group_by, key_values, having_states) {
                 continue;
@@ -2222,55 +2230,58 @@ fn compare_where_op(lhs: &Value, op: crate::ast::WhereOp, rhs: &Value) -> bool {
 
 /// Sprint 15: build a deterministic ordering-safe string key for a tuple of
 /// GROUP BY values (since `Value` doesn't implement `Ord`).
-fn group_key_string(values: &[Value]) -> String {
-    let mut out = String::new();
+fn group_key_string(
+    values: &[Value],
+    mut memory: ExecutionMemory,
+) -> OpenDbResult<(String, ExecutionMemory)> {
+    let mut length = GroupKeyLength::default();
+    let encoding_error = |error| OpenDbError::Sql(format!("54000: encode group key: {error}"));
+    write_group_key(values, &mut length).map_err(encoding_error)?;
+    memory.grow(length.0)?;
+    let mut key = Vec::with_capacity(length.0);
+    write_group_key(values, &mut key).map_err(encoding_error)?;
+    Ok((String::from_utf8(key).expect("group key is UTF-8"), memory))
+}
+
+#[derive(Default)]
+struct GroupKeyLength(usize);
+
+impl Write for GroupKeyLength {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("group key length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_group_key(values: &[Value], out: &mut impl Write) -> io::Result<()> {
     for v in values {
         match v {
-            Value::Null => out.push_str("N|"),
-            Value::Bool(b) => {
-                out.push('B');
-                out.push(if *b { 'T' } else { 'F' });
-                out.push('|');
+            Value::Null => out.write_all(b"N|")?,
+            Value::Bool(value) => out.write_all(if *value { b"BT|" } else { b"BF|" })?,
+            Value::Int64(value) => write!(out, "I{value}|")?,
+            Value::Float64(value) => write!(out, "F{}|", value.to_bits())?,
+            Value::Text(value) => write!(out, "S{}:{value}|", value.len())?,
+            Value::Timestamp(value) => write!(out, "T{value}|")?,
+            Value::Json(value) => {
+                let mut length = GroupKeyLength::default();
+                write_json_key(value, &mut length)?;
+                write!(out, "J{}:", length.0)?;
+                write_json_key(value, out)?;
+                out.write_all(b"|")?;
             }
-            Value::Int64(n) => {
-                out.push('I');
-                out.push_str(&n.to_string());
-                out.push('|');
-            }
-            Value::Float64(f) => {
-                out.push('F');
-                out.push_str(&f.to_bits().to_string());
-                out.push('|');
-            }
-            Value::Text(s) => {
-                out.push('S');
-                out.push_str(&s.len().to_string());
-                out.push(':');
-                out.push_str(s);
-                out.push('|');
-            }
-            Value::Timestamp(n) => {
-                out.push('T');
-                out.push_str(&n.to_string());
-                out.push('|');
-            }
-            Value::Json(_) | Value::JsonKey { .. } => {
-                let serialized = match v {
-                    Value::Json(value) => jsonb_key(value).into(),
-                    Value::JsonKey { canonical, .. } => {
-                        std::borrow::Cow::Borrowed(canonical.as_str())
-                    }
-                    _ => unreachable!(),
-                };
-                out.push('J');
-                out.push_str(&serialized.len().to_string());
-                out.push(':');
-                out.push_str(&serialized);
-                out.push('|');
+            Value::JsonKey { canonical, .. } => {
+                write!(out, "J{}:{canonical}|", canonical.len())?;
             }
         }
     }
-    out
+    Ok(())
 }
 
 /// Sprint 15: default column name for an aggregated projection slot.
@@ -4001,6 +4012,115 @@ fn value_matches_type(value: &Value, data_type: &ColumnType) -> bool {
 mod tests {
     use super::*;
     use crate::parser::parse;
+
+    struct TestAllocator;
+
+    thread_local! {
+        static LARGEST_ALLOCATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[global_allocator]
+    static TEST_ALLOCATOR: TestAllocator = TestAllocator;
+
+    // The default `GlobalAlloc::realloc` also allocates through this wrapper.
+    unsafe impl std::alloc::GlobalAlloc for TestAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = LARGEST_ALLOCATION.try_with(|largest| {
+                if let Some(bytes) = largest.get() {
+                    largest.set(Some(bytes.max(layout.size())));
+                }
+            });
+            // SAFETY: Forward the allocator caller's layout unchanged.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: The pointer was allocated by System with this layout.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn round5_group_key_exhaustion_precedes_allocation() {
+        let mut engine = SqlEngine::default();
+        let payload_bytes = 32 * 1024;
+        for sql in [
+            "CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)".to_owned(),
+            format!(
+                "INSERT INTO items VALUES (1, '{}')",
+                "z".repeat(payload_bytes)
+            ),
+        ] {
+            engine.execute(parse(&sql).unwrap()).unwrap();
+        }
+        let statement = parse("SELECT count(*) FROM items GROUP BY payload").unwrap();
+        let budget =
+            ExecutionBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let mut held = budget.memory();
+        held.grow(64 * 1024 * 1024 - payload_bytes - 16 * 1024)
+            .unwrap();
+        let mut checkpoint = SqlEngine::checkpoint(&engine.projection, engine.next_tx, 0, budget);
+
+        LARGEST_ALLOCATION.with(|largest| largest.set(Some(0)));
+        let result = checkpoint.execute(statement);
+        let largest = LARGEST_ALLOCATION.with(|largest| largest.replace(None).unwrap());
+        assert!(matches!(result, Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")));
+        assert!(
+            largest <= payload_bytes,
+            "allocated {largest} bytes before returning 54000"
+        );
+    }
+
+    #[test]
+    fn round5_fk_delete_reserves_each_default_before_cloning() {
+        use opendb_storage::row_projection::{ProjectionAllocation, ProjectionReservation};
+
+        let mut engine = SqlEngine::default();
+        let default = "x".repeat(32 * 1024);
+        for sql in [
+            "CREATE TABLE parent (id TEXT PRIMARY KEY)".to_owned(),
+            format!("CREATE TABLE child (id INT PRIMARY KEY, parent_id TEXT DEFAULT '{default}')"),
+            "ALTER TABLE child ADD CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE SET DEFAULT".to_owned(),
+            format!("INSERT INTO parent VALUES ('old'), ('{default}')"),
+            "INSERT INTO child VALUES (1, 'old'), (2, 'old')".to_owned(),
+        ] {
+            engine.execute(parse(&sql).unwrap()).unwrap();
+        }
+        let record = CommitRecord::new(
+            TransactionId(10),
+            LogicalTimestamp(10),
+            vec![Mutation::DeleteRow {
+                table: "parent".to_owned(),
+                key: "old".to_owned(),
+            }],
+        );
+        let mut projection = engine.projection.clone();
+        let mut reserved_defaults = 0;
+        let mut reserve =
+            |allocation: ProjectionAllocation<'_>| -> OpenDbResult<ProjectionReservation> {
+                if let ProjectionAllocation::ForeignKeyDependent { values, .. } = allocation {
+                    for value in values {
+                        assert!(matches!(value, Value::Text(text) if text == &default));
+                        reserved_defaults += 1;
+                        if reserved_defaults == 2 {
+                            return Err(OpenDbError::Sql(
+                                "54000: test budget exhausted".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Box::new(()))
+            };
+        let result = projection.apply_with_reservations(&record, None, Some(&mut reserve));
+        assert!(
+            matches!(result, Err(OpenDbError::Sql(ref text)) if text.starts_with("54000:")),
+            "{result:?}"
+        );
+        assert_eq!(reserved_defaults, 2);
+        for table in ["parent", "child"] {
+            assert_eq!(projection.table(table), engine.projection.table(table));
+        }
+    }
 
     #[test]
     fn round4_grouped_extrema_reserve_before_cloning() {
