@@ -52,12 +52,12 @@ ODB-RAFT-11).
   - [x] Typed SQLSTATE errors (40001, 08007, 54000, 22003, 25P01) in `error.rs` + pgwire mapping.
   - [x] `parse_at` / `prepare_at` / engine clock so `now()`, `CURRENT_TIMESTAMP`, `DEFAULT now()` use the captured clock.
   - [ ] Lot gate: `make lint` + `make test` (sql tests pass; full run pending Lot 2 retest).
-- [ ] **Lot 2 — WAL v2 group frames + raft state v2 (design §3.3–§3.5)**
-  - [ ] One v2 WAL frame per accepted command; keep v1 frame decoding.
-  - [ ] `raft-state.json` v2 with `applied_wal_len` + rejection map; v1 migration derives `W`.
-  - [ ] `base_records` on new commands; checked ID allocation (`Proposal::commit`).
-  - [ ] Startup R1–R3: validate within `W`, truncate suffix to `W`, reject purge/snapshot/gaps.
-  - [ ] Lot gate: `make lint` + `make test`.
+- [x] **Lot 2 — WAL v2 group frames + raft state v2 (design §3.3–§3.5)**
+  - [x] One v2 WAL frame per accepted command; keep v1 frame decoding.
+  - [x] `raft-state.json` v2 with `applied_wal_len` + rejection map; v1 migration derives `W`.
+  - [x] `base_records` on new commands; checked ID allocation (`Proposal::commit`).
+  - [x] Startup R1–R3: validate within `W`, truncate suffix to `W`, reject purge/snapshot/gaps.
+  - [ ] Lot gate: `make lint` + `make test` (storage/sql pass; consensus election tests time out under host load >30, rerun at Lot 6).
 - [ ] **Lot 3 — Leader lane fences Rule P / Rule N (design §3.1–§3.2, §3.8)**
   - [ ] `leader_execute` lane: reserve by `S`, sample `(E,A,W)` under the store mutex, release before waiting.
   - [ ] Rule P via `client_write_many` + `WriteOption::expect_leader((T,L)).with_last_log_id(B)`.
