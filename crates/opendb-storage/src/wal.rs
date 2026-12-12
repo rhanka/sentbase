@@ -28,6 +28,9 @@ const WAL_FRAME_VERSION_V2: u16 = 2;
 const GROUP_COUNT_LEN: usize = 4;
 /// Design §3.4 R1: cap full v2 WAL frames at 16 MiB.
 pub const MAX_WAL_FRAME_LEN: usize = 16 * 1024 * 1024;
+// Retained v1 verification may build an exact-decimal JSON tree, so cap
+// its input independently of the retained record's encoded size.
+const MAX_LEGACY_WAL_PAYLOAD_LEN: u64 = 256 * 1024;
 const FRAME_HEADER_LEN: usize = 16;
 const FRAME_RESERVED: u16 = 0;
 
@@ -471,6 +474,9 @@ impl RetainedWalVerifier<'_> {
                 }
                 checksum.update(&count_bytes);
             } else {
+                if payload_len > MAX_LEGACY_WAL_PAYLOAD_LEN {
+                    return Err(invalid("legacy WAL payload exceeds 256 KiB"));
+                }
                 let encoded = bounded_json_len(first, usize::MAX)? as u64;
                 if payload_len > encoded.saturating_mul(6).saturating_add(64) {
                     return Err(invalid("legacy frame length exceeds retained record size"));
@@ -508,7 +514,7 @@ impl RetainedWalVerifier<'_> {
                 if checked.legacy_tags.is_some_and(|tags| tags.found) {
                     // Keep the historical exact-decimal decoder for the
                     // legacy encodings that require it. The frame size has
-                    // already been checked against the retained record.
+                    // passed the fixed scratch bound and the record-size check.
                     let len = usize::try_from(json_len)
                         .map_err(|_| invalid("legacy frame length overflow"))?;
                     file.seek(SeekFrom::Start(self.offset + FRAME_HEADER_LEN as u64))
@@ -1784,6 +1790,62 @@ mod tests {
         );
         // Ordinary workspace consumers still use serde_json's native range.
         assert!(serde_json::from_str::<serde_json::Number>("1e400").is_err());
+    }
+
+    #[test]
+    fn round4_retained_wal_bounds_legacy_payload_before_decode() {
+        use std::io::Seek;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let mut record = insert_record(1, 10, "1", "Ada");
+        let crate::commit_stream::Mutation::InsertRow { values, .. } = &mut record.mutations[0]
+        else {
+            unreachable!();
+        };
+        values[1].value = crate::jsonb::Jsonb::parse("9007199254740993.0")
+            .unwrap()
+            .into_value();
+        let encoded_value = serde_json::to_string(&values[1].value).unwrap();
+        let json = serde_json::to_string(&record).unwrap();
+        let mut legacy = json.replace(&encoded_value, r#"{"Json":9007199254740993.0}"#);
+        std::fs::write(&path, encode_raw_payload_frame(legacy.as_bytes())).unwrap();
+        wal.retained_verifier(None)
+            .unwrap()
+            .verify_group(std::slice::from_ref(&record))
+            .unwrap();
+
+        // The oversized historical frame has a matching retained record
+        // and a valid checksum, so the old proportional bound allowed it.
+        let padding = " ".repeat(256 * 1024);
+        let large = "x".repeat(256 * 1024);
+        legacy = legacy.replace(
+            "9007199254740993.0",
+            &format!("[9007199254740993.0,\"{large}\"]{padding}"),
+        );
+        let values = match &mut record.mutations[0] {
+            crate::commit_stream::Mutation::InsertRow { values, .. } => values,
+            _ => unreachable!(),
+        };
+        values[1].value = crate::jsonb::Jsonb::parse(&format!("[9007199254740993.0,\"{large}\"]"))
+            .unwrap()
+            .into_value();
+        let frame = encode_raw_payload_frame(legacy.as_bytes());
+        std::fs::write(&path, &frame).unwrap();
+        let mut verifier = wal.retained_verifier(None).unwrap();
+        let error = verifier.verify_group(&[record]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("legacy WAL payload exceeds 256 KiB"),
+            "{error}"
+        );
+        assert_eq!(
+            verifier.file.unwrap().stream_position().unwrap(),
+            FRAME_HEADER_LEN as u64
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), frame);
     }
 
     #[tokio::test]
