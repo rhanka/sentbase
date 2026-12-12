@@ -101,4 +101,5 @@ Every item below has a regression test; PostgreSQL behaviour is matched where th
 - [x] **P1 — Malformed CopyDone**: a `CopyDone` with a body is refused (`08P01`) instead of committing the import.
 - [x] **P2 — pgwire**: invalid-UTF-8 diagnostics count CR-only record terminators.
 - [x] **P2 — Parser**: delimiter and NULL-marker compatibility checks completed.
+- [x] **Round-2 gates**: `make lint`, `make check-no-python` and `make scope-check` pass; `make test-sql` (177 tests) and `make test-node` (95 tests) pass on the final head. Full-workspace `make test` is red only in 7 pre-existing `opendb-consensus` raft tests, identical on base `b38fc2e` under the same command (the branch touches no consensus file; the Makefile docker wrapper does not forward `RUST_TEST_THREADS`, so the run used 32 test threads). See `.h2a/FIX-CHATGPT-R2-REPORT.md`.
 - [ ] Re-review by ChatGPT after these commits.
