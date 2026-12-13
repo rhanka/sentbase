@@ -1,6 +1,7 @@
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
+use std::io::BufRead;
 
 const MAX_DEPTH: usize = 128;
 
@@ -33,7 +34,7 @@ impl From<&serde_json::Value> for Jsonb {
 impl Jsonb {
     pub fn parse(text: &str) -> OpenDbResult<Self> {
         let mut parser = Parser { rest: text };
-        let value = parser.value(0, true)?;
+        let value = parse_value(&mut parser, 0, true)?;
         if parser.rest.trim_matches(is_space).is_empty() {
             Ok(value)
         } else {
@@ -43,11 +44,38 @@ impl Jsonb {
 
     pub(crate) fn parse_wal(text: &str) -> OpenDbResult<Self> {
         let mut parser = Parser { rest: text };
-        let value = parser.value(0, false)?;
+        let value = parse_value(&mut parser, 0, false)?;
         if parser.rest.trim_matches(is_space).is_empty() {
             Ok(value)
         } else {
             Err(invalid_json())
+        }
+    }
+
+    pub(crate) fn parse_wal_reader(reader: impl BufRead) -> OpenDbResult<Self> {
+        let mut parser = StreamParser { reader };
+        let value = parse_value(&mut parser, 0, false)?;
+        if parser.peek()?.is_some() {
+            return Err(invalid_json());
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn into_native(self) -> serde_json::Result<serde_json::Value> {
+        use serde_json::Value;
+        match self {
+            Self::Scalar(value) => Ok(value),
+            Self::Number(number) => serde_json::from_str(&number),
+            Self::Array(values) => values
+                .into_iter()
+                .map(Self::into_native)
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            Self::Object(entries) => entries
+                .into_iter()
+                .map(|(name, value)| Ok((name, value.into_native()?)))
+                .collect::<Result<_, _>>()
+                .map(Value::Object),
         }
     }
 
@@ -137,14 +165,22 @@ struct Parser<'a> {
     rest: &'a str,
 }
 
-impl Parser<'_> {
-    fn eat(&mut self, token: char) -> bool {
+trait JsonInput {
+    const REJECT_DUPLICATES: bool = false;
+
+    fn eat(&mut self, token: char) -> OpenDbResult<bool>;
+    fn string(&mut self) -> OpenDbResult<String>;
+    fn scalar(&mut self, check_range: bool) -> OpenDbResult<Jsonb>;
+}
+
+impl JsonInput for Parser<'_> {
+    fn eat(&mut self, token: char) -> OpenDbResult<bool> {
         self.rest = self.rest.trim_start_matches(is_space);
         if let Some(rest) = self.rest.strip_prefix(token) {
             self.rest = rest;
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -163,50 +199,9 @@ impl Parser<'_> {
         Err(invalid_json())
     }
 
-    fn value(&mut self, depth: usize, check_range: bool) -> OpenDbResult<Jsonb> {
-        if depth >= MAX_DEPTH {
-            return Err(invalid_json());
-        }
-        if self.eat('{') {
-            let mut entries = BTreeMap::new();
-            if !self.eat('}') {
-                loop {
-                    let key = self.string()?;
-                    if !self.eat(':') {
-                        return Err(invalid_json());
-                    }
-                    entries.insert(key, self.value(depth + 1, check_range)?);
-                    if self.eat('}') {
-                        break;
-                    }
-                    if !self.eat(',') {
-                        return Err(invalid_json());
-                    }
-                }
-            }
-            return Ok(Jsonb::Object(entries));
-        }
-        if self.eat('[') {
-            let mut values = Vec::new();
-            if !self.eat(']') {
-                loop {
-                    values.push(self.value(depth + 1, check_range)?);
-                    if self.eat(']') {
-                        break;
-                    }
-                    if !self.eat(',') {
-                        return Err(invalid_json());
-                    }
-                }
-            }
-            return Ok(Jsonb::Array(values));
-        }
-
+    fn scalar(&mut self, check_range: bool) -> OpenDbResult<Jsonb> {
         if self.rest.starts_with('"') {
-            return self
-                .string()
-                .map(serde_json::Value::String)
-                .map(Jsonb::Scalar);
+            return json_string(self);
         }
         let end = self
             .rest
@@ -214,19 +209,147 @@ impl Parser<'_> {
             .unwrap_or(self.rest.len());
         let (token, rest) = self.rest.split_at(end);
         self.rest = rest;
-        if token.starts_with(|ch: char| ch == '-' || ch.is_ascii_digit()) {
-            // IgnoredAny checks JSON number syntax without converting to a float.
-            serde_json::from_str::<serde::de::IgnoredAny>(token).map_err(|_| invalid_json())?;
-            if check_range {
-                check_numeric_range(token)?;
+        parse_scalar(token, check_range)
+    }
+}
+
+struct StreamParser<R> {
+    reader: R,
+}
+
+impl<R: BufRead> StreamParser<R> {
+    fn peek(&mut self) -> OpenDbResult<Option<u8>> {
+        loop {
+            let bytes = self.reader.fill_buf().map_err(json_read_error)?;
+            let space = bytes
+                .iter()
+                .take_while(|&&byte| is_space(char::from(byte)))
+                .count();
+            let next = bytes.get(space).copied();
+            self.reader.consume(space);
+            if space == 0 || next.is_some() {
+                return Ok(next);
             }
-            Ok(Jsonb::Number(token.to_owned()))
-        } else {
-            serde_json::from_str::<serde_json::Value>(token)
-                .map(Jsonb::Scalar)
-                .map_err(|_| invalid_json())
         }
     }
+}
+
+impl<R: BufRead> JsonInput for StreamParser<R> {
+    const REJECT_DUPLICATES: bool = true;
+
+    fn eat(&mut self, token: char) -> OpenDbResult<bool> {
+        if self.peek()?.map(char::from) == Some(token) {
+            self.reader.consume(1);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn string(&mut self) -> OpenDbResult<String> {
+        use serde::Deserialize;
+        if self.peek()? != Some(b'"') {
+            return Err(invalid_json());
+        }
+        String::deserialize(&mut serde_json::Deserializer::from_reader(&mut self.reader))
+            .map_err(json_read_error)
+    }
+
+    fn scalar(&mut self, check_range: bool) -> OpenDbResult<Jsonb> {
+        if self.peek()? == Some(b'"') {
+            return json_string(self);
+        }
+        let mut token = Vec::new();
+        loop {
+            let bytes = self.reader.fill_buf().map_err(json_read_error)?;
+            let len = bytes
+                .iter()
+                .position(|&byte| is_space(char::from(byte)) || matches!(byte, b',' | b']' | b'}'));
+            let count = len.unwrap_or(bytes.len());
+            token.extend_from_slice(&bytes[..count]);
+            self.reader.consume(count);
+            if len.is_some() || count == 0 {
+                return parse_scalar(
+                    std::str::from_utf8(&token).map_err(json_read_error)?,
+                    check_range,
+                );
+            }
+        }
+    }
+}
+
+fn parse_value<I: JsonInput>(
+    input: &mut I,
+    depth: usize,
+    check_range: bool,
+) -> OpenDbResult<Jsonb> {
+    if depth >= MAX_DEPTH {
+        return Err(invalid_json());
+    }
+    if input.eat('{')? {
+        let mut entries = BTreeMap::new();
+        if !input.eat('}')? {
+            loop {
+                let key = input.string()?;
+                if !input.eat(':')? {
+                    return Err(invalid_json());
+                }
+                let previous = entries.insert(key, parse_value(input, depth + 1, check_range)?);
+                if I::REJECT_DUPLICATES && previous.is_some() {
+                    return Err(invalid_json());
+                }
+                if input.eat('}')? {
+                    break;
+                }
+                if !input.eat(',')? {
+                    return Err(invalid_json());
+                }
+            }
+        }
+        return Ok(Jsonb::Object(entries));
+    }
+    if input.eat('[')? {
+        let mut values = Vec::new();
+        if !input.eat(']')? {
+            loop {
+                values.push(parse_value(input, depth + 1, check_range)?);
+                if input.eat(']')? {
+                    break;
+                }
+                if !input.eat(',')? {
+                    return Err(invalid_json());
+                }
+            }
+        }
+        return Ok(Jsonb::Array(values));
+    }
+    input.scalar(check_range)
+}
+
+fn json_string(input: &mut impl JsonInput) -> OpenDbResult<Jsonb> {
+    input
+        .string()
+        .map(serde_json::Value::String)
+        .map(Jsonb::Scalar)
+}
+
+fn parse_scalar(token: &str, check_range: bool) -> OpenDbResult<Jsonb> {
+    if token.starts_with(|ch: char| ch == '-' || ch.is_ascii_digit()) {
+        // IgnoredAny checks JSON number syntax without converting to a float.
+        serde_json::from_str::<serde::de::IgnoredAny>(token).map_err(|_| invalid_json())?;
+        if check_range {
+            check_numeric_range(token)?;
+        }
+        Ok(Jsonb::Number(token.to_owned()))
+    } else {
+        serde_json::from_str::<serde_json::Value>(token)
+            .map(Jsonb::Scalar)
+            .map_err(|_| invalid_json())
+    }
+}
+
+fn json_read_error(error: impl std::fmt::Display) -> OpenDbError {
+    OpenDbError::Storage(format!("read JSON: {error}"))
 }
 
 fn is_space(ch: char) -> bool {
