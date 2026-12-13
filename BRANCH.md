@@ -16,6 +16,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - `BRANCH.md`
   - `docs/notes/pgwire-auth-tls-2026-12-13.md`
   - `.h2a/DESIGN-R2-REPORT.md` (local ignored report)
+  - `.h2a/DESIGN-R3-REPORT.md` (local ignored report)
   - `crates/opendb-node/src/main.rs`
   - `crates/opendb-node/src/config.rs`
   - `crates/opendb-node/src/pgwire.rs`
@@ -56,10 +57,6 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - `Cargo.lock` (BR01-EX1)
   - `admission/sbom/cargo.cdx.json` (BR01-EX1)
   - `Makefile` (BR01-EX1, BR01-EX2)
-  - `package.json` (BR01-EX3)
-  - `package-lock.json` (BR01-EX3)
-  - `admission/npm-licences.json` (BR01-EX3)
-  - `admission/sbom/npm.cdx.json` (BR01-EX3)
 - **Exception process**
   - Declare `BRxx-EXn` in the Feedback Loop with reason, impact and rollback before using a conditional path.
 
@@ -72,15 +69,15 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   the `pgwire-verifier` recipe and passing the existing `L03_PG_IMAGE` to the image gate.
   Impact is local Docker, offline verifier provisioning and libpq test coverage. Roll back the
   affected recipes together with their tools and call sites.
-- BR01-EX3 (declared) admits pinned `@mongodb-js/saslprep` as a generator-only dev dependency.
-  Keep the lock and npm SBOM atomic and add integrity-bound license entries if the lock omits them.
-  Impact is the Node toolchain only. Roll back the generator dependency and lock/overlay edges
-  together and regenerate the npm SBOM. Record all three MIT licenses in the PR.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Design and declared scope**
   - [x] Record the design and exceptions. Run the branch harness in `tmp/plat01`.
   - [ ] Obtain approval of the revised design before implementation.
+- [ ] **Lot 0a — Baseline reconciliation**
+  - [ ] Before the next implementation lot, integrate the current `origin/main` and verify it is
+    an ancestor of the branch. Preserve the committed work and completed status of Lots 2a and 2b.
+  - [ ] Lot gate — rerun the branch harness, `make scope-check` and the Lots 2a/2b `make test-node` gates.
 - [ ] **Lot 1 — Direct edges to locked crates (BR01-EX1)**
   - [ ] Pin the five locked versions and declared features in the node manifest. Populate the
     pre-lot cache with `make build` if needed. Add `make pgwire-lock` to refresh via offline,
@@ -125,9 +122,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `tests/parity/fixtures/pgwire/`, using compact ECDSA PEM fixtures valid for localhost and database.
   - [ ] Lot gate — `make test-node`.
 - [ ] **Lot 4b — PEM and certificate validation**
-  - [ ] Use the pinned PemObject iterators and explicit provider in `pgwire/tls.rs`. Test bad files,
-    absent/extra/encrypted keys and mismatched certificate/key against the disposable fixtures.
-    Copy the public test key into an owner-only temporary file before loading it.
+  - [ ] In `pgwire/tls.rs`, validate all raw PEM block boundaries and enforce each file's label
+    allowlist before decoding isolated blocks with pinned `PemObject::from_pem_slice`. Use the
+    explicit provider and copy the public test key into an owner-only temporary file before loading.
+  - [ ] Test a valid key with an appended certificate or a prepended unknown label, and a valid
+    chain with a non-certificate block. Keep the bad-file, absent/extra/encrypted-key and mismatch cases.
   - [ ] Lot gate — `make test-node`.
 - [ ] **Lot 5a — SSL upgrade and plaintext policy**
   - [ ] In `pgwire.rs` and `pgwire/startup.rs`, handle the raw SSL decision and transfer socket
@@ -146,7 +145,8 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [ ] Lot gate — `make test-node`.
 - [ ] **Lot 6a — Verifier format**
   - [ ] In `pgwire/verifiers.rs`, require a nonempty user list, valid keys and salts, unique users
-    and exact iteration equality. Test malformed records and a single mismatched iteration count.
+    and exact iteration equality within 4,096–100,000 inclusive. Test malformed records, both range
+    endpoints, 4,095 and 100,001, and a single mismatched iteration count.
   - [ ] Lot gate — `make test-node`.
 - [ ] **Lot 6b — Verifier configuration and bounded loading**
   - [ ] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
@@ -178,14 +178,16 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     deadline, then send ParameterStatus and ReadyForQuery. Inject attach failure and stall in
     `pgwire/startup/tests.rs` and assert one `08006`, closure and no session-ready frames.
   - [ ] Lot gate — `make test-node`.
-- [ ] **Lot 11a — Provisioning dependency (BR01-EX3)**
-  - [ ] Add the pinned MIT SASLprep dev dependency and its two MIT transitives. Preserve the lock
-    format, keep existing resolutions, and limit any license overlay and SBOM changes to the new graph.
-  - [ ] Lot gate — `make sbom`, then `make check-admission check-license`.
+- [ ] **Lot 11a — Supported provisioning inputs**
+  - [ ] In `tools/pgwire-verifier.ts`, define the shared nonempty printable-ASCII byte check and
+    validate the inclusive 4,096–100,000 count range. In `tests/parity/pgwire-verifier.test.ts`,
+    test space and punctuation preservation, invalid UTF-8, controls, DEL and Unicode normalization
+    cases. Accept both iteration endpoints and reject 4,095 and 100,001.
+  - [ ] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 11b — Reusable verifier derivation**
-  - [ ] In `tools/pgwire-verifier.ts`, generate records and whole files using Node crypto and
-    SASLprep. In `tests/parity/pgwire-verifier.test.ts`, cover the RFC vector, equal counts,
-    normalization, raw fallback and independent salts.
+  - [ ] In `tools/pgwire-verifier.ts`, generate records and whole files with Node crypto from the
+    validated password bytes. In `tests/parity/pgwire-verifier.test.ts`, cover the RFC vector,
+    matching iteration counts and independent salts.
   - [ ] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 11c — Operator entry point (BR01-EX2)**
   - [ ] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
@@ -193,7 +195,8 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [ ] Lot gate — `make pgwire-verifier` with disposable inputs, then `make check-ts vitest`.
 - [ ] **Lot 12a — SQL smoke client cutover**
   - [ ] In `tools/pgwire-smoke.ts`, route the existing SQL assertions through `pg` and parameterize
-    credentials. Preserve text results and assert SQLSTATE through the driver's error code.
+    credentials. Validate configured passwords before connecting and use the explicit missing-password
+    callback for the pre-cutover gate. Preserve text results and assert SQLSTATE via the driver.
   - [ ] Lot gate — `make check-ts vitest`, including typed SQL parity against the normal binary.
 - [ ] **Lot 12b — SQL smoke helper removal**
   - [ ] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
@@ -210,7 +213,8 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [ ] Lot gate — `make image-integration`.
 - [ ] **Lot 13b — Local DB client cutover**
   - [ ] In `tools/pgwire-exec.ts`, switch configured credential handling and output to `pg` while
-    preserving the existing output contract.
+    preserving the existing output contract. Validate configured passwords before connecting and
+    use the explicit missing-password callback for the pre-cutover gate.
   - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
 - [ ] **Lot 13c — Local DB client helper removal**
   - [ ] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
@@ -229,6 +233,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [ ] In `tests/parity/pgwire-auth.test.ts`, test plaintext and TLS, 28P01, 28000, TLS without a
     server certificate, CA and hostname checks, and a parameterized query. Keep server starts
     and owner-only key files isolated through `tests/parity/pgwire-fixtures.ts`.
+  - [ ] Authenticate and query with pinned `pg` defaults at 100,000 iterations. Assert that 100,001
+    fails generation and that a file with both counts set to 100,001 stops the node before bind.
+    At the default count, authenticate with a printable-ASCII password including leading/trailing
+    spaces and punctuation. Assert generation and both first-party clients reject the Unicode
+    normalization cases before deriving or connecting.
   - [ ] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 15b — TLS COPY regressions**
   - [ ] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
@@ -239,7 +248,8 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `tools/image-pgwire-libpq.sh` from `tools/image-integration.sh`. Run `psql` across three server
     configurations and all three client sslmodes. Assert `\conninfo` TLS status and expected rejection
     cause. Use fresh per-configuration data volumes, the existing isolated network, certificate
-    fixtures and disposable verifier. Record matrix success only after all nine cells pass.
+    fixtures and a disposable verifier for a literal password with boundary spaces and punctuation
+    at the default count. Record matrix success only after all nine cells pass.
   - [ ] Lot gate — `make image-integration`, covering all nine libpq cells and restart recovery.
 - [ ] **Lot 17 — Final validation**
   - [ ] Confirm credential/mount handoff for deployments and smoke/benchmark launchers.
