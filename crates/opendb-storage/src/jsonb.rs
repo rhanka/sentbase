@@ -1,7 +1,6 @@
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
-use std::io::BufRead;
 
 const MAX_DEPTH: usize = 128;
 
@@ -50,15 +49,6 @@ impl Jsonb {
         } else {
             Err(invalid_json())
         }
-    }
-
-    pub(crate) fn parse_wal_reader(reader: impl BufRead) -> OpenDbResult<Self> {
-        let mut parser = StreamParser { reader };
-        let value = parse_value(&mut parser, 0, false)?;
-        if parser.peek()?.is_some() {
-            return Err(invalid_json());
-        }
-        Ok(value)
     }
 
     pub(crate) fn into_native(self) -> serde_json::Result<serde_json::Value> {
@@ -166,8 +156,6 @@ struct Parser<'a> {
 }
 
 trait JsonInput {
-    const REJECT_DUPLICATES: bool = false;
-
     fn eat(&mut self, token: char) -> OpenDbResult<bool>;
     fn string(&mut self) -> OpenDbResult<String>;
     fn scalar(&mut self, check_range: bool) -> OpenDbResult<Jsonb>;
@@ -213,71 +201,6 @@ impl JsonInput for Parser<'_> {
     }
 }
 
-struct StreamParser<R> {
-    reader: R,
-}
-
-impl<R: BufRead> StreamParser<R> {
-    fn peek(&mut self) -> OpenDbResult<Option<u8>> {
-        loop {
-            let bytes = self.reader.fill_buf().map_err(json_read_error)?;
-            let space = bytes
-                .iter()
-                .take_while(|&&byte| is_space(char::from(byte)))
-                .count();
-            let next = bytes.get(space).copied();
-            self.reader.consume(space);
-            if space == 0 || next.is_some() {
-                return Ok(next);
-            }
-        }
-    }
-}
-
-impl<R: BufRead> JsonInput for StreamParser<R> {
-    const REJECT_DUPLICATES: bool = true;
-
-    fn eat(&mut self, token: char) -> OpenDbResult<bool> {
-        if self.peek()?.map(char::from) == Some(token) {
-            self.reader.consume(1);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn string(&mut self) -> OpenDbResult<String> {
-        use serde::Deserialize;
-        if self.peek()? != Some(b'"') {
-            return Err(invalid_json());
-        }
-        String::deserialize(&mut serde_json::Deserializer::from_reader(&mut self.reader))
-            .map_err(json_read_error)
-    }
-
-    fn scalar(&mut self, check_range: bool) -> OpenDbResult<Jsonb> {
-        if self.peek()? == Some(b'"') {
-            return json_string(self);
-        }
-        let mut token = Vec::new();
-        loop {
-            let bytes = self.reader.fill_buf().map_err(json_read_error)?;
-            let len = bytes
-                .iter()
-                .position(|&byte| is_space(char::from(byte)) || matches!(byte, b',' | b']' | b'}'));
-            let count = len.unwrap_or(bytes.len());
-            token.extend_from_slice(&bytes[..count]);
-            self.reader.consume(count);
-            if len.is_some() || count == 0 {
-                return parse_scalar(
-                    std::str::from_utf8(&token).map_err(json_read_error)?,
-                    check_range,
-                );
-            }
-        }
-    }
-}
-
 fn parse_value<I: JsonInput>(
     input: &mut I,
     depth: usize,
@@ -294,10 +217,7 @@ fn parse_value<I: JsonInput>(
                 if !input.eat(':')? {
                     return Err(invalid_json());
                 }
-                let previous = entries.insert(key, parse_value(input, depth + 1, check_range)?);
-                if I::REJECT_DUPLICATES && previous.is_some() {
-                    return Err(invalid_json());
-                }
+                entries.insert(key, parse_value(input, depth + 1, check_range)?);
                 if input.eat('}')? {
                     break;
                 }
@@ -346,10 +266,6 @@ fn parse_scalar(token: &str, check_range: bool) -> OpenDbResult<Jsonb> {
             .map(Jsonb::Scalar)
             .map_err(|_| invalid_json())
     }
-}
-
-fn json_read_error(error: impl std::fmt::Display) -> OpenDbError {
-    OpenDbError::Storage(format!("read JSON: {error}"))
 }
 
 fn is_space(ch: char) -> bool {
