@@ -13,12 +13,19 @@ configured window.
 
 An error writing or synchronizing a batch fences the WAL. Pending and later
 append requests fail, replay can see only the last durable prefix, and
-`/ready` returns 503 with `walHealthy: false` reported by `/status`. The
-writer attempts to truncate and synchronize the failed tail. If cleanup
-fails, it attempts to persist a `.recovery-required` fence beside the WAL
-with the last durable byte offset. Reopening a fenced WAL requires
-offline recovery. If the filesystem also cannot persist the fence, use
-the logged failure to identify a WAL that needs inspection before restart.
+`/ready` returns 503 with `walHealthy: false` reported by `/status`. Every
+append reads the `.recovery-required` fence before it modifies the WAL, so a
+fenced WAL never grows, whether the fence came from this process or a
+previous one. The writer then truncates and synchronizes the failed tail.
+When that cleanup fails, it persists the fence with the last durable byte
+offset, and reopening the WAL requires offline recovery. When the fence
+write fails as well, a restart could replay complete frames for records the
+caller was told had failed, so the writer stops the process instead of
+returning that error: the caller observes a dropped connection, which a
+restart cannot contradict. A recovery-intent record written before every
+append would avoid that stop, but it adds one durable write to every commit,
+the cost this branch reduces, and it still needs the same last resort when
+the intent write itself fails.
 
 ## When the delay can help
 
