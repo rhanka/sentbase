@@ -72,28 +72,75 @@ impl<'de> serde::Deserialize<'de> for RootRangeCommand {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Current {
-                records: Vec<CommitRecord>,
-                #[serde(default)]
-                base_records: Option<u64>,
-            },
-            Legacy {
-                record: CommitRecord,
-            },
+        // Decode the map directly (no untagged buffering): the current
+        // shape is `records` with an optional `base_records`, the legacy
+        // shape is a single `record`. Both shapes together, duplicate
+        // fields and unknown fields are rejected.
+        struct CommandVisitor;
+        impl<'de> serde::de::Visitor<'de> for CommandVisitor {
+            type Value = RootRangeCommand;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a root range command")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<RootRangeCommand, A::Error> {
+                use serde::de::Error as _;
+                let mut records: Option<Vec<CommitRecord>> = None;
+                let mut record: Option<CommitRecord> = None;
+                let mut base_records: Option<Option<u64>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "records" => {
+                            if records.is_some() {
+                                return Err(A::Error::duplicate_field("records"));
+                            }
+                            records = Some(map.next_value()?);
+                        }
+                        "record" => {
+                            if record.is_some() {
+                                return Err(A::Error::duplicate_field("record"));
+                            }
+                            record = Some(map.next_value()?);
+                        }
+                        "base_records" => {
+                            if base_records.is_some() {
+                                return Err(A::Error::duplicate_field("base_records"));
+                            }
+                            base_records = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(A::Error::unknown_field(
+                                other,
+                                &["records", "record", "base_records"],
+                            ));
+                        }
+                    }
+                }
+                match (records, record) {
+                    (Some(records), None) => Ok(RootRangeCommand {
+                        records,
+                        base_records: base_records.flatten(),
+                    }),
+                    (None, Some(record)) => {
+                        if base_records.is_some() {
+                            return Err(A::Error::custom(
+                                "legacy root range command must not carry base_records",
+                            ));
+                        }
+                        Ok(RootRangeCommand::single(record))
+                    }
+                    (Some(_), Some(_)) => Err(A::Error::custom(
+                        "root range command has both record and records",
+                    )),
+                    (None, None) => Err(A::Error::missing_field("records")),
+                }
+            }
         }
-        Ok(match Repr::deserialize(deserializer)? {
-            Repr::Current {
-                records,
-                base_records,
-            } => Self {
-                records,
-                base_records,
-            },
-            Repr::Legacy { record } => Self::single(record),
-        })
+        deserializer.deserialize_map(CommandVisitor)
     }
 }
 
