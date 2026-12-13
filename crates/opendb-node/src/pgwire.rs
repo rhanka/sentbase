@@ -407,7 +407,7 @@ async fn handle_connection(
         let startup = read_untagged_frame(&mut stream).await?;
         let code = read_i32(&startup)?;
         if code == SSL_REQUEST_CODE {
-            stream.write_all(b"N").await?;
+            write_and_flush(&mut stream, b"N").await?;
             continue;
         }
         if code != PROTOCOL_VERSION_3 {
@@ -469,7 +469,7 @@ async fn handle_connection(
                             None,
                         )?;
                         push_ready_for_query(&mut buffer, session.txn)?;
-                        stream.write_all(&buffer).await?;
+                        write_and_flush(&mut stream, &buffer).await?;
                     }
                 }
                 continue;
@@ -540,7 +540,7 @@ async fn handle_connection(
                         )?,
                     },
                 }
-                stream.write_all(&buffer).await?;
+                write_and_flush(&mut stream, &buffer).await?;
                 session.failed = true;
                 session.note_error();
             }
@@ -567,7 +567,7 @@ async fn end_connection(
             None,
             None,
         )?;
-        let _ = stream.write_all(&buffer).await;
+        let _ = write_and_flush(stream, &buffer).await;
     }
     Err(error)
 }
@@ -598,7 +598,7 @@ async fn handle_sync(
     }
     session.failed = false;
     push_ready_for_query(&mut buffer, session.txn)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(())
 }
 
@@ -899,7 +899,7 @@ async fn handle_bind(
         Err(error) => {
             let mut buffer = Vec::new();
             push_open_db_error_response(&mut buffer, &error)?;
-            stream.write_all(&buffer).await?;
+            write_and_flush(stream, &buffer).await?;
             return Ok(Flow::Failed);
         }
     };
@@ -1728,7 +1728,7 @@ async fn handle_describe(
             ));
         }
     }
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(Flow::Ok)
 }
 
@@ -1761,7 +1761,7 @@ async fn handle_execute(
                     .to_owned(),
             ),
         )?;
-        stream.write_all(&buffer).await?;
+        write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
     }
     if matches!(
@@ -1776,7 +1776,7 @@ async fn handle_execute(
     {
         // The failed portal is dropped, as PostgreSQL does.
         push_open_db_error_response(&mut buffer, &error)?;
-        stream.write_all(&buffer).await?;
+        write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
     }
 
@@ -1825,11 +1825,11 @@ async fn handle_execute(
         };
         let mut failure = Vec::new();
         push_error_response_with_sqlstate(&mut failure, code, &message, None, None)?;
-        stream.write_all(&failure).await?;
+        write_and_flush(stream, &failure).await?;
         return Ok(Flow::Failed);
     }
     push_notices(&mut buffer, std::mem::take(&mut session.notices))?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     if session.txn != TxnState::Idle {
         session.portals.insert(portal_name, portal);
     }
@@ -1858,7 +1858,7 @@ async fn execute_copy_portal(
         Ok(statement) => statement,
         Err(error) => {
             push_open_db_error_response(&mut buffer, &error)?;
-            stream.write_all(&buffer).await?;
+            write_and_flush(stream, &buffer).await?;
             return Ok(Flow::Failed);
         }
     };
@@ -1867,7 +1867,7 @@ async fn execute_copy_portal(
     // entry point both protocols share.
     if let Err(error) = ensure_transaction(database, session).await {
         push_open_db_error_response(&mut buffer, &error)?;
-        stream.write_all(&buffer).await?;
+        write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
     }
     match collect_copy_data(stream, database, session, statement, copy_limits).await? {
@@ -1886,12 +1886,12 @@ async fn execute_copy_portal(
                 }
                 Err(error) => {
                     push_open_db_error_response(&mut buffer, &error)?;
-                    stream.write_all(&buffer).await?;
+                    write_and_flush(stream, &buffer).await?;
                     return Ok(Flow::Failed);
                 }
             }
             push_notices(&mut buffer, std::mem::take(&mut session.notices))?;
-            stream.write_all(&buffer).await?;
+            write_and_flush(stream, &buffer).await?;
             if session.txn != TxnState::Idle {
                 session.portals.insert(portal_name.to_owned(), portal);
             }
@@ -2540,7 +2540,7 @@ async fn fail_copy(
     let mut buffer = Vec::new();
     push_notices(&mut buffer, notices)?;
     push_open_db_error_response(&mut buffer, error)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(CopyIn::Failed)
 }
 
@@ -2757,6 +2757,17 @@ fn cstring_payload(payload: &[u8]) -> anyhow::Result<&str> {
     std::str::from_utf8(sql).context("simple query payload is not utf8")
 }
 
+/// Writes one response batch and flushes it, so the client sees the batch
+/// before it sends the next frame: every server write goes through here, and a
+/// flush before the next blocking read or the terminal close is what keeps a
+/// client from waiting on buffered bytes (a plain socket flushes nothing, a TLS
+/// one emits its pending records).
+async fn write_and_flush(stream: &mut dyn ConnectionStream, buffer: &[u8]) -> anyhow::Result<()> {
+    stream.write_all(buffer).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 async fn write_startup_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_authentication_ok(stream).await?;
     write_parameter_status(stream, "server_version", "16.0").await?;
@@ -2788,7 +2799,7 @@ async fn write_ready_for_query(
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_ready_for_query(&mut buffer, txn)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(())
 }
 
@@ -3077,7 +3088,7 @@ async fn write_sqlstate_error(
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_error_response_with_sqlstate(&mut buffer, sqlstate, message, None, None)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(())
 }
 
@@ -3284,7 +3295,7 @@ async fn write_message(
 ) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_message(&mut buffer, tag, payload)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(())
 }
 
@@ -3330,7 +3341,7 @@ async fn write_query_result(
         Err(error) => push_open_db_error_response(&mut buffer, &error)?,
     }
     push_ready_for_query(&mut buffer, txn)?;
-    stream.write_all(&buffer).await?;
+    write_and_flush(stream, &buffer).await?;
     Ok(())
 }
 
