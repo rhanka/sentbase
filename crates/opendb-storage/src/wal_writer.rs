@@ -66,7 +66,18 @@ pub struct WalWriter {
 
 struct WalAppendRequest {
     records: Vec<CommitRecord>,
+    encoding: FrameEncoding,
     reply: oneshot::Sender<OpenDbResult<u64>>,
+}
+
+/// Frame encoding of one append request (design §3.4 S3): accepted commands
+/// use one v2 group frame per batch, legacy suffix replay keeps the v1
+/// single-record frames the command was committed with. One append covers one
+/// encoding, so a round starts a new append whenever the encoding changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameEncoding {
+    Group,
+    Legacy,
 }
 
 impl WalWriter {
@@ -97,6 +108,25 @@ impl WalWriter {
     /// Append a pre-batched set of records. All records in the slice
     /// will be packed into the same coalescing round and fsync.
     pub async fn append_many_with_len(&self, records: Vec<CommitRecord>) -> OpenDbResult<u64> {
+        self.append_with_encoding(records, FrameEncoding::Group)
+            .await
+    }
+
+    /// Append records with the historical v1 single-record frames
+    /// (design §3.4 S3 legacy replay).
+    pub async fn append_legacy_many_with_len(
+        &self,
+        records: Vec<CommitRecord>,
+    ) -> OpenDbResult<u64> {
+        self.append_with_encoding(records, FrameEncoding::Legacy)
+            .await
+    }
+
+    async fn append_with_encoding(
+        &self,
+        records: Vec<CommitRecord>,
+        encoding: FrameEncoding,
+    ) -> OpenDbResult<u64> {
         if let Some(error) = self.wal.failure() {
             return Err(error.clone());
         }
@@ -104,6 +134,7 @@ impl WalWriter {
         self.sender
             .send(WalAppendRequest {
                 records,
+                encoding,
                 reply: reply_tx,
             })
             .await
@@ -136,6 +167,17 @@ async fn wait_for_commit_delay(delay: Duration) {
     }
 }
 
+/// One append of a coalesced round: the requests that share an encoding,
+/// their records, the reply channels the appended byte length answers, and
+/// how many further requests coalesced into this append (the diagnostics
+/// counter main's group commit maintains).
+struct PendingAppend {
+    encoding: FrameEncoding,
+    records: Vec<CommitRecord>,
+    replies: Vec<oneshot::Sender<OpenDbResult<u64>>>,
+    coalesced: usize,
+}
+
 async fn writer_loop(
     wal: Wal,
     mut rx: mpsc::Receiver<WalAppendRequest>,
@@ -153,23 +195,90 @@ async fn writer_loop(
             }
         }
 
-        let mut combined = Vec::new();
-        let mut replies = Vec::with_capacity(batch.len());
-        let mut work_count: usize = 0;
-        for request in batch {
-            work_count += usize::from(!request.records.is_empty());
-            combined.extend(request.records);
-            replies.push(request.reply);
+        // Split out the no-op probes (empty record vectors) before we do
+        // any I/O — they get answered with the current durable length and
+        // do not trigger an fsync. Consecutive requests that share an
+        // encoding coalesce; a change of encoding starts a new append
+        // because one append carries one frame format.
+        let mut appends: Vec<PendingAppend> = Vec::new();
+        let mut probes: Vec<oneshot::Sender<OpenDbResult<u64>>> = Vec::new();
+        for req in batch {
+            if req.records.is_empty() {
+                probes.push(req.reply);
+                continue;
+            }
+            match appends.last_mut() {
+                Some(pending) if pending.encoding == req.encoding => {
+                    pending.records.extend(req.records);
+                    pending.replies.push(req.reply);
+                    pending.coalesced += 1;
+                }
+                _ => appends.push(PendingAppend {
+                    encoding: req.encoding,
+                    records: req.records,
+                    replies: vec![req.reply],
+                    coalesced: 0,
+                }),
+            }
         }
 
-        let result = if combined.is_empty() {
+        // Append each group in arrival order and answer its requests. A
+        // failed append fails its own group and every later group in the
+        // round (their records stay out of the WAL), as main's group commit
+        // answers a fenced round.
+        let mut last_len: Option<u64> = None;
+        let mut failure: Option<OpenDbError> = None;
+        let mut appends = appends.into_iter();
+        while let Some(PendingAppend {
+            encoding,
+            records,
+            replies,
+            coalesced,
+        }) = appends.next()
+        {
+            let result = match encoding {
+                FrameEncoding::Group => wal.append_group_with_len(&records, coalesced).await,
+                FrameEncoding::Legacy => {
+                    wal.append_legacy_group_with_len(&records, coalesced)
+                        .await
+                }
+            };
+            match result {
+                Ok(new_len) => {
+                    last_len = Some(new_len);
+                    for reply in replies {
+                        let _ = reply.send(Ok(new_len));
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error.clone());
+                    for reply in replies {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                    for rest in appends.by_ref() {
+                        for reply in rest.replies {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Probes from this round get answered with the post-fsync length
+        // (consistent with what they would have seen if they raced just
+        // after). When nothing was written they get the durable length we
+        // can see, or the WAL failure when the WAL is fenced.
+        let probe_result = if let Some(error) = &failure {
+            Err(error.clone())
+        } else if let Some(new_len) = last_len {
+            Ok(new_len)
+        } else {
             let len = wal.byte_len().await;
             wal.failure().map_or(len, |error| Err(error.clone()))
-        } else {
-            wal.append_group_with_len(&combined, work_count - 1).await
         };
-        for reply in replies {
-            let _ = reply.send(result.clone());
+        for reply in probes {
+            let _ = reply.send(probe_result.clone());
         }
         if let Some(error) = wal.failure() {
             rx.close();
