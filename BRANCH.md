@@ -70,3 +70,9 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - [x] Replace the test that created the fence by hand with the injected cleanup failure, and add the injected fence failure to cover the escalation.
 - [x] Make the bounded-round writer test deterministic; its producer and yield handshake failed intermittently.
 - [x] Verify every round-one finding stays closed and keep the SQL batching layer out of scope under ODB-TXN-05 and ODB-RAFT-10.
+
+## Review round 3 (ChatGPT)
+
+- [x] Write the fatal diagnostic through `io::Write` with its result discarded behind a panic guard, so an unusable stderr can no longer make the escalation unwind. The recovery-fence diagnostic in the same failure path gets the same treatment.
+- [x] Make termination unconditional: `stop_unfenceable_wal` returns `!` and ends in `process::abort()`, so no caller receives a persistence error for a tail a restart could replay.
+- [x] Cover the escalation with a rejecting sink, a panicking sink, and a child process that checks the production abort.
