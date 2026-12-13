@@ -1,3 +1,5 @@
+mod startup;
+
 use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
@@ -385,10 +387,30 @@ pub async fn serve_on_with_copy_limits(
         let (stream, peer) = listener.accept().await.context("accept pgwire client")?;
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, shared, copy_limits).await {
-                tracing::debug!(%peer, %error, "pgwire connection closed");
+            match handle_connection(stream, shared, copy_limits).await {
+                Ok(()) => {}
+                Err(ConnectionError::PreAuth(reason)) => startup::log_rejection(peer, reason),
+                Err(ConnectionError::Session(error)) => {
+                    tracing::debug!(%peer, %error, "pgwire connection closed")
+                }
             }
         });
+    }
+}
+
+/// How one connection ended. A pre-auth failure is already reduced to a fixed
+/// reason, so neither its chain nor the startup bytes behind it can reach a
+/// listener event; a session failure keeps its chain for the debug line.
+enum ConnectionError {
+    PreAuth(startup::RejectReason),
+    Session(anyhow::Error),
+}
+
+/// Session work reports through `?`, so its default is a session failure; the
+/// pre-auth boundary is mapped explicitly where it is crossed.
+impl From<anyhow::Error> for ConnectionError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Session(error)
     }
 }
 
@@ -396,31 +418,22 @@ async fn handle_connection(
     stream: TcpStream,
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
-) -> anyhow::Result<()> {
-    stream
-        .set_nodelay(true)
-        .context("disable Nagle on pgwire client socket")?;
-    // The socket is adapted once here: everything below, and the TLS upgrade
-    // that replaces it, works on the connection stream alone.
-    let mut stream: Box<dyn ConnectionStream> = Box::new(stream);
-    loop {
-        let startup = read_untagged_frame(&mut stream).await?;
-        let code = read_i32(&startup)?;
-        if code == SSL_REQUEST_CODE {
-            write_and_flush(&mut stream, b"N").await?;
-            continue;
-        }
-        if code != PROTOCOL_VERSION_3 {
-            bail!("unsupported startup protocol version {code}");
-        }
-        break;
-    }
-
-    write_startup_ok(&mut stream).await?;
+) -> Result<(), ConnectionError> {
+    // The pre-auth phase owns the startup probes, the Nagle setting and the
+    // AuthenticationOk flush: it returns the stream every later phase writes to.
+    let mut stream = startup::negotiate(stream)
+        .await
+        .map_err(ConnectionError::PreAuth)?;
 
     // One session per connection: the transaction buffer lives and dies with
-    // this connection loop.
-    let mut database = Session::open((*shared).clone()).await?;
+    // this connection loop. AuthenticationOk already left the socket, so a
+    // failure here is a session error, not a rejected login.
+    let mut database = Session::open((*shared).clone())
+        .await
+        .map_err(|error| ConnectionError::Session(error.into()))?;
+    write_startup_ready(&mut stream)
+        .await
+        .map_err(ConnectionError::Session)?;
     let mut session = ExtendedSession::default();
 
     loop {
@@ -431,7 +444,9 @@ async fn handle_connection(
                 // Neither a frame boundary the server cannot trust nor a dead
                 // socket can be recovered from: FATAL when framing is lost,
                 // then close, as PostgreSQL.
-                return end_connection(&mut stream, error).await;
+                return end_connection(&mut stream, error)
+                    .await
+                    .map_err(ConnectionError::from);
             }
         };
 
@@ -455,7 +470,11 @@ async fn handle_connection(
                     {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
-                        Err(error) => return end_connection(&mut stream, error).await,
+                        Err(error) => {
+                            return end_connection(&mut stream, error)
+                                .await
+                                .map_err(ConnectionError::from);
+                        }
                     },
                     Err(error) => {
                         // A malformed Query is an error, not a dropped connection.
@@ -518,7 +537,9 @@ async fn handle_connection(
                 if error.downcast_ref::<std::io::Error>().is_some()
                     || error.downcast_ref::<FramingError>().is_some()
                 {
-                    return end_connection(&mut stream, error).await;
+                    return end_connection(&mut stream, error)
+                        .await
+                        .map_err(ConnectionError::from);
                 }
                 let mut buffer = Vec::new();
                 match error.downcast_ref::<ProtocolError>() {
@@ -2768,8 +2789,9 @@ async fn write_and_flush(stream: &mut dyn ConnectionStream, buffer: &[u8]) -> an
     Ok(())
 }
 
-async fn write_startup_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
-    write_authentication_ok(stream).await?;
+/// Writes the session-ready batch that follows the AuthenticationOk flush: the
+/// parameters the client needs before its first statement, then ReadyForQuery.
+async fn write_startup_ready(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_parameter_status(stream, "server_version", "16.0").await?;
     write_parameter_status(stream, "client_encoding", "UTF8").await?;
     write_parameter_status(stream, "DateStyle", "ISO").await?;
