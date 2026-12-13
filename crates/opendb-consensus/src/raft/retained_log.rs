@@ -1,6 +1,9 @@
 use super::{
-    MAX_RAFT_RPC_FRAME_LEN, PersistedRootRangeRaftStoreState, RootRangeEntry, RootRangeLogId,
+    MAX_RAFT_RPC_FRAME_LEN, PersistedRootRangeRaftStoreState, RootRangeCommand, RootRangeEntry,
+    RootRangeLogId,
 };
+use opendb_storage::wal::decode_legacy_commit_record;
+use openraft::EntryPayload;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -58,7 +61,7 @@ impl RetainedLog {
                             return Err(invalid("retained state value exceeds decoding bound"));
                         }
                     }
-                    let entry: RootRangeEntry = decode(&file, offset, len)?;
+                    let entry = decode_entry(&file, offset, len)?;
                     if entries
                         .insert(
                             index,
@@ -149,7 +152,7 @@ impl RetainedLog {
     fn decode(&self, entry: &RetainedEntry) -> io::Result<RootRangeEntry> {
         match entry {
             RetainedEntry::OnDisk { offset, len, .. } => {
-                decode(self.file.as_ref().expect("indexed log file"), *offset, *len)
+                decode_entry(self.file.as_ref().expect("indexed log file"), *offset, *len)
             }
             RetainedEntry::Pending(entry) => Ok((**entry).clone()),
         }
@@ -416,6 +419,30 @@ fn skip_value(reader: &mut impl BufRead, max: u64) -> io::Result<u64> {
         }
         reader.consume(consumed);
     }
+}
+
+fn decode_entry(file: &File, offset: u64, len: u64) -> io::Result<RootRangeEntry> {
+    let mut records = match legacy_records(file, offset, len) {
+        Ok(records) if !records.array => records,
+        _ => return decode(file, offset, len),
+    };
+
+    // The historical single-record encoder could write JSONB numbers that
+    // the current generic JSON reader rounds or rejects. Decode the bounded
+    // record with the same exact-decimal rules as its WAL frame.
+    #[derive(Deserialize)]
+    struct Header {
+        log_id: RootRangeLogId,
+        #[serde(rename = "payload")]
+        _payload: serde::de::IgnoredAny,
+    }
+    let header: Header = decode(file, offset, len)?;
+    let (_, record) = records.next_record()?;
+    let record = decode_legacy_commit_record(record).map_err(invalid)?;
+    Ok(RootRangeEntry {
+        log_id: header.log_id,
+        payload: EntryPayload::Normal(RootRangeCommand::single(record)),
+    })
 }
 
 fn decode<T: serde::de::DeserializeOwned>(file: &File, offset: u64, len: u64) -> io::Result<T> {
