@@ -73,11 +73,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Design and declared scope**
   - [x] Record the design and exceptions. Run the branch harness in `tmp/plat01`.
-  - [ ] Obtain approval of the revised design before implementation.
-- [ ] **Lot 0a — Baseline reconciliation**
-  - [ ] Before the next implementation lot, integrate the current `origin/main` and verify it is
+  - [x] Obtain approval of the revised design before implementation.
+- [x] **Lot 0a — Baseline reconciliation**
+  - [x] Before the next implementation lot, integrate the current `origin/main` and verify it is
     an ancestor of the branch. Preserve the committed work and completed status of Lots 2a and 2b.
-  - [ ] Lot gate — rerun the branch harness, `make scope-check` and the Lots 2a/2b `make test-node` gates.
+  - [x] Lot gate — rerun the branch harness, `make scope-check` and the Lots 2a/2b `make test-node` gates.
 - [ ] **Lot 1 — Direct edges to locked crates (BR01-EX1)**
   - [ ] Pin the five locked versions and declared features in the node manifest. Populate the
     pre-lot cache with `make build` if needed. Add `make pgwire-lock` to refresh via offline,
