@@ -6874,12 +6874,14 @@ mod tests {
         assert_eq!(response.status, b'E');
         run(&mut client, "ROLLBACK").await;
 
-        // Other statements keep the statement-level policy: a rejected INSERT
-        // does not abort the block.
+        // Any other rejected statement aborts the block too, as in PostgreSQL
+        // (PR #76's session state machine): 25P02 until ROLLBACK.
         run(&mut client, "BEGIN").await;
         let response = run(&mut client, "SELEC nope").await;
         assert!(response.error.is_some());
-        assert_eq!(response.status, b'T');
+        assert_eq!(response.status, b'E');
+        let refused = run(&mut client, "SELECT * FROM accounts").await;
+        assert_eq!(refused.code().as_deref(), Some("25P02"));
         assert_eq!(run(&mut client, "ROLLBACK").await.status, b'I');
     }
 

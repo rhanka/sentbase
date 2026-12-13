@@ -1215,12 +1215,11 @@ impl Session {
             }
             return self.database.execute_read(statement).await;
         }
-        // A failed COPY aborts the block, as in PostgreSQL. Other statements keep
-        // this engine's statement-level policy: a rejected statement leaves no
-        // trace and does not cost the open transaction. Aborting on every error
-        // is one condition away (the failed state, 25P02 and status `E` are
-        // generic) but is a wider behaviour change than the COPY review asked
-        // for, so it is left to an owner decision.
+        // A failed COPY aborts the block, as in PostgreSQL. At this layer other
+        // rejected statements keep the engine's statement-level policy: a
+        // rejected statement leaves no trace and does not cost the open
+        // transaction. pgwire is stricter and aborts an explicit block on any
+        // error, which is what PostgreSQL does.
         let is_copy = matches!(statement, Statement::CopyFromStdin { .. });
         let owner = buffer.owner.clone();
         self.database.last_copy_guard = None;
