@@ -38,6 +38,12 @@ struct WalState {
     sync_count: AtomicU64,
     #[cfg(test)]
     fail_next_sync: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_next_tail_truncation: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_next_recovery_fence: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    unfenceable_failures: AtomicU64,
 }
 
 impl Wal {
@@ -82,6 +88,9 @@ impl Wal {
         if let Some(error) = self.failure() {
             return Err(error.clone());
         }
+        // A fenced WAL holds a tail a restart could replay. Read the fence
+        // before every modification, whoever recorded it.
+        self.require_recovered_tail().await?;
         let parent = containing_dir(&self.path);
 
         fs::create_dir_all(&parent)
@@ -96,7 +105,6 @@ impl Wal {
         let append_offset = match *cached {
             Some(len) => len,
             None => {
-                self.require_recovered_tail().await?;
                 let _scan_span = Span::start(&WAL_PREFIX_SCAN);
                 let len = durable_prefix_len(&self.path).await?;
                 *cached = Some(len);
@@ -157,27 +165,21 @@ impl Wal {
             // Flush any in-flight buffered write before truncating. The fence
             // still protects live readers if cleanup itself fails.
             let _ = file.flush().await;
-            let truncate = async {
-                file.set_len(append_offset).await?;
-                file.sync_data().await
-            }
-            .await;
-            let cleanup = match truncate {
-                Err(error) => Err(storage_error(&self.path, "discard failed wal tail", error)),
-                Ok(()) if !existed_before => sync_directory(&self.path, parent).await,
-                Ok(()) => Ok(()),
-            };
-            if let Err(cleanup) = cleanup {
-                if let Err(fence_error) = self.write_recovery_fence(append_offset).await {
-                    eprintln!(
-                        "WAL {} could not persist its recovery fence: {fence_error}",
+            if let Err(cleanup) = self
+                .discard_failed_tail(&mut file, append_offset, parent, existed_before)
+                .await
+            {
+                // Complete frames of an unacknowledged group may still be on
+                // disk. Persist the recovery intent so reopening refuses the
+                // WAL; if that write fails too, stop the process rather than
+                // return an error a restart could contradict.
+                match self.write_recovery_fence(append_offset).await {
+                    Ok(()) => eprintln!(
+                        "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
                         self.path.display()
-                    );
+                    ),
+                    Err(fence_error) => self.stop_unfenceable_wal(&error, &cleanup, &fence_error),
                 }
-                eprintln!(
-                    "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
-                    self.path.display()
-                );
             }
             return Err(error);
         }
@@ -201,6 +203,65 @@ impl Wal {
         Ok(new_len)
     }
 
+    /// Remove the frames a failed append left behind and make the removal
+    /// durable, so the next append and the next restart both see the last
+    /// acknowledged prefix. Returns why the cleanup failed when it did.
+    async fn discard_failed_tail(
+        &self,
+        file: &mut fs::File,
+        durable_len: u64,
+        parent: PathBuf,
+        existed_before: bool,
+    ) -> OpenDbResult<()> {
+        let truncate = async {
+            self.truncate_failed_tail(file, durable_len).await?;
+            file.sync_data().await
+        }
+        .await;
+        match truncate {
+            Err(error) => Err(storage_error(&self.path, "discard failed wal tail", error)),
+            Ok(()) if !existed_before => sync_directory(&self.path, parent).await,
+            Ok(()) => Ok(()),
+        }
+    }
+
+    async fn truncate_failed_tail(&self, file: &mut fs::File, offset: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self
+            .state
+            .fail_next_tail_truncation
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(std::io::Error::other(
+                "injected WAL tail truncation failure",
+            ));
+        }
+        file.set_len(offset).await
+    }
+
+    /// A failed append whose tail could be neither truncated nor fenced leaves
+    /// complete but unacknowledged frames on disk. A restart could replay them,
+    /// so no caller may receive an error here: stop the process instead, so the
+    /// caller observes a dropped connection that no restart can contradict.
+    fn stop_unfenceable_wal(
+        &self,
+        persistence: &OpenDbError,
+        cleanup: &OpenDbError,
+        fence: &OpenDbError,
+    ) {
+        eprintln!(
+            "WAL {} cannot discard or fence the tail of a failed append, stopping the process: \
+             {persistence}; {cleanup}; {fence}",
+            self.path.display()
+        );
+        #[cfg(test)]
+        self.state
+            .unfenceable_failures
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(test))]
+        std::process::abort();
+    }
+
     async fn sync_data(&self, file: &mut fs::File) -> std::io::Result<()> {
         #[cfg(test)]
         {
@@ -221,6 +282,18 @@ impl Wal {
 
     async fn write_recovery_fence(&self, durable_len: u64) -> OpenDbResult<()> {
         let path = self.recovery_fence_path();
+        #[cfg(test)]
+        if self
+            .state
+            .fail_next_recovery_fence
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(storage_error(
+                &path,
+                "persist WAL recovery fence",
+                "injected WAL recovery fence failure",
+            ));
+        }
         let write = async {
             let mut fence = fs::File::create(&path).await?;
             fence.write_all(durable_len.to_string().as_bytes()).await?;
@@ -250,6 +323,25 @@ impl Wal {
     #[cfg(test)]
     pub(crate) fn fail_next_sync(&self) {
         self.state.fail_next_sync.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_tail_truncation(&self) {
+        self.state
+            .fail_next_tail_truncation
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_recovery_fence(&self) {
+        self.state
+            .fail_next_recovery_fence
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfenceable_failures(&self) -> u64 {
+        self.state.unfenceable_failures.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1047,26 +1139,40 @@ mod tests {
         let path = temp.path().join("commit.wal");
         let first = insert_record(1, 10, "1", "Ada");
         let tail = insert_record(2, 11, "2", "Grace");
-        {
+        let durable_len = {
             let wal = Wal::new(&path);
             let durable_len = wal.append_with_len(&first).await.expect("durable prefix");
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(&path)
+            // Fail the append fsync, then the tail truncation, so the failure
+            // path has to persist the fence itself.
+            wal.fail_next_sync();
+            wal.fail_next_tail_truncation();
+            let error = wal
+                .append_with_len(&tail)
                 .await
-                .expect("open WAL");
-            file.write_all(&encode_frame(&tail).expect("encode tail"))
-                .await
-                .expect("write tail");
-            file.flush().await.expect("flush tail");
-            wal.write_recovery_fence(durable_len)
-                .await
-                .expect("record prefix for recovery");
+                .expect_err("failed append fences the WAL");
+            assert!(error.to_string().contains("injected WAL fsync failure"));
+            assert_eq!(wal.unfenceable_failures(), 0, "the fence was persisted");
+            assert!(
+                wal.recovery_fence_path().exists(),
+                "the failure path must persist its recovery intent"
+            );
             assert_eq!(
                 wal.read_all_with_len().await.expect("live durable prefix"),
-                (vec![first], durable_len)
+                (vec![first.clone()], durable_len)
             );
-        }
+            durable_len
+        };
+        assert!(
+            std::fs::metadata(&path).expect("failed tail").len() > durable_len,
+            "the failed tail is still on disk"
+        );
+        assert!(
+            decode_records(&path, &std::fs::read(&path).expect("read WAL"))
+                .expect("complete failed tail")
+                .records
+                .contains(&tail),
+            "the failed tail decodes as complete frames"
+        );
         let reopened = Wal::new(&path);
         let error = reopened
             .read_all()
@@ -1075,6 +1181,63 @@ mod tests {
         assert!(error.to_string().contains("before reopening"));
         assert!(reopened.byte_len().await.is_err());
         assert!(reopened.append(&tail).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wal_refuses_to_append_once_a_recovery_fence_exists() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        let durable_len = wal.append_with_len(&first).await.expect("durable prefix");
+        // The durable length is warm, so only the fence read can stop the append.
+        wal.write_recovery_fence(durable_len)
+            .await
+            .expect("persist fence");
+        let error = wal
+            .append(&insert_record(2, 11, "2", "Grace"))
+            .await
+            .expect_err("a fenced WAL must not grow");
+        assert!(error.to_string().contains("before reopening"));
+        assert_eq!(
+            std::fs::metadata(&path).expect("WAL length").len(),
+            durable_len,
+            "a fenced WAL keeps its last acknowledged prefix"
+        );
+        assert_eq!(wal.sync_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn wal_stops_the_process_when_a_failed_append_cannot_be_fenced() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        wal.append_with_len(&first).await.expect("durable prefix");
+        wal.fail_next_sync();
+        wal.fail_next_tail_truncation();
+        wal.fail_next_recovery_fence();
+        let error = wal
+            .append_with_len(&insert_record(2, 11, "2", "Grace"))
+            .await
+            .expect_err("failed append");
+        assert!(error.to_string().contains("injected WAL fsync failure"));
+        assert_eq!(
+            wal.unfenceable_failures(),
+            1,
+            "an unfenceable failure must stop the process, not return an error"
+        );
+        assert!(
+            !wal.recovery_fence_path().exists(),
+            "the injected fence failure left no fence on disk"
+        );
+        assert!(
+            wal.append(&insert_record(3, 12, "3", "Alan"))
+                .await
+                .is_err(),
+            "live handles stay fenced after the failure"
+        );
+        assert_eq!(wal.sync_count(), 2);
     }
 
     #[tokio::test]
