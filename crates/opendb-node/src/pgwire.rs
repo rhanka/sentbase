@@ -1823,13 +1823,8 @@ async fn execute_copy_portal(
         }
     };
     // The pipeline's transaction opens first: the copy is one of its
-    // statements, and an aborted block must refuse it before `CopyInResponse`
-    // promises anything. PostgreSQL answers 25P02 there, not a copy.
-    if session.txn == TxnState::Failed {
-        push_open_db_error_response(&mut buffer, &transaction_aborted())?;
-        stream.write_all(&buffer).await?;
-        return Ok(Flow::Failed);
-    }
+    // statements. An aborted block is refused inside `collect_copy_data`, the
+    // entry point both protocols share.
     if let Err(error) = ensure_transaction(database, session).await {
         push_open_db_error_response(&mut buffer, &error)?;
         stream.write_all(&buffer).await?;
@@ -2512,8 +2507,10 @@ async fn fail_copy(
 /// Runs the copy sub-protocol of one `COPY ... FROM STDIN`: `CopyInResponse`,
 /// the `CopyData` stream, then `CopyDone`. Nothing reaches the SQL layer before
 /// `CopyDone`, so a `CopyFail` (or a client that hangs up) leaves the table
-/// untouched. The cumulative payload is bounded by `copy_limits.max_bytes`;
-/// beyond it the copy fails with `54000` and the rest of the stream is ignored.
+/// untouched. An aborted block refuses the COPY here, before anything is
+/// announced, whichever protocol drove it. The cumulative payload is bounded by
+/// `copy_limits.max_bytes`; beyond it the copy fails with `54000` and the rest
+/// of the stream is ignored.
 /// Like PostgreSQL, `Sync` and `Flush` received while the server waits for copy
 /// data are ignored, so a client library that sends them blindly does not abort
 /// the copy; that is also what lets a driver run a COPY through the extended
@@ -2525,6 +2522,14 @@ async fn collect_copy_data(
     statement: Statement,
     copy_limits: CopyLimits,
 ) -> anyhow::Result<CopyIn> {
+    // PostgreSQL refuses the statement before announcing `CopyInResponse`, so
+    // the client never sends data the server would throw away. The wire state is
+    // authoritative: a statement that failed outside COPY aborts the block in
+    // `session.txn` without marking the database transaction buffer, so
+    // `begin_copy` alone would still accept the copy.
+    if session.txn == TxnState::Failed {
+        return fail_copy(stream, database, session, &transaction_aborted()).await;
+    }
     let table = match &statement {
         Statement::CopyFromStdin { table, .. } => table.clone(),
         _ => String::new(),
@@ -7215,5 +7220,45 @@ mod tests {
 
         let response = copy_in(&mut client, "COPY accounts FROM STDIN", b"1\ta\n2\tb\n").await;
         assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+    }
+
+    /// Rebase review P1: the simple protocol refuses a COPY in a block aborted
+    /// by another statement with 25P02 before `CopyInResponse`, as the extended
+    /// path does. The database transaction buffer is still healthy there, so
+    /// the refusal has to come from the session state the wire layer keeps.
+    #[tokio::test]
+    async fn an_aborted_block_refuses_copy_through_the_simple_protocol() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+        assert_eq!(run(&mut client, "BEGIN").await.status, b'T');
+        let failed = run(&mut client, "SELECT * FROM missing").await;
+        assert_eq!(
+            (failed.code().as_deref(), failed.status),
+            (Some("42P01"), b'E')
+        );
+
+        send_simple_query(&mut client, "COPY accounts FROM STDIN")
+            .await
+            .expect("query");
+        let code = loop {
+            let (tag, payload) = read_tagged_frame(&mut client)
+                .await
+                .expect("read")
+                .expect("open");
+            match tag {
+                b'G' => panic!("the aborted block announced a copy"),
+                b'E' => break error_message_code(&payload),
+                b'Z' => panic!("ReadyForQuery before the error"),
+                _ => {}
+            }
+        };
+        assert_eq!(code, "25P02");
+        assert_eq!(
+            read_response(&mut client).await.expect("ready").status,
+            b'E',
+            "the block stays aborted"
+        );
+        assert_eq!(run(&mut client, "ROLLBACK").await.status, b'I');
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
     }
 }
