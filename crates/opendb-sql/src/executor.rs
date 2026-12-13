@@ -678,7 +678,6 @@ impl SqlEngine {
                 Mutation::AlterTable {
                     table,
                     op: AlterTableOp::RenameTable { to, .. },
-                    ..
                 } => {
                     if let Some(generation) = self.table_generations.remove(table) {
                         self.table_generations.insert(to.clone(), generation);
@@ -981,7 +980,7 @@ impl SqlEngine {
                 return Err(duplicate_key_error(
                     table,
                     table_state,
-                    &row_key,
+                    &column_values,
                     &row_context,
                 ));
             }
@@ -1100,7 +1099,12 @@ impl SqlEngine {
             let line = guard.lines.get(position).copied().unwrap_or(0);
             let row_context = copy_context(table, line);
             if table_state.rows.contains_key(key) {
-                return Err(duplicate_key_error(table, table_state, key, &row_context));
+                return Err(duplicate_key_error(
+                    table,
+                    table_state,
+                    values,
+                    &row_context,
+                ));
             }
             if table_state.constraints.is_empty() {
                 continue;
@@ -2908,6 +2912,62 @@ fn parse_text_to_timestamp(text: &str) -> Option<i64> {
     None
 }
 
+/// Per-row overhead and per-value overhead of the materialized-memory charge.
+const COPY_ROW_OVERHEAD_BYTES: usize = 64;
+const COPY_VALUE_OVERHEAD_BYTES: usize = 32;
+
+fn json_charge(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => text.len() + COPY_VALUE_OVERHEAD_BYTES,
+        serde_json::Value::Array(items) => {
+            COPY_VALUE_OVERHEAD_BYTES + items.iter().map(json_charge).sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            COPY_VALUE_OVERHEAD_BYTES
+                + map
+                    .iter()
+                    .map(|(key, item)| key.len() + json_charge(item))
+                    .sum::<usize>()
+        }
+        _ => COPY_VALUE_OVERHEAD_BYTES,
+    }
+}
+
+/// Heap bytes a value occupies, estimated without cloning it.
+fn value_charge(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Json(json) => json_charge(json),
+        _ => 8,
+    }
+}
+
+/// Bytes of one materialized COPY row, computed before anything is
+/// allocated: the typed fields, the default of every omitted column, the
+/// column names stored with each value and the fixed row/value overheads.
+fn copy_row_charge(
+    schema: &[ColumnDefinition],
+    target_columns: &[String],
+    values: &[Value],
+) -> usize {
+    let mut charge = COPY_ROW_OVERHEAD_BYTES;
+    for column in schema {
+        charge = charge
+            .saturating_add(column.name.len())
+            .saturating_add(COPY_VALUE_OVERHEAD_BYTES);
+        let provided = target_columns
+            .iter()
+            .position(|name| name == &column.name)
+            .and_then(|index| values.get(index));
+        charge = charge.saturating_add(match (provided, &column.default) {
+            (Some(value), _) => value_charge(value),
+            (None, Some(DefaultExpr::Const(value))) => value_charge(value),
+            (None, _) => 8,
+        });
+    }
+    charge
+}
+
 fn not_null_violation(table: &str, column: &ColumnDefinition) -> OpenDbError {
     OpenDbError::NotNullViolation {
         table: table.to_owned(),
@@ -3018,62 +3078,6 @@ pub fn merge_insert_results(results: Vec<QueryResult>) -> QueryResult {
         },
         None => QueryResult::Command { tag },
     }
-}
-
-/// Per-row overhead and per-value overhead of the materialized-memory charge.
-const COPY_ROW_OVERHEAD_BYTES: usize = 64;
-const COPY_VALUE_OVERHEAD_BYTES: usize = 32;
-
-fn json_charge(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(text) => text.len() + COPY_VALUE_OVERHEAD_BYTES,
-        serde_json::Value::Array(items) => {
-            COPY_VALUE_OVERHEAD_BYTES + items.iter().map(json_charge).sum::<usize>()
-        }
-        serde_json::Value::Object(map) => {
-            COPY_VALUE_OVERHEAD_BYTES
-                + map
-                    .iter()
-                    .map(|(key, item)| key.len() + json_charge(item))
-                    .sum::<usize>()
-        }
-        _ => COPY_VALUE_OVERHEAD_BYTES,
-    }
-}
-
-/// Heap bytes a value occupies, estimated without cloning it.
-fn value_charge(value: &Value) -> usize {
-    match value {
-        Value::Text(text) => text.len(),
-        Value::Json(json) => json_charge(json),
-        _ => 8,
-    }
-}
-
-/// Bytes of one materialized COPY row, computed before anything is
-/// allocated: the typed fields, the default of every omitted column, the
-/// column names stored with each value and the fixed row/value overheads.
-fn copy_row_charge(
-    schema: &[ColumnDefinition],
-    target_columns: &[String],
-    values: &[Value],
-) -> usize {
-    let mut charge = COPY_ROW_OVERHEAD_BYTES;
-    for column in schema {
-        charge = charge
-            .saturating_add(column.name.len())
-            .saturating_add(COPY_VALUE_OVERHEAD_BYTES);
-        let provided = target_columns
-            .iter()
-            .position(|name| name == &column.name)
-            .and_then(|index| values.get(index));
-        charge = charge.saturating_add(match (provided, &column.default) {
-            (Some(value), _) => value_charge(value),
-            (None, Some(DefaultExpr::Const(value))) => value_charge(value),
-            (None, _) => 8,
-        });
-    }
-    charge
 }
 
 fn materialize_insert_values(
@@ -3219,22 +3223,37 @@ fn copy_field_count_error(
 }
 
 /// PostgreSQL `23505` for a primary key that already exists, or repeats inside
-/// the payload.
+/// the payload. Every key column is listed with its value, so a composite
+/// primary key prints the same `DETAIL` a single-row INSERT reports.
 fn duplicate_key_error(
     table: &str,
-    table_state: &opendb_storage::row_projection::Table,
-    key: &str,
+    table_state: &Table,
+    column_values: &[ColumnValue],
     row_context: &str,
 ) -> OpenDbError {
-    let column = table_state
-        .primary_key_column()
-        .map_or("id", |column| column.name.as_str());
+    let key_values: Vec<&Value> = table_state
+        .primary_key_columns()
+        .into_iter()
+        .map(|(index, _)| {
+            column_values
+                .get(index)
+                .map(|value| &value.value)
+                .unwrap_or(&Value::Null)
+        })
+        .collect();
+    let key_columns: Vec<String> = table_state
+        .primary_key_columns()
+        .into_iter()
+        .map(|(_, column)| column.name.clone())
+        .collect();
+    let (columns, values) = constraint_key_text(&key_columns, &key_values);
     copy_error(
         "23505",
         format!(
-            "duplicate key value violates unique constraint \"{table}_pkey\"\n\
-             DETAIL:  Key ({column})=({key}) already exists.\n\
-             CONTEXT:  {row_context}"
+            "duplicate key value violates unique constraint \"{constraint}\"\n\
+             DETAIL:  Key ({columns})=({values}) already exists.\n\
+             CONTEXT:  {row_context}",
+            constraint = table_state.primary_key_name(table),
         ),
     )
 }
