@@ -10,6 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+# pgwire authentication and TLS (BR01-EX1): the five crates the SCRAM and TLS
+# lots build on, pinned to the versions already locked. Their features are
+# declared here because the workspace manifest cannot carry them.
+base64 = "0.22.1"
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -17,9 +21,13 @@ opendb-common = { path = "../opendb-common" }
 opendb-consensus = { path = "../opendb-consensus" }
 opendb-sql = { path = "../opendb-sql" }
 opendb-storage = { path = "../opendb-storage" }
+ring = "0.17.14"
+rustls-pki-types = { version = "1.14.1", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6.1"
 tokio.workspace = true
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
