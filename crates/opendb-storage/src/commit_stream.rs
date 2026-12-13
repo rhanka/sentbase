@@ -5,9 +5,7 @@ use serde::de::{
     self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,44 +50,23 @@ struct JsonKeyFields {
 /// channel (`visit_enum`), never through a map key, so a real object
 /// key cannot collide with the exact-decimal delivery.
 const MAX_LEGACY_FLOAT_TOKEN_LEN: usize = 64;
-const LEGACY_JSON_NODE_CHARGE: usize = 16;
-
-/// Charged-size budget shared by one streaming `Json` value. Each scalar
-/// charges its token length plus a node overhead, and each collection
-/// element charges the same overhead, so collection growth stops within
-/// the frame cap instead of after the payload has been buffered.
-#[derive(Clone)]
-struct LegacyJsonBudget(Rc<Cell<usize>>);
-
-impl LegacyJsonBudget {
-    fn new() -> Self {
-        Self(Rc::new(Cell::new(crate::wal::MAX_WAL_FRAME_LEN)))
-    }
-
-    fn charge<E: de::Error>(&self, amount: usize) -> Result<(), E> {
-        let remaining = self.0.get();
-        if amount > remaining {
-            return Err(de::Error::custom("legacy Json value exceeds size bound"));
-        }
-        self.0.set(remaining - amount);
-        Ok(())
-    }
-}
+/// Entry name the float seed uses so the legacy deserializer can enforce
+/// the token limit while scanning, before accumulating the token.
+const LEGACY_FLOAT_STRUCT_NAME: &str = "opendb-legacy-float64";
 
 /// Streaming seed for a legacy `Json` value: builds the `Jsonb` tree
-/// element by element, rejecting excess nesting or size as soon as the
-/// bound is crossed, before the rest of the value is read.
+/// element by element, rejecting excess nesting as it goes. Size is
+/// bounded by the historical payload length the caller verified before
+/// decoding (see `LegacyDeserializer`): every node and every string
+/// byte consumed is charged against that length while scanning, so
+/// growth never exceeds the historical encoding.
 struct LegacyJsonSeed {
     depth: usize,
-    budget: LegacyJsonBudget,
 }
 
 impl LegacyJsonSeed {
     fn new() -> Self {
-        Self {
-            depth: 0,
-            budget: LegacyJsonBudget::new(),
-        }
+        Self { depth: 0 }
     }
 }
 
@@ -100,28 +77,22 @@ impl<'de> DeserializeSeed<'de> for LegacyJsonSeed {
         if self.depth >= crate::jsonb::MAX_DEPTH {
             return Err(de::Error::custom("legacy Json value exceeds nesting bound"));
         }
-        deserializer.deserialize_any(LegacyJsonVisitor {
-            depth: self.depth,
-            budget: self.budget,
-        })
+        deserializer.deserialize_any(LegacyJsonVisitor { depth: self.depth })
     }
 }
 
 struct LegacyJsonVisitor {
     depth: usize,
-    budget: LegacyJsonBudget,
 }
 
 impl LegacyJsonVisitor {
     fn number<E: de::Error>(&self, token: String) -> Result<crate::jsonb::Jsonb, E> {
-        self.budget.charge(token.len() + LEGACY_JSON_NODE_CHARGE)?;
         Ok(crate::jsonb::Jsonb::Number(token))
     }
 
     fn child_seed(&self) -> LegacyJsonSeed {
         LegacyJsonSeed {
             depth: self.depth + 1,
-            budget: self.budget.clone(),
         }
     }
 }
@@ -134,7 +105,6 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
         Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::Bool(value)))
     }
 
@@ -143,7 +113,6 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-        self.budget.charge(value.len() + LEGACY_JSON_NODE_CHARGE)?;
         Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::String(
             value,
         )))
@@ -154,7 +123,6 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
         Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::Null))
     }
 
@@ -175,7 +143,6 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut values = Vec::new();
         while let Some(value) = seq.next_element_seed(self.child_seed())? {
-            self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
             values.push(value);
         }
         Ok(crate::jsonb::Jsonb::Array(values))
@@ -191,12 +158,10 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
         let Some(key) = map.next_key::<String>()? else {
             return Ok(crate::jsonb::Jsonb::Object(BTreeMap::new()));
         };
-        self.budget.charge(key.len() + LEGACY_JSON_NODE_CHARGE)?;
         let mut entries = BTreeMap::new();
         let first = map.next_value_seed(self.child_seed())?;
         entries.insert(key, first);
         while let Some(key) = map.next_key::<String>()? {
-            self.budget.charge(key.len() + LEGACY_JSON_NODE_CHARGE)?;
             let value = map.next_value_seed(self.child_seed())?;
             entries.insert(key, value);
         }
@@ -213,7 +178,7 @@ impl<'de> DeserializeSeed<'de> for LegacyFloatSeed {
     type Value = f64;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(LegacyFloatVisitor)
+        deserializer.deserialize_newtype_struct(LEGACY_FLOAT_STRUCT_NAME, LegacyFloatVisitor)
     }
 }
 
@@ -274,6 +239,13 @@ impl<'de> Visitor<'de> for LegacyFloatVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<f64, A::Error> {
         Err(de::Error::custom("expected a Float64 number"))
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -400,16 +372,24 @@ impl Value {
 /// derived `CommitRecord` shapes directly from the reader buffer and
 /// delivers number tokens to `deserialize_any` visitors as exact text
 /// through the enum channel, so `Json` exact decimals survive without
-/// buffering a whole structured value as raw text first.
+/// buffering a whole structured value as raw text first. The caller
+/// passes the verified historical payload length: every byte consumed
+/// charges against it, strings stop accumulating once the remaining
+/// length is spent, and each node therefore costs at most its encoded
+/// bytes, so any dense value the historical encoding held still decodes.
 pub(crate) struct LegacyDeserializer<R: std::io::BufRead> {
     reader: R,
+    remaining: usize,
 }
 
 const MAX_LEGACY_NUMBER_TOKEN_LEN: usize = 262144;
 
 impl<R: std::io::BufRead> LegacyDeserializer<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self { reader }
+    pub(crate) fn new(reader: R, byte_len: usize) -> Self {
+        Self {
+            reader,
+            remaining: byte_len,
+        }
     }
 
     pub(crate) fn end(&mut self) -> Result<(), serde_json::Error> {
@@ -431,6 +411,7 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
         let byte = self.peek::<E>()?;
         if byte.is_some() {
             self.reader.consume(1);
+            self.remaining = self.remaining.saturating_sub(1);
         }
         Ok(byte)
     }
@@ -438,7 +419,9 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
     fn skip_ws<E: de::Error>(&mut self) -> Result<(), E> {
         loop {
             match self.peek::<E>()? {
-                Some(b' ' | b'\t' | b'\n' | b'\r') => self.reader.consume(1),
+                Some(b' ' | b'\t' | b'\n' | b'\r') => {
+                    self.bump::<E>()?;
+                }
                 _ => return Ok(()),
             }
         }
@@ -454,6 +437,26 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
     }
 
     fn parse_string<E: de::Error>(&mut self) -> Result<String, E> {
+        let limit = self.remaining;
+        self.parse_string_limited(limit)
+    }
+
+    fn parse_string_limited<E: de::Error>(&mut self, limit: usize) -> Result<String, E> {
+        fn push_bounded<E: de::Error>(
+            out: &mut Vec<u8>,
+            bytes: &[u8],
+            limit: usize,
+        ) -> Result<(), E> {
+            if out
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|len| len > limit)
+            {
+                return Err(E::custom("legacy string exceeds size bound"));
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
         self.skip_ws()?;
         if self.bump::<E>()? != Some(b'"') {
             return Err(E::custom("expected string"));
@@ -470,24 +473,28 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
                         .bump::<E>()?
                         .ok_or_else(|| E::custom("EOF while parsing string escape"))?;
                     match escape {
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
-                        b'/' => out.push(b'/'),
-                        b'b' => out.push(0x08),
-                        b'f' => out.push(0x0C),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
+                        b'"' => push_bounded::<E>(&mut out, b"\"", limit)?,
+                        b'\\' => push_bounded::<E>(&mut out, b"\\", limit)?,
+                        b'/' => push_bounded::<E>(&mut out, b"/", limit)?,
+                        b'b' => push_bounded::<E>(&mut out, &[0x08], limit)?,
+                        b'f' => push_bounded::<E>(&mut out, &[0x0C], limit)?,
+                        b'n' => push_bounded::<E>(&mut out, b"\n", limit)?,
+                        b'r' => push_bounded::<E>(&mut out, b"\r", limit)?,
+                        b't' => push_bounded::<E>(&mut out, b"\t", limit)?,
                         b'u' => {
                             let ch = self.parse_unicode_escape::<E>()?;
                             let mut buf = [0_u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            push_bounded::<E>(
+                                &mut out,
+                                ch.encode_utf8(&mut buf).as_bytes(),
+                                limit,
+                            )?;
                         }
                         _ => return Err(E::custom("invalid string escape")),
                     }
                 }
                 0x00..=0x1F => return Err(E::custom("control character in string")),
-                _ => out.push(byte),
+                _ => push_bounded::<E>(&mut out, &[byte], limit)?,
             }
         }
         String::from_utf8(out).map_err(|error| E::custom(error.to_string()))
@@ -524,21 +531,25 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
     }
 
     fn parse_number_token<E: de::Error>(&mut self) -> Result<String, E> {
+        self.parse_number_token_limited(MAX_LEGACY_NUMBER_TOKEN_LEN)
+    }
+
+    fn parse_number_token_limited<E: de::Error>(&mut self, max_len: usize) -> Result<String, E> {
         self.skip_ws()?;
         let mut token = String::new();
-        fn push_byte<E: de::Error>(token: &mut String, byte: u8) -> Result<(), E> {
-            token.push(byte as char);
-            if token.len() > MAX_LEGACY_NUMBER_TOKEN_LEN {
+        fn push_byte<E: de::Error>(token: &mut String, byte: u8, max_len: usize) -> Result<(), E> {
+            if token.len() >= max_len {
                 return Err(E::custom("legacy number token too long"));
             }
+            token.push(byte as char);
             Ok(())
         }
         if self.peek::<E>()? == Some(b'-') {
-            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap(), max_len)?;
         }
         match self.peek::<E>()? {
             Some(b'0') => {
-                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap(), max_len)?;
                 if matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                     return Err(E::custom("invalid number"));
                 }
@@ -546,32 +557,32 @@ impl<R: std::io::BufRead> LegacyDeserializer<R> {
             Some(b'1'..=b'9') => {
                 while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                     let byte = self.bump::<E>()?.unwrap();
-                    push_byte::<E>(&mut token, byte)?;
+                    push_byte::<E>(&mut token, byte, max_len)?;
                 }
             }
             _ => return Err(E::custom("invalid number")),
         }
         if self.peek::<E>()? == Some(b'.') {
-            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap(), max_len)?;
             if !matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                 return Err(E::custom("invalid number"));
             }
             while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                 let byte = self.bump::<E>()?.unwrap();
-                push_byte::<E>(&mut token, byte)?;
+                push_byte::<E>(&mut token, byte, max_len)?;
             }
         }
         if matches!(self.peek::<E>()?, Some(b'e' | b'E')) {
-            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap(), max_len)?;
             if matches!(self.peek::<E>()?, Some(b'+' | b'-')) {
-                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap(), max_len)?;
             }
             if !matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                 return Err(E::custom("invalid number"));
             }
             while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
                 let byte = self.bump::<E>()?.unwrap();
-                push_byte::<E>(&mut token, byte)?;
+                push_byte::<E>(&mut token, byte, max_len)?;
             }
         }
         Ok(token)
@@ -1056,9 +1067,23 @@ impl<'de, R: std::io::BufRead> Deserializer<'de> for &mut LegacyDeserializer<R> 
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
+        if name == LEGACY_FLOAT_STRUCT_NAME {
+            self.skip_ws()?;
+            return match self.peek()? {
+                Some(b'"') => {
+                    let text = self.parse_string_limited(MAX_LEGACY_FLOAT_TOKEN_LEN)?;
+                    visitor.visit_enum(LegacyStringEnumAccess { variant: text })
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    let token = self.parse_number_token_limited(MAX_LEGACY_FLOAT_TOKEN_LEN)?;
+                    visitor.visit_enum(LegacyStringEnumAccess { variant: token })
+                }
+                _ => Err(de::Error::custom("expected a Float64 number")),
+            };
+        }
         visitor.visit_newtype_struct(self)
     }
 
