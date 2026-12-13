@@ -6035,6 +6035,7 @@
     {
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
+        "pkg:cargo/base64@0.22.1",
         "pkg:cargo/bytes@1.12.2",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/clap@4.6.7",
@@ -6042,9 +6043,13 @@
         "pkg:cargo/opendb-consensus@0.1.0",
         "pkg:cargo/opendb-sql@0.1.0",
         "pkg:cargo/opendb-storage@0.1.0",
+        "pkg:cargo/ring@0.17.14",
+        "pkg:cargo/rustls-pki-types@1.14.1",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/subtle@2.6.1",
         "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/tokio-rustls@0.26.4",
         "pkg:cargo/tokio@1.52.2",
         "pkg:cargo/tracing-subscriber@0.3.23",
         "pkg:cargo/tracing@0.1.44"
@@ -6765,7 +6770,7 @@
       },
       {
         "name": "sentbase:inputSha256",
-        "value": "a66f0fd46a3569ce92b5effa194cf30a7dd4568fb7e3fb060fb00c7787e2eec8"
+        "value": "2e3c8df27b79260d5e5659c0e9c64a234c5ab81bdc6d8486f66cb782efed376e"
       }
     ]
   },
