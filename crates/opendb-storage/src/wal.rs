@@ -2,7 +2,7 @@ use crate::commit_stream::CommitRecord;
 use opendb_common::perf_timing::{PerfCounter, Span, dump_perf_counters_to_stderr, perf_enabled};
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -174,10 +174,14 @@ impl Wal {
                 // WAL; if that write fails too, stop the process rather than
                 // return an error a restart could contradict.
                 match self.write_recovery_fence(append_offset).await {
-                    Ok(()) => eprintln!(
-                        "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
-                        self.path.display()
-                    ),
+                    Ok(()) => {
+                        let mut stderr = std::io::stderr().lock();
+                        let _ = writeln!(
+                            stderr,
+                            "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
+                            self.path.display()
+                        );
+                    }
                     Err(fence_error) => self.stop_unfenceable_wal(&error, &cleanup, &fence_error),
                 }
             }
@@ -248,18 +252,17 @@ impl Wal {
         persistence: &OpenDbError,
         cleanup: &OpenDbError,
         fence: &OpenDbError,
-    ) {
-        eprintln!(
-            "WAL {} cannot discard or fence the tail of a failed append, stopping the process: \
-             {persistence}; {cleanup}; {fence}",
-            self.path.display()
-        );
+    ) -> ! {
         #[cfg(test)]
         self.state
             .unfenceable_failures
             .fetch_add(1, Ordering::Relaxed);
-        #[cfg(not(test))]
-        std::process::abort();
+        escalate_unfenceable_wal(
+            &mut std::io::stderr().lock(),
+            &self.path,
+            (persistence, cleanup, fence),
+            terminate_unfenceable_wal,
+        )
     }
 
     async fn sync_data(&self, file: &mut fs::File) -> std::io::Result<()> {
@@ -608,6 +611,53 @@ fn storage_error(
 ) -> OpenDbError {
     OpenDbError::Storage(format!("{} for {}: {error}", operation, path.display()))
 }
+
+/// Report why the WAL cannot be fenced, then terminate the process.
+///
+/// The diagnostic goes through `io::Write` rather than `eprintln!`, which panics
+/// when stderr rejects the write (closed pipe, full disk, exhausted quota). That
+/// panic would unwind the writer task before termination, and
+/// `WalWriter::closed_error` would then hand callers a persistence error for a
+/// tail a restart can still replay. Write failures and panics raised while
+/// formatting or writing are therefore discarded, and `terminate` runs whatever
+/// the diagnostic did.
+fn escalate_unfenceable_wal(
+    sink: &mut dyn std::io::Write,
+    path: &std::path::Path,
+    errors: (&OpenDbError, &OpenDbError, &OpenDbError),
+    terminate: fn() -> !,
+) -> ! {
+    let (persistence, cleanup, fence) = errors;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = writeln!(
+            sink,
+            "WAL {} cannot discard or fence the tail of a failed append, stopping the process: \
+             {persistence}; {cleanup}; {fence}",
+            path.display()
+        );
+        let _ = sink.flush();
+    }));
+    terminate()
+}
+
+#[cfg(not(test))]
+fn terminate_unfenceable_wal() -> ! {
+    std::process::abort()
+}
+
+/// A test process cannot survive `abort()`, so the escalation ends in a sentinel
+/// panic. The child-process test opts into the production abort through
+/// `ESCALATE_TO_ABORT`.
+#[cfg(test)]
+fn terminate_unfenceable_wal() -> ! {
+    if ESCALATE_TO_ABORT.load(Ordering::Relaxed) {
+        std::process::abort();
+    }
+    panic!("unfenceable WAL: a live process aborts here")
+}
+
+#[cfg(test)]
+static ESCALATE_TO_ABORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -1125,11 +1175,22 @@ mod tests {
         wal.fail_next_sync();
         wal.fail_next_tail_truncation();
         wal.fail_next_recovery_fence();
-        let error = wal
-            .append_with_len(&insert_record(2, 11, "2", "Grace"))
-            .await
-            .expect_err("failed append");
-        assert!(error.to_string().contains("injected WAL fsync failure"));
+        // Tests replace `abort()` with a sentinel panic, so the append runs in its
+        // own task: the escalation must end it instead of returning an error.
+        let escalated = tokio::spawn({
+            let wal = wal.clone();
+            async move {
+                wal.append_with_len(&insert_record(2, 11, "2", "Grace"))
+                    .await
+            }
+        })
+        .await;
+        assert!(
+            escalated
+                .expect_err("an unfenceable failure must not return to the caller")
+                .is_panic(),
+            "the escalation must stop the append, not hand back a persistence error"
+        );
         assert_eq!(
             wal.unfenceable_failures(),
             1,
@@ -1146,6 +1207,184 @@ mod tests {
             "live handles stay fenced after the failure"
         );
         assert_eq!(wal.sync_count(), 2);
+    }
+
+    #[derive(Default)]
+    struct RejectingDiagnosticSink {
+        attempts: usize,
+    }
+
+    impl std::io::Write for RejectingDiagnosticSink {
+        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+            self.attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stderr rejected the diagnostic",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stderr rejected the flush",
+            ))
+        }
+    }
+
+    struct PanickingDiagnosticSink;
+
+    impl std::io::Write for PanickingDiagnosticSink {
+        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+            panic!("the diagnostic sink panics");
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn escalation_errors() -> (OpenDbError, OpenDbError, OpenDbError) {
+        (
+            OpenDbError::Storage("injected WAL fsync failure".to_owned()),
+            OpenDbError::Storage("injected WAL tail truncation failure".to_owned()),
+            OpenDbError::Storage("injected WAL recovery fence failure".to_owned()),
+        )
+    }
+
+    fn escalate_with_sentinel() -> ! {
+        panic!("escalation termination reached")
+    }
+
+    #[test]
+    fn wal_escalation_terminates_when_the_diagnostic_write_fails() {
+        let (persistence, cleanup, fence) = escalation_errors();
+        let mut sink = RejectingDiagnosticSink::default();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            escalate_unfenceable_wal(
+                &mut sink,
+                std::path::Path::new("/var/lib/opendb/root-range.wal"),
+                (&persistence, &cleanup, &fence),
+                escalate_with_sentinel,
+            );
+        }));
+        assert_eq!(
+            outcome
+                .expect_err("termination is reached")
+                .downcast_ref::<&str>()
+                .copied(),
+            Some("escalation termination reached"),
+            "a rejected diagnostic must not replace process termination"
+        );
+        assert!(sink.attempts > 0, "the diagnostic was attempted");
+    }
+
+    #[test]
+    fn wal_escalation_terminates_when_the_diagnostic_panics() {
+        let (persistence, cleanup, fence) = escalation_errors();
+        let mut sink = PanickingDiagnosticSink;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            escalate_unfenceable_wal(
+                &mut sink,
+                std::path::Path::new("/var/lib/opendb/root-range.wal"),
+                (&persistence, &cleanup, &fence),
+                escalate_with_sentinel,
+            );
+        }));
+        assert_eq!(
+            outcome
+                .expect_err("termination is reached")
+                .downcast_ref::<&str>()
+                .copied(),
+            Some("escalation termination reached"),
+            "a panicking diagnostic must not replace process termination"
+        );
+    }
+
+    const ESCALATION_CHILD_ENV: &str = "OPENDB_WAL_ESCALATION_CHILD";
+    const ESCALATION_CHILD_PATH: &str = "OPENDB_WAL_ESCALATION_PATH";
+
+    /// The production escalation ends in `abort()`, which a test process cannot
+    /// survive, so a child runs the fatal path and the parent checks the signal.
+    /// A returning escalation panics in the child and fails this assertion; the
+    /// sink tests above cover the diagnostic itself.
+    #[test]
+    fn wal_escalation_stops_the_process_instead_of_returning_the_error() {
+        if std::env::var_os(ESCALATION_CHILD_ENV).is_some() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--nocapture")
+            .arg("wal_escalation_child_stops_the_process")
+            .env(ESCALATION_CHILD_ENV, "1")
+            .env(ESCALATION_CHILD_PATH, &path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the escalating child");
+        let output = wait_for_child(child);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                output.status.signal(),
+                Some(6),
+                "the escalation must abort the child instead of returning: {stdout}"
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(
+            output.status.code().is_none(),
+            "the escalation must not exit normally: {stdout}"
+        );
+        assert!(
+            !path.with_file_name("commit.wal.recovery-required").exists(),
+            "the injected fence failure left no fence on disk"
+        );
+    }
+
+    fn wait_for_child(mut child: std::process::Child) -> std::process::Output {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if child
+                .try_wait()
+                .expect("poll the escalating child")
+                .is_some()
+            {
+                return child
+                    .wait_with_output()
+                    .expect("collect the escalating child output");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the escalating child did not stop within 60s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Child half of `wal_escalation_stops_the_process_instead_of_returning_the_error`:
+    /// the same failure path, with the production abort instead of the sentinel.
+    #[tokio::test]
+    async fn wal_escalation_child_stops_the_process() {
+        let Some(path) = std::env::var_os(ESCALATION_CHILD_PATH) else {
+            return;
+        };
+        ESCALATE_TO_ABORT.store(true, Ordering::Relaxed);
+        let wal = Wal::new(PathBuf::from(path));
+        wal.append_with_len(&insert_record(1, 10, "1", "Ada"))
+            .await
+            .expect("durable prefix");
+        wal.fail_next_sync();
+        wal.fail_next_tail_truncation();
+        wal.fail_next_recovery_fence();
+        let _ = wal
+            .append_with_len(&insert_record(2, 11, "2", "Grace"))
+            .await;
+        panic!("the escalation must stop the process before the append returns");
     }
 
     #[tokio::test]
