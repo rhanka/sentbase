@@ -12,9 +12,15 @@ use opendb_sql::{
 use opendb_storage::commit_stream::{ColumnType, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+
+/// The byte stream of one client connection: plaintext TCP until TLS replaces
+/// it, so framing, authentication and the query loop are written once against
+/// the trait object instead of a concrete socket.
+trait ConnectionStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ConnectionStream for T {}
 
 #[derive(Clone, Debug, Default)]
 struct ExtendedSession {
@@ -387,13 +393,16 @@ pub async fn serve_on_with_copy_limits(
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
 ) -> anyhow::Result<()> {
     stream
         .set_nodelay(true)
         .context("disable Nagle on pgwire client socket")?;
+    // The socket is adapted once here: everything below, and the TLS upgrade
+    // that replaces it, works on the connection stream alone.
+    let mut stream: Box<dyn ConnectionStream> = Box::new(stream);
     loop {
         let startup = read_untagged_frame(&mut stream).await?;
         let code = read_i32(&startup)?;
@@ -543,7 +552,10 @@ async fn handle_connection(
 /// length that cannot be trusted (the stream lost its boundaries) or a socket
 /// that died. PostgreSQL writes one FATAL `08P01` when framing is lost and then
 /// closes; a socket error just closes, since there is nobody left to tell.
-async fn end_connection(stream: &mut TcpStream, error: anyhow::Error) -> anyhow::Result<()> {
+async fn end_connection(
+    stream: &mut dyn ConnectionStream,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
     if error.downcast_ref::<FramingError>().is_some() {
         let mut buffer = Vec::new();
         push_error_response_full(
@@ -564,7 +576,7 @@ async fn end_connection(stream: &mut TcpStream, error: anyhow::Error) -> anyhow:
 /// message succeeded, roll back otherwise, so a failure halfway through a
 /// pipeline leaves none of its earlier writes behind.
 async fn handle_sync(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
 ) -> anyhow::Result<()> {
@@ -666,7 +678,7 @@ async fn ensure_transaction(
 }
 
 async fn handle_parse(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &Session,
     session: &mut ExtendedSession,
     payload: &[u8],
@@ -776,7 +788,7 @@ fn read_format_code(payload: &[u8], cursor: &mut usize) -> anyhow::Result<u16> {
 }
 
 async fn handle_bind(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &Session,
     session: &mut ExtendedSession,
     payload: &[u8],
@@ -1630,7 +1642,7 @@ fn push_described(
 /// Describe never executes a statement: it reports parameter types and the
 /// result columns derived from the catalog (declared parameter OIDs are kept).
 async fn handle_describe(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     payload: &[u8],
@@ -1721,7 +1733,7 @@ async fn handle_describe(
 }
 
 async fn handle_execute(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     payload: &[u8],
@@ -1831,7 +1843,7 @@ async fn handle_execute(
 /// while the data stream is open are ignored, so a driver that pipelines them
 /// is served, and a failure leaves the block aborted until the next Sync.
 async fn execute_copy_portal(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     mut portal: BoundPortal,
@@ -1906,7 +1918,7 @@ fn push_notices(buffer: &mut Vec<u8>, notices: Vec<(&'static str, String)>) -> a
 }
 
 async fn handle_close(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     session: &mut ExtendedSession,
     payload: &[u8],
 ) -> anyhow::Result<Flow> {
@@ -2457,7 +2469,7 @@ fn read_i32_at(payload: &[u8], cursor: &mut usize) -> anyhow::Result<i32> {
 }
 
 async fn execute_simple_query(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     sql: &str,
@@ -2517,7 +2529,7 @@ enum CopyIn {
 /// simple protocol sends it right away, the extended one waits for the client's
 /// Sync.
 async fn fail_copy(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     error: &OpenDbError,
@@ -2544,7 +2556,7 @@ async fn fail_copy(
 /// the copy; that is also what lets a driver run a COPY through the extended
 /// protocol, where Execute is normally followed by Sync.
 async fn collect_copy_data(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     statement: Statement,
@@ -2647,7 +2659,7 @@ async fn collect_copy_data(
 /// ReadyForQuery that closes it. Returns `true` when the client asked to
 /// terminate the connection.
 async fn run_copy_from_stdin(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     statement: Statement,
@@ -2688,7 +2700,7 @@ fn invalid_utf8_error(table: &str, error: &std::string::FromUtf8Error) -> OpenDb
         "22021: invalid byte sequence for encoding \"UTF8\": 0x{bad:02x}\nCONTEXT:  COPY {table}, line {line}"
     ))
 }
-async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
+async fn read_untagged_frame(stream: &mut dyn ConnectionStream) -> anyhow::Result<Vec<u8>> {
     let len = read_len(stream).await?;
     let payload_len = checked_payload_len(len)?;
     let mut payload = vec![0_u8; payload_len];
@@ -2696,7 +2708,9 @@ async fn read_untagged_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> 
     Ok(payload)
 }
 
-async fn read_tagged_frame(stream: &mut TcpStream) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
+async fn read_tagged_frame(
+    stream: &mut dyn ConnectionStream,
+) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
     let mut tag = [0_u8; 1];
     match stream.read_exact(&mut tag).await {
         Ok(_) => {}
@@ -2711,7 +2725,7 @@ async fn read_tagged_frame(stream: &mut TcpStream) -> anyhow::Result<Option<(u8,
     Ok(Some((tag[0], payload)))
 }
 
-async fn read_len(stream: &mut TcpStream) -> anyhow::Result<u32> {
+async fn read_len(stream: &mut dyn ConnectionStream) -> anyhow::Result<u32> {
     let mut len = [0_u8; 4];
     stream.read_exact(&mut len).await?;
     Ok(u32::from_be_bytes(len))
@@ -2743,7 +2757,7 @@ fn cstring_payload(payload: &[u8]) -> anyhow::Result<&str> {
     std::str::from_utf8(sql).context("simple query payload is not utf8")
 }
 
-async fn write_startup_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
+async fn write_startup_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_authentication_ok(stream).await?;
     write_parameter_status(stream, "server_version", "16.0").await?;
     write_parameter_status(stream, "client_encoding", "UTF8").await?;
@@ -2751,12 +2765,12 @@ async fn write_startup_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
     write_ready_for_query(stream, TxnState::Idle).await
 }
 
-async fn write_authentication_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
+async fn write_authentication_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_message(stream, b'R', &0_i32.to_be_bytes()).await
 }
 
 async fn write_parameter_status(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     key: &str,
     value: &str,
 ) -> anyhow::Result<()> {
@@ -2768,7 +2782,10 @@ async fn write_parameter_status(
     write_message(stream, b'S', &payload).await
 }
 
-async fn write_ready_for_query(stream: &mut TcpStream, txn: TxnState) -> anyhow::Result<()> {
+async fn write_ready_for_query(
+    stream: &mut dyn ConnectionStream,
+    txn: TxnState,
+) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_ready_for_query(&mut buffer, txn)?;
     stream.write_all(&buffer).await?;
@@ -3054,7 +3071,7 @@ fn format_timestamp_micros(micros: i64) -> anyhow::Result<String> {
 /// protocol-level failures (copy cancel, protocol violation) that do not come
 /// from the SQL layer.
 async fn write_sqlstate_error(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     sqlstate: &str,
     message: &str,
 ) -> anyhow::Result<()> {
@@ -3066,7 +3083,10 @@ async fn write_sqlstate_error(
 
 /// `CopyInResponse`: overall format 0 (COPY data is text, whichever copy format
 /// decodes it) plus one text format code per target column.
-async fn write_copy_in_response(stream: &mut TcpStream, columns: usize) -> anyhow::Result<()> {
+async fn write_copy_in_response(
+    stream: &mut dyn ConnectionStream,
+    columns: usize,
+) -> anyhow::Result<()> {
     let mut payload = Vec::with_capacity(3 + columns * 2);
     payload.push(0);
     payload.extend_from_slice(
@@ -3257,7 +3277,11 @@ fn push_error_response_full(
     payload.push(0);
     push_message(buffer, b'E', &payload)
 }
-async fn write_message(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> anyhow::Result<()> {
+async fn write_message(
+    stream: &mut dyn ConnectionStream,
+    tag: u8,
+    payload: &[u8],
+) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     push_message(&mut buffer, tag, payload)?;
     stream.write_all(&buffer).await?;
@@ -3277,7 +3301,7 @@ fn push_message(buffer: &mut Vec<u8>, tag: u8, payload: &[u8]) -> anyhow::Result
 }
 
 async fn write_query_result(
-    stream: &mut TcpStream,
+    stream: &mut dyn ConnectionStream,
     result: Result<QueryResult, OpenDbError>,
     txn: TxnState,
     tag: TagKind,
