@@ -502,6 +502,11 @@ impl Database {
             .map(|(result, _)| result)
     }
 
+    async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        self.ensure_leader_for_client_query().await?;
+        self.execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()))
+    }
+
     /// Resolves the columns (name and type) a `COPY ... FROM STDIN` will fill,
     /// so the wire layer can answer `CopyInResponse` before the payload arrives. `refresh`
     /// follows the same rule as the execute paths: a session with an open
@@ -516,11 +521,6 @@ impl Database {
             self.refresh_engine_from_wal().await?;
         }
         self.engine.copy_target_layout(statement)
-    }
-
-    async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
-        self.ensure_leader_for_client_query().await?;
-        self.execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()))
     }
 
     async fn execute_reserved(
@@ -555,6 +555,9 @@ impl Database {
 
             let mut staged = self.transaction_opener();
             let mut records = Vec::new();
+            // Nothing a previous statement left behind may be picked up as this
+            // statement's COPY guard.
+            self.last_copy_guard = None;
             let mut reservations = StatementReservations {
                 owner: &owner,
                 acquired: Vec::new(),
@@ -723,13 +726,14 @@ impl Database {
         tokio::spawn(async move {
             let _owner = owner;
             if guards.is_empty() {
-                return shared.append_sequenced(records, true, &sequencer).await;
+                shared.append_sequenced(records, true, &sequencer).await
+            } else {
+                // A COPY batch is pinned and re-validated against the durable
+                // stream before it lands, under the sequencer already held.
+                shared
+                    .append_guarded_sequenced(records, guards, &sequencer)
+                    .await
             }
-            // A COPY batch is pinned and re-validated against the durable
-            // stream before it lands, under the sequencer already held.
-            shared
-                .append_guarded_sequenced(records, guards, &sequencer)
-                .await
         })
         .await
         .map_err(|error| OpenDbError::Storage(error.to_string()))??;
@@ -1132,12 +1136,15 @@ struct TransactionBuffer {
     /// applied to the engine immediately (so subsequent SELECTs see them)
     /// but only flushed to `root_range` on COMMIT.
     pending_records: Vec<CommitRecord>,
-    owner: Arc<ReservationOwner>,
     /// COPY guards of the pending batch: (index in `pending_records`, guard).
     pending_guards: Vec<(usize, CopyCommitGuard)>,
+    /// Key reservations of this transaction, so a concurrent writer of the
+    /// same key waits for it instead of both committing.
+    owner: Arc<ReservationOwner>,
     /// Set by a COPY that failed inside the transaction. Like PostgreSQL, a
     /// failed transaction refuses every statement but ROLLBACK (and COMMIT,
-    /// which then rolls back) with `25P02`, and ReadyForQuery reports status `E`.
+    /// which then rolls back) with `25P02`, and ReadyForQuery reports status
+    /// `E`.
     failed: bool,
 }
 
@@ -1215,13 +1222,23 @@ impl Session {
         // generic) but is a wider behaviour change than the COPY review asked
         // for, so it is left to an owner decision.
         let is_copy = matches!(statement, Statement::CopyFromStdin { .. });
+        let owner = buffer.owner.clone();
+        self.database.last_copy_guard = None;
         let result = self
             .database
-            .execute_reserved(statement, buffer.owner.clone(), Some(buffer))
+            .execute_reserved(statement, owner, Some(buffer))
             .await;
+        let guard = self.database.last_copy_guard.take();
         match result {
             Ok((result, mut records)) => {
-                buffer.pending_records.append(&mut records);
+                if let Some(buffer) = self.transaction.as_mut() {
+                    if let Some(guard) = guard {
+                        buffer
+                            .pending_guards
+                            .push((buffer.pending_records.len(), guard));
+                    }
+                    buffer.pending_records.append(&mut records);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -1351,10 +1368,10 @@ impl Session {
         self.transaction = Some(TransactionBuffer {
             opener: None,
             pending_records: Vec::new(),
+            pending_guards: Vec::new(),
             owner: Arc::new(ReservationOwner::new(
                 self.database.shared.reservations.clone(),
             )),
-            pending_guards: Vec::new(),
             failed: false,
         });
         Ok(QueryResult::Command {
@@ -1380,8 +1397,8 @@ impl Session {
         let TransactionBuffer {
             opener,
             pending_records,
-            owner,
             pending_guards,
+            owner,
             failed,
         } = buffer;
         // COMMIT of a failed transaction rolls it back, and says so.
