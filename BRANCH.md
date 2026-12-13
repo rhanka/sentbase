@@ -68,5 +68,5 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - [x] Read the recovery fence before every append, so a fenced WAL never grows, whether the fence came from this process or a previous one. Verify a warm durable length cannot append past the fence.
 - [x] Persist the recovery fence from the production failure path when the failed tail cannot be discarded, and stop the process when even that write fails, so no restart can replay records a caller was told had failed.
 - [x] Replace the test that created the fence by hand with the injected cleanup failure, and add the injected fence failure to cover the escalation.
-- [ ] Make the bounded-round writer test deterministic; its producer and yield handshake failed intermittently.
+- [x] Make the bounded-round writer test deterministic; its producer and yield handshake failed intermittently.
 - [ ] Verify every round-one finding stays closed and keep the SQL batching layer out of scope under ODB-TXN-05 and ODB-RAFT-10.

@@ -302,60 +302,48 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp");
         let wal = Wal::new(temp.path().join("commit.wal"));
         let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
-        let records = (1..=MAX_BATCH_REQUESTS as u64 + 1)
+        // A full bounded round followed by a shorter remainder.
+        let records = (1..=MAX_BATCH_REQUESTS as u64 + 2)
             .map(|i| insert_record(i, i, &i.to_string(), "Ada"))
             .collect::<Vec<_>>();
-        let mut replies = records
+        let replies = records
             .iter()
             .cloned()
             .map(|record| enqueue(&sender, record))
             .collect::<Vec<_>>();
+        drop(sender);
         let waits = Cell::new(0);
-        let producer = async {
-            let first_len = (&mut replies[0])
-                .await
-                .expect("first reply")
-                .expect("first fsync");
-            assert_eq!(wal.sync_count(), 1);
-            assert!(matches!(
-                replies[MAX_BATCH_REQUESTS].try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            let extra = insert_record(1000, 1000, "1000", "More");
-            let extra_reply = enqueue(&sender, extra.clone());
-            drop(sender);
-            for reply in replies.into_iter().skip(1).take(MAX_BATCH_REQUESTS - 1) {
-                assert_eq!(reply.await.expect("reply").expect("first round"), first_len);
-            }
-            assert!(
-                extra_reply
-                    .await
-                    .expect("extra reply")
-                    .expect("second round")
-                    > first_len
-            );
-            extra
-        };
-        let (_, extra) = tokio::join!(
-            writer_loop(
-                wal.clone(),
-                receiver,
-                "1000".parse().expect("maximum delay"),
-                async |delay| {
-                    assert_eq!(delay, Duration::from_micros(1_000));
-                    if waits.replace(waits.get() + 1) == 1 {
-                        tokio::task::yield_now().await;
-                    }
-                },
-            ),
-            producer,
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "1000".parse().expect("maximum delay"),
+            async |delay| {
+                assert_eq!(delay, Duration::from_micros(1_000));
+                waits.set(waits.get() + 1);
+            },
+        )
+        .await;
+
+        assert_eq!(waits.get(), 2, "the writer waits once per round");
+        assert_eq!(wal.sync_count(), 2, "one fsync per round");
+        let mut lengths = Vec::new();
+        for reply in replies {
+            lengths.push(reply.await.expect("writer reply").expect("append"));
+        }
+        let first_round = lengths[0];
+        assert!(
+            lengths[..MAX_BATCH_REQUESTS]
+                .iter()
+                .all(|len| *len == first_round),
+            "the first round acknowledges every request it drained"
         );
-        assert_eq!(waits.get(), 2);
-        assert_eq!(wal.sync_count(), 2);
-        assert_eq!(
-            wal.read_all().await.expect("FIFO records"),
-            records.into_iter().chain([extra]).collect::<Vec<_>>()
+        assert!(
+            lengths[MAX_BATCH_REQUESTS..]
+                .iter()
+                .all(|len| *len > first_round),
+            "the remainder lands in a later round"
         );
+        assert_eq!(wal.read_all().await.expect("FIFO records"), records);
     }
 
     #[tokio::test]
