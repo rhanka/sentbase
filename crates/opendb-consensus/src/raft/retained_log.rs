@@ -575,8 +575,8 @@ fn decode_entry(file: &File, offset: u64, len: u64) -> io::Result<RootRangeEntry
         _payload: serde::de::IgnoredAny,
     }
     let header: Header = decode(file, offset, len)?;
-    let (_, record) = records.next_record()?;
-    let record = decode_legacy_commit_record(record).map_err(invalid)?;
+    let (record_len, record) = records.next_record()?;
+    let record = decode_legacy_commit_record(record, record_len).map_err(invalid)?;
     Ok(RootRangeEntry {
         log_id: header.log_id,
         payload: EntryPayload::Normal(RootRangeCommand::single(record)),
