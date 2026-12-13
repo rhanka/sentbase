@@ -530,8 +530,9 @@ impl RetainedWalVerifier<'_> {
             if legacy_mismatch {
                 let start = self.offset + FRAME_HEADER_LEN as u64;
                 file.seek(SeekFrom::Start(start)).map_err(io_error)?;
-                let actual = decode_legacy_commit_record(file.by_ref().take(payload_len))
-                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                let actual =
+                    decode_legacy_commit_record(file.by_ref().take(payload_len), payload_len)
+                        .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
                 if &actual != first {
                     return Err(invalid("frame differs from retained Raft record"));
                 }
@@ -569,16 +570,23 @@ impl<R: std::io::Read> std::io::Read for ChecksummedRead<R> {
 const LEGACY_VALUE_TAGS: [&[u8]; 2] = [b"\"Json\"", b"\"Float64\""];
 
 /// Decode a length-validated legacy record from WAL or retained Raft state.
-/// The record streams straight into its typed form: a field type error
-/// stops the read at that field, structured `Float64` values fail on
-/// their opening delimiter, and `Json` values charge depth and size as
-/// they stream. Scratch stays bounded by the reader buffer, the number
-/// token cap, and the charged `Json` budget.
-pub fn decode_legacy_commit_record(reader: impl std::io::Read) -> OpenDbResult<CommitRecord> {
+/// `byte_len` is the caller-verified historical payload length. The record
+/// streams straight into its typed form: a field type error stops the read
+/// at that field, structured `Float64` values fail on their opening
+/// delimiter, quoted `Float64` tokens stop at their token limit while
+/// scanning, and `Json` growth is bounded by the historical length (each
+/// node costs at most its encoded bytes, charged while scanning). Scratch
+/// stays bounded by the reader buffer, the number token cap, and that
+/// historical length.
+pub fn decode_legacy_commit_record(
+    reader: impl std::io::Read,
+    byte_len: u64,
+) -> OpenDbResult<CommitRecord> {
     use serde::Deserialize as _;
 
     let mut deserializer = crate::commit_stream::LegacyDeserializer::new(
         std::io::BufReader::with_capacity(8192, reader),
+        usize::try_from(byte_len).unwrap_or(usize::MAX),
     );
     let record = CommitRecord::deserialize(&mut deserializer)
         .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))?;
@@ -956,7 +964,7 @@ fn decode_frame(
     // Decode new records directly. Legacy JSONB and Float64 values can
     // contain decimal tokens that the workspace JSON parser rounds.
     if has_legacy_value_tag(payload) {
-        decode_legacy_commit_record(std::io::Cursor::new(payload))
+        decode_legacy_commit_record(std::io::Cursor::new(payload), payload.len() as u64)
             .map_err(|error| decode_error(&error))
     } else {
         serde_json::from_slice(payload).map_err(|error| decode_error(&error))
@@ -1014,6 +1022,56 @@ mod tests {
     };
     use crate::range_catalog::RangeDescriptor;
     use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+
+    struct PeakAllocator;
+
+    thread_local! {
+        static ALLOC_TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ALLOC_LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ALLOC_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[global_allocator]
+    static GLOBAL_ALLOCATOR: PeakAllocator = PeakAllocator;
+
+    // The default `GlobalAlloc::realloc` also allocates through this wrapper.
+    unsafe impl std::alloc::GlobalAlloc for PeakAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOC_TRACKING.try_with(|tracking| {
+                if tracking.get() {
+                    let _ = ALLOC_LIVE.try_with(|live| {
+                        let live = live.get() + layout.size();
+                        ALLOC_PEAK.with(|peak| peak.set(peak.get().max(live)));
+                        live
+                    });
+                }
+            });
+            // SAFETY: Forward the allocator caller's layout unchanged.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            let _ = ALLOC_TRACKING.try_with(|tracking| {
+                if tracking.get() {
+                    let _ = ALLOC_LIVE
+                        .try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+                }
+            });
+            // SAFETY: The pointer was allocated by System with this layout.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn peak_allocation_during<R>(work: impl FnOnce() -> R) -> (R, usize) {
+        ALLOC_TRACKING.with(|tracking| tracking.set(true));
+        ALLOC_LIVE.with(|live| live.set(0));
+        ALLOC_PEAK.with(|peak| peak.set(0));
+        let result = work();
+        let peak = ALLOC_PEAK.with(|peak| peak.get());
+        ALLOC_TRACKING.with(|tracking| tracking.set(false));
+        ALLOC_LIVE.with(|live| live.set(0));
+        (result, peak)
+    }
 
     #[tokio::test]
     async fn wal_appends_and_reads_records_in_order() {
@@ -1723,7 +1781,7 @@ mod tests {
         bytes.extend_from_slice(b"]}");
         let mut reader = CountRead(bytes.as_slice(), 0);
 
-        assert!(decode_legacy_commit_record(&mut reader).is_err());
+        assert!(decode_legacy_commit_record(&mut reader, bytes.len() as u64).is_err());
         assert!(
             reader.1 <= 8192,
             "read {} bytes after a type error",
@@ -1749,43 +1807,11 @@ mod tests {
         bytes.extend_from_slice(br#""}}}]}}]}"#);
         let mut reader = CountRead(bytes.as_slice(), 0);
 
-        assert!(decode_legacy_commit_record(&mut reader).is_err());
+        assert!(decode_legacy_commit_record(&mut reader, bytes.len() as u64).is_err());
         assert!(
             reader.1 <= 8192,
             "read {} bytes before rejecting a structured Float64",
             reader.1
-        );
-    }
-
-    #[test]
-    fn round8_rejects_oversized_json_value_while_streaming() {
-        use std::io::Read;
-
-        struct CountRead<R>(R, usize);
-        impl<R: Read> Read for CountRead<R> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let count = self.0.read(buf)?;
-                self.1 += count;
-                Ok(count)
-            }
-        }
-
-        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":["#.to_vec();
-        bytes.extend_from_slice(&b"0,".repeat(2_000_000));
-        bytes.extend_from_slice(br#"0]}}]}}]}"#);
-        let total = bytes.len();
-        let mut reader = CountRead(bytes.as_slice(), 0);
-
-        assert!(decode_legacy_commit_record(&mut reader).is_err());
-        assert!(
-            reader.1 <= MAX_WAL_FRAME_LEN + 8192,
-            "read {} bytes before rejecting an oversized Json value",
-            reader.1
-        );
-        assert!(
-            reader.1 < total,
-            "read the whole {} byte payload before rejecting an oversized Json value",
-            total
         );
     }
 
@@ -1802,12 +1828,69 @@ mod tests {
                 Value::Json(serde_json::json!({marker: 42, "other": true})),
             ),
         ] {
-            let record = decode_legacy_commit_record(payload.as_slice()).expect("decode record");
+            let record = decode_legacy_commit_record(payload.as_slice(), payload.len() as u64)
+                .expect("decode record");
             let Mutation::InsertRow { values, .. } = &record.mutations[0] else {
                 panic!("expected an insert row mutation");
             };
             assert_eq!(values[0].value, expected);
         }
+    }
+
+    #[test]
+    fn round9_decodes_dense_json_array_below_historical_cap() {
+        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":["#.to_vec();
+        bytes.extend_from_slice(&b"0,".repeat(2_000_000));
+        bytes.extend_from_slice(br#"0]}}]}}]}"#);
+
+        let record = decode_legacy_commit_record(bytes.as_slice(), bytes.len() as u64)
+            .expect("decode dense array");
+        let Mutation::InsertRow { values, .. } = &record.mutations[0] else {
+            panic!("expected an insert row mutation");
+        };
+        let Value::Json(serde_json::Value::Array(elements)) = &values[0].value else {
+            panic!("expected a Json array value");
+        };
+        assert_eq!(elements.len(), 2_000_001);
+        assert!(
+            elements
+                .iter()
+                .all(|element| element == &serde_json::json!(0))
+        );
+    }
+
+    #[test]
+    fn round9_rejects_oversized_quoted_float64_with_bounded_peak_allocation() {
+        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Float64":""#.to_vec();
+        bytes.resize(bytes.len() + 8 * 1024 * 1024, b'1');
+        bytes.extend_from_slice(br#""}}}]}}]}"#);
+
+        let (result, peak) = peak_allocation_during(|| {
+            decode_legacy_commit_record(bytes.as_slice(), bytes.len() as u64)
+        });
+        assert!(result.is_err(), "oversized quoted Float64 must be rejected");
+        assert!(
+            peak <= 256 * 1024,
+            "peak allocation {peak} bytes while rejecting an oversized quoted Float64"
+        );
+    }
+
+    #[test]
+    fn round9_rejects_oversized_json_string_with_bounded_peak_allocation() {
+        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":"#.to_vec();
+        bytes.push(b'"');
+        bytes.resize(bytes.len() + 4 * 1024 * 1024, b'x');
+        bytes.extend_from_slice(br#""}}]}}]}"#);
+
+        // The verified historical length is far below the string length, so
+        // scanning must stop at the remaining length, not after buffering it.
+        let (result, peak) =
+            peak_allocation_during(|| decode_legacy_commit_record(bytes.as_slice(), 1024));
+        assert!(result.is_err(), "oversized Json string must be rejected");
+        assert!(
+            peak <= 256 * 1024,
+            "peak allocation {peak} bytes while rejecting an oversized Json string"
+        );
     }
 
     #[test]
