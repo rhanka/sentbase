@@ -151,6 +151,16 @@ test-sql: toolchain ## Run cargo tests for opendb-sql only
 test-node: toolchain ## Run cargo tests for opendb-node only
 	$(TOOLCHAIN_RUN) $(CARGO) test -p opendb-node --locked
 
+# BR01-EX1: the pgwire SCRAM and TLS crates are already locked. Refresh only the
+# opendb-node entry offline (no network, no other resolution), then prove the whole
+# lockfile still differs from LOCK_BASE by nothing but the five declared edges.
+export LOCK_BASE ?= HEAD
+.PHONY: pgwire-lock
+pgwire-lock: toolchain ## Check: refresh the opendb-node lock entry offline, then guard the whole lockfile
+	$(TOOLCHAIN_RUN) $(CARGO) check -p opendb-node --offline
+	$(DOCKER_RUN) -v "$$($(GIT) rev-parse --path-format=absolute --git-common-dir):$$($(GIT) rev-parse --path-format=absolute --git-common-dir):ro" \
+	  -e LOCK_BASE $(TOOLCHAIN_IMAGE) node tools/check-pgwire-lock.mjs
+
 .PHONY: fmt
 fmt: toolchain ## Apply rustfmt to the whole workspace
 	$(TOOLCHAIN_RUN) $(CARGO) fmt --all

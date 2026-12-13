@@ -78,13 +78,13 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Before the next implementation lot, integrate the current `origin/main` and verify it is
     an ancestor of the branch. Preserve the committed work and completed status of Lots 2a and 2b.
   - [x] Lot gate — rerun the branch harness, `make scope-check` and the Lots 2a/2b `make test-node` gates.
-- [ ] **Lot 1 — Direct edges to locked crates (BR01-EX1)**
-  - [ ] Pin the five locked versions and declared features in the node manifest. Populate the
+- [x] **Lot 1 — Direct edges to locked crates (BR01-EX1)**
+  - [x] Pin the five locked versions and declared features in the node manifest. Populate the
     pre-lot cache with `make build` if needed. Add `make pgwire-lock` to refresh via offline,
     package-specific Cargo check against the existing lock and run `tools/check-pgwire-lock.mjs`.
     The guard accepts exactly the five added dependency lines in the `opendb-node` entry against
     `LOCK_BASE` (default `HEAD` before commit). Compare the full lockfile and reject other changes.
-  - [ ] Lot gate — `make pgwire-lock`, `make sbom`, `make check-admission build`. Verify Cargo SBOM
+  - [x] Lot gate — `make pgwire-lock`, `make sbom`, `make check-admission build`. Verify Cargo SBOM
     drift is limited to its manifest input digest and new edges, and the npm SBOM is byte-identical.
 - [x] **Lot 2a — Server stream signatures**
   - [x] In `pgwire.rs`, introduce the common I/O trait and convert 23 server signatures in framing,
