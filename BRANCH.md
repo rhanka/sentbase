@@ -114,3 +114,10 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P1: validate every `unknown` literal against its target column before the source query runs, through the same assignment and coercion as the per-row path, so a rejected literal fails even when the source yields no row.
 - [x] P2: report a BIGINT literal overflow (22003) as soon as the accumulator passes the signed limit, as PostgreSQL 16's `pg_strtoint64_safe` does, so it precedes any later invalid character, while an invalid character reached first stays 22P02.
 - [x] No new source file: round 5 touches `crates/opendb-sql/src/executor.rs` and this file.
+
+## Review round 6 (ChatGPT)
+
+- [x] Reproduce the P1 and the P2 findings on `414e30e` with regression tests that fail before the fixes.
+- [x] P1: a DOUBLE PRECISION `unknown` literal that overflows, or underflows to zero, reports 22003 as PostgreSQL's `float8in` does, while the `Infinity`, `-Infinity` and `NaN` spellings (and subnormal results) stay accepted.
+- [x] P2: BIGINT input checks the accumulator capacity during the scan but the signed range after the whole token is validated, so `9223372036854775808x` reports 22P02 while a capacity overflow reached during the scan still reports 22003.
+- [x] No new source file: round 6 touches `crates/opendb-sql/src/executor.rs` and this file.

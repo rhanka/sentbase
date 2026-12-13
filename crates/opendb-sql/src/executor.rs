@@ -3132,22 +3132,116 @@ fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Opti
             text,
             column_type_name(target),
         )?)),
-        ColumnType::Float64 => Some(Value::Float64(
-            text.trim().parse::<f64>().map_err(|_| invalid())?,
-        )),
+        ColumnType::Float64 => Some(Value::Float64(parse_float64_literal(
+            text,
+            column_type_name(target),
+        )?)),
         ColumnType::Bool => Some(Value::Bool(parse_bool_literal(text).ok_or_else(invalid)?)),
         ColumnType::Text | ColumnType::Timestamp | ColumnType::Json => None,
     })
 }
 
+/// ODB-SQL-23: the DOUBLE PRECISION input function of an `unknown`
+/// literal, following PostgreSQL's `float8in`: a numeric literal that
+/// overflows the type, or underflows all the way to zero, is 22003 — ahead
+/// of any trailing syntax error — while the intentional `Infinity` and
+/// `NaN` spellings stay accepted and a subnormal result is in range.
+fn parse_float64_literal(text: &str, type_name: &str) -> OpenDbResult<f64> {
+    let invalid = || invalid_input_syntax(type_name, text);
+    let trimmed = text.trim();
+    let (prefix, trailing) = split_float64_prefix(trimmed).ok_or_else(invalid)?;
+    let unsigned = prefix.strip_prefix(['+', '-']).unwrap_or(prefix);
+    let value = if unsigned.eq_ignore_ascii_case("nan") {
+        f64::NAN
+    } else if unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity") {
+        if prefix.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        prefix.parse::<f64>().map_err(|_| invalid())?
+    };
+    let intentional_infinity =
+        unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity");
+    if (value.is_infinite() && !intentional_infinity)
+        || (value == 0.0 && mantissa_has_nonzero_digit(prefix))
+    {
+        return Err(numeric_value_out_of_range(type_name, text));
+    }
+    if !trailing.is_empty() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+/// Split `text` into the longest prefix `strtod` would consume as a float8
+/// token — an optional sign, then an `inf` / `infinity` / `nan` word or a
+/// decimal significand with an optional complete exponent — and the rest.
+fn split_float64_prefix(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index = 1;
+    }
+    for word in ["infinity", "inf", "nan"] {
+        let word = word.as_bytes();
+        if bytes.len() >= index + word.len()
+            && bytes[index..index + word.len()].eq_ignore_ascii_case(word)
+        {
+            let end = index + word.len();
+            return Some((&text[..end], &text[end..]));
+        }
+    }
+    let mut seen_digit = false;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        seen_digit = true;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            seen_digit = true;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        let mut end = index + 1;
+        if end < bytes.len() && matches!(bytes[end], b'+' | b'-') {
+            end += 1;
+        }
+        let exponent_start = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > exponent_start {
+            index = end;
+        }
+    }
+    Some((&text[..index], &text[index..]))
+}
+
+/// Whether the significand of a scanned float prefix (the part before any
+/// exponent) contains a nonzero digit, so a zero result means the literal
+/// underflowed rather than naming zero itself.
+fn mantissa_has_nonzero_digit(prefix: &str) -> bool {
+    prefix
+        .bytes()
+        .take_while(|byte| !matches!(byte, b'e' | b'E'))
+        .any(|byte| matches!(byte, b'1'..=b'9'))
+}
+
 /// ODB-SQL-23: the BIGINT input function of an `unknown` literal, following
 /// PostgreSQL 16's `pg_strtoint64_safe`: surrounding whitespace, one optional
 /// sign, an optional `0x` / `0o` / `0b` base prefix, and single underscores
-/// between digits. The scan reports errors in the order it meets them, as
-/// `pg_strtoint64_safe` does: the accumulator overflow (22003) fires as soon
-/// as a digit pushes the magnitude past the signed limit, before any later
-/// invalid character is even looked at, while an invalid character reached
-/// first stays the syntax error (22P02).
+/// between digits. The scanner checks the accumulator capacity during the
+/// scan, but the final signed range only after the whole token is
+/// validated, so a trailing syntax error (22P02) wins over the signed
+/// range (22003) while the magnitude fits the capacity, and a capacity
+/// overflow reached first stays 22003.
 fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
     let trimmed = text.trim();
     let (negative, unsigned) = match trimmed.strip_prefix('-') {
@@ -3180,12 +3274,14 @@ fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
 /// ODB-SQL-23: accumulate the magnitude of a BIGINT literal in the given
 /// radix, guarding the separator rules of `pg_strtoint64_safe`: one underscore
 /// is allowed between two digits, and immediately after a non-decimal base
-/// prefix, never before the first digit nor after the last one. A digit that
-/// pushes the magnitude past `limit` is the overflow (22003) at once,
-/// exactly as `pg_strtoint64_safe` reports it, so it wins over every
-/// character after it; an invalid character met first is the syntax error
-/// (22P02). The accumulator therefore never exceeds the signed limit, and
-/// the `u128` arithmetic cannot overflow either.
+/// prefix, never before the first digit nor after the last one. The
+/// accumulator capacity is checked during the scan, as `pg_strtoint64_safe`
+/// does: a digit consumed while the magnitude already exceeds
+/// 2^63 / radix is the overflow (22003) at once, ahead of every character
+/// after it. The signed `limit` is judged only after the whole token has
+/// been validated, so a trailing syntax error (22P02) wins over the signed
+/// range. The accumulator therefore stays below 2^63 + radix, and the
+/// `u128` arithmetic cannot overflow either.
 fn scan_int64_magnitude(
     digits: &str,
     radix: u32,
@@ -3194,6 +3290,7 @@ fn scan_int64_magnitude(
     text: &str,
     type_name: &str,
 ) -> OpenDbResult<u128> {
+    let capacity = 9_223_372_036_854_775_808_u128 / u128::from(radix);
     let bytes = digits.as_bytes();
     let digit_at = |index: usize| {
         bytes
@@ -3205,11 +3302,11 @@ fn scan_int64_magnitude(
     for (index, byte) in bytes.iter().enumerate() {
         match digit_at(index) {
             Some(digit) => {
-                seen_digit = true;
-                magnitude = magnitude * u128::from(radix) + u128::from(digit);
-                if magnitude > limit {
+                if magnitude > capacity {
                     return Err(numeric_value_out_of_range(type_name, text));
                 }
+                seen_digit = true;
+                magnitude = magnitude * u128::from(radix) + u128::from(digit);
             }
             None if *byte == b'_' => {
                 let allowed = seen_digit || (prefixed && index == 0);
@@ -3222,6 +3319,9 @@ fn scan_int64_magnitude(
     }
     if !seen_digit {
         return Err(invalid_input_syntax(type_name, text));
+    }
+    if magnitude > limit {
+        return Err(numeric_value_out_of_range(type_name, text));
     }
     Ok(magnitude)
 }
@@ -7437,30 +7537,26 @@ mod tests {
     }
 
     #[test]
-    fn review_r5_bigint_overflow_precedes_a_trailing_syntax_error() {
+    fn review_r6_bigint_trailing_syntax_error_precedes_the_signed_range_check() {
         let mut engine = SqlEngine::default();
         engine
             .execute(parse("CREATE TABLE whole (id BIGINT)").unwrap())
             .unwrap();
         let commits_before = engine.commits().len();
-        // PostgreSQL 16's `pg_strtoint64_safe` reports the overflow as soon
-        // as the accumulator passes the signed limit, so a literal that
-        // overflows before its trailing invalid character, separator or
-        // letter is 22003 and never reaches the syntax check.
+        // PostgreSQL 16's `pg_strtoint64_safe` (numutils.c) checks the
+        // accumulator capacity during the scan — a magnitude already past
+        // 2^63 / radix before a digit is 22003 at once — but validates the
+        // final signed range only after the whole token is validated, so
+        // trailing syntax errors win over the signed range while the
+        // magnitude still fits the accumulator capacity.
         for sql in [
-            "INSERT INTO whole SELECT '92233720368547758080x'",
             "INSERT INTO whole SELECT '9223372036854775808x'",
+            "INSERT INTO whole SELECT '9223372036854775809x'",
             "INSERT INTO whole SELECT '-9223372036854775809x'",
             "INSERT INTO whole SELECT '9223372036854775808_'",
+            "INSERT INTO whole SELECT '922337203685477581_x'",
             "INSERT INTO whole SELECT '0x8000000000000000x'",
-            "INSERT INTO whole SELECT '999999999999999999999999999999x'",
-        ] {
-            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
-            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
-        }
-        // An invalid character reached before the accumulator overflows
-        // keeps the syntax error, including at the exact signed bounds.
-        for sql in [
+            "INSERT INTO whole SELECT '0x800000000000000fx'",
             "INSERT INTO whole SELECT '9223372036854775807x'",
             "INSERT INTO whole SELECT '-9223372036854775808x'",
             "INSERT INTO whole SELECT '12x999999999999999999999'",
@@ -7469,6 +7565,132 @@ mod tests {
             let error = engine.execute(parse(sql).unwrap()).unwrap_err();
             assert!(error.to_string().contains("22P02:"), "{sql}: {error}");
         }
+        // The capacity overflow fires during the scan, ahead of every
+        // character after the digit that crosses it.
+        for sql in [
+            "INSERT INTO whole SELECT '9223372036854775810x'",
+            "INSERT INTO whole SELECT '92233720368547758080x'",
+            "INSERT INTO whole SELECT '10000000000000000000x'",
+            "INSERT INTO whole SELECT '9223372036854775810__1'",
+            "INSERT INTO whole SELECT '18446744073709551615__1'",
+            "INSERT INTO whole SELECT '999999999999999999999999999999x'",
+            "INSERT INTO whole SELECT '0x8000000000000010x'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        // A syntactically clean token is judged by the signed range.
+        for sql in [
+            "INSERT INTO whole SELECT '9223372036854775808'",
+            "INSERT INTO whole SELECT '-9223372036854775809'",
+            "INSERT INTO whole SELECT '92233720368547758080'",
+            "INSERT INTO whole SELECT '0x8000000000000000'",
+            "INSERT INTO whole SELECT '999999999999999999999999999999'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
         assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r6_float_literal_overflow_and_underflow_are_22003() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE measured (ratio DOUBLE PRECISION)").unwrap())
+            .unwrap();
+        let commits_before = engine.commits().len();
+        // PostgreSQL's `float8in` reports a numeric literal that overflows
+        // DOUBLE PRECISION, or underflows all the way to zero, as 22003;
+        // the intentional Infinity and NaN spellings stay accepted.
+        for sql in [
+            "INSERT INTO measured SELECT '1e999'",
+            "INSERT INTO measured SELECT '-1e999'",
+            "INSERT INTO measured SELECT '1.7976931348623159e308'",
+            "INSERT INTO measured SELECT '1e-999'",
+            "INSERT INTO measured SELECT '-1e-999'",
+            "INSERT INTO measured SELECT '2e-324'",
+            "INSERT INTO measured SELECT '1e999x'",
+            "INSERT INTO measured SELECT '1e999' FROM generate_series(2, 1)",
+            "INSERT INTO measured SELECT '1e-999' FROM generate_series(2, 1)",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        for sql in [
+            "INSERT INTO measured SELECT 'abc'",
+            "INSERT INTO measured SELECT 'nanx'",
+            "INSERT INTO measured SELECT '1.5x'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22P02:"), "{sql}: {error}");
+        }
+        assert_eq!(engine.commits().len(), commits_before);
+        for (sql, expected) in [
+            (
+                "INSERT INTO measured SELECT 'Infinity' RETURNING ratio",
+                Value::Float64(f64::INFINITY),
+            ),
+            (
+                "INSERT INTO measured SELECT '-Infinity' RETURNING ratio",
+                Value::Float64(f64::NEG_INFINITY),
+            ),
+            (
+                "INSERT INTO measured SELECT '+Infinity' RETURNING ratio",
+                Value::Float64(f64::INFINITY),
+            ),
+            (
+                "INSERT INTO measured SELECT 'inf' RETURNING ratio",
+                Value::Float64(f64::INFINITY),
+            ),
+            (
+                "INSERT INTO measured SELECT '1.7976931348623157e308' RETURNING ratio",
+                Value::Float64(f64::MAX),
+            ),
+            (
+                "INSERT INTO measured SELECT '0e999' RETURNING ratio",
+                Value::Float64(0.0),
+            ),
+            (
+                "INSERT INTO measured SELECT '0e-999' RETURNING ratio",
+                Value::Float64(0.0),
+            ),
+        ] {
+            let QueryResult::Rows { rows, .. } = engine.execute(parse(sql).unwrap()).unwrap()
+            else {
+                panic!("expected rows for {sql}");
+            };
+            assert_eq!(rows, vec![vec![expected]], "{sql}");
+        }
+        // A subnormal result is in range: only underflow to zero errors.
+        for sql in [
+            "INSERT INTO measured SELECT '1e-320' RETURNING ratio",
+            "INSERT INTO measured SELECT '2.5e-324' RETURNING ratio",
+        ] {
+            let QueryResult::Rows { rows, .. } = engine.execute(parse(sql).unwrap()).unwrap()
+            else {
+                panic!("expected rows for {sql}");
+            };
+            let [row] = rows.as_slice() else {
+                panic!("expected one row for {sql}: {rows:?}");
+            };
+            let [Value::Float64(v)] = row.as_slice() else {
+                panic!("expected one float for {sql}: {row:?}");
+            };
+            assert!(*v != 0.0 && v.is_subnormal(), "{sql}: {v}");
+        }
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO measured SELECT 'NaN' RETURNING ratio").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        let [row] = rows.as_slice() else {
+            panic!("expected one row: {rows:?}");
+        };
+        let [Value::Float64(v)] = row.as_slice() else {
+            panic!("expected one float: {row:?}");
+        };
+        assert!(v.is_nan(), "{v}");
     }
 }
