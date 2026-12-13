@@ -1,21 +1,17 @@
 use crate::archive_manifest::{ArchiveObjectPointer, RecoveryArtifactPointer};
 use crate::range_catalog::RangeDescriptor;
 use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+use serde::de::{self, Deserializer, MapAccess, VariantAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum Value {
     Int64(i64),
     Text(String),
     Bool(bool),
-    Float64(
-        #[serde(
-            serialize_with = "serialize_finite_float",
-            deserialize_with = "deserialize_finite_float"
-        )]
-        f64,
-    ),
+    Float64(#[serde(serialize_with = "serialize_finite_float")] f64),
     Timestamp(i64),
     Json(serde_json::Value),
     /// Canonical JSON text with exact numbers for equality and replay.
@@ -40,23 +36,135 @@ fn serialize_finite_float<S: serde::Serializer>(
     serializer.serialize_f64(*value)
 }
 
-fn deserialize_finite_float<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<f64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Float {
-        Decimal(String),
-        Number(f64),
-    }
-    let value = match Float::deserialize(deserializer)? {
-        Float::Decimal(decimal) => decimal.parse().map_err(serde::de::Error::custom)?,
-        Float::Number(value) => value,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonKeyFields {
+    canonical: String,
+    #[serde(default)]
+    json: Option<String>,
+}
+
+/// Legacy `Json` payloads keep exact decimal tokens that the generic JSON
+/// reader rounds or rejects. Capture the raw token text for this one
+/// value, then apply the exact-decimal normalization to it alone.
+fn legacy_json_value<E: de::Error>(raw: &RawValue) -> Result<Value, E> {
+    let json = crate::jsonb::Jsonb::parse_wal(raw.get()).map_err(de::Error::custom)?;
+    let canonical = json.canonical_key();
+    let text = json.to_string();
+    Ok(match json.into_native() {
+        Ok(native) if crate::row_projection::jsonb_key(&native) == canonical => Value::Json(native),
+        _ => Value::JsonKey {
+            canonical,
+            json: Some(text),
+        },
+    })
+}
+
+fn legacy_float_value<E: de::Error>(raw: &RawValue) -> Result<f64, E> {
+    let text = raw.get();
+    let token: String = if text.starts_with('"') {
+        serde_json::from_str(text).map_err(de::Error::custom)?
+    } else {
+        text.to_owned()
     };
+    let value: f64 = token.parse().map_err(de::Error::custom)?;
     if value.is_finite() {
         Ok(value)
     } else {
-        Err(serde::de::Error::custom("expected a finite Float64"))
+        Err(de::Error::custom("expected a finite Float64"))
+    }
+}
+
+const VALUE_VARIANTS: &[&str] = &[
+    "Int64",
+    "Text",
+    "Bool",
+    "Float64",
+    "Timestamp",
+    "Json",
+    "JsonKey",
+    "Null",
+];
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a storage value")
+            }
+
+            fn visit_str<E: de::Error>(self, variant: &str) -> Result<Value, E> {
+                match variant {
+                    "Null" => Ok(Value::Null),
+                    other => Err(de::Error::unknown_variant(other, VALUE_VARIANTS)),
+                }
+            }
+
+            fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
+                let (variant, variant_access) = data.variant::<String>()?;
+                let value = match variant.as_str() {
+                    "Int64" => Value::Int64(variant_access.newtype_variant()?),
+                    "Text" => Value::Text(variant_access.newtype_variant()?),
+                    "Bool" => Value::Bool(variant_access.newtype_variant()?),
+                    "Timestamp" => Value::Timestamp(variant_access.newtype_variant()?),
+                    "Float64" => Value::Float64(legacy_float_value(
+                        &variant_access.newtype_variant::<Box<RawValue>>()?,
+                    )?),
+                    "Json" => {
+                        legacy_json_value(&variant_access.newtype_variant::<Box<RawValue>>()?)?
+                    }
+                    "JsonKey" => {
+                        let fields: JsonKeyFields = variant_access.newtype_variant()?;
+                        Value::JsonKey {
+                            canonical: fields.canonical,
+                            json: fields.json,
+                        }
+                    }
+                    "Null" => {
+                        variant_access.unit_variant()?;
+                        Value::Null
+                    }
+                    other => return Err(de::Error::unknown_variant(other, VALUE_VARIANTS)),
+                };
+                Ok(value)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom("empty storage value"));
+                };
+                let value = match key.as_str() {
+                    "Int64" => Value::Int64(map.next_value()?),
+                    "Text" => Value::Text(map.next_value()?),
+                    "Bool" => Value::Bool(map.next_value()?),
+                    "Timestamp" => Value::Timestamp(map.next_value()?),
+                    "Float64" => {
+                        Value::Float64(legacy_float_value(&map.next_value::<Box<RawValue>>()?)?)
+                    }
+                    "Json" => legacy_json_value(&map.next_value::<Box<RawValue>>()?)?,
+                    "JsonKey" => {
+                        let fields: JsonKeyFields = map.next_value()?;
+                        Value::JsonKey {
+                            canonical: fields.canonical,
+                            json: fields.json,
+                        }
+                    }
+                    "Null" => {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                        Value::Null
+                    }
+                    other => return Err(de::Error::unknown_variant(other, VALUE_VARIANTS)),
+                };
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("storage value has multiple variants"));
+                }
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_enum("Value", VALUE_VARIANTS, ValueVisitor)
     }
 }
 
