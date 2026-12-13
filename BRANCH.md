@@ -107,3 +107,10 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P1: drop the BIGINT and TEXT assignment casts to TIMESTAMP from the matrix, so a typed integer or a typed TEXT source is refused with 42804 while an `unknown` literal is still parsed by the timestamp input function.
 - [x] P2: implement PostgreSQL 16's BIGINT input syntax for an `unknown` literal — surrounding whitespace, one optional sign, single digit separators, and the `0x` / `0o` / `0b` base prefixes — with the 22P02 syntax error still ahead of the 22003 range error.
 - [x] No new source file: round 4 touches `crates/opendb-sql/src/executor.rs` and this file.
+
+## Review round 5 (ChatGPT)
+
+- [x] Reproduce the P1 and the P2 findings on `83ceac9` with regression tests that fail before the fixes.
+- [x] P1: validate every `unknown` literal against its target column before the source query runs, through the same assignment and coercion as the per-row path, so a rejected literal fails even when the source yields no row.
+- [x] P2: report a BIGINT literal overflow (22003) as soon as the accumulator passes the signed limit, as PostgreSQL 16's `pg_strtoint64_safe` does, so it precedes any later invalid character, while an invalid character reached first stays 22P02.
+- [x] No new source file: round 5 touches `crates/opendb-sql/src/executor.rs` and this file.

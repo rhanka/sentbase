@@ -724,6 +724,11 @@ impl SqlEngine {
                 )));
             }
         }
+        // PostgreSQL also coerces every `unknown` constant against its
+        // target type at analysis time, before the source runs, so a
+        // literal the target input function rejects fails even when the
+        // source yields no row for the per-row assignment to judge.
+        validate_unknown_source_literals(&query, &source_types, &targets, &table)?;
         let PreparedQuery::Read {
             result: QueryResult::Rows {
                 rows: source_rows, ..
@@ -3075,6 +3080,48 @@ fn assign_source_value(
     Ok(())
 }
 
+/// ODB-SQL-23: validate every `unknown` text literal of an
+/// INSERT ... SELECT source against its target column, before the source
+/// query runs. PostgreSQL coerces such a constant during analysis, so the
+/// check fires even when the source yields no row. Only a bare literal in
+/// a SELECT-expression or series projection is `unknown`; every other
+/// source shape carries a fixed type and has nothing to resolve here.
+fn validate_unknown_source_literals(
+    query: &Statement,
+    source_types: &[InsertSourceType],
+    targets: &[ColumnDefinition],
+    table: &str,
+) -> OpenDbResult<()> {
+    use crate::ast::SelectExpr;
+    let items = match query {
+        Statement::SelectExpr { items } | Statement::SelectSeries { items, .. } => items,
+        _ => return Ok(()),
+    };
+    for (item, (source_type, target)) in items.iter().zip(source_types.iter().zip(targets)) {
+        if *source_type != InsertSourceType::Unknown {
+            continue;
+        }
+        let SelectExpr::Literal(Value::Text(text)) = &item.expr else {
+            continue;
+        };
+        // Judge the literal through the same assignment and coercion the
+        // per-row path applies, so an empty source reports the same error
+        // a row would: the input function for BIGINT, DOUBLE PRECISION
+        // and BOOLEAN, the JSON parser for JSONB, and the materialized
+        // type check an unparsable TIMESTAMP text falls through to.
+        let mut value = Value::Text(text.clone());
+        assign_source_value(&mut value, source_type, &target.data_type)?;
+        let value = coerce_value(value, &target.data_type)?;
+        if !value.is_null() && !value_matches_type(&value, &target.data_type) {
+            return Err(OpenDbError::InvalidInput(format!(
+                "42804: value for column {} on table {table} does not match {:?}",
+                target.name, target.data_type
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// ODB-SQL-23: resolve an `unknown` text literal through the input
 /// function of the target column type. `None` means the literal passes
 /// through unchanged.
@@ -3094,12 +3141,13 @@ fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Opti
 }
 
 /// ODB-SQL-23: the BIGINT input function of an `unknown` literal, following
-/// PostgreSQL 16's `pg_strtoint64`: surrounding whitespace, one optional
+/// PostgreSQL 16's `pg_strtoint64_safe`: surrounding whitespace, one optional
 /// sign, an optional `0x` / `0o` / `0b` base prefix, and single underscores
-/// between digits. The whole literal is scanned before the range check, so a
-/// malformed literal is a syntax error (22P02) even when its leading digits
-/// already overflow, and a well-formed one that does not fit is an overflow
-/// (22003), as `int8in` reports them.
+/// between digits. The scan reports errors in the order it meets them, as
+/// `pg_strtoint64_safe` does: the accumulator overflow (22003) fires as soon
+/// as a digit pushes the magnitude past the signed limit, before any later
+/// invalid character is even looked at, while an invalid character reached
+/// first stays the syntax error (22P02).
 fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
     let trimmed = text.trim();
     let (negative, unsigned) = match trimmed.strip_prefix('-') {
@@ -3114,17 +3162,14 @@ fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
         [b'0', b'b' | b'B', ..] => (2, &unsigned[2..]),
         _ => (10, unsigned),
     };
-    let magnitude = scan_int64_magnitude(digits, radix, radix != 10, text, type_name)?;
     // The most negative BIGINT has a magnitude of 2^63, one more than the
-    // largest positive value.
+    // largest positive value, so the signed limit depends on the sign.
     let limit: u128 = if negative {
         9_223_372_036_854_775_808
     } else {
         i64::MAX as u128
     };
-    if magnitude > limit {
-        return Err(numeric_value_out_of_range(type_name, text));
-    }
+    let magnitude = scan_int64_magnitude(digits, radix, radix != 10, limit, text, type_name)?;
     if negative {
         Ok((-(magnitude as i128)) as i64)
     } else {
@@ -3133,13 +3178,19 @@ fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
 }
 
 /// ODB-SQL-23: accumulate the magnitude of a BIGINT literal in the given
-/// radix, guarding the separator rules of `pg_strtoint64`: one underscore is
-/// allowed between two digits, and immediately after a non-decimal base
-/// prefix, never before the first digit nor after the last one.
+/// radix, guarding the separator rules of `pg_strtoint64_safe`: one underscore
+/// is allowed between two digits, and immediately after a non-decimal base
+/// prefix, never before the first digit nor after the last one. A digit that
+/// pushes the magnitude past `limit` is the overflow (22003) at once,
+/// exactly as `pg_strtoint64_safe` reports it, so it wins over every
+/// character after it; an invalid character met first is the syntax error
+/// (22P02). The accumulator therefore never exceeds the signed limit, and
+/// the `u128` arithmetic cannot overflow either.
 fn scan_int64_magnitude(
     digits: &str,
     radix: u32,
     prefixed: bool,
+    limit: u128,
     text: &str,
     type_name: &str,
 ) -> OpenDbResult<u128> {
@@ -3150,23 +3201,14 @@ fn scan_int64_magnitude(
             .and_then(|byte| char::from(*byte).to_digit(radix))
     };
     let mut magnitude: u128 = 0;
-    let mut overflow = false;
     let mut seen_digit = false;
     for (index, byte) in bytes.iter().enumerate() {
         match digit_at(index) {
             Some(digit) => {
                 seen_digit = true;
-                // A literal far beyond BIGINT must not panic mid-scan: it is
-                // already an overflow, and the remaining digits still have to
-                // be validated for the syntax error to keep priority.
-                if !overflow {
-                    match magnitude
-                        .checked_mul(u128::from(radix))
-                        .and_then(|value| value.checked_add(u128::from(digit)))
-                    {
-                        Some(value) => magnitude = value,
-                        None => overflow = true,
-                    }
+                magnitude = magnitude * u128::from(radix) + u128::from(digit);
+                if magnitude > limit {
+                    return Err(numeric_value_out_of_range(type_name, text));
                 }
             }
             None if *byte == b'_' => {
@@ -3180,9 +3222,6 @@ fn scan_int64_magnitude(
     }
     if !seen_digit {
         return Err(invalid_input_syntax(type_name, text));
-    }
-    if overflow {
-        return Err(numeric_value_out_of_range(type_name, text));
     }
     Ok(magnitude)
 }
@@ -7151,9 +7190,10 @@ mod tests {
             let error = engine.execute(parse(sql).unwrap()).unwrap_err();
             assert!(error.to_string().contains("22003:"), "{sql}: {error}");
         }
-        // A malformed literal keeps the input-function syntax error.
+        // A malformed literal that still fits before the bad character
+        // keeps the input-function syntax error.
         let error = engine
-            .execute(parse("INSERT INTO whole SELECT '9223372036854775808x'").unwrap())
+            .execute(parse("INSERT INTO whole SELECT '9223372036854775807x'").unwrap())
             .unwrap_err();
         assert!(error.to_string().contains("22P02:"), "{error}");
         assert_eq!(engine.commits().len(), commits_before);
@@ -7327,6 +7367,107 @@ mod tests {
         ] {
             let error = engine.execute(parse(sql).unwrap()).unwrap_err();
             assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r5_unknown_literal_is_checked_when_the_source_is_empty() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse(
+                "CREATE TABLE dst (id BIGINT, payload JSONB, at TIMESTAMP, flag BOOLEAN, ratio DOUBLE PRECISION)",
+            )
+            .unwrap())
+            .unwrap();
+        let commits_before = engine.commits().len();
+        // PostgreSQL coerces an `unknown` constant while it analyses the
+        // statement, independently of source cardinality, so a literal the
+        // target input function rejects fails even though
+        // `generate_series(2, 1)` yields no row to assign. Each case keeps
+        // the other literals valid, so the named target is the one judged.
+        for (sql, code) in [
+            (
+                "INSERT INTO dst SELECT '9223372036854775808', '{}', '2024-01-02 03:04:05', 'true', '1.5' FROM generate_series(2, 1)",
+                "22003:",
+            ),
+            (
+                "INSERT INTO dst SELECT 'abc', '{}', '2024-01-02 03:04:05', 'true', '1.5' FROM generate_series(2, 1)",
+                "22P02:",
+            ),
+            (
+                "INSERT INTO dst SELECT '1', 'not json', '2024-01-02 03:04:05', 'true', '1.5' FROM generate_series(2, 1)",
+                "22P02:",
+            ),
+            (
+                "INSERT INTO dst SELECT '1', '{}', 'not-a-time', 'true', '1.5' FROM generate_series(2, 1)",
+                "42804:",
+            ),
+            (
+                "INSERT INTO dst SELECT '1', '{}', '2024-01-02 03:04:05', 'maybe', '1.5' FROM generate_series(2, 1)",
+                "22P02:",
+            ),
+            (
+                "INSERT INTO dst SELECT '1', '{}', '2024-01-02 03:04:05', 'true', 'abc' FROM generate_series(2, 1)",
+                "22P02:",
+            ),
+            (
+                "INSERT INTO dst (id) SELECT '12x' FROM generate_series(2, 1)",
+                "22P02:",
+            ),
+            (
+                "INSERT INTO dst (id) SELECT 'abc' FROM generate_series(1, 3) AS g(n) WHERE n > 10",
+                "22P02:",
+            ),
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(code), "{sql}: {error}");
+        }
+        assert_eq!(engine.commits().len(), commits_before);
+        // Literals every target input function accepts still insert the
+        // zero rows the empty source produces.
+        let result = engine
+            .execute(parse(
+                "INSERT INTO dst SELECT '42', '{}', '2024-01-02 03:04:05', 'true', '1.5' FROM generate_series(2, 1)",
+            )
+            .unwrap())
+            .unwrap();
+        assert!(matches!(result, QueryResult::Command { tag } if tag == "INSERT 0 0"));
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r5_bigint_overflow_precedes_a_trailing_syntax_error() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE whole (id BIGINT)").unwrap())
+            .unwrap();
+        let commits_before = engine.commits().len();
+        // PostgreSQL 16's `pg_strtoint64_safe` reports the overflow as soon
+        // as the accumulator passes the signed limit, so a literal that
+        // overflows before its trailing invalid character, separator or
+        // letter is 22003 and never reaches the syntax check.
+        for sql in [
+            "INSERT INTO whole SELECT '92233720368547758080x'",
+            "INSERT INTO whole SELECT '9223372036854775808x'",
+            "INSERT INTO whole SELECT '-9223372036854775809x'",
+            "INSERT INTO whole SELECT '9223372036854775808_'",
+            "INSERT INTO whole SELECT '0x8000000000000000x'",
+            "INSERT INTO whole SELECT '999999999999999999999999999999x'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        // An invalid character reached before the accumulator overflows
+        // keeps the syntax error, including at the exact signed bounds.
+        for sql in [
+            "INSERT INTO whole SELECT '9223372036854775807x'",
+            "INSERT INTO whole SELECT '-9223372036854775808x'",
+            "INSERT INTO whole SELECT '12x999999999999999999999'",
+            "INSERT INTO whole SELECT '0x7fffffffffffffffx'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22P02:"), "{sql}: {error}");
         }
         assert_eq!(engine.commits().len(), commits_before);
     }
