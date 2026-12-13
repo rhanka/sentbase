@@ -114,16 +114,24 @@ pub fn dump_perf_counters_to_stderr() {
 /// durable and turned its successful commit into an error response. Write
 /// results are therefore discarded, and a poisoned registry is recovered
 /// instead of panicking. A sink that itself panics can still unwind through
-/// `writeln!`; callers on a commit path guard the call accordingly.
+/// `writeln!`; the WAL diagnostic consumer guards the call accordingly.
+///
+/// The registry lock is released before the first write: the counters are
+/// snapshotted under the lock, then written with no lock held. A sink whose
+/// write never returns therefore parks only the thread performing the dump,
+/// never every later `Span::start` or `register_counter` call that needs the
+/// registry. Callers gate on `perf_enabled` (the stderr helper does, and the
+/// WAL consumer only receives submissions made while perf timing is enabled),
+/// so this helper itself does not re-check it.
 pub fn dump_perf_counters_to(sink: &mut dyn std::io::Write) {
-    if !perf_enabled() {
-        return;
-    }
-    let registry = match PERF_REGISTRY.lock() {
-        Ok(registry) => registry,
-        Err(poisoned) => poisoned.into_inner(),
+    let counters: Vec<&'static PerfCounter> = {
+        let registry = match PERF_REGISTRY.lock() {
+            Ok(registry) => registry,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        registry.clone()
     };
-    for counter in registry.iter() {
+    for counter in counters.iter() {
         let (total_ns, calls) = counter.snapshot();
         let total_ms = total_ns as f64 / 1_000_000.0;
         let mean_us = if calls > 0 {
@@ -163,9 +171,6 @@ mod tests {
 
     #[test]
     fn dump_to_a_rejecting_sink_does_not_panic() {
-        if !perf_enabled() {
-            return;
-        }
         struct RejectingSink;
         impl std::io::Write for RejectingSink {
             fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
@@ -185,6 +190,75 @@ mod tests {
         static C: PerfCounter = PerfCounter::new("dump.test");
         register_counter(&C);
         dump_perf_counters_to(&mut RejectingSink);
+    }
+
+    /// A sink that announces every write, then parks until the test releases
+    /// it. The release gate is shared so the parked dump thread can finish.
+    struct BlockingSink {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl std::io::Write for BlockingSink {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let (lock, released) = &*self.release;
+            let mut open = lock.lock().expect("release gate poisoned");
+            while !*open {
+                open = released
+                    .wait(open)
+                    .expect("release gate poisoned while waiting");
+            }
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Round 5 regression: the dump used to hold the registry lock for the
+    /// whole write loop, so a sink that never returns also blocked every
+    /// later counter registration. While the dump is parked in the sink, a
+    /// registration must still complete promptly; holding the lock during
+    /// I/O fails this test by timeout.
+    #[test]
+    fn dump_does_not_hold_the_registry_lock_during_sink_io() {
+        use std::sync::mpsc;
+        use std::time::Duration as StdDuration;
+
+        static DUMPED: PerfCounter = PerfCounter::new("lock-during-io.dumped");
+        static LATE: PerfCounter = PerfCounter::new("lock-during-io.late");
+        register_counter(&DUMPED);
+
+        let release =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let dump_release = release.clone();
+        let dump = std::thread::spawn(move || {
+            let mut sink = BlockingSink {
+                entered: entered_tx,
+                release: dump_release,
+            };
+            dump_perf_counters_to(&mut sink);
+        });
+        entered_rx
+            .recv_timeout(StdDuration::from_secs(10))
+            .expect("dump must reach the blocking sink");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            register_counter(&LATE);
+            let _ = done_tx.send(());
+        });
+        let registered = done_rx.recv_timeout(StdDuration::from_secs(10));
+        {
+            let (lock, released) = &*release;
+            *lock.lock().expect("release gate poisoned") = true;
+            released.notify_all();
+        }
+        dump.join().expect("dump thread must finish after release");
+        registered.expect("registry lock must be free while the sink is blocked");
     }
 
     #[test]
