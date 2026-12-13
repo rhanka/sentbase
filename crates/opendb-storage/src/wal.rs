@@ -1790,6 +1790,27 @@ mod tests {
     }
 
     #[test]
+    fn round9_decodes_json_object_containing_former_number_marker_key() {
+        let marker = "$opendb-legacy-number\u{0}v1";
+        for (payload, expected) in [
+            (
+                br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":{"$opendb-legacy-number\u0000v1":"1.5"}}}]}}]}"#.to_vec(),
+                Value::Json(serde_json::json!({marker: "1.5"})),
+            ),
+            (
+                br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":{"$opendb-legacy-number\u0000v1":42,"other":true}}}]}}]}"#.to_vec(),
+                Value::Json(serde_json::json!({marker: 42, "other": true})),
+            ),
+        ] {
+            let record = decode_legacy_commit_record(payload.as_slice()).expect("decode record");
+            let Mutation::InsertRow { values, .. } = &record.mutations[0] else {
+                panic!("expected an insert row mutation");
+            };
+            assert_eq!(values[0].value, expected);
+        }
+    }
+
+    #[test]
     fn round5_recovers_large_legacy_wal_frame() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("commit.wal");
