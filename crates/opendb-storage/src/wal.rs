@@ -782,10 +782,19 @@ impl<R: std::io::Read> std::io::Read for ChecksummedRead<R> {
 const LEGACY_VALUE_TAGS: [&[u8]; 2] = [b"\"Json\"", b"\"Float64\""];
 
 /// Decode a length-validated legacy record from WAL or retained Raft state.
+/// The record streams straight into its typed form: a field type error
+/// stops the read at that field, and scratch stays bounded by the reader
+/// buffer plus the affected `Json` or `Float64` value being normalized.
 pub fn decode_legacy_commit_record(reader: impl std::io::Read) -> OpenDbResult<CommitRecord> {
-    let raw = crate::jsonb::Jsonb::parse_wal_reader(std::io::BufReader::new(reader))?;
-    decode_normalized_legacy(raw)
-        .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))
+    use serde::Deserialize as _;
+
+    let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+    let record = CommitRecord::deserialize(&mut deserializer)
+        .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))?;
+    deserializer
+        .end()
+        .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))?;
+    Ok(record)
 }
 
 fn has_legacy_value_tag(payload: &[u8]) -> bool {
@@ -1156,96 +1165,10 @@ fn decode_frame(
     // Decode new records directly. Legacy JSONB and Float64 values can
     // contain decimal tokens that the workspace JSON parser rounds.
     if has_legacy_value_tag(payload) {
-        let text = std::str::from_utf8(payload).map_err(|error| decode_error(&error))?;
-        let raw = crate::jsonb::Jsonb::parse_wal(text).map_err(|error| decode_error(&error))?;
-        decode_normalized_legacy(raw).map_err(|error| decode_error(&error))
+        decode_legacy_commit_record(std::io::Cursor::new(payload))
+            .map_err(|error| decode_error(&error))
     } else {
         serde_json::from_slice(payload).map_err(|error| decode_error(&error))
-    }
-}
-
-fn decode_normalized_legacy(mut raw: crate::jsonb::Jsonb) -> serde_json::Result<CommitRecord> {
-    normalize_legacy_values(&mut raw);
-    serde_json::from_value(raw.into_native()?)
-}
-
-fn normalize_legacy_values(record: &mut crate::jsonb::Jsonb) {
-    use crate::jsonb::Jsonb;
-    fn field<'a>(value: &'a mut Jsonb, name: &str) -> Option<&'a mut Jsonb> {
-        match value {
-            Jsonb::Object(fields) => fields.get_mut(name),
-            _ => None,
-        }
-    }
-    fn normalize(value: &mut Jsonb) {
-        let Jsonb::Object(variants) = value else {
-            return;
-        };
-        // Match only typed storage values. JSONB objects may use any of
-        // these strings as ordinary keys.
-        if let Some(value @ Jsonb::Number(_)) = variants.get_mut("Float64") {
-            let number = value.to_string();
-            *value = Jsonb::Scalar(serde_json::Value::String(number));
-        } else if let Some(json) = variants.get("Json") {
-            let text = json.to_string();
-            let canonical = json.canonical_key();
-            if serde_json::from_str(&text)
-                .is_ok_and(|native| crate::row_projection::jsonb_key(&native) == canonical)
-            {
-                return;
-            }
-            variants.remove("Json");
-            variants.insert(
-                "JsonKey".to_owned(),
-                Jsonb::Object(
-                    [
-                        (
-                            "canonical".to_owned(),
-                            Jsonb::Scalar(serde_json::Value::String(canonical)),
-                        ),
-                        (
-                            "json".to_owned(),
-                            Jsonb::Scalar(serde_json::Value::String(text)),
-                        ),
-                    ]
-                    .into(),
-                ),
-            );
-        }
-    }
-    fn normalize_default(column: &mut Jsonb) {
-        if let Some(value) = field(column, "default").and_then(|default| field(default, "Const")) {
-            normalize(value);
-        }
-    }
-    let Some(Jsonb::Array(mutations)) = field(record, "mutations") else {
-        return;
-    };
-    for mutation in mutations {
-        for (variant, column_values) in [("InsertRow", "values"), ("UpdateRow", "assignments")] {
-            if let Some(Jsonb::Array(values)) =
-                field(mutation, variant).and_then(|row| field(row, column_values))
-            {
-                for column in values {
-                    if let Some(value) = field(column, "value") {
-                        normalize(value);
-                    }
-                }
-            }
-        }
-        if let Some(Jsonb::Array(columns)) =
-            field(mutation, "CreateTable").and_then(|table| field(table, "columns"))
-        {
-            for column in columns {
-                normalize_default(column);
-            }
-        }
-        if let Some(column) = field(mutation, "AlterTable")
-            .and_then(|alter| field(alter, "op"))
-            .and_then(|op| field(op, "AddColumn"))
-        {
-            normalize_default(column);
-        }
     }
 }
 
@@ -2397,6 +2320,32 @@ mod tests {
         );
         // Ordinary workspace consumers still use serde_json's native range.
         assert!(serde_json::from_str::<serde_json::Number>("1e400").is_err());
+    }
+
+    #[test]
+    fn round7_rejects_invalid_typed_field_without_buffering_the_remaining_record() {
+        use std::io::Read;
+
+        struct CountRead<R>(R, usize);
+        impl<R: Read> Read for CountRead<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(buf)?;
+                self.1 += count;
+                Ok(count)
+            }
+        }
+
+        let mut bytes = br#"{"version":"invalid","mutations":["#.to_vec();
+        bytes.resize(bytes.len() + 1024 * 1024, b' ');
+        bytes.extend_from_slice(b"]}");
+        let mut reader = CountRead(bytes.as_slice(), 0);
+
+        assert!(decode_legacy_commit_record(&mut reader).is_err());
+        assert!(
+            reader.1 <= 8192,
+            "read {} bytes after a type error",
+            reader.1
+        );
     }
 
     #[test]
