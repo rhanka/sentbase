@@ -36,6 +36,7 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - The dossier sets the default to 0 µs and excludes benchmark gating. The maximum is 1000 µs, the highest value in the roadmap sweep.
 - The writer delay can improve throughput when independent batches reach its queue concurrently. Standalone SQL serializes those submissions today. SQL-layer grouping remains follow-up work under ODB-TXN-05 (parse and prepare outside the lock) and ODB-RAFT-10 (group commit with Raft fsync).
 - The writer waits at most one configured window before draining up to 64 requests from the queued backlog. A pre-batched request stays intact. Timer granularity and task scheduling can extend elapsed time beyond the deadline.
+- Every append reads the `.recovery-required` fence before it modifies the WAL, and an unfenceable persistence failure stops the process. A recovery-intent record on every append would add one durable write per commit, the cost this branch reduces, and it still needs a last resort when the intent write fails.
 - Peer review could not be launched because the required `h2a_run` MCP tool was unavailable.
 
 ## Plan / Todo (lot-based)
@@ -61,3 +62,11 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - [x] Bound each drain by a single delay window and 64 queued requests. Verify FIFO record order and the exact number of append fsyncs.
 - [x] Reject nonzero delay in OpenRaft mode and verify the startup error.
 - [x] Keep the default at 0 µs and document the concurrent-batch prerequisite and SQL follow-ups.
+
+## Review round 2 (ChatGPT)
+
+- [x] Read the recovery fence before every append, so a fenced WAL never grows, whether the fence came from this process or a previous one. Verify a warm durable length cannot append past the fence.
+- [x] Persist the recovery fence from the production failure path when the failed tail cannot be discarded, and stop the process when even that write fails, so no restart can replay records a caller was told had failed.
+- [x] Replace the test that created the fence by hand with the injected cleanup failure, and add the injected fence failure to cover the escalation.
+- [ ] Make the bounded-round writer test deterministic; its producer and yield handshake failed intermittently.
+- [ ] Verify every round-one finding stays closed and keep the SQL batching layer out of scope under ODB-TXN-05 and ODB-RAFT-10.
