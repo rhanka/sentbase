@@ -3549,23 +3549,98 @@ fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Opti
     })
 }
 
-/// ODB-SQL-23: the BIGINT input function of an `unknown` literal. Only a
-/// digit string with an optional sign reaches the range check, so a
+/// ODB-SQL-23: the BIGINT input function of an `unknown` literal, following
+/// PostgreSQL 16's `pg_strtoint64`: surrounding whitespace, one optional
+/// sign, an optional `0x` / `0o` / `0b` base prefix, and single underscores
+/// between digits. The whole literal is scanned before the range check, so a
 /// malformed literal is a syntax error (22P02) even when its leading digits
 /// already overflow, and a well-formed one that does not fit is an overflow
 /// (22003), as `int8in` reports them.
 fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
     let trimmed = text.trim();
-    let digits = trimmed
-        .strip_prefix('-')
-        .or_else(|| trimmed.strip_prefix('+'))
-        .unwrap_or(trimmed);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    // A base prefix selects the radix. Without one the digits stay decimal,
+    // so a leading zero is never octal.
+    let (radix, digits) = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &unsigned[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &unsigned[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &unsigned[2..]),
+        _ => (10, unsigned),
+    };
+    let magnitude = scan_int64_magnitude(digits, radix, radix != 10, text, type_name)?;
+    // The most negative BIGINT has a magnitude of 2^63, one more than the
+    // largest positive value.
+    let limit: u128 = if negative {
+        9_223_372_036_854_775_808
+    } else {
+        i64::MAX as u128
+    };
+    if magnitude > limit {
+        return Err(numeric_value_out_of_range(type_name, text));
+    }
+    if negative {
+        Ok((-(magnitude as i128)) as i64)
+    } else {
+        Ok(magnitude as i64)
+    }
+}
+
+/// ODB-SQL-23: accumulate the magnitude of a BIGINT literal in the given
+/// radix, guarding the separator rules of `pg_strtoint64`: one underscore is
+/// allowed between two digits, and immediately after a non-decimal base
+/// prefix, never before the first digit nor after the last one.
+fn scan_int64_magnitude(
+    digits: &str,
+    radix: u32,
+    prefixed: bool,
+    text: &str,
+    type_name: &str,
+) -> OpenDbResult<u128> {
+    let bytes = digits.as_bytes();
+    let digit_at = |index: usize| {
+        bytes
+            .get(index)
+            .and_then(|byte| char::from(*byte).to_digit(radix))
+    };
+    let mut magnitude: u128 = 0;
+    let mut overflow = false;
+    let mut seen_digit = false;
+    for (index, byte) in bytes.iter().enumerate() {
+        match digit_at(index) {
+            Some(digit) => {
+                seen_digit = true;
+                // A literal far beyond BIGINT must not panic mid-scan: it is
+                // already an overflow, and the remaining digits still have to
+                // be validated for the syntax error to keep priority.
+                if !overflow {
+                    match magnitude
+                        .checked_mul(u128::from(radix))
+                        .and_then(|value| value.checked_add(u128::from(digit)))
+                    {
+                        Some(value) => magnitude = value,
+                        None => overflow = true,
+                    }
+                }
+            }
+            None if *byte == b'_' => {
+                let allowed = seen_digit || (prefixed && index == 0);
+                if !allowed || digit_at(index + 1).is_none() {
+                    return Err(invalid_input_syntax(type_name, text));
+                }
+            }
+            None => return Err(invalid_input_syntax(type_name, text)),
+        }
+    }
+    if !seen_digit {
         return Err(invalid_input_syntax(type_name, text));
     }
-    trimmed
-        .parse::<i64>()
-        .map_err(|_| numeric_value_out_of_range(type_name, text))
+    if overflow {
+        return Err(numeric_value_out_of_range(type_name, text));
+    }
+    Ok(magnitude)
 }
 
 /// PostgreSQL SQLSTATE 22P02 for a literal the target type cannot parse.
@@ -3873,17 +3948,16 @@ fn insert_select_targets(
 /// type, which is wider than explicit conversion: every type gets an
 /// automatic I/O assignment cast to a string target (TEXT), while a typed
 /// TEXT source cannot be assigned to JSONB, because JSONB is not a string
-/// category and no `pg_cast` entry exists. Anything else is the PostgreSQL
-/// 42804 datatype mismatch.
+/// category and no `pg_cast` entry exists. TIMESTAMP is reachable only as
+/// an `unknown` literal, which its input function parses: neither an
+/// integer nor a TEXT source has an assignment cast to it. Anything else is
+/// the PostgreSQL 42804 datatype mismatch.
 fn assignment_compatible(source: &ColumnType, target: &ColumnType) -> bool {
     source == target
         || *target == ColumnType::Text
         || matches!(
             (source, target),
-            (ColumnType::Int64, ColumnType::Float64)
-                | (ColumnType::Float64, ColumnType::Int64)
-                | (ColumnType::Int64, ColumnType::Timestamp)
-                | (ColumnType::Text, ColumnType::Timestamp)
+            (ColumnType::Int64, ColumnType::Float64) | (ColumnType::Float64, ColumnType::Int64)
         )
 }
 
@@ -8835,5 +8909,97 @@ mod tests {
                 Jsonb::parse(r#"{"b": 2}"#).unwrap().into_value(),
             ]]
         );
+    }
+
+    #[test]
+    fn review_r4_integer_and_text_sources_do_not_assign_to_timestamp() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE dst (id BIGINT PRIMARY KEY, at TIMESTAMP)",
+            "CREATE TABLE staging (id BIGINT PRIMARY KEY, at TEXT, epoch BIGINT)",
+            "INSERT INTO staging VALUES (1, '2024-01-02 03:04:05', 42)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let commits_before = engine.commits().len();
+        // PostgreSQL has no assignment cast from an integer or from a typed
+        // TEXT source to TIMESTAMP, so both are refused at analysis time,
+        // before the source query is even read.
+        for sql in [
+            "INSERT INTO dst SELECT 1, 0",
+            "INSERT INTO dst SELECT id, epoch FROM staging",
+            "INSERT INTO dst (id, at) SELECT id, at FROM staging",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("42804:"), "{sql}: {error}");
+        }
+        assert_eq!(engine.commits().len(), commits_before);
+        // An `unknown` literal carries no type of its own, so it is still
+        // parsed by the target column's TIMESTAMP input function.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO dst SELECT 2, '2024-01-02 03:04:05' RETURNING at").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert!(matches!(rows[0][0], Value::Timestamp(_)), "{rows:?}");
+    }
+
+    #[test]
+    fn review_r4_bigint_literal_follows_the_postgresql_input_syntax() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE whole (id BIGINT)").unwrap())
+            .unwrap();
+        // PostgreSQL 16's `int8in` accepts surrounding whitespace, one
+        // optional sign, single digit separators, and the `0x`, `0o` and
+        // `0b` base prefixes, so every form below assigns a value.
+        for (sql, expected) in [
+            ("INSERT INTO whole SELECT '1_000' RETURNING id", 1_000),
+            ("INSERT INTO whole SELECT '  +42  ' RETURNING id", 42),
+            ("INSERT INTO whole SELECT '0x2A' RETURNING id", 42),
+            ("INSERT INTO whole SELECT '0o_52' RETURNING id", 42),
+            ("INSERT INTO whole SELECT '-0b101010' RETURNING id", -42),
+            (
+                "INSERT INTO whole SELECT '9_223_372_036_854_775_807' RETURNING id",
+                i64::MAX,
+            ),
+            (
+                "INSERT INTO whole SELECT '-9_223_372_036_854_775_808' RETURNING id",
+                i64::MIN,
+            ),
+        ] {
+            let QueryResult::Rows { rows, .. } = engine.execute(parse(sql).unwrap()).unwrap()
+            else {
+                panic!("expected rows for {sql}");
+            };
+            assert_eq!(rows, vec![vec![Value::Int64(expected)]], "{sql}");
+        }
+        let commits_before = engine.commits().len();
+        // A malformed literal stays the input-function syntax error, and a
+        // well-formed one that does not fit is the overflow.
+        for sql in [
+            "INSERT INTO whole SELECT ''",
+            "INSERT INTO whole SELECT '1_'",
+            "INSERT INTO whole SELECT '_1'",
+            "INSERT INTO whole SELECT '1__0'",
+            "INSERT INTO whole SELECT '0x'",
+            "INSERT INTO whole SELECT '0x_1_2_'",
+            "INSERT INTO whole SELECT '0b102'",
+            "INSERT INTO whole SELECT '1 000'",
+            "INSERT INTO whole SELECT '+'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22P02:"), "{sql}: {error}");
+        }
+        for sql in [
+            "INSERT INTO whole SELECT '9_223_372_036_854_775_808'",
+            "INSERT INTO whole SELECT '0x8000_0000_0000_0000'",
+            "INSERT INTO whole SELECT '0o1_000_000_000_000_000_000_000'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        assert_eq!(engine.commits().len(), commits_before);
     }
 }
