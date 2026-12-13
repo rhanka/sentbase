@@ -7345,4 +7345,110 @@ mod tests {
             "the connection must close after the FATAL"
         );
     }
+
+    /// Rebase review P2: an INSERT followed by an abandoned COPY in one
+    /// implicit pipeline leaves nothing behind — Sync rolls both back and
+    /// reports `I`, as PostgreSQL does.
+    #[tokio::test]
+    async fn sync_rolls_back_an_insert_and_a_failed_copy_of_one_pipeline() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+
+        let frames = roundtrip(
+            &mut client,
+            vec![
+                parse_msg("", "INSERT INTO accounts VALUES (7, 'pending')", &[]),
+                bind_msg("", "", &[], &[], &[]),
+                execute_msg("", 0),
+                parse_msg("", "COPY accounts FROM STDIN", &[]),
+                bind_msg("", "", &[], &[], &[]),
+                execute_msg("", 0),
+                frame(b'f', b"give up\0"),
+            ],
+        )
+        .await;
+
+        assert_eq!(tags(&frames), "12C12GEZ");
+        assert_eq!(error_code(&frames), "57014");
+        assert_eq!(frames.last().expect("ready").1, vec![b'I']);
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
+    }
+
+    /// Rebase review P2: a COPY that fails inside an explicit transaction
+    /// leaves the block aborted after the pipeline's Sync (`E`), refuses the
+    /// next statements with 25P02, and COMMIT rolls the whole block back.
+    #[tokio::test]
+    async fn a_copy_that_fails_in_an_explicit_block_aborts_it_across_the_sync() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+        assert_eq!(run(&mut client, "BEGIN").await.status, b'T');
+        let inserted = run(&mut client, "INSERT INTO accounts VALUES (7, 'kept?')").await;
+        assert_eq!((inserted.code(), inserted.status), (None, b'T'));
+
+        let frames = roundtrip(
+            &mut client,
+            vec![
+                parse_msg("", "COPY accounts FROM STDIN", &[]),
+                bind_msg("", "", &[], &[], &[]),
+                execute_msg("", 0),
+                frame(b'd', b"abc\tx\n"),
+                frame(b'c', &[]),
+            ],
+        )
+        .await;
+
+        assert_eq!(tags(&frames), "12GEZ");
+        assert_eq!(error_code(&frames), "22P02");
+        assert_eq!(
+            frames.last().expect("ready").1,
+            vec![b'E'],
+            "the explicit block stays aborted"
+        );
+
+        let ignored = run(&mut client, "SELECT * FROM accounts").await;
+        assert_eq!(
+            (ignored.code().as_deref(), ignored.status),
+            (Some("25P02"), b'E')
+        );
+        let committed = run(&mut client, "COMMIT").await;
+        assert_eq!(committed.tags, vec!["ROLLBACK".to_string()]);
+        assert_eq!(committed.status, b'I');
+        assert_eq!(
+            count_rows(&mut client, "accounts").await,
+            0,
+            "the INSERT before the failed COPY must not survive"
+        );
+    }
+
+    /// Rebase review P2: a COPY that succeeded and a later statement that
+    /// failed, in one pipeline, leave nothing durable when Sync ends it.
+    #[tokio::test]
+    async fn a_failing_execute_after_a_copy_rolls_back_the_whole_pipeline() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+
+        let frames = roundtrip(
+            &mut client,
+            vec![
+                parse_msg("", "COPY accounts FROM STDIN", &[]),
+                bind_msg("", "", &[], &[], &[]),
+                execute_msg("", 0),
+                frame(b'd', b"1\tAda\n"),
+                frame(b'c', &[]),
+                parse_msg("", "INSERT INTO accounts VALUES (1, 'dup')", &[]),
+                bind_msg("", "", &[], &[], &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+
+        assert_eq!(tags(&frames), "12GC12EZ");
+        assert_eq!(error_code(&frames), "23505");
+        assert_eq!(frames.last().expect("ready").1, vec![b'I']);
+        assert_eq!(
+            count_rows(&mut client, "accounts").await,
+            0,
+            "the COPY must roll back with the statement that failed after it"
+        );
+    }
 }
