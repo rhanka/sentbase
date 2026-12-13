@@ -3041,14 +3041,16 @@ fn coerce_value(value: Value, target: &ColumnType) -> OpenDbResult<Value> {
 
 /// ODB-SQL-23: the PostgreSQL assignment cast of one INSERT ... SELECT
 /// source value into its target column. `coerce_value` applies the
-/// remaining conversions after this, so only the numeric and `unknown`
-/// cases live here.
+/// remaining conversions after this, so only the BIGINT, TEXT and
+/// `unknown` cases live here.
 fn assign_source_value(
     value: &mut Value,
     source: &InsertSourceType,
     target: &ColumnType,
 ) -> OpenDbResult<()> {
     let assigned = match (&*value, target, source) {
+        // NULL takes no cast.
+        (Value::Null, _, _) => return Ok(()),
         // A decimal constant rounds half away from zero like `numeric`; a
         // typed DOUBLE PRECISION value rounds ties to even.
         (Value::Float64(number), ColumnType::Int64, InsertSourceType::Numeric) => {
@@ -3063,6 +3065,10 @@ fn assign_source_value(
                 None => return Ok(()),
             }
         }
+        // PostgreSQL's automatic I/O conversion gives every type an
+        // assignment cast to a string target, so an integer or numeric
+        // source lands in TEXT as its output text.
+        (source_value, ColumnType::Text, _) => Value::Text(value_to_concat_text(source_value)),
         _ => return Ok(()),
     };
     *value = assigned;
@@ -3075,9 +3081,10 @@ fn assign_source_value(
 fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Option<Value>> {
     let invalid = || invalid_input_syntax(column_type_name(target), text);
     Ok(match target {
-        ColumnType::Int64 => Some(Value::Int64(
-            text.trim().parse::<i64>().map_err(|_| invalid())?,
-        )),
+        ColumnType::Int64 => Some(Value::Int64(parse_int64_literal(
+            text,
+            column_type_name(target),
+        )?)),
         ColumnType::Float64 => Some(Value::Float64(
             text.trim().parse::<f64>().map_err(|_| invalid())?,
         )),
@@ -3086,10 +3093,37 @@ fn resolve_unknown_literal(text: &str, target: &ColumnType) -> OpenDbResult<Opti
     })
 }
 
+/// ODB-SQL-23: the BIGINT input function of an `unknown` literal. Only a
+/// digit string with an optional sign reaches the range check, so a
+/// malformed literal is a syntax error (22P02) even when its leading digits
+/// already overflow, and a well-formed one that does not fit is an overflow
+/// (22003), as `int8in` reports them.
+fn parse_int64_literal(text: &str, type_name: &str) -> OpenDbResult<i64> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('+'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_input_syntax(type_name, text));
+    }
+    trimmed
+        .parse::<i64>()
+        .map_err(|_| numeric_value_out_of_range(type_name, text))
+}
+
 /// PostgreSQL SQLSTATE 22P02 for a literal the target type cannot parse.
 fn invalid_input_syntax(type_name: &str, text: &str) -> OpenDbError {
     OpenDbError::Sql(format!(
         "22P02: invalid input syntax for type {type_name}: \"{text}\""
+    ))
+}
+
+/// PostgreSQL SQLSTATE 22003 for a literal outside the range of the target
+/// type, worded as `int8in` reports it.
+fn numeric_value_out_of_range(type_name: &str, text: &str) -> OpenDbError {
+    OpenDbError::Sql(format!(
+        "22003: value \"{text}\" is out of range for type {type_name}"
     ))
 }
 
@@ -3306,18 +3340,21 @@ fn insert_select_targets(
     }
 }
 
-/// ODB-SQL-23: whether a source column type can be assigned to a target
-/// column, mirroring what `coerce_value` accepts. Anything else is the
-/// PostgreSQL 42804 datatype mismatch.
+/// ODB-SQL-23: PostgreSQL's assignment cast matrix for one source column
+/// type, which is wider than explicit conversion: every type gets an
+/// automatic I/O assignment cast to a string target (TEXT), while a typed
+/// TEXT source cannot be assigned to JSONB, because JSONB is not a string
+/// category and no `pg_cast` entry exists. Anything else is the PostgreSQL
+/// 42804 datatype mismatch.
 fn assignment_compatible(source: &ColumnType, target: &ColumnType) -> bool {
     source == target
+        || *target == ColumnType::Text
         || matches!(
             (source, target),
             (ColumnType::Int64, ColumnType::Float64)
                 | (ColumnType::Float64, ColumnType::Int64)
                 | (ColumnType::Int64, ColumnType::Timestamp)
                 | (ColumnType::Text, ColumnType::Timestamp)
-                | (ColumnType::Text, ColumnType::Json)
         )
 }
 
@@ -6504,13 +6541,15 @@ mod tests {
     fn insert_select_type_mismatch_is_42804_and_atomic() {
         let mut engine = SqlEngine::default();
         engine
-            .execute(parse("CREATE TABLE staging (id INT PRIMARY KEY, name INT)").expect("parse"))
+            .execute(
+                parse("CREATE TABLE staging (id INT PRIMARY KEY, flag BOOLEAN)").expect("parse"),
+            )
             .expect("create staging");
         engine
-            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)").expect("parse"))
+            .execute(parse("CREATE TABLE accounts (id INT PRIMARY KEY, flag INT)").expect("parse"))
             .expect("create accounts");
         engine
-            .execute(parse("INSERT INTO staging VALUES (1, 42)").expect("parse"))
+            .execute(parse("INSERT INTO staging VALUES (1, TRUE)").expect("parse"))
             .expect("seed");
         let commits_before = engine.commits().len();
         let result =
@@ -7020,5 +7059,109 @@ mod tests {
             let error = engine.execute(parse(sql).unwrap()).unwrap_err();
             assert!(error.to_string().contains("54000:"), "{sql}: {error}");
         }
+    }
+
+    #[test]
+    fn review_r3_bigint_literal_overflow_is_22003() {
+        let mut engine = SqlEngine::default();
+        engine
+            .execute(parse("CREATE TABLE whole (id BIGINT PRIMARY KEY)").unwrap())
+            .unwrap();
+        let commits_before = engine.commits().len();
+        // `int8in` reports a digit string that does not fit as an overflow,
+        // so the assignment must not fall back to the 22P02 syntax error.
+        for sql in [
+            "INSERT INTO whole SELECT '9223372036854775808'",
+            "INSERT INTO whole SELECT '-9223372036854775809'",
+        ] {
+            let error = engine.execute(parse(sql).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("22003:"), "{sql}: {error}");
+        }
+        // A malformed literal keeps the input-function syntax error.
+        let error = engine
+            .execute(parse("INSERT INTO whole SELECT '9223372036854775808x'").unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("22P02:"), "{error}");
+        assert_eq!(engine.commits().len(), commits_before);
+    }
+
+    #[test]
+    fn review_r3_integer_and_numeric_sources_assign_to_text() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE staging (id BIGINT PRIMARY KEY, whole BIGINT, ratio DOUBLE PRECISION, flag BOOLEAN)",
+            "CREATE TABLE labels (id BIGINT PRIMARY KEY, whole TEXT, ratio TEXT, flag TEXT)",
+            "INSERT INTO staging VALUES (1, 42, 2.5, TRUE)",
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        // PostgreSQL gives every type an automatic I/O assignment cast to a
+        // string target, so an integer, numeric or boolean source lands in
+        // TEXT as its output text instead of reporting 42804.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO labels SELECT * FROM staging RETURNING *").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::Text("42".to_owned()),
+                Value::Text("2.5".to_owned()),
+                Value::Text("true".to_owned()),
+            ]]
+        );
+        // A bare decimal constant is `numeric` and reaches TEXT the same way.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse("INSERT INTO labels (id, ratio) SELECT 2, 2.5 RETURNING *").unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(2),
+                Value::Null,
+                Value::Text("2.5".to_owned()),
+                Value::Null,
+            ]]
+        );
+    }
+
+    #[test]
+    fn review_r3_typed_text_source_is_refused_by_jsonb() {
+        let mut engine = SqlEngine::default();
+        for sql in [
+            "CREATE TABLE staging (id BIGINT PRIMARY KEY, payload TEXT)",
+            r#"CREATE TABLE documents (id BIGINT PRIMARY KEY, payload JSONB)"#,
+            r#"INSERT INTO staging VALUES (1, '{"a": 1}')"#,
+        ] {
+            engine.execute(parse(sql).unwrap()).unwrap();
+        }
+        let commits_before = engine.commits().len();
+        // JSONB is not a string target and has no `pg_cast` entry from TEXT,
+        // so a typed TEXT source is refused at analysis time.
+        let error = engine
+            .execute(parse("INSERT INTO documents SELECT * FROM staging").unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("42804:"), "{error}");
+        assert_eq!(engine.commits().len(), commits_before);
+        // An unknown literal is not typed TEXT: JSONB parses it.
+        let QueryResult::Rows { rows, .. } = engine
+            .execute(parse(r#"INSERT INTO documents SELECT 2, '{"b": 2}' RETURNING *"#).unwrap())
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(2),
+                Jsonb::parse(r#"{"b": 2}"#).unwrap().into_value(),
+            ]]
+        );
     }
 }

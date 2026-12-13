@@ -92,3 +92,11 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P1: pass the reservation callback and reserve every primary and unique key before the record is validated, as INSERT VALUES does.
 - [x] P2: check the materialization and scan bounds before the candidate row is built or projected.
 - [x] No new source file: round 2 touches `crates/opendb-sql/src/executor.rs` and this file.
+
+## Review round 3 (ChatGPT)
+
+- [x] Reproduce the P1 findings on `e369bc1` with regression tests that fail before the fixes.
+- [x] P1-2: an out-of-range BIGINT literal reports 22003 (`int8in` overflow) instead of 22P02, and a malformed literal keeps 22P02.
+- [x] P1-3: implement PostgreSQL's assignment cast matrix for INSERT ... SELECT — every source assigns to TEXT through the automatic I/O conversion, while a typed TEXT source into JSONB is refused with 42804 and an unknown literal is parsed as JSONB.
+- [x] P1-1 deferred by the conductor: the engine stores decimal literals as `f64` everywhere, so exact values such as `9007199254740993.0` need a separate engine item; the literal representation is untouched.
+- [x] No new source file: round 3 touches `crates/opendb-sql/src/executor.rs` and this file.
