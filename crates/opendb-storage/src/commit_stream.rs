@@ -48,10 +48,9 @@ struct JsonKeyFields {
     json: Option<String>,
 }
 
-/// Key of the single-entry map the legacy deserializer delivers for a
-/// number token, so exact decimal text reaches the `Json` builder
-/// without buffering a whole structured value first.
-const LEGACY_NUMBER_TOKEN_KEY: &str = "$opendb-legacy-number\u{0}v1";
+/// Number tokens reach `deserialize_any` visitors through the enum
+/// channel (`visit_enum`), never through a map key, so a real object
+/// key cannot collide with the exact-decimal delivery.
 const MAX_LEGACY_FLOAT_TOKEN_LEN: usize = 64;
 const LEGACY_JSON_NODE_CHARGE: usize = 16;
 
@@ -182,17 +181,16 @@ impl<'de> Visitor<'de> for LegacyJsonVisitor {
         Ok(crate::jsonb::Jsonb::Array(values))
     }
 
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        let (token, variant_access) = data.variant::<String>()?;
+        variant_access.unit_variant()?;
+        self.number(token)
+    }
+
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let Some(key) = map.next_key::<String>()? else {
             return Ok(crate::jsonb::Jsonb::Object(BTreeMap::new()));
         };
-        if key == LEGACY_NUMBER_TOKEN_KEY {
-            let token: String = map.next_value()?;
-            if map.next_key::<de::IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("legacy number token has extra entries"));
-            }
-            return self.number(token);
-        }
         self.budget.charge(key.len() + LEGACY_JSON_NODE_CHARGE)?;
         let mut entries = BTreeMap::new();
         let first = map.next_value_seed(self.child_seed())?;
@@ -268,17 +266,14 @@ impl<'de> Visitor<'de> for LegacyFloatVisitor {
         Err(de::Error::custom("expected a Float64 number"))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
-        match map.next_key::<String>()? {
-            Some(key) if key == LEGACY_NUMBER_TOKEN_KEY => {
-                let token: String = map.next_value()?;
-                if map.next_key::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom("expected a Float64 number"));
-                }
-                parse_float_token(&token)
-            }
-            _ => Err(de::Error::custom("expected a Float64 number")),
-        }
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<f64, A::Error> {
+        let (token, variant_access) = data.variant::<String>()?;
+        variant_access.unit_variant()?;
+        parse_float_token(&token)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<f64, A::Error> {
+        Err(de::Error::custom("expected a Float64 number"))
     }
 }
 
@@ -404,8 +399,8 @@ impl Value {
 /// Streaming JSON deserializer for legacy WAL records. It drives the
 /// derived `CommitRecord` shapes directly from the reader buffer and
 /// delivers number tokens to `deserialize_any` visitors as exact text
-/// (through `LEGACY_NUMBER_TOKEN_KEY`), so `Json` exact decimals survive
-/// without buffering a whole structured value as raw text first.
+/// through the enum channel, so `Json` exact decimals survive without
+/// buffering a whole structured value as raw text first.
 pub(crate) struct LegacyDeserializer<R: std::io::BufRead> {
     reader: R,
 }
@@ -730,44 +725,6 @@ impl<'de, R: std::io::BufRead> MapAccess<'de> for LegacyMapAccess<'_, R> {
     }
 }
 
-/// Single-entry map access delivering one exact number token to
-/// `deserialize_any` visitors.
-struct LegacyNumberAccess {
-    token: Option<String>,
-    key_delivered: bool,
-}
-
-impl<'de> MapAccess<'de> for LegacyNumberAccess {
-    type Error = serde_json::Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Self::Error> {
-        if self.key_delivered {
-            return Ok(None);
-        }
-        self.key_delivered = true;
-        seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
-            LEGACY_NUMBER_TOKEN_KEY.to_owned(),
-        ))
-        .map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, Self::Error> {
-        let token = self
-            .token
-            .take()
-            .ok_or_else(|| de::Error::custom("legacy number token already delivered"))?;
-        seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
-            token,
-        ))
-    }
-}
-
 struct LegacyMapEnumAccess<'a, R: std::io::BufRead> {
     de: &'a mut LegacyDeserializer<R>,
     variant: String,
@@ -988,10 +945,7 @@ impl<'de, R: std::io::BufRead> Deserializer<'de> for &mut LegacyDeserializer<R> 
             }
             Some(b'-' | b'0'..=b'9') => {
                 let token = self.parse_number_token()?;
-                visitor.visit_map(LegacyNumberAccess {
-                    token: Some(token),
-                    key_delivered: false,
-                })
+                visitor.visit_enum(LegacyStringEnumAccess { variant: token })
             }
             _ => Err(de::Error::custom("expected value")),
         }
