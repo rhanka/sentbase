@@ -21,7 +21,10 @@ use opendb_sql::{
         AggregateArg, AggregateFunction, AggregateOrColumn, AggregateProjection, QueryResult,
         ReturningClause, SelectColumns, Statement,
     },
-    executor::{aggregate_item_default_name, expr_is_jsonb_typed, select_expr_column_name},
+    executor::{
+        aggregate_item_default_name, expr_is_jsonb_typed, select_expr_column_name,
+        series_read_columns,
+    },
     parser::parse,
 };
 use opendb_storage::commit_stream::{ColumnType, Value};
@@ -827,7 +830,10 @@ async fn handle_parse(
     let parsed = parse_with_dummies(sql, &param_oids)?;
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
-        Shape::NoRows | Shape::Constant(_) => None,
+        // Expression-typed columns (a table-less select, a series) are
+        // described on demand instead of promised: substituting a parameter
+        // can change their type.
+        Shape::NoRows | Shape::Constant(_) | Shape::Series(_) => None,
     };
 
     let reported_oids = infer_param_oids(database, sql, &parsed, &param_oids);
@@ -1202,7 +1208,9 @@ const MIN_BUFFERED_ROW_BYTES: usize = 48;
 fn bound_read(statement: &mut Statement, cap: usize) {
     let bound = u64::try_from(cap).map_or(u64::MAX, |cap| cap.saturating_add(1));
     match statement {
-        Statement::SelectAll { limit, .. } | Statement::Select { limit, .. } => {
+        Statement::SelectAll { limit, .. }
+        | Statement::Select { limit, .. }
+        | Statement::SelectSeries { limit, .. } => {
             *limit = Some(limit.map_or(bound, |limit| limit.min(bound)));
         }
         _ => {}
@@ -1230,13 +1238,18 @@ enum Shape {
     /// A table-less `SELECT <expr>, ...`: only the column count is static;
     /// types come from the (constant, side-effect-free) evaluation.
     Constant(usize),
+    /// A `generate_series` read: names and count are static, types come from
+    /// the projection expressions. Described without running (and without
+    /// buffering a row), but not promised across Parse/Bind: substituting a
+    /// parameter can change an expression's type.
+    Series(Described),
 }
 
 impl Shape {
     fn arity(&self) -> Option<usize> {
         match self {
             Self::NoRows => None,
-            Self::Known(described) => Some(described.columns.len()),
+            Self::Known(described) | Self::Series(described) => Some(described.columns.len()),
             Self::Constant(count) => Some(*count),
         }
     }
@@ -1452,6 +1465,37 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
             }))
         }
         Statement::SelectExpr { items } => Ok(Shape::Constant(items.len())),
+        Statement::SelectSeries {
+            source,
+            items,
+            predicate,
+            order_by,
+            ..
+        } => {
+            let columns = series_read_columns(source, items, predicate, order_by.as_ref())?;
+            Ok(Shape::Series(Described {
+                columns: columns
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), oid_for_column_type(ty)))
+                    .collect(),
+                exact_names: true,
+            }))
+        }
+        Statement::InsertSelect {
+            table,
+            columns,
+            query,
+            returning,
+        } => {
+            let catalog = catalog_table(database, table)?;
+            for column in columns.iter().flatten() {
+                require_column(&catalog, column)?;
+            }
+            // The source is analyzed too: an unknown relation, column or
+            // series reference fails at Parse, before anything is written.
+            analyze(database, query)?;
+            returning_shape(&catalog, returning)
+        }
         Statement::Insert {
             table,
             columns,
@@ -1681,7 +1725,7 @@ async fn describe_shape(
 ) -> Result<Option<Described>, OpenDbError> {
     match analyze(database, statement)? {
         Shape::NoRows => Ok(None),
-        Shape::Known(described) => Ok(Some(described)),
+        Shape::Known(described) | Shape::Series(described) => Ok(Some(described)),
         Shape::Constant(_) => {
             if txn == TxnState::Failed {
                 return Err(OpenDbError::Sql(
@@ -6373,7 +6417,9 @@ mod tests {
             let mut statement = parse(sql).expect("parse");
             bound_read(&mut statement, cap);
             match statement {
-                Statement::SelectAll { limit, .. } | Statement::Select { limit, .. } => limit,
+                Statement::SelectAll { limit, .. }
+                | Statement::Select { limit, .. }
+                | Statement::SelectSeries { limit, .. } => limit,
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -6381,6 +6427,23 @@ mod tests {
         assert_eq!(limit_of("SELECT * FROM t LIMIT 3", 10), Some(3));
         assert_eq!(limit_of("SELECT * FROM t LIMIT 50", 10), Some(11));
         assert_eq!(limit_of("SELECT * FROM t LIMIT 5 OFFSET 2", 0), Some(1));
+        // A series read materializes like any other read, so it is bounded
+        // the same way (review P2).
+        assert_eq!(
+            limit_of("SELECT n FROM generate_series(1, 1000000) AS g(n)", 10),
+            Some(11)
+        );
+        assert_eq!(
+            limit_of("SELECT n FROM generate_series(1, 20) AS g(n) LIMIT 3", 10),
+            Some(3)
+        );
+        assert_eq!(
+            limit_of(
+                "SELECT n FROM generate_series(1, 20) AS g(n) ORDER BY n DESC",
+                4
+            ),
+            Some(5)
+        );
         assert_eq!(
             limit_of("SELECT a.x FROM a JOIN b ON a.id = b.id", 4),
             Some(5)
@@ -7909,6 +7972,223 @@ mod tests {
             count_rows(&mut client, "accounts").await,
             0,
             "the COPY must roll back with the statement that failed after it"
+        );
+    }
+
+    // ---- review round (linear replay): extended protocol ------------------
+
+    /// Review (linear replay) P1: `Describe` describes a `generate_series`
+    /// read instead of answering `NoData`, so a client receives a
+    /// RowDescription and `Bind` checks the result-format count against it.
+    #[tokio::test]
+    async fn describe_reports_the_generate_series_columns() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT * FROM generate_series(1, 3) AS g(n)", &[]),
+                describe_msg(b'S', "s"),
+                bind_msg("p", "s", &[], &[], &[0]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tT2DDDCZ");
+        assert_eq!(row_description_names(&frames), vec!["n".to_owned()]);
+        assert_eq!(row_description_oids(&frames), vec![OID_INT8]);
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![some(b"1")], vec![some(b"2")], vec![some(b"3")]]
+        );
+
+        // An alias names the column, and the known arity reaches Bind.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "a",
+                    "SELECT g.n AS value FROM generate_series(1, 2) AS g(n)",
+                    &[],
+                ),
+                describe_msg(b'S', "a"),
+                bind_msg("q", "a", &[], &[], &[0, 0]),
+            ],
+        )
+        .await;
+        assert_eq!(row_description_names(&frames), vec!["value".to_owned()]);
+        assert_eq!(row_description_oids(&frames), vec![OID_INT8]);
+        assert_eq!(error_code(&frames), "08P01");
+    }
+
+    /// Review (linear replay) P1: describing a series never runs it, so a
+    /// source the engine would refuse as too large is still described.
+    #[tokio::test]
+    async fn describe_never_runs_the_series() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "big",
+                    "SELECT n FROM generate_series(1, 2000000) AS g(n)",
+                    &[],
+                ),
+                describe_msg(b'S', "big"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tTZ");
+        assert_eq!(row_description_names(&frames), vec!["n".to_owned()]);
+        assert_eq!(row_description_oids(&frames), vec![OID_INT8]);
+    }
+
+    /// Review (linear replay) P1: `INSERT ... SELECT ... RETURNING` reports the
+    /// RETURNING columns, and their arity is enforced at Bind.
+    #[tokio::test]
+    async fn describe_reports_insert_select_returning_columns() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(
+            &mut stream,
+            "CREATE TABLE ins (id INT PRIMARY KEY, label TEXT)",
+        )
+        .await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "s",
+                    "INSERT INTO ins (id, label) SELECT 1, 'x' RETURNING id, label",
+                    &[],
+                ),
+                describe_msg(b'S', "s"),
+                bind_msg("p", "s", &[], &[], &[0, 0]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tT2DCZ");
+        assert_eq!(
+            row_description_names(&frames),
+            vec!["id".to_owned(), "label".to_owned()]
+        );
+        assert_eq!(row_description_oids(&frames), vec![OID_INT8, OID_TEXT]);
+        assert_eq!(completes(&frames), vec!["INSERT 0 1".to_owned()]);
+        assert_eq!(rows_of(&frames), vec![vec![some(b"1"), some(b"x")]]);
+
+        // One inserted row per series value, with the same RETURNING shape.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "m",
+                    "INSERT INTO ins SELECT n, 'v' FROM generate_series(2, 3) AS g(n) RETURNING *",
+                    &[],
+                ),
+                describe_msg(b'S', "m"),
+                bind_msg("q", "m", &[], &[], &[]),
+                execute_msg("q", 0),
+            ],
+        )
+        .await;
+        assert_eq!(
+            row_description_names(&frames),
+            vec!["id".to_owned(), "label".to_owned()]
+        );
+        assert_eq!(completes(&frames), vec!["INSERT 0 2".to_owned()]);
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![some(b"2"), some(b"v")], vec![some(b"3"), some(b"v")]]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![bind_msg("bad", "s", &[], &[], &[0, 0, 0])],
+        )
+        .await;
+        assert_eq!(error_code(&frames), "08P01");
+    }
+
+    /// Review (linear replay) P1: the INSERT ... SELECT target and its source
+    /// are validated at Parse, before the statement can write anything.
+    #[tokio::test]
+    async fn insert_select_is_validated_at_parse() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(
+            &mut stream,
+            "CREATE TABLE ins (id INT PRIMARY KEY, label TEXT)",
+        )
+        .await;
+        for (sql, code) in [
+            ("INSERT INTO missing SELECT 1", "42P01"),
+            ("INSERT INTO ins (nope) SELECT 1", "42703"),
+            (
+                "INSERT INTO ins (id) SELECT n FROM generate_series(1, 2) AS g(m)",
+                "42703",
+            ),
+            (
+                "INSERT INTO ins (id) SELECT wrong.n FROM generate_series(1, 2) AS g(n)",
+                "42P01",
+            ),
+        ] {
+            let frames = roundtrip(&mut stream, vec![parse_msg("", sql, &[])]).await;
+            assert_eq!(error_code(&frames), code, "{sql}");
+        }
+    }
+
+    /// Review (linear replay) P2: the remaining session budget bounds a
+    /// `generate_series` read before it materializes, so an almost-full session
+    /// stops the series at the cap instead of building a million rows and
+    /// rejecting them afterwards.
+    #[tokio::test]
+    async fn generate_series_is_bounded_by_the_remaining_retention_budget() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE fat (id INT PRIMARY KEY, v TEXT)").await;
+        let filler = "z".repeat(500_000);
+        for id in 0..2 {
+            query(
+                &mut stream,
+                &format!("INSERT INTO fat VALUES ({id}, '{filler}')"),
+            )
+            .await
+            .expect("insert");
+        }
+        // Each portal of two 500 KB rows retains about 1 MB of the 64 MiB
+        // quota once Execute suspends it after one row, so 60 of them leave a
+        // few MB: far less than the ~48 MB a million buffered rows would need.
+        // Everything travels in one pipeline, because Sync closes the portals
+        // that retain the bytes.
+        let mut messages = vec![parse_msg("sel", "SELECT * FROM fat", &[])];
+        for n in 0..60 {
+            messages.push(bind_msg(&format!("f{n}"), "sel", &[], &[], &[]));
+            messages.push(execute_msg(&format!("f{n}"), 1));
+        }
+        messages.push(parse_msg(
+            "series",
+            "SELECT n FROM generate_series(1, 2000000) AS g(n)",
+            &[],
+        ));
+        messages.push(bind_msg("p", "series", &[], &[], &[]));
+        messages.push(execute_msg("p", 0));
+        let frames = roundtrip(&mut stream, messages).await;
+        assert_eq!(
+            tags(&frames).matches('s').count(),
+            60,
+            "60 MB of retained rows must still fit the quota"
+        );
+        assert_eq!(error_code(&frames), "54000");
+        let (_, payload) = frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .expect("error response");
+        let message = String::from_utf8_lossy(payload);
+        assert!(
+            message.contains("session retains more than"),
+            "the budget must stop the series before its row bound: {message}"
         );
     }
 }
