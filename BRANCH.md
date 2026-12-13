@@ -94,12 +94,12 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `pgwire.rs`, audit all 20 server writes and use one write-and-flush helper for response
     batches including SSL refusal, CopyInResponse and fatal close. Budget 50–75 changed lines.
   - [x] Lot gate — `make test-node`, including COPY clients that wait for CopyInResponse.
-- [ ] **Lot 3a — Fixed pre-auth log reasons**
-  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, split the pre-auth result from session errors, map
+- [x] **Lot 3a — Fixed pre-auth log reasons**
+  - [x] In `pgwire.rs` and `pgwire/startup.rs`, split the pre-auth result from session errors, map
     failures to a fixed reason enum before listener logging and remove pre-auth `%error` there.
     Flush AuthenticationOk at the pre-auth boundary. In `pgwire/startup/tests.rs`, capture tracing
     and assert marker input and chained errors stay out.
-  - [ ] Lot gate — `make test-node`, including the captured-log regression.
+  - [x] Lot gate — `make test-node`, including the captured-log regression.
 - [ ] **Lot 3b — Strict startup, Rust fixture and test-only Trust**
   - [ ] Land bounded parsing and fixed fatal responses in `pgwire/startup.rs` and `pgwire.rs` alongside
     the corrected shared `connect()` fixture and explicit `cfg(test)` loopback Trust selection.
