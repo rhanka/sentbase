@@ -172,3 +172,12 @@ ODB-RAFT-11).
 - [x] Decode legacy numbers through the enum channel instead of a synthetic map key, so a real object key cannot collide with number delivery.
 - [x] Add peak-allocation (counting allocator) regressions for oversized quoted Float64 and Json strings, a dense-array historical-compatibility test, and a former-marker-key object test; remove the round-8 oversized-array test that codified the regression.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R9-REPORT.md`.
+
+## Review round 10 (ChatGPT)
+
+- [x] Reject `test-forward-auth` inside `opendb-consensus` itself with `compile_error!` under `cfg(all(feature = "test-forward-auth", not(debug_assertions)))`, and check both the feature-owning crate and the node in `make test-release-fixture-rejection`.
+- [x] Replay a committed-but-unapplied legacy normal entry (no `base_records`) with the v1 single-record frames it was committed with, so an entry above the 16 MiB v2 group cap still applies after restart.
+- [x] Enforce the 16 MiB v2 frame cap while encoding (bounded buffer, no full encoding allocated before the check) and split CommitWorker coalescing at the cap so one oversized batch cannot fail valid requests.
+- [x] Add the round-10 regressions: the 17 MiB committed suffix replayed and re-verified on a second open, peak allocation while rejecting a 36 MiB group frame, and two coalesced 9 MiB requests both committing.
+- [x] P2-2 (legacy decoder peak-memory coverage), P2-3 (real multi-node transaction test) and P2-4 (the `(ChatGPT)` mention in an earlier commit subject) are deferred with their reasons in `.h2a/FIX-CHATGPT-R10-REPORT.md`.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R10-REPORT.md`.
