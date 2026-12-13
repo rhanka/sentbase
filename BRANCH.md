@@ -70,9 +70,13 @@ and reported with the `COPY n` command tag.
   - [x] `SqlEngine::copy_target_columns` so the wire layer can answer `CopyInResponse` before the payload.
 - [x] **Lot 4 — pgwire copy sub-protocol**
   - [x] `CopyInResponse` / `CopyData` / `CopyDone` / `CopyFail` in `pgwire.rs`, with 57014 on CopyFail, 08P01 on protocol violation, 42P01 for an unknown table before any data.
-  - [x] `Session::copy_target_columns` (never replays the WAL inside an open transaction).
+  - [x] `Session::begin_copy` (resolves and pins the target layout; never replays the WAL inside an open transaction).
   - [x] Unit tests for the parsers plus one pgwire test driving the sub-protocol end to end (text, CSV, CopyFail, all-or-nothing rollback).
   - [x] Lot gate: `make lint` + `make test` + `make check-no-python` + `make scope-check`.
+- [x] **Lot 5 — Rebase onto PR #76 (extended query protocol)**
+  - [x] Replayed the 24 commits on `origin/main` (`ceb536b`), keeping both features: PR #76's session transaction state (`TxnState`, `sync_transaction_view`, portals, typed Describe, binary parameters) and the COPY sub-protocol (pinned target, INSERT-like key reservations, 25P02 after a failed COPY).
+  - [x] `COPY ... FROM STDIN` over Parse/Bind/Describe/Execute enters copy-in mode like PostgreSQL: Execute answers `CopyInResponse`, reads `CopyData`/`CopyDone` with Flush and Sync tolerated, then reports `COPY n`; an aborted block still refuses the COPY with 25P02 before any announcement.
+  - [x] Test `copy_from_stdin_runs_through_the_extended_protocol`: Parse/Describe/Bind headers, `CopyInResponse`, `COPY 2`, ReadyForQuery `I` only at Sync, rows readable afterwards.
 - [ ] **Lot N — Final validation**
   - [x] Gates run (see `.h2a/REPORT.md`). `make test` is green with `RUST_TEST_THREADS=4`: the
         pre-existing opendb-consensus raft tests race on loopback port reservation when cargo test

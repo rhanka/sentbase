@@ -240,6 +240,8 @@ enum Flow {
     Ok,
     /// An ErrorResponse was already written; discard until Sync.
     Failed,
+    /// The client left mid-exchange (a copy interrupted by a hang-up).
+    Close,
 }
 
 // PostgreSQL type OIDs understood for binary parameters.
@@ -411,6 +413,7 @@ async fn handle_connection(
                         &format!("{error:#}"),
                         None,
                         None,
+                        None,
                     )?;
                     let _ = stream.write_all(&buffer).await;
                 }
@@ -460,7 +463,16 @@ async fn handle_connection(
             b'P' => handle_parse(&mut stream, &database, &mut session, &payload).await,
             b'B' => handle_bind(&mut stream, &database, &mut session, &payload).await,
             b'D' => handle_describe(&mut stream, &mut database, &mut session, &payload).await,
-            b'E' => handle_execute(&mut stream, &mut database, &mut session, &payload).await,
+            b'E' => {
+                handle_execute(
+                    &mut stream,
+                    &mut database,
+                    &mut session,
+                    &payload,
+                    copy_limits,
+                )
+                .await
+            }
             b'C' => handle_close(&mut stream, &mut session, &payload).await,
             b'H' => {
                 // Flush is a no-op at this layer; flush happens after every write.
@@ -473,7 +485,7 @@ async fn handle_connection(
             // CopyData / CopyDone / CopyFail outside a COPY are stragglers of a
             // copy that already failed: PostgreSQL accepts and ignores them, so
             // the client sees one error, not one per frame it was still sending.
-            b'd' | b'c' | b'f' => {}
+            b'd' | b'c' | b'f' => Ok(Flow::Ok),
             b'X' => return Ok(()),
             _ => Err(protocol_error(
                 "08P01",
@@ -483,6 +495,7 @@ async fn handle_connection(
 
         match outcome {
             Ok(Flow::Ok) => {}
+            Ok(Flow::Close) => return Ok(()),
             Ok(Flow::Failed) => {
                 session.failed = true;
                 session.note_error();
@@ -654,15 +667,6 @@ async fn handle_parse(
     // placeholder stand-ins) and its relations and columns must exist, so
     // invalid SQL fails at Parse as in PostgreSQL.
     let parsed = parse_with_dummies(sql, &param_oids)?;
-    // The copy payload only exists in the simple-query protocol, so a COPY
-    // reached through Parse/Bind/Execute is refused at Parse instead of being
-    // reported as an empty `COPY 0`.
-    if matches!(parsed, Statement::CopyFromStdin { .. }) {
-        return Err(protocol_error(
-            "0A000",
-            "COPY ... FROM STDIN is not supported in the extended query protocol",
-        ));
-    }
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
         Shape::NoRows | Shape::Constant(_) => None,
@@ -1084,6 +1088,14 @@ type Catalog = Vec<(String, ColumnType)>;
 
 fn sql_error(code: &str, message: String) -> OpenDbError {
     OpenDbError::Sql(format!("{code}: {message}"))
+}
+
+/// PostgreSQL's 25P02, for a statement refused because its block is aborted.
+fn transaction_aborted() -> OpenDbError {
+    OpenDbError::Sql(
+        "25P02: current transaction is aborted, commands ignored until end of transaction block"
+            .to_owned(),
+    )
 }
 
 fn catalog_table(database: &Session, table: &str) -> Result<Catalog, OpenDbError> {
@@ -1685,6 +1697,7 @@ async fn handle_execute(
     database: &mut Session,
     session: &mut ExtendedSession,
     payload: &[u8],
+    copy_limits: CopyLimits,
 ) -> anyhow::Result<Flow> {
     let mut cursor = 0usize;
     let portal_name = read_cstring_from(payload, &mut cursor)?.to_owned();
@@ -1710,6 +1723,13 @@ async fn handle_execute(
         )?;
         stream.write_all(&buffer).await?;
         return Ok(Flow::Failed);
+    }
+    if matches!(
+        &portal.state,
+        PortalState::Fresh(sql) if matches!(parse(sql), Ok(Statement::CopyFromStdin { .. }))
+    ) {
+        return execute_copy_portal(stream, database, session, portal, &portal_name, copy_limits)
+            .await;
     }
     if matches!(portal.state, PortalState::Fresh(_))
         && let Err(error) = materialize(database, session, &mut portal).await
@@ -1774,6 +1794,77 @@ async fn handle_execute(
         session.portals.insert(portal_name, portal);
     }
     Ok(Flow::Ok)
+}
+
+/// Extended protocol: `Execute` of a `COPY ... FROM STDIN` portal runs the copy
+/// sub-protocol and reports `COPY n`, as PostgreSQL does, instead of refusing
+/// the statement. Parse, Bind and Describe treat it like any other statement:
+/// it has no result columns, so Describe answers NoData. Flush and Sync sent
+/// while the data stream is open are ignored, so a driver that pipelines them
+/// is served, and a failure leaves the block aborted until the next Sync.
+async fn execute_copy_portal(
+    stream: &mut TcpStream,
+    database: &mut Session,
+    session: &mut ExtendedSession,
+    mut portal: BoundPortal,
+    portal_name: &str,
+    copy_limits: CopyLimits,
+) -> anyhow::Result<Flow> {
+    let PortalState::Fresh(sql) = &portal.state else {
+        unreachable!("only a fresh portal starts a COPY");
+    };
+    let mut buffer = Vec::new();
+    let statement = match parse(sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            push_open_db_error_response(&mut buffer, &error)?;
+            stream.write_all(&buffer).await?;
+            return Ok(Flow::Failed);
+        }
+    };
+    // The pipeline's transaction opens first: the copy is one of its
+    // statements, and an aborted block must refuse it before `CopyInResponse`
+    // promises anything. PostgreSQL answers 25P02 there, not a copy.
+    if session.txn == TxnState::Failed {
+        push_open_db_error_response(&mut buffer, &transaction_aborted())?;
+        stream.write_all(&buffer).await?;
+        return Ok(Flow::Failed);
+    }
+    if let Err(error) = ensure_transaction(database, session).await {
+        push_open_db_error_response(&mut buffer, &error)?;
+        stream.write_all(&buffer).await?;
+        return Ok(Flow::Failed);
+    }
+    match collect_copy_data(stream, database, session, statement, copy_limits).await? {
+        CopyIn::Payload { statement, data } => {
+            let result = run_statement(database, session, statement.with_copy_data(data)).await;
+            match result {
+                Ok(QueryResult::Command { tag }) => {
+                    portal.state = PortalState::Done { tag: tag.clone() };
+                    push_command_complete(&mut buffer, &tag)?;
+                }
+                Ok(QueryResult::Rows { .. }) => {
+                    return Err(protocol_error(
+                        "XX000",
+                        "COPY returned rows instead of a command tag",
+                    ));
+                }
+                Err(error) => {
+                    push_open_db_error_response(&mut buffer, &error)?;
+                    stream.write_all(&buffer).await?;
+                    return Ok(Flow::Failed);
+                }
+            }
+            push_notices(&mut buffer, std::mem::take(&mut session.notices))?;
+            stream.write_all(&buffer).await?;
+            if session.txn != TxnState::Idle {
+                session.portals.insert(portal_name.to_owned(), portal);
+            }
+            Ok(Flow::Ok)
+        }
+        CopyIn::Failed => Ok(Flow::Failed),
+        CopyIn::Disconnect => Ok(Flow::Close),
+    }
 }
 
 /// Queues the session's pending warnings as NoticeResponse messages.
@@ -2383,38 +2474,57 @@ async fn execute_simple_query(
     Ok(false)
 }
 
-/// Writes an error and the ReadyForQuery that ends the failed COPY. The open
-/// transaction, if any, is aborted first, on both the wire and the session, so
-/// ReadyForQuery reports `E` and COMMIT rolls the block back.
+/// Outcome of the copy sub-protocol once the client stopped sending.
+enum CopyIn {
+    /// `CopyDone` received: the statement, pinned to the announced layout, and
+    /// its joined payload.
+    Payload {
+        statement: Box<Statement>,
+        data: String,
+    },
+    /// The failure is already reported to the client.
+    Failed,
+    /// The client closed the connection mid-copy.
+    Disconnect,
+}
+
+/// Writes the ErrorResponse that ends a failed COPY and aborts the open
+/// transaction on both the wire and the session, so COMMIT rolls the block
+/// back. The ReadyForQuery that closes the exchange belongs to the caller: the
+/// simple protocol sends it right away, the extended one waits for the client's
+/// Sync.
 async fn fail_copy(
     stream: &mut TcpStream,
     database: &mut Session,
     session: &mut ExtendedSession,
-    error: OpenDbError,
-) -> anyhow::Result<bool> {
+    error: &OpenDbError,
+) -> anyhow::Result<CopyIn> {
     database.fail_transaction();
     session.note_error();
     let notices = std::mem::take(&mut session.notices);
-    write_query_result(stream, Err(error), session.txn, TagKind::Select, notices).await?;
-    Ok(false)
+    let mut buffer = Vec::new();
+    push_notices(&mut buffer, notices)?;
+    push_open_db_error_response(&mut buffer, error)?;
+    stream.write_all(&buffer).await?;
+    Ok(CopyIn::Failed)
 }
 
-/// Drives one `COPY ... FROM STDIN` through the copy sub-protocol:
-/// `CopyInResponse`, the `CopyData` stream, then `CopyDone`. Nothing reaches
-/// the SQL layer before `CopyDone`, so a `CopyFail` (or a client that hangs up)
-/// leaves the table untouched. The cumulative payload is bounded by
-/// `copy_limits.max_bytes`; beyond it the copy fails with `54000` and the rest
-/// of the stream is ignored. Like PostgreSQL, `Sync` and `Flush` received while
-/// the server waits for copy data are ignored, so a client library that sends
-/// them blindly does not abort the copy. Returns `true` when the client asked
-/// to terminate the connection.
-async fn run_copy_from_stdin(
+/// Runs the copy sub-protocol of one `COPY ... FROM STDIN`: `CopyInResponse`,
+/// the `CopyData` stream, then `CopyDone`. Nothing reaches the SQL layer before
+/// `CopyDone`, so a `CopyFail` (or a client that hangs up) leaves the table
+/// untouched. The cumulative payload is bounded by `copy_limits.max_bytes`;
+/// beyond it the copy fails with `54000` and the rest of the stream is ignored.
+/// Like PostgreSQL, `Sync` and `Flush` received while the server waits for copy
+/// data are ignored, so a client library that sends them blindly does not abort
+/// the copy; that is also what lets a driver run a COPY through the extended
+/// protocol, where Execute is normally followed by Sync.
+async fn collect_copy_data(
     stream: &mut TcpStream,
     database: &mut Session,
     session: &mut ExtendedSession,
     statement: Statement,
     copy_limits: CopyLimits,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<CopyIn> {
     let table = match &statement {
         Statement::CopyFromStdin { table, .. } => table.clone(),
         _ => String::new(),
@@ -2424,7 +2534,7 @@ async fn run_copy_from_stdin(
     // accepted, and a layout change before CopyDone fails the copy.
     let (statement, columns) = match database.begin_copy(statement, copy_limits).await {
         Ok(started) => started,
-        Err(error) => return fail_copy(stream, database, session, error).await,
+        Err(error) => return fail_copy(stream, database, session, &error).await,
     };
     write_copy_in_response(stream, columns).await?;
 
@@ -2432,22 +2542,17 @@ async fn run_copy_from_stdin(
     loop {
         let Some((tag, frame)) = read_tagged_frame(stream).await? else {
             // The client disappeared mid-copy: drop the payload.
-            return Ok(true);
+            return Ok(CopyIn::Disconnect);
         };
         match tag {
             b'd' => {
                 if payload.len().saturating_add(frame.len()) > copy_limits.max_bytes {
                     drop(payload);
-                    return fail_copy(
-                        stream,
-                        database,
-                        session,
-                        OpenDbError::InvalidInput(format!(
-                            "54000: COPY data exceeds the {} byte limit\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES.",
-                            copy_limits.max_bytes
-                        )),
-                    )
-                    .await;
+                    let error = OpenDbError::InvalidInput(format!(
+                        "54000: COPY data exceeds the {} byte limit\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES.",
+                        copy_limits.max_bytes
+                    ));
+                    return fail_copy(stream, database, session, &error).await;
                 }
                 payload.extend_from_slice(&frame);
             }
@@ -2456,14 +2561,10 @@ async fn run_copy_from_stdin(
             // import the client did not properly terminate (PostgreSQL
             // `08P01`, protocol violation).
             b'c' => {
-                return fail_copy(
-                    stream,
-                    database,
-                    OpenDbError::InvalidInput(
-                        "08P01: CopyDone message must have an empty body".to_owned(),
-                    ),
-                )
-                .await;
+                let error = OpenDbError::InvalidInput(
+                    "08P01: CopyDone message must have an empty body".to_owned(),
+                );
+                return fail_copy(stream, database, session, &error).await;
             }
             b'f' => {
                 let message = cstring_payload(&frame).unwrap_or("COPY from stdin failed");
@@ -2471,13 +2572,12 @@ async fn run_copy_from_stdin(
                 session.note_error();
                 // PostgreSQL reports a client CopyFail as a canceled query.
                 write_sqlstate_error(stream, "57014", message).await?;
-                write_ready_for_query(stream, session.txn).await?;
-                return Ok(false);
+                return Ok(CopyIn::Failed);
             }
             // Ignored while copy data is awaited, as PostgreSQL does for
             // clients that send them without noticing the COPY.
             b'H' | b'S' => {}
-            b'X' => return Ok(true),
+            b'X' => return Ok(CopyIn::Disconnect),
             other => {
                 database.fail_transaction();
                 session.note_error();
@@ -2490,8 +2590,7 @@ async fn run_copy_from_stdin(
                     ),
                 )
                 .await?;
-                write_ready_for_query(stream, session.txn).await?;
-                return Ok(false);
+                return Ok(CopyIn::Failed);
             }
         }
     }
@@ -2501,21 +2600,35 @@ async fn run_copy_from_stdin(
     let data = match String::from_utf8(payload) {
         Ok(data) => data,
         Err(error) => {
-            return fail_copy(
-                stream,
-                database,
-                session,
-                invalid_utf8_error(&table, &error),
-            )
-            .await;
+            let error = invalid_utf8_error(&table, &error);
+            return fail_copy(stream, database, session, &error).await;
         }
     };
-    let result = database.execute(statement.with_copy_data(data)).await;
-    if result.is_err() {
-        session.note_error();
+    Ok(CopyIn::Payload {
+        statement: Box::new(statement),
+        data,
+    })
+}
+
+/// Simple protocol: drives one `COPY ... FROM STDIN` and writes the
+/// ReadyForQuery that closes it. Returns `true` when the client asked to
+/// terminate the connection.
+async fn run_copy_from_stdin(
+    stream: &mut TcpStream,
+    database: &mut Session,
+    session: &mut ExtendedSession,
+    statement: Statement,
+    copy_limits: CopyLimits,
+) -> anyhow::Result<bool> {
+    match collect_copy_data(stream, database, session, statement, copy_limits).await? {
+        CopyIn::Payload { statement, data } => {
+            let result = run_statement(database, session, statement.with_copy_data(data)).await;
+            let notices = std::mem::take(&mut session.notices);
+            write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
+        }
+        CopyIn::Failed => write_ready_for_query(stream, session.txn).await?,
+        CopyIn::Disconnect => return Ok(true),
     }
-    let notices = std::mem::take(&mut session.notices);
-    write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
     Ok(false)
 }
 
@@ -6619,7 +6732,7 @@ mod tests {
     /// (`08P01`) and commits nothing.
     #[tokio::test]
     async fn copy_done_with_a_body_is_a_protocol_violation() {
-        let (addr, _temp_dir) = serve_temp_node().await;
+        let (addr, _temp_dir) = start_server().await;
         let mut client = accounts_client(addr).await;
 
         start_copy(&mut client, "COPY accounts FROM STDIN")
@@ -6845,7 +6958,7 @@ mod tests {
     /// of redirecting it into the replacement.
     #[tokio::test]
     async fn copy_fails_when_the_table_is_replaced_by_an_identical_one() {
-        let (addr, _temp_dir) = serve_temp_node().await;
+        let (addr, _temp_dir) = start_server().await;
         let mut client = accounts_client(addr).await;
         let (mut other, _state) = connect(addr).await;
 
@@ -6909,6 +7022,133 @@ mod tests {
 
         assert_eq!(response.code(), None);
         assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+    }
+
+    /// ODB-SQL-22 through PR #76's extended protocol: Parse, Describe and Bind
+    /// accept a `COPY ... FROM STDIN`, and Execute enters the copy sub-protocol
+    /// like PostgreSQL — CopyInResponse, the data, then `COPY n` — instead of
+    /// refusing the statement. ReadyForQuery only answers the closing Sync,
+    /// since a client that pipelines Execute is expected to send one.
+    #[tokio::test]
+    async fn copy_from_stdin_runs_through_the_extended_protocol() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+
+        let mut bytes = parse_msg("", "COPY accounts FROM STDIN", &[]);
+        bytes.extend_from_slice(&describe_msg(b'S', ""));
+        bytes.extend_from_slice(&bind_msg("", "", &[], &[], &[]));
+        bytes.extend_from_slice(&execute_msg("", 0));
+        client
+            .write_all(&bytes)
+            .await
+            .expect("parse, describe, bind, execute");
+
+        // ParseComplete, ParameterDescription (no parameters), NoData (a COPY
+        // has no result columns), BindComplete, then the copy-in announcement:
+        // the statement is served, not refused.
+        let mut headers = Vec::new();
+        let (format, columns) = loop {
+            let (tag, payload) = read_tagged_frame(&mut client)
+                .await
+                .expect("read")
+                .expect("open");
+            if tag == b'G' {
+                assert!(payload.len() >= 3, "CopyInResponse truncated");
+                break (payload[0], u16::from_be_bytes([payload[1], payload[2]]));
+            }
+            assert_ne!(
+                tag,
+                b'E',
+                "COPY refused through the extended protocol: {}",
+                error_message_code(&payload)
+            );
+            headers.push(tag);
+        };
+        assert_eq!(headers, vec![b'1', b't', b'n', b'2']);
+        assert_eq!((format, columns), (0, 2), "text format, both columns");
+
+        send_copy_data(&mut client, "1\tAda\n2\tGrace\n")
+            .await
+            .expect("copy data");
+        send_copy_done(&mut client).await.expect("copy done");
+        let (tag, payload) = read_tagged_frame(&mut client)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!(
+            tag,
+            b'C',
+            "expected the COPY tag, got: {}",
+            error_message_code(&payload)
+        );
+        assert_eq!(
+            std::str::from_utf8(&payload[..payload.len() - 1]).expect("tag is utf8"),
+            "COPY 2"
+        );
+
+        // The pipeline's ReadyForQuery answers the Sync, status `I` because the
+        // implicit transaction committed.
+        client.write_all(&sync_msg()).await.expect("sync");
+        let (tag, payload) = read_tagged_frame(&mut client)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!(tag, b'Z');
+        assert_eq!(payload, vec![b'I']);
+        assert_eq!(count_rows(&mut client, "accounts").await, 2);
+        let second = query_fields(&mut client, "SELECT name FROM accounts WHERE id = 2")
+            .await
+            .expect("row 2");
+        assert_eq!(second, vec![Some("Grace".to_owned())]);
+    }
+
+    /// A COPY reached through Execute in an aborted block is refused with 25P02
+    /// before `CopyInResponse`, as PostgreSQL does: the client never starts
+    /// sending data the server would have to throw away.
+    #[tokio::test]
+    async fn an_aborted_block_refuses_copy_through_the_extended_protocol() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+        assert_eq!(run(&mut client, "BEGIN").await.code(), None);
+        assert_eq!(
+            run(&mut client, "SELECT * FROM missing")
+                .await
+                .code()
+                .as_deref(),
+            Some("42P01")
+        );
+
+        let mut bytes = parse_msg("", "COPY accounts FROM STDIN", &[]);
+        bytes.extend_from_slice(&bind_msg("", "", &[], &[], &[]));
+        bytes.extend_from_slice(&execute_msg("", 0));
+        bytes.extend_from_slice(&sync_msg());
+        client.write_all(&bytes).await.expect("messages");
+
+        let mut headers = Vec::new();
+        let code = loop {
+            let (tag, payload) = read_tagged_frame(&mut client)
+                .await
+                .expect("read")
+                .expect("open");
+            assert_ne!(tag, b'G', "the aborted block announced a copy");
+            match tag {
+                b'E' => break error_message_code(&payload),
+                b'Z' => panic!("ReadyForQuery before the error: {headers:?}"),
+                _ => headers.push(tag),
+            }
+        };
+        assert_eq!(code, "25P02");
+        assert_eq!(headers, vec![b'1', b'2']);
+        // The ReadyForQuery that closes the pipeline reports the aborted block.
+        let (tag, payload) = read_tagged_frame(&mut client)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!(tag, b'Z');
+        assert_eq!(payload, vec![b'E']);
+
+        assert_eq!(run(&mut client, "ROLLBACK").await.code(), None);
+        assert_eq!(count_rows(&mut client, "accounts").await, 0);
     }
 
     /// Review P0: the cumulative byte bound fails the copy with 54000 and the
