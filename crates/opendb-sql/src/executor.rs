@@ -2477,6 +2477,55 @@ fn series_item_column_name(
     }
 }
 
+/// ODB-SQL-23: validate every reference a `generate_series` read makes and
+/// derive its output columns (`name`, type) from the AST alone. Unknown names
+/// fail even when the series is empty, as PostgreSQL resolves them at analysis
+/// time. Shared with the node's Parse/Describe, so a promised shape never
+/// needs the series to run.
+pub fn series_read_columns(
+    source: &crate::ast::SeriesSource,
+    items: &[crate::ast::SelectExprItem],
+    predicate: &[Predicate],
+    order_by: Option<&crate::ast::OrderBy>,
+) -> OpenDbResult<Vec<(String, ColumnType)>> {
+    let resolve = |expr: &crate::ast::SelectExpr| -> OpenDbResult<()> {
+        let mut refs = Vec::new();
+        collect_column_refs(expr, &mut refs);
+        refs.iter()
+            .try_for_each(|name| resolve_series_column(source, name))
+    };
+    for item in items {
+        resolve(&item.expr)?;
+    }
+    for pred in predicate {
+        if let Some(lhs) = &pred.lhs_expr {
+            resolve(lhs)?;
+        }
+        if let Some(rhs) = &pred.value_expr {
+            resolve(rhs)?;
+        }
+        if pred.lhs_expr.is_none() && !pred.column.is_empty() {
+            resolve_series_column(source, &pred.column)?;
+        }
+    }
+    let columns: Vec<(String, ColumnType)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                series_item_column_name(item, index, source),
+                expression_type(&item.expr).unwrap_or(ColumnType::Text),
+            )
+        })
+        .collect();
+    if let Some(order) = order_by
+        && !columns.iter().any(|(name, _)| name == &order.column)
+    {
+        resolve_series_column(source, &order.column)?;
+    }
+    Ok(columns)
+}
+
 /// ODB-SQL-23: fail as soon as a materialized source passes its row
 /// bound, so an oversized scan stops at the bound instead of finishing
 /// first. SQLSTATE 54000; a plain SELECT passes no bound.
@@ -2855,49 +2904,18 @@ impl SqlEngine {
                 "step size cannot equal zero".to_owned(),
             ));
         }
-        let column_names: Vec<String> = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| series_item_column_name(item, index, source))
-            .collect();
-        let column_types: Vec<ColumnType> = items
-            .iter()
-            .map(|item| expression_type(&item.expr).unwrap_or(ColumnType::Text))
-            .collect();
-        // Validate references up front so unknown names error even when
-        // the series is empty (PostgreSQL resolves at analysis time).
-        for item in items {
-            let mut refs = Vec::new();
-            collect_column_refs(&item.expr, &mut refs);
-            for name in &refs {
-                resolve_series_column(source, name)?;
-            }
-        }
-        for pred in predicate {
-            let mut refs = Vec::new();
-            if let Some(lhs) = &pred.lhs_expr {
-                collect_column_refs(lhs, &mut refs);
-            }
-            if let Some(rhs) = &pred.value_expr {
-                collect_column_refs(rhs, &mut refs);
-            }
-            for name in &refs {
-                resolve_series_column(source, name)?;
-            }
-            if pred.lhs_expr.is_none() && !pred.column.is_empty() {
-                resolve_series_column(source, &pred.column)?;
-            }
-        }
-        let order_key = match order_by {
-            Some(order) => Some(match column_names.iter().position(|n| n == &order.column) {
-                Some(pos) => SeriesOrderKey::Projection(pos),
-                None => {
-                    resolve_series_column(source, &order.column)?;
-                    SeriesOrderKey::SeriesValue
-                }
-            }),
-            None => None,
-        };
+        // References are validated and the output columns derived up front,
+        // from the AST alone, so an unknown name errors even when the series
+        // is empty and the node's Describe can promise the same shape.
+        let columns = series_read_columns(source, items, predicate, order_by)?;
+        let column_names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+        let column_types: Vec<ColumnType> = columns.into_iter().map(|(_, ty)| ty).collect();
+        let order_key = order_by.map(|order| {
+            column_names
+                .iter()
+                .position(|name| name == &order.column)
+                .map_or(SeriesOrderKey::SeriesValue, SeriesOrderKey::Projection)
+        });
         let bound = self.max_source_rows;
         let total = series_value_count(source);
         let max = bound as u128;
