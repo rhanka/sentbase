@@ -1,4 +1,6 @@
 pub mod commit_worker;
+#[cfg(all(feature = "test-forward-auth", not(debug_assertions)))]
+compile_error!("a release build cannot enable test-forward-auth");
 #[cfg(feature = "test-forward-auth")]
 pub mod forward;
 pub mod not_leader_retry;
