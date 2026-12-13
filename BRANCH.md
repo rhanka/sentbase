@@ -5,28 +5,43 @@ Add PostgreSQL SSLRequest negotiation with TLS and SCRAM-SHA-256 authentication 
 following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
 
 ## Scope / Guardrails
-- Scope limited to the pgwire startup path, TLS and SCRAM modules, node configuration, and the client
-  tooling and tests listed below. Roles, GRANT and catalog changes belong to ODB-PLAT-02.
-- Make-only workflow; branch work in worktree `tmp/plat01`.
-- Commits via `make commit`; no AI/agent attribution (hook + CI).
-- Zero Python. All new text in English. Clean-room: never read pgrust code.
+- Scope limited to pgwire startup, TLS, SCRAM, node configuration and the listed tooling and tests.
+  Roles, GRANT and catalog changes belong to ODB-PLAT-02.
+- Use Make in worktree `tmp/plat01`. Run `make scope-check` and commit via `make commit` with hooks.
+- Keep all new text in English. Use zero Python and no AI attribution. Keep pgrust code outside
+  the design and implementation.
 
 ## Branch Scope Boundaries (MANDATORY)
-- **Allowed Paths (implementation scope)**:
+- **Allowed Paths (implementation scope)**
   - `BRANCH.md`
   - `docs/notes/pgwire-auth-tls-2026-12-13.md`
+  - `.h2a/DESIGN-R2-REPORT.md` (local ignored report)
   - `crates/opendb-node/src/main.rs`
   - `crates/opendb-node/src/config.rs`
   - `crates/opendb-node/src/pgwire.rs`
-  - `crates/opendb-node/src/pgwire/**`
+  - `crates/opendb-node/src/pgwire/startup.rs`
+  - `crates/opendb-node/src/pgwire/startup/tests.rs`
+  - `crates/opendb-node/src/pgwire/secret_file.rs`
+  - `crates/opendb-node/src/pgwire/tls.rs`
+  - `crates/opendb-node/src/pgwire/verifiers.rs`
+  - `crates/opendb-node/src/pgwire/scram.rs`
+  - `crates/opendb-node/src/pgwire/scram/first.rs`
+  - `crates/opendb-node/src/pgwire/scram/final_message.rs`
   - `tests/parity/pgwire-fixtures.ts`
   - `tests/parity/sql-smoke.test.ts`
   - `tests/parity/pgwire-auth.test.ts`
-  - `tests/parity/fixtures/pgwire/**`
+  - `tests/parity/pgwire-verifier.test.ts`
+  - `tests/parity/fixtures/pgwire/ca.pem`
+  - `tests/parity/fixtures/pgwire/server-cert.pem`
+  - `tests/parity/fixtures/pgwire/server-key.pem`
+  - `tools/check-pgwire-lock.mjs`
+  - `tools/pgwire-verifier.ts`
+  - `tools/pgwire-verifier-cli.ts`
   - `tools/pgwire-smoke.ts`
   - `tools/pgwire-exec.ts`
   - `tools/image-integration.sh`
-- **Forbidden Paths (must not change in this branch)**:
+  - `tools/image-pgwire-libpq.sh`
+- **Forbidden Paths (must not change in this branch)**
   - `Cargo.toml`
   - `Dockerfile*`
   - `docker-compose*.yml`
@@ -36,40 +51,199 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - `tools/check-attribution.sh`
   - `LICENSE`
   - deployment manifests
-- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+- **Conditional Paths (allowed only with explicit exception)**
   - `crates/opendb-node/Cargo.toml` (BR01-EX1)
   - `Cargo.lock` (BR01-EX1)
   - `admission/sbom/cargo.cdx.json` (BR01-EX1)
-  - `Makefile` (BR01-EX2)
-- **Exception process**:
-  - Declare exception ID `BRxx-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
-  - Include reason, impact, and rollback strategy.
+  - `Makefile` (BR01-EX1, BR01-EX2)
+  - `package.json` (BR01-EX3)
+  - `package-lock.json` (BR01-EX3)
+  - `admission/npm-licences.json` (BR01-EX3)
+  - `admission/sbom/npm.cdx.json` (BR01-EX3)
+- **Exception process**
+  - Declare `BRxx-EXn` in the Feedback Loop with reason, impact and rollback before using a conditional path.
 
 ## Feedback Loop
-- BR01-EX1 (declared, not yet used): record the already locked TLS and SCRAM crates as direct dependencies
-  of `opendb-node`. Impact: node dependency graph and static musl build. Rollback: revert the dependency
-  and its code together and regenerate the SBOM. Each new crate's license is recorded in the PR.
-- BR01-EX2 (declared, not yet used): the two local DB recipes in `Makefile` pass the verifier mount and
-  client settings. Impact: local Docker mounts and client settings. Rollback: revert both recipes and the
-  client change together.
+- BR01-EX1 (declared) records already locked TLS and SCRAM dependencies and adds the narrow
+  `pgwire-lock` Make gate. Impact is the node dependency graph, Cargo SBOM and static musl build.
+  Roll back the dependency additions, guard and associated Rust code together and regenerate the SBOM.
+  Record the crate licenses in the PR.
+- BR01-EX2 (declared) covers `db-up` and `db-query` for the verifier mount and client credentials,
+  the `pgwire-verifier` recipe and passing the existing `L03_PG_IMAGE` to the image gate.
+  Impact is local Docker, offline verifier provisioning and libpq test coverage. Roll back the
+  affected recipes together with their tools and call sites.
+- BR01-EX3 (declared) admits pinned `@mongodb-js/saslprep` as a generator-only dev dependency.
+  Keep the lock and npm SBOM atomic and add integrity-bound license entries if the lock omits them.
+  Impact is the Node toolchain only. Roll back the generator dependency and lock/overlay edges
+  together and regenerate the npm SBOM. Record all three MIT licenses in the PR.
 
-## Plan
-- [x] Lot 0: design note and branch scope
-- [ ] Design review (ChatGPT) APPROVE
-- [ ] Lot 1: locked dependencies, lockfile and SBOM (BR01-EX1)
-- [ ] Lot 2: session I/O generalization and flushed writes
-- [ ] Lot 3: bounded startup packets, fatal responses, startup deadline
-- [ ] Lot 4: PEM loading and TLS configuration flags
-- [ ] Lot 5: TLS and plaintext policy wiring
-- [ ] Lot 6: verifier file parsing and validation
-- [ ] Lot 7: SCRAM crypto, dummy verifier, RFC vectors
-- [ ] Lot 8: SASL initial message and GS2 parsing
-- [ ] Lot 9: SASL final message and validation
-- [ ] Lot 10: authentication gate before session attachment; test-only trust
-- [ ] Lot 11: Node parity fixture on the normal binary
-- [ ] Lot 12: SQL smoke transport ported to `pg`
-- [ ] Lot 13: TLS/SCRAM client matrix and negative cases
-- [ ] Lot 14: TLS wire and COPY regression cases
-- [ ] Lot 15: authenticated image restart probe
-- [ ] Lot 16a–c: `pgwire-exec` on `pg`, helper removal, local DB recipes (BR01-EX2)
-- [ ] Lot 17: deployment handoff and final gates
+## Plan / Todo (lot-based)
+- [x] **Lot 0 — Design and declared scope**
+  - [x] Record the design and exceptions. Run the branch harness in `tmp/plat01`.
+  - [ ] Obtain approval of the revised design before implementation.
+- [ ] **Lot 1 — Direct edges to locked crates (BR01-EX1)**
+  - [ ] Pin the five locked versions and declared features in the node manifest. Populate the
+    pre-lot cache with `make build` if needed. Add `make pgwire-lock` to refresh via offline,
+    package-specific Cargo check against the existing lock and run `tools/check-pgwire-lock.mjs`.
+    The guard accepts exactly the five added dependency lines in the `opendb-node` entry against
+    `LOCK_BASE` (default `HEAD` before commit). Compare the full lockfile and reject other changes.
+  - [ ] Lot gate — `make pgwire-lock`, `make sbom`, `make check-admission build`. Verify Cargo SBOM
+    drift is limited to its manifest input digest and new edges, and the npm SBOM is byte-identical.
+- [ ] **Lot 2a — Server stream signatures**
+  - [ ] In `pgwire.rs`, introduce the common I/O trait and convert 23 server signatures in framing,
+    query, COPY and response writers. Exercise TCP throughout. Budget 55–75 changed lines.
+  - [ ] Lot gate — `make test-node`, including existing simple and extended COPY and Sync.
+- [ ] **Lot 2b — Server response flushes**
+  - [ ] In `pgwire.rs`, audit all 20 server writes and use one write-and-flush helper for response
+    batches including SSL refusal, CopyInResponse and fatal close. Budget 50–75 changed lines.
+  - [ ] Lot gate — `make test-node`, including COPY clients that wait for CopyInResponse.
+- [ ] **Lot 3a — Fixed pre-auth log reasons**
+  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, split the pre-auth result from session errors, map
+    failures to a fixed reason enum before listener logging and remove pre-auth `%error` there.
+    Flush AuthenticationOk at the pre-auth boundary. In `pgwire/startup/tests.rs`, capture tracing
+    and assert marker input and chained errors stay out.
+  - [ ] Lot gate — `make test-node`, including the captured-log regression.
+- [ ] **Lot 3b — Strict startup, Rust fixture and test-only Trust**
+  - [ ] Land bounded parsing and fixed fatal responses in `pgwire/startup.rs` and `pgwire.rs` alongside
+    the corrected shared `connect()` fixture and explicit `cfg(test)` loopback Trust selection.
+    Cover missing/duplicate user, malformed lengths/layout, and a database different from the user
+    in `pgwire/startup/tests.rs`. Keep the existing shipping path until Lot 14.
+  - [ ] Lot gate — `make test-node`, including all existing Rust wire tests and the strict cases.
+- [ ] **Lot 3c — Absolute pre-auth deadline**
+  - [ ] Start the deadline at accept in `pgwire.rs`, apply it through the AuthenticationOk flush and
+    test incomplete startup and timeout closure in `pgwire/startup/tests.rs`. Reuse the deadline
+    for TLS and SASL as those phases land.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 3d — Pre-auth concurrency cap**
+  - [ ] In `pgwire.rs`, acquire a per-listener permit before spawning and immediately close excess
+    sockets. Test saturation, prompt rejection, permit recovery after failure/timeout and the
+    AuthenticationOk release boundary with a small injected cap in `pgwire/startup/tests.rs`.
+  - [ ] Lot gate — `make test-node`, including the loopback flood test.
+- [ ] **Lot 4a — Secret file permissions and test certificates**
+  - [ ] Add `pgwire/secret_file.rs` for regular-file and Unix owner-only checks on an open descriptor.
+    Cover allowed/unsafe modes there and add disposable CA, certificate and key under
+    `tests/parity/fixtures/pgwire/`, using compact ECDSA PEM fixtures valid for localhost and database.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 4b — PEM and certificate validation**
+  - [ ] Use the pinned PemObject iterators and explicit provider in `pgwire/tls.rs`. Test bad files,
+    absent/extra/encrypted keys and mismatched certificate/key against the disposable fixtures.
+    Copy the public test key into an owner-only temporary file before loading it.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 5a — SSL upgrade and plaintext policy**
+  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, handle the raw SSL decision and transfer socket
+    ownership after `S`. Enforce `require` before auth. Verify SSL refusal and required TLS with
+    explicit settings in `pgwire/startup/tests.rs`. Keep the listener default until Lot 5b.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 5b — TLS configuration wiring**
+  - [ ] Add TLS flags and env settings in `config.rs`. Validate and pass one shared TLS configuration
+    through `main.rs` and `pgwire.rs` for both node modes. Test invalid configuration before bind.
+  - [ ] Lot gate — `make test-node poc-musl`.
+- [ ] **Lot 5c — Special startup packets**
+  - [ ] Finish probe ordering, repeat and inside-TLS rejection and silent 16-byte CancelRequest
+    handling in `pgwire/startup.rs`. In its tests assert `N` then startup on the same socket,
+    silence on cancel and no plaintext retry after TLS handshake failure. Check that a stalled
+    TLS handshake expires under the original accept deadline.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 6a — Verifier format**
+  - [ ] In `pgwire/verifiers.rs`, require a nonempty user list, valid keys and salts, unique users
+    and exact iteration equality. Test malformed records and a single mismatched iteration count.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 6b — Verifier configuration and bounded loading**
+  - [ ] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
+    using `secret_file.rs`. Test empty, oversized and inaccessible files and unsafe Unix modes.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 7a — Proof and server signature**
+  - [ ] In `pgwire/scram.rs`, implement constant-time proof verification and replay the RFC 7677
+    section 3 transcript through the server signature in a unit test.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 7b — Dummy challenge and server nonce**
+  - [ ] In `pgwire/scram.rs`, add nonce generation and the dummy derivation used on both lookup paths.
+    Test the dummy challenge's stability, salt length and shared count.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 8 — SASL initial message**
+  - [ ] In `pgwire/scram/first.rs`, bound the initial frame and validate mechanism, GS2 and required
+    attributes. Test both GS2 flags, malformed fields and `28000` for an unadvertised mechanism.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 9 — SASL final message**
+  - [ ] In `pgwire/scram/final_message.rs`, validate the raw transcript, nonce, binding and proof
+    length. Test wrong stages and malformed, duplicate or mismatched attributes.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 10a — Bounded SCRAM exchange**
+  - [ ] In `pgwire/startup.rs`, drive the SASL stages under the pre-auth deadline, writing success and
+    fixed errors at the auth boundary. Test the exchange in `pgwire/startup/tests.rs` before enabling
+    it in the normal binary. Assert refusal of pre-auth SQL, unknown/wrong credentials and SASL stalls.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 10b — Post-auth session attachment**
+  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, flush AuthenticationOk, attach under the separate
+    deadline, then send ParameterStatus and ReadyForQuery. Inject attach failure and stall in
+    `pgwire/startup/tests.rs` and assert one `08006`, closure and no session-ready frames.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 11a — Provisioning dependency (BR01-EX3)**
+  - [ ] Add the pinned MIT SASLprep dev dependency and its two MIT transitives. Preserve the lock
+    format, keep existing resolutions, and limit any license overlay and SBOM changes to the new graph.
+  - [ ] Lot gate — `make sbom`, then `make check-admission check-license`.
+- [ ] **Lot 11b — Reusable verifier derivation**
+  - [ ] In `tools/pgwire-verifier.ts`, generate records and whole files using Node crypto and
+    SASLprep. In `tests/parity/pgwire-verifier.test.ts`, cover the RFC vector, equal counts,
+    normalization, raw fallback and independent salts.
+  - [ ] Lot gate — `make check-ts vitest`.
+- [ ] **Lot 11c — Operator entry point (BR01-EX2)**
+  - [ ] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
+    owner-only output file. Test mode, readback and safe failure with disposable inputs.
+  - [ ] Lot gate — `make pgwire-verifier` with disposable inputs, then `make check-ts vitest`.
+- [ ] **Lot 12a — SQL smoke client cutover**
+  - [ ] In `tools/pgwire-smoke.ts`, route the existing SQL assertions through `pg` and parameterize
+    credentials. Preserve text results and assert SQLSTATE through the driver's error code.
+  - [ ] Lot gate — `make check-ts vitest`, including typed SQL parity against the normal binary.
+- [ ] **Lot 12b — SQL smoke helper removal**
+  - [ ] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
+  - [ ] Lot gate — `make check-ts vitest`.
+- [ ] **Lot 12c — SQL parity credential fixture**
+  - [ ] Create the bounded fixture launch/provisioning helpers in `tests/parity/pgwire-fixtures.ts`.
+    Reuse the generator, isolated pgwire/health/admin ports and private temp files in
+    `tests/parity/sql-smoke.test.ts`. Supply verifier path and matching client credentials.
+  - [ ] Lot gate — `make check-ts vitest`.
+- [ ] **Lot 13a — Image credential fixture**
+  - [ ] Use the shared generator via `tools/image-integration.sh`. Stage the fixture in a disposable
+    volume owned by the image's `opendb` user, mount read-only and exercise the `pg` write/read and
+    restart probes with the matching password and existing health and receipt assertions.
+  - [ ] Lot gate — `make image-integration`.
+- [ ] **Lot 13b — Local DB client cutover**
+  - [ ] In `tools/pgwire-exec.ts`, switch configured credential handling and output to `pg` while
+    preserving the existing output contract.
+  - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+- [ ] **Lot 13c — Local DB client helper removal**
+  - [ ] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
+  - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+- [ ] **Lot 13d — Local DB verifier mount (BR01-EX2)**
+  - [ ] Forward the prepared owner-readable verifier mount and client credentials through `db-up`
+    and `db-query`. Use a disposable verifier for this gate and the post-cutover DB check.
+  - [ ] Lot gate — `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+- [ ] **Lot 14 — Shipping SCRAM cutover**
+  - [ ] In `main.rs`, `pgwire.rs` and `pgwire/startup.rs`, require verifier loading before binding
+    in both startup modes and enable SCRAM by default. Leave Rust Trust loopback and test-only.
+    Test startup refusal with a missing or invalid file in `tests/parity/sql-smoke.test.ts`.
+  - [ ] Lot gate — `make test-node lint vitest image-integration` and the authenticated
+    `make db-up`, `make db-query SQL="SELECT 1"`, `make db-down` sequence.
+- [ ] **Lot 15a — Authenticated Node matrix**
+  - [ ] In `tests/parity/pgwire-auth.test.ts`, test plaintext and TLS, 28P01, 28000, TLS without a
+    server certificate, CA and hostname checks, and a parameterized query. Keep server starts
+    and owner-only key files isolated through `tests/parity/pgwire-fixtures.ts`.
+  - [ ] Lot gate — `make check-ts vitest`.
+- [ ] **Lot 15b — TLS COPY regressions**
+  - [ ] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
+    TLS stream, including CopyInResponse, an extended transaction and Sync recovery.
+  - [ ] Lot gate — `make test-node`.
+- [ ] **Lot 16 — libpq matrix in the exact-image gate (BR01-EX2)**
+  - [ ] Pass the existing PostgreSQL image pin through `Makefile` and call
+    `tools/image-pgwire-libpq.sh` from `tools/image-integration.sh`. Run `psql` across three server
+    configurations and all three client sslmodes. Assert `\conninfo` TLS status and expected rejection
+    cause. Use fresh per-configuration data volumes, the existing isolated network, certificate
+    fixtures and disposable verifier. Record matrix success only after all nine cells pass.
+  - [ ] Lot gate — `make image-integration`, covering all nine libpq cells and restart recovery.
+- [ ] **Lot 17 — Final validation**
+  - [ ] Confirm credential/mount handoff for deployments and smoke/benchmark launchers.
+  - [ ] Lot gate — `make check`, `make image-receipt`, `make verify-image-receipt` and
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [ ] Use this branch plan as the PR body. Require green CI and owner sign-off, then remove
+    `BRANCH.md` in the last commit before merge.
