@@ -34,6 +34,7 @@ pub struct Wal {
 struct WalState {
     durable_len: Mutex<Option<u64>>,
     failure: OnceLock<OpenDbError>,
+    diagnostics: PerfDiagnosticSubmitter,
     #[cfg(test)]
     sync_count: AtomicU64,
     #[cfg(test)]
@@ -51,6 +52,20 @@ impl Wal {
         let path = path.into();
         let state = state_for_path(&path);
         Self { path, state }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_diagnostics(
+        path: impl Into<PathBuf>,
+        diagnostics: PerfDiagnosticSubmitter,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            state: Arc::new(WalState {
+                diagnostics,
+                ..WalState::default()
+            }),
+        }
     }
 
     pub fn failure(&self) -> Option<&OpenDbError> {
@@ -188,22 +203,23 @@ impl Wal {
         let new_len = append_offset + buffer.len() as u64;
         *cached = Some(new_len);
         // The record is durable and the acknowledgement is computed. Release
-        // the durable-length lock before any diagnostic runs, and keep every
-        // diagnostic failure off this path: a rejected or panicking stderr
-        // must never unwind an append whose fsync already succeeded, or the
-        // writer would report durable records as a persistence error.
+        // the durable-length lock, then hand diagnostics to the consumer
+        // thread through a bounded try_send that drops its payload when the
+        // queue is full. Nothing diagnostic runs on this path beyond two
+        // atomic updates and that non-blocking submission, so a sink that
+        // never returns can neither delay this acknowledgement nor the
+        // writer's next batch, and a rejected or panicking sink cannot
+        // unwind an append whose fsync already succeeded.
         drop(cached);
 
-        if perf_enabled() {
-            if coalesced_requests > 0 {
-                WAL_COALESCED_REQUESTS.fetch_add(coalesced_requests as u64, Ordering::Relaxed);
-            }
-            let before = WAL_APPEND_DUMP_COUNT.fetch_add(records.len() as u64, Ordering::Relaxed);
-            let after = before + records.len() as u64;
-            if before / 100 < after / 100 {
-                let coalesced = WAL_COALESCED_REQUESTS.load(Ordering::Relaxed);
-                report_perf_diagnostics(coalesced);
-            }
+        if coalesced_requests > 0 {
+            WAL_COALESCED_REQUESTS.fetch_add(coalesced_requests as u64, Ordering::Relaxed);
+        }
+        let before = WAL_APPEND_DUMP_COUNT.fetch_add(records.len() as u64, Ordering::Relaxed);
+        let after = before + records.len() as u64;
+        if before / 100 < after / 100 {
+            let coalesced = WAL_COALESCED_REQUESTS.load(Ordering::Relaxed);
+            self.state.diagnostics.submit(coalesced);
         }
 
         Ok(new_len)
@@ -608,26 +624,74 @@ fn storage_error(
     OpenDbError::Storage(format!("{} for {}: {error}", operation, path.display()))
 }
 
-/// Emit the periodic perf diagnostics to stderr, discarding every failure.
+/// Bounded queue depth for periodic WAL perf diagnostics. Dumps are a lossy
+/// observability aid, not commit data: when the consumer falls behind (or is
+/// parked forever in a blocked sink), extra submissions are dropped instead
+/// of ever waiting.
+const PERF_DIAGNOSTIC_QUEUE_CAPACITY: usize = 8;
+
+/// Non-blocking submitter for periodic WAL perf diagnostics.
 ///
-/// Runs only after the append is durable, its acknowledgement computed, and
-/// the durable-length lock released. The dump and the coalesced-requests line
-/// previously went through `eprintln!` (and a dump helper built on it), which
-/// panics when stderr rejects the write; that panic unwound the writer task
-/// after a successful fsync, and `WalWriter::closed_error` then reported
-/// durable records as a persistence error. Diagnostics here are therefore
-/// behind a panic guard, write results are discarded, and even acquiring the
-/// stderr lock happens inside the guard, so no diagnostic failure, panic, or
-/// poisoned lock can reach the commit acknowledgement.
-fn report_perf_diagnostics(coalesced_requests: u64) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut stderr = std::io::stderr().lock();
-        emit_perf_diagnostics(&mut stderr, coalesced_requests, dump_perf_counters_to);
-    }));
+/// A clone shares one bounded channel drained by a single consumer thread
+/// that performs every dump write. `submit` is a `try_send`: it drops the
+/// payload when the queue is full or the consumer is gone, and it never
+/// locks, writes, or otherwise waits on the sink. Computing the
+/// acknowledgement is not delivering it, so the diagnostic work itself —
+/// registry snapshot, formatting, stderr I/O — happens only on the consumer
+/// thread, after the writer has replied.
+#[derive(Clone, Debug)]
+pub(crate) struct PerfDiagnosticSubmitter {
+    sender: std::sync::mpsc::SyncSender<u64>,
+    enabled: bool,
+}
+
+impl PerfDiagnosticSubmitter {
+    fn submit(&self, coalesced_requests: u64) {
+        if !self.enabled {
+            return;
+        }
+        let _ = self.sender.try_send(coalesced_requests);
+    }
+}
+
+impl Default for PerfDiagnosticSubmitter {
+    fn default() -> Self {
+        global_perf_diagnostic_submitter()
+    }
+}
+
+/// Spawn the diagnostic consumer thread over `sink` and return its submitter.
+/// Each queued payload produces one dump plus the coalesced-requests line,
+/// emitted behind the panic guard in `emit_perf_diagnostics`. If the thread
+/// cannot be spawned the receiver is dropped with the closure, so every
+/// submission then takes the disconnected branch and is discarded.
+pub(crate) fn spawn_diagnostic_submitter(
+    mut sink: Box<dyn std::io::Write + Send>,
+    enabled: bool,
+) -> PerfDiagnosticSubmitter {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<u64>(PERF_DIAGNOSTIC_QUEUE_CAPACITY);
+    let _ = std::thread::Builder::new()
+        .name("opendb-wal-perf-diagnostics".to_owned())
+        .spawn(move || {
+            while let Ok(coalesced_requests) = receiver.recv() {
+                emit_perf_diagnostics(&mut *sink, coalesced_requests, dump_perf_counters_to);
+            }
+        });
+    PerfDiagnosticSubmitter { sender, enabled }
+}
+
+/// The process-wide submitter: one stderr consumer thread, enabled only when
+/// `OPENDB_PERF_TIMING` is set. Created lazily on first use.
+fn global_perf_diagnostic_submitter() -> PerfDiagnosticSubmitter {
+    static GLOBAL: OnceLock<PerfDiagnosticSubmitter> = OnceLock::new();
+    GLOBAL
+        .get_or_init(|| spawn_diagnostic_submitter(Box::new(std::io::stderr()), perf_enabled()))
+        .clone()
 }
 
 /// Write one perf dump plus the coalesced-requests line to `sink`, discarding
-/// every failure and panic the sink or the dump raises.
+/// every failure and panic the sink or the dump raises. Runs only on the
+/// diagnostic consumer thread; the commit path never calls this.
 fn emit_perf_diagnostics(
     sink: &mut dyn std::io::Write,
     coalesced_requests: u64,
