@@ -637,18 +637,17 @@ pub struct RetainedWalVerifier<'a> {
 }
 
 impl RetainedWalVerifier<'_> {
-    /// A legacy frame and its retained record were produced by the same
-    /// compact JSON writer. Supply the original retained bytes to preserve
-    /// historical number spellings and omitted fields during verification.
+    /// Supply the original retained encoding for the legacy byte-match fast path.
     pub fn verify_group<R: std::io::Read>(
         &mut self,
         group: &[CommitRecord],
         mut legacy_record: impl FnMut() -> std::io::Result<(u64, R)>,
     ) -> OpenDbResult<()> {
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
         let invalid = |message| storage_error(self.path, "verify WAL prefix", message);
+        let io_error = |error| storage_error(self.path, "verify WAL prefix", error);
         let mut remaining = group;
-        while !remaining.is_empty() {
+        while let Some(first) = remaining.first() {
             let mut header = [0; FRAME_HEADER_LEN];
             let available = self.bound - self.offset;
             if available < FRAME_HEADER_LEN as u64 {
@@ -675,7 +674,7 @@ impl RetainedWalVerifier<'_> {
             }
             let mut checksum = crc32fast::Hasher::new();
             checksum.update(&header[4..12]);
-            if version == WAL_FRAME_VERSION_V2 {
+            let legacy_mismatch = if version == WAL_FRAME_VERSION_V2 {
                 if frame_len > MAX_WAL_FRAME_LEN as u64 || payload_len < GROUP_COUNT_LEN as u64 {
                     return Err(invalid("invalid v2 frame size"));
                 }
@@ -705,32 +704,50 @@ impl RetainedWalVerifier<'_> {
                 }
                 checksum = checked.checksum;
                 remaining = &[];
+                false
             } else {
-                let (encoded_len, mut expected) = legacy_record()
-                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
-                if payload_len != encoded_len {
-                    return Err(invalid("legacy frame length differs from retained record"));
+                let (retained_len, mut expected) = legacy_record().map_err(io_error)?;
+                let mut identical = payload_len == retained_len;
+                if !identical {
+                    // Bound the fallback by a trusted record size, allowing
+                    // for historical defaults and JSON string escapes.
+                    let encoded_len = bounded_json_len(first, usize::MAX)? as u64;
+                    let limit = retained_len
+                        .max(encoded_len)
+                        .saturating_mul(6)
+                        .saturating_add(64);
+                    if payload_len > limit {
+                        return Err(invalid("legacy frame length exceeds retained record size"));
+                    }
                 }
                 let mut actual = file.by_ref().take(payload_len);
                 let mut expected_chunk = [0; 8192];
                 let mut actual_chunk = [0; 8192];
                 while actual.limit() != 0 {
                     let len = actual.limit().min(actual_chunk.len() as u64) as usize;
-                    let expected_bytes = &mut expected_chunk[..len];
                     let actual_bytes = &mut actual_chunk[..len];
-                    actual
-                        .read_exact(actual_bytes)
-                        .and_then(|()| expected.read_exact(expected_bytes))
-                        .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
-                    if actual_bytes != expected_bytes {
-                        return Err(invalid("frame differs from retained Raft record"));
+                    actual.read_exact(actual_bytes).map_err(io_error)?;
+                    if identical {
+                        let expected_bytes = &mut expected_chunk[..len];
+                        expected.read_exact(expected_bytes).map_err(io_error)?;
+                        identical = actual_bytes == expected_bytes;
                     }
                     checksum.update(actual_bytes);
                 }
                 remaining = &remaining[1..];
-            }
+                !identical
+            };
             if checksum.finalize() != u32::from_le_bytes(header[12..16].try_into().unwrap()) {
                 return Err(invalid("frame checksum mismatch"));
+            }
+            if legacy_mismatch {
+                let start = self.offset + FRAME_HEADER_LEN as u64;
+                file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+                let actual = decode_legacy_commit_record(file.by_ref().take(payload_len))
+                    .map_err(|error| storage_error(self.path, "verify WAL prefix", error))?;
+                if &actual != first {
+                    return Err(invalid("frame differs from retained Raft record"));
+                }
             }
             self.offset += frame_len;
         }
@@ -763,6 +780,13 @@ impl<R: std::io::Read> std::io::Read for ChecksummedRead<R> {
 }
 
 const LEGACY_VALUE_TAGS: [&[u8]; 2] = [b"\"Json\"", b"\"Float64\""];
+
+/// Decode a length-validated legacy record from WAL or retained Raft state.
+pub fn decode_legacy_commit_record(reader: impl std::io::Read) -> OpenDbResult<CommitRecord> {
+    let raw = crate::jsonb::Jsonb::parse_wal_reader(std::io::BufReader::new(reader))?;
+    decode_normalized_legacy(raw)
+        .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))
+}
 
 fn has_legacy_value_tag(payload: &[u8]) -> bool {
     LEGACY_VALUE_TAGS
@@ -1133,12 +1157,16 @@ fn decode_frame(
     // contain decimal tokens that the workspace JSON parser rounds.
     if has_legacy_value_tag(payload) {
         let text = std::str::from_utf8(payload).map_err(|error| decode_error(&error))?;
-        let mut raw = crate::jsonb::Jsonb::parse_wal(text).map_err(|error| decode_error(&error))?;
-        normalize_legacy_values(&mut raw);
-        serde_json::from_str(&raw.to_string()).map_err(|error| decode_error(&error))
+        let raw = crate::jsonb::Jsonb::parse_wal(text).map_err(|error| decode_error(&error))?;
+        decode_normalized_legacy(raw).map_err(|error| decode_error(&error))
     } else {
         serde_json::from_slice(payload).map_err(|error| decode_error(&error))
     }
+}
+
+fn decode_normalized_legacy(mut raw: crate::jsonb::Jsonb) -> serde_json::Result<CommitRecord> {
+    normalize_legacy_values(&mut raw);
+    serde_json::from_value(raw.into_native()?)
 }
 
 fn normalize_legacy_values(record: &mut crate::jsonb::Jsonb) {
@@ -2428,6 +2456,27 @@ mod tests {
             .unwrap()
             .verify_group(std::slice::from_ref(&record), retained)
             .unwrap();
+        let reserialized = || Ok((json.len() as u64, json.as_bytes()));
+        wal.retained_verifier(None)
+            .unwrap()
+            .verify_group(std::slice::from_ref(&record), reserialized)
+            .unwrap();
+
+        // Both numbers can decode to the same native f64. Their persisted
+        // JSONB values are distinct, even when the CRC is valid.
+        let different = legacy.replace("9007199254740993.0", "9007199254740992.0");
+        std::fs::write(&path, encode_raw_payload_frame(different.as_bytes())).unwrap();
+        let error = wal
+            .retained_verifier(None)
+            .unwrap()
+            .verify_group(std::slice::from_ref(&record), retained)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("frame differs from retained Raft record"),
+            "{error}"
+        );
 
         // A real file of this size and a valid CRC cannot bypass the
         // historical encoding length check.
@@ -2439,7 +2488,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("legacy frame length differs from retained record"),
+                .contains("legacy frame length exceeds retained record size"),
             "{error}"
         );
         assert_eq!(
