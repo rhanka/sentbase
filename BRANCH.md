@@ -121,3 +121,12 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P1: a DOUBLE PRECISION `unknown` literal that overflows, or underflows to zero, reports 22003 as PostgreSQL's `float8in` does, while the `Infinity`, `-Infinity` and `NaN` spellings (and subnormal results) stay accepted.
 - [x] P2: BIGINT input checks the accumulator capacity during the scan but the signed range after the whole token is validated, so `9223372036854775808x` reports 22P02 while a capacity overflow reached during the scan still reports 22003.
 - [x] No new source file: round 6 touches `crates/opendb-sql/src/executor.rs` and this file.
+
+## Review round 7 (linear replay, ChatGPT)
+
+- [x] Reproduce the P1 and the P2 findings on `e835bc3` with extended-protocol tests that fail before the fixes (Parse/Describe/Bind/Execute).
+- [x] P1: `analyze()` describes a `generate_series` read from the AST alone — names, wire types and every projection/WHERE/ORDER BY reference — so Describe answers a RowDescription without running the series, and Bind checks the result-format count.
+- [x] P1: `analyze()` describes `INSERT ... SELECT ... RETURNING` from the target catalog, validating the target table and columns and analyzing the source, so an invalid statement fails at Parse instead of after the write.
+- [x] P2: `bound_read()` covers `SelectSeries`, so the remaining session budget caps the series before it materializes and the retention error replaces the source-bound error in an almost-full session.
+- [x] Series shapes are described but not promised across Parse/Bind: substituting a parameter can change a projection expression's type, which would break the "cached plan must not change result type" check.
+- [x] No new source file: round 7 touches `crates/opendb-sql/src/executor.rs`, `crates/opendb-node/src/pgwire.rs` and this file.
