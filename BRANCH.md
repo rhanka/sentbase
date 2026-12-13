@@ -100,3 +100,10 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P1-3: implement PostgreSQL's assignment cast matrix for INSERT ... SELECT — every source assigns to TEXT through the automatic I/O conversion, while a typed TEXT source into JSONB is refused with 42804 and an unknown literal is parsed as JSONB.
 - [x] P1-1 deferred by the conductor: the engine stores decimal literals as `f64` everywhere, so exact values such as `9007199254740993.0` need a separate engine item; the literal representation is untouched.
 - [x] No new source file: round 3 touches `crates/opendb-sql/src/executor.rs` and this file.
+
+## Review round 4 (ChatGPT)
+
+- [x] Reproduce the P1 and the P2 findings on `83f197c` with regression tests that fail before the fixes.
+- [x] P1: drop the BIGINT and TEXT assignment casts to TIMESTAMP from the matrix, so a typed integer or a typed TEXT source is refused with 42804 while an `unknown` literal is still parsed by the timestamp input function.
+- [x] P2: implement PostgreSQL 16's BIGINT input syntax for an `unknown` literal — surrounding whitespace, one optional sign, single digit separators, and the `0x` / `0o` / `0b` base prefixes — with the 22P02 syntax error still ahead of the 22003 range error.
+- [x] No new source file: round 4 touches `crates/opendb-sql/src/executor.rs` and this file.
