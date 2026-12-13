@@ -28,6 +28,7 @@ ODB-RAFT-11).
   - `crates/opendb-storage/src/commit_stream.rs`
   - `crates/opendb-storage/tests/wal_golden.rs`
   - `crates/opendb-consensus/src/**`
+  - `crates/opendb-consensus/build.rs` (BR08-EX3 release-profile guard, review round 11)
   - `crates/opendb-node/src/**`
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
@@ -55,7 +56,13 @@ ODB-RAFT-11).
 - BR08-EX3: guard the workspace release build and the musl build that supplies the shipped image.
   Reason: design §3.10 requires release builds to refuse fixture authentication and to exercise both startup flags on the release executable.
   Impact: shipping builds set a compile-time marker, a separate target tests the executable, and `make check` verifies that Cargo rejects the release fixture.
-  Rollback: remove the marker from both build targets, the executable test target, and the release fixture check prerequisite.
+  Review round 11 adds one build script, `crates/opendb-consensus/build.rs`: `debug_assertions` is
+  configured per profile, so a release build that enables it compiled the fixture past the in-source
+  `cfg(not(debug_assertions))` guard. The new source file reads `PROFILE` and
+  `CARGO_FEATURE_TEST_FORWARD_AUTH`, like `crates/opendb-node/build.rs`, and the release fixture target
+  now also runs with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`.
+  Rollback: remove the marker from both build targets, the executable test target, the release fixture
+  check prerequisite and `crates/opendb-consensus/build.rs`.
 - BR08-EX4: check the node's Cargo release profile before compiling the forwarding fixture.
   Reason: a release profile selected outside Make must also reject `test-forward-auth`.
   Impact: one dependency-free build script and one regression target under BR08-EX3.
@@ -181,3 +188,11 @@ ODB-RAFT-11).
 - [x] Add the round-10 regressions: the 17 MiB committed suffix replayed and re-verified on a second open, peak allocation while rejecting a 36 MiB group frame, and two coalesced 9 MiB requests both committing.
 - [x] P2-2 (legacy decoder peak-memory coverage), P2-3 (real multi-node transaction test) and P2-4 (the `(ChatGPT)` mention in an earlier commit subject) are deferred with their reasons in `.h2a/FIX-CHATGPT-R10-REPORT.md`.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R10-REPORT.md`.
+
+## Review round 11 (ChatGPT)
+
+- [x] Reject `test-forward-auth` from a release-profile build script in the feature-owning crate (`crates/opendb-consensus/build.rs`, BR08-EX3), reading `PROFILE` and `CARGO_FEATURE_TEST_FORWARD_AUTH`, so a release profile with debug assertions enabled cannot compile the fixture.
+- [x] Extend `make test-release-fixture-rejection` with a release build that sets `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` for both the feature-owning crate and the node.
+- [x] Confirm the extended target fails on the pre-fix source and passes with the build script; record the new source file under BR08-EX3 above.
+- [x] P2-1, P2-2 and P2-3 are closed or deferred by the review itself. P2-4 (the `(ChatGPT)` mention in commit `a3e2f32`) stays deferred: rewriting a commit subject rewrites branch history, which is out of scope for a fix run.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R11-REPORT.md`.
