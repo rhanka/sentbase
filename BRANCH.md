@@ -164,3 +164,11 @@ ODB-RAFT-11).
 - [x] Stop holding overlapping raw, parsed and canonical copies of a `Json` value during legacy decoding.
 - [x] Add early-rejection and memory-bound regression tests for both `Float64` and `Json` (the round-7 test covers only the `version` field).
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R8-REPORT.md`.
+
+## Review round 9 (ChatGPT)
+
+- [x] Enforce the Float64 token limit and the remaining historical-length budget while scanning a string, before accumulating it.
+- [x] Derive the Json size bound from the verified historical payload length (each node costs at most its encoded bytes); remove the arbitrary 16-byte per-node charge so dense values below the historical cap still decode.
+- [x] Decode legacy numbers through the enum channel instead of a synthetic map key, so a real object key cannot collide with number delivery.
+- [x] Add peak-allocation (counting allocator) regressions for oversized quoted Float64 and Json strings, a dense-array historical-compatibility test, and a former-marker-key object test; remove the round-8 oversized-array test that codified the regression.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R9-REPORT.md`.
