@@ -1,8 +1,8 @@
 use crate::commit_stream::CommitRecord;
-use opendb_common::perf_timing::{PerfCounter, Span, dump_perf_counters_to_stderr, perf_enabled};
+use opendb_common::perf_timing::{PerfCounter, Span, dump_perf_counters_to, perf_enabled};
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -165,24 +165,21 @@ impl Wal {
             // Flush any in-flight buffered write before truncating. The fence
             // still protects live readers if cleanup itself fails.
             let _ = file.flush().await;
-            if let Err(cleanup) = self
+            if let Err(_cleanup) = self
                 .discard_failed_tail(&mut file, append_offset, parent, existed_before)
                 .await
             {
                 // Complete frames of an unacknowledged group may still be on
                 // disk. Persist the recovery intent so reopening refuses the
                 // WAL; if that write fails too, stop the process rather than
-                // return an error a restart could contradict.
+                // return an error a restart could contradict. No diagnostic
+                // write happens here either: a synchronous stderr write can
+                // block indefinitely on a full pipe while this append holds
+                // the durable-length lock. The fence file on disk and the
+                // persistence error returned below carry the facts.
                 match self.write_recovery_fence(append_offset).await {
-                    Ok(()) => {
-                        let mut stderr = std::io::stderr().lock();
-                        let _ = writeln!(
-                            stderr,
-                            "WAL {} requires recovery after {error}; tail cleanup failed: {cleanup}",
-                            self.path.display()
-                        );
-                    }
-                    Err(fence_error) => self.stop_unfenceable_wal(&error, &cleanup, &fence_error),
+                    Ok(()) => {}
+                    Err(_fence_error) => self.stop_unfenceable_wal(),
                 }
             }
             return Err(error);
@@ -190,6 +187,12 @@ impl Wal {
 
         let new_len = append_offset + buffer.len() as u64;
         *cached = Some(new_len);
+        // The record is durable and the acknowledgement is computed. Release
+        // the durable-length lock before any diagnostic runs, and keep every
+        // diagnostic failure off this path: a rejected or panicking stderr
+        // must never unwind an append whose fsync already succeeded, or the
+        // writer would report durable records as a persistence error.
+        drop(cached);
 
         if perf_enabled() {
             if coalesced_requests > 0 {
@@ -198,9 +201,8 @@ impl Wal {
             let before = WAL_APPEND_DUMP_COUNT.fetch_add(records.len() as u64, Ordering::Relaxed);
             let after = before + records.len() as u64;
             if before / 100 < after / 100 {
-                dump_perf_counters_to_stderr();
                 let coalesced = WAL_COALESCED_REQUESTS.load(Ordering::Relaxed);
-                eprintln!("OPENDB_PERF count=wal.coalesced_requests total={coalesced}");
+                report_perf_diagnostics(coalesced);
             }
         }
 
@@ -247,22 +249,16 @@ impl Wal {
     /// complete but unacknowledged frames on disk. A restart could replay them,
     /// so no caller may receive an error here: stop the process instead, so the
     /// caller observes a dropped connection that no restart can contradict.
-    fn stop_unfenceable_wal(
-        &self,
-        persistence: &OpenDbError,
-        cleanup: &OpenDbError,
-        fence: &OpenDbError,
-    ) -> ! {
+    /// Nothing runs before termination except the test counter: no lock, no
+    /// diagnostic write, no flush. Synchronous stderr I/O can block
+    /// indefinitely on a full or readerless pipe, and a panic guard cannot
+    /// interrupt a write that never returns.
+    fn stop_unfenceable_wal(&self) -> ! {
         #[cfg(test)]
         self.state
             .unfenceable_failures
             .fetch_add(1, Ordering::Relaxed);
-        escalate_unfenceable_wal(
-            &mut std::io::stderr().lock(),
-            &self.path,
-            (persistence, cleanup, fence),
-            terminate_unfenceable_wal,
-        )
+        escalate_unfenceable_wal(terminate_unfenceable_wal)
     }
 
     async fn sync_data(&self, file: &mut fs::File) -> std::io::Result<()> {
@@ -612,31 +608,54 @@ fn storage_error(
     OpenDbError::Storage(format!("{} for {}: {error}", operation, path.display()))
 }
 
-/// Report why the WAL cannot be fenced, then terminate the process.
+/// Emit the periodic perf diagnostics to stderr, discarding every failure.
 ///
-/// The diagnostic goes through `io::Write` rather than `eprintln!`, which panics
-/// when stderr rejects the write (closed pipe, full disk, exhausted quota). That
-/// panic would unwind the writer task before termination, and
-/// `WalWriter::closed_error` would then hand callers a persistence error for a
-/// tail a restart can still replay. Write failures and panics raised while
-/// formatting or writing are therefore discarded, and `terminate` runs whatever
-/// the diagnostic did.
-fn escalate_unfenceable_wal(
-    sink: &mut dyn std::io::Write,
-    path: &std::path::Path,
-    errors: (&OpenDbError, &OpenDbError, &OpenDbError),
-    terminate: fn() -> !,
-) -> ! {
-    let (persistence, cleanup, fence) = errors;
+/// Runs only after the append is durable, its acknowledgement computed, and
+/// the durable-length lock released. The dump and the coalesced-requests line
+/// previously went through `eprintln!` (and a dump helper built on it), which
+/// panics when stderr rejects the write; that panic unwound the writer task
+/// after a successful fsync, and `WalWriter::closed_error` then reported
+/// durable records as a persistence error. Diagnostics here are therefore
+/// behind a panic guard, write results are discarded, and even acquiring the
+/// stderr lock happens inside the guard, so no diagnostic failure, panic, or
+/// poisoned lock can reach the commit acknowledgement.
+fn report_perf_diagnostics(coalesced_requests: u64) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut stderr = std::io::stderr().lock();
+        emit_perf_diagnostics(&mut stderr, coalesced_requests, dump_perf_counters_to);
+    }));
+}
+
+/// Write one perf dump plus the coalesced-requests line to `sink`, discarding
+/// every failure and panic the sink or the dump raises.
+fn emit_perf_diagnostics(
+    sink: &mut dyn std::io::Write,
+    coalesced_requests: u64,
+    dump_counters: fn(&mut dyn std::io::Write),
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dump_counters(sink);
         let _ = writeln!(
             sink,
-            "WAL {} cannot discard or fence the tail of a failed append, stopping the process: \
-             {persistence}; {cleanup}; {fence}",
-            path.display()
+            "OPENDB_PERF count=wal.coalesced_requests total={coalesced_requests}"
         );
-        let _ = sink.flush();
     }));
+}
+
+/// Terminate the process for an unfenceable WAL failure, without any
+/// diagnostic I/O first.
+///
+/// Round 3 wrote the diagnostic through `io::Write` behind a panic guard, so a
+/// rejected or panicking stderr could no longer unwind the writer. That still
+/// left termination hostage to a write that never returns: acquiring the
+/// stderr lock, writing, and flushing are synchronous, a blocked logging pipe
+/// (full, or with no reader draining it) parks the thread inside the write,
+/// and `catch_unwind` cannot interrupt blocking I/O. The process would never
+/// abort, never answer its callers, and leave the replayable tail in place.
+/// The fatal path therefore attempts no diagnostic at all: the signature has
+/// no sink, path, or errors to write, so nothing here can lock, write, flush,
+/// fail, or block before `terminate` runs.
+fn escalate_unfenceable_wal(terminate: fn() -> !) -> ! {
     terminate()
 }
 
@@ -1243,29 +1262,20 @@ mod tests {
         }
     }
 
-    fn escalation_errors() -> (OpenDbError, OpenDbError, OpenDbError) {
-        (
-            OpenDbError::Storage("injected WAL fsync failure".to_owned()),
-            OpenDbError::Storage("injected WAL tail truncation failure".to_owned()),
-            OpenDbError::Storage("injected WAL recovery fence failure".to_owned()),
-        )
-    }
-
     fn escalate_with_sentinel() -> ! {
         panic!("escalation termination reached")
     }
 
+    /// Round 4 regression: the round-3 escalation wrote its diagnostic to a
+    /// sink before terminating, so a sink that never returns (a full or
+    /// readerless logging pipe) blocked termination indefinitely. That form
+    /// failed this test by timeout (`.h2a/test-r4-prefix-blocking.log`). The
+    /// escalation now takes no sink at all, so there is no diagnostic write,
+    /// lock, or flush left to block on; termination is the only step.
     #[test]
-    fn wal_escalation_terminates_when_the_diagnostic_write_fails() {
-        let (persistence, cleanup, fence) = escalation_errors();
-        let mut sink = RejectingDiagnosticSink::default();
+    fn wal_escalation_terminates_without_diagnostic_io() {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            escalate_unfenceable_wal(
-                &mut sink,
-                std::path::Path::new("/var/lib/opendb/root-range.wal"),
-                (&persistence, &cleanup, &fence),
-                escalate_with_sentinel,
-            );
+            escalate_unfenceable_wal(escalate_with_sentinel);
         }));
         assert_eq!(
             outcome
@@ -1273,31 +1283,34 @@ mod tests {
                 .downcast_ref::<&str>()
                 .copied(),
             Some("escalation termination reached"),
-            "a rejected diagnostic must not replace process termination"
+            "the fatal escalation must terminate without diagnostic I/O"
         );
+    }
+
+    /// Round 4 regression (P1-2): the coalesced-requests line used
+    /// `eprintln!` after a successful fsync, so a stderr failure panicked out
+    /// of the append and durable records were reported as an error. The
+    /// diagnostic now discards write failures; removing the guard or
+    /// restoring `eprintln!` semantics fails these tests.
+    #[test]
+    fn perf_diagnostics_do_not_panic_when_the_sink_rejects_the_write() {
+        let mut sink = RejectingDiagnosticSink::default();
+        emit_perf_diagnostics(&mut sink, 7, dump_perf_counters_to);
         assert!(sink.attempts > 0, "the diagnostic was attempted");
     }
 
     #[test]
-    fn wal_escalation_terminates_when_the_diagnostic_panics() {
-        let (persistence, cleanup, fence) = escalation_errors();
-        let mut sink = PanickingDiagnosticSink;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            escalate_unfenceable_wal(
-                &mut sink,
-                std::path::Path::new("/var/lib/opendb/root-range.wal"),
-                (&persistence, &cleanup, &fence),
-                escalate_with_sentinel,
-            );
-        }));
-        assert_eq!(
-            outcome
-                .expect_err("termination is reached")
-                .downcast_ref::<&str>()
-                .copied(),
-            Some("escalation termination reached"),
-            "a panicking diagnostic must not replace process termination"
-        );
+    fn perf_diagnostics_do_not_panic_when_the_sink_panics() {
+        emit_perf_diagnostics(&mut PanickingDiagnosticSink, 7, dump_perf_counters_to);
+    }
+
+    #[test]
+    fn perf_diagnostics_do_not_panic_when_the_dump_panics() {
+        fn panicking_dump(_sink: &mut dyn std::io::Write) {
+            panic!("the perf dump panics");
+        }
+        let mut sink = Vec::new();
+        emit_perf_diagnostics(&mut sink, 7, panicking_dump);
     }
 
     const ESCALATION_CHILD_ENV: &str = "OPENDB_WAL_ESCALATION_CHILD";
