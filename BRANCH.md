@@ -81,6 +81,6 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 
 ## Review round 4 (ChatGPT)
 
-- [ ] Abort the fatal WAL escalation without any synchronous diagnostic I/O, so a blocked stderr lock, write, or flush can no longer park termination indefinitely. The escalation signature takes no sink, path, or errors, and the recovery-fence success path in the same failure branch drops its stderr write too.
-- [ ] Make performance diagnostics non-panicking and independent of the commit acknowledgement: the shared dump discards write failures and recovers a poisoned registry lock, the coalesced-requests line writes through `io::Write` with its result discarded, both run behind a panic guard after the durable-length lock is released, and the acknowledgement is computed before any of it.
-- [ ] Regression tests: a sink that never returns timed the escalation out on the round-3 code, and the panicking-sink and panicking-dump perf tests fail when the guard is removed.
+- [x] Abort the fatal WAL escalation without any synchronous diagnostic I/O, so a blocked stderr lock, write, or flush can no longer park termination indefinitely. The escalation signature takes no sink, path, or errors, and the recovery-fence success path in the same failure branch drops its stderr write too.
+- [x] Make performance diagnostics non-panicking and independent of the commit acknowledgement: the shared dump discards write failures and recovers a poisoned registry lock, the coalesced-requests line writes through `io::Write` with its result discarded, both run behind a panic guard after the durable-length lock is released, and the acknowledgement is computed before any of it.
+- [x] Regression tests: a sink that never returns timed the escalation out on the round-3 code, and the panicking-sink and panicking-dump perf tests fail when the guard is removed.
