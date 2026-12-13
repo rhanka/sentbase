@@ -2,7 +2,7 @@ use opendb_common::{OpenDbError, OpenDbResult};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
-const MAX_DEPTH: usize = 128;
+pub(crate) const MAX_DEPTH: usize = 128;
 
 /// JSON with decimal tokens retained independently of serde_json's number type.
 #[derive(Debug)]
@@ -51,20 +51,22 @@ impl Jsonb {
         }
     }
 
-    pub(crate) fn into_native(self) -> serde_json::Result<serde_json::Value> {
+    /// Succeeds exactly when every number
+    /// token is representable in the ordinary `serde_json` number range.
+    fn to_native_ref(&self) -> Option<serde_json::Value> {
         use serde_json::Value;
         match self {
-            Self::Scalar(value) => Ok(value),
-            Self::Number(number) => serde_json::from_str(&number),
+            Self::Scalar(value) => Some(value.clone()),
+            Self::Number(number) => ordinary_number(number).map(Value::Number),
             Self::Array(values) => values
-                .into_iter()
-                .map(Self::into_native)
-                .collect::<Result<_, _>>()
+                .iter()
+                .map(Self::to_native_ref)
+                .collect::<Option<Vec<_>>>()
                 .map(Value::Array),
             Self::Object(entries) => entries
-                .into_iter()
-                .map(|(name, value)| Ok((name, value.into_native()?)))
-                .collect::<Result<_, _>>()
+                .iter()
+                .map(|(name, value)| Some((name.clone(), value.to_native_ref()?)))
+                .collect::<Option<serde_json::Map<String, Value>>>()
                 .map(Value::Object),
         }
     }
@@ -77,13 +79,13 @@ impl Jsonb {
 
     pub fn into_value(self) -> crate::commit_stream::Value {
         use crate::commit_stream::Value;
-        let text = self.to_string();
         let canonical = self.canonical_key();
-        if let Ok(native) = serde_json::from_str(&text)
+        if let Some(native) = self.to_native_ref()
             && crate::row_projection::jsonb_key(&native) == canonical
         {
             return Value::Json(native);
         }
+        let text = self.to_string();
         Value::json_key(canonical, text)
     }
 
@@ -303,6 +305,40 @@ fn split_number(text: &str) -> Option<(&str, i64)> {
     match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => Some((mantissa, exponent.parse().ok()?)),
         None => Some((text, 0)),
+    }
+}
+
+/// The number `serde_json` builds for a grammar-valid token in its
+/// ordinary (non-arbitrary-precision) range, or `None` when the token
+/// overflows `f64`. Mirrors the parser's `i64`/`u64`/`f64` selection,
+/// including the `-0` float case.
+fn ordinary_number(token: &str) -> Option<serde_json::Number> {
+    if token.contains(['.', 'e', 'E']) {
+        return token
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64);
+    }
+    if token == "-0" {
+        return serde_json::Number::from_f64(-0.0);
+    }
+    if let Some(magnitude) = token.strip_prefix('-') {
+        return match magnitude.parse::<u64>() {
+            Ok(value) if value < (1_u64 << 63) => Some(serde_json::Number::from(-(value as i64))),
+            Ok(value) if value == (1_u64 << 63) => Some(serde_json::Number::from(i64::MIN)),
+            Ok(value) => serde_json::Number::from_f64(-(value as f64)),
+            Err(_) => token
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64),
+        };
+    }
+    match token.parse::<u64>() {
+        Ok(value) => Some(serde_json::Number::from(value)),
+        Err(_) => token
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64),
     }
 }
 
