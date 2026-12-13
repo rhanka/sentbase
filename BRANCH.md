@@ -14,6 +14,7 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
   - `BRANCH.md`
   - `crates/opendb-storage/src/wal.rs`
   - `crates/opendb-storage/src/wal_writer.rs`
+  - `crates/opendb-common/src/perf_timing.rs`
   - `crates/opendb-consensus/src/root_range.rs`
   - `crates/opendb-consensus/src/commit_worker.rs`
   - `crates/opendb-node/src/health.rs`
@@ -38,6 +39,7 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - The writer waits at most one configured window before draining up to 64 requests from the queued backlog. A pre-batched request stays intact. Timer granularity and task scheduling can extend elapsed time beyond the deadline.
 - Every append reads the `.recovery-required` fence before it modifies the WAL, and an unfenceable persistence failure stops the process. A recovery-intent record on every append would add one durable write per commit, the cost this branch reduces, and it still needs a last resort when the intent write fails.
 - Peer review could not be launched because the required `h2a_run` MCP tool was unavailable.
+- Round 4 adds `crates/opendb-common/src/perf_timing.rs` to Allowed Paths: the shared perf dump helper lives there, its only caller is `wal.rs`, and making the dump non-panicking at the helper is what keeps a diagnostic failure off the commit acknowledgement.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -76,3 +78,9 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - [x] Write the fatal diagnostic through `io::Write` with its result discarded behind a panic guard, so an unusable stderr can no longer make the escalation unwind. The recovery-fence diagnostic in the same failure path gets the same treatment.
 - [x] Make termination unconditional: `stop_unfenceable_wal` returns `!` and ends in `process::abort()`, so no caller receives a persistence error for a tail a restart could replay.
 - [x] Cover the escalation with a rejecting sink, a panicking sink, and a child process that checks the production abort.
+
+## Review round 4 (ChatGPT)
+
+- [ ] Abort the fatal WAL escalation without any synchronous diagnostic I/O, so a blocked stderr lock, write, or flush can no longer park termination indefinitely. The escalation signature takes no sink, path, or errors, and the recovery-fence success path in the same failure branch drops its stderr write too.
+- [ ] Make performance diagnostics non-panicking and independent of the commit acknowledgement: the shared dump discards write failures and recovers a poisoned registry lock, the coalesced-requests line writes through `io::Write` with its result discarded, both run behind a panic guard after the durable-length lock is released, and the acknowledgement is computed before any of it.
+- [ ] Regression tests: a sink that never returns timed the escalation out on the round-3 code, and the panicking-sink and panicking-dump perf tests fail when the guard is removed.
