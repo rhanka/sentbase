@@ -1,9 +1,13 @@
 use crate::archive_manifest::{ArchiveObjectPointer, RecoveryArtifactPointer};
 use crate::range_catalog::RangeDescriptor;
 use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
-use serde::de::{self, Deserializer, MapAccess, VariantAccess, Visitor};
+use serde::de::{
+    self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,34 +48,237 @@ struct JsonKeyFields {
     json: Option<String>,
 }
 
-/// Legacy `Json` payloads keep exact decimal tokens that the generic JSON
-/// reader rounds or rejects. Capture the raw token text for this one
-/// value, then apply the exact-decimal normalization to it alone.
-fn legacy_json_value<E: de::Error>(raw: &RawValue) -> Result<Value, E> {
-    let json = crate::jsonb::Jsonb::parse_wal(raw.get()).map_err(de::Error::custom)?;
-    let canonical = json.canonical_key();
-    let text = json.to_string();
-    Ok(match json.into_native() {
-        Ok(native) if crate::row_projection::jsonb_key(&native) == canonical => Value::Json(native),
-        _ => Value::JsonKey {
-            canonical,
-            json: Some(text),
-        },
-    })
+/// Key of the single-entry map the legacy deserializer delivers for a
+/// number token, so exact decimal text reaches the `Json` builder
+/// without buffering a whole structured value first.
+const LEGACY_NUMBER_TOKEN_KEY: &str = "$opendb-legacy-number\u{0}v1";
+const MAX_LEGACY_FLOAT_TOKEN_LEN: usize = 64;
+const LEGACY_JSON_NODE_CHARGE: usize = 16;
+
+/// Charged-size budget shared by one streaming `Json` value. Each scalar
+/// charges its token length plus a node overhead, and each collection
+/// element charges the same overhead, so collection growth stops within
+/// the frame cap instead of after the payload has been buffered.
+#[derive(Clone)]
+struct LegacyJsonBudget(Rc<Cell<usize>>);
+
+impl LegacyJsonBudget {
+    fn new() -> Self {
+        Self(Rc::new(Cell::new(crate::wal::MAX_WAL_FRAME_LEN)))
+    }
+
+    fn charge<E: de::Error>(&self, amount: usize) -> Result<(), E> {
+        let remaining = self.0.get();
+        if amount > remaining {
+            return Err(de::Error::custom("legacy Json value exceeds size bound"));
+        }
+        self.0.set(remaining - amount);
+        Ok(())
+    }
 }
 
-fn legacy_float_value<E: de::Error>(raw: &RawValue) -> Result<f64, E> {
-    let text = raw.get();
-    let token: String = if text.starts_with('"') {
-        serde_json::from_str(text).map_err(de::Error::custom)?
-    } else {
-        text.to_owned()
-    };
+/// Streaming seed for a legacy `Json` value: builds the `Jsonb` tree
+/// element by element, rejecting excess nesting or size as soon as the
+/// bound is crossed, before the rest of the value is read.
+struct LegacyJsonSeed {
+    depth: usize,
+    budget: LegacyJsonBudget,
+}
+
+impl LegacyJsonSeed {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            budget: LegacyJsonBudget::new(),
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for LegacyJsonSeed {
+    type Value = crate::jsonb::Jsonb;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        if self.depth >= crate::jsonb::MAX_DEPTH {
+            return Err(de::Error::custom("legacy Json value exceeds nesting bound"));
+        }
+        deserializer.deserialize_any(LegacyJsonVisitor {
+            depth: self.depth,
+            budget: self.budget,
+        })
+    }
+}
+
+struct LegacyJsonVisitor {
+    depth: usize,
+    budget: LegacyJsonBudget,
+}
+
+impl LegacyJsonVisitor {
+    fn number<E: de::Error>(&self, token: String) -> Result<crate::jsonb::Jsonb, E> {
+        self.budget.charge(token.len() + LEGACY_JSON_NODE_CHARGE)?;
+        Ok(crate::jsonb::Jsonb::Number(token))
+    }
+
+    fn child_seed(&self) -> LegacyJsonSeed {
+        LegacyJsonSeed {
+            depth: self.depth + 1,
+            budget: self.budget.clone(),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for LegacyJsonVisitor {
+    type Value = crate::jsonb::Jsonb;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a legacy Json value")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
+        Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::Bool(value)))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        self.visit_string(value.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        self.budget.charge(value.len() + LEGACY_JSON_NODE_CHARGE)?;
+        Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::String(
+            value,
+        )))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
+        Ok(crate::jsonb::Jsonb::Scalar(serde_json::Value::Null))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        self.number(value.to_string())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        self.number(value.to_string())
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        let number = serde_json::Number::from_f64(value)
+            .ok_or_else(|| de::Error::custom("number out of range"))?;
+        self.number(number.to_string())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(self.child_seed())? {
+            self.budget.charge(LEGACY_JSON_NODE_CHARGE)?;
+            values.push(value);
+        }
+        Ok(crate::jsonb::Jsonb::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(key) = map.next_key::<String>()? else {
+            return Ok(crate::jsonb::Jsonb::Object(BTreeMap::new()));
+        };
+        if key == LEGACY_NUMBER_TOKEN_KEY {
+            let token: String = map.next_value()?;
+            if map.next_key::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("legacy number token has extra entries"));
+            }
+            return self.number(token);
+        }
+        self.budget.charge(key.len() + LEGACY_JSON_NODE_CHARGE)?;
+        let mut entries = BTreeMap::new();
+        let first = map.next_value_seed(self.child_seed())?;
+        entries.insert(key, first);
+        while let Some(key) = map.next_key::<String>()? {
+            self.budget.charge(key.len() + LEGACY_JSON_NODE_CHARGE)?;
+            let value = map.next_value_seed(self.child_seed())?;
+            entries.insert(key, value);
+        }
+        Ok(crate::jsonb::Jsonb::Object(entries))
+    }
+}
+
+/// Streaming seed for a legacy `Float64` value: only a number token, or
+/// a quoted number token, is accepted. A structured token fails on its
+/// opening delimiter, before its contents are read.
+struct LegacyFloatSeed;
+
+impl<'de> DeserializeSeed<'de> for LegacyFloatSeed {
+    type Value = f64;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(LegacyFloatVisitor)
+    }
+}
+
+struct LegacyFloatVisitor;
+
+fn parse_float_token<E: de::Error>(token: &str) -> Result<f64, E> {
+    if token.len() > MAX_LEGACY_FLOAT_TOKEN_LEN {
+        return Err(de::Error::custom("Float64 token too long"));
+    }
     let value: f64 = token.parse().map_err(de::Error::custom)?;
     if value.is_finite() {
         Ok(value)
     } else {
         Err(de::Error::custom("expected a finite Float64"))
+    }
+}
+
+impl<'de> Visitor<'de> for LegacyFloatVisitor {
+    type Value = f64;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a finite Float64 number")
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<f64, E> {
+        Ok(value as f64)
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<f64, E> {
+        Ok(value as f64)
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<f64, E> {
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(de::Error::custom("expected a finite Float64"))
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<f64, E> {
+        parse_float_token(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<f64, E> {
+        parse_float_token(&value)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _seq: A) -> Result<f64, A::Error> {
+        Err(de::Error::custom("expected a Float64 number"))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
+        match map.next_key::<String>()? {
+            Some(key) if key == LEGACY_NUMBER_TOKEN_KEY => {
+                let token: String = map.next_value()?;
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("expected a Float64 number"));
+                }
+                parse_float_token(&token)
+            }
+            _ => Err(de::Error::custom("expected a Float64 number")),
+        }
     }
 }
 
@@ -110,12 +317,12 @@ impl<'de> Deserialize<'de> for Value {
                     "Text" => Value::Text(variant_access.newtype_variant()?),
                     "Bool" => Value::Bool(variant_access.newtype_variant()?),
                     "Timestamp" => Value::Timestamp(variant_access.newtype_variant()?),
-                    "Float64" => Value::Float64(legacy_float_value(
-                        &variant_access.newtype_variant::<Box<RawValue>>()?,
-                    )?),
-                    "Json" => {
-                        legacy_json_value(&variant_access.newtype_variant::<Box<RawValue>>()?)?
+                    "Float64" => {
+                        Value::Float64(variant_access.newtype_variant_seed(LegacyFloatSeed)?)
                     }
+                    "Json" => variant_access
+                        .newtype_variant_seed(LegacyJsonSeed::new())?
+                        .into_value(),
                     "JsonKey" => {
                         let fields: JsonKeyFields = variant_access.newtype_variant()?;
                         Value::JsonKey {
@@ -141,10 +348,8 @@ impl<'de> Deserialize<'de> for Value {
                     "Text" => Value::Text(map.next_value()?),
                     "Bool" => Value::Bool(map.next_value()?),
                     "Timestamp" => Value::Timestamp(map.next_value()?),
-                    "Float64" => {
-                        Value::Float64(legacy_float_value(&map.next_value::<Box<RawValue>>()?)?)
-                    }
-                    "Json" => legacy_json_value(&map.next_value::<Box<RawValue>>()?)?,
+                    "Float64" => Value::Float64(map.next_value_seed(LegacyFloatSeed)?),
+                    "Json" => map.next_value_seed(LegacyJsonSeed::new())?.into_value(),
                     "JsonKey" => {
                         let fields: JsonKeyFields = map.next_value()?;
                         Value::JsonKey {
@@ -193,6 +398,801 @@ impl Value {
 
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+}
+
+/// Streaming JSON deserializer for legacy WAL records. It drives the
+/// derived `CommitRecord` shapes directly from the reader buffer and
+/// delivers number tokens to `deserialize_any` visitors as exact text
+/// (through `LEGACY_NUMBER_TOKEN_KEY`), so `Json` exact decimals survive
+/// without buffering a whole structured value as raw text first.
+pub(crate) struct LegacyDeserializer<R: std::io::BufRead> {
+    reader: R,
+}
+
+const MAX_LEGACY_NUMBER_TOKEN_LEN: usize = 262144;
+
+impl<R: std::io::BufRead> LegacyDeserializer<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self { reader }
+    }
+
+    pub(crate) fn end(&mut self) -> Result<(), serde_json::Error> {
+        self.skip_ws()?;
+        match self.peek()? {
+            None => Ok(()),
+            Some(_) => Err(de::Error::custom("trailing characters")),
+        }
+    }
+
+    fn peek<E: de::Error>(&mut self) -> Result<Option<u8>, E> {
+        self.reader
+            .fill_buf()
+            .map(|buf| buf.first().copied())
+            .map_err(|error| E::custom(error.to_string()))
+    }
+
+    fn bump<E: de::Error>(&mut self) -> Result<Option<u8>, E> {
+        let byte = self.peek::<E>()?;
+        if byte.is_some() {
+            self.reader.consume(1);
+        }
+        Ok(byte)
+    }
+
+    fn skip_ws<E: de::Error>(&mut self) -> Result<(), E> {
+        loop {
+            match self.peek::<E>()? {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => self.reader.consume(1),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn expect<E: de::Error>(&mut self, expected: u8) -> Result<(), E> {
+        self.skip_ws()?;
+        if self.bump::<E>()? == Some(expected) {
+            Ok(())
+        } else {
+            Err(E::custom(format!("expected {}", expected as char)))
+        }
+    }
+
+    fn parse_string<E: de::Error>(&mut self) -> Result<String, E> {
+        self.skip_ws()?;
+        if self.bump::<E>()? != Some(b'"') {
+            return Err(E::custom("expected string"));
+        }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let byte = self
+                .bump::<E>()?
+                .ok_or_else(|| E::custom("EOF while parsing string"))?;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escape = self
+                        .bump::<E>()?
+                        .ok_or_else(|| E::custom("EOF while parsing string escape"))?;
+                    match escape {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let ch = self.parse_unicode_escape::<E>()?;
+                            let mut buf = [0_u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => return Err(E::custom("invalid string escape")),
+                    }
+                }
+                0x00..=0x1F => return Err(E::custom("control character in string")),
+                _ => out.push(byte),
+            }
+        }
+        String::from_utf8(out).map_err(|error| E::custom(error.to_string()))
+    }
+
+    fn parse_hex4<E: de::Error>(&mut self) -> Result<u32, E> {
+        let mut value = 0_u32;
+        for _ in 0..4 {
+            let byte = self
+                .bump::<E>()?
+                .ok_or_else(|| E::custom("EOF in unicode escape"))?;
+            let digit = (byte as char)
+                .to_digit(16)
+                .ok_or_else(|| E::custom("invalid unicode escape"))?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn parse_unicode_escape<E: de::Error>(&mut self) -> Result<char, E> {
+        let first = self.parse_hex4::<E>()?;
+        if (0xD800..0xDC00).contains(&first) {
+            if self.bump::<E>()? != Some(b'\\') || self.bump::<E>()? != Some(b'u') {
+                return Err(E::custom("lone leading surrogate in unicode escape"));
+            }
+            let second = self.parse_hex4::<E>()?;
+            if !(0xDC00..0xE000).contains(&second) {
+                return Err(E::custom("lone leading surrogate in unicode escape"));
+            }
+            let combined = 0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            return char::from_u32(combined).ok_or_else(|| E::custom("invalid unicode escape"));
+        }
+        char::from_u32(first).ok_or_else(|| E::custom("lone trailing surrogate in unicode escape"))
+    }
+
+    fn parse_number_token<E: de::Error>(&mut self) -> Result<String, E> {
+        self.skip_ws()?;
+        let mut token = String::new();
+        fn push_byte<E: de::Error>(token: &mut String, byte: u8) -> Result<(), E> {
+            token.push(byte as char);
+            if token.len() > MAX_LEGACY_NUMBER_TOKEN_LEN {
+                return Err(E::custom("legacy number token too long"));
+            }
+            Ok(())
+        }
+        if self.peek::<E>()? == Some(b'-') {
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+        }
+        match self.peek::<E>()? {
+            Some(b'0') => {
+                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+                if matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                    return Err(E::custom("invalid number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                    let byte = self.bump::<E>()?.unwrap();
+                    push_byte::<E>(&mut token, byte)?;
+                }
+            }
+            _ => return Err(E::custom("invalid number")),
+        }
+        if self.peek::<E>()? == Some(b'.') {
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            if !matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                return Err(E::custom("invalid number"));
+            }
+            while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                let byte = self.bump::<E>()?.unwrap();
+                push_byte::<E>(&mut token, byte)?;
+            }
+        }
+        if matches!(self.peek::<E>()?, Some(b'e' | b'E')) {
+            push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            if matches!(self.peek::<E>()?, Some(b'+' | b'-')) {
+                push_byte::<E>(&mut token, self.bump::<E>()?.unwrap())?;
+            }
+            if !matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                return Err(E::custom("invalid number"));
+            }
+            while matches!(self.peek::<E>()?, Some(b'0'..=b'9')) {
+                let byte = self.bump::<E>()?.unwrap();
+                push_byte::<E>(&mut token, byte)?;
+            }
+        }
+        Ok(token)
+    }
+
+    fn parse_literal<E: de::Error>(&mut self, literal: &str) -> Result<(), E> {
+        for expected in literal.bytes() {
+            if self.bump::<E>()? != Some(expected) {
+                return Err(E::custom("invalid literal"));
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_value<E: de::Error>(&mut self, depth: usize) -> Result<(), E> {
+        if depth > crate::jsonb::MAX_DEPTH {
+            return Err(E::custom("legacy value exceeds nesting bound"));
+        }
+        self.skip_ws()?;
+        match self.peek::<E>()? {
+            Some(b'"') => {
+                self.parse_string::<E>()?;
+            }
+            Some(b'{') => {
+                self.bump::<E>()?;
+                self.skip_ws()?;
+                if self.peek::<E>()? == Some(b'}') {
+                    self.bump::<E>()?;
+                    return Ok(());
+                }
+                loop {
+                    self.parse_string::<E>()?;
+                    self.expect::<E>(b':')?;
+                    self.skip_value::<E>(depth + 1)?;
+                    self.skip_ws()?;
+                    match self.bump::<E>()? {
+                        Some(b',') => {}
+                        Some(b'}') => break,
+                        _ => return Err(E::custom("expected ',' or '}'")),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.bump::<E>()?;
+                self.skip_ws()?;
+                if self.peek::<E>()? == Some(b']') {
+                    self.bump::<E>()?;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value::<E>(depth + 1)?;
+                    self.skip_ws()?;
+                    match self.bump::<E>()? {
+                        Some(b',') => {}
+                        Some(b']') => break,
+                        _ => return Err(E::custom("expected ',' or ']'")),
+                    }
+                }
+            }
+            Some(b't') => self.parse_literal::<E>("true")?,
+            Some(b'f') => self.parse_literal::<E>("false")?,
+            Some(b'n') => self.parse_literal::<E>("null")?,
+            Some(b'-' | b'0'..=b'9') => {
+                self.parse_number_token::<E>()?;
+            }
+            _ => return Err(E::custom("expected value")),
+        }
+        Ok(())
+    }
+}
+
+struct LegacySeqAccess<'a, R: std::io::BufRead> {
+    de: &'a mut LegacyDeserializer<R>,
+    first: bool,
+}
+
+impl<'de, R: std::io::BufRead> SeqAccess<'de> for LegacySeqAccess<'_, R> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        self.de.skip_ws()?;
+        match self.de.peek()? {
+            Some(b']') => {
+                self.de.bump()?;
+                Ok(None)
+            }
+            Some(b',') if !self.first => {
+                self.de.bump()?;
+                seed.deserialize(&mut *self.de).map(Some)
+            }
+            Some(_) if self.first => {
+                self.first = false;
+                seed.deserialize(&mut *self.de).map(Some)
+            }
+            _ => Err(de::Error::custom("expected ',' or ']'")),
+        }
+    }
+}
+
+struct LegacyMapAccess<'a, R: std::io::BufRead> {
+    de: &'a mut LegacyDeserializer<R>,
+    first: bool,
+}
+
+impl<'de, R: std::io::BufRead> MapAccess<'de> for LegacyMapAccess<'_, R> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.de.skip_ws()?;
+        match self.de.peek()? {
+            Some(b'}') => {
+                self.de.bump()?;
+                Ok(None)
+            }
+            Some(b'"') if self.first => {
+                self.first = false;
+                let key = self.de.parse_string()?;
+                seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+                    key,
+                ))
+                .map(Some)
+            }
+            Some(b',') if !self.first => {
+                self.de.bump()?;
+                self.de.skip_ws()?;
+                if self.de.peek()? != Some(b'"') {
+                    return Err(de::Error::custom("expected object key"));
+                }
+                let key = self.de.parse_string()?;
+                seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+                    key,
+                ))
+                .map(Some)
+            }
+            _ => Err(de::Error::custom("expected object key or '}'")),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.de.expect(b':')?;
+        seed.deserialize(&mut *self.de)
+    }
+}
+
+/// Single-entry map access delivering one exact number token to
+/// `deserialize_any` visitors.
+struct LegacyNumberAccess {
+    token: Option<String>,
+    key_delivered: bool,
+}
+
+impl<'de> MapAccess<'de> for LegacyNumberAccess {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if self.key_delivered {
+            return Ok(None);
+        }
+        self.key_delivered = true;
+        seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+            LEGACY_NUMBER_TOKEN_KEY.to_owned(),
+        ))
+        .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let token = self
+            .token
+            .take()
+            .ok_or_else(|| de::Error::custom("legacy number token already delivered"))?;
+        seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+            token,
+        ))
+    }
+}
+
+struct LegacyMapEnumAccess<'a, R: std::io::BufRead> {
+    de: &'a mut LegacyDeserializer<R>,
+    variant: String,
+}
+
+impl<'de, 'a, R: std::io::BufRead> EnumAccess<'de> for LegacyMapEnumAccess<'a, R> {
+    type Error = serde_json::Error;
+    type Variant = LegacyMapVariantAccess<'a, R>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let value = seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+            self.variant,
+        ))?;
+        Ok((value, LegacyMapVariantAccess { de: self.de }))
+    }
+}
+
+struct LegacyMapVariantAccess<'a, R: std::io::BufRead> {
+    de: &'a mut LegacyDeserializer<R>,
+}
+
+impl<'de, R: std::io::BufRead> VariantAccess<'de> for LegacyMapVariantAccess<'_, R> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        self.de.skip_value(0)
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        seed.deserialize(self.de)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.de.expect(b'[')?;
+        visitor.visit_seq(LegacySeqAccess {
+            de: self.de,
+            first: true,
+        })
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.de.expect(b'{')?;
+        visitor.visit_map(LegacyMapAccess {
+            de: self.de,
+            first: true,
+        })
+    }
+}
+
+struct LegacyStringEnumAccess {
+    variant: String,
+}
+
+impl<'de> EnumAccess<'de> for LegacyStringEnumAccess {
+    type Error = serde_json::Error;
+    type Variant = LegacyUnitVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let value = seed.deserialize(serde::de::value::StringDeserializer::<Self::Error>::new(
+            self.variant,
+        ))?;
+        Ok((value, LegacyUnitVariantAccess))
+    }
+}
+
+struct LegacyUnitVariantAccess;
+
+impl<'de> VariantAccess<'de> for LegacyUnitVariantAccess {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::UnitVariant,
+            &"newtype variant",
+        ))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::UnitVariant,
+            &"tuple variant",
+        ))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::UnitVariant,
+            &"struct variant",
+        ))
+    }
+}
+
+macro_rules! legacy_numeric {
+    ($name:ident, $visit:ident, $parse:ty) => {
+        fn $name<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            let token = self.number_token_for()?;
+            let value: $parse = token
+                .parse()
+                .map_err(|_| de::Error::invalid_value(de::Unexpected::Str(&token), &visitor))?;
+            visitor.$visit(value)
+        }
+    };
+}
+
+impl<R: std::io::BufRead> LegacyDeserializer<R> {
+    fn number_token_for(&mut self) -> Result<String, serde_json::Error> {
+        self.skip_ws()?;
+        match self.peek()? {
+            Some(b'-' | b'0'..=b'9') => self.parse_number_token(),
+            Some(b'"') => {
+                let text = self.parse_string()?;
+                Err(de::Error::invalid_type(
+                    de::Unexpected::Str(&text),
+                    &LegacyExpected,
+                ))
+            }
+            Some(b't') => {
+                self.parse_literal("true")?;
+                Err(de::Error::invalid_type(
+                    de::Unexpected::Bool(true),
+                    &LegacyExpected,
+                ))
+            }
+            Some(b'f') => {
+                self.parse_literal("false")?;
+                Err(de::Error::invalid_type(
+                    de::Unexpected::Bool(false),
+                    &LegacyExpected,
+                ))
+            }
+            Some(b'n') => {
+                self.parse_literal("null")?;
+                Err(de::Error::invalid_type(
+                    de::Unexpected::Unit,
+                    &LegacyExpected,
+                ))
+            }
+            _ => Err(de::Error::custom("expected number")),
+        }
+    }
+}
+
+struct LegacyExpected;
+
+impl de::Expected for LegacyExpected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a number")
+    }
+}
+
+impl<'de, R: std::io::BufRead> Deserializer<'de> for &mut LegacyDeserializer<R> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.skip_ws()?;
+        match self.peek()? {
+            Some(b'"') => {
+                let text = self.parse_string()?;
+                visitor.visit_string(text)
+            }
+            Some(b'{') => {
+                self.bump()?;
+                visitor.visit_map(LegacyMapAccess {
+                    de: self,
+                    first: true,
+                })
+            }
+            Some(b'[') => {
+                self.bump()?;
+                visitor.visit_seq(LegacySeqAccess {
+                    de: self,
+                    first: true,
+                })
+            }
+            Some(b't') => {
+                self.parse_literal("true")?;
+                visitor.visit_bool(true)
+            }
+            Some(b'f') => {
+                self.parse_literal("false")?;
+                visitor.visit_bool(false)
+            }
+            Some(b'n') => {
+                self.parse_literal("null")?;
+                visitor.visit_unit()
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let token = self.parse_number_token()?;
+                visitor.visit_map(LegacyNumberAccess {
+                    token: Some(token),
+                    key_delivered: false,
+                })
+            }
+            _ => Err(de::Error::custom("expected value")),
+        }
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.skip_ws()?;
+        match self.peek()? {
+            Some(b't') => {
+                self.parse_literal("true")?;
+                visitor.visit_bool(true)
+            }
+            Some(b'f') => {
+                self.parse_literal("false")?;
+                visitor.visit_bool(false)
+            }
+            _ => Err(de::Error::custom("expected boolean")),
+        }
+    }
+
+    legacy_numeric!(deserialize_i8, visit_i64, i64);
+    legacy_numeric!(deserialize_i16, visit_i64, i64);
+    legacy_numeric!(deserialize_i32, visit_i64, i64);
+    legacy_numeric!(deserialize_i64, visit_i64, i64);
+    legacy_numeric!(deserialize_i128, visit_i128, i128);
+    legacy_numeric!(deserialize_u8, visit_u64, u64);
+    legacy_numeric!(deserialize_u16, visit_u64, u64);
+    legacy_numeric!(deserialize_u32, visit_u64, u64);
+    legacy_numeric!(deserialize_u64, visit_u64, u64);
+    legacy_numeric!(deserialize_u128, visit_u128, u128);
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_f64(visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let token = self.number_token_for()?;
+        let value: f64 = token
+            .parse()
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Str(&token), &visitor))?;
+        if value.is_finite() {
+            visitor.visit_f64(value)
+        } else {
+            Err(de::Error::invalid_value(
+                de::Unexpected::Float(value),
+                &visitor,
+            ))
+        }
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let text = self.parse_string()?;
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => visitor.visit_char(ch),
+            _ => Err(de::Error::invalid_value(
+                de::Unexpected::Str(&text),
+                &visitor,
+            )),
+        }
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let text = self.parse_string()?;
+        visitor.visit_string(text)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let text = self.parse_string()?;
+        visitor.visit_byte_buf(text.into_bytes())
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.skip_ws()?;
+        if self.peek()? == Some(b'n') {
+            self.parse_literal("null")?;
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.skip_ws()?;
+        if self.peek()? == Some(b'n') {
+            self.parse_literal("null")?;
+            visitor.visit_unit()
+        } else {
+            Err(de::Error::custom("expected null"))
+        }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.expect(b'[')?;
+        visitor.visit_seq(LegacySeqAccess {
+            de: self,
+            first: true,
+        })
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.expect(b'{')?;
+        visitor.visit_map(LegacyMapAccess {
+            de: self,
+            first: true,
+        })
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.skip_ws()?;
+        match self.peek()? {
+            Some(b'"') => {
+                let variant = self.parse_string()?;
+                visitor.visit_enum(LegacyStringEnumAccess { variant })
+            }
+            Some(b'{') => {
+                self.bump()?;
+                self.skip_ws()?;
+                if self.peek()? == Some(b'}') {
+                    return Err(de::Error::custom("empty enum map"));
+                }
+                let variant = self.parse_string()?;
+                self.expect(b':')?;
+                let value = visitor.visit_enum(LegacyMapEnumAccess {
+                    de: &mut *self,
+                    variant,
+                })?;
+                self.expect(b'}')?;
+                Ok(value)
+            }
+            _ => Err(de::Error::custom("expected enum variant")),
+        }
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let text = self.parse_string()?;
+        visitor.visit_string(text)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.skip_value(0)?;
+        visitor.visit_unit()
+    }
+
+    fn is_human_readable(&self) -> bool {
+        true
     }
 }
 
