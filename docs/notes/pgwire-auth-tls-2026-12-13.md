@@ -43,14 +43,19 @@ sequenceDiagram
   `ring,tls12`. Use re-exported `rustls` 0.23.46 (Apache-2.0 OR ISC OR MIT)
   with its explicit `ring` provider, TLS 1.2/1.3, and no client certificates.
   Declare locked `rustls-pki-types` 1.14.1 (MIT OR Apache-2.0) directly with
-  defaults off and `std` (which enables `alloc`). Import
-  `rustls_pki_types::pem::PemObject` and collect
-  `CertificateDer::pem_reader_iter(cert_file)` and
-  `PrivateKeyDer::pem_reader_iter(key_file)` to exhaustion, propagating each error.
-  The certificate chain is leaf first. Require exactly one unencrypted PKCS#8,
-  PKCS#1 or SEC1 key. Reject unsupported key PEM labels, partial configuration,
-  read and PEM errors, empty chains, extra keys and leaf/key mismatch before
-  binding. Use `with_single_cert` for the supported key and match checks.
+  defaults off and `std` (which enables `alloc`). Validate every PEM block in
+  both files before binding. Scan raw boundaries through EOF, requiring exact
+  matching BEGIN/END labels, base64 payload lines, and only blank lines outside
+  blocks. Accept LF and CRLF. Reject unknown or misplaced labels, malformed
+  boundaries, stray text and legacy encryption headers. The certificate file
+  contains one or more `CERTIFICATE` blocks, leaf first. The key file contains
+  exactly one `PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY` block
+  (unencrypted PKCS#8, PKCS#1 or SEC1). Decode each isolated block with
+  `CertificateDer::from_pem_slice` or `PrivateKeyDer::from_pem_slice` via
+  `rustls_pki_types::pem::PemObject`. Use `with_single_cert` to check the key
+  and leaf match. Reject partial configuration and propagate read/decode errors.
+  Test valid keys mixed with certificates or unknown labels, and chains with
+  a non-certificate section.
   [PemObject API](https://docs.rs/rustls-pki-types/1.14.1/rustls_pki_types/pem/trait.PemObject.html)
 - Validate the length of SSLRequest (code `80877103`) and GSSENCRequest
   (`80877104`) as exactly eight bytes including length. Use a raw socket for
@@ -79,7 +84,8 @@ sequenceDiagram
 
 Use a static verifier file to keep startup independent of catalog recovery.
 `--pgwire-verifier-file` / `OPENDB_PGWIRE_VERIFIER_FILE` names a JSON secret of
-at most 1 MiB. It contains a common integer `iterations` (4,096 to 1,000,000),
+at most 1 MiB. It contains a common integer `iterations` (4,096 to 100,000
+inclusive, within the default limit of the pinned Node `pg` 8.23.1 client),
 a 32-byte random base64 `dummy_key`, and a nonempty `users` array of
 `{user, verifier}` records. A verifier has PostgreSQL's
 `SCRAM-SHA-256$iterations:salt$StoredKey:ServerKey` form with standard base64,
@@ -98,19 +104,33 @@ staged file and restarting. Keep lookup independent of the source.
 
 Provide `make pgwire-verifier VERIFIER_OUT=<path>` in the pinned Node toolchain.
 Consume a JSON array of `{user, password_b64}` from private stdin. Use an
-optional common `VERIFIER_ITERATIONS` (default 4096). Derive StoredKey and
-ServerKey with Node crypto PBKDF2-HMAC-SHA-256, HMAC and SHA-256, with a fresh
-16-byte salt per user and a fresh dummy key per file. Use pinned MIT
-`@mongodb-js/saslprep` 1.4.0 (MIT transitives `sparse-bitfield` 3.0.3 and
-`memory-pager` 1.5.0) on valid UTF-8. Use the original bytes for invalid UTF-8,
-SASLprep rejection or an empty SASLprep result. Reject empty passwords, NULs
-and invalid usernames. Apply the loader's file, username and iteration limits.
+optional common `VERIFIER_ITERATIONS` (default 4,096) with the loader's
+inclusive range. Apply the loader's file and username limits. Derive StoredKey
+and ServerKey with Node crypto PBKDF2-HMAC-SHA-256, HMAC and SHA-256, with a
+fresh 16-byte salt per user and a fresh dummy key per file.
+
+Require a nonempty decoded password consisting entirely of bytes `0x20`–`0x7E`
+(printable ASCII, including space). Preserve every byte, including leading
+and trailing spaces. Full SASLprep and pinned `pg`'s partial SASLprep both
+leave these bytes unchanged, so the generator uses them directly. Reject
+empty input, controls, DEL and non-ASCII bytes, including invalid UTF-8 and
+Unicode text that would normalize to ASCII. The generator and first-party
+Node clients share the check, with clients validating UTF-8 bytes before
+connecting. Pass configured passwords as exact strings. When a password is
+omitted, supply an explicit `pg` password callback that fails with a fixed
+diagnostic if invoked. This keeps the pre-cutover passwordless gates working
+and prevents implicit `PGPASSWORD` or `.pgpass` fallback. Unicode passwords
+and PostgreSQL's raw-byte SASLprep fallback are outside the supported domain.
+The server sees proofs and verifier records, so externally provisioned
+records must follow the same password contract. Re-provision credentials
+outside this domain or above the iteration cap before use with these clients.
+
 Atomically publish the complete JSON to a fresh path under the toolchain's
 workspace mount with mode `0600`. Exit with fixed diagnostics and keep
 credentials and verifiers off arguments, stdout and stderr. Fixtures import the
-same generator and use disposable credentials. Test fixed-salt RFC output, normalized text,
-raw fallback and the file permissions before using the generator in parity,
-image or operator workflows.
+same generator and use disposable credentials. Test fixed-salt RFC output,
+password byte preservation and rejection, iteration bounds, and private output
+permissions before using the generator in parity, image or operator workflows.
 [PostgreSQL SASL normalization](https://www.postgresql.org/docs/16/sasl-authentication.html) · [RFC 4013](https://www.rfc-editor.org/rfc/rfc4013)
 
 ## SCRAM exchange
@@ -208,6 +228,15 @@ both GS2 forms in Rust and over authenticated plaintext and TLS with the
 pinned `pg` 8.23.1 driver (`enableChannelBinding: true` for TLS).
 [libpq SSL modes](https://www.postgresql.org/docs/16/libpq-ssl.html) · [Pinned driver SCRAM](https://unpkg.com/pg@8.23.1/lib/crypto/sasl.js)
 
+With the normal binary and pinned `pg` defaults, authenticate and query using
+a generated verifier at exactly 100,000 iterations. Check that 100,001 fails
+generation and that a verifier file carrying that count in both places fails
+node startup before bind. Use a literal printable-ASCII fixture with boundary
+spaces and punctuation for authenticated `pg` and `psql` tests at the default
+count. Assert the generator and first-party Node clients reject Unicode such as
+`Ａא` (full SASLprep rejects the bidi mix, while `pg` maps it to `Aא`) and
+`Ａ` (which would normalize to `A`).
+
 Keep typed SQL parity on the normal binary. Verify CA and hostname checks and
 a parameterized query with `pg`. Exercise simple and extended COPY over TLS,
 including a transaction and Sync. Check unknown and wrong credentials with
@@ -228,6 +257,8 @@ Each implementation lot targets about 150 changed lines including tests.
 Refresh dependency manifests, lockfile and applicable generated SBOM
 atomically, with no unrelated resolution or generated changes.
 
+- Reconcile with the current `origin/main` before resuming implementation.
+  Preserve the completed Lots 2a and 2b and rerun their gates after integration.
 - Lot 1 refreshes only the `opendb-node` package entry from the current Cargo
   lock. Its guard reconstructs the expected lock from the pre-lot revision
   using exactly the five new dependency edges (`base64 0.22.1`, `ring`,
@@ -246,7 +277,7 @@ atomically, with no unrelated resolution or generated changes.
   every existing gated client before enabling shipping SCRAM. Before that
   cutover, the existing shipping path remains transitional with no new
   production trust switch. Subsequent lots add the authenticated matrix.
-- Use the declared BR01-EX1/EX2/EX3 exceptions for the scoped dependency,
+- Use the declared BR01-EX1/EX2 exceptions for the scoped dependency,
   Make and SBOM changes. Enumerate new generator and test paths in the branch
   scope. Work Make-only with zero Python and check scope before each commit.
   [Branch template](../../plan/BRANCH_TEMPLATE.md) · [Project rules](../../rules/MASTER.md)
