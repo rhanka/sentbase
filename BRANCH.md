@@ -22,6 +22,7 @@ ODB-RAFT-11).
   - `crates/opendb-common/src/error.rs`
   - `crates/opendb-sql/src/**`
   - `crates/opendb-storage/src/wal.rs`
+  - `crates/opendb-storage/src/jsonb.rs` (BR08-EX6 streamed exact-decimal decoding for v1 WAL recovery)
   - `crates/opendb-storage/src/row_projection.rs` (BR08-EX5 shared SQL checkpoints)
   - `crates/opendb-storage/src/wal_writer.rs`
   - `crates/opendb-storage/src/commit_stream.rs`
@@ -62,6 +63,9 @@ ODB-RAFT-11).
   Reason: replay must allocate for tentative changes without copying the historical projection.
   Impact: copy-on-write tables in the projection and memory reservations at the executor.
   Rollback: restore owned projected tables and checkpoint construction from records.
+- BR08-EX6 allows `jsonb.rs` to share the exact-decimal parser with the WAL and retained Raft readers.
+  Legacy JSONB numbers must survive recovery without rounding. The reader reuses the existing
+  grammar and nesting limit with bounded input. Revert the round-6 decoder to roll back this exception.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -130,3 +134,10 @@ ODB-RAFT-11).
 - [x] Reserve each `ON DELETE SET DEFAULT` value before cloning and retain the reservation with the projection.
 - [x] Reserve the encoded group key before allocation in both aggregation paths.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R5-REPORT.md`.
+
+## Review round 6 (ChatGPT)
+
+- [x] Reproduce the v1 WAL recovery failure after retained state reserialization using frames emitted by historical main.
+- [x] Verify v1 frames by decoded record equality when their encodings differ, with bounded streaming and CRC checks.
+- [x] Preserve exact JSONB decimals when loading historical single-record Raft entries.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R6-REPORT.md`.
