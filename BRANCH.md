@@ -68,12 +68,14 @@ ODB-RAFT-11).
   Legacy JSONB numbers must survive recovery without rounding. The reader reuses the existing
   grammar and nesting limit with bounded input. Revert the round-6 decoder to roll back this exception.
 - BR08-EX7: enable the `raw_value` feature of the existing workspace `serde_json` dependency for
-  `opendb-storage` only.
+  `opendb-storage` only. Superseded in review round 8: the feature is removed again.
   Reason: review round 7 (P1-2) requires streaming legacy WAL decoding straight into typed records
   while capturing exact decimal token text for `Json` and `Float64` values; `RawValue` provides
-  that capture without a whole-record intermediate tree.
+  that capture without a whole-record intermediate tree. Round 8 replaces it with a streaming
+  legacy deserializer that enforces type, nesting and size limits before any raw-value
+  accumulation, so the feature flag is no longer needed.
   Impact: one feature flag on an existing dependency, no new crate (`Cargo.lock` unchanged), no
-  serialization format change. Rollback: remove the feature and restore the tree-based legacy decoder.
+  serialization format change. Rollback: restore the feature and the `RawValue` legacy decoder.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -155,3 +157,10 @@ ODB-RAFT-11).
 - [x] Reject retained Raft entries whose payload does not decode to exactly one valid variant, before any startup mutation.
 - [x] Stream legacy WAL records directly into typed records with bounded scratch; confine exact-decimal normalization to the affected `Json` and `Float64` values.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R7-REPORT.md`.
+
+## Review round 8 (ChatGPT)
+
+- [x] Stream the legacy WAL decoder with type, nesting and size limits enforced before any raw-value accumulation; reject a structured `Float64` value and an oversized `Json` value within a fixed scratch bound.
+- [x] Stop holding overlapping raw, parsed and canonical copies of a `Json` value during legacy decoding.
+- [x] Add early-rejection and memory-bound regression tests for both `Float64` and `Json` (the round-7 test covers only the `version` field).
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R8-REPORT.md`.
