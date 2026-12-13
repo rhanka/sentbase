@@ -885,11 +885,22 @@ impl RootRangeRaftStoreState {
                         .await
                         .map_err(apply_io_error)?
                 } else {
-                    self.root_range
-                        .wal_writer
-                        .append_many_with_len(command.records.clone())
-                        .await
-                        .map_err(apply_io_error)?
+                    // A legacy entry carries no `base_records`, so it was
+                    // committed while one record took one v1 frame; replaying
+                    // it keeps that encoding and its `u32` payload bound, so a
+                    // record above the 16 MiB v2 group cap still applies.
+                    let appended = if command.base_records.is_none() {
+                        self.root_range
+                            .wal_writer
+                            .append_legacy_many_with_len(command.records.clone())
+                            .await
+                    } else {
+                        self.root_range
+                            .wal_writer
+                            .append_many_with_len(command.records.clone())
+                            .await
+                    };
+                    appended.map_err(apply_io_error)?
                 };
                 // S4: metadata (last_applied, A, W) in one replacement.
                 self.applied_normal_count += command.records.len();
@@ -1759,7 +1770,10 @@ mod tests {
     use super::*;
     use crate::root_range::RootRangeAuthority;
     use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
-    use opendb_storage::commit_stream::CommitRecord;
+    use opendb_storage::commit_stream::{
+        ColumnDefinition, ColumnType, CommitRecord, DefaultExpr, Mutation, Value,
+    };
+    use opendb_storage::wal::MAX_WAL_FRAME_LEN;
     use openraft::async_runtime::WatchReceiver;
     use openraft::raft::{AppendError, AppendResult};
     use openraft::type_config::alias::LeaderIdOf;
@@ -1918,6 +1932,85 @@ mod tests {
                 assert_eq!(migrated["applied_wal_len"], end);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn round10_reapplies_oversized_committed_legacy_suffix_after_restart() {
+        // Design §3.4 S3: a legacy normal entry carries no `base_records`, so the
+        // version that committed it framed one record per v1 WAL frame and never
+        // capped the frame at 16 MiB. Crash window: committed by Raft, not applied.
+        let temp = tempfile::tempdir().unwrap();
+        let range = RootRange::new(temp.path());
+        let wal_path = temp.path().join("root-range/commit.wal");
+        let state_path = temp.path().join("root-range").join(RAFT_STORE_FILE);
+        let bootstrap = CommitRecord::root_bootstrap(vec![0]);
+        let bootstrap_len = range.wal.append_with_len(&bootstrap).await.unwrap();
+        let oversized = CommitRecord::new(
+            TransactionId(1),
+            LogicalTimestamp(1),
+            vec![Mutation::CreateTable {
+                table: "big".to_owned(),
+                columns: vec![
+                    ColumnDefinition::primary_key("id", ColumnType::Int64),
+                    ColumnDefinition {
+                        default: Some(DefaultExpr::Const(Value::Text(
+                            "x".repeat(MAX_WAL_FRAME_LEN + 1024 * 1024),
+                        ))),
+                        ..ColumnDefinition::new("payload", ColumnType::Text)
+                    },
+                ],
+            }],
+        );
+        let record = serde_json::to_string(&oversized).unwrap();
+        assert!(
+            record.len() > MAX_WAL_FRAME_LEN,
+            "fixture record must exceed the v2 group cap"
+        );
+        let leader = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let first = RootRangeLogId::new(leader, 0);
+        let last = RootRangeLogId::new(leader, 1);
+        let first_id = serde_json::to_string(&first).unwrap();
+        let last_id = serde_json::to_string(&last).unwrap();
+        let membership =
+            serde_json::to_string(&StoredMembershipOf::<RootRangeTypeConfig>::default()).unwrap();
+        let bootstrap = serde_json::to_string(&bootstrap).unwrap();
+        let state = format!(
+            r#"{{"version":2,"applied_normal_count":1,"committed":{last_id},"last_applied":{first_id},"last_membership":{membership},"applied_wal_len":{bootstrap_len},"rejections":{{}},"logs":{{"0":{{"log_id":{first_id},"payload":{{"Normal":{{"record":{bootstrap}}}}}}},"1":{{"log_id":{last_id},"payload":{{"Normal":{{"record":{record}}}}}}}}}}}"#
+        );
+        fs::write(&state_path, state).await.unwrap();
+
+        let mut store = RootRangeRaftStore::open(range.clone(), temp.path())
+            .await
+            .expect("recover the applied prefix");
+        // R3: after restart, OpenRaft replays the committed suffix through the
+        // state machine instead of a second WAL apply on the old version.
+        let entry = RootRangeEntry {
+            log_id: last,
+            payload: EntryPayload::Normal(RootRangeCommand::single(oversized)),
+        };
+        store
+            .apply(futures::stream::iter([Ok((entry, None))]))
+            .await
+            .expect("replay a committed but unapplied oversized legacy entry");
+
+        let applied: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).await.unwrap()).unwrap();
+        let applied_wal_len = applied["applied_wal_len"].as_u64().unwrap();
+        assert_eq!(applied["applied_normal_count"], 2);
+        assert_eq!(applied["last_applied"], serde_json::json!(last));
+        assert!(
+            applied_wal_len > MAX_WAL_FRAME_LEN as u64,
+            "replayed legacy frames keep the v1 encoding, got {applied_wal_len} bytes"
+        );
+        assert_eq!(
+            fs::metadata(&wal_path).await.unwrap().len(),
+            applied_wal_len
+        );
+        // The oversized frame stays inside the verified prefix across a restart.
+        RootRangeRaftStore::open(range.clone(), temp.path())
+            .await
+            .expect("strict verification accepts the replayed v1 frame");
+        assert_eq!(range.replay().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
