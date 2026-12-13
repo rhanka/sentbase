@@ -448,6 +448,90 @@ mod tests {
         assert_eq!(wal.sync_count(), 1);
     }
 
+    /// Round 5 regression: perf diagnostics used to run synchronously on the
+    /// writer task before the reply was sent, so a diagnostic sink that
+    /// never returns (a full or readerless logging pipe) parked the
+    /// acknowledgement indefinitely and stalled every later batch.
+    /// Diagnostics now submit to a bounded queue drained by a consumer
+    /// thread, so the blocked sink parks only that thread: the current
+    /// batch is still acknowledged and the next batch still completes.
+    /// The 100-record batch guarantees a dump-threshold crossing, so a
+    /// synchronous diagnostic implementation times out on the first reply.
+    #[tokio::test]
+    async fn writer_acknowledges_despite_a_diagnostic_sink_that_never_returns() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockedSink {
+            entered: Arc<AtomicBool>,
+            gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl std::io::Write for BlockedSink {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                self.entered.store(true, Ordering::SeqCst);
+                let (lock, released) = &*self.gate;
+                let mut open = lock.lock().expect("blocked sink gate poisoned");
+                while !*open {
+                    open = released
+                        .wait(open)
+                        .expect("blocked sink gate poisoned while waiting");
+                }
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let sink = BlockedSink {
+            entered: entered.clone(),
+            gate: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        };
+        let submitter = crate::wal::spawn_diagnostic_submitter(Box::new(sink), true);
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new_with_diagnostics(temp.path().join("commit.wal"), submitter);
+        let writer = WalWriter::spawn(wal.clone());
+
+        let batch: Vec<CommitRecord> = (1..=100)
+            .map(|i| insert_record(i, i, &i.to_string(), "Ada"))
+            .collect();
+        let first_len = tokio::time::timeout(
+            Duration::from_secs(10),
+            writer.append_many_with_len(batch.clone()),
+        )
+        .await
+        .expect("first acknowledgement within the deadline despite the blocked sink")
+        .expect("first batch append");
+
+        // The consumer must actually have reached the blocked sink, or the
+        // timeouts above prove nothing.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "diagnostic consumer never reached the blocked sink"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let last = insert_record(101, 101, "101", "Grace");
+        let second_len = tokio::time::timeout(
+            Duration::from_secs(10),
+            writer.append_with_len(last.clone()),
+        )
+        .await
+        .expect("subsequent acknowledgement within the deadline despite the blocked sink")
+        .expect("subsequent batch append");
+        assert!(second_len > first_len);
+
+        let mut expected = batch;
+        expected.push(last);
+        assert_eq!(wal.read_all().await.expect("durable records"), expected);
+    }
+
     fn enqueue(
         sender: &mpsc::Sender<WalAppendRequest>,
         record: CommitRecord,

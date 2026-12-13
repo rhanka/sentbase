@@ -84,3 +84,9 @@ Add a bounded, opt-in group-commit window to the WAL writer for ODB-WAL-14.
 - [x] Abort the fatal WAL escalation without any synchronous diagnostic I/O, so a blocked stderr lock, write, or flush can no longer park termination indefinitely. The escalation signature takes no sink, path, or errors, and the recovery-fence success path in the same failure branch drops its stderr write too.
 - [x] Make performance diagnostics non-panicking and independent of the commit acknowledgement: the shared dump discards write failures and recovers a poisoned registry lock, the coalesced-requests line writes through `io::Write` with its result discarded, both run behind a panic guard after the durable-length lock is released, and the acknowledgement is computed before any of it.
 - [x] Regression tests: a sink that never returns timed the escalation out on the round-3 code, and the panicking-sink and panicking-dump perf tests fail when the guard is removed.
+
+## Review round 5 (ChatGPT)
+
+- [x] Move WAL perf diagnostics off the commit path: the append only counts records and submits through a bounded `try_send` queue (capacity 8, payload dropped when full) drained by one consumer thread, so the writer acknowledgement is delivered without waiting on any diagnostic I/O and a permanently blocked sink parks only that thread.
+- [x] Never hold the global perf registry lock during sink I/O: `dump_perf_counters_to` snapshots the registered counters under the lock, releases it, then writes.
+- [x] Regression tests: the writer acknowledges the triggering batch and a subsequent batch while the diagnostic sink never returns, and counter registration completes while a dump is parked in the sink; both fail when the synchronous or lock-holding behavior is restored.
