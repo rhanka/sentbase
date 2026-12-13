@@ -121,6 +121,37 @@ impl Wal {
     /// prefix: the next caller's `set_len(durable_len)` truncates it before
     /// writing.
     pub async fn append_many_with_len(&self, records: &[CommitRecord]) -> OpenDbResult<u64> {
+        if records.is_empty() {
+            return self.append_encoded(Vec::new(), 0).await;
+        }
+        let buffer = {
+            let _encode_span = Span::start(&WAL_ENCODE);
+            // Design §3.4 S3: one v2 group frame per accepted command/batch,
+            // synced as a whole before the caller advances `A`/`W`.
+            encode_group_frame(records)?
+        };
+        self.append_encoded(buffer, records.len()).await
+    }
+
+    /// Atomically append `records` as one v1 frame each, with a single fsync.
+    ///
+    /// Design §3.4 S3 legacy replay: a normal entry without `base_records` was
+    /// committed by a version whose WAL held one record per frame, so replay
+    /// keeps that encoding. A v1 frame is bounded by its `u32` payload length,
+    /// not by the 16 MiB v2 group cap, which lets a committed-but-unapplied
+    /// legacy entry larger than the cap still be applied.
+    pub async fn append_legacy_many_with_len(&self, records: &[CommitRecord]) -> OpenDbResult<u64> {
+        if records.is_empty() {
+            return self.append_encoded(Vec::new(), 0).await;
+        }
+        let buffer = {
+            let _encode_span = Span::start(&WAL_ENCODE);
+            encode_legacy_frames(records)?
+        };
+        self.append_encoded(buffer, records.len()).await
+    }
+
+    async fn append_encoded(&self, buffer: Vec<u8>, record_count: usize) -> OpenDbResult<u64> {
         let _outer_span = Span::start(&WAL_APPEND_OUTER);
         let _guard = self.append_lock.lock().await;
         let parent = containing_dir(&self.path);
@@ -145,7 +176,7 @@ impl Wal {
             }
         };
 
-        if records.is_empty() {
+        if record_count == 0 {
             return Ok(append_offset);
         }
 
@@ -157,14 +188,6 @@ impl Wal {
             .open(&self.path)
             .await
             .map_err(|error| storage_error(&self.path, "open wal for append", error))?;
-
-        let mut buffer = Vec::new();
-        {
-            let _encode_span = Span::start(&WAL_ENCODE);
-            // Design §3.4 S3: one v2 group frame per accepted command/batch,
-            // synced as a whole before the caller advances `A`/`W`.
-            buffer.extend_from_slice(&encode_group_frame(records)?);
-        }
 
         file.set_len(append_offset)
             .await
@@ -194,8 +217,8 @@ impl Wal {
         *cached = Some(new_len);
 
         if perf_enabled() {
-            let before = WAL_APPEND_DUMP_COUNT.fetch_add(records.len() as u64, Ordering::Relaxed);
-            let after = before + records.len() as u64;
+            let before = WAL_APPEND_DUMP_COUNT.fetch_add(record_count as u64, Ordering::Relaxed);
+            let after = before + record_count as u64;
             if before / 100 < after / 100 {
                 dump_perf_counters_to_stderr();
             }
@@ -674,9 +697,9 @@ struct DecodedWal {
     durable_prefix_len: u64,
 }
 
-/// v1 single-record encoder, retained for tests and golden fixtures;
-/// production appends write v2 group frames (`encode_group_frame`).
-#[cfg(test)]
+/// v1 single-record encoder (design §3.4 S3): production appends write v2
+/// group frames (`encode_group_frame`), and legacy suffix replay keeps this
+/// encoding, whose only payload bound is the `u32` frame header length.
 fn encode_frame(record: &CommitRecord) -> OpenDbResult<Vec<u8>> {
     let payload = serde_json::to_vec(record)
         .map_err(|error| OpenDbError::Storage(format!("encode wal record as json: {error}")))?;
@@ -698,6 +721,16 @@ fn encode_frame(record: &CommitRecord) -> OpenDbResult<Vec<u8>> {
     frame[12..16].copy_from_slice(&checksum.to_le_bytes());
 
     Ok(frame)
+}
+
+/// Encode one v1 frame per record for legacy suffix replay (design §3.4 S3):
+/// the encoding a legacy command was committed with, synced as a whole.
+fn encode_legacy_frames(records: &[CommitRecord]) -> OpenDbResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    for record in records {
+        buffer.extend_from_slice(&encode_frame(record)?);
+    }
+    Ok(buffer)
 }
 
 /// Encode one v2 group frame for `records` (design §3.4 S3): payload is
