@@ -570,12 +570,16 @@ const LEGACY_VALUE_TAGS: [&[u8]; 2] = [b"\"Json\"", b"\"Float64\""];
 
 /// Decode a length-validated legacy record from WAL or retained Raft state.
 /// The record streams straight into its typed form: a field type error
-/// stops the read at that field, and scratch stays bounded by the reader
-/// buffer plus the affected `Json` or `Float64` value being normalized.
+/// stops the read at that field, structured `Float64` values fail on
+/// their opening delimiter, and `Json` values charge depth and size as
+/// they stream. Scratch stays bounded by the reader buffer, the number
+/// token cap, and the charged `Json` budget.
 pub fn decode_legacy_commit_record(reader: impl std::io::Read) -> OpenDbResult<CommitRecord> {
     use serde::Deserialize as _;
 
-    let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+    let mut deserializer = crate::commit_stream::LegacyDeserializer::new(
+        std::io::BufReader::with_capacity(8192, reader),
+    );
     let record = CommitRecord::deserialize(&mut deserializer)
         .map_err(|error| OpenDbError::Storage(format!("decode legacy commit record: {error}")))?;
     deserializer
@@ -1724,6 +1728,64 @@ mod tests {
             reader.1 <= 8192,
             "read {} bytes after a type error",
             reader.1
+        );
+    }
+
+    #[test]
+    fn round8_rejects_structured_float64_without_buffering_the_value() {
+        use std::io::Read;
+
+        struct CountRead<R>(R, usize);
+        impl<R: Read> Read for CountRead<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(buf)?;
+                self.1 += count;
+                Ok(count)
+            }
+        }
+
+        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Float64":{"pad":""#.to_vec();
+        bytes.resize(bytes.len() + 1024 * 1024, b'x');
+        bytes.extend_from_slice(br#""}}}]}}]}"#);
+        let mut reader = CountRead(bytes.as_slice(), 0);
+
+        assert!(decode_legacy_commit_record(&mut reader).is_err());
+        assert!(
+            reader.1 <= 8192,
+            "read {} bytes before rejecting a structured Float64",
+            reader.1
+        );
+    }
+
+    #[test]
+    fn round8_rejects_oversized_json_value_while_streaming() {
+        use std::io::Read;
+
+        struct CountRead<R>(R, usize);
+        impl<R: Read> Read for CountRead<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(buf)?;
+                self.1 += count;
+                Ok(count)
+            }
+        }
+
+        let mut bytes = br#"{"version":2,"tx_id":1,"range_id":1,"ts":1,"actor":"system","mutations":[{"InsertRow":{"table":"t","key":"1","values":[{"column":"v","value":{"Json":["#.to_vec();
+        bytes.extend_from_slice(&b"0,".repeat(2_000_000));
+        bytes.extend_from_slice(br#"0]}}]}}]}"#);
+        let total = bytes.len();
+        let mut reader = CountRead(bytes.as_slice(), 0);
+
+        assert!(decode_legacy_commit_record(&mut reader).is_err());
+        assert!(
+            reader.1 <= MAX_WAL_FRAME_LEN + 8192,
+            "read {} bytes before rejecting an oversized Json value",
+            reader.1
+        );
+        assert!(
+            reader.1 < total,
+            "read the whole {} byte payload before rejecting an oversized Json value",
+            total
         );
     }
 
