@@ -421,7 +421,144 @@ fn skip_value(reader: &mut impl BufRead, max: u64) -> io::Result<u64> {
     }
 }
 
+fn read_field_name(reader: &mut impl BufRead) -> io::Result<String> {
+    if token(reader)? != Some(b'"') {
+        return Err(invalid("expected a retained state field name"));
+    }
+    String::deserialize(&mut serde_json::Deserializer::from_reader(
+        (&mut *reader).take(4096),
+    ))
+    .map_err(invalid)
+}
+
+// Validate the complete entry envelope before any reconstruction: exactly
+// the `log_id` and `payload` fields, exactly one payload variant, and a
+// `Normal` command holding `record` xor `records` (with `base_records`
+// only beside `records`). Values are skipped in place, so scratch stays
+// bounded by the field-name limit regardless of entry size.
+fn validate_entry_envelope(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let mut reader = BufReader::new(
+        FileSpan {
+            file,
+            position: offset,
+        }
+        .take(len),
+    );
+    expect(&mut reader, b'{')?;
+    let mut seen_log_id = false;
+    let mut seen_payload = false;
+    if token(&mut reader)? != Some(b'}') {
+        loop {
+            let name = read_field_name(&mut reader)?;
+            expect(&mut reader, b':')?;
+            match name.as_str() {
+                "log_id" => {
+                    if seen_log_id {
+                        return Err(invalid("duplicate retained log_id"));
+                    }
+                    seen_log_id = true;
+                    skip_value(&mut reader, MAX_LEGACY_ENTRY_LEN)?;
+                }
+                "payload" => {
+                    if seen_payload {
+                        return Err(invalid("duplicate retained payload"));
+                    }
+                    seen_payload = true;
+                    validate_payload(&mut reader)?;
+                }
+                other => return Err(invalid(format!("unknown retained entry field {other}"))),
+            }
+            if token(&mut reader)? == Some(b'}') {
+                break;
+            }
+            expect(&mut reader, b',')?;
+        }
+    }
+    expect(&mut reader, b'}')?;
+    if !seen_log_id || !seen_payload {
+        return Err(invalid("retained entry is missing log_id or payload"));
+    }
+    if token(&mut reader)?.is_some() {
+        return Err(invalid("trailing data after retained entry"));
+    }
+    Ok(())
+}
+
+fn validate_payload(reader: &mut impl BufRead) -> io::Result<()> {
+    match token(reader)? {
+        Some(b'"') => {
+            // String form (the unit `Blank` variant); the typed decoder
+            // validates the variant name.
+            skip_value(reader, MAX_LEGACY_ENTRY_LEN)?;
+            Ok(())
+        }
+        Some(b'{') => {
+            expect(reader, b'{')?;
+            if token(reader)? == Some(b'}') {
+                return Err(invalid("retained payload has no variant"));
+            }
+            let name = read_field_name(reader)?;
+            expect(reader, b':')?;
+            match name.as_str() {
+                "Normal" => validate_normal(reader)?,
+                "Membership" => {
+                    skip_value(reader, MAX_LEGACY_ENTRY_LEN)?;
+                }
+                other => {
+                    return Err(invalid(format!("unknown retained payload variant {other}")));
+                }
+            }
+            if token(reader)? == Some(b'}') {
+                expect(reader, b'}')?;
+                return Ok(());
+            }
+            Err(invalid("retained payload has multiple variants"))
+        }
+        _ => Err(invalid("retained payload is not a variant")),
+    }
+}
+
+fn validate_normal(reader: &mut impl BufRead) -> io::Result<()> {
+    expect(reader, b'{')?;
+    let (mut seen_record, mut seen_records, mut seen_base) = (false, false, false);
+    if token(reader)? != Some(b'}') {
+        loop {
+            let name = read_field_name(reader)?;
+            expect(reader, b':')?;
+            let seen = match name.as_str() {
+                "record" => &mut seen_record,
+                "records" => &mut seen_records,
+                "base_records" => &mut seen_base,
+                other => return Err(invalid(format!("unknown retained command field {other}"))),
+            };
+            if *seen {
+                return Err(invalid("duplicate retained command field"));
+            }
+            *seen = true;
+            skip_value(reader, MAX_LEGACY_ENTRY_LEN)?;
+            if token(reader)? == Some(b'}') {
+                break;
+            }
+            expect(reader, b',')?;
+        }
+    }
+    expect(reader, b'}')?;
+    if seen_record && seen_records {
+        return Err(invalid("retained command has both record and records"));
+    }
+    if seen_record && seen_base {
+        return Err(invalid(
+            "legacy retained record must not carry base_records",
+        ));
+    }
+    if !seen_record && !seen_records {
+        return Err(invalid("retained command is missing record or records"));
+    }
+    Ok(())
+}
+
 fn decode_entry(file: &File, offset: u64, len: u64) -> io::Result<RootRangeEntry> {
+    validate_entry_envelope(file, offset, len)?;
     let mut records = match legacy_records(file, offset, len) {
         Ok(records) if !records.array => records,
         _ => return decode(file, offset, len),
@@ -431,6 +568,7 @@ fn decode_entry(file: &File, offset: u64, len: u64) -> io::Result<RootRangeEntry
     // the current generic JSON reader rounds or rejects. Decode the bounded
     // record with the same exact-decimal rules as its WAL frame.
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Header {
         log_id: RootRangeLogId,
         #[serde(rename = "payload")]
