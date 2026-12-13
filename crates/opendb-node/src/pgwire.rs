@@ -213,6 +213,22 @@ enum PortalState {
     },
 }
 
+/// A frame whose length cannot be trusted: the byte stream lost its
+/// boundaries, so nothing after it can be parsed. PostgreSQL ends the
+/// connection on it instead of answering a recoverable statement error.
+#[derive(Debug)]
+struct FramingError {
+    message: String,
+}
+
+impl std::fmt::Display for FramingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for FramingError {}
+
 /// A protocol-level failure carrying the SQLSTATE to report.
 #[derive(Debug)]
 struct ProtocolError {
@@ -403,21 +419,10 @@ async fn handle_connection(
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
             Err(error) => {
-                if error.downcast_ref::<std::io::Error>().is_none() {
-                    // Framing is lost (bad length): FATAL, then close, as PostgreSQL.
-                    let mut buffer = Vec::new();
-                    push_error_response_full(
-                        &mut buffer,
-                        "FATAL",
-                        "08P01",
-                        &format!("{error:#}"),
-                        None,
-                        None,
-                        None,
-                    )?;
-                    let _ = stream.write_all(&buffer).await;
-                }
-                return Err(error);
+                // Neither a frame boundary the server cannot trust nor a dead
+                // socket can be recovered from: FATAL when framing is lost,
+                // then close, as PostgreSQL.
+                return end_connection(&mut stream, error).await;
             }
         };
 
@@ -430,19 +435,19 @@ async fn handle_connection(
         let outcome = match tag {
             b'Q' => {
                 match cstring_payload(&payload) {
-                    Ok(sql) => {
-                        if execute_simple_query(
-                            &mut stream,
-                            &mut database,
-                            &mut session,
-                            sql,
-                            copy_limits,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
-                    }
+                    Ok(sql) => match execute_simple_query(
+                        &mut stream,
+                        &mut database,
+                        &mut session,
+                        sql,
+                        copy_limits,
+                    )
+                    .await
+                    {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => return end_connection(&mut stream, error).await,
+                    },
                     Err(error) => {
                         // A malformed Query is an error, not a dropped connection.
                         session.note_error();
@@ -501,8 +506,10 @@ async fn handle_connection(
                 session.note_error();
             }
             Err(error) => {
-                if error.downcast_ref::<std::io::Error>().is_some() {
-                    return Err(error);
+                if error.downcast_ref::<std::io::Error>().is_some()
+                    || error.downcast_ref::<FramingError>().is_some()
+                {
+                    return end_connection(&mut stream, error).await;
                 }
                 let mut buffer = Vec::new();
                 match error.downcast_ref::<ProtocolError>() {
@@ -530,6 +537,27 @@ async fn handle_connection(
             }
         }
     }
+}
+
+/// Ends the connection on an error no later message can recover from: a frame
+/// length that cannot be trusted (the stream lost its boundaries) or a socket
+/// that died. PostgreSQL writes one FATAL `08P01` when framing is lost and then
+/// closes; a socket error just closes, since there is nobody left to tell.
+async fn end_connection(stream: &mut TcpStream, error: anyhow::Error) -> anyhow::Result<()> {
+    if error.downcast_ref::<FramingError>().is_some() {
+        let mut buffer = Vec::new();
+        push_error_response_full(
+            &mut buffer,
+            "FATAL",
+            "08P01",
+            &format!("{error:#}"),
+            None,
+            None,
+            None,
+        )?;
+        let _ = stream.write_all(&buffer).await;
+    }
+    Err(error)
 }
 
 /// Sync ends the implicit transaction of the pipeline: commit when every
@@ -2692,7 +2720,9 @@ async fn read_len(stream: &mut TcpStream) -> anyhow::Result<u32> {
 fn checked_payload_len(len: u32) -> anyhow::Result<usize> {
     let len = usize::try_from(len).context("frame length does not fit usize")?;
     if !(4..=MAX_FRAME_LEN).contains(&len) {
-        bail!("invalid pgwire frame length {len}");
+        return Err(anyhow::Error::new(FramingError {
+            message: format!("invalid pgwire frame length {len}"),
+        }));
     }
     Ok(len - 4)
 }
@@ -7222,6 +7252,8 @@ mod tests {
         assert_eq!(response.tags, vec!["COPY 2".to_string()]);
     }
 
+    // ---- rebase review: aborted-block guard and fatal framing ----
+
     /// Rebase review P1: the simple protocol refuses a COPY in a block aborted
     /// by another statement with 25P02 before `CopyInResponse`, as the extended
     /// path does. The database transaction buffer is still healthy there, so
@@ -7260,5 +7292,57 @@ mod tests {
         );
         assert_eq!(run(&mut client, "ROLLBACK").await.status, b'I');
         assert_eq!(count_rows(&mut client, "accounts").await, 0);
+    }
+
+    /// Rebase review P2: a frame length that cannot be trusted mid-COPY is
+    /// fatal. The stream lost its boundaries, so PostgreSQL answers one FATAL
+    /// and closes, instead of reporting a recoverable statement error and
+    /// parsing whatever it finds next as a frame.
+    #[tokio::test]
+    async fn an_untrusted_frame_length_during_an_extended_copy_is_fatal() {
+        let (addr, _temp_dir) = start_server().await;
+        let mut client = accounts_client(addr).await;
+
+        let mut bytes = parse_msg("", "COPY accounts FROM STDIN", &[]);
+        bytes.extend_from_slice(&bind_msg("", "", &[], &[], &[]));
+        bytes.extend_from_slice(&execute_msg("", 0));
+        client
+            .write_all(&bytes)
+            .await
+            .expect("parse, bind, execute");
+        loop {
+            let (tag, payload) = read_tagged_frame(&mut client)
+                .await
+                .expect("read")
+                .expect("open");
+            if tag == b'G' {
+                break;
+            }
+            assert_ne!(tag, b'E', "COPY refused: {}", error_message_code(&payload));
+        }
+
+        // A `CopyData` whose length field announces zero bytes.
+        client
+            .write_all(&[b'd', 0, 0, 0, 0])
+            .await
+            .expect("bad frame length");
+        let (tag, payload) = read_tagged_frame(&mut client)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!(tag, b'E');
+        assert_eq!(error_message_code(&payload), "08P01");
+        assert_eq!(
+            error_field(&payload, b'S').as_deref(),
+            Some("FATAL"),
+            "a lost frame boundary must not be a recoverable error"
+        );
+        assert!(
+            read_tagged_frame(&mut client)
+                .await
+                .expect("read")
+                .is_none(),
+            "the connection must close after the FATAL"
+        );
     }
 }
