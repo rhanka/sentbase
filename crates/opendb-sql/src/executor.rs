@@ -2477,12 +2477,6 @@ fn series_item_column_name(
     }
 }
 
-/// PostgreSQL SQLSTATE 22P02 (invalid text representation) for a text
-/// value that cannot be parsed as JSON where a jsonb input is required.
-fn invalid_json_input_error() -> OpenDbError {
-    OpenDbError::Sql("22P02: invalid input syntax for type json".to_owned())
-}
-
 /// ODB-SQL-23: fail as soon as a materialized source passes its row
 /// bound, so an oversized scan stops at the bound instead of finishing
 /// first. SQLSTATE 54000; a plain SELECT passes no bound.
@@ -8305,6 +8299,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(3), Value::Text("n3".to_owned())]],
             }
         );
@@ -8397,6 +8392,7 @@ mod tests {
             QueryResult::Rows {
                 columns: vec!["id".to_owned(), "org_name".to_owned()],
                 column_types: vec![],
+                command_tag: None,
                 rows: vec![vec![Value::Int64(1), Value::Text("Acme".to_owned())]],
             }
         );
