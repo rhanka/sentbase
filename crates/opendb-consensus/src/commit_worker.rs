@@ -19,8 +19,10 @@
 //!    request's records, and on success advances the working snapshot
 //!    and adds the records to the batch (on failure the request gets
 //!    an `Err` reply and the working snapshot is unchanged).
-//! 3. Calls `WalWriter::append_many_with_len` once with the full
-//!    batch — a single fsync covers all of it.
+//! 3. Calls `WalWriter::append_many_with_len` once per frame-sized
+//!    batch — a single fsync covers each of them. A round that would
+//!    cross the 16 MiB WAL frame cap flushes its batch first, so one
+//!    oversized coalescing cannot fail the requests it covers.
 //! 4. Commits the final working snapshot back to the
 //!    `semantic_append_cache`.
 //! 5. Sends `Ok(wal_len)` to every successful request's oneshot.
@@ -35,9 +37,10 @@
 //! a `send` + `await reply` hop (~5 µs) on top of the existing
 //! validate + fsync path — same as E.1's `WalWriter` overhead.
 
-use crate::root_range::RootRange;
+use crate::root_range::{RootRange, SemanticAppendSnapshot};
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_storage::commit_stream::CommitRecord;
+use opendb_storage::wal::{MAX_WAL_GROUP_JSON_LEN, bounded_json_len};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -81,6 +84,72 @@ impl CommitWorker {
             .await
             .map_err(|_| OpenDbError::Storage("commit worker task dropped reply".to_owned()))?
     }
+}
+
+/// Requests of one round that share a pending append. `encoded` and `merged`
+/// track the frame the batch would produce, so the worker can tell before
+/// appending whether one more request still fits inside one v2 WAL frame.
+#[derive(Default)]
+struct PendingBatch {
+    records: Vec<CommitRecord>,
+    replies: Vec<oneshot::Sender<OpenDbResult<u64>>>,
+    /// Sum of the merged requests' encoded record arrays, brackets included.
+    encoded: usize,
+    /// Number of requests merged into `encoded`.
+    merged: usize,
+}
+
+impl PendingBatch {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Whether one more request of `request_len` encoded bytes keeps the merged
+    /// record array inside the v2 frame cap. Merging shares one pair of brackets
+    /// and gains one separator, so the array grows by `request_len - merged`.
+    fn accepts(&self, request_len: usize) -> bool {
+        self.encoded + request_len - self.merged <= MAX_WAL_GROUP_JSON_LEN
+    }
+
+    fn push(
+        &mut self,
+        records: Vec<CommitRecord>,
+        request_len: usize,
+        reply: oneshot::Sender<OpenDbResult<u64>>,
+    ) {
+        self.encoded += request_len;
+        self.merged += 1;
+        self.records.extend(records);
+        self.replies.push(reply);
+    }
+}
+
+/// Append one frame-sized batch, publish its snapshot, and answer its requests.
+async fn flush_batch(
+    root_range: &RootRange,
+    batch: PendingBatch,
+    snapshot: SemanticAppendSnapshot,
+) -> OpenDbResult<u64> {
+    let result = root_range
+        .wal_writer
+        .append_many_with_len(batch.records)
+        .await;
+    match &result {
+        Ok(wal_len) => {
+            root_range
+                .commit_semantic_append_snapshot(snapshot, *wal_len)
+                .await;
+            for reply in batch.replies {
+                let _ = reply.send(Ok(*wal_len));
+            }
+        }
+        Err(error) => {
+            for reply in batch.replies {
+                let _ = reply.send(Err(error.clone()));
+            }
+        }
+    }
+    result
 }
 
 async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRequest>) {
@@ -132,12 +201,20 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
             }
         };
 
-        // For each request, validate atomically: clone snapshot,
-        // apply records, on success advance the working snapshot.
-        let mut combined_records: Vec<CommitRecord> = Vec::new();
-        let mut successful_replies: Vec<oneshot::Sender<OpenDbResult<u64>>> =
-            Vec::with_capacity(work.len());
+        // For each request, validate atomically: clone snapshot, apply
+        // records, then merge it into the pending batch. A batch that cannot
+        // hold the next request inside one v2 WAL frame is flushed first, so
+        // coalescing never fails the requests it would have covered.
+        let mut pending = PendingBatch::default();
+        let mut last_len: Option<u64> = None;
+        let mut failure: Option<OpenDbError> = None;
         for req in work {
+            if let Some(error) = &failure {
+                // The round stopped at a frame that did not become durable:
+                // every later request fails with the same error.
+                let _ = req.reply.send(Err(error.clone()));
+                continue;
+            }
             let mut candidate = snapshot.clone();
             let mut failed: Option<OpenDbError> = None;
             for record in &req.records {
@@ -147,49 +224,48 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
                     break;
                 }
             }
-            match failed {
-                None => {
-                    snapshot = candidate;
-                    combined_records.extend(req.records);
-                    successful_replies.push(req.reply);
-                }
-                Some(e) => {
+            if let Some(e) = failed {
+                let _ = req.reply.send(Err(e));
+                continue;
+            }
+            let request_len = match bounded_json_len(&req.records, MAX_WAL_GROUP_JSON_LEN) {
+                Ok(len) => len,
+                Err(e) => {
                     let _ = req.reply.send(Err(e));
+                    continue;
                 }
+            };
+            if !pending.accepts(request_len) {
+                match flush_batch(&root_range, std::mem::take(&mut pending), snapshot.clone()).await
+                {
+                    Ok(len) => last_len = Some(len),
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e.clone()));
+                        failure = Some(e);
+                        continue;
+                    }
+                }
+            }
+            snapshot = candidate;
+            pending.push(req.records, request_len, req.reply);
+        }
+
+        if failure.is_none() && !pending.is_empty() {
+            match flush_batch(&root_range, std::mem::take(&mut pending), snapshot).await {
+                Ok(len) => last_len = Some(len),
+                Err(e) => failure = Some(e),
             }
         }
 
-        if combined_records.is_empty() {
-            // Every request in `work` failed validation; probes still
-            // get the current durable length.
-            let current = root_range.wal.byte_len().await;
-            for reply in probes {
-                let _ = reply.send(current.clone());
-            }
-            continue;
-        }
-
-        let append_result = root_range
-            .wal_writer
-            .append_many_with_len(combined_records)
-            .await;
-
-        match append_result {
-            Ok(wal_len) => {
-                root_range
-                    .commit_semantic_append_snapshot(snapshot, wal_len)
-                    .await;
-                for reply in successful_replies {
-                    let _ = reply.send(Ok(wal_len));
-                }
+        match (failure.is_none(), last_len) {
+            (true, Some(wal_len)) => {
                 for reply in probes {
                     let _ = reply.send(Ok(wal_len));
                 }
             }
-            Err(e) => {
-                for reply in successful_replies {
-                    let _ = reply.send(Err(e.clone()));
-                }
+            _ => {
+                // Nothing durable from this round to report: give the probes
+                // the durable length we can see.
                 let current = root_range.wal.byte_len().await;
                 for reply in probes {
                     let _ = reply.send(current.clone());
@@ -241,6 +317,39 @@ mod tests {
                 ],
             }],
         )
+    }
+
+    fn user_row_with_text(tx: u64, ts: u64, id: i64, len: usize) -> CommitRecord {
+        user_row(tx, ts, id, &"x".repeat(len))
+    }
+
+    #[tokio::test]
+    async fn round10_coalesced_requests_split_at_the_frame_cap() {
+        // Design §3.5: two individually valid requests must not fail because
+        // coalescing them would push the shared WAL frame above the cap.
+        let temp = tempfile::tempdir().expect("temp");
+        let root_range = RootRange::new(temp.path());
+        root_range.ensure_bootstrapped().await.expect("bootstrap");
+        let worker = CommitWorker::spawn(root_range.clone());
+        worker
+            .commit(vec![user_table_record()])
+            .await
+            .expect("create table");
+
+        let text_len = 9 * 1024 * 1024;
+        assert!(
+            2 * text_len > opendb_storage::wal::MAX_WAL_FRAME_LEN,
+            "the fixture must overflow one coalesced frame"
+        );
+        let first = worker.commit(vec![user_row_with_text(10, 100, 1, text_len)]);
+        let second = worker.commit(vec![user_row_with_text(11, 101, 2, text_len)]);
+        let (first, second) = tokio::join!(first, second);
+        first.expect("first coalesced request");
+        second.expect("second coalesced request");
+
+        let records = root_range.replay().await.expect("replay");
+        // Bootstrap + CreateTable + both inserts.
+        assert_eq!(records.len(), 4);
     }
 
     #[tokio::test]

@@ -30,6 +30,9 @@ const GROUP_COUNT_LEN: usize = 4;
 pub const MAX_WAL_FRAME_LEN: usize = 16 * 1024 * 1024;
 const FRAME_HEADER_LEN: usize = 16;
 const FRAME_RESERVED: u16 = 0;
+/// Largest JSON record-array length one v2 group frame can carry: the cap
+/// covers the header, the record count and the encoded array itself.
+pub const MAX_WAL_GROUP_JSON_LEN: usize = MAX_WAL_FRAME_LEN - FRAME_HEADER_LEN - GROUP_COUNT_LEN;
 
 /// Verify the v2 group size without allocating its encoded representation.
 pub fn validate_group_frame_size(records: &[CommitRecord]) -> OpenDbResult<()> {
@@ -38,10 +41,7 @@ pub fn validate_group_frame_size(records: &[CommitRecord]) -> OpenDbResult<()> {
     }
     u32::try_from(records.len())
         .map_err(|_| OpenDbError::Sql("54000: WAL group record count exceeds u32".to_owned()))?;
-    bounded_json_len(
-        records,
-        MAX_WAL_FRAME_LEN - FRAME_HEADER_LEN - GROUP_COUNT_LEN,
-    )?;
+    bounded_json_len(records, MAX_WAL_GROUP_JSON_LEN)?;
     Ok(())
 }
 
@@ -733,9 +733,65 @@ fn encode_legacy_frames(records: &[CommitRecord]) -> OpenDbResult<Vec<u8>> {
     Ok(buffer)
 }
 
+/// Bounded JSON buffer for one v2 group frame (design §3.4 S3): the encoder
+/// stops as soon as the payload would cross the frame cap, so a rejected group
+/// never materializes its full encoding and growth stays inside the cap.
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl FrameBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl std::io::Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("frame length overflow"))?;
+        if needed > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("frame length limit exceeded"));
+        }
+        if needed > self.bytes.capacity() {
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| std::io::Error::other("frame allocation failed"))?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Encode one v2 group frame for `records` (design §3.4 S3): payload is
 /// the record count (`u32` LE) followed by the JSON record array, capped
-/// at [`MAX_WAL_FRAME_LEN`] for the full frame.
+/// at [`MAX_WAL_FRAME_LEN`] for the full frame. The cap is enforced by the
+/// bounded buffer while encoding, so an oversized group is rejected without
+/// allocating its encoding first.
 fn encode_group_frame(records: &[CommitRecord]) -> OpenDbResult<Vec<u8>> {
     let count = u32::try_from(records.len()).map_err(|_| {
         OpenDbError::Storage(format!(
@@ -743,9 +799,19 @@ fn encode_group_frame(records: &[CommitRecord]) -> OpenDbResult<Vec<u8>> {
             records.len()
         ))
     })?;
-    let array = serde_json::to_vec(records).map_err(|error| {
-        OpenDbError::Storage(format!("encode wal group records as json: {error}"))
-    })?;
+    let mut buffer = FrameBuffer::new(MAX_WAL_GROUP_JSON_LEN);
+    if let Err(error) = serde_json::to_writer(&mut buffer, records) {
+        if buffer.exceeded {
+            return Err(OpenDbError::Sql(format!(
+                "54000: encoded value exceeds {MAX_WAL_GROUP_JSON_LEN} bytes"
+            )));
+        }
+        return Err(OpenDbError::Storage(format!(
+            "encode wal group records as json: {error}"
+        )));
+    }
+    let array = buffer.into_bytes();
+
     let payload_len = GROUP_COUNT_LEN
         .checked_add(array.len())
         .and_then(|len| u32::try_from(len).ok())
@@ -756,11 +822,6 @@ fn encode_group_frame(records: &[CommitRecord]) -> OpenDbResult<Vec<u8>> {
             ))
         })?;
     let frame_len = FRAME_HEADER_LEN + payload_len as usize;
-    if frame_len > MAX_WAL_FRAME_LEN {
-        return Err(OpenDbError::Storage(format!(
-            "encode wal group frame: frame too large: {frame_len} bytes exceeds cap {MAX_WAL_FRAME_LEN}"
-        )));
-    }
     let mut payload = Vec::with_capacity(payload_len as usize);
     payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&array);
@@ -2371,6 +2432,39 @@ mod tests {
         let frame = encode_group_frame(&[insert_record(1, 10, "1", "Ada")]).expect("encode");
         assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), 2);
         assert!(frame.len() <= MAX_WAL_FRAME_LEN);
+    }
+
+    #[test]
+    fn round10_rejects_overflowing_group_frame_without_materializing_it() {
+        // Design §3.4 S3: the writer enforces the 16 MiB frame cap while it
+        // encodes, so an oversized group never allocates its full buffer.
+        let records = vec![
+            text_insert_record(1, 10, "1", 12 * 1024 * 1024),
+            text_insert_record(2, 11, "2", 12 * 1024 * 1024),
+            text_insert_record(3, 12, "3", 12 * 1024 * 1024),
+        ];
+        let (result, peak) = peak_allocation_during(|| encode_group_frame(&records));
+        let error = result.expect_err("a group frame above the cap must be rejected");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        assert!(
+            peak < MAX_WAL_FRAME_LEN + 1024 * 1024,
+            "peak allocation {peak} bytes while rejecting a 36 MiB group frame"
+        );
+    }
+
+    fn text_insert_record(tx_id: u64, ts: u64, key: &str, len: usize) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx_id),
+            LogicalTimestamp(ts),
+            vec![Mutation::InsertRow {
+                table: "users".to_owned(),
+                key: key.to_owned(),
+                values: vec![ColumnValue {
+                    column: "name".to_owned(),
+                    value: Value::Text("x".repeat(len)),
+                }],
+            }],
+        )
     }
 
     fn insert_record(tx_id: u64, ts: u64, key: &str, name: &str) -> CommitRecord {
