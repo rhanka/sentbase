@@ -36,6 +36,7 @@ ODB-RAFT-11).
   - `LICENSE`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
   - `crates/opendb-consensus/Cargo.toml` (exception BR08-EX1 below)
+  - `crates/opendb-storage/Cargo.toml` (exception BR08-EX7 below)
 - **Exception process**:
   - Declare exception ID `BR08-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
   - Include reason, impact, and rollback strategy.
@@ -66,6 +67,13 @@ ODB-RAFT-11).
 - BR08-EX6 allows `jsonb.rs` to share the exact-decimal parser with the WAL and retained Raft readers.
   Legacy JSONB numbers must survive recovery without rounding. The reader reuses the existing
   grammar and nesting limit with bounded input. Revert the round-6 decoder to roll back this exception.
+- BR08-EX7: enable the `raw_value` feature of the existing workspace `serde_json` dependency for
+  `opendb-storage` only.
+  Reason: review round 7 (P1-2) requires streaming legacy WAL decoding straight into typed records
+  while capturing exact decimal token text for `Json` and `Float64` values; `RawValue` provides
+  that capture without a whole-record intermediate tree.
+  Impact: one feature flag on an existing dependency, no new crate (`Cargo.lock` unchanged), no
+  serialization format change. Rollback: remove the feature and restore the tree-based legacy decoder.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -141,3 +149,9 @@ ODB-RAFT-11).
 - [x] Verify v1 frames by decoded record equality when their encodings differ, with bounded streaming and CRC checks.
 - [x] Preserve exact JSONB decimals when loading historical single-record Raft entries.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R6-REPORT.md`.
+
+## Review round 7 (ChatGPT)
+
+- [x] Reject retained Raft entries whose payload does not decode to exactly one valid variant, before any startup mutation.
+- [x] Stream legacy WAL records directly into typed records with bounded scratch; confine exact-decimal normalization to the affected `Json` and `Float64` values.
+- [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R7-REPORT.md`.
