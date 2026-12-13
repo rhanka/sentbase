@@ -101,7 +101,28 @@ pub fn dump_perf_counters_to_stderr() {
     if !perf_enabled() {
         return;
     }
-    let registry = PERF_REGISTRY.lock().expect("perf registry poisoned");
+    let mut stderr = std::io::stderr().lock();
+    dump_perf_counters_to(&mut stderr);
+}
+
+/// Write the accumulated counters to `sink`, discarding every failure.
+///
+/// Diagnostics must never be able to fail the operation that triggered them:
+/// the previous form used `eprintln!`, which panics when stderr rejects the
+/// write, and `expect` on the registry lock, which panics when the lock is
+/// poisoned. Either panic unwound a WAL append that had already been made
+/// durable and turned its successful commit into an error response. Write
+/// results are therefore discarded, and a poisoned registry is recovered
+/// instead of panicking. A sink that itself panics can still unwind through
+/// `writeln!`; callers on a commit path guard the call accordingly.
+pub fn dump_perf_counters_to(sink: &mut dyn std::io::Write) {
+    if !perf_enabled() {
+        return;
+    }
+    let registry = match PERF_REGISTRY.lock() {
+        Ok(registry) => registry,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     for counter in registry.iter() {
         let (total_ns, calls) = counter.snapshot();
         let total_ms = total_ns as f64 / 1_000_000.0;
@@ -110,7 +131,8 @@ pub fn dump_perf_counters_to_stderr() {
         } else {
             0.0
         };
-        eprintln!(
+        let _ = writeln!(
+            sink,
             "OPENDB_PERF span={} total_ms={:.3} calls={} mean_us={:.3}",
             counter.name, total_ms, calls, mean_us
         );
@@ -137,6 +159,32 @@ mod tests {
         let (ns, calls) = C.snapshot();
         assert!(calls >= 1);
         assert!(ns >= 50_000);
+    }
+
+    #[test]
+    fn dump_to_a_rejecting_sink_does_not_panic() {
+        if !perf_enabled() {
+            return;
+        }
+        struct RejectingSink;
+        impl std::io::Write for RejectingSink {
+            fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stderr rejected the diagnostic",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stderr rejected the flush",
+                ))
+            }
+        }
+        static C: PerfCounter = PerfCounter::new("dump.test");
+        register_counter(&C);
+        dump_perf_counters_to(&mut RejectingSink);
     }
 
     #[test]
