@@ -89,10 +89,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `LOCK_BASE` (default `HEAD` before commit). Compare the full lockfile and reject other changes.
   - [ ] Lot gate — `make pgwire-lock`, `make sbom`, `make check-admission build`. Verify Cargo SBOM
     drift is limited to its manifest input digest and new edges, and the npm SBOM is byte-identical.
-- [ ] **Lot 2a — Server stream signatures**
-  - [ ] In `pgwire.rs`, introduce the common I/O trait and convert 23 server signatures in framing,
+- [x] **Lot 2a — Server stream signatures**
+  - [x] In `pgwire.rs`, introduce the common I/O trait and convert 23 server signatures in framing,
     query, COPY and response writers. Exercise TCP throughout. Budget 55–75 changed lines.
-  - [ ] Lot gate — `make test-node`, including existing simple and extended COPY and Sync.
+  - [x] Lot gate — `make test-node`, including existing simple and extended COPY and Sync.
 - [ ] **Lot 2b — Server response flushes**
   - [ ] In `pgwire.rs`, audit all 20 server writes and use one write-and-flush helper for response
     batches including SSL refusal, CopyInResponse and fatal close. Budget 50–75 changed lines.
