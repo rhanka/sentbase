@@ -1097,19 +1097,26 @@ async fn serve_scram(
     SocketAddr,
     tokio::sync::oneshot::Receiver<Option<RejectReason>>,
 ) {
+    serve_scram_with(budget, verifiers, TlsOffering::plaintext()).await
+}
+
+/// Runs one SCRAM pre-auth phase over a chosen TLS offering.
+async fn serve_scram_with(
+    budget: Duration,
+    verifiers: Arc<super::super::verifiers::Verifiers>,
+    tls: TlsOffering,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<Option<RejectReason>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let bind = listener.local_addr().expect("listener addr");
     let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (stream, _peer) = listener.accept().await.expect("accept");
-        let reason = negotiate(
-            stream,
-            AuthMode::Scram(verifiers),
-            Instant::now() + budget,
-            TlsOffering::plaintext(),
-        )
-        .await
-        .err();
+        let reason = negotiate(stream, AuthMode::Scram(verifiers), Instant::now() + budget, tls)
+            .await
+            .err();
         let _ = ended_tx.send(reason);
     });
     (bind, ended_rx)
@@ -1134,14 +1141,16 @@ where
         .expect("write SASL frame");
 }
 
-/// Runs one SCRAM exchange as a client with `password`, the startup packet for
-/// `user` already sent. `Ok` carries the verified server-final signature;
+/// Runs one SCRAM exchange as a client with `password` and the given GS2
+/// header (`n,,` or `y,,`, re-encoded as the `c=` binding), the startup packet
+/// for `user` already sent. `Ok` carries the verified server-final signature;
 /// `Err` carries the sqlstate and text of the one FATAL refusal, after checking
 /// the server then closed.
 pub(crate) async fn scram_exchange<S>(
     stream: &mut S,
     user: &str,
     password: &[u8],
+    gs2_header: &[u8],
 ) -> Result<String, (String, String)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1155,7 +1164,7 @@ where
     assert_eq!(code(&payload), 10);
     assert_eq!(&payload[4..], b"SCRAM-SHA-256\0\0");
     let bare = format!("n={user},r=testclientnonce123");
-    let mut message = b"n,,".to_vec();
+    let mut message = gs2_header.to_vec();
     message.extend_from_slice(bare.as_bytes());
     let mut initial = b"SCRAM-SHA-256\0".to_vec();
     initial.extend_from_slice(&(message.len() as i32).to_be_bytes());
@@ -1182,7 +1191,7 @@ where
         &STANDARD.decode(field("s")).expect("salt"),
         field("i").parse().expect("iterations"),
     );
-    let without_proof = format!("c=biws,r={server_nonce}");
+    let without_proof = format!("c={},r={server_nonce}", STANDARD.encode(gs2_header));
     let transcript = format!("{bare},{server_first},{without_proof}");
     let client_signature = hmac_sha256(&stored_key, transcript.as_bytes());
     let mut proof = [0_u8; 32];
@@ -1239,9 +1248,39 @@ async fn a_scram_exchange_admits_the_listed_login() {
         ]))
         .await
         .expect("write startup");
-    scram_exchange(&mut stream, "alice", SCRAM_PASSWORD)
+    scram_exchange(&mut stream, "alice", SCRAM_PASSWORD, b"n,,")
         .await
         .expect("the listed login with its password");
+    assert_eq!(ended.await.expect("phase ended"), None);
+}
+
+/// Lot 19 item 6: a client that supports channel binding but was not offered
+/// SCRAM-SHA-256-PLUS sends GS2 `y,,` — over TLS too. The exchange helper
+/// asserts the advertised mechanisms are exactly `SCRAM-SHA-256`, so this
+/// pins the design behaviour for a PLUS-less server: `y,,` with its `c=`
+/// re-encoding authenticates like `n,,` instead of being refused.
+#[tokio::test]
+async fn a_gs2_y_client_authenticates_over_tls_when_plus_is_not_advertised() {
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_scram_with(BUDGET, scram_verifiers(), offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    let mut tls = tls_connector()
+        .connect(server_name(), stream)
+        .await
+        .expect("handshake");
+    tls.write_all(&startup_message(&[
+        ("user", "alice"),
+        ("database", "opendb"),
+    ]))
+    .await
+    .expect("write startup");
+    scram_exchange(&mut tls, "alice", SCRAM_PASSWORD, b"y,,")
+        .await
+        .expect("a y,, login over TLS against a PLUS-less server");
     assert_eq!(ended.await.expect("phase ended"), None);
 }
 
@@ -1256,7 +1295,7 @@ async fn a_wrong_password_and_an_unknown_login_earn_one_credentials_fatal() {
             .write_all(&startup_message(&[("user", user)]))
             .await
             .expect("write startup");
-        let (code, message) = scram_exchange(&mut stream, user, password)
+        let (code, message) = scram_exchange(&mut stream, user, password, b"n,,")
             .await
             .expect_err("a refused login");
         assert_eq!(code, "28P01", "{user}");

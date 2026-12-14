@@ -7609,7 +7609,7 @@ mod tests {
         tls.write_all(&startup::startup_message(&[("user", "alice")]))
             .await
             .expect("write startup");
-        startup::tests::scram_exchange(&mut tls, "alice", startup::tests::SCRAM_PASSWORD)
+        startup::tests::scram_exchange(&mut tls, "alice", startup::tests::SCRAM_PASSWORD, b"n,,")
             .await
             .expect("the listed login over TLS");
         loop {
