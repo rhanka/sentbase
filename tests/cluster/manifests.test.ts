@@ -135,6 +135,20 @@ test("manifest checker rejects a root pgwire verifier stager", async () => {
   });
 });
 
+test("manifest checker rejects a node container that runs as another UID", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithNodeUidOverride);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      "StatefulSet/opendb container opendb-node.securityContext.runAsUser must be 10001"
+    )
+  });
+});
+
 test("manifest checker rejects a StatefulSet without a verifier environment entry", async () => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
   tempDirs.push(fixtureRoot);
@@ -631,6 +645,9 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
           env:
             - name: OPENDB_POD_NAME`
   );
@@ -642,6 +659,17 @@ const manifestsWithRootStager = manifestsWithFullNodeHandoff.replace(
   `            runAsUser: 0
           volumeMounts:
             - name: pgwire-verifier-secret`
+);
+
+// The node must read the staged copy as its owner, so a container that runs as
+// another UID is refused here rather than failing at startup on a cluster.
+const manifestsWithNodeUidOverride = manifestsWithFullNodeHandoff.replace(
+  `            runAsNonRoot: true
+            runAsUser: 10001
+          env:`,
+  `            runAsNonRoot: true
+            runAsUser: 10002
+          env:`
 );
 
 const manifestsWithoutVerifierEnv = manifestsWithFullNodeHandoff.replace(
