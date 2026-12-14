@@ -3508,7 +3508,7 @@ mod tests {
     }
 
     /// Writes one simple-query frame without consuming the response.
-    async fn send_simple_query(stream: &mut TcpStream, sql: &str) -> anyhow::Result<()> {
+    async fn send_simple_query(stream: &mut dyn ConnectionStream, sql: &str) -> anyhow::Result<()> {
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
         let mut frame = vec![b'Q'];
@@ -3575,8 +3575,12 @@ mod tests {
     }
 
     /// Sends a `COPY ... FROM STDIN` statement and reads up to CopyInResponse.
-    /// Returns the announced overall format and column count.
-    async fn start_copy(stream: &mut TcpStream, sql: &str) -> anyhow::Result<(u8, u16)> {
+    /// Returns the announced overall format and column count. It runs on the
+    /// common stream, so the plaintext and TLS tests drive the same helper.
+    pub(crate) async fn start_copy(
+        stream: &mut dyn ConnectionStream,
+        sql: &str,
+    ) -> anyhow::Result<(u8, u16)> {
         send_simple_query(stream, sql).await?;
         loop {
             let Some((tag, payload)) = read_tagged_frame(stream).await? else {
@@ -3597,8 +3601,8 @@ mod tests {
 
     /// Writes one copy sub-protocol frame: `d` CopyData, `c` CopyDone, `f`
     /// CopyFail.
-    async fn write_copy_frame(
-        stream: &mut TcpStream,
+    pub(crate) async fn write_copy_frame(
+        stream: &mut dyn ConnectionStream,
         tag: u8,
         payload: &[u8],
     ) -> anyhow::Result<()> {
@@ -3609,11 +3613,14 @@ mod tests {
         Ok(())
     }
 
-    async fn send_copy_data(stream: &mut TcpStream, data: &str) -> anyhow::Result<()> {
+    pub(crate) async fn send_copy_data(
+        stream: &mut dyn ConnectionStream,
+        data: &str,
+    ) -> anyhow::Result<()> {
         write_copy_frame(stream, b'd', data.as_bytes()).await
     }
 
-    async fn send_copy_done(stream: &mut TcpStream) -> anyhow::Result<()> {
+    pub(crate) async fn send_copy_done(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
         write_copy_frame(stream, b'c', &[]).await
     }
 
@@ -4244,7 +4251,7 @@ mod tests {
         out.push(0);
     }
 
-    fn parse_msg(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
+    pub(crate) fn parse_msg(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
         let mut p = Vec::new();
         cstr(&mut p, name);
         cstr(&mut p, sql);
@@ -4255,7 +4262,7 @@ mod tests {
         frame(b'P', &p)
     }
 
-    fn bind_msg(
+    pub(crate) fn bind_msg(
         portal: &str,
         statement: &str,
         formats: &[u16],
@@ -4286,7 +4293,7 @@ mod tests {
         frame(b'B', &p)
     }
 
-    fn execute_msg(portal: &str, max_rows: i32) -> Vec<u8> {
+    pub(crate) fn execute_msg(portal: &str, max_rows: i32) -> Vec<u8> {
         let mut p = Vec::new();
         cstr(&mut p, portal);
         p.extend_from_slice(&max_rows.to_be_bytes());
@@ -4299,7 +4306,7 @@ mod tests {
         frame(b'C', &p)
     }
 
-    fn sync_msg() -> Vec<u8> {
+    pub(crate) fn sync_msg() -> Vec<u8> {
         frame(b'S', &[])
     }
 
@@ -6737,16 +6744,16 @@ mod tests {
     }
 
     /// One decoded response up to ReadyForQuery.
-    struct Response {
+    pub(crate) struct Response {
         rows: usize,
         error: Option<Vec<u8>>,
-        tags: Vec<String>,
+        pub(crate) tags: Vec<String>,
         /// ReadyForQuery transaction status byte (`I`, `T` or `E`).
-        status: u8,
+        pub(crate) status: u8,
     }
 
     impl Response {
-        fn code(&self) -> Option<String> {
+        pub(crate) fn code(&self) -> Option<String> {
             self.error.as_deref().map(error_message_code)
         }
 
@@ -6757,7 +6764,9 @@ mod tests {
         }
     }
 
-    async fn read_response(stream: &mut TcpStream) -> anyhow::Result<Response> {
+    pub(crate) async fn read_response(
+        stream: &mut dyn ConnectionStream,
+    ) -> anyhow::Result<Response> {
         let mut response = Response {
             rows: 0,
             error: None,
@@ -6799,7 +6808,7 @@ mod tests {
         None
     }
 
-    async fn run(stream: &mut TcpStream, sql: &str) -> Response {
+    pub(crate) async fn run(stream: &mut dyn ConnectionStream, sql: &str) -> Response {
         send_simple_query(stream, sql).await.expect("send query");
         read_response(stream).await.expect("read response")
     }
@@ -6825,7 +6834,7 @@ mod tests {
         client
     }
 
-    async fn count_rows(stream: &mut TcpStream, table: &str) -> usize {
+    pub(crate) async fn count_rows(stream: &mut dyn ConnectionStream, table: &str) -> usize {
         run(stream, &format!("SELECT * FROM {table}")).await.rows
     }
 
