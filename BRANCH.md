@@ -212,11 +212,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     volume owned by the image's `opendb` user, mount read-only and exercise the `pg` write/read and
     restart probes with the matching password and existing health and receipt assertions.
   - [x] Lot gate — `make image-integration`.
-- [ ] **Lot 13b — Local DB client cutover**
-  - [ ] In `tools/pgwire-exec.ts`, switch configured credential handling and output to `pg` while
+- [x] **Lot 13b — Local DB client cutover**
+  - [x] In `tools/pgwire-exec.ts`, switch configured credential handling and output to `pg` while
     preserving the existing output contract. Validate configured passwords before connecting and
     use the explicit missing-password callback for the pre-cutover gate.
-  - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+  - [x] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
 - [ ] **Lot 13c — Local DB client helper removal**
   - [ ] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
   - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
