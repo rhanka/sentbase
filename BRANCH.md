@@ -75,7 +75,7 @@ across engines.
   - [x] Gates: `make lint`, `make test`, `make check-no-python`, `make scope-check` (Rust compiles under
     the `flock` prefix).
   - [x] After: image size and `make toolchain` / `make lint` / `make test-node` wall times.
-- [ ] **Lot 4 — Note & close**
-  - [ ] `docs/notes/toolchain-image-2026-12-14.md` (English, ≤100 lines).
-  - [ ] `make clean-target`.
-  - [ ] Report `.h2a/BUILD-REPORT.md`; no push.
+- [x] **Lot 4 — Note & close**
+  - [x] `docs/notes/toolchain-image-2026-12-14.md` (English, ≤100 lines).
+  - [x] `make clean-target`.
+  - [x] Report `.h2a/BUILD-REPORT.md`; no push.
