@@ -96,6 +96,74 @@ test("manifest checker rejects extra pgwire selectors", async () => {
   });
 });
 
+test("manifest checker accepts a StatefulSet with the full pgwire verifier handoff", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithFullNodeHandoff);
+
+  const { stdout } = await execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot });
+
+  expect(stdout).toContain("Kubernetes manifests passed static checks.");
+});
+
+test("manifest checker rejects a StatefulSet without a verifier environment entry", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithoutVerifierEnv);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      'StatefulSet/opendb container opendb-node.env must include an item named "OPENDB_PGWIRE_VERIFIER_FILE"'
+    )
+  });
+});
+
+test("manifest checker rejects a StatefulSet that mounts no verifier volume", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithoutVerifierVolume);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      'StatefulSet/opendb.spec.template.spec.volumes must include an item named "pgwire-verifier"'
+    )
+  });
+});
+
+test("manifest checker rejects a committed credential Secret", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithCredentialSecret);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      "Secret/opendb-pgwire-client must not carry a credential; provision it out of band as deploy/k8s/README.md describes"
+    )
+  });
+});
+
+test("manifest checker rejects an inline credential environment value", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithInlineCredential);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      'Deployment/opendb-operator env "PGPASSWORD" must come from a Secret reference, not an inline value'
+    )
+  });
+});
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
@@ -451,3 +519,119 @@ spec:
     app.kubernetes.io/instance: opendb
     opendb.dev/static-role: writer`
 );
+
+// The full node handoff: the peer wiring the fixtures above build, plus the
+// verifier staging a node needs before it can bind its pgwire listener.
+const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
+  .replace(
+    `      terminationGracePeriodSeconds: 30
+      containers:`,
+    `      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+      initContainers:
+        - name: pgwire-verifier
+          image: opendb-node:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - >-
+              install -m 0400 -o 10001 -g 10001
+              /run/opendb/pgwire-secret/verifiers.json
+              /run/opendb/pgwire/verifiers.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsGroup: 0
+            runAsNonRoot: false
+            runAsUser: 0
+          volumeMounts:
+            - name: pgwire-verifier-secret
+              mountPath: /run/opendb/pgwire-secret
+              readOnly: true
+            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+      containers:`
+  )
+  .replace(
+    `            - name: OPENDB_DATA_DIR
+              value: /var/lib/opendb`,
+    `            - name: OPENDB_DATA_DIR
+              value: /var/lib/opendb
+            - name: OPENDB_PGWIRE_VERIFIER_FILE
+              value: /run/opendb/pgwire/verifiers.json`
+  )
+  .replace(
+    `          volumeMounts:
+            - name: data
+              mountPath: /var/lib/opendb
+  volumeClaimTemplates:`,
+    `          volumeMounts:
+            - name: data
+              mountPath: /var/lib/opendb
+            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+              readOnly: true
+      volumes:
+        - name: pgwire-verifier-secret
+          secret:
+            secretName: opendb-pgwire-verifiers
+            defaultMode: 256
+            items:
+              - key: verifiers.json
+                path: verifiers.json
+        - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+  volumeClaimTemplates:`
+  );
+
+const manifestsWithoutVerifierEnv = manifestsWithFullNodeHandoff.replace(
+  `            - name: OPENDB_PGWIRE_VERIFIER_FILE
+              value: /run/opendb/pgwire/verifiers.json
+`,
+  ""
+);
+
+const manifestsWithoutVerifierVolume = manifestsWithFullNodeHandoff.replace(
+  `        - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+`,
+  ""
+);
+
+const manifestsWithCredentialSecret = `${shallowPassingManifests}---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opendb-pgwire-client
+  namespace: opendb-system
+type: Opaque
+stringData:
+  user: opendb
+  password: not-a-real-password
+`;
+
+const manifestsWithInlineCredential = `${shallowPassingManifests}---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opendb-operator
+  namespace: opendb-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: opendb-operator
+          image: opendb-operator:dev
+          env:
+            - name: PGPASSWORD
+              value: not-a-real-password
+`;
