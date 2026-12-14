@@ -116,11 +116,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     sockets. Test saturation, prompt rejection, permit recovery after failure/timeout and the
     AuthenticationOk release boundary with a small injected cap in `pgwire/startup/tests.rs`.
   - [x] Lot gate — `make test-node`, including the loopback flood test.
-- [ ] **Lot 4a — Secret file permissions and test certificates**
-  - [ ] Add `pgwire/secret_file.rs` for regular-file and Unix owner-only checks on an open descriptor.
+- [x] **Lot 4a — Secret file permissions and test certificates**
+  - [x] Add `pgwire/secret_file.rs` for regular-file and Unix owner-only checks on an open descriptor.
     Cover allowed/unsafe modes there and add disposable CA, certificate and key under
     `tests/parity/fixtures/pgwire/`, using compact ECDSA PEM fixtures valid for localhost and database.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 4b — PEM and certificate validation**
   - [ ] In `pgwire/tls.rs`, validate all raw PEM block boundaries and enforce each file's label
     allowlist before decoding isolated blocks with pinned `PemObject::from_pem_slice`. Use the

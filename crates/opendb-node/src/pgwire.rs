@@ -1,3 +1,4 @@
+mod secret_file;
 mod startup;
 
 use crate::database::{Session, SharedDatabase};
