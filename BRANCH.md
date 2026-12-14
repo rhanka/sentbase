@@ -53,9 +53,9 @@ explicitly.
   - [x] Refuse non-loopback `OPENDB_ADMIN_ADDR` at startup before any listener binds (with error naming the variables), unless `OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE=true` is set (warn when used); keep defense-in-depth in `admin::serve`.
   - [x] Add unit tests (default is loopback; `0.0.0.0`, `[::]`, LAN IP refused; `127.0.0.1`, `[::1]` accepted; escape hatch accepts and warns) and binary startup test; keep existing `admin.rs` tests passing.
   - [x] Lot gate: `make lint` + `make test-node` + `make scope-check`, commit via `make commit`.
-- [ ] **Lot 2 — Documentation note**
-  - [ ] Write `docs/notes/admin-listener-2026-12-14.md` (threat, decision, behaviour, escape hatch, caller audit including `tools/k3s-smoke.ts` and `deploy/k8s/base/statefulset.yaml` follow-up, bearer-token auth follow-up after ODB-PLAT-01 / PR #88).
-  - [ ] Lot gate: `make scope-check`, commit via `make commit`.
+- [x] **Lot 2 — Documentation note**
+  - [x] Write `docs/notes/admin-listener-2026-12-14.md` (threat, decision, behaviour, escape hatch, caller audit including `tools/k3s-smoke.ts` and `deploy/k8s/base/statefulset.yaml` follow-up, bearer-token auth follow-up after ODB-PLAT-01 / PR #88).
+  - [x] Lot gate: `make scope-check`, commit via `make commit`.
 - [ ] **Lot 3 — Final validation**
   - [ ] `make lint`
   - [ ] `make test`
