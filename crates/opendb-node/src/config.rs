@@ -85,8 +85,10 @@ impl NodeConfig {
             .collect()
     }
 
-    pub fn validate_admin_addr(&self) -> OpenDbResult<()> {
-        validate_admin_addr(self.admin_addr, allow_unauthenticated_remote_from_env())
+    pub fn validate_admin_addr(&self) -> OpenDbResult<bool> {
+        let allow_remote = allow_unauthenticated_remote_from_env();
+        validate_admin_addr(self.admin_addr, allow_remote)?;
+        Ok(allow_remote)
     }
 
     pub fn validate_openraft_runtime(&self) -> OpenDbResult<()> {
@@ -309,7 +311,7 @@ fn parse_initial_peers(value: &str) -> Result<Vec<InitialPeer>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use opendb_consensus::root_range::RootRangeAuthority;
     use std::{
@@ -686,7 +688,14 @@ mod tests {
 
     #[test]
     fn refuses_non_loopback_admin_addresses_without_escape_hatch() {
-        for raw in ["0.0.0.0:7300", "[::]:7300", "192.168.1.10:7300"] {
+        for raw in [
+            "0.0.0.0:7300",
+            "[::]:7300",
+            "192.168.1.10:7300",
+            "[::ffff:0.0.0.0]:7300",
+            "[::ffff:10.0.0.1]:7300",
+            "[::ffff:127.0.0.1]:7300",
+        ] {
             let addr: SocketAddr = raw.parse().unwrap();
             let result = validate_admin_addr(addr, false);
             assert!(
@@ -809,7 +818,7 @@ mod tests {
         }
     }
 
-    fn capture_warn_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+    pub(crate) fn capture_warn_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
         let buffer = SharedLogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())
