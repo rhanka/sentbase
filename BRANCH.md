@@ -295,7 +295,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `OPENDB_PGWIRE_VERIFIER_FILE`, and clients read their password from a second Secret.
   - [x] Document both Secret names and keys in `deploy/k8s/README.md`, and extend
     `tools/check-manifests.ts` and its tests to require the handoff and refuse a credential literal.
-  - [ ] Add the optional verifier Secret field to the cluster CRD with its documented default name.
+  - [x] Add the optional verifier Secret field to the cluster CRD with its documented default name.
   - [ ] Add one shared launcher helper that derives a disposable verifier under the run's own
     worktree temp directory, and cut the POC, bench, pgbench and k3s launchers over to it.
   - [ ] Lot gate — `make check-ts vitest`, `make lint`, `make test-node`, `make test`,
