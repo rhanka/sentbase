@@ -640,7 +640,7 @@ fn fixture(name: &str) -> std::path::PathBuf {
 /// The fixture pair as the offering a listener that requires TLS is given. The
 /// committed key is copied into a fresh owner-only file first: a checkout does
 /// not preserve its mode, and the loader reads nothing wider.
-fn required_offering() -> (tempfile::TempDir, TlsOffering) {
+pub(crate) fn required_offering() -> (tempfile::TempDir, TlsOffering) {
     let dir = tempfile::tempdir().expect("create temp dir");
     let key = dir.path().join("server-key.pem");
     std::fs::copy(fixture("server-key.pem"), &key).expect("stage the key");
@@ -662,7 +662,7 @@ fn required_offering() -> (tempfile::TempDir, TlsOffering) {
 
 /// A client that trusts the committed disposable CA, so the leaf the listener
 /// presents is verified instead of accepted blindly.
-fn tls_connector() -> tokio_rustls::TlsConnector {
+pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
     use rustls_pki_types::pem::PemObject;
 
     let authority = std::fs::read(fixture("ca.pem")).expect("read the CA");
@@ -681,7 +681,7 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
 }
 
 /// The name the fixture leaf carries, checked against the CA above.
-fn server_name() -> rustls_pki_types::ServerName<'static> {
+pub(crate) fn server_name() -> rustls_pki_types::ServerName<'static> {
     rustls_pki_types::ServerName::try_from("localhost").expect("server name")
 }
 
@@ -1032,7 +1032,7 @@ async fn a_stalled_handshake_expires_under_the_accept_deadline() {
 }
 
 /// The password the SCRAM fixture record is derived for, and its salt and count.
-const SCRAM_PASSWORD: &[u8] = b"pencil";
+pub(crate) const SCRAM_PASSWORD: &[u8] = b"pencil";
 const SCRAM_SALT: [u8; 16] = [7_u8; 16];
 const SCRAM_ITERATIONS: u32 = 4096;
 
@@ -1065,7 +1065,7 @@ fn scram_keys(password: &[u8], salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 
 }
 
 /// A verifier file listing `alice` alone, derived from `SCRAM_PASSWORD`.
-fn scram_verifiers() -> Arc<super::super::verifiers::Verifiers> {
+pub(crate) fn scram_verifiers() -> Arc<super::super::verifiers::Verifiers> {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
 
@@ -1138,7 +1138,7 @@ where
 /// `user` already sent. `Ok` carries the verified server-final signature;
 /// `Err` carries the sqlstate and text of the one FATAL refusal, after checking
 /// the server then closed.
-async fn scram_exchange<S>(
+pub(crate) async fn scram_exchange<S>(
     stream: &mut S,
     user: &str,
     password: &[u8],
