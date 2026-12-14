@@ -30,6 +30,7 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
   - `crates/opendb-sql/src/executor.rs`
   - `crates/opendb-storage/src/row_projection.rs`
   - `crates/opendb-node/src/pgwire.rs`
+  - `tools/pgwire-smoke.ts` (BR23-EX1)
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `Cargo.toml`
@@ -47,6 +48,7 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
+- BR23-EX1 (conductor, 2026-12-14): `tools/pgwire-smoke.ts` — reason: after ODB-PLAT-01 (#92) the smoke asserts the FK SQLSTATE, and this branch maps a foreign-key violation to PostgreSQL 23503 instead of 22023; impact: one expected code in the smoke; rollback: revert 13d1c7a together with the 23503 mapping.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
