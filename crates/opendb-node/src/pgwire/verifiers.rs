@@ -9,15 +9,21 @@
 //! real and the dummy challenge advertise, which is what keeps an unknown login
 //! indistinguishable from a known one.
 //!
-//! Lot 6b adds the bounded read from an owner-only descriptor; until the SCRAM
-//! lots consume them, only the tests here read the records.
+//! Lot 6b adds the bounded read from an owner-only descriptor, so a file of any
+//! other shape or mode is refused before a listener binds; until the SCRAM lots
+//! consume their records, only the tests here load one.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 
+use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
+
+use super::secret_file;
 
 /// The prefix of PostgreSQL's verifier text form.
 const SCRAM_PREFIX: &str = "SCRAM-SHA-256$";
@@ -25,6 +31,8 @@ const SCRAM_PREFIX: &str = "SCRAM-SHA-256$";
 const MIN_ITERATIONS: u32 = 4_096;
 /// Longest accepted iteration count, the pinned client's default limit.
 const MAX_ITERATIONS: u32 = 100_000;
+/// Largest verifier file accepted, in bytes.
+const MAX_VERIFIER_FILE_LEN: usize = 1024 * 1024;
 /// Length of one account's salt, in bytes.
 const SALT_LEN: usize = 16;
 /// Length of `StoredKey` and `ServerKey`, in bytes.
@@ -149,6 +157,31 @@ impl Verifier {
     }
 }
 
+/// Reads one verifier file and validates it, both under fixed reasons.
+///
+/// The descriptor is checked before a byte is read, so a file a group or another
+/// user could open never reaches the parser. The size bound is applied while
+/// reading instead of from the metadata the check just read: one byte past the
+/// cap is enough to refuse a file that grew in between, so no read is unbounded.
+/// The path is the only detail the messages add.
+pub(crate) fn load(path: &Path) -> anyhow::Result<Verifiers> {
+    let file = secret_file::open_owner_only(path)?;
+    let mut contents = Vec::new();
+    file.take(MAX_VERIFIER_FILE_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read verifier file {}", path.display()))?;
+    if contents.is_empty() {
+        bail!("verifier file {} is empty", path.display());
+    }
+    if contents.len() > MAX_VERIFIER_FILE_LEN {
+        bail!(
+            "verifier file {} exceeds {MAX_VERIFIER_FILE_LEN} bytes",
+            path.display()
+        );
+    }
+    parse(&contents).with_context(|| format!("check verifier file {}", path.display()))
+}
+
 /// Validates one whole verifier document: the common count and dummy key, then
 /// every record against that count.
 pub(crate) fn parse(contents: &[u8]) -> Result<Verifiers, VerifierError> {
@@ -210,7 +243,10 @@ fn decode_fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
+    use tempfile::TempDir;
 
     /// A salt as the generator writes it.
     fn salt() -> String {
@@ -488,5 +524,111 @@ mod tests {
         ] {
             assert!(error.to_string().starts_with("verifier "), "{error}");
         }
+    }
+
+    /// Marks one staged file owner-only: the loader reads nothing wider, and a
+    /// temporary file is created with the umask the runner happens to carry.
+    #[cfg(unix)]
+    fn owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("set mode");
+    }
+
+    /// Other platforms keep the owner-only ACL the temporary file was made with.
+    #[cfg(not(unix))]
+    fn owner_only(_path: &Path) {}
+
+    /// Writes one verifier file for the loader, owner-readable only.
+    fn staged(contents: &[u8]) -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("verifiers.json");
+        std::fs::write(&path, contents).expect("write verifier file");
+        owner_only(&path);
+        (dir, path)
+    }
+
+    /// The fixed reason one path is refused with, path included.
+    fn load_refusal(path: &Path) -> String {
+        let error = load(path).err().expect("a refused verifier file");
+        let described = format!("{error:#}");
+        assert!(
+            described.contains(&path.display().to_string()),
+            "{described}"
+        );
+        described
+    }
+
+    #[test]
+    fn a_loaded_file_carries_its_records() {
+        let (_guard, path) = staged(valid(MIN_ITERATIONS).as_bytes());
+
+        let verifiers = load(&path).unwrap_or_else(|error| panic!("{error:#}"));
+
+        assert_eq!(verifiers.iterations(), MIN_ITERATIONS);
+        assert!(verifiers.verifier("alice").is_some());
+    }
+
+    #[test]
+    fn an_empty_or_absent_file_is_refused() {
+        let (_guard, path) = staged(b"");
+        assert!(load_refusal(&path).contains("is empty"));
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let absent = dir.path().join("absent.json");
+        assert!(load_refusal(&absent).contains("open secret file"));
+    }
+
+    #[test]
+    fn the_size_bound_is_one_megabyte() {
+        // Trailing whitespace is still the same JSON document, so the endpoint
+        // itself loads and a single byte more does not.
+        let mut accepted = valid(MIN_ITERATIONS).into_bytes();
+        accepted.resize(MAX_VERIFIER_FILE_LEN, b' ');
+        let (_guard, path) = staged(&accepted);
+        assert!(load(&path).is_ok(), "{MAX_VERIFIER_FILE_LEN} bytes");
+
+        accepted.push(b' ');
+        let (_guard, path) = staged(&accepted);
+        assert!(load_refusal(&path).contains("exceeds 1048576 bytes"));
+    }
+
+    #[test]
+    fn a_document_that_is_not_a_verifier_file_names_its_reason() {
+        let (_guard, path) = staged(b"{}");
+
+        assert!(load_refusal(&path).contains("verifier file is not the documented JSON object"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wider_mode_is_refused_before_the_bytes_are_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, path) = staged(valid(MIN_ITERATIONS).as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("set mode");
+
+        let described = load_refusal(&path);
+        assert!(
+            described.contains("secret mode is neither 0400 nor 0600"),
+            "{described}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_its_owner_cannot_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, path) = staged(valid(MIN_ITERATIONS).as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("set mode");
+
+        // Without the owner read bit the open itself fails; a runtime that is
+        // root instead reaches the mode check on the descriptor.
+        let described = load_refusal(&path);
+        assert!(
+            described.contains("open secret file") || described.contains("not readable"),
+            "{described}"
+        );
     }
 }

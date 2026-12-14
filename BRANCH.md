@@ -149,10 +149,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     and exact iteration equality within 4,096–100,000 inclusive. Test malformed records, both range
     endpoints, 4,095 and 100,001, and a single mismatched iteration count.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 6b — Verifier configuration and bounded loading**
-  - [ ] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
+- [x] **Lot 6b — Verifier configuration and bounded loading**
+  - [x] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
     using `secret_file.rs`. Test empty, oversized and inaccessible files and unsafe Unix modes.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 7a — Proof and server signature**
   - [ ] In `pgwire/scram.rs`, implement constant-time proof verification and replay the RFC 7677
     section 3 transcript through the server signature in a unit test.

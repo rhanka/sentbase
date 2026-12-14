@@ -35,6 +35,13 @@ pub struct NodeConfig {
     )]
     pub pgwire_tls_mode: TlsMode,
 
+    /// JSON secret of SCRAM verifiers, at most 1 MiB and owner-readable only.
+    #[arg(long, env = "OPENDB_PGWIRE_VERIFIER_FILE")]
+    // The shipping cutover loads it before binding in both node modes; the setting
+    // lands here so deployments can provision the file before that switch.
+    #[allow(dead_code)]
+    pub pgwire_verifier_file: Option<PathBuf>,
+
     #[arg(long, env = "OPENDB_HEALTH_ADDR", default_value = "0.0.0.0:8080")]
     pub health_addr: SocketAddr,
 
@@ -320,6 +327,7 @@ mod tests {
         assert_eq!(config.pgwire_tls_mode, TlsMode::Allow);
         assert_eq!(config.pgwire_tls_cert, None);
         assert_eq!(config.pgwire_tls_key, None);
+        assert_eq!(config.pgwire_verifier_file, None);
     }
 
     #[test]
@@ -341,6 +349,37 @@ mod tests {
         assert_eq!(
             config.pgwire_tls_key.as_deref(),
             Some(Path::new("/etc/opendb/tls/server-key.pem"))
+        );
+    }
+
+    #[test]
+    fn clap_reads_the_pgwire_verifier_file() {
+        let config = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=1",
+            "--pgwire-verifier-file=/etc/opendb/pgwire/verifiers.json",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.pgwire_verifier_file.as_deref(),
+            Some(Path::new("/etc/opendb/pgwire/verifiers.json"))
+        );
+    }
+
+    #[test]
+    fn clap_reads_the_pgwire_verifier_file_from_env() {
+        with_env_var(
+            "OPENDB_PGWIRE_VERIFIER_FILE",
+            "/run/secrets/verifiers.json",
+            || {
+                let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+
+                assert_eq!(
+                    config.pgwire_verifier_file.as_deref(),
+                    Some(Path::new("/run/secrets/verifiers.json"))
+                );
+            },
         );
     }
 
