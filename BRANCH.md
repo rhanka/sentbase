@@ -169,11 +169,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `pgwire/scram/final_message.rs`, validate the raw transcript, nonce, binding and proof
     length. Test wrong stages and malformed, duplicate or mismatched attributes.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 10a — Bounded SCRAM exchange**
-  - [ ] In `pgwire/startup.rs`, drive the SASL stages under the pre-auth deadline, writing success and
+- [x] **Lot 10a — Bounded SCRAM exchange**
+  - [x] In `pgwire/startup.rs`, drive the SASL stages under the pre-auth deadline, writing success and
     fixed errors at the auth boundary. Test the exchange in `pgwire/startup/tests.rs` before enabling
     it in the normal binary. Assert refusal of pre-auth SQL, unknown/wrong credentials and SASL stalls.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 10b — Post-auth session attachment**
   - [ ] In `pgwire.rs` and `pgwire/startup.rs`, flush AuthenticationOk, attach under the separate
     deadline, then send ParameterStatus and ReadyForQuery. Inject attach failure and stall in
