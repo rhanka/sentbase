@@ -7600,7 +7600,9 @@ mod tests {
         probe.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
         raw.write_all(&probe).await.expect("write SSL request");
         let mut answer = [0_u8; 1];
-        raw.read_exact(&mut answer).await.expect("read probe answer");
+        raw.read_exact(&mut answer)
+            .await
+            .expect("read probe answer");
         assert_eq!(answer, [b'S']);
         let mut tls = startup::tests::tls_connector()
             .connect(startup::tests::server_name(), raw)
@@ -7639,7 +7641,9 @@ mod tests {
         );
         let mut byte = [0_u8; 1];
         assert_eq!(
-            tls.read(&mut byte).await.expect("clean EOF after close_notify"),
+            tls.read(&mut byte)
+                .await
+                .expect("clean EOF after close_notify"),
             0,
             "the FATAL must be followed by a clean close, not a truncated record"
         );

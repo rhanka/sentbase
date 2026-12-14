@@ -46,7 +46,10 @@ fn read_bounded(file: std::fs::File, path: &Path, kind: &str) -> anyhow::Result<
         .read_to_end(&mut contents)
         .with_context(|| format!("read {kind} file {}", path.display()))?;
     if contents.len() > MAX_TLS_FILE_LEN {
-        bail!("{kind} file {} exceeds {MAX_TLS_FILE_LEN} bytes", path.display());
+        bail!(
+            "{kind} file {} exceeds {MAX_TLS_FILE_LEN} bytes",
+            path.display()
+        );
     }
     String::from_utf8(contents)
         .with_context(|| format!("decode {kind} file {} as UTF-8", path.display()))
