@@ -26,6 +26,7 @@ import {
   type PgbenchRunnerConfig,
   type PgbenchRunnerDeps
 } from "../../tools/pgbench-runner.js";
+import type { PgwireRun } from "../../tools/pgwire-run.js";
 
 const baseConfig: PgbenchRunnerConfig = {
   opendbPort: 15432,
@@ -40,6 +41,9 @@ const baseConfig: PgbenchRunnerConfig = {
 };
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+const testVerifier = "tmp/pgwire-runs/pgbench-abc/verifiers.json";
+const testPassword = "c29tZS1kaXNwb3NhYmxlLXBhc3N3b3Jk";
 
 describe("argument parsing", () => {
   it("uses the Bash defaults when no env or flag is set", () => {
@@ -117,7 +121,7 @@ describe("argument parsing", () => {
       scale: 7,
       clients: 5
     });
-    expect(buildOpenDbStartCommand(config, "d").args).toContain("127.0.0.1:16435");
+    expect(buildOpenDbStartCommand(config, "d", testVerifier).args).toContain("127.0.0.1:16435");
     expect(buildPgContainerStartCommand(config, "c1").args).toContain("16433:5432");
   });
 
@@ -165,7 +169,9 @@ describe("argument parsing", () => {
 
 describe("command construction", () => {
   it("builds the opendb-node start command with derived ports", () => {
-    expect(buildOpenDbStartCommand(baseConfig, ".worktrees/.tmp-claude/pgbench-abc")).toEqual({
+    expect(
+      buildOpenDbStartCommand(baseConfig, ".worktrees/.tmp-claude/pgbench-abc", testVerifier)
+    ).toEqual({
       command: "target/release/opendb-node",
       args: [
         "--node-id",
@@ -181,7 +187,9 @@ describe("command construction", () => {
         "--internal-addr",
         "127.0.0.1:15435",
         "--advertise-addr",
-        "127.0.0.1:15435"
+        "127.0.0.1:15435",
+        "--pgwire-verifier-file",
+        testVerifier
       ]
     });
   });
@@ -190,7 +198,7 @@ describe("command construction", () => {
     expect(buildPgbenchInitCommand("opendb", baseConfig)).toEqual({
       command: "docker",
       args: [
-        "run", "--rm", "--network", "host", "postgres:16-alpine", "pgbench",
+        "run", "--rm", "--network", "host", "-e", "PGPASSWORD", "postgres:16-alpine", "pgbench",
         "-h", "127.0.0.1", "-p", "15432", "-U", "opendb", "-d", "postgres",
         "-i", "-I", "dtGvp", "-s", "1"
       ]
@@ -198,12 +206,24 @@ describe("command construction", () => {
     expect(buildPgbenchInitCommand("pg", baseConfig)).toEqual({
       command: "docker",
       args: [
-        "run", "--rm", "--network", "host", "-e", "PGPASSWORD=bench",
-        "postgres:16-alpine", "pgbench",
+        "run", "--rm", "--network", "host", "-e", "PGPASSWORD", "postgres:16-alpine", "pgbench",
         "-h", "127.0.0.1", "-p", "15433", "-U", "opendb", "-d", "postgres",
         "-i", "-s", "1"
       ]
     });
+  });
+
+  it("hands the password to pgbench as a child environment entry, never as an argument", () => {
+    const init = buildPgbenchInitCommand("opendb", baseConfig, testPassword);
+    const bench = buildPgbenchBenchCommand("opendb", baseConfig, testPassword);
+    expect(init.env).toEqual({ PGPASSWORD: testPassword });
+    expect(bench.env).toEqual({ PGPASSWORD: testPassword });
+    // `-e PGPASSWORD` is a pass-through: docker copies the value from its own
+    // environment, so the argv never carries the credential.
+    expect(init.args).toContain("PGPASSWORD");
+    expect(init.args.join(" ")).not.toContain(testPassword);
+    expect(bench.args.join(" ")).not.toContain(testPassword);
+    expect(buildPgbenchInitCommand("opendb", baseConfig).env).toBeUndefined();
   });
 
   it("keeps a value that contains spaces as one argv element", () => {
@@ -327,6 +347,8 @@ function fakeDeps(runToLogRcs: number[], runCommandRc = 0) {
     commands: CommandSpec[];
     lines: string[];
     removed: string[];
+    started: string[];
+    credentialsCleaned: number;
     terminated: number;
     exits: number[];
   } = {
@@ -334,23 +356,42 @@ function fakeDeps(runToLogRcs: number[], runCommandRc = 0) {
     commands: [],
     lines: [],
     removed: [],
+    started: [],
+    credentialsCleaned: 0,
     terminated: 0,
     exits: []
   };
   let rcIndex = 0;
   const signalHandlers: ((signal: InterruptSignal) => void)[] = [];
+  const fakeRun: PgwireRun = {
+    cleanup: () => {
+      calls.credentialsCleaned += 1;
+    },
+    clientEnv: () => ({ OPENDB_PGWIRE_PASSWORD: testPassword, OPENDB_PGWIRE_USER: "opendb" }),
+    childEnv: (base = process.env) => ({ ...base, PGPASSWORD: testPassword }),
+    directory: "tmp/pgwire-runs/pgbench-test",
+    nodeArgs: () => ["--pgwire-verifier-file", testVerifier],
+    password: testPassword,
+    passwordFile: "tmp/pgwire-runs/pgbench-test/password",
+    user: "opendb",
+    verifierFile: testVerifier
+  };
   const deps: PgbenchRunnerDeps = {
     ensureDirs: async () => undefined,
     makeDataDir: async () => ".worktrees/.tmp-claude/pgbench-test",
     removeDir: async (path) => {
       calls.removed.push(path);
     },
-    startOpenDb: () => ({
-      pid: 777,
-      terminate: async () => {
-        calls.terminated += 1;
-      }
-    }),
+    prepareCredentials: () => fakeRun,
+    startOpenDb: (_config, _dataDir, verifierFile) => {
+      calls.started.push(verifierFile);
+      return {
+        pid: 777,
+        terminate: async () => {
+          calls.terminated += 1;
+        }
+      };
+    },
     waitForTcp: async () => undefined,
     runToLog: async (spec, logPath) => {
       calls.ranToLog.push({ spec, logPath });
@@ -410,6 +451,14 @@ describe("orchestration with pgbench mocked", () => {
     ]);
     expect(calls.terminated).toBe(1);
     expect(calls.lines).toContain("[opendb] pid=777 port=15432 ready");
+    // The node gets the verifier of this run, and both opendb phases carry the
+    // matching password as an environment entry rather than an argument.
+    expect(calls.started).toEqual([testVerifier]);
+    expect(calls.ranToLog.slice(0, 2).map((c) => c.spec.env)).toEqual([
+      { PGPASSWORD: testPassword },
+      { PGPASSWORD: testPassword }
+    ]);
+    expect(calls.credentialsCleaned).toBe(1);
     expect(summaryOf(calls.lines)).toContain("================ Phase A summary ================");
     expect(summaryOf(calls.lines)).toContain("PG     bench rc: 0");
     expect(calls.exits).toEqual([]);
