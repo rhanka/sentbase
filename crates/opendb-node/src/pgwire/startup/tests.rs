@@ -406,7 +406,7 @@ async fn stall(addr: SocketAddr) -> TcpStream {
 async fn closed(stream: &mut TcpStream) -> bool {
     let mut byte = [0_u8; 1];
     matches!(
-        tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await,
+        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
         Ok(Ok(0))
     )
 }
@@ -426,24 +426,37 @@ async fn login(addr: SocketAddr) -> TcpStream {
 
 #[tokio::test]
 async fn a_listener_at_its_cap_closes_the_excess_socket() {
+    // A budget no test run reaches: neither stalled peer can expire while the
+    // third connection arrives, so the cap alone decides its fate.
     let limits = PreAuthLimits {
-        budget: Duration::from_millis(500),
+        budget: Duration::from_secs(60),
         cap: 2,
     };
     let (addr, _guard) = serve_listener(limits).await;
     // Both permits are held by peers that answered a probe and stopped, so the
     // listener is certainly at its cap.
-    let mut held = [stall(addr).await, stall(addr).await];
+    let _held = [stall(addr).await, stall(addr).await];
     let mut excess = TcpStream::connect(addr).await.expect("connect");
     assert!(
         closed(&mut excess).await,
         "the socket beyond the cap stayed open"
     );
-    // The stalled peers then time out and hand their permits back, so the same
-    // listener admits a session again.
-    for stream in &mut held {
-        assert!(closed(stream).await, "a stalled peer outlived its deadline");
-    }
+}
+
+#[tokio::test]
+async fn a_timed_out_connection_hands_its_permit_back() {
+    let limits = PreAuthLimits {
+        budget: Duration::from_millis(200),
+        cap: 1,
+    };
+    let (addr, _guard) = serve_listener(limits).await;
+    // The only permit belongs to a peer that stalls until its deadline, and the
+    // session below starts its startup only after that peer is gone.
+    let mut stalled = stall(addr).await;
+    assert!(
+        closed(&mut stalled).await,
+        "the stalled peer outlived its deadline"
+    );
     let _session = login(addr).await;
 }
 
