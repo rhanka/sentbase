@@ -2824,7 +2824,10 @@ async fn execute_simple_query(
         }
         Ok(statement) => {
             let tag = TagKind::of(&statement);
-            (run_statement(database, session, statement, Some(sql)).await, tag)
+            (
+                run_statement(database, session, statement, Some(sql)).await,
+                tag,
+            )
         }
         Err(error) => {
             session.note_error();
@@ -4495,7 +4498,11 @@ mod tests {
             "a follower INSERT reaches the leader instead of answering NotLeader"
         );
         let records = leader_root.replay().await.expect("leader replay");
-        assert_eq!(records.len(), 3, "bootstrap + create + one forwarded insert");
+        assert_eq!(
+            records.len(),
+            3,
+            "bootstrap + create + one forwarded insert"
+        );
     }
 
     /// ChatGPT linear review P1 (extended-protocol compatibility): a pipeline
@@ -4579,10 +4586,7 @@ mod tests {
         query(&mut stream, "INSERT INTO clocked (id) VALUES (1), (2)")
             .await
             .expect("insert");
-        assert_eq!(
-            query(&mut stream, "BEGIN").await.expect("begin"),
-            (0, None)
-        );
+        assert_eq!(query(&mut stream, "BEGIN").await.expect("begin"), (0, None));
         assert_eq!(
             query(&mut stream, "UPDATE clocked SET ts = now() WHERE id = 1")
                 .await
