@@ -56,10 +56,10 @@ explicitly.
 - [x] **Lot 2 — Documentation note**
   - [x] Write `docs/notes/admin-listener-2026-12-14.md` (threat, decision, behaviour, escape hatch, caller audit including `tools/k3s-smoke.ts` and `deploy/k8s/base/statefulset.yaml` follow-up, bearer-token auth follow-up after ODB-PLAT-01 / PR #88).
   - [x] Lot gate: `make scope-check`, commit via `make commit`.
-- [ ] **Lot 3 — Final validation**
-  - [ ] `make lint`
-  - [ ] `make test`
-  - [ ] `make scope-check`
-  - [ ] `make check-no-python`
-  - [ ] `make check`
-  - [ ] Write `.h2a/ADM01-REPORT.md` and run `make clean-target`.
+- [x] **Lot 3 — Final validation**
+  - [x] `make lint`
+  - [x] `make test`
+  - [x] `make scope-check`
+  - [x] `make check-no-python`
+  - [x] `make check`
+  - [x] Write `.h2a/ADM01-REPORT.md` and run `make clean-target`.
