@@ -1,5 +1,8 @@
 # Make consumes these stage references; Dependabot scans this Dockerfile.
 # Toolchain licenses: Node MIT; Rust MIT OR Apache-2.0; actionlint MIT.
+# `nodedev` is the toolchain base: ghcr.io/rhanka/base, apko + Wolfi, cosign-signed, no Python.
+# Node 26.13.1 is inside it; Rust, clippy and rustfmt come from Wolfi packages at build time.
+FROM ghcr.io/rhanka/base/node-dev@sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51 AS nodedev
 FROM node:26-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255 AS node
 FROM rust:bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS rust
 FROM rust:alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS musl
