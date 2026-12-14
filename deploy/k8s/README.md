@@ -27,8 +27,8 @@ kubectl create secret generic opendb-pgwire-verifiers \
   --from-file=verifiers.json="$PWD/tmp/pgwire-runs/verifiers.json"
 ```
 
-`make k3s-smoke` performs both steps with a disposable password before it
-applies the base manifests.
+`make smoke-k3s` performs both steps with a disposable login before it applies
+the base manifests.
 
 The node pod must read that file as a `0400` file of its own runtime UID: its
 loader refuses any group or other mode bit, and it reads the mode from the open
@@ -49,10 +49,12 @@ node starting and refusing to bind.
 | `opendb-pgwire-client` | `password` | that login's password |
 
 ```sh
+# The smoke generates both values inside its own run directory; the second
+# --from-file reads the password file it wrote there.
 kubectl create secret generic opendb-pgwire-client \
   --namespace opendb-system \
   --from-literal=user=opendb \
-  --from-file=password="$PWD/tmp/pgwire-runs/password"
+  --from-file=password="$PWD/tmp/pgwire-runs/<run>/password"
 ```
 
 Workloads read both keys as environment values, which is also the contract the
@@ -75,7 +77,10 @@ mounts a TLS pair the same way.
 
 ## Cluster field
 
-`OpenDbCluster.spec.pgwireVerifierSecret` names the Secret the generated
-StatefulSet mounts. It is optional: when it is absent the operator documents and
-reports the default name `opendb-pgwire-verifiers`, so existing clusters stay
-valid without an edit.
+`OpenDbCluster.spec.pgwireVerifierSecret` names the verifier Secret the base
+StatefulSet mounts. It is optional: when it is absent the operator resolves and
+reports the default name `opendb-pgwire-verifiers` in its reconcile log, so
+existing clusters stay valid without an edit. The operator serves status only;
+the StatefulSet in `base/` is the object that carries the volume, so a cluster
+that renames the Secret edits both that field and the StatefulSet's
+`secretName`.
