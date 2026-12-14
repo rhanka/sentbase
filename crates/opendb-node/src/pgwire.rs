@@ -1,5 +1,6 @@
 mod secret_file;
 mod startup;
+mod tls;
 
 use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
