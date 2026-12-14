@@ -11,23 +11,21 @@ GIT      := git -C $(WORKTREE)
 NPM      := npm
 NODE_BIN := $(WORKTREE)/target/debug/opendb-node
 
-# Resolved with docker buildx imagetools inspect; rust:bookworm tracks the
-# stable channel in rust-toolchain.toml. Both official images use Bookworm.
-RUST_IMAGE := $(shell awk '/^FROM .* AS rust$$/ { print $$2 }' tools/Dockerfile.pins)
-NODE_IMAGE := $(shell awk '/^FROM .* AS node$$/ { print $$2 }' tools/Dockerfile.pins)
+# The toolchain base is the hardened image pinned in tools/Dockerfile.pins (ghcr.io/rhanka/base,
+# apko + Wolfi, Node 26 built in); `toolchain` adds Rust, clippy and rustfmt as Wolfi packages.
+# docker follows the ambient context (`docker context use kiri`), never a --context flag.
+NODEDEV_IMAGE := $(shell awk '/^FROM .* AS nodedev$$/ { print $$2 }' tools/Dockerfile.pins)
 MUSL_IMAGE := $(shell awk '/^FROM .* AS musl$$/ { print $$2 }' tools/Dockerfile.pins)
 ACTIONLINT_IMAGE := $(shell awk '/^FROM .* AS actionlint$$/ { print $$2 }' tools/Dockerfile.pins)
 export BUILDX_CONFIG := $(WORKTREE)/tmp/toolchain/buildx
-TOOLCHAIN_IMAGE := sentbase-toolchain:v1-$(shell printf '%s' '$(RUST_IMAGE) $(NODE_IMAGE)' | sha256sum | cut -c1-16)
+TOOLCHAIN_IMAGE := sentbase-toolchain:v1-$(shell printf '%s' '$(NODEDEV_IMAGE)' | sha256sum | cut -c1-16)
 DOCKER_RUN = docker run --rm --init --user "$$(id -u):$$(id -g)" \
 	-v "$(WORKTREE):/workspace" -w /workspace -e HOME=/tmp \
 	-e CARGO_HOME=/workspace/tmp/toolchain/target/cargo \
 	-e npm_config_cache=/workspace/tmp/toolchain/npm
-TOOLCHAIN_RUN = $(DOCKER_RUN) $(TOOLCHAIN_IMAGE) \
-	sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec "$$@"' --
+TOOLCHAIN_RUN = $(DOCKER_RUN) $(TOOLCHAIN_IMAGE)
 # The admission status records the commit it was computed for; the image receipt compares it to GITHUB_SHA.
-ADMISSION_RUN = $(DOCKER_RUN) -e GITHUB_SHA $(TOOLCHAIN_IMAGE) \
-	sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; exec "$$@"' --
+ADMISSION_RUN = $(DOCKER_RUN) -e GITHUB_SHA $(TOOLCHAIN_IMAGE)
 
 .DEFAULT_GOAL := help
 
@@ -48,15 +46,20 @@ help: ## Show available targets
 
 # ----- Build / Test / Lint / Check ------------------------------------------
 
+# Rust from Wolfi: one package provides rustc, cargo, clippy and rustfmt (cmd:cargo-clippy,
+# cmd:cargo-fmt). Version pinned so the compiler in use is explicit; gcc/binutils/glibc-dev are
+# only there to link (ring, build scripts). No rustup, no Python, nothing else.
+TOOLCHAIN_RUST_PKG := rust-1.100=1.100.1-r1
+
 .PHONY: toolchain npm-ci
 toolchain: ## Build the pinned Rust + Node toolchain (Docker is the only host toolchain)
 	@mkdir -p "$(WORKTREE)/tmp/toolchain/target/cargo" "$(WORKTREE)/tmp/toolchain/npm"
 	@docker image inspect $(TOOLCHAIN_IMAGE) >/dev/null 2>&1 || \
-	printf '%s\n' 'FROM $(NODE_IMAGE) AS node' 'FROM $(RUST_IMAGE)' \
-	  'RUN rustup component add clippy rustfmt' \
-	  'COPY --from=node /usr/local/bin/node /usr/local/bin/node' \
-	  'COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules' \
-	  'RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx' \
+	printf '%s\n' 'FROM $(NODEDEV_IMAGE)' \
+	  'USER root' \
+	  'RUN apk add --no-cache $(TOOLCHAIN_RUST_PKG) gcc binutils glibc-dev \' \
+	  ' && rm -rf /var/cache/apk/*' \
+	  'USER 65532:65532' \
 	  | docker build -t $(TOOLCHAIN_IMAGE) -
 
 npm-ci: toolchain ## Install locked Node dependencies, including dev dependencies, in Docker
@@ -79,8 +82,7 @@ CARGO_AUDIT_VERSION := 0.23.0
 cargo-audit: toolchain ## Check: RustSec audit of Cargo.lock (fails on vulnerabilities)
 	docker run --rm --init --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
 	  -v "$(WORKTREE)/Cargo.lock:/audit/Cargo.lock:ro" -w /tmp $(TOOLCHAIN_IMAGE) \
-	  sh -ec 'export RUSTUP_TOOLCHAIN="$$(rustup default | cut -d" " -f1)"; \
-	    cargo install --quiet --locked --root /tmp/audit cargo-audit --version $(CARGO_AUDIT_VERSION); \
+	  sh -ec 'cargo install --quiet --locked --root /tmp/audit cargo-audit --version $(CARGO_AUDIT_VERSION); \
 	    exec /tmp/audit/bin/cargo-audit audit --file /audit/Cargo.lock --db /tmp/advisory-db'
 
 .PHONY: cargo-update
