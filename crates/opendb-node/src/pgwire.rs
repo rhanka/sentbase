@@ -4223,7 +4223,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut client, _state) = connect(addr).await;
