@@ -24,6 +24,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
 
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Sprint 20: prefer the release binary — debug-mode opendb-node is ~30×
@@ -49,6 +51,9 @@ function pickNodeBin(): string {
 }
 const nodeBin = pickNodeBin();
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// One disposable login for the node this bench starts; the PG container keeps
+// its own bootstrap credential below.
+const pgwireRun = preparePgwireRun({ label: "sentropic-bench" });
 
 function readPositiveInt(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -125,7 +130,8 @@ async function spawnOpenDbNode(): Promise<{ port: number; cleanup: () => Promise
     ["--node-id", "1", "--data-dir", dataDir,
      "--pgwire-addr", `127.0.0.1:${pgwirePort}`, "--health-addr", `127.0.0.1:${healthPort}`,
      "--admin-addr", `127.0.0.1:${adminPort}`, "--internal-addr", `127.0.0.1:${internalPort}`,
-     "--advertise-addr", `127.0.0.1:${internalPort}`],
+     "--advertise-addr", `127.0.0.1:${internalPort}`,
+     ...pgwireRun.nodeArgs()],
     { cwd: repoRoot, env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? "warn" },
       stdio: ["ignore", "pipe", "pipe"] }
   );
@@ -192,7 +198,13 @@ async function spawnPostgres(): Promise<{ port: number; cleanup: () => Promise<v
 type ClientFactory = () => Promise<Client>;
 function makeOpendbFactory(port: number): ClientFactory {
   return async () => {
-    const c = new Client({ host: "127.0.0.1", port, user: "opendb", database: "opendb" });
+    const c = new Client({
+      host: "127.0.0.1",
+      password: pgwireRun.password,
+      port,
+      user: pgwireRun.user,
+      database: "opendb"
+    });
     c.on("error", () => {});
     await c.connect();
     return c;
