@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
@@ -141,8 +141,11 @@ fn frame(payload: &[u8]) -> Vec<u8> {
     message
 }
 
-/// Reads one tag-and-payload frame.
-async fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+/// Reads one tag-and-payload frame, on the plaintext socket or inside TLS.
+async fn read_frame<S>(stream: &mut S) -> (u8, Vec<u8>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut tag = [0_u8; 1];
     stream.read_exact(&mut tag).await.expect("frame tag");
     let mut len = [0_u8; 4];
@@ -186,7 +189,10 @@ async fn reject(bytes: &[u8]) -> (String, String) {
 
 /// Reads the one FATAL a peer received, as its SQLSTATE and primary text, after
 /// checking the server then closed the socket.
-async fn refusal(stream: &mut TcpStream) -> (String, String) {
+async fn refusal<S>(stream: &mut S) -> (String, String)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (tag, payload) = read_frame(stream).await;
     assert_eq!(tag, b'E', "expected one ErrorResponse");
     let fields = error_fields(&payload);
@@ -429,12 +435,92 @@ async fn stall(addr: SocketAddr) -> TcpStream {
 
 /// Whether the peer is closed, and closed promptly rather than at the test's
 /// own timeout.
-async fn closed(stream: &mut TcpStream) -> bool {
+async fn closed<S>(stream: &mut S) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut byte = [0_u8; 1];
     matches!(
         tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
         Ok(Ok(0))
     )
+}
+
+/// Whether an encrypted peer is gone without having said anything: rustls
+/// reports a socket closed without a close_notify as an error rather than EOF.
+async fn ended_without_data<S>(stream: &mut S) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut byte = [0_u8; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+/// The TLS content type of an alert record, the only record a server may put on
+/// the wire before a peer completes its handshake.
+const TLS_ALERT_CONTENT_TYPE: u8 = 0x15;
+
+/// Alert level `fatal`, the only level this server sends.
+const TLS_ALERT_FATAL: u8 = 2;
+
+/// Every byte a peer received before the server closed, or `None` when the
+/// socket stayed open: these tests assert a close, so a stall must not read as
+/// one.
+async fn received_before_close<S>(stream: &mut S) -> Option<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut received = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+            // EOF, or the truncation error rustls reports for a socket that
+            // vanished without a close_notify: both are the peer gone.
+            Ok(Ok(0)) | Ok(Err(_)) => return Some(received),
+            Ok(Ok(read)) => received.extend_from_slice(&buffer[..read]),
+            Err(_elapsed) => return None,
+        }
+    }
+}
+
+/// Whether these bytes begin a PostgreSQL reply: every server message starts
+/// with its tag, and the three a connection before a session sends are the whole
+/// set a plaintext retry after `S` could pick.
+fn begins_a_server_message(bytes: &[u8]) -> bool {
+    matches!(bytes.first().copied(), Some(b'E' | b'R' | b'S'))
+}
+
+/// Whether what a peer received is a run of complete TLS alert records and
+/// nothing else: content type, version, then a length that ends exactly at the
+/// last byte, each alert carrying its level and description. Empty is accepted,
+/// a peer that is only closed sends nothing at all.
+fn only_tls_alerts(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Some(header) = bytes.get(..5) else {
+            return false;
+        };
+        // Content type, the major version every TLS 1.x record carries, then the
+        // length of what follows.
+        if header[0] != TLS_ALERT_CONTENT_TYPE || header[1] != 3 {
+            return false;
+        }
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        // An alert is exactly its level and its description.
+        if len != 2 {
+            return false;
+        }
+        let Some(alert) = bytes.get(5..5 + len) else {
+            return false;
+        };
+        if alert[0] != TLS_ALERT_FATAL {
+            return false;
+        }
+        bytes = &bytes[5 + len..];
+    }
+    true
 }
 
 /// Runs one full startup on a fresh connection and consumes ReadyForQuery.
@@ -673,4 +759,224 @@ async fn a_required_listener_refuses_plaintext_before_auth() {
             "{parameters:?}"
         );
     }
+}
+
+/// One well-formed 16-byte CancelRequest: its code and the two words that name
+/// the query a peer would cancel, neither of which this server ever issued.
+fn cancel_request() -> Vec<u8> {
+    let mut payload = super::CANCEL_REQUEST_CODE.to_be_bytes().to_vec();
+    payload.extend_from_slice(&7_i32.to_be_bytes());
+    payload.extend_from_slice(&11_i32.to_be_bytes());
+    frame(&payload)
+}
+
+/// Sends one probe and returns the single byte the server answered with.
+async fn probe_answer(stream: &mut TcpStream, code: i32) -> u8 {
+    stream
+        .write_all(&frame(&code.to_be_bytes()))
+        .await
+        .expect("write probe");
+    let mut answer = [0_u8; 1];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("read the probe answer");
+    answer[0]
+}
+
+#[tokio::test]
+async fn both_probes_are_answered_n_in_either_order() {
+    // GSSAPI is not implemented and no pair is configured here, so each probe is
+    // refused once, on the very socket the startup packet then arrives on.
+    for order in [
+        [super::GSSENC_REQUEST_CODE, super::SSL_REQUEST_CODE],
+        [super::SSL_REQUEST_CODE, super::GSSENC_REQUEST_CODE],
+    ] {
+        let (addr, ended) = serve_with(BUDGET, TlsOffering::plaintext()).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        for code in order {
+            assert_eq!(probe_answer(&mut stream, code).await, b'N', "{order:?}");
+        }
+        stream
+            .write_all(&startup_message(&[("user", "alice")]))
+            .await
+            .expect("write startup");
+        let (tag, payload) = read_frame(&mut stream).await;
+        assert_eq!(tag, b'R', "{order:?}");
+        assert_eq!(payload, 0_i32.to_be_bytes(), "{order:?}");
+        assert_eq!(ended.await.expect("phase ended"), None, "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_probe_of_the_same_kind_is_refused() {
+    // Each probe asks for one negotiation, so a repeat is a malformed startup
+    // rather than an answer the server repeats for free.
+    for code in [super::SSL_REQUEST_CODE, super::GSSENC_REQUEST_CODE] {
+        let (addr, ended) = serve_with(BUDGET, TlsOffering::plaintext()).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        assert_eq!(probe_answer(&mut stream, code).await, b'N', "{code}");
+        stream
+            .write_all(&frame(&code.to_be_bytes()))
+            .await
+            .expect("write a second probe");
+        let (sqlstate, message) = refusal(&mut stream).await;
+        assert_eq!(sqlstate, "08P01", "{code}");
+        assert_eq!(message, "invalid startup packet", "{code}");
+        assert_eq!(
+            ended.await.expect("phase ended"),
+            Some(RejectReason::Framing),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_probe_inside_tls_is_refused() {
+    // Probes belong to the plaintext face: a request code inside the handshake
+    // would ask for a second negotiation this stream cannot start.
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_with(BUDGET, offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    let mut tls = tls_connector()
+        .connect(server_name(), stream)
+        .await
+        .expect("handshake");
+    tls.write_all(&frame(&super::SSL_REQUEST_CODE.to_be_bytes()))
+        .await
+        .expect("write the second probe");
+    let (sqlstate, message) = refusal(&mut tls).await;
+    assert_eq!(sqlstate, "08P01");
+    assert_eq!(message, "invalid startup packet");
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Framing)
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_request_closes_the_socket_without_a_reply() {
+    // With no query to cancel the frame only ends the connection, and a probe
+    // answered before it changes nothing.
+    for probe in [None, Some(super::SSL_REQUEST_CODE)] {
+        let (addr, ended) = serve_with(BUDGET, TlsOffering::plaintext()).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        if let Some(code) = probe {
+            assert_eq!(probe_answer(&mut stream, code).await, b'N', "{probe:?}");
+        }
+        stream
+            .write_all(&cancel_request())
+            .await
+            .expect("write cancel");
+        assert!(closed(&mut stream).await, "{probe:?}");
+        assert_eq!(
+            ended.await.expect("phase ended"),
+            Some(RejectReason::Cancel),
+            "{probe:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_request_inside_tls_closes_the_socket_without_a_reply() {
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_with(BUDGET, offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    let mut tls = tls_connector()
+        .connect(server_name(), stream)
+        .await
+        .expect("handshake");
+    tls.write_all(&cancel_request())
+        .await
+        .expect("write cancel");
+    assert!(
+        ended_without_data(&mut tls).await,
+        "the encrypted peer was not closed"
+    );
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Cancel)
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_request_of_any_other_length_is_a_framing_error() {
+    // The length word is what makes a cancel a cancel: anything but its own
+    // sixteen bytes takes the startup framing path instead.
+    for extra in [4_usize, 12] {
+        let mut payload = super::CANCEL_REQUEST_CODE.to_be_bytes().to_vec();
+        payload.resize(4 + extra, 0);
+        let (sqlstate, message) = reject(&frame(&payload)).await;
+        assert_eq!(sqlstate, "08P01", "payload of {} bytes", 4 + extra);
+        assert_eq!(message, "invalid startup packet length");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_handshake_closes_without_a_plaintext_retry() {
+    // After `S` the socket belongs to rustls: a client that sends a startup
+    // packet instead of a ClientHello is closed, never read as plaintext. rustls
+    // puts a fatal alert record on the wire before that close, so the peer sees
+    // a TLS alert or a bare EOF and never a PostgreSQL frame: no `E`, `R` or `S`
+    // may begin what arrives here.
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_with(BUDGET, offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    stream
+        .write_all(&startup_message(&[
+            ("user", "alice"),
+            ("database", "opendb"),
+        ]))
+        .await
+        .expect("write a startup instead of a handshake");
+    let received = received_before_close(&mut stream)
+        .await
+        .expect("the server kept the socket open after a failed handshake");
+    assert!(
+        !begins_a_server_message(&received),
+        "a PostgreSQL frame followed the failed handshake: {received:?}"
+    );
+    assert!(
+        only_tls_alerts(&received),
+        "the server answered a failed handshake outside TLS: {received:?}"
+    );
+    assert_eq!(ended.await.expect("phase ended"), Some(RejectReason::Tls));
+}
+
+#[tokio::test]
+async fn a_stalled_handshake_expires_under_the_accept_deadline() {
+    // A ClientHello that never arrives is bounded by the deadline taken at
+    // accept, not by a handshake timeout of its own.
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_with(Duration::from_millis(300), offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let started = Instant::now();
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    assert!(
+        closed(&mut stream).await,
+        "the handshake outlived the deadline"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the deadline was restarted by the handshake"
+    );
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Timeout)
+    );
 }
