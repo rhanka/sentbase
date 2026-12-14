@@ -309,7 +309,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     structural test that both paths perform the same derivation.
   - [x] Item 3 — `tools/image-pgwire-libpq.sh` passes `PGPASSWORD` as a docker pass-through
     (`-e PGPASSWORD` with the value only in the child env), never `-e PGPASSWORD=value` in argv.
-  - [ ] Item 4 — k8s verifier init container runs as UID/GID 10001 (no root, no privilege
+  - [x] Item 4 — k8s verifier init container runs as UID/GID 10001 (no root, no privilege
     escalation, drop all capabilities, read-only root filesystem); `tools/check-manifests.ts`
     and its tests require the non-root staging.
   - [ ] Item 5 — README documents Secret rotation (rotate both Secrets together, then restart

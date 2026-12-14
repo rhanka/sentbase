@@ -108,6 +108,20 @@ test("manifest checker accepts a StatefulSet with the full pgwire verifier hando
   expect(stdout).toContain("Kubernetes manifests passed static checks.");
 });
 
+test("manifest checker rejects a root pgwire verifier stager", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithRootStager);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(
+      "initContainers[name=pgwire-verifier].securityContext.runAsUser must be 10001"
+    )
+  });
+});
+
 test("manifest checker rejects a StatefulSet without a verifier environment entry", async () => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
   tempDirs.push(fixtureRoot);
@@ -533,6 +547,8 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
         runAsGroup: 10001
         runAsNonRoot: true
         runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: pgwire-verifier
           image: opendb-node:dev
@@ -541,14 +557,17 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
             - /bin/sh
             - -ec
             - >-
-              install -m 0400 -o 10001 -g 10001
+              install -m 0400
               /run/opendb/pgwire-secret/verifiers.json
               /run/opendb/pgwire/verifiers.json
           securityContext:
             allowPrivilegeEscalation: false
-            runAsGroup: 0
-            runAsNonRoot: false
-            runAsUser: 0
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
           volumeMounts:
             - name: pgwire-verifier-secret
               mountPath: /run/opendb/pgwire-secret
@@ -589,7 +608,28 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
             medium: Memory
             sizeLimit: 1Mi
   volumeClaimTemplates:`
+  )
+  .replace(
+    `            - "--bootstrap-node-id=$(OPENDB_BOOTSTRAP_NODE_ID)"
+          env:
+            - name: OPENDB_POD_NAME`,
+    `            - "--bootstrap-node-id=$(OPENDB_BOOTSTRAP_NODE_ID)"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: OPENDB_POD_NAME`
   );
+
+const manifestsWithRootStager = manifestsWithFullNodeHandoff.replace(
+  `            runAsUser: 10001
+          volumeMounts:
+            - name: pgwire-verifier-secret`,
+  `            runAsUser: 0
+          volumeMounts:
+            - name: pgwire-verifier-secret`
+);
 
 const manifestsWithoutVerifierEnv = manifestsWithFullNodeHandoff.replace(
   `            - name: OPENDB_PGWIRE_VERIFIER_FILE
