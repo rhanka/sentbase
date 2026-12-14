@@ -385,9 +385,13 @@ pub async fn serve_on_with_copy_limits(
 
     loop {
         let (stream, peer) = listener.accept().await.context("accept pgwire client")?;
+        // The pre-auth mode is fixed per connection here: a test build trusts a
+        // pair that is loopback at both ends, and a shipping binary only holds
+        // the transitional path.
+        let auth = startup::AuthMode::select(addr, peer);
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            match handle_connection(stream, shared, copy_limits).await {
+            match handle_connection(stream, shared, copy_limits, auth).await {
                 Ok(()) => {}
                 Err(ConnectionError::PreAuth(reason)) => startup::log_rejection(peer, reason),
                 Err(ConnectionError::Session(error)) => {
@@ -418,10 +422,11 @@ async fn handle_connection(
     stream: TcpStream,
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
+    auth: startup::AuthMode,
 ) -> Result<(), ConnectionError> {
     // The pre-auth phase owns the startup probes, the Nagle setting and the
     // AuthenticationOk flush: it returns the stream every later phase writes to.
-    let mut stream = startup::negotiate(stream)
+    let mut stream = startup::negotiate(stream, auth)
         .await
         .map_err(ConnectionError::PreAuth)?;
 
@@ -2721,14 +2726,6 @@ fn invalid_utf8_error(table: &str, error: &std::string::FromUtf8Error) -> OpenDb
         "22021: invalid byte sequence for encoding \"UTF8\": 0x{bad:02x}\nCONTEXT:  COPY {table}, line {line}"
     ))
 }
-async fn read_untagged_frame(stream: &mut dyn ConnectionStream) -> anyhow::Result<Vec<u8>> {
-    let len = read_len(stream).await?;
-    let payload_len = checked_payload_len(len)?;
-    let mut payload = vec![0_u8; payload_len];
-    stream.read_exact(&mut payload).await?;
-    Ok(payload)
-}
-
 async fn read_tagged_frame(
     stream: &mut dyn ConnectionStream,
 ) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
@@ -3378,12 +3375,11 @@ mod tests {
     async fn connect(addr: SocketAddr) -> (TcpStream, ExtendedSession) {
         let mut stream = TcpStream::connect(addr).await.expect("connect pgwire");
         stream.set_nodelay(true).expect("disable Nagle");
-        // StartupMessage: length then protocol version, then the terminator.
-        let mut startup = PROTOCOL_VERSION_3.to_be_bytes().to_vec();
-        startup.extend_from_slice(&0_i32.to_be_bytes());
-        let mut frame = ((startup.len() + 4) as i32).to_be_bytes().to_vec();
-        frame.extend_from_slice(&startup);
-        stream.write_all(&frame).await.expect("write startup");
+        let startup = startup::startup_message(&[("user", "opendb"), ("database", "opendb")]);
+        stream
+            .write_all(&startup)
+            .await
+            .expect("write startup packet");
         read_startup_ready(&mut stream).await.expect("read startup");
         (stream, ExtendedSession::default())
     }

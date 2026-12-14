@@ -1,11 +1,18 @@
-//! What the pre-auth boundary is allowed to report, and how it classifies
-//! failures. The regression pinned here is the listener event: it may name a
-//! reason and a peer, never the startup bytes or an error chain.
+//! What the pre-auth boundary is allowed to report, how it classifies failures,
+//! and what a startup packet must look like to cross it. The regression pinned
+//! here is the listener event: it may name a reason and a peer, never the
+//! startup bytes or an error chain.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use super::{RejectReason, log_rejection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::{
+    AuthMode, MAX_STARTUP_PACKET_LEN, RejectReason, log_rejection, negotiate, startup_message,
+};
 
 /// Formatted output of one capturing subscriber.
 #[derive(Clone)]
@@ -73,4 +80,190 @@ fn preauth_failures_map_to_their_fixed_reason() {
     assert_eq!(RejectReason::of(&framing), RejectReason::Framing);
     assert_eq!(RejectReason::of(&io), RejectReason::Io);
     assert_eq!(RejectReason::of(&policy), RejectReason::Policy);
+}
+
+/// Runs one pre-auth phase on a loopback socket pair and returns the address a
+/// client connects to. The phase dropping the stream is the close a rejected
+/// client sees.
+async fn serve_once() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let bind = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.expect("accept");
+        let _ = negotiate(stream, AuthMode::select(bind, peer)).await;
+    });
+    bind
+}
+
+/// Wraps one raw payload, version included, in its length word.
+fn frame(payload: &[u8]) -> Vec<u8> {
+    let mut message = ((payload.len() + 4) as u32).to_be_bytes().to_vec();
+    message.extend_from_slice(payload);
+    message
+}
+
+/// Reads one tag-and-payload frame.
+async fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut tag = [0_u8; 1];
+    stream.read_exact(&mut tag).await.expect("frame tag");
+    let mut len = [0_u8; 4];
+    stream.read_exact(&mut len).await.expect("frame length");
+    let mut payload = vec![0_u8; u32::from_be_bytes(len) as usize - 4];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .expect("frame payload");
+    (tag[0], payload)
+}
+
+/// The fields of one ErrorResponse payload, in wire order.
+fn error_fields(payload: &[u8]) -> Vec<(u8, String)> {
+    let mut fields = Vec::new();
+    let mut rest = payload;
+    while rest.first().is_some_and(|code| *code != 0) {
+        let text = &rest[1..];
+        let end = text
+            .iter()
+            .position(|byte| *byte == 0)
+            .expect("field terminator");
+        fields.push((
+            rest[0],
+            String::from_utf8(text[..end].to_vec()).expect("utf8 field"),
+        ));
+        rest = &text[end + 1..];
+    }
+    fields
+}
+
+/// Sends one startup packet and returns the SQLSTATE and primary text of the
+/// single FATAL the server answered, after checking it then closed.
+async fn reject(bytes: &[u8]) -> (String, String) {
+    let mut stream = TcpStream::connect(serve_once().await)
+        .await
+        .expect("connect");
+    stream.write_all(bytes).await.expect("write packet");
+    let (tag, payload) = read_frame(&mut stream).await;
+    assert_eq!(tag, b'E', "expected one ErrorResponse");
+    let fields = error_fields(&payload);
+    let field = |wanted: u8| {
+        fields
+            .iter()
+            .find(|(code, _)| *code == wanted)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(field(b'S'), "FATAL", "{fields:?}");
+    let mut closing = [0_u8; 1];
+    let read = stream
+        .read(&mut closing)
+        .await
+        .expect("read after the FATAL");
+    assert_eq!(read, 0, "the server kept the socket open");
+    (field(b'C'), field(b'M'))
+}
+
+#[tokio::test]
+async fn strict_startup_requires_a_login_name() {
+    let version = super::PROTOCOL_VERSION_3.to_be_bytes();
+    for payload in [
+        // No login name at all.
+        {
+            let mut payload = version.to_vec();
+            payload.extend_from_slice(b"database\0opendb\0\0");
+            payload
+        },
+        // An empty login name is no login name either.
+        {
+            let mut payload = version.to_vec();
+            payload.extend_from_slice(b"user\0\0\0");
+            payload
+        },
+    ] {
+        let (code, message) = reject(&frame(&payload)).await;
+        assert_eq!(code, "28000");
+        assert_eq!(
+            message,
+            "no PostgreSQL user name specified in startup packet"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_startup_refuses_malformed_packets() {
+    let version = super::PROTOCOL_VERSION_3.to_be_bytes();
+    let packet = |bytes: &[u8]| {
+        let mut payload = version.to_vec();
+        payload.extend_from_slice(bytes);
+        frame(&payload)
+    };
+    for bytes in [
+        // A packet naming two users is ambiguous about who logs in.
+        startup_message(&[("user", "alice"), ("user", "bob")]),
+        // The pairs stop but the packet never ends.
+        packet(b"user\0alice\0"),
+        // A key without its value.
+        packet(b"user\0alice\0database\0"),
+        // Stray text after the final NUL.
+        packet(b"user\0alice\0\0trailing"),
+        // A value that is not UTF-8.
+        packet(b"user\0alice\0database\0\xff\xfe\0\0"),
+        // No parameter and no terminator.
+        packet(b""),
+    ] {
+        let (code, message) = reject(&bytes).await;
+        assert_eq!(code, "08P01", "{bytes:?}");
+        assert_eq!(message, "invalid startup packet");
+    }
+}
+
+#[tokio::test]
+async fn startup_length_is_refused_before_the_payload_is_read() {
+    // Only the length word: a server that allocated first would wait for the
+    // rest of the packet instead of answering.
+    for len in [4_u32, 7, (MAX_STARTUP_PACKET_LEN + 1) as u32, u32::MAX] {
+        let (code, message) = reject(&len.to_be_bytes()).await;
+        assert_eq!(code, "08P01", "length {len}");
+        assert_eq!(message, "invalid startup packet length", "length {len}");
+    }
+}
+
+#[tokio::test]
+async fn an_ssl_probe_is_exactly_its_length_word_and_code() {
+    let mut payload = super::SSL_REQUEST_CODE.to_be_bytes().to_vec();
+    payload.push(0);
+    let (code, message) = reject(&frame(&payload)).await;
+    assert_eq!(code, "08P01");
+    assert_eq!(message, "invalid startup packet length");
+}
+
+#[tokio::test]
+async fn strict_startup_accepts_a_database_apart_from_the_user() {
+    for parameters in [
+        vec![("user", "alice"), ("database", "otherdb")],
+        vec![("user", "alice"), ("database", "")],
+        vec![("user", "alice")],
+    ] {
+        let mut stream = TcpStream::connect(serve_once().await)
+            .await
+            .expect("connect");
+        stream
+            .write_all(&startup_message(&parameters))
+            .await
+            .expect("write startup");
+        let (tag, payload) = read_frame(&mut stream).await;
+        assert_eq!(tag, b'R', "{parameters:?}");
+        assert_eq!(payload, 0_i32.to_be_bytes(), "{parameters:?}");
+    }
+}
+
+#[test]
+fn only_a_loopback_pair_is_trusted() {
+    let loopback: SocketAddr = "127.0.0.1:5432".parse().expect("addr");
+    let bound: SocketAddr = "0.0.0.0:5432".parse().expect("addr");
+    let remote: SocketAddr = "10.0.0.7:5432".parse().expect("addr");
+
+    assert_eq!(AuthMode::select(loopback, loopback), AuthMode::Trust);
+    assert_eq!(AuthMode::select(bound, loopback), AuthMode::Transitional);
+    assert_eq!(AuthMode::select(loopback, remote), AuthMode::Transitional);
+    assert_eq!(AuthMode::select(bound, remote), AuthMode::Transitional);
 }
