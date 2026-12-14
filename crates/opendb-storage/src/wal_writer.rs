@@ -801,6 +801,103 @@ mod tests {
         receiver
     }
 
+    /// ChatGPT linear review P2 (missing regression coverage): a request over
+    /// the v2 frame cap fails on its own, so the requests it coalesced with
+    /// still commit and the WAL is not fenced.
+    #[tokio::test]
+    async fn writer_isolates_an_oversized_request_from_its_round() {
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new(temp.path().join("commit.wal"));
+        let fits = insert_record(1, 100, "1", "Ada");
+        let oversized = insert_record(2, 101, "2", &"x".repeat(MAX_WAL_GROUP_JSON_LEN));
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let fits_reply = enqueue(&sender, fits.clone());
+        let oversized_reply = enqueue(&sender, oversized);
+        drop(sender);
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "0".parse().expect("maximum delay"),
+            async |_| {},
+        )
+        .await;
+
+        let durable = fits_reply
+            .await
+            .expect("writer reply")
+            .expect("the fitting request commits");
+        let error = oversized_reply
+            .await
+            .expect("writer reply")
+            .expect_err("a request over the frame cap fails");
+        assert!(
+            error.to_string().contains("exceeds"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            wal.failure().is_none(),
+            "an oversized request must not fence the WAL"
+        );
+        assert_eq!(wal.read_all().await.expect("read all"), vec![fits]);
+        assert_eq!(durable, wal.byte_len().await.expect("durable length"));
+    }
+
+    /// ChatGPT linear review P2 (missing regression coverage): one request of
+    /// several records is one frame, one fsync and one acknowledgement, and a
+    /// failed request leaves none of its records behind.
+    #[tokio::test]
+    async fn writer_commits_a_multi_record_request_atomically() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        let second = insert_record(2, 11, "2", "Grace");
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let reply = enqueue_batch(&sender, vec![first.clone(), second.clone()]);
+        drop(sender);
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "0".parse().expect("maximum delay"),
+            async |_| {},
+        )
+        .await;
+        let durable = reply
+            .await
+            .expect("writer reply")
+            .expect("both records commit");
+        assert_eq!(wal.sync_count(), 1, "one fsync for the whole request");
+        assert_eq!(wal.read_all().await.expect("read all"), vec![first, second]);
+        assert_eq!(durable, wal.byte_len().await.expect("durable length"));
+
+        wal.fail_next_sync();
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let failed = enqueue_batch(
+            &sender,
+            vec![
+                insert_record(3, 12, "3", "Alan"),
+                insert_record(4, 13, "4", "Edsger"),
+            ],
+        );
+        drop(sender);
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "0".parse().expect("maximum delay"),
+            async |_| {},
+        )
+        .await;
+        assert!(
+            failed.await.expect("writer reply").is_err(),
+            "the failed request reports the fence"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("WAL length").len(),
+            durable,
+            "a failed request leaves none of its records behind"
+        );
+    }
+
     #[tokio::test]
     async fn writer_empty_probe_returns_current_durable_len() {
         let temp = tempfile::tempdir().expect("temp");
