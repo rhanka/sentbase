@@ -159,9 +159,7 @@ impl Wal {
         coalesced_requests: usize,
     ) -> OpenDbResult<u64> {
         if records.is_empty() {
-            return self
-                .append_encoded(Vec::new(), 0, coalesced_requests)
-                .await;
+            return self.append_encoded(Vec::new(), 0, coalesced_requests).await;
         }
         let buffer = {
             let _encode_span = Span::start(&WAL_ENCODE);
@@ -190,9 +188,7 @@ impl Wal {
         coalesced_requests: usize,
     ) -> OpenDbResult<u64> {
         if records.is_empty() {
-            return self
-                .append_encoded(Vec::new(), 0, coalesced_requests)
-                .await;
+            return self.append_encoded(Vec::new(), 0, coalesced_requests).await;
         }
         let buffer = {
             let _encode_span = Span::start(&WAL_ENCODE);
