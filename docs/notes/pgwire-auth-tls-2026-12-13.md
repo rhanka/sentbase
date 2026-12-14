@@ -252,7 +252,7 @@ before selecting `require`. Missing verifiers stop shipping node startup.
 
 ## Implementation order and scope
 
-The [branch plan](../../BRANCH.md) owns ordered file changes and Make gates.
+The branch plan (`BRANCH.md` of PR #92, removed at merge) owned ordered file changes and Make gates.
 Each implementation lot targets about 150 changed lines including tests.
 Refresh dependency manifests, lockfile and applicable generated SBOM
 atomically, with no unrelated resolution or generated changes.
