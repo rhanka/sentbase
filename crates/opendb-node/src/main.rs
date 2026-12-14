@@ -20,9 +20,15 @@ const WAL_COMMIT_DELAY_ENV: &str = "OPENDB_WAL_COMMIT_DELAY_MICROS";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
 
     let config = NodeConfig::parse();
+    config.validate_admin_addr()?;
     let commit_delay = parse_wal_commit_delay(std::env::var(WAL_COMMIT_DELAY_ENV))?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
