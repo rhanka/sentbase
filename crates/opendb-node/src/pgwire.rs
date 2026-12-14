@@ -25,7 +25,7 @@ use opendb_sql::{
     parser::parse,
 };
 use opendb_storage::commit_stream::{ColumnType, Value};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -651,16 +651,25 @@ async fn handle_connection(
     }
 }
 
+/// Seconds the closing FATAL and the clean shutdown behind it may take.
+/// Best effort, like the attachment FATAL: the stream closes either way, so a
+/// peer that already vanished costs no wait beyond this budget.
+const END_CONNECTION_BUDGET: Duration = Duration::from_secs(1);
+
 /// Ends the connection on an error no later message can recover from: a frame
 /// length that cannot be trusted (the stream lost its boundaries) or a socket
 /// that died. PostgreSQL writes one FATAL `08P01` when framing is lost and then
-/// closes; a socket error just closes, since there is nobody left to tell.
+/// closes; a socket error just closes, since there is nobody left to tell. The
+/// write half is shut down after the flush, as the pre-auth refusals do: on the
+/// TLS face that sends `close_notify`, so the peer reads the FATAL and then a
+/// clean EOF instead of a truncated record. The flush and the shutdown share
+/// one bounded budget.
 async fn end_connection(
     stream: &mut dyn ConnectionStream,
     error: anyhow::Error,
 ) -> anyhow::Result<()> {
+    let mut buffer = Vec::new();
     if error.downcast_ref::<FramingError>().is_some() {
-        let mut buffer = Vec::new();
         push_error_response_full(
             &mut buffer,
             "FATAL",
@@ -670,8 +679,14 @@ async fn end_connection(
             None,
             None,
         )?;
-        let _ = write_and_flush(stream, &buffer).await;
     }
+    let _ = tokio::time::timeout(END_CONNECTION_BUDGET, async {
+        if !buffer.is_empty() {
+            let _ = write_and_flush(stream, &buffer).await;
+        }
+        let _ = stream.shutdown().await;
+    })
+    .await;
     Err(error)
 }
 
@@ -7542,6 +7557,91 @@ mod tests {
                 .expect("read")
                 .is_none(),
             "the connection must close after the FATAL"
+        );
+    }
+
+    /// Lot 19 item 1: a framing error after authentication over TLS earns the
+    /// one FATAL and then a clean EOF. The shutdown behind the flush sends
+    /// `close_notify`, so the raw read after the FATAL returns 0 instead of
+    /// the truncation error a bare drop would read as.
+    #[tokio::test]
+    async fn a_post_auth_framing_error_over_tls_ends_with_a_clean_eof() {
+        // Binding on 0.0.0.0 keeps `AuthMode::select` on SCRAM: a loopback
+        // pair would take the test-only Trust arm and never run the exchange.
+        let (_key_guard, offering) = startup::tests::required_offering();
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+        let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind");
+        let port = listener.local_addr().expect("listener addr").port();
+        tokio::spawn(async move {
+            let _ = serve_on_with_copy_limits(
+                listener,
+                shared,
+                CopyLimits::default(),
+                offering,
+                startup::tests::scram_verifiers(),
+            )
+            .await;
+        });
+
+        let mut raw = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let mut probe = 8_i32.to_be_bytes().to_vec();
+        probe.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+        raw.write_all(&probe).await.expect("write SSL request");
+        let mut answer = [0_u8; 1];
+        raw.read_exact(&mut answer).await.expect("read probe answer");
+        assert_eq!(answer, [b'S']);
+        let mut tls = startup::tests::tls_connector()
+            .connect(startup::tests::server_name(), raw)
+            .await
+            .expect("handshake");
+        tls.write_all(&startup::startup_message(&[("user", "alice")]))
+            .await
+            .expect("write startup");
+        startup::tests::scram_exchange(&mut tls, "alice", startup::tests::SCRAM_PASSWORD)
+            .await
+            .expect("the listed login over TLS");
+        loop {
+            let (tag, _payload) = read_tagged_frame(&mut tls)
+                .await
+                .expect("read session ready")
+                .expect("session ready present");
+            if tag == b'Z' {
+                break;
+            }
+        }
+
+        // A frame whose length field announces zero bytes, after ReadyForQuery.
+        tls.write_all(&[b'Q', 0, 0, 0, 0])
+            .await
+            .expect("write bad frame");
+        let (tag, payload) = read_tagged_frame(&mut tls)
+            .await
+            .expect("read FATAL")
+            .expect("FATAL present");
+        assert_eq!(tag, b'E');
+        assert_eq!(error_message_code(&payload), "08P01");
+        assert_eq!(
+            error_field(&payload, b'S').as_deref(),
+            Some("FATAL"),
+            "a lost frame boundary after auth must not be a recoverable error"
+        );
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            tls.read(&mut byte).await.expect("clean EOF after close_notify"),
+            0,
+            "the FATAL must be followed by a clean close, not a truncated record"
         );
     }
 

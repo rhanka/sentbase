@@ -303,7 +303,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
 - [ ] **Lot 19 — Review round 1 hardening**
   - [x] Record the lot. Paths stay within the declared Allowed Paths and the existing
     BR01-EX2/BR01-EX4 exceptions; no new path is introduced.
-  - [ ] Item 1 — `end_connection` flushes then shuts the TLS session down cleanly (bounded),
+  - [x] Item 1 — `end_connection` flushes then shuts the TLS session down cleanly (bounded),
     like the pre-auth refusals; test a post-auth framing error over TLS sees FATAL then clean EOF.
   - [ ] Item 2 — run the same dummy derivation on the known-user path as on the unknown path;
     structural test that both paths perform the same derivation.
