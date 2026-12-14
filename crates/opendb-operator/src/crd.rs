@@ -47,6 +47,24 @@ pub struct OpenDbClusterSpec {
     pub storage_size: String,
     pub pgwire_port: i32,
     pub health_port: i32,
+    /// Secret holding the pgwire verifier document the node pods mount. Absent
+    /// from every cluster created before this field existed, so it stays
+    /// optional and the documented default name applies instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgwire_verifier_secret: Option<String>,
+}
+
+/// The Secret name a cluster mounts when it declares none of its own.
+pub const DEFAULT_PGWIRE_VERIFIER_SECRET: &str = "opendb-pgwire-verifiers";
+
+impl OpenDbClusterSpec {
+    /// The Secret the node pods mount: the declared name, or the default one.
+    pub fn pgwire_verifier_secret_name(&self) -> &str {
+        match self.pgwire_verifier_secret.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ => DEFAULT_PGWIRE_VERIFIER_SECRET,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -538,6 +556,70 @@ mod tests {
             assert_eq!(schema["properties"]["spec"]["type"], "object");
             walk_schema(schema, "openAPIV3Schema");
         }
+    }
+
+    #[test]
+    fn crd_schema_publishes_an_optional_verifier_secret() {
+        let crd = serde_json::to_value(OpenDbCluster::crd()).expect("serialize CRD");
+        let spec = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        assert!(
+            spec["properties"]["pgwireVerifierSecret"].is_object(),
+            "the spec publishes the pgwire verifier Secret name"
+        );
+
+        let required = spec["required"].as_array().expect("required fields");
+        assert!(
+            !required.iter().any(|field| field == "pgwireVerifierSecret"),
+            "a cluster created before the field existed stays valid"
+        );
+    }
+
+    #[test]
+    fn pgwire_verifier_secret_falls_back_to_the_documented_default() {
+        use super::{DEFAULT_PGWIRE_VERIFIER_SECRET, OpenDbClusterSpec};
+
+        let legacy: OpenDbClusterSpec = serde_json::from_value(serde_json::json!({
+            "replicas": 3,
+            "image": "opendb-node:dev",
+            "storageClassName": "local-path",
+            "storageSize": "1Gi",
+            "pgwirePort": 5432,
+            "healthPort": 8080
+        }))
+        .expect("a spec without the verifier Secret stays readable");
+        assert_eq!(legacy.pgwire_verifier_secret, None);
+        assert_eq!(
+            legacy.pgwire_verifier_secret_name(),
+            DEFAULT_PGWIRE_VERIFIER_SECRET
+        );
+        assert_eq!(DEFAULT_PGWIRE_VERIFIER_SECRET, "opendb-pgwire-verifiers");
+
+        let blank: OpenDbClusterSpec = serde_json::from_value(serde_json::json!({
+            "replicas": 3,
+            "image": "opendb-node:dev",
+            "storageClassName": "local-path",
+            "storageSize": "1Gi",
+            "pgwirePort": 5432,
+            "healthPort": 8080,
+            "pgwireVerifierSecret": ""
+        }))
+        .expect("an empty name is read back");
+        assert_eq!(
+            blank.pgwire_verifier_secret_name(),
+            DEFAULT_PGWIRE_VERIFIER_SECRET
+        );
+
+        let declared: OpenDbClusterSpec = serde_json::from_value(serde_json::json!({
+            "replicas": 3,
+            "image": "opendb-node:dev",
+            "storageClassName": "local-path",
+            "storageSize": "1Gi",
+            "pgwirePort": 5432,
+            "healthPort": 8080,
+            "pgwireVerifierSecret": "cluster-verifiers"
+        }))
+        .expect("a declared name is read back");
+        assert_eq!(declared.pgwire_verifier_secret_name(), "cluster-verifiers");
     }
 
     fn walk_schema(value: &Value, path: &str) {

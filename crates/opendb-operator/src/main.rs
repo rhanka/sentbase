@@ -156,6 +156,7 @@ where
             ready_replicas = status.ready_replicas,
             leader_pod = status.leader_pod.as_deref().unwrap_or(""),
             recovered = %recovery_phase,
+            verifier_secret = cluster.spec.pgwire_verifier_secret_name(),
             "reconciled OpenDbCluster status"
         );
     }
