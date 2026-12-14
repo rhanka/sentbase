@@ -6,9 +6,11 @@
 //! without the bytes that caused it, their text or any error chain.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use super::{
     ConnectionStream, FramingError, PROTOCOL_VERSION_3, SSL_REQUEST_CODE, push_error_response_full,
@@ -19,6 +21,31 @@ use super::{
 const MAX_STARTUP_PACKET_LEN: usize = 10_000;
 /// Largest login name accepted, in UTF-8 bytes.
 const MAX_USER_LEN: usize = 63;
+
+/// Budget of the pre-auth phase: how long one connection has, from accept
+/// through the AuthenticationOk flush, before the phase gives up on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreAuthLimits {
+    /// Absolute time from accept to the AuthenticationOk flush.
+    pub(crate) budget: Duration,
+}
+
+impl Default for PreAuthLimits {
+    fn default() -> Self {
+        // One absolute 10-second deadline per connection. TLS and the SASL
+        // exchange reuse it as those phases land instead of adding their own.
+        Self {
+            budget: Duration::from_secs(10),
+        }
+    }
+}
+
+impl PreAuthLimits {
+    /// The deadline a connection accepted now has to be done by.
+    pub(crate) fn deadline(self) -> Instant {
+        Instant::now() + self.budget
+    }
+}
 
 /// Fixed reason a connection stopped before a session could attach. The set is
 /// closed on purpose: a pre-auth event names one of these and the peer, nothing
@@ -31,6 +58,8 @@ pub(crate) enum RejectReason {
     Framing,
     /// A well-framed request this server does not serve.
     Policy,
+    /// The pre-auth deadline expired before the phase ended.
+    Timeout,
 }
 
 impl RejectReason {
@@ -51,6 +80,7 @@ impl RejectReason {
             Self::Io => "io",
             Self::Framing => "framing",
             Self::Policy => "policy",
+            Self::Timeout => "timeout",
         }
     }
 }
@@ -204,11 +234,29 @@ async fn reject(stream: &mut dyn ConnectionStream, error: StartupError) -> Rejec
 
 /// Runs the pre-auth phase: the startup probes, the startup packet, then
 /// AuthenticationOk as the last write of the phase, flushed before the session
-/// attaches.
+/// attaches. The phase is over by `deadline`, whatever it is waiting on.
 ///
 /// A plain SSLRequest is answered `N` here and costs a second startup attempt;
 /// the TLS upgrade that replaces this refusal belongs to the transport lot.
 pub(crate) async fn negotiate(
+    stream: TcpStream,
+    auth: AuthMode,
+    deadline: Instant,
+) -> Result<Box<dyn ConnectionStream>, RejectReason> {
+    // One absolute deadline for the whole phase, taken at accept by the caller:
+    // it covers every read, every reply and the AuthenticationOk flush, so a
+    // peer cannot buy time by trickling probes or a partial packet.
+    match tokio::time::timeout_at(deadline, admit(stream, auth)).await {
+        Ok(admitted) => admitted,
+        // An expired deadline closes the socket without a reply: a peer too slow
+        // to finish its startup is not told why, and the listener event names
+        // the timeout instead of a client-visible error.
+        Err(_elapsed) => Err(RejectReason::Timeout),
+    }
+}
+
+/// The phase itself, bounded by the deadline `negotiate` applies.
+async fn admit(
     stream: TcpStream,
     auth: AuthMode,
 ) -> Result<Box<dyn ConnectionStream>, RejectReason> {

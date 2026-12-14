@@ -106,11 +106,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     Cover missing/duplicate user, malformed lengths/layout, and a database different from the user
     in `pgwire/startup/tests.rs`. Keep the existing shipping path until Lot 14.
   - [x] Lot gate — `make test-node`, including all existing Rust wire tests and the strict cases.
-- [ ] **Lot 3c — Absolute pre-auth deadline**
-  - [ ] Start the deadline at accept in `pgwire.rs`, apply it through the AuthenticationOk flush and
+- [x] **Lot 3c — Absolute pre-auth deadline**
+  - [x] Start the deadline at accept in `pgwire.rs`, apply it through the AuthenticationOk flush and
     test incomplete startup and timeout closure in `pgwire/startup/tests.rs`. Reuse the deadline
     for TLS and SASL as those phases land.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 3d — Pre-auth concurrency cap**
   - [ ] In `pgwire.rs`, acquire a per-listener permit before spawning and immediately close excess
     sockets. Test saturation, prompt rejection, permit recovery after failure/timeout and the

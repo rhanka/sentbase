@@ -6,9 +6,11 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 
 use super::{
     AuthMode, MAX_STARTUP_PACKET_LEN, RejectReason, log_rejection, negotiate, startup_message,
@@ -82,17 +84,39 @@ fn preauth_failures_map_to_their_fixed_reason() {
     assert_eq!(RejectReason::of(&policy), RejectReason::Policy);
 }
 
-/// Runs one pre-auth phase on a loopback socket pair and returns the address a
-/// client connects to. The phase dropping the stream is the close a rejected
-/// client sees.
-async fn serve_once() -> SocketAddr {
+/// Budget the strictness tests give the phase: long enough that none of them
+/// waits on it.
+const BUDGET: Duration = Duration::from_secs(5);
+
+/// Runs one pre-auth phase on a loopback socket pair with an explicit budget and
+/// reports the address a client connects to plus why the phase ended. The phase
+/// dropping the stream is the close a rejected client sees.
+async fn serve_within(
+    budget: Duration,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<Option<RejectReason>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let bind = listener.local_addr().expect("listener addr");
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.expect("accept");
-        let _ = negotiate(stream, AuthMode::select(bind, peer)).await;
+        let reason = negotiate(
+            stream,
+            AuthMode::select(bind, peer),
+            Instant::now() + budget,
+        )
+        .await
+        .err();
+        let _ = ended_tx.send(reason);
     });
-    bind
+    (bind, ended_rx)
+}
+
+/// Runs one pre-auth phase with the budget the strictness tests use.
+async fn serve_once() -> SocketAddr {
+    serve_within(BUDGET).await.0
 }
 
 /// Wraps one raw payload, version included, in its length word.
@@ -254,6 +278,73 @@ async fn strict_startup_accepts_a_database_apart_from_the_user() {
         assert_eq!(tag, b'R', "{parameters:?}");
         assert_eq!(payload, 0_i32.to_be_bytes(), "{parameters:?}");
     }
+}
+
+#[test]
+fn the_shipping_budget_is_one_absolute_ten_seconds() {
+    assert_eq!(
+        super::PreAuthLimits::default().budget,
+        Duration::from_secs(10)
+    );
+}
+
+#[tokio::test]
+async fn the_deadline_closes_an_incomplete_startup() {
+    for partial in [None, Some(8_u32.to_be_bytes())] {
+        let (addr, ended) = serve_within(Duration::from_millis(50)).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        if let Some(bytes) = partial {
+            // The length word and nothing after it: the phase waits mid-packet.
+            stream
+                .write_all(&bytes)
+                .await
+                .expect("write half a startup");
+        }
+        let mut closing = [0_u8; 1];
+        let read = stream
+            .read(&mut closing)
+            .await
+            .expect("read at the deadline");
+        assert_eq!(read, 0, "the phase answered a peer that never finished");
+        assert_eq!(
+            ended.await.expect("phase ended"),
+            Some(RejectReason::Timeout),
+            "partial: {partial:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ssl_probe_does_not_restart_the_deadline() {
+    // The deadline is absolute, not one per read: a peer that buys time with a
+    // probe and then stalls is closed on the same clock.
+    let (addr, ended) = serve_within(Duration::from_millis(50)).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let started = Instant::now();
+    stream
+        .write_all(&frame(&super::SSL_REQUEST_CODE.to_be_bytes()))
+        .await
+        .expect("write probe");
+    let mut refusal = [0_u8; 1];
+    stream
+        .read_exact(&mut refusal)
+        .await
+        .expect("read the probe refusal");
+    assert_eq!(&refusal, b"N");
+    let mut closing = [0_u8; 1];
+    let read = stream
+        .read(&mut closing)
+        .await
+        .expect("read at the deadline");
+    assert_eq!(read, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the deadline was restarted after the probe"
+    );
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Timeout)
+    );
 }
 
 #[test]
