@@ -144,6 +144,6 @@ across engines.
   - [x] P2 `make cargo-audit` (exit 0, 9 allowed warnings) and `make sbom` (no drift) on the exact-pin image.
   - [x] Note extended to the pins, the bump runbook and the anonymity proof (162 lines, above the ≤100 of
     Lot 4: the review asked for the runbook and the proof in the note).
-  - [ ] Gates: `make toolchain`, `lint`, `test`, `test-admission`, `check-admission-offline`,
+  - [x] Gates: `make toolchain`, `lint`, `test`, `test-admission`, `check-admission-offline`,
     `check-image-inputs`, `test-image-inputs`, `check-base-pull`, `cargo-audit`, `sbom`, `scope-check`,
     `check-no-python`; `make clean-target`; report `.h2a/FIX-R1-REPORT.md`; no push.

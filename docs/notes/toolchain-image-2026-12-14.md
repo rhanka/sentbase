@@ -7,27 +7,74 @@ Owner request: `sentbase-toolchain` weighed 2.48 GB and was built twice, once pe
 
 - `tools/Dockerfile.pins`: new stage `nodedev` —
   `ghcr.io/rhanka/base/node-dev@sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51`
-  (apko + Wolfi, cosign-signed, SBOM + provenance, Node 26.13.1 built in, no Python). 87 MB in the local store.
-  The `rust`, `node`, `musl` and `actionlint` stages stay: `rust`/`node` are still required by
-  `tools/check-image-inputs.mjs` and by admission rule 8, `musl`/`actionlint` are used unchanged.
-- `Makefile` (`toolchain`): the image is now `FROM` the `nodedev` pin plus Wolfi `rust-1.100=1.100.1-r1`
-  (rustc, cargo, `cargo-clippy`, `cargo-fmt` in one package) and `gcc binutils glibc-dev` for linking only.
-  The two-stage node copy, `rustup component add` and the `rust:bookworm` base are gone; the apk cache and
-  `/var/cache/apk/*` are removed in the same layer. Image tag is derived from the `nodedev` digest.
-- `TOOLCHAIN_RUN`/`ADMISSION_RUN` lost the `RUSTUP_TOOLCHAIN` shim (no rustup in the image, and a non-rustup
-  cargo ignores `rust-toolchain.toml`, so nothing fetches a toolchain at run time). `cargo-audit` too.
-  `poc-musl` keeps its shim: it still runs in `rust:alpine`.
-- No `TOOLCHAIN_CONTEXT` variable and no `--context` flag: `docker` follows the ambient context, which is
-  `kiri` (unix:///run/kiri/docker.sock, API 27.5.1, overlayfs) on this host.
+  (apko + Wolfi, cosign-signed, SBOM + provenance, Node 26.13.1 built in, no Python interpreter or
+  package). 87 MB in the local store. The `rust`, `node`, `musl` and `actionlint` stages stay: `musl` and
+  `actionlint` are used unchanged, and `rust`/`node` are kept as register and rule 8 inputs.
+- `Makefile` (`toolchain`): the image is now `FROM` the `nodedev` pin plus five exact Wolfi packages
+  (`TOOLCHAIN_APK`). The two-stage node copy, `rustup component add` and the `rust:bookworm` base are gone;
+  the apk cache is removed in the same layer.
+- The tag hashes the **whole recipe**: the `nodedev` digest, every package and version of `TOOLCHAIN_APK`,
+  the recipe lines, and the content of `rust-toolchain.toml`. `TOOLCHAIN_RECIPE` is both the hashed text
+  and the Dockerfile piped to `docker build`, so one edit cannot update one and not the other. Current tag
+  `sentbase-toolchain:v1-ba8405518b4410fb` (was `v1-3abf70205804206a`, hashed from the base digest alone).
+  With the old tag a `rust-1.100` bump, a `glibc-dev` bump or a `rust-toolchain.toml` edit reused the
+  stale local image while a fresh checkout or CI built another compiler under the same tag.
+- `TOOLCHAIN_RUN`/`ADMISSION_RUN` and `cargo-audit` lost the `RUSTUP_TOOLCHAIN` shim (no rustup in the
+  image). `poc-musl` keeps its shim: it still runs in `rust:alpine`.
+- No `TOOLCHAIN_CONTEXT` variable and no `--context` flag: `docker` follows the ambient context, `kiri`
+  (unix:///run/kiri/docker.sock, API 27.5.1, overlayfs) on this host.
+
+## Pinned inputs, the rolling Wolfi repository, and how to bump
+
+| Input | Pinned value | Where |
+|---|---|---|
+| Base image | `ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` | `tools/Dockerfile.pins`, stage `nodedev` |
+| Rust, clippy, rustfmt | `rust-1.100=1.100.1-r1` | `Makefile`, `TOOLCHAIN_APK` |
+| C compiler | `gcc=16.2.0-r5` | `Makefile`, `TOOLCHAIN_APK` |
+| Linker | `binutils=2.47-r4` | `Makefile`, `TOOLCHAIN_APK` |
+| libc headers | `glibc-dev=2.44-r25` | `Makefile`, `TOOLCHAIN_APK` |
+
+Every `apk add` package carries an exact version, so no build of this commit resolves a version live:
+without the pins the image would link with whatever gcc and glibc Wolfi served that day. Wolfi is a
+rolling repository and prunes old builds — once `1.100.1-r1` is dropped, `apk add` fails instead of
+silently installing something else. That failure is the bump signal, and the procedure is:
+
+1. Find the new versions: on any Wolfi image, `apk list -v` (or `apk policy <pkg>`) after
+   `apk update`, e.g. `docker run --rm --user 0 ghcr.io/rhanka/base/node-dev:latest sh -c 'apk update && apk list -v rust-1.\*'`.
+2. Edit `TOOLCHAIN_APK` in the `Makefile` (packages and versions), or the `nodedev`/`rust`/`node` digests
+   in `tools/Dockerfile.pins` for a base bump.
+3. The tag changes by construction: `make -n toolchain | head -3` shows the new
+   `sentbase-toolchain:v1-…`, and `make toolchain` builds it instead of reusing the old one.
+4. Verify: `make check-image-inputs` (digests, exact versions, `rust-toolchain.toml` agreement; and
+   `make test-image-inputs` for the gate itself), `make check-base-pull`, then the version probe
+   `docker run --rm <tag> sh -c 'rustc -V; gcc --version | head -1; node -v'`, then `make lint`, `make test`.
+5. No mirror, no snapshot and no credential is involved: the pins are the whole lock.
+
+## CI can pull the base anonymously
+
+CI builds this image in every `make` job with `permissions: contents: read`,
+`persist-credentials: false` and no registry login step, so the base must be readable with no credential.
+`make check-base-pull` proves it with two unauthenticated calls: a pull token for
+`repository:rhanka/base/node-dev:pull`, then a manifest HEAD carrying that token (fed to `curl` through
+stdin, never printed and never an argument). Result on `c5040cd5…5b51`: `HTTP 200` — anonymous pull
+confirmed; the same target returns `403` on a private repository name and `404` on a wrong digest, so the
+result is not a blanket pass. Independently, `docker --config <empty dir> manifest inspect
+ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` resolved the OCI index with an empty credential store.
 
 ## Rust path: Wolfi packages, not rustup
 
 Wolfi ships `rust-1.100` 1.100.1 and provides `cmd:cargo-clippy`/`cmd:cargo-fmt`, i.e. clippy and rustfmt are
-in the package. `rust-toolchain.toml` asks for the `stable` channel with clippy and rustfmt; 1.100.1 is the
-current stable series (the previous image pinned rustup 1.100.0) and satisfies `edition = "2024"` (needs ≥1.85).
-The workspace builds, lints and tests on it without a single change, so no checksum-verified `rustup-init`
-was needed. Versions in the image: rustc/cargo 1.100.1, clippy 0.1.100, rustfmt 1.11.0-stable, node 26.13.1,
-npm 11.21.2, gcc 16.2.0 (Wolfi), binutils 2.47, glibc 2.44-dev, libLLVM 22.1.8.
+in the package. 1.100.1 is the current stable series (the previous image pinned rustup 1.100.0) and satisfies
+`edition = "2024"` (needs ≥1.85). The workspace builds, lints and tests on it without a single change, so no
+checksum-verified `rustup-init` was needed. Versions in the image: rustc/cargo 1.100.1, clippy 0.1.100,
+rustfmt 1.11.0-stable, node 26.13.1, npm 11.21.2, gcc 16.2.0-r5, binutils 2.47-r4, glibc 2.44-dev,
+libLLVM 22.1.8.
+
+`rust-toolchain.toml` is inert in this image: a non-rustup cargo never reads it, and the Wolfi package is
+the single source of the compiler. `tools/check-image-inputs.mjs` now fails when the two drift apart — a
+channel the installed series does not match, a component the package does not provide, or a dropped
+`clippy`/`rustfmt` — so the file stays true instead of becoming a comment. Whether the pinned series is
+still the current `stable` needs the Wolfi index and is checked at bump time (step 1 above).
 
 ## Sizes
 
@@ -37,30 +84,37 @@ npm 11.21.2, gcc 16.2.0 (Wolfi), binutils 2.47, glibc 2.44-dev, libLLVM 22.1.8.
 | `docker image inspect .Size`, `kiri` | 637,373,305 B | 434,038,064 B |
 | `docker images` SIZE, `default` engine | 2.48 GB (legacy accounting) | not rebuilt there |
 
-The image itself is 203.3 MB smaller (−31.9 %); the second copy on the `default` engine no longer appears,
-because nothing is built there any more. The old image is still in the `default` engine store until someone
-prunes it: `docker --context default rmi sentbase-toolchain:v1-236ca2b21a959ca8` (not run here).
+The image is 203.3 MB smaller (−31.9 %) and the second copy on the `default` engine no longer appears. The exact
+pins cost no size: the rebuild at `v1-ba8405518b4410fb` is also 434 MB. The old image stays in the `default`
+store until someone prunes it: `docker --context default rmi sentbase-toolchain:v1-236ca2b21a959ca8` (not run here).
 
-## Timings (ambient `kiri`, CLI serialised, `nice -n 19`, load average 8–23)
+## Timings (ambient `kiri`, CLI serialised, `nice -n 19`)
 
 | Command | before | after |
 |---|---|---|
-| `make toolchain` | 25.7 s with every layer in the build cache | 97.2 s from scratch (apk add 50.7 s, layer export 45.1 s); 0.02 s once the tag exists |
+| `make toolchain` | 25.7 s with every layer in the build cache | 97.2 s from scratch (apk add 50.7 s, layer export 45.1 s); 65.4 s to rebuild the exact-pin recipe with the base layers already in the store; 0.02 s once the tag exists |
 | `make lint` | 5.7 s warm | 43.4 s on the first run after the switch (workspace recheck), 7.8 s warm |
 | `make test-node` | 50.2 s warm | 3.3 s warm (187 tests) |
 | `make test` | not measured | 250.7 s, green |
 
-The `before` build time is a cache-hit rebuild, not a cold one; the old definition was never rebuilt from
-scratch in this session. `make test-node` timings are contaminated by host load: one intermediate run was
-killed externally after 1 381 s during a load spike and the next run went through unchanged.
+The `before` build time is a cache-hit rebuild, not a cold one; `make test-node` timings are contaminated by host
+load (one run was killed externally after 1 381 s and the next went through unchanged).
 
 ## Verification on the ambient context
 
 - Bind mount of the worktree at `/workspace`, `--user $(id -u):$(id -g)`: files created in the container are
   owned by the host user (`1000:1000`), `CARGO_HOME` on the mount is writable, `cargo metadata` works on it.
-- `python3` and `python` are absent; `apk list` matches no Python package.
+- No Python interpreter or package: `python3` and `python` are absent and `apk list` matches no Python
+  package. The scan does report 11 `.py` files, all under
+  `/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/` — node-gyp's gyp scripts shipped inside npm, with no
+  interpreter to run them.
 - Gates run on the new image: `make lint`, `make test`, `make check-no-python`, `make scope-check`,
-  `make check-image-inputs`.
+  `make check-image-inputs`, `make test-image-inputs`, `make check-base-pull` (`HTTP 200`, above).
+- `make cargo-audit`: exit 0 on the exact-pin image, 1 641 advisories loaded, 297 crates scanned, no
+  vulnerability, 9 allowed warnings: 2 unmaintained (`chrono`, `unsafe-libyaml`), 3 unsound
+  (`event-listener`, `rustix`, `tokio`) and 4 yanked (`pin-project-lite`, `serde`, `serde_core`,
+  `serde_derive`). `make sbom`: regenerated `admission/sbom/*.cdx.json` and left `git status` clean, so
+  no SBOM drift against the committed files.
 
 ## Admission
 
@@ -73,21 +127,27 @@ executable, closure verified) and `admission/verdicts.json` + `REPORT.md` at 419
   `ld-linux-2.44`, `libcrypt1-2.44`, `libxcrypt`, `libsepol`, `libidn2`, `libunistring`, `libgcc`, `libstdc++`,
   `libatomic`, `keyutils-libs`, `libcom_err`, `ca-certificates-bundle`, `zlib`.
 - 5 `licence-not-allowed`: `libldap-2.7` and `lmdb` (`OLDAP-2.8`), `libselinux` (`libselinux-1.0`), `sqlite-libs` (`blessing`), `tzdata` (`CC-PDDC`).
-- 1 `python-present`: 11 `.py` files, all under `/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/` — node-gyp's
-  gyp scripts shipped inside npm. The evidence records no interpreter, no Python library, no Python apk package.
+- 1 `python-present`: 11 `.py` files, all under `/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/`. The
+  evidence records no interpreter, no Python library, no Python apk package.
 
 A blocked `toolchain` row never fails a gate: the scope is outside `policy.gatedScopes` (`release`,
 `operator-only`), and every toolchain image on `main` is blocked too — `node:26-bookworm` with 907 reasons,
-`rust:bookworm` with 893. `tests/admission/register.test.ts` asserts the new counts of `tools/Dockerfile.pins`
-entries (38 distinct digests, 5 pins); no assertion was loosened, and no decision or waiver was added.
+`rust:bookworm` with 893.
+
+Rule 8 now follows the Node the toolchain actually runs: register.ts marks the `nodedev` stage as well as the
+`node` stage, and the base — which has no Node tag and no `NODE_VERSION` in its environment — takes its major
+from its own scan (`nodejs-26-official` 26.13.1-r0, falling back to the `dev.rhanka.base.track` label), refusing
+a base whose Node cannot be read. A future `node-dev` bump to Node 27 is blocked on the stale pin instead of
+passing on `node:26-bookworm`. `tools/check-image-inputs.mjs` requires the same stage to be digest-pinned, so a
+mutable `nodedev` tag fails `make check-image-inputs` and its new test.
 
 Pin usage after the switch: `nodedev`, `musl` and `actionlint` are read by the `Makefile`; `rust` and `node` are read
-by `tools/check-image-inputs.mjs` only (all four stages must stay digest-pinned), and `node` also feeds admission rule 8.
+by `tools/check-image-inputs.mjs` only (every stage must stay digest-pinned), and `node` also feeds admission rule 8.
 They stay in place, unused as build inputs.
 
 ## Rollback
 
-`git revert` the two code commits: the pins and the inline `toolchain` recipe come back byte for byte, and the
+`git revert` the code commits: the pins and the inline `toolchain` recipe come back byte for byte, and the
 old image still exists on `kiri` as `sentbase-toolchain:v1-236ca2b21a959ca8` (also tagged `bench-before`, the
 baseline copy). No other target changed behaviour.
 
