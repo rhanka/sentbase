@@ -4,13 +4,20 @@
 //! AuthenticationOk flush; the session attaches after it. A failure here is
 //! reduced to a fixed reason on the way out, so the listener logs an outcome
 //! without the bytes that caused it, their text or any error chain.
+//!
+//! A TLS connection is negotiated inside this phase: the peer probes on the raw
+//! socket, `S` hands that socket to rustls, and the startup packet and every
+//! reply after it travel encrypted on the same deadline.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls;
 
 use super::{
     ConnectionStream, FramingError, PROTOCOL_VERSION_3, SSL_REQUEST_CODE, push_error_response_full,
@@ -21,6 +28,9 @@ use super::{
 const MAX_STARTUP_PACKET_LEN: usize = 10_000;
 /// Largest login name accepted, in UTF-8 bytes.
 const MAX_USER_LEN: usize = 63;
+/// Longest identity echoed in a client message, in characters: a startup packet
+/// may name a database of its own length, and the reply must not repeat it.
+const MAX_DISPLAY_IDENTITY_CHARS: usize = 63;
 
 /// Limits of the pre-auth phase: how long one connection has, from accept
 /// through the AuthenticationOk flush, and how many may be in it at once.
@@ -51,6 +61,59 @@ impl PreAuthLimits {
     }
 }
 
+/// Whether a listener admits a plaintext startup packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TlsMode {
+    /// Either transport: a peer without TLS is admitted.
+    Allow,
+    /// TLS only: a plaintext startup packet is refused before authentication.
+    Require,
+}
+
+/// What a listener offers a peer that probes for TLS before its startup packet.
+///
+/// The pair travels as one value: a probe is answered `S` only when both the
+/// certificate and its key loaded, so no listener can advertise an encryption it
+/// cannot finish.
+#[derive(Clone)]
+pub(crate) struct TlsOffering {
+    /// The pair rustls presents, when a certificate and a key are configured.
+    config: Option<Arc<rustls::ServerConfig>>,
+    /// Whether a plaintext startup packet is refused.
+    mode: TlsMode,
+}
+
+impl TlsOffering {
+    /// A listener without a certificate: every probe is answered `N` and a
+    /// plaintext startup packet is admitted.
+    pub(crate) fn plaintext() -> Self {
+        Self {
+            config: None,
+            mode: TlsMode::Allow,
+        }
+    }
+
+    /// Whether a probe may be upgraded at all.
+    fn upgrades(&self) -> bool {
+        self.config.is_some()
+    }
+
+    /// Swaps the socket for a TLS stream once `S` has been flushed.
+    ///
+    /// The handshake belongs to the pre-auth phase, so the accept deadline bounds
+    /// it and a failure closes the socket without a reply or a plaintext retry.
+    async fn upgrade(&self, socket: TcpStream) -> Result<Box<dyn ConnectionStream>, RejectReason> {
+        let Some(config) = self.config.as_ref() else {
+            return Err(RejectReason::Tls);
+        };
+        let stream = TlsAcceptor::from(Arc::clone(config))
+            .accept(socket)
+            .await
+            .map_err(|_error| RejectReason::Tls)?;
+        Ok(Box::new(stream))
+    }
+}
+
 /// Fixed reason a connection stopped before a session could attach. The set is
 /// closed on purpose: a pre-auth event names one of these and the peer, nothing
 /// else.
@@ -58,6 +121,8 @@ impl PreAuthLimits {
 pub(crate) enum RejectReason {
     /// The socket, the flush or the startup reply failed.
     Io,
+    /// The TLS handshake did not complete.
+    Tls,
     /// Startup bytes that break the frame layout.
     Framing,
     /// A well-framed request this server does not serve.
@@ -82,6 +147,7 @@ impl RejectReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Io => "io",
+            Self::Tls => "tls",
             Self::Framing => "framing",
             Self::Policy => "policy",
             Self::Timeout => "timeout",
@@ -163,6 +229,13 @@ impl StartupError {
     }
 }
 
+/// What one accepted startup packet names: the login name this server looks up,
+/// and the database a refusal displays.
+struct StartupIdentity {
+    user: String,
+    database: String,
+}
+
 /// Splits one NUL-terminated field off the front of `bytes`.
 fn split_nul(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = bytes.iter().position(|byte| *byte == 0)?;
@@ -185,9 +258,14 @@ fn startup_payload_len(len: u32) -> Result<usize, StartupError> {
 /// nonempty login name of at most 63 bytes. The database may be absent, empty
 /// or different from the login name, and extra parameters are accepted: nothing
 /// before the SQL session reads them.
-fn validate_startup(payload: &[u8]) -> Result<(), StartupError> {
+///
+/// The identity is only returned for a refusal: the login name is looked up in
+/// the verifier file and the database names what the peer asked for when TLS is
+/// required, defaulting to the login name when the packet omits it.
+fn validate_startup(payload: &[u8]) -> Result<StartupIdentity, StartupError> {
     let mut rest = payload.get(4..).ok_or(StartupError::Length)?;
     let mut user: Option<&str> = None;
+    let mut database: Option<&str> = None;
     loop {
         let (key, after_key) = split_nul(rest).ok_or(StartupError::Layout)?;
         if key.is_empty() {
@@ -208,49 +286,84 @@ fn validate_startup(payload: &[u8]) -> Result<(), StartupError> {
             }
             user = Some(value);
         }
+        if key == "database" && database.is_none() {
+            database = Some(value);
+        }
         rest = after_value;
     }
     match user {
-        Some(user) if !user.is_empty() && user.len() <= MAX_USER_LEN => Ok(()),
+        Some(user) if !user.is_empty() && user.len() <= MAX_USER_LEN => Ok(StartupIdentity {
+            user: user.to_owned(),
+            database: database.unwrap_or(user).to_owned(),
+        }),
         _ => Err(StartupError::User),
     }
 }
 
-/// Writes the one FATAL a rejected startup earns and returns the reason the
-/// listener logs. Best effort: a peer that already vanished still leaves one.
-async fn reject(stream: &mut dyn ConnectionStream, error: StartupError) -> RejectReason {
+/// Writes one FATAL on the applicable PostgreSQL transport. Best effort: a peer
+/// that already vanished still leaves one.
+async fn fatal(stream: &mut dyn ConnectionStream, sqlstate: &str, message: &str) {
     let mut buffer = Vec::new();
-    if push_error_response_full(
-        &mut buffer,
-        "FATAL",
-        error.sqlstate(),
-        error.message(),
-        None,
-        None,
-        None,
-    )
-    .is_ok()
-    {
+    if push_error_response_full(&mut buffer, "FATAL", sqlstate, message, None, None, None).is_ok() {
         let _ = write_and_flush(stream, &buffer).await;
     }
+}
+
+/// Writes the one FATAL a rejected startup earns and returns the reason the
+/// listener logs.
+async fn reject(stream: &mut dyn ConnectionStream, error: StartupError) -> RejectReason {
+    fatal(stream, error.sqlstate(), error.message()).await;
     error.reason()
+}
+
+/// Renders one identity from a startup packet for a client message: the quote and
+/// the backslash are escaped, control characters become `?`, and the value is cut
+/// short so a packet cannot shape a long reply.
+fn display_identity(value: &str) -> String {
+    let mut shown = String::new();
+    for character in value.chars().take(MAX_DISPLAY_IDENTITY_CHARS) {
+        match character {
+            '"' | '\\' => {
+                shown.push('\\');
+                shown.push(character);
+            }
+            character if character.is_control() => shown.push('?'),
+            character => shown.push(character),
+        }
+    }
+    shown
+}
+
+/// Writes the one FATAL a plaintext peer earns while TLS is required. It comes
+/// before authentication, so a peer that refuses to encrypt never sees a
+/// password challenge, and it names what it tried to open.
+async fn refuse_plaintext(
+    stream: &mut dyn ConnectionStream,
+    identity: &StartupIdentity,
+) -> RejectReason {
+    let message = format!(
+        "pgwire access rejected for user \"{}\", database \"{}\", no encryption",
+        display_identity(&identity.user),
+        display_identity(&identity.database)
+    );
+    fatal(stream, "28000", &message).await;
+    RejectReason::Policy
 }
 
 /// Runs the pre-auth phase: the startup probes, the startup packet, then
 /// AuthenticationOk as the last write of the phase, flushed before the session
-/// attaches. The phase is over by `deadline`, whatever it is waiting on.
-///
-/// A plain SSLRequest is answered `N` here and costs a second startup attempt;
-/// the TLS upgrade that replaces this refusal belongs to the transport lot.
+/// attaches. The phase is over by `deadline`, whatever it is waiting on,
+/// including the TLS handshake a probe asks for.
 pub(crate) async fn negotiate(
     stream: TcpStream,
     auth: AuthMode,
     deadline: Instant,
+    tls: TlsOffering,
 ) -> Result<Box<dyn ConnectionStream>, RejectReason> {
     // One absolute deadline for the whole phase, taken at accept by the caller:
     // it covers every read, every reply and the AuthenticationOk flush, so a
     // peer cannot buy time by trickling probes or a partial packet.
-    match tokio::time::timeout_at(deadline, admit(stream, auth)).await {
+    match tokio::time::timeout_at(deadline, admit(stream, auth, tls)).await {
         Ok(admitted) => admitted,
         // An expired deadline closes the socket without a reply: a peer too slow
         // to finish its startup is not told why, and the listener event names
@@ -259,54 +372,144 @@ pub(crate) async fn negotiate(
     }
 }
 
-/// The phase itself, bounded by the deadline `negotiate` applies.
-async fn admit(
-    stream: TcpStream,
-    auth: AuthMode,
-) -> Result<Box<dyn ConnectionStream>, RejectReason> {
-    stream
-        .set_nodelay(true)
-        .map_err(|_error| RejectReason::Io)?;
-    // Adapted once, here: the TLS upgrade later replaces the stream this phase
-    // returns, so nothing below it holds a concrete socket.
-    let mut stream: Box<dyn ConnectionStream> = Box::new(stream);
-    loop {
-        let len = read_len(&mut stream)
-            .await
-            .map_err(|error| RejectReason::of(&error))?;
-        let payload_len = match startup_payload_len(len) {
-            Ok(payload_len) => payload_len,
-            Err(error) => return Err(reject(&mut stream, error).await),
-        };
-        let mut payload = vec![0_u8; payload_len];
-        stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|_error| RejectReason::Io)?;
-        let code = read_i32(&payload).map_err(|error| RejectReason::of(&error))?;
-        if code == SSL_REQUEST_CODE {
-            // A probe is exactly its length word and its code, nothing else.
-            if len != 8 {
-                return Err(reject(&mut stream, StartupError::Length).await);
-            }
-            write_and_flush(&mut stream, b"N")
-                .await
-                .map_err(|_error| RejectReason::Io)?;
-            continue;
-        }
-        if code != PROTOCOL_VERSION_3 {
-            return Err(reject(&mut stream, StartupError::Layout).await);
-        }
-        if let Err(error) = validate_startup(&payload) {
-            return Err(reject(&mut stream, error).await);
-        }
-        break;
-    }
+/// One frame of the startup phase: the length word as the peer sent it and the
+/// payload behind it, read only once that word was accepted.
+struct Frame {
+    len: u32,
+    payload: Vec<u8>,
+}
 
-    auth.authenticate(&mut stream)
+impl Frame {
+    /// The request this frame carries when its code is one a peer may send in
+    /// place of its startup packet.
+    fn request(&self) -> Option<Probe> {
+        match read_i32(&self.payload).ok()? {
+            SSL_REQUEST_CODE => Some(Probe::Ssl),
+            _ => None,
+        }
+    }
+}
+
+/// A request a peer sends in place of its startup packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// SSLRequest: `S` and TLS, or `N` and a plaintext startup packet.
+    Ssl,
+}
+
+impl Probe {
+    /// The exact length word the request must carry, its own four bytes
+    /// included: a probe is its code and nothing else, so any other length is a
+    /// framing error rather than a request.
+    fn len(self) -> u32 {
+        match self {
+            Self::Ssl => 8,
+        }
+    }
+}
+
+/// Reads one frame of the startup phase from the face currently in use, and
+/// refuses a length word this phase does not accept before any payload buffer
+/// exists.
+async fn read_startup_frame(stream: &mut dyn ConnectionStream) -> Result<Frame, RejectReason> {
+    let len = read_len(stream)
+        .await
+        .map_err(|error| RejectReason::of(&error))?;
+    let payload_len = match startup_payload_len(len) {
+        Ok(payload_len) => payload_len,
+        Err(error) => return Err(reject(stream, error).await),
+    };
+    let mut payload = vec![0_u8; payload_len];
+    stream
+        .read_exact(&mut payload)
         .await
         .map_err(|_error| RejectReason::Io)?;
-    Ok(stream)
+    Ok(Frame { len, payload })
+}
+
+/// Where the probe phase left the connection.
+struct Probed {
+    /// The stream every later phase reads and writes.
+    stream: Box<dyn ConnectionStream>,
+    /// The startup frame, already read on that stream.
+    frame: Frame,
+    /// Whether the peer finished a TLS handshake, so a plaintext policy does not
+    /// apply to it.
+    encrypted: bool,
+}
+
+/// Answers the SSL probe a peer may send before its startup packet, and reads
+/// that packet on the face the probe left.
+///
+/// The probe phase reads the raw socket on purpose: `S` hands that socket to
+/// rustls, and a stream already adapted to the connection trait could not give
+/// the ownership back. `N` keeps the same socket for a plaintext startup packet.
+async fn probe(socket: TcpStream, tls: &TlsOffering) -> Result<Probed, RejectReason> {
+    let mut socket = socket;
+    loop {
+        let frame = read_startup_frame(&mut socket).await?;
+        let Some(request) = frame.request() else {
+            return Ok(Probed {
+                stream: Box::new(socket),
+                frame,
+                encrypted: false,
+            });
+        };
+        if frame.len != request.len() {
+            return Err(reject(&mut socket, StartupError::Length).await);
+        }
+        match request {
+            // `S` is flushed before the socket changes hands: rustls owns every
+            // byte from here and never reads ahead of the handshake.
+            Probe::Ssl if tls.upgrades() => {
+                write_and_flush(&mut socket, b"S")
+                    .await
+                    .map_err(|_error| RejectReason::Io)?;
+                let mut stream = tls.upgrade(socket).await?;
+                let frame = read_startup_frame(stream.as_mut()).await?;
+                return Ok(Probed {
+                    stream,
+                    frame,
+                    encrypted: true,
+                });
+            }
+            // Without a pair, TLS is unavailable and the peer is told so; it may
+            // then send a plaintext startup packet on the same socket.
+            Probe::Ssl => write_and_flush(&mut socket, b"N")
+                .await
+                .map_err(|_error| RejectReason::Io)?,
+        }
+    }
+}
+
+/// The phase itself, bounded by the deadline `negotiate` applies.
+async fn admit(
+    socket: TcpStream,
+    auth: AuthMode,
+    tls: TlsOffering,
+) -> Result<Box<dyn ConnectionStream>, RejectReason> {
+    socket
+        .set_nodelay(true)
+        .map_err(|_error| RejectReason::Io)?;
+    let mut probed = probe(socket, &tls).await?;
+    let code = read_i32(&probed.frame.payload).map_err(|error| RejectReason::of(&error))?;
+    if code != PROTOCOL_VERSION_3 {
+        return Err(reject(probed.stream.as_mut(), StartupError::Layout).await);
+    }
+    let identity = match validate_startup(&probed.frame.payload) {
+        Ok(identity) => identity,
+        Err(error) => return Err(reject(probed.stream.as_mut(), error).await),
+    };
+    // Required TLS is enforced before authentication: a plaintext peer is named
+    // and refused here, so it never reaches a password challenge.
+    if tls.mode == TlsMode::Require && !probed.encrypted {
+        return Err(refuse_plaintext(probed.stream.as_mut(), &identity).await);
+    }
+
+    auth.authenticate(probed.stream.as_mut())
+        .await
+        .map_err(|_error| RejectReason::Io)?;
+    Ok(probed.stream)
 }
 
 /// Encodes one protocol 3.0 StartupMessage the way a client sends it: the length

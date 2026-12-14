@@ -14,8 +14,8 @@ use tokio::time::Instant;
 
 use super::super::{CopyLimits, serve_on_with_preauth};
 use super::{
-    AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, log_rejection, negotiate,
-    startup_message,
+    AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, TlsMode, TlsOffering,
+    log_rejection, negotiate, startup_message,
 };
 
 /// Formatted output of one capturing subscriber.
@@ -91,10 +91,11 @@ fn preauth_failures_map_to_their_fixed_reason() {
 const BUDGET: Duration = Duration::from_secs(5);
 
 /// Runs one pre-auth phase on a loopback socket pair with an explicit budget and
-/// reports the address a client connects to plus why the phase ended. The phase
-/// dropping the stream is the close a rejected client sees.
-async fn serve_within(
+/// TLS offering, and reports the address a client connects to plus why the phase
+/// ended. The phase dropping the stream is the close a rejected client sees.
+async fn serve_with(
     budget: Duration,
+    tls: TlsOffering,
 ) -> (
     SocketAddr,
     tokio::sync::oneshot::Receiver<Option<RejectReason>>,
@@ -108,12 +109,24 @@ async fn serve_within(
             stream,
             AuthMode::select(bind, peer),
             Instant::now() + budget,
+            tls,
         )
         .await
         .err();
         let _ = ended_tx.send(reason);
     });
     (bind, ended_rx)
+}
+
+/// Runs one pre-auth phase with the budget the strictness tests use, on a
+/// listener without a certificate.
+async fn serve_within(
+    budget: Duration,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<Option<RejectReason>>,
+) {
+    serve_with(budget, TlsOffering::plaintext()).await
 }
 
 /// Runs one pre-auth phase with the budget the strictness tests use.
@@ -168,7 +181,13 @@ async fn reject(bytes: &[u8]) -> (String, String) {
         .await
         .expect("connect");
     stream.write_all(bytes).await.expect("write packet");
-    let (tag, payload) = read_frame(&mut stream).await;
+    refusal(&mut stream).await
+}
+
+/// Reads the one FATAL a peer received, as its SQLSTATE and primary text, after
+/// checking the server then closed the socket.
+async fn refusal(stream: &mut TcpStream) -> (String, String) {
+    let (tag, payload) = read_frame(stream).await;
     assert_eq!(tag, b'E', "expected one ErrorResponse");
     let fields = error_fields(&payload);
     let field = |wanted: u8| {
@@ -381,7 +400,14 @@ async fn serve_listener(limits: PreAuthLimits) -> (SocketAddr, tempfile::TempDir
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("listener addr");
     tokio::spawn(async move {
-        let _ = serve_on_with_preauth(listener, shared, CopyLimits::default(), limits).await;
+        let _ = serve_on_with_preauth(
+            listener,
+            shared,
+            CopyLimits::default(),
+            limits,
+            TlsOffering::plaintext(),
+        )
+        .await;
     });
     (addr, temp_dir)
 }
@@ -489,4 +515,162 @@ async fn an_authenticated_session_holds_no_permit() {
     // its startup: a session still holding the only permit would close it.
     let _first = login(addr).await;
     let _second = login(addr).await;
+}
+
+/// Committed TLS fixtures: the disposable CA and the leaf a listener presents.
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/parity/fixtures/pgwire"
+);
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(FIXTURES).join(name)
+}
+
+/// The fixture pair as the offering a listener that requires TLS is given. The
+/// committed key is copied into a fresh owner-only file first: a checkout does
+/// not preserve its mode, and the loader reads nothing wider.
+fn required_offering() -> (tempfile::TempDir, TlsOffering) {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let key = dir.path().join("server-key.pem");
+    std::fs::copy(fixture("server-key.pem"), &key).expect("stage the key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("set mode");
+    }
+    let config = super::super::tls::load(Some(&fixture("server-cert.pem")), Some(&key))
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    (
+        dir,
+        TlsOffering {
+            config,
+            mode: TlsMode::Require,
+        },
+    )
+}
+
+/// A client that trusts the committed disposable CA, so the leaf the listener
+/// presents is verified instead of accepted blindly.
+fn tls_connector() -> tokio_rustls::TlsConnector {
+    use rustls_pki_types::pem::PemObject;
+
+    let authority = std::fs::read(fixture("ca.pem")).expect("read the CA");
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from_pem_slice(&authority).expect("decode the CA"))
+        .expect("trust the CA");
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("select the TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+/// The name the fixture leaf carries, checked against the CA above.
+fn server_name() -> rustls_pki_types::ServerName<'static> {
+    rustls_pki_types::ServerName::try_from("localhost").expect("server name")
+}
+
+#[tokio::test]
+async fn a_refused_probe_keeps_the_socket_for_a_plaintext_startup() {
+    // Without a pair the probe is answered `N`, and the peer sends its startup
+    // packet on the same socket: a refusal is not a close.
+    let (addr, ended) = serve_with(BUDGET, TlsOffering::plaintext()).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&frame(&super::SSL_REQUEST_CODE.to_be_bytes()))
+        .await
+        .expect("write probe");
+    let mut answer = [0_u8; 1];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("read the probe answer");
+    assert_eq!(&answer, b"N");
+    stream
+        .write_all(&startup_message(&[("user", "alice")]))
+        .await
+        .expect("write startup");
+    let (tag, payload) = read_frame(&mut stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(payload, 0_i32.to_be_bytes());
+    assert_eq!(ended.await.expect("phase ended"), None);
+}
+
+#[tokio::test]
+async fn a_probe_is_upgraded_when_a_pair_is_configured() {
+    // `S` hands the socket to rustls: the startup packet and the
+    // AuthenticationOk behind it travel on the handshake the client completed.
+    let (_guard, offering) = required_offering();
+    let (addr, ended) = serve_with(BUDGET, offering).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&frame(&super::SSL_REQUEST_CODE.to_be_bytes()))
+        .await
+        .expect("write probe");
+    let mut answer = [0_u8; 1];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("read the probe answer");
+    assert_eq!(&answer, b"S");
+    let mut tls = tls_connector()
+        .connect(server_name(), stream)
+        .await
+        .expect("handshake");
+    tls.write_all(&startup_message(&[
+        ("user", "alice"),
+        ("database", "opendb"),
+    ]))
+    .await
+    .expect("write startup");
+    let mut tag = [0_u8; 1];
+    tls.read_exact(&mut tag).await.expect("read the frame tag");
+    assert_eq!(tag[0], b'R');
+    // The frame length word, then the AuthenticationOk code it carries.
+    let mut frame = [0_u8; 8];
+    tls.read_exact(&mut frame)
+        .await
+        .expect("read the AuthenticationOk");
+    assert_eq!(
+        frame,
+        [0, 0, 0, 8, 0, 0, 0, 0],
+        "expected AuthenticationOk inside TLS"
+    );
+    assert_eq!(ended.await.expect("phase ended"), None);
+}
+
+#[tokio::test]
+async fn a_required_listener_refuses_plaintext_before_auth() {
+    // The database shown defaults to the login name when the packet omits it.
+    for (parameters, database) in [
+        (vec![("user", "alice"), ("database", "otherdb")], "otherdb"),
+        (vec![("user", "alice")], "alice"),
+    ] {
+        let (_guard, offering) = required_offering();
+        let (addr, ended) = serve_with(BUDGET, offering).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(&startup_message(&parameters))
+            .await
+            .expect("write startup");
+        let (code, message) = refusal(&mut stream).await;
+        assert_eq!(code, "28000", "{parameters:?}");
+        assert_eq!(
+            message,
+            format!(
+                "pgwire access rejected for user \"alice\", database \"{database}\", no encryption"
+            ),
+            "{parameters:?}"
+        );
+        assert_eq!(
+            ended.await.expect("phase ended"),
+            Some(RejectReason::Policy),
+            "{parameters:?}"
+        );
+    }
 }

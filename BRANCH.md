@@ -128,11 +128,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Test a valid key with an appended certificate or a prepended unknown label, and a valid
     chain with a non-certificate block. Keep the bad-file, absent/extra/encrypted-key and mismatch cases.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 5a — SSL upgrade and plaintext policy**
-  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, handle the raw SSL decision and transfer socket
+- [x] **Lot 5a — SSL upgrade and plaintext policy**
+  - [x] In `pgwire.rs` and `pgwire/startup.rs`, handle the raw SSL decision and transfer socket
     ownership after `S`. Enforce `require` before auth. Verify SSL refusal and required TLS with
     explicit settings in `pgwire/startup/tests.rs`. Keep the listener default until Lot 5b.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 5b — TLS configuration wiring**
   - [ ] Add TLS flags and env settings in `config.rs`. Validate and pass one shared TLS configuration
     through `main.rs` and `pgwire.rs` for both node modes. Test invalid configuration before bind.

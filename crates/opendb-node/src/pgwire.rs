@@ -388,17 +388,20 @@ pub async fn serve_on_with_copy_limits(
         shared,
         copy_limits,
         startup::PreAuthLimits::default(),
+        startup::TlsOffering::plaintext(),
     )
     .await
 }
 
-/// The listener with explicit pre-auth limits, so tests can expire a short
-/// budget and saturate a small cap instead of the shipping values.
+/// The listener with explicit pre-auth limits and TLS offering, so tests can
+/// expire a short budget, saturate a small cap and present a certificate instead
+/// of the shipping values.
 pub(crate) async fn serve_on_with_preauth(
     listener: TcpListener,
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
     preauth: startup::PreAuthLimits,
+    tls: startup::TlsOffering,
 ) -> anyhow::Result<()> {
     let addr = listener.local_addr().context("read pgwire listener addr")?;
     tracing::info!(%addr, "pgwire listener ready");
@@ -421,8 +424,10 @@ pub(crate) async fn serve_on_with_preauth(
         let auth = startup::AuthMode::select(addr, peer);
         let deadline = preauth.deadline();
         let shared = Arc::clone(&shared);
+        let tls = tls.clone();
         tokio::spawn(async move {
-            match handle_connection(stream, shared, copy_limits, auth, deadline, permit).await {
+            match handle_connection(stream, shared, copy_limits, auth, deadline, permit, tls).await
+            {
                 Ok(()) => {}
                 Err(ConnectionError::PreAuth(reason)) => startup::log_rejection(peer, reason),
                 Err(ConnectionError::Session(error)) => {
@@ -456,10 +461,12 @@ async fn handle_connection(
     auth: startup::AuthMode,
     deadline: tokio::time::Instant,
     permit: tokio::sync::OwnedSemaphorePermit,
+    tls: startup::TlsOffering,
 ) -> Result<(), ConnectionError> {
     // The pre-auth phase owns the startup probes, the Nagle setting and the
-    // AuthenticationOk flush: it returns the stream every later phase writes to.
-    let preauth = startup::negotiate(stream, auth, deadline).await;
+    // AuthenticationOk flush: it returns the stream every later phase writes to,
+    // plaintext or TLS.
+    let preauth = startup::negotiate(stream, auth, deadline, tls).await;
     // The listener's pre-auth permit ends at the AuthenticationOk flush, which
     // is where the phase returns; the session attached below is not bounded by
     // the pre-auth cap.
