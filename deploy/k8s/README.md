@@ -32,16 +32,26 @@ the base manifests.
 
 The node pod must read that file as a `0400` file of its own runtime UID: its
 loader refuses any group or other mode bit, and it reads the mode from the open
-descriptor. Kubernetes mounts Secret volumes `root`-owned, and with `fsGroup`
-set it widens them to group-read, so the pod runs a `pgwire-verifier` init
-container that copies the mounted document into a memory-backed volume with
-`install -m 0400`. The stager runs as the pod's own UID 10001 with no privilege
-escalation, no capabilities and a read-only root filesystem, so the copy it
-creates belongs to UID 10001 with no chown. The node then reads
+descriptor. It also refuses a file owned by another user, since an owner keeps
+the right to rewrite it, so the pod runs both the `pgwire-verifier` stager and
+the `opendb-node` container as the same UID 10001. Kubernetes mounts Secret
+volumes `root`-owned, and with `fsGroup` set it widens them to group-read, so
+that stager copies the mounted document into a memory-backed volume with
+`install -m 0400`. It runs as UID 10001 with no privilege escalation, no
+capabilities and a read-only root filesystem, so the copy it creates belongs to
+UID 10001 with no chown. The node then reads
 `/run/opendb/pgwire/verifiers.json` through
 `OPENDB_PGWIRE_VERIFIER_FILE`. A cluster whose Secret is missing keeps its pods
 in `Init:0/1`: the stager fails before the node is ever started, rather than the
 node starting and refusing to bind.
+
+That staging rests on one thing this base does not control: the stager can read
+the mounted Secret only because `fsGroup: 10001` widens it to group-read. The
+non-root staging has not been run on a cluster yet; it is recorded for the
+CNPG/k3s lab to reproduce before this base is presented as deployable. A kubelet
+that does not widen the mode fails the copy and leaves the pods in `Init:0/1`,
+so the failure is closed rather than open, but the deployment stays unavailable
+until the staging path is exercised.
 
 ## Client password
 
@@ -81,12 +91,10 @@ The default is plaintext-allowed, stated plainly: this base configures no TLS
 pair, so the node runs its default mode `allow`, admits a plaintext startup
 packet (after SCRAM authentication), and carries SQL traffic unencrypted
 across the cluster network. SCRAM without TLS channel binding can be relayed
-by an on-path attacker, so a cluster reachable from outside a trusted network
-should select `require` as follows.
+by an on-path attacker. `require` is the recommended production setting, and a
+cluster reachable from outside a trusted network should select it as follows.
 
-Provision the pair as a Secret, then uncomment the whole TLS stanza in
-`base/statefulset.yaml` (staging init container, the three environment
-entries, the node mount and the two volumes):
+Provision the pair as a Secret:
 
 ```sh
 kubectl create secret generic opendb-pgwire-tls \
@@ -95,16 +103,31 @@ kubectl create secret generic opendb-pgwire-tls \
   --from-file=tls.key=<key.pem>
 ```
 
+Then uncomment four blocks in `base/statefulset.yaml`, each marked as belonging
+to the TLS stanza: the `pgwire-tls` init container (with its `pgwire-tls-secret`
+and `pgwire-tls` mounts), the `pgwire-tls` mount on the `opendb-node`
+container, the `pgwire-tls-secret` and `pgwire-tls` volumes, and these three
+environment entries on `opendb-node`:
+
+```yaml
+            - name: OPENDB_PGWIRE_TLS_MODE
+              value: require
+            - name: OPENDB_PGWIRE_TLS_CERT
+              value: /run/opendb/pgwire-tls/server-cert.pem
+            - name: OPENDB_PGWIRE_TLS_KEY
+              value: /run/opendb/pgwire-tls/server-key.pem
+```
+
 The Secret carries `tls.crt` (the leaf chain, leaf first) and `tls.key` (one
-unencrypted PEM block). A commented `pgwire-tls` init container stages both
-into a memory-backed volume as `0400` copies owned by UID 10001, the same
-pattern as the verifier: the key loader refuses any group or other mode bit,
-which a Secret mounted directly would carry once `fsGroup` widens it. The
-node then reads the staged pair through `OPENDB_PGWIRE_TLS_CERT` and
-`OPENDB_PGWIRE_TLS_KEY` with `OPENDB_PGWIRE_TLS_MODE=require`, and refuses a
-plaintext startup packet with `28000` before any password challenge. Restart
-the pods after uncommenting the stanza or rotating the pair, as with the
-verifier Secrets below: the pair is loaded once, before the node binds.
+unencrypted PEM block). The staging copies both into a memory-backed volume as
+`0400` files owned by UID 10001, the same pattern as the verifier and with the
+same reliance on `fsGroup` group-read of the mounted Secret: the key loader
+refuses any group or other mode bit and any file another user owns, and a Secret
+mounted directly would carry the group widening once `fsGroup` applies. The node
+then reads the staged pair and refuses a plaintext startup packet with `28000`
+before any password challenge. Restart the pods after uncommenting the stanza
+or rotating the pair, as with the verifier Secrets below: the pair is loaded
+once, before the node binds.
 
 ## Rotating credentials
 
