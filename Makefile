@@ -12,13 +12,26 @@ NPM      := npm
 NODE_BIN := $(WORKTREE)/target/debug/opendb-node
 
 # The toolchain base is the hardened image pinned in tools/Dockerfile.pins (ghcr.io/rhanka/base,
-# apko + Wolfi, Node 26 built in); `toolchain` adds Rust, clippy and rustfmt as Wolfi packages.
-# docker follows the ambient context (`docker context use kiri`), never a --context flag.
+# apko + Wolfi, Node 26 built in, no Python interpreter or package); `toolchain` adds Rust, clippy
+# and rustfmt as Wolfi packages. docker follows the ambient context (`docker context use kiri`),
+# never a --context flag.
 NODEDEV_IMAGE := $(shell awk '/^FROM .* AS nodedev$$/ { print $$2 }' tools/Dockerfile.pins)
 MUSL_IMAGE := $(shell awk '/^FROM .* AS musl$$/ { print $$2 }' tools/Dockerfile.pins)
 ACTIONLINT_IMAGE := $(shell awk '/^FROM .* AS actionlint$$/ { print $$2 }' tools/Dockerfile.pins)
 export BUILDX_CONFIG := $(WORKTREE)/tmp/toolchain/buildx
-TOOLCHAIN_IMAGE := sentbase-toolchain:v1-$(shell printf '%s' '$(NODEDEV_IMAGE)' | sha256sum | cut -c1-16)
+# Rust from Wolfi is one package for rustc, cargo, clippy and rustfmt (cmd:cargo-clippy,
+# cmd:cargo-fmt); gcc, binutils and glibc-dev are only there to link (ring, build scripts). Every
+# package carries an exact version: Wolfi is rolling and prunes old builds, so a bump is a manual
+# edit here, never a live resolution (docs/notes/toolchain-image-2026-12-14.md, "Bumping the pins").
+TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25
+# The toolchain image has no Dockerfile of its own: TOOLCHAIN_RECIPE is its definition, written on
+# one line with `\n` between the Dockerfile lines, and the tag hashes that definition — the
+# `nodedev` digest, every apk package and version, the recipe lines — plus this repo's
+# rust-toolchain.toml. Any edit to one of those inputs changes the tag, so the `docker image
+# inspect` shortcut in `toolchain` cannot keep an image the recipe no longer produces while a fresh
+# checkout builds another one under the same tag.
+TOOLCHAIN_RECIPE := FROM $(NODEDEV_IMAGE)\nUSER root\nRUN apk add --no-cache $(TOOLCHAIN_APK) && rm -rf /var/cache/apk/*\nUSER 65532:65532
+TOOLCHAIN_IMAGE := sentbase-toolchain:v1-$(shell { printf '%s' '$(TOOLCHAIN_RECIPE)'; cat rust-toolchain.toml; } | sha256sum | cut -c1-16)
 DOCKER_RUN = docker run --rm --init --user "$$(id -u):$$(id -g)" \
 	-v "$(WORKTREE):/workspace" -w /workspace -e HOME=/tmp \
 	-e CARGO_HOME=/workspace/tmp/toolchain/target/cargo \
@@ -46,21 +59,32 @@ help: ## Show available targets
 
 # ----- Build / Test / Lint / Check ------------------------------------------
 
-# Rust from Wolfi: one package provides rustc, cargo, clippy and rustfmt (cmd:cargo-clippy,
-# cmd:cargo-fmt). Version pinned so the compiler in use is explicit; gcc/binutils/glibc-dev are
-# only there to link (ring, build scripts). No rustup, no Python, nothing else.
-TOOLCHAIN_RUST_PKG := rust-1.100=1.100.1-r1
+# The packages, the pins and the tag inputs are declared with the base images at the top of this
+# file; the build below pipes exactly the recipe the tag was hashed from.
 
 .PHONY: toolchain npm-ci
 toolchain: ## Build the pinned Rust + Node toolchain (Docker is the only host toolchain)
 	@mkdir -p "$(WORKTREE)/tmp/toolchain/target/cargo" "$(WORKTREE)/tmp/toolchain/npm"
 	@docker image inspect $(TOOLCHAIN_IMAGE) >/dev/null 2>&1 || \
-	printf '%s\n' 'FROM $(NODEDEV_IMAGE)' \
-	  'USER root' \
-	  'RUN apk add --no-cache $(TOOLCHAIN_RUST_PKG) gcc binutils glibc-dev \' \
-	  ' && rm -rf /var/cache/apk/*' \
-	  'USER 65532:65532' \
-	  | docker build -t $(TOOLCHAIN_IMAGE) -
+	printf '%b\n' '$(TOOLCHAIN_RECIPE)' | docker build -t $(TOOLCHAIN_IMAGE) -
+
+# CI runs every make job with `permissions: contents: read`, `persist-credentials: false` and no
+# registry login, so the base image must be readable with no credential at all. Two unauthenticated
+# calls to the GHCR registry API: an anonymous pull token, then a manifest HEAD carrying that token.
+# The token is fed to curl through stdin (`-H @-`): it is never printed, never an argument of the
+# command, never exported, and the only line the target writes is the repository, digest and status.
+.PHONY: check-base-pull
+check-base-pull: ## Check: the toolchain base is anonymously pullable from GHCR (CI logs in to nothing)
+	@set -eu; ref='$(NODEDEV_IMAGE)'; repo="$${ref#ghcr.io/}"; repo="$${repo%@*}"; \
+	  case "$$ref" in ghcr.io/*@sha256:*) ;; *) echo "not a ghcr.io digest pin: $$ref" >&2; exit 1 ;; esac; \
+	  digest="sha256:$${ref##*@sha256:}"; \
+	  token="$$(curl -fsS "https://ghcr.io/token?scope=repository:$$repo:pull" | sed -n 's/.*"token":"\([^"]\{1,\}\)".*/\1/p')"; \
+	  test -n "$$token" || { echo "GHCR refused an anonymous pull token for $$repo" >&2; exit 1; }; \
+	  code="$$(printf 'Authorization: Bearer %s\n' "$$token" | curl -sS -o /dev/null -w '%{http_code}' --head \
+	    -H @- -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+	    "https://ghcr.io/v2/$$repo/manifests/$$digest")"; \
+	  test "$$code" = 200 || { echo "anonymous manifest HEAD for $$repo@$$digest returned $$code" >&2; exit 1; }; \
+	  echo "ghcr anonymous pull: $$repo@$$digest -> HTTP $$code"
 
 npm-ci: toolchain ## Install locked Node dependencies, including dev dependencies, in Docker
 	$(TOOLCHAIN_RUN) $(NPM) ci --include=dev
@@ -261,7 +285,7 @@ lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
 .PHONY: check
-check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs check-admission check-ci scope-check ## Full check pipeline
+check: lint test check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs test-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
 .PHONY: check-license
 check-license: toolchain ## Check every workspace package and the npm manifest declare MIT
@@ -356,9 +380,11 @@ poc-http: ## Sprint 18.C: HTTP route /api/folders bout-en-bout sur opendb-node
 	cd $(WORKTREE) && $(NPM) run poc:sentropic:http
 
 IMAGE_TAG ?= opendb-node:$(ENV)
-.PHONY: check-image-inputs
+.PHONY: check-image-inputs test-image-inputs
 check-image-inputs: toolchain ## Check runtime and toolchain image pins without live package resolution
 	$(TOOLCHAIN_RUN) node tools/check-image-inputs.mjs
+test-image-inputs: toolchain ## Test the image-input gate against a mutable tag, an unpinned package and a moved channel
+	$(TOOLCHAIN_RUN) node --test tools/check-image-inputs.test.mjs
 .PHONY: image poc-image image-receipt verify-image-receipt
 image: poc-image ## Build and smoke-test Dockerfile.alpine with a static musl binary
 poc-image: poc-musl check-image-inputs ## Build the Alpine runtime using only its Dockerfile and binary as context
