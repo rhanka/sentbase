@@ -5260,6 +5260,199 @@ mod tests {
         server.shutdown().await.expect("shutdown");
     }
 
+    /// PR #90 review P2-2: end-to-end verification that a fatal 08007
+    /// (OutcomeUnknown) at Sync on a Raft leader sends FATAL 08007, omits
+    /// ReadyForQuery, and closes the connection before running any pipelined
+    /// statement (design §3.6).
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn sync_outcome_unknown_sends_fatal_and_closes_on_raft_leader() {
+        use std::time::Duration;
+
+        let (addr, shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE sync_fatal (id INT PRIMARY KEY)").await;
+        shared.configure_write_deadline(200);
+
+        let mut pre_sync = Vec::new();
+        pre_sync.extend_from_slice(&parse_msg("ins", "INSERT INTO sync_fatal VALUES (1)", &[]));
+        pre_sync.extend_from_slice(&bind_msg("", "ins", &[], &[], &[]));
+        pre_sync.extend_from_slice(&execute_msg("", 0));
+        pre_sync.extend_from_slice(&frame(b'H', &[]));
+        stream.write_all(&pre_sync).await.expect("send pre-sync");
+        for expected_tag in [b'1', b'2', b'C'] {
+            let (tag, _) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read")
+                .expect("open");
+            assert_eq!(tag, expected_tag);
+        }
+
+        let apply = server.pause_fixture_apply().await;
+        stream
+            .write_all(&frame(b'S', &[]))
+            .await
+            .expect("send sync");
+        send_simple_query(&mut stream, "SELECT 1")
+            .await
+            .expect("send pipelined select");
+
+        let (tag, payload) =
+            tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+                .await
+                .expect("fatal error frame")
+                .expect("read fatal")
+                .expect("expected FATAL 08007");
+        assert_eq!(tag, b'E');
+        assert_eq!(error_message_severity(&payload), "FATAL");
+        assert_eq!(error_message_code(&payload), "08007");
+
+        let next = tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+            .await
+            .expect("connection must close after FATAL");
+        match next {
+            Ok(None) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset) => {}
+            other => panic!("expected closed connection with no ReadyForQuery, got {other:?}"),
+        }
+
+        drop(apply);
+        server.shutdown().await.expect("shutdown");
+    }
+
+    /// PR #90 review P2-2: end-to-end verification that a fatal 08007
+    /// (OutcomeUnknown) returned by the leader at Sync on a forwarding
+    /// follower sends FATAL 08007, omits ReadyForQuery, and closes the
+    /// connection before any pipelined statement runs (design §3.6).
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn sync_outcome_unknown_sends_fatal_and_closes_on_forwarding_follower() {
+        use crate::database::Database;
+        use opendb_consensus::forward::{ForwardHandler, ForwardOutcome, ForwardServer, UnitMode};
+        use opendb_consensus::root_range::RootRangeAuthority;
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::Duration;
+
+        let leader_dir = tempfile::tempdir().expect("leader dir");
+        let follower_dir = tempfile::tempdir().expect("follower dir");
+        let leader_root = RootRange::new(leader_dir.path());
+        let leader_shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&leader_root))
+                .await
+                .expect("open leader"),
+        );
+        {
+            let mut leader_db = Database::attach((*leader_shared).clone())
+                .await
+                .expect("attach leader");
+            leader_db
+                .execute(parse("CREATE TABLE fwd_sync_fatal (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create on leader");
+        }
+        let seed_root = RootRange::new(follower_dir.path());
+        let seed_shared = SharedDatabase::open_with_root_range(Arc::clone(&seed_root))
+            .await
+            .expect("open seed");
+        {
+            let mut seed_db = Database::attach(seed_shared).await.expect("attach seed");
+            seed_db
+                .execute(parse("CREATE TABLE fwd_sync_fatal (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create on follower");
+        }
+        drop(seed_root);
+
+        let follower_root = RootRange::new_with_authority(
+            follower_dir.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:7000".to_owned())),
+        );
+        let handler_shared = Arc::clone(&leader_shared);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            Box::pin(async move {
+                if envelope.mode == UnitMode::Commit {
+                    return ForwardOutcome::Unknown {
+                        message: "leader commit outcome unknown".to_owned(),
+                    };
+                }
+                shared.execute_forward_unit(envelope).await
+            })
+        });
+        let forward_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forward");
+        let forward_addr = forward_listener.local_addr().expect("forward addr");
+        let forward_server = Arc::new(ForwardServer::new(
+            0,
+            HashSet::from([0_u64, 1_u64]),
+            handler,
+            Duration::from_secs(10),
+        ));
+        tokio::spawn(async move {
+            let _ = forward_server.serve_on(forward_listener).await;
+        });
+
+        let follower_shared = SharedDatabase::open_with_root_range(Arc::clone(&follower_root))
+            .await
+            .expect("open follower");
+        follower_shared
+            .configure_test_forwarding(1, BTreeMap::from([(0_u64, forward_addr.to_string())]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+        let addr = listener.local_addr().expect("pgwire addr");
+        let shared = Arc::new(follower_shared);
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut stream, _state) = connect(addr).await;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&parse_msg(
+            "ins",
+            "INSERT INTO fwd_sync_fatal VALUES (1)",
+            &[],
+        ));
+        msg.extend_from_slice(&bind_msg("", "ins", &[], &[], &[]));
+        msg.extend_from_slice(&execute_msg("", 0));
+        msg.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&msg).await.expect("send pipeline");
+        send_simple_query(&mut stream, "SELECT 1")
+            .await
+            .expect("send pipelined select");
+
+        for expected_tag in [b'1', b'2', b'C'] {
+            let (tag, _) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read")
+                .expect("open");
+            assert_eq!(tag, expected_tag);
+        }
+        let (tag, payload) =
+            tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+                .await
+                .expect("fatal error frame")
+                .expect("read fatal")
+                .expect("expected FATAL 08007");
+        assert_eq!(tag, b'E');
+        assert_eq!(error_message_severity(&payload), "FATAL");
+        assert_eq!(error_message_code(&payload), "08007");
+
+        let next = tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+            .await
+            .expect("connection must close after FATAL");
+        match next {
+            Ok(None) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset) => {}
+            other => panic!("expected closed connection with no ReadyForQuery, got {other:?}"),
+        }
+    }
+
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
     /// transaction state across sessions. Two real connections open their
     /// transactions concurrently and only the committed row survives.

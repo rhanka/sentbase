@@ -98,7 +98,7 @@ struct WalState {
     #[cfg(test)]
     sync_count: AtomicU64,
     #[cfg(test)]
-    fail_next_sync: std::sync::atomic::AtomicBool,
+    fail_sync_countdown: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fail_next_tail_truncation: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -385,7 +385,12 @@ impl Wal {
         #[cfg(test)]
         {
             self.state.sync_count.fetch_add(1, Ordering::Relaxed);
-            if self.state.fail_next_sync.swap(false, Ordering::Relaxed) {
+            if self.state.fail_sync_countdown.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            ) == Ok(1)
+            {
                 file.flush().await?;
                 return Err(std::io::Error::other("injected WAL fsync failure"));
             }
@@ -441,7 +446,16 @@ impl Wal {
 
     #[cfg(test)]
     pub(crate) fn fail_next_sync(&self) {
-        self.state.fail_next_sync.store(true, Ordering::Relaxed);
+        self.fail_sync_on(1);
+    }
+
+    /// Fail the `countdown`-th upcoming fsync (1 = next sync, 2 = second sync,
+    /// leaving the first sync durable).
+    #[cfg(test)]
+    pub(crate) fn fail_sync_on(&self, countdown: usize) {
+        self.state
+            .fail_sync_countdown
+            .store(countdown, Ordering::Relaxed);
     }
 
     #[cfg(test)]
