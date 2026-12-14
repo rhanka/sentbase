@@ -2102,6 +2102,12 @@ impl Session {
         }
     }
 
+    /// The clock this session's open transaction captured (design §3.6), so
+    /// the wire layer folds `now()` with it instead of the wall clock.
+    pub(crate) fn transaction_clock_micros(&self) -> Option<i64> {
+        self.txn_clock_micros
+    }
+
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
             database: Database::attach(shared).await?,
