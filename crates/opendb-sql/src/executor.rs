@@ -1431,6 +1431,7 @@ impl SqlEngine {
             return Ok(PreparedQuery::Read {
                 result: QueryResult::Command { tag },
                 route: RouteIntent::Root,
+                order_keys: None,
             });
         }
         let schema = table_state.columns.clone();
@@ -1485,8 +1486,12 @@ impl SqlEngine {
                 ));
             }
             let column_values =
-                materialize_insert_values(table, &schema, &named_columns, values, now_microseconds)
-                    .map_err(|error| append_copy_context(error, &row_context))?;
+                materialize_insert_values(table, &schema, &named_columns, values, |column| {
+                    default_value_for_column(table, column, now_microseconds, || {
+                        self.allocate_auto_rowid(table_state, &column.name)
+                    })
+                })
+                .map_err(|error| append_copy_context(error, &row_context))?;
             let row_key = copy_row_key(table, table_state, &column_values, &row_context)?;
             // Same point as INSERT: the keys this row writes are reserved
             // before any conflict is read. A concurrent uncommitted writer of
