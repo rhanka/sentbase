@@ -25,6 +25,8 @@ import { Pool } from "pg";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const nodeBin = join(
@@ -34,6 +36,8 @@ const nodeBin = join(
   process.platform === "win32" ? "opendb-node.exe" : "opendb-node"
 );
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// One disposable login for the node this probe starts and the clients it uses.
+const pgwireRun = preparePgwireRun({ label: "sentropic-real-smoke" });
 
 // --- Schema mirror (sentropic api/src/db/schema.ts) ------------------------
 const workspaces = pgTable("workspaces", {
@@ -195,7 +199,8 @@ async function spawnOpenDbNode(): Promise<{
       "--internal-addr",
       `127.0.0.1:${internalPort}`,
       "--advertise-addr",
-      `127.0.0.1:${internalPort}`
+      `127.0.0.1:${internalPort}`,
+      ...pgwireRun.nodeArgs()
     ],
     {
       cwd: repoRoot,
@@ -306,7 +311,8 @@ async function setupSchema(port: number): Promise<void> {
   const client = new Client({
     host: "127.0.0.1",
     port,
-    user: "opendb",
+    user: pgwireRun.user,
+    password: pgwireRun.password,
     database: "opendb"
   });
   client.on("error", () => {});
@@ -330,7 +336,8 @@ async function runRealQueries(port: number): Promise<void> {
   const pool = new Pool({
     host: "127.0.0.1",
     port,
-    user: "opendb",
+    user: pgwireRun.user,
+    password: pgwireRun.password,
     database: "opendb"
   });
   pool.on("error", () => {});
