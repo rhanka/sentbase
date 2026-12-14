@@ -208,7 +208,7 @@ try {
   const fkError = await execExpectError(
     `INSERT INTO ${children} (id, parent_id) VALUES (11, 99)`
   );
-  if (fkError.code !== "22023" || !fkError.message.includes("FK")) {
+  if (fkError.code !== "23503" || !fkError.message.includes("FK")) {
     throw new Error(`FK not enforced: ${fkError.code} ${fkError.message}`);
   }
   await exec(`DELETE FROM ${parents} WHERE id = 1`);
