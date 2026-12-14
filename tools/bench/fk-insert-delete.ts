@@ -1,4 +1,5 @@
-// Parent/child INSERT + cascade DELETE micro-benchmark.
+// Parent/child INSERT + cascade DELETE micro-benchmark, driven through the
+// pinned `pg` client against a freshly started opendb-node.
 
 import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
@@ -8,9 +9,16 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { Client } from "pg";
+
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const nodeBin = join(repoRoot, "target", "debug", process.platform === "win32" ? "opendb-node.exe" : "opendb-node");
+// One disposable login for the node this bench starts. The `--with-pg`
+// comparison target keeps its own credentials from PGPASSWORD.
+const pgwireRun = preparePgwireRun({ label: "bench-fk" });
 
 type Options = {
   rows: number;
@@ -20,8 +28,6 @@ type Options = {
   pgUser: string;
   pgDatabase: string;
 };
-
-type SocketState = { socket: net.Socket; buffer: Buffer };
 
 function parseOptions(argv: string[]): Options {
   const options: Options = {
@@ -104,121 +110,6 @@ async function waitForListener(host: string, port: number, timeoutMs: number): P
   throw new Error(`listener ${host}:${port} did not come up`);
 }
 
-function startupMessage(user: string, database: string): Buffer {
-  const params: Array<[string, string]> = [
-    ["user", user],
-    ["database", database]
-  ];
-  let payloadLength = 4;
-  for (const [k, v] of params) payloadLength += k.length + 1 + v.length + 1;
-  payloadLength += 1;
-  const length = 4 + payloadLength;
-  const buffer = Buffer.alloc(length);
-  let offset = 0;
-  buffer.writeUInt32BE(length, offset);
-  offset += 4;
-  buffer.writeUInt32BE(0x00030000, offset);
-  offset += 4;
-  for (const [k, v] of params) {
-    offset += buffer.write(k, offset);
-    buffer.writeUInt8(0, offset);
-    offset += 1;
-    offset += buffer.write(v, offset);
-    buffer.writeUInt8(0, offset);
-    offset += 1;
-  }
-  buffer.writeUInt8(0, offset);
-  return buffer;
-}
-
-function queryMessage(sql: string): Buffer {
-  const payload = Buffer.from(`${sql}\0`, "utf8");
-  const buffer = Buffer.alloc(1 + 4 + payload.length);
-  buffer.writeUInt8(0x51, 0);
-  buffer.writeUInt32BE(4 + payload.length, 1);
-  payload.copy(buffer, 5);
-  return buffer;
-}
-
-function connectSocket(host: string, port: number): Promise<SocketState> {
-  return new Promise((resolve, reject) => {
-    const socket = new net.Socket();
-    socket.setTimeout(15_000);
-    socket.once("connect", () => resolve({ socket, buffer: Buffer.alloc(0) }));
-    socket.once("error", reject);
-    socket.once("timeout", () => {
-      socket.destroy();
-      reject(new Error("socket connect timeout"));
-    });
-    socket.connect({ host, port });
-  });
-}
-
-function readBytes(state: SocketState, count: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const tryConsume = () => {
-      if (state.buffer.length >= count) {
-        const chunk = state.buffer.subarray(0, count);
-        state.buffer = state.buffer.subarray(count);
-        state.socket.off("data", onData);
-        state.socket.off("error", onError);
-        state.socket.off("close", onClose);
-        resolve(chunk);
-      }
-    };
-    const onData = (chunk: Buffer) => {
-      state.buffer = Buffer.concat([state.buffer, chunk]);
-      tryConsume();
-    };
-    const onError = (error: Error) => {
-      state.socket.off("data", onData);
-      state.socket.off("error", onError);
-      state.socket.off("close", onClose);
-      reject(error);
-    };
-    const onClose = () => {
-      state.socket.off("data", onData);
-      state.socket.off("error", onError);
-      state.socket.off("close", onClose);
-      reject(new Error("closed"));
-    };
-    state.socket.on("data", onData);
-    state.socket.on("error", onError);
-    state.socket.on("close", onClose);
-    tryConsume();
-  });
-}
-
-async function readUntilReady(state: SocketState): Promise<void> {
-  for (;;) {
-    const tagFrame = await readBytes(state, 5);
-    const tag = tagFrame.readUInt8(0);
-    const length = tagFrame.readUInt32BE(1);
-    if (length < 4) throw new Error(`malformed pgwire frame length ${length}`);
-    if (length > 4) await readBytes(state, length - 4);
-    if (tag === 0x5a) return;
-    if (tag === 0x45) throw new Error("pgwire error response");
-  }
-}
-
-async function performStartup(state: SocketState, user: string, database: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    state.socket.write(startupMessage(user, database), (e) =>
-      e === undefined || e === null ? resolve() : reject(e)
-    );
-  });
-  await readUntilReady(state);
-}
-
-async function runQuery(state: SocketState, sql: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    state.socket.write(queryMessage(sql), (e) =>
-      e === undefined || e === null ? resolve() : reject(e)
-    );
-  });
-  await readUntilReady(state);
-}
-
 function percentile(samples: number[], p: number): number {
   if (samples.length === 0) return Number.NaN;
   const sorted = [...samples].sort((a, b) => a - b);
@@ -238,41 +129,41 @@ async function runEngineBench(
   host: string,
   port: number,
   user: string,
+  password: string | undefined,
   database: string,
   rows: number
 ): Promise<Summary> {
-  const state = await connectSocket(host, port);
+  const client = new Client({ database, host, password, port, user });
+  await client.connect();
   try {
-    await performStartup(state, user, database);
     const suffix = `${Date.now()}_${process.pid}`;
     const parents = `bench_parents_${suffix}`;
     const children = `bench_children_${suffix}`;
-    await runQuery(state, `DROP TABLE IF EXISTS ${children}`).catch(() => {});
-    await runQuery(state, `DROP TABLE IF EXISTS ${parents}`).catch(() => {});
-    await runQuery(state, `CREATE TABLE ${parents} (id INT PRIMARY KEY)`);
-    await runQuery(state, `CREATE TABLE ${children} (id INT PRIMARY KEY, parent_id INT)`);
-    await runQuery(
-      state,
+    await client.query(`DROP TABLE IF EXISTS ${children}`).catch(() => {});
+    await client.query(`DROP TABLE IF EXISTS ${parents}`).catch(() => {});
+    await client.query(`CREATE TABLE ${parents} (id INT PRIMARY KEY)`);
+    await client.query(`CREATE TABLE ${children} (id INT PRIMARY KEY, parent_id INT)`);
+    await client.query(
       `ALTER TABLE ${children} ADD CONSTRAINT fk FOREIGN KEY (parent_id) REFERENCES ${parents} (id) ON DELETE CASCADE`
     );
 
     const parentSamples: number[] = [];
     for (let i = 0; i < rows; i += 1) {
       const t0 = performance.now();
-      await runQuery(state, `INSERT INTO ${parents} (id) VALUES (${i})`);
+      await client.query(`INSERT INTO ${parents} (id) VALUES (${i})`);
       parentSamples.push(performance.now() - t0);
     }
 
     const childSamples: number[] = [];
     for (let i = 0; i < rows; i += 1) {
       const t0 = performance.now();
-      await runQuery(state, `INSERT INTO ${children} (id, parent_id) VALUES (${i}, ${i})`);
+      await client.query(`INSERT INTO ${children} (id, parent_id) VALUES (${i}, ${i})`);
       childSamples.push(performance.now() - t0);
     }
 
     const deleteStart = performance.now();
     for (let i = 0; i < rows; i += 1) {
-      await runQuery(state, `DELETE FROM ${parents} WHERE id = ${i}`);
+      await client.query(`DELETE FROM ${parents} WHERE id = ${i}`);
     }
     const cascadeDelete = performance.now() - deleteStart;
 
@@ -284,8 +175,7 @@ async function runEngineBench(
       cascade_delete_total_ms: cascadeDelete
     };
   } finally {
-    state.socket.end();
-    state.socket.destroy();
+    await client.end().catch(() => undefined);
   }
 }
 
@@ -307,7 +197,8 @@ async function spawnOpenDbNode(): Promise<{
       "--pgwire-addr",
       `127.0.0.1:${pgwirePort}`,
       "--health-addr",
-      `127.0.0.1:${healthPort}`
+      `127.0.0.1:${healthPort}`,
+      ...pgwireRun.nodeArgs()
     ],
     {
       cwd: repoRoot,
@@ -340,6 +231,7 @@ async function main(): Promise<void> {
       "127.0.0.1",
       node.port,
       "bench",
+      pgwireRun.password,
       "bench",
       options.rows
     );
@@ -354,6 +246,7 @@ async function main(): Promise<void> {
         options.pgHost,
         options.pgPort,
         options.pgUser,
+        process.env.PGPASSWORD,
         options.pgDatabase,
         options.rows
       );
