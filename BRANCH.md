@@ -194,11 +194,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
     owner-only output file. Test mode, readback and safe failure with disposable inputs.
   - [x] Lot gate — `make pgwire-verifier` with disposable inputs, then `make check-ts vitest`.
-- [ ] **Lot 12a — SQL smoke client cutover**
-  - [ ] In `tools/pgwire-smoke.ts`, route the existing SQL assertions through `pg` and parameterize
+- [x] **Lot 12a — SQL smoke client cutover**
+  - [x] In `tools/pgwire-smoke.ts`, route the existing SQL assertions through `pg` and parameterize
     credentials. Validate configured passwords before connecting and use the explicit missing-password
     callback for the pre-cutover gate. Preserve text results and assert SQLSTATE via the driver.
-  - [ ] Lot gate — `make check-ts vitest`, including typed SQL parity against the normal binary.
+  - [x] Lot gate — `make check-ts vitest`, including typed SQL parity against the normal binary.
 - [ ] **Lot 12b — SQL smoke helper removal**
   - [ ] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
   - [ ] Lot gate — `make check-ts vitest`.
