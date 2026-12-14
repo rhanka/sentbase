@@ -5,6 +5,13 @@ import type { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import {
+  PGWIRE_CLIENT_SECRET,
+  PGWIRE_VERIFIER_SECRET,
+  preparePgwireRun,
+  type PgwireRun
+} from "./pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
@@ -91,6 +98,43 @@ export function buildK3sSmokePlan(options: K3sSmokePlanOptions): K3sSmokePlanSte
       command: {
         command: options.kubectl,
         args: ["wait", "--for=condition=Established", "crd/opendbclusters.db.opendb.dev", "--timeout=120s"]
+      }
+    },
+    {
+      description: `Create the ${PGWIRE_VERIFIER_SECRET.name} Secret from this run's generated verifier`,
+      command: {
+        command: options.kubectl,
+        args: [
+          "create",
+          "secret",
+          "generic",
+          PGWIRE_VERIFIER_SECRET.name,
+          `--from-file=${PGWIRE_VERIFIER_SECRET.key}=<run>/verifiers.json`,
+          "-n",
+          options.namespace,
+          "--dry-run=client",
+          "-o",
+          "yaml"
+        ]
+      }
+    },
+    {
+      description: `Create the ${PGWIRE_CLIENT_SECRET.name} Secret with the matching login`,
+      command: {
+        command: options.kubectl,
+        args: [
+          "create",
+          "secret",
+          "generic",
+          PGWIRE_CLIENT_SECRET.name,
+          `--from-literal=${PGWIRE_CLIENT_SECRET.userKey}=opendb`,
+          `--from-file=${PGWIRE_CLIENT_SECRET.passwordKey}=<run>/password`,
+          "-n",
+          options.namespace,
+          "--dry-run=client",
+          "-o",
+          "yaml"
+        ]
       }
     },
     {
@@ -265,6 +309,7 @@ async function runK3sSmoke(options: SmokeOptions): Promise<void> {
     ["wait", "--for=condition=Established", "crd/opendbclusters.db.opendb.dev", "--timeout=120s"],
     { timeoutMs: options.timeoutMs }
   );
+  await applyPgwireSecrets(options);
   await run(options.kubectl, ["apply", "-f", "deploy/k8s/base/"], { timeoutMs: options.timeoutMs });
   await run(
     options.kubectl,
@@ -286,11 +331,7 @@ async function runK3sSmoke(options: SmokeOptions): Promise<void> {
     await waitForPortForwardReady(portForward, options.localPgwirePort, options.timeoutMs);
     await waitForTcp(options.localPgwirePort, options.timeoutMs);
     await run(tsxBin, [pgwireSmokePath], {
-      env: {
-        ...process.env,
-        OPENDB_PGWIRE_HOST: "127.0.0.1",
-        OPENDB_PGWIRE_PORT: String(options.localPgwirePort)
-      },
+      env: pgwireClientEnv(options),
       timeoutMs: options.timeoutMs
     });
   } finally {
@@ -552,11 +593,7 @@ async function pgwireExec(
   sqls: string[]
 ): Promise<{ sql: string; rows: string[][] }[]> {
   const output = await captureCommand(tsxBin, [pgwireExecPath, ...sqls], {
-    env: {
-      ...process.env,
-      OPENDB_PGWIRE_HOST: "127.0.0.1",
-      OPENDB_PGWIRE_PORT: String(options.localPgwirePort)
-    },
+    env: pgwireClientEnv(options),
     timeoutMs: options.timeoutMs
   });
   const lastLine = output.stdout.trim().split("\n").pop() ?? "";
@@ -612,6 +649,69 @@ async function waitForRecoveredCondition(
       }
     }
   );
+}
+
+// Provisioned on first use: `--print-plan` documents the steps without writing
+// any credential material.
+let pgwireRun: PgwireRun | undefined;
+
+function pgwireCredentials(): PgwireRun {
+  pgwireRun ??= preparePgwireRun({ label: "k3s-smoke" });
+  return pgwireRun;
+}
+
+// The node pods read their verifier from a Secret, so the smoke provisions both
+// Secrets from this run's own material: the document the node loads, and the
+// login its clients authenticate with. `--from-file` keeps the password off the
+// kubectl command line.
+async function applyPgwireSecrets(options: SmokeOptions): Promise<void> {
+  const credentials = pgwireCredentials();
+  const secrets = [
+    {
+      args: [
+        "create",
+        "secret",
+        "generic",
+        PGWIRE_VERIFIER_SECRET.name,
+        `--from-file=${PGWIRE_VERIFIER_SECRET.key}=${credentials.verifierFile}`
+      ],
+      name: PGWIRE_VERIFIER_SECRET.name
+    },
+    {
+      args: [
+        "create",
+        "secret",
+        "generic",
+        PGWIRE_CLIENT_SECRET.name,
+        `--from-literal=${PGWIRE_CLIENT_SECRET.userKey}=${credentials.user}`,
+        `--from-file=${PGWIRE_CLIENT_SECRET.passwordKey}=${credentials.passwordFile}`
+      ],
+      name: PGWIRE_CLIENT_SECRET.name
+    }
+  ];
+
+  for (const secret of secrets) {
+    const yaml = await captureCommand(
+      options.kubectl,
+      [...secret.args, "-n", options.namespace, "--dry-run=client", "-o", "yaml"],
+      { timeoutMs: options.timeoutMs }
+    );
+    await run(options.kubectl, ["apply", "-f", "-"], {
+      input: yaml.stdout,
+      timeoutMs: options.timeoutMs
+    });
+    console.log(`pgwire: applied Secret ${secret.name}`);
+  }
+}
+
+// The pgwire clients read the same login from the environment they are spawned
+// with, which never puts the password on a command line.
+function pgwireClientEnv(options: SmokeOptions): NodeJS.ProcessEnv {
+  return pgwireCredentials().childEnv({
+    ...process.env,
+    OPENDB_PGWIRE_HOST: "127.0.0.1",
+    OPENDB_PGWIRE_PORT: String(options.localPgwirePort)
+  });
 }
 
 async function ensureNamespace(options: SmokeOptions): Promise<void> {
