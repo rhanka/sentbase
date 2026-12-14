@@ -62,18 +62,28 @@ killed externally after 1 381 s during a load spike and the next run went throug
 - Gates run on the new image: `make lint`, `make test`, `make check-no-python`, `make scope-check`,
   `make check-image-inputs`.
 
-## Known breach, outside this branch's scope
+## Admission
 
-The admission register enumerates every pin of `tools/Dockerfile.pins`, so one added pin drifts two committed
-artefacts. Measured on this branch, and green on the stashed baseline:
+The register enumerates every pin of `tools/Dockerfile.pins`, so the new base needed one scan and one recomputation:
+`admission/evidence/images/c5040cd5…5b51.json` (52 apk packages, `os-release` wolfi/20230201, bash, no unpackaged
+executable, closure verified) and `admission/verdicts.json` + `REPORT.md` at 419 subjects / 51 blocked. The
+`toolchain` row verdict is **blocked**, 27 reasons, no covering decision:
 
-- `make test-admission`: 1 failed / 339 passed — `tests/admission/register.test.ts:322` expects 37 distinct
-  digests (now 38) and line 323 expects 4 pins (now 5).
-- `make check-admission-offline`: exit 2 (`exit 0` on the baseline) — no `admission/evidence/images/<digest>.json`
-  for `ghcr.io/rhanka/base/node-dev` and `admission/verdicts.json` + `REPORT.md` are stale.
+- 21 `copyleft`: apk `apk-tools`, `bash`, `busybox`, `readline`, `gdbm`, `git`, `glibc-2.44`, `glibc-2.44-locale-posix`,
+  `ld-linux-2.44`, `libcrypt1-2.44`, `libxcrypt`, `libsepol`, `libidn2`, `libunistring`, `libgcc`, `libstdc++`,
+  `libatomic`, `keyutils-libs`, `libcom_err`, `ca-certificates-bundle`, `zlib`.
+- 5 `licence-not-allowed`: `libldap-2.7` and `lmdb` (`OLDAP-2.8`), `libselinux` (`libselinux-1.0`), `sqlite-libs` (`blessing`), `tzdata` (`CC-PDDC`).
+- 1 `python-present`: 11 `.py` files, all under `/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/` — node-gyp's
+  gyp scripts shipped inside npm. The evidence records no interpreter, no Python library, no Python apk package.
 
-Follow-up, in that order: `make admission-scan IMAGES=ghcr.io/rhanka/base/node-dev` (network), then
-`make admission-verdicts`, then the two literals in the register test. Necessary before any PR.
+A blocked `toolchain` row never fails a gate: the scope is outside `policy.gatedScopes` (`release`,
+`operator-only`), and every toolchain image on `main` is blocked too — `node:26-bookworm` with 907 reasons,
+`rust:bookworm` with 893. `tests/admission/register.test.ts` asserts the new counts of `tools/Dockerfile.pins`
+entries (38 distinct digests, 5 pins); no assertion was loosened, and no decision or waiver was added.
+
+Pin usage after the switch: `nodedev`, `musl` and `actionlint` are read by the `Makefile`; `rust` and `node` are read
+by `tools/check-image-inputs.mjs` only (all four stages must stay digest-pinned), and `node` also feeds admission rule 8.
+They stay in place, unused as build inputs.
 
 ## Rollback
 
