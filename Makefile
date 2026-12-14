@@ -440,14 +440,46 @@ OPENDB_HEALTH_PORT ?= 28080
 OPENDB_DATA_DIR    ?= $(WORKTREE)/tmp/opendb-$(ENV)
 OPENDB_CONTAINER   ?= sentbase-$(ENV)
 
+# The disposable login of the local DB workflow: it exists only for the loopback
+# container these targets start, never for a deployment. Both variables are
+# exported, so the verifier and the client take the same bytes, and they can be
+# overridden from the environment to use another credential.
+OPENDB_PGWIRE_USER ?= opendb
+OPENDB_PGWIRE_PASSWORD ?= local-db-password
+export OPENDB_PGWIRE_USER OPENDB_PGWIRE_PASSWORD
+# The verifier is staged in the worktree and mounted read-only at a fixed path.
+OPENDB_VERIFIER_DIR   ?= $(WORKTREE)/tmp/opendb-verifier-$(ENV)
+OPENDB_VERIFIER_PATH  := $(OPENDB_VERIFIER_DIR)/verifiers.json
+OPENDB_VERIFIER_MOUNT := /etc/opendb/pgwire
+OPENDB_VERIFIER_MOUNTED := $(OPENDB_VERIFIER_MOUNT)/verifiers.json
+OPENDB_VERIFIER_STAGED = $(patsubst $(WORKTREE)/%,/workspace/%,$(OPENDB_VERIFIER_PATH))
+
+# BR01-EX2: the local container loads a verifier file, so a disposable login is
+# derived on private stdin before the container starts. The file is then handed
+# to the image's own user in owner-readable mode, which is what the node loads.
+.PHONY: db-verifier
+db-verifier: image npm-ci ## DB: derive the disposable pgwire verifier file db-up mounts
+	@mkdir -p "$(OPENDB_VERIFIER_DIR)"
+	@rm -f "$(OPENDB_VERIFIER_PATH)"
+	@printf '[{"user":"%s","password_b64":"%s"}]' "$$OPENDB_PGWIRE_USER" \
+	  "$$(printf '%s' "$$OPENDB_PGWIRE_PASSWORD" | base64 -w0)" | \
+	  $(DOCKER_RUN) -i -e "VERIFIER_OUT=$(OPENDB_VERIFIER_STAGED)" $(TOOLCHAIN_IMAGE) \
+	  sh -ec 'exec node --import tsx tools/pgwire-verifier-cli.ts'
+	@docker run --rm --user 0 -v "$(OPENDB_VERIFIER_DIR):/verifiers" --entrypoint sh \
+	  "$$(cat tmp/ci/image-id)" -ec 'chown opendb:opendb /verifiers/verifiers.json && \
+	    chmod 0600 /verifiers/verifiers.json && \
+	    test "$$(stat -c %a:%u /verifiers/verifiers.json)" = "600:$$(id -u opendb)"'
+
 .PHONY: db-up
-db-up: image db-down ## Spawn the pinned runtime container with explicit ownership and loopback ports
+db-up: image db-down db-verifier ## Spawn the pinned runtime container with explicit ownership, a verifier mount and loopback ports
 	@mkdir -p "$(OPENDB_DATA_DIR)"
 	@docker run --rm --user 0 -v "$(OPENDB_DATA_DIR):/var/lib/opendb" --entrypoint sh \
 	  "$$(cat tmp/ci/image-id)" -ec 'chown opendb:opendb /var/lib/opendb'
 	docker run -d --name "$(OPENDB_CONTAINER)" -v "$(OPENDB_DATA_DIR):/var/lib/opendb" \
+	  -v "$(OPENDB_VERIFIER_DIR):$(OPENDB_VERIFIER_MOUNT):ro" \
 	  -p "127.0.0.1:$(OPENDB_PGWIRE_PORT):5432" -p "127.0.0.1:$(OPENDB_HEALTH_PORT):8080" \
-	  "$$(cat tmp/ci/image-id)" --node-id 1
+	  "$$(cat tmp/ci/image-id)" --node-id 1 \
+	  --pgwire-verifier-file "$(OPENDB_VERIFIER_MOUNTED)"
 
 .PHONY: db-down
 db-down: ## Stop the local opendb-node started by db-up
@@ -464,7 +496,8 @@ override export SQL := $(value SQL)
 db-query: npm-ci ## Query the local DB through the pinned Node toolchain: SQL="SELECT * FROM t"
 	@test -n "$$SQL" || { echo 'SQL is required'; exit 1; }
 	$(DOCKER_RUN) --network host -e SQL -e OPENDB_PGWIRE_HOST=127.0.0.1 \
-	  -e OPENDB_PGWIRE_PORT=$(OPENDB_PGWIRE_PORT) $(TOOLCHAIN_IMAGE) \
+	  -e OPENDB_PGWIRE_PORT=$(OPENDB_PGWIRE_PORT) -e OPENDB_PGWIRE_USER -e OPENDB_PGWIRE_PASSWORD \
+	  $(TOOLCHAIN_IMAGE) \
 	  sh -ec 'exec node --import tsx tools/pgwire-exec.ts "$$SQL"'
 
 .PHONY: db-status
