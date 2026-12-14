@@ -624,6 +624,14 @@ async fn run_statement(
                 tag: "BEGIN".to_owned(),
             });
         }
+        (Some(Statement::Commit), TxnState::Idle) => {
+            // Design §3.6: COMMIT outside a transaction answers 25P01 and
+            // proposes nothing. The session-layer COMMIT stays a no-op for
+            // programmatic callers; the wire protocol is stricter.
+            return Err(OpenDbError::Sql(
+                "25P01: there is no transaction in progress".to_owned(),
+            ));
+        }
         (_, TxnState::Failed) => {
             return Err(OpenDbError::Sql(
                 "25P02: current transaction is aborted, commands ignored until end of transaction block"
