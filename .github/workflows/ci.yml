@@ -77,7 +77,9 @@ jobs:
       - id: checked
         env:
           SCOPE_RANGE: ${{ github.event_name == 'pull_request' && format('origin/{0}...HEAD', github.base_ref) || format('origin/{0}...HEAD', github.event.repository.default_branch) }}
-        run: make lint check-ci check-manifests check-license check-admission-offline scope-check ci-source
+        # check-base-pull comes first: it proves the toolchain base is anonymously pullable before
+        # `make lint` builds an image FROM it, and it needs no Docker build of its own.
+        run: make check-base-pull lint check-ci check-manifests check-license check-admission-offline scope-check ci-source
 
   test:
     runs-on: ubuntu-latest
