@@ -153,10 +153,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
     using `secret_file.rs`. Test empty, oversized and inaccessible files and unsafe Unix modes.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 7a — Proof and server signature**
-  - [ ] In `pgwire/scram.rs`, implement constant-time proof verification and replay the RFC 7677
+- [x] **Lot 7a — Proof and server signature**
+  - [x] In `pgwire/scram.rs`, implement constant-time proof verification and replay the RFC 7677
     section 3 transcript through the server signature in a unit test.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 7b — Dummy challenge and server nonce**
   - [ ] In `pgwire/scram.rs`, add nonce generation and the dummy derivation used on both lookup paths.
     Test the dummy challenge's stability, salt length and shared count.

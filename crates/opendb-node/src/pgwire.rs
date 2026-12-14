@@ -1,3 +1,4 @@
+mod scram;
 mod secret_file;
 mod startup;
 mod tls;
