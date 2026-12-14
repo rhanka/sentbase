@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { parseAllDocuments } from "yaml";
 
+import { PGWIRE_VERIFIER_ENV, PGWIRE_VERIFIER_MOUNT, PGWIRE_VERIFIER_SECRET } from "./pgwire-run.js";
+
 type Manifest = Record<string, unknown>;
 
 const expectedNamespace = "opendb-system";
@@ -13,6 +15,17 @@ const expectedInitialPeers = [
   "1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000",
   "2=opendb-2.opendb-peer.opendb-system.svc.cluster.local:7000"
 ].join(",");
+// The stager runs as root, owns the copy it writes, and the node reads it as
+// this UID: one number, so a mount that satisfies the loader cannot drift from
+// the pod that uses it.
+const runtimeUid = 10001;
+const verifierSecretMount = "/run/opendb/pgwire-secret";
+const verifierFileName = PGWIRE_VERIFIER_SECRET.key;
+const verifierMountPath = `${PGWIRE_VERIFIER_MOUNT}/${verifierFileName}`;
+// 0400 in decimal: the mode bits are a number, not an octal spelling.
+const ownerReadOnlyMode = 256;
+// An inline credential is the one thing a base manifest may never carry.
+const credentialEnvPattern = /(?:^|_)(?:password|passwd|pgpassword|secret|token)(?:$|_)/iu;
 
 function fail(message: string): never {
   console.error(message);
@@ -446,6 +459,118 @@ function assertStatefulSet(): void {
   const resources = requireRecordField(volumeSpec, "resources", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec");
   const requests = requireRecordField(resources, "requests", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources");
   expectEqual(requests.storage, "1Gi", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources.requests.storage");
+
+  assertPgwireVerifier(templateSpec, nodeContainer, env);
+}
+
+// The node refuses to bind without a verifier file, so the pod has to carry the
+// Secret, stage it at the one mode the loader reads and name it in the node's
+// own environment. Each piece is asserted separately: losing any one of them
+// leaves the manifest applicable but the cluster unusable.
+function assertPgwireVerifier(
+  templateSpec: Record<string, unknown>,
+  nodeContainer: Record<string, unknown>,
+  env: unknown[]
+): void {
+  const podContext = "StatefulSet/opendb.spec.template.spec";
+  const podSecurity = requireRecordField(templateSpec, "securityContext", podContext);
+  expectEqual(podSecurity.runAsNonRoot, true, `${podContext}.securityContext.runAsNonRoot`);
+  for (const field of ["runAsUser", "runAsGroup", "fsGroup"] as const) {
+    expectEqual(podSecurity[field], runtimeUid, `${podContext}.securityContext.${field}`);
+  }
+
+  const initContainers = requireArrayField(templateSpec, "initContainers", podContext);
+  const initContext = `${podContext}.initContainers`;
+  const stager = requireNamedRecord(initContainers, "pgwire-verifier", initContext);
+  const stagerContext = `${initContext}[name=pgwire-verifier]`;
+  expectEqual(initContainers.length, 1, initContext);
+  const command = requireStringArrayField(stager, "command", stagerContext);
+  expectEqual(command[0], "/bin/sh", `${stagerContext}.command[0]`);
+  const staging = command[command.length - 1] ?? "";
+  for (const fragment of [
+    "install -m 0400",
+    `-o ${runtimeUid}`,
+    `-g ${runtimeUid}`,
+    `${verifierSecretMount}/${verifierFileName}`,
+    verifierMountPath
+  ]) {
+    if (!staging.includes(fragment)) {
+      fail(`${stagerContext}.command must include ${formatValue(fragment)}`);
+    }
+  }
+  const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
+  expectEqual(stagerSecurity.runAsUser, 0, `${stagerContext}.securityContext.runAsUser`);
+  expectEqual(stagerSecurity.allowPrivilegeEscalation, false, `${stagerContext}.securityContext.allowPrivilegeEscalation`);
+  const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
+  const secretMount = requireNamedRecord(stagerMounts, "pgwire-verifier-secret", `${stagerContext}.volumeMounts`);
+  expectEqual(secretMount.mountPath, verifierSecretMount, `${stagerContext}.volumeMounts[name=pgwire-verifier-secret].mountPath`);
+  expectEqual(secretMount.readOnly, true, `${stagerContext}.volumeMounts[name=pgwire-verifier-secret].readOnly`);
+  const stagedMount = requireNamedRecord(stagerMounts, "pgwire-verifier", `${stagerContext}.volumeMounts`);
+  expectEqual(stagedMount.mountPath, PGWIRE_VERIFIER_MOUNT, `${stagerContext}.volumeMounts[name=pgwire-verifier].mountPath`);
+
+  assertValueEnv(env, PGWIRE_VERIFIER_ENV, verifierMountPath, "StatefulSet/opendb container opendb-node.env");
+
+  const nodeMounts = requireArrayField(nodeContainer, "volumeMounts", "StatefulSet/opendb container opendb-node");
+  const nodeMount = requireNamedRecord(nodeMounts, "pgwire-verifier", "StatefulSet/opendb container opendb-node.volumeMounts");
+  expectEqual(nodeMount.mountPath, PGWIRE_VERIFIER_MOUNT, "StatefulSet/opendb container opendb-node.volumeMounts[name=pgwire-verifier].mountPath");
+  expectEqual(nodeMount.readOnly, true, "StatefulSet/opendb container opendb-node.volumeMounts[name=pgwire-verifier].readOnly");
+
+  const volumes = requireArrayField(templateSpec, "volumes", podContext);
+  const volumeContext = `${podContext}.volumes`;
+  const secretVolume = requireNamedRecord(volumes, "pgwire-verifier-secret", volumeContext);
+  const secretSpec = requireRecordField(secretVolume, "secret", `${volumeContext}[name=pgwire-verifier-secret]`);
+  expectEqual(secretSpec.secretName, PGWIRE_VERIFIER_SECRET.name, `${volumeContext}[name=pgwire-verifier-secret].secret.secretName`);
+  expectEqual(secretSpec.defaultMode, ownerReadOnlyMode, `${volumeContext}[name=pgwire-verifier-secret].secret.defaultMode`);
+  const items = requireArrayField(secretSpec, "items", `${volumeContext}[name=pgwire-verifier-secret].secret`);
+  const item = requireRecord(items[0], `${volumeContext}[name=pgwire-verifier-secret].secret.items[0]`);
+  expectEqual(item.key, PGWIRE_VERIFIER_SECRET.key, `${volumeContext}[name=pgwire-verifier-secret].secret.items[0].key`);
+  expectEqual(item.path, verifierFileName, `${volumeContext}[name=pgwire-verifier-secret].secret.items[0].path`);
+
+  const stagedVolume = requireNamedRecord(volumes, "pgwire-verifier", volumeContext);
+  const emptyDir = requireRecordField(stagedVolume, "emptyDir", `${volumeContext}[name=pgwire-verifier]`);
+  expectEqual(emptyDir.medium, "Memory", `${volumeContext}[name=pgwire-verifier].emptyDir.medium`);
+}
+
+// The base manifests provision no credential of their own: a Secret committed
+// here would put a password or a verifier in the repository, and an inline
+// password environment entry would put one in the cluster's own history.
+function assertNoCredentialLiterals(): void {
+  for (const [key, manifest] of manifestsByKey) {
+    if (manifest.kind === "Secret") {
+      fail(`${key} must not carry a credential; provision it out of band as deploy/k8s/README.md describes`);
+    }
+    for (const entry of containerEnvironments(manifest)) {
+      const name = typeof entry.name === "string" ? entry.name : "";
+      if (entry.value !== undefined && credentialEnvPattern.test(name)) {
+        fail(`${key} env ${formatValue(name)} must come from a Secret reference, not an inline value`);
+      }
+    }
+  }
+}
+
+/** Every environment entry of every container and init container in one manifest. */
+function containerEnvironments(manifest: Manifest): Array<Record<string, unknown>> {
+  const spec = manifest.kind === "Pod" ? manifest.spec : undefined;
+  const templateSpec = isRecord(manifest.spec) && isRecord(manifest.spec.template)
+    ? manifest.spec.template.spec
+    : spec;
+  if (!isRecord(templateSpec)) {
+    return [];
+  }
+  const containers = Array.isArray(templateSpec.containers) ? templateSpec.containers : [];
+  const initContainers = Array.isArray(templateSpec.initContainers) ? templateSpec.initContainers : [];
+  const entries: Array<Record<string, unknown>> = [];
+  for (const container of [...containers, ...initContainers]) {
+    if (!isRecord(container) || !Array.isArray(container.env)) {
+      continue;
+    }
+    for (const entry of container.env) {
+      if (isRecord(entry)) {
+        entries.push(entry);
+      }
+    }
+  }
+  return entries;
 }
 
 const requiredResources: Array<[kind: string, name: string]> = [
@@ -458,6 +583,8 @@ const requiredResources: Array<[kind: string, name: string]> = [
   ["RoleBinding", "opendb-operator"],
   ["Deployment", "opendb-operator"]
 ];
+
+assertNoCredentialLiterals();
 
 for (const [kind, name] of requiredResources) {
   requireManifest(kind, name);
