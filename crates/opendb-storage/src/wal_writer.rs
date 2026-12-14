@@ -898,6 +898,69 @@ mod tests {
         );
     }
 
+    /// PR #90 review P2-2: when a single writer round splits across the v2
+    /// frame cap and the second chunk fails its fsync, the first chunk stays
+    /// durable and acknowledged, while the failing chunk, every later request
+    /// in the round, and any empty probe in the round all fail with the fence.
+    #[tokio::test]
+    async fn writer_fails_second_split_chunk_after_first_became_durable() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let text_len = 9 * 1024 * 1024;
+        assert!(
+            2 * text_len > MAX_WAL_GROUP_JSON_LEN,
+            "two 9 MiB requests must split into two chunks"
+        );
+        let first = insert_record(1, 10, "1", &"a".repeat(text_len));
+        let second = insert_record(2, 11, "2", &"b".repeat(text_len));
+        let third = insert_record(3, 12, "3", "trailing");
+
+        wal.fail_sync_on(2);
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let first_reply = enqueue(&sender, first.clone());
+        let second_reply = enqueue(&sender, second);
+        let third_reply = enqueue(&sender, third);
+        let probe_reply = enqueue_batch(&sender, Vec::new());
+        drop(sender);
+        writer_loop(
+            wal.clone(),
+            receiver,
+            "0".parse().expect("maximum delay"),
+            async |_| {},
+        )
+        .await;
+
+        let durable_len = first_reply
+            .await
+            .expect("first reply")
+            .expect("first split chunk must commit durably");
+        assert!(
+            second_reply.await.expect("second reply").is_err(),
+            "second split chunk must fail on the injected fsync error"
+        );
+        assert!(
+            third_reply.await.expect("third reply").is_err(),
+            "trailing request after the failed chunk must fail with the fence"
+        );
+        assert!(
+            probe_reply.await.expect("probe reply").is_err(),
+            "probe in a fenced round must never report a length"
+        );
+        assert_eq!(wal.sync_count(), 2, "chunk 1 succeeded, chunk 2 failed");
+        assert!(wal.failure().is_some(), "second chunk failure fences WAL");
+        assert_eq!(
+            std::fs::metadata(&path).expect("WAL length").len(),
+            durable_len,
+            "failed second chunk leaves no trailing bytes on disk"
+        );
+        assert_eq!(
+            wal.read_all().await.expect("read durable prefix"),
+            vec![first],
+            "only the first split chunk is durable"
+        );
+    }
+
     #[tokio::test]
     async fn writer_empty_probe_returns_current_durable_len() {
         let temp = tempfile::tempdir().expect("temp");

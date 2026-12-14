@@ -464,4 +464,54 @@ mod tests {
         // Bootstrap + CreateTable + first insert + fresh insert.
         assert_eq!(records.len(), 4);
     }
+
+    /// PR #90 review P2-2: exercises the `(true, None)` probe arm when a round
+    /// carries only an oversized request (rejected with 54000 before any WAL
+    /// append) alongside an empty probe.
+    #[tokio::test]
+    async fn commit_worker_probe_in_oversized_only_round_returns_durable_len() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root_range = RootRange::new(temp.path());
+        root_range.ensure_bootstrapped().await.expect("bootstrap");
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let (table_tx, table_rx) = oneshot::channel();
+        sender
+            .try_send(CommitRequest {
+                records: vec![user_table_record()],
+                reply: table_tx,
+            })
+            .expect("send table");
+        let worker_task = tokio::spawn(worker_loop(root_range.clone(), receiver));
+        let expected_len = table_rx.await.expect("table reply").expect("create table");
+
+        // Enqueue an oversized request and an empty probe into the next round.
+        let (over_tx, over_rx) = oneshot::channel();
+        let (probe_tx, probe_rx) = oneshot::channel();
+        let oversized = user_row_with_text(10, 100, 1, MAX_WAL_GROUP_JSON_LEN);
+        sender
+            .try_send(CommitRequest {
+                records: vec![oversized],
+                reply: over_tx,
+            })
+            .expect("send oversized");
+        sender
+            .try_send(CommitRequest {
+                records: Vec::new(),
+                reply: probe_tx,
+            })
+            .expect("send probe");
+        drop(sender);
+        worker_task.await.expect("worker exits cleanly");
+
+        let err = over_rx
+            .await
+            .expect("oversized reply")
+            .expect_err("oversized request must fail");
+        assert!(err.to_string().contains("54000"), "unexpected error: {err}");
+        let probed_len = probe_rx
+            .await
+            .expect("probe reply")
+            .expect("healthy WAL probe returns durable length");
+        assert_eq!(probed_len, expected_len);
+    }
 }
