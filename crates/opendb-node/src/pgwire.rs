@@ -689,12 +689,16 @@ fn statement_clock(database: &Session) -> i64 {
         .unwrap_or_else(now_micros)
 }
 
-/// Opens the pipeline's implicit transaction on its first Execute.
+/// Opens the pipeline's implicit transaction on its first Execute. A replay
+/// session (a Raft-backed node or a forwarding follower) keeps every statement
+/// an autocommit unit: an implicit BEGIN there opens the transaction-prefix
+/// replay, which refuses DDL and COPY (0A000). PostgreSQL's implicit
+/// transaction covers one statement anyway.
 async fn ensure_transaction(
     database: &mut Session,
     session: &mut ExtendedSession,
 ) -> Result<(), OpenDbError> {
-    if session.txn == TxnState::Idle {
+    if session.txn == TxnState::Idle && !database.is_replay_session() {
         database.execute(Statement::Begin).await?;
         session.txn = TxnState::Implicit;
     }
@@ -4087,6 +4091,71 @@ mod tests {
         );
         let records = leader_root.replay().await.expect("leader replay");
         assert_eq!(records.len(), 3, "bootstrap + create + one forwarded insert");
+    }
+
+    /// ChatGPT linear review P1 (extended-protocol compatibility): a pipeline
+    /// statement is its own implicit transaction, so a prepared CREATE TABLE
+    /// runs on a Raft leader instead of entering the explicit-transaction
+    /// replay restrictions and failing 0A000 (design §3.6).
+    #[tokio::test]
+    async fn extended_create_table_runs_on_a_raft_backed_leader() {
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let peers = vec![RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_owned(),
+        }];
+        let (root, server) = RootRange::new_raft_backed(directory.path(), 0, peers)
+            .await
+            .expect("raft root range");
+        server.initialize_cluster().await.expect("init cluster");
+        #[cfg(feature = "test-forward-auth")]
+        server.elect_fixture().await.expect("elect fixture");
+        let server = Arc::new(server);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !server.is_leader(0).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("elect a root range leader");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range_peer_server(root, server.clone())
+                .await
+                .expect("open shared"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+        let addr = listener.local_addr().expect("pgwire addr");
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("ddl", "CREATE TABLE raft_ddl (id INT PRIMARY KEY)", &[]),
+                bind_msg("", "ddl", &[], &[], &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(
+            error_code_or_empty(&frames),
+            "",
+            "a prepared CREATE TABLE must not enter the replay restrictions: {frames:?}"
+        );
+        assert_eq!(tags(&frames), "12CZ", "{frames:?}");
+        assert_eq!(
+            query(&mut stream, "INSERT INTO raft_ddl VALUES (1)")
+                .await
+                .expect("insert"),
+            (0, None),
+            "the table the pipeline created is usable"
+        );
+        server.shutdown().await.expect("shutdown");
     }
 
     /// ChatGPT linear review P1 (transaction clock lost): statements are
