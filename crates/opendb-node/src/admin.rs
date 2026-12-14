@@ -241,11 +241,29 @@ async fn handle_merge_body(state: &AdminState, body: &[u8]) -> AdminResponse {
     }
 }
 
-pub async fn serve(addr: SocketAddr, state: AdminState) -> anyhow::Result<()> {
-    if !addr.ip().is_loopback() && !crate::config::allow_unauthenticated_remote_from_env() {
-        return Err(crate::config::admin_addr_refused_error(addr).into());
-    }
-    let listener = TcpListener::bind(addr)
+pub async fn serve(
+    addr: SocketAddr,
+    state: AdminState,
+    allow_unauthenticated_remote: bool,
+) -> anyhow::Result<()> {
+    serve_with_binder(addr, state, allow_unauthenticated_remote, |addr| {
+        TcpListener::bind(addr)
+    })
+    .await
+}
+
+async fn serve_with_binder<F, Fut>(
+    addr: SocketAddr,
+    state: AdminState,
+    allow_unauthenticated_remote: bool,
+    bind: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<TcpListener>>,
+{
+    crate::config::validate_admin_addr(addr, allow_unauthenticated_remote)?;
+    let listener = bind(addr)
         .await
         .with_context(|| format!("bind admin listener on {addr}"))?;
     tracing::info!(%addr, "admin listener ready");
@@ -471,14 +489,119 @@ mod tests {
     async fn serve_refuses_non_loopback_address_before_binding() {
         let (_temp, session) = open_database_with_table().await;
         let state = AdminState { session };
-        for raw in ["0.0.0.0:7300", "[::]:7300", "192.168.1.10:7300"] {
+        for raw in [
+            "0.0.0.0:7300",
+            "[::]:7300",
+            "192.168.1.10:7300",
+            "[::ffff:0.0.0.0]:7300",
+            "[::ffff:10.0.0.1]:7300",
+            "[::ffff:127.0.0.1]:7300",
+        ] {
             let addr: SocketAddr = raw.parse().unwrap();
-            let err = serve(addr, state.clone()).await.unwrap_err();
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                serve(addr, state.clone(), false),
+            )
+            .await
+            .expect("serve refusal must return immediately without binding")
+            .unwrap_err();
             let message = err.to_string();
             assert!(
-                message.contains(crate::config::ADMIN_ADDR_ENV),
-                "expected env var name in error for {raw}: {message}"
+                message.contains(crate::config::ADMIN_ADDR_ENV)
+                    && message.contains(crate::config::ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV)
+                    && message.contains(&addr.to_string()),
+                "expected env var names and address in error for {raw}: {message}"
             );
+
+            let binder_err = serve_with_binder(addr, state.clone(), false, |_| async {
+                panic!("binder must not be invoked when {raw} is refused")
+            })
+            .await
+            .unwrap_err();
+            assert!(binder_err.to_string().contains(&addr.to_string()));
         }
+    }
+
+    #[test]
+    fn serve_warns_on_escape_hatch_before_binding() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        let (_temp, session) = runtime.block_on(open_database_with_table());
+        let state = AdminState { session };
+        let addr: SocketAddr = "0.0.0.0:7300".parse().unwrap();
+
+        let (result, logs) = crate::config::tests::capture_warn_logs(|| {
+            runtime.block_on(serve_with_binder(addr, state, true, |_| async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "stub bind",
+                ))
+            }))
+        });
+
+        assert!(result.is_err(), "stub bind error should propagate");
+        assert!(logs.contains("WARN"), "expected WARN log, got: {logs}");
+        assert!(
+            logs.contains(crate::config::ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV),
+            "expected escape hatch env var in log: {logs}"
+        );
+        assert!(
+            logs.contains("0.0.0.0:7300"),
+            "expected address in log: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_binds_loopback_without_escape_hatch() {
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            serve_with_binder(
+                "127.0.0.1:0".parse().unwrap(),
+                state,
+                false,
+                |addr| async move {
+                    let listener = TcpListener::bind(addr).await?;
+                    let _ = addr_tx.send(listener.local_addr()?);
+                    Ok(listener)
+                },
+            )
+            .await
+        });
+
+        let bound_addr = tokio::time::timeout(std::time::Duration::from_secs(2), addr_rx)
+            .await
+            .expect("timed out waiting for loopback bind")
+            .expect("receive bound addr");
+        assert!(bound_addr.ip().is_loopback());
+
+        let mut stream = TcpStream::connect(bound_addr)
+            .await
+            .expect("connect to loopback admin listener");
+        let body = br#"{"sourceRangeId":1,"splitKey":"accounts/5"}"#;
+        let request = format!(
+            "POST /admin/ranges/split HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write headers");
+        stream.write_all(body).await.expect("write body");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let response_text = String::from_utf8_lossy(&response);
+        assert!(
+            response_text.starts_with("HTTP/1.1 202 Accepted\r\n"),
+            "unexpected response: {response_text}"
+        );
+
+        handle.abort();
     }
 }

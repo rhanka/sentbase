@@ -28,7 +28,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = NodeConfig::parse();
-    config.validate_admin_addr()?;
+    let allow_unauthenticated_remote_admin = config.validate_admin_addr()?;
     // The pair and the policy are loaded once, here: a configuration this node
     // cannot present stops it before either startup mode binds a listener.
     let pgwire_tls = pgwire::tls_offering(
@@ -93,7 +93,11 @@ async fn main() -> anyhow::Result<()> {
             maintain_root_range_bootstrap(Arc::clone(&shared), std::time::Duration::from_secs(1));
         tokio::try_join!(
             health_server,
-            admin::serve(config.admin_addr, admin_state),
+            admin::serve(
+                config.admin_addr,
+                admin_state,
+                allow_unauthenticated_remote_admin
+            ),
             pgwire::serve(
                 config.pgwire_addr,
                 Arc::clone(&shared),
@@ -113,7 +117,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tokio::try_join!(
             health_server,
-            admin::serve(config.admin_addr, admin_state),
+            admin::serve(
+                config.admin_addr,
+                admin_state,
+                allow_unauthenticated_remote_admin
+            ),
             pgwire::serve(
                 config.pgwire_addr,
                 Arc::clone(&shared),
