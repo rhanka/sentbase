@@ -137,12 +137,13 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Add TLS flags and env settings in `config.rs`. Validate and pass one shared TLS configuration
     through `main.rs` and `pgwire.rs` for both node modes. Test invalid configuration before bind.
   - [x] Lot gate — `make test-node poc-musl`.
-- [ ] **Lot 5c — Special startup packets**
-  - [ ] Finish probe ordering, repeat and inside-TLS rejection and silent 16-byte CancelRequest
+- [x] **Lot 5c — Special startup packets**
+  - [x] Finish probe ordering, repeat and inside-TLS rejection and silent 16-byte CancelRequest
     handling in `pgwire/startup.rs`. In its tests assert `N` then startup on the same socket,
     silence on cancel and no plaintext retry after TLS handshake failure. Check that a stalled
-    TLS handshake expires under the original accept deadline.
-  - [ ] Lot gate — `make test-node`.
+    TLS handshake expires under the original accept deadline. Close a refused TLS peer cleanly:
+    the FATAL is followed by a flushed `close_notify` instead of a bare drop.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 6a — Verifier format**
   - [ ] In `pgwire/verifiers.rs`, require a nonempty user list, valid keys and salts, unique users
     and exact iteration equality within 4,096–100,000 inclusive. Test malformed records, both range
