@@ -22,6 +22,9 @@
 mod final_message;
 mod first;
 
+pub(crate) use final_message::{auth_message, parse_final};
+pub(crate) use first::parse_initial;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::digest::{SHA256, digest};

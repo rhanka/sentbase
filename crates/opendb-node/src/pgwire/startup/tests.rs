@@ -980,3 +980,304 @@ async fn a_stalled_handshake_expires_under_the_accept_deadline() {
         Some(RejectReason::Timeout)
     );
 }
+
+/// The password the SCRAM fixture record is derived for, and its salt and count.
+const SCRAM_PASSWORD: &[u8] = b"pencil";
+const SCRAM_SALT: [u8; 16] = [7_u8; 16];
+const SCRAM_ITERATIONS: u32 = 4096;
+
+/// One HMAC-SHA-256 tag, as the SCRAM key derivations take it.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+        .as_ref()
+        .try_into()
+        .expect("an HMAC-SHA-256 tag")
+}
+
+/// The client key, stored key and server key one password derives, the way a
+/// SCRAM client derives them.
+fn scram_keys(password: &[u8], salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let mut salted = [0_u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(iterations).expect("iterations"),
+        salt,
+        password,
+        &mut salted,
+    );
+    let client_key = hmac_sha256(&salted, b"Client Key");
+    let stored_key: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &client_key)
+        .as_ref()
+        .try_into()
+        .expect("a SHA-256 digest");
+    let server_key = hmac_sha256(&salted, b"Server Key");
+    (client_key, stored_key, server_key)
+}
+
+/// A verifier file listing `alice` alone, derived from `SCRAM_PASSWORD`.
+fn scram_verifiers() -> Arc<super::super::verifiers::Verifiers> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let (_client, stored, server) = scram_keys(SCRAM_PASSWORD, &SCRAM_SALT, SCRAM_ITERATIONS);
+    let document = serde_json::json!({
+        "iterations": SCRAM_ITERATIONS,
+        "dummy_key": STANDARD.encode([9_u8; 32]),
+        "users": [{
+            "user": "alice",
+            "verifier": format!(
+                "SCRAM-SHA-256${}:{}${}:{}",
+                SCRAM_ITERATIONS,
+                STANDARD.encode(SCRAM_SALT),
+                STANDARD.encode(stored),
+                STANDARD.encode(server),
+            ),
+        }],
+    });
+    Arc::new(
+        super::super::verifiers::parse(document.to_string().as_bytes()).expect("verifier fixture"),
+    )
+}
+
+/// Runs one SCRAM pre-auth phase on a loopback socket with an explicit budget.
+async fn serve_scram(
+    budget: Duration,
+    verifiers: Arc<super::super::verifiers::Verifiers>,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<Option<RejectReason>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let bind = listener.local_addr().expect("listener addr");
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (stream, _peer) = listener.accept().await.expect("accept");
+        let reason = negotiate(
+            stream,
+            AuthMode::Scram(verifiers),
+            Instant::now() + budget,
+            TlsOffering::plaintext(),
+        )
+        .await
+        .err();
+        let _ = ended_tx.send(reason);
+    });
+    (bind, ended_rx)
+}
+
+/// Wraps one SASL payload in its `p` frame.
+fn sasl_frame(payload: &[u8]) -> Vec<u8> {
+    let mut message = vec![b'p'];
+    message.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    message.extend_from_slice(payload);
+    message
+}
+
+/// Sends one SASL frame.
+async fn send_sasl<S>(stream: &mut S, payload: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
+    stream
+        .write_all(&sasl_frame(payload))
+        .await
+        .expect("write SASL frame");
+}
+
+/// Runs one SCRAM exchange as a client with `password`, the startup packet for
+/// `user` already sent. `Ok` carries the verified server-final signature;
+/// `Err` carries the sqlstate and text of the one FATAL refusal, after checking
+/// the server then closed.
+async fn scram_exchange<S>(
+    stream: &mut S,
+    user: &str,
+    password: &[u8],
+) -> Result<String, (String, String)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let code = |payload: &[u8]| i32::from_be_bytes(payload[..4].try_into().expect("auth code"));
+    let (tag, payload) = read_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(code(&payload), 10);
+    assert_eq!(&payload[4..], b"SCRAM-SHA-256\0\0");
+    let bare = format!("n={user},r=testclientnonce123");
+    let mut message = b"n,,".to_vec();
+    message.extend_from_slice(bare.as_bytes());
+    let mut initial = b"SCRAM-SHA-256\0".to_vec();
+    initial.extend_from_slice(&(message.len() as i32).to_be_bytes());
+    initial.extend_from_slice(&message);
+    send_sasl(stream, &initial).await;
+    let (tag, payload) = read_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(code(&payload), 11);
+    let server_first = String::from_utf8(payload[4..].to_vec()).expect("server-first utf8");
+    let field = |name: &str| {
+        server_first
+            .split(',')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .expect("challenge field")
+            .to_owned()
+    };
+    let server_nonce = field("r");
+    assert!(
+        server_nonce.starts_with("testclientnonce123"),
+        "{server_nonce}"
+    );
+    let (client_key, stored_key, server_key) = scram_keys(
+        password,
+        &STANDARD.decode(field("s")).expect("salt"),
+        field("i").parse().expect("iterations"),
+    );
+    let without_proof = format!("c=biws,r={server_nonce}");
+    let transcript = format!("{bare},{server_first},{without_proof}");
+    let client_signature = hmac_sha256(&stored_key, transcript.as_bytes());
+    let mut proof = [0_u8; 32];
+    for index in 0..32 {
+        proof[index] = client_key[index] ^ client_signature[index];
+    }
+    send_sasl(
+        stream,
+        format!("{without_proof},p={}", STANDARD.encode(proof)).as_bytes(),
+    )
+    .await;
+    let (tag, payload) = read_frame(stream).await;
+    if tag == b'E' {
+        let fields = error_fields(&payload);
+        let get = |wanted: u8| {
+            fields
+                .iter()
+                .find(|(w, _)| *w == wanted)
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(get(b'S'), "FATAL", "{fields:?}");
+        let mut closing = [0_u8; 1];
+        assert_eq!(
+            stream.read(&mut closing).await.expect("read after FATAL"),
+            0
+        );
+        return Err((get(b'C'), get(b'M')));
+    }
+    assert_eq!(tag, b'R');
+    assert_eq!(code(&payload), 12);
+    let server_final = String::from_utf8(payload[4..].to_vec()).expect("server-final utf8");
+    assert_eq!(
+        server_final,
+        format!(
+            "v={}",
+            STANDARD.encode(hmac_sha256(&server_key, transcript.as_bytes()))
+        )
+    );
+    let (tag, payload) = read_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(code(&payload), 0);
+    Ok(server_final.strip_prefix("v=").expect("v=").to_owned())
+}
+
+#[tokio::test]
+async fn a_scram_exchange_admits_the_listed_login() {
+    let (addr, ended) = serve_scram(BUDGET, scram_verifiers()).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&startup_message(&[
+            ("user", "alice"),
+            ("database", "opendb"),
+        ]))
+        .await
+        .expect("write startup");
+    scram_exchange(&mut stream, "alice", SCRAM_PASSWORD)
+        .await
+        .expect("the listed login with its password");
+    assert_eq!(ended.await.expect("phase ended"), None);
+}
+
+#[tokio::test]
+async fn a_wrong_password_and_an_unknown_login_earn_one_credentials_fatal() {
+    // Both refusals have the same shape after the challenge: the unknown login
+    // was given a dummy salt, so nothing before the proof separates the cases.
+    for (user, password) in [("alice", b"wrong".as_slice()), ("mallory", SCRAM_PASSWORD)] {
+        let (addr, ended) = serve_scram(BUDGET, scram_verifiers()).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(&startup_message(&[("user", user)]))
+            .await
+            .expect("write startup");
+        let (code, message) = scram_exchange(&mut stream, user, password)
+            .await
+            .expect_err("a refused login");
+        assert_eq!(code, "28P01", "{user}");
+        assert_eq!(
+            message,
+            format!("password authentication failed for user \"{user}\""),
+            "{user}"
+        );
+        assert_eq!(
+            ended.await.expect("phase ended"),
+            Some(RejectReason::Credentials),
+            "{user}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_query_before_authentication_is_refused_not_run() {
+    // A simple-query frame where the initial response belongs is not SQL: only
+    // the `p` tag is read in this phase, and anything else is refused.
+    let (addr, ended) = serve_scram(BUDGET, scram_verifiers()).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&startup_message(&[("user", "alice")]))
+        .await
+        .expect("write startup");
+    let (tag, payload) = read_frame(&mut stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(
+        i32::from_be_bytes(payload[..4].try_into().expect("code")),
+        10
+    );
+    let query = b"SELECT 1\0";
+    let mut frame = vec![b'Q'];
+    frame.extend_from_slice(&((query.len() + 4) as u32).to_be_bytes());
+    frame.extend_from_slice(query);
+    stream.write_all(&frame).await.expect("write query");
+    let (code, message) = refusal(&mut stream).await;
+    assert_eq!(code, "08P01");
+    assert_eq!(message, "invalid SCRAM response");
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Framing)
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_sasl_exchange_expires_on_the_accept_deadline() {
+    // The second client message never arrives: the deadline taken at accept
+    // closes the socket silently, challenge already sent.
+    let (addr, ended) = serve_scram(Duration::from_millis(300), scram_verifiers()).await;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&startup_message(&[("user", "alice")]))
+        .await
+        .expect("write startup");
+    let (tag, _) = read_frame(&mut stream).await;
+    assert_eq!(tag, b'R');
+    let mut message = b"n,,n=alice,r=testclientnonce123".to_vec();
+    let mut initial = b"SCRAM-SHA-256\0".to_vec();
+    initial.extend_from_slice(&(message.len() as i32).to_be_bytes());
+    initial.append(&mut message);
+    send_sasl(&mut stream, &initial).await;
+    let (tag, _) = read_frame(&mut stream).await;
+    assert_eq!(tag, b'R');
+    assert!(
+        closed(&mut stream).await,
+        "the stalled exchange outlived its deadline"
+    );
+    assert_eq!(
+        ended.await.expect("phase ended"),
+        Some(RejectReason::Timeout)
+    );
+}
