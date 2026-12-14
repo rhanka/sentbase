@@ -70,6 +70,16 @@ pub(crate) enum TlsMode {
     Require,
 }
 
+impl TlsMode {
+    /// The setting this policy was selected with, for the startup event.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Require => "require",
+        }
+    }
+}
+
 /// What a listener offers a peer that probes for TLS before its startup packet.
 ///
 /// The pair travels as one value: a probe is answered `S` only when both the
@@ -84,8 +94,14 @@ pub(crate) struct TlsOffering {
 }
 
 impl TlsOffering {
-    /// A listener without a certificate: every probe is answered `N` and a
-    /// plaintext startup packet is admitted.
+    /// One listener's pair and policy, as the node loaded them before binding.
+    pub(crate) fn new(config: Option<Arc<rustls::ServerConfig>>, mode: TlsMode) -> Self {
+        Self { config, mode }
+    }
+
+    /// A listener without a certificate, for tests: every probe is answered `N`
+    /// and a plaintext startup packet is admitted.
+    #[cfg(test)]
     pub(crate) fn plaintext() -> Self {
         Self {
             config: None,
@@ -94,7 +110,7 @@ impl TlsOffering {
     }
 
     /// Whether a probe may be upgraded at all.
-    fn upgrades(&self) -> bool {
+    pub(crate) fn upgrades(&self) -> bool {
         self.config.is_some()
     }
 

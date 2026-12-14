@@ -1,3 +1,4 @@
+use crate::pgwire::TlsMode;
 use clap::Parser;
 use opendb_common::{OpenDbError, OpenDbResult};
 use opendb_consensus::root_range::{OpenDbRaftNodeId, RootRangeAuthority, RootRangePeer};
@@ -16,6 +17,23 @@ pub struct NodeConfig {
 
     #[arg(long, env = "OPENDB_PGWIRE_ADDR", default_value = "0.0.0.0:5432")]
     pub pgwire_addr: SocketAddr,
+
+    /// Certificate chain presented to a peer that asks for TLS, leaf first.
+    #[arg(long, env = "OPENDB_PGWIRE_TLS_CERT")]
+    pub pgwire_tls_cert: Option<PathBuf>,
+
+    /// Private key of that leaf: one unencrypted PEM block, owner-readable only.
+    #[arg(long, env = "OPENDB_PGWIRE_TLS_KEY")]
+    pub pgwire_tls_key: Option<PathBuf>,
+
+    /// `allow` admits a plaintext startup packet, `require` refuses it.
+    #[arg(
+        long,
+        env = "OPENDB_PGWIRE_TLS_MODE",
+        default_value = "allow",
+        value_parser = parse_pgwire_tls_mode
+    )]
+    pub pgwire_tls_mode: TlsMode,
 
     #[arg(long, env = "OPENDB_HEALTH_ADDR", default_value = "0.0.0.0:8080")]
     pub health_addr: SocketAddr,
@@ -139,6 +157,18 @@ pub struct InitialPeer {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InitialPeers(pub Vec<InitialPeer>);
 
+/// The transport policy one listener applies to a plaintext startup packet, as
+/// the operator selected it.
+fn parse_pgwire_tls_mode(value: &str) -> Result<TlsMode, String> {
+    match value {
+        "allow" => Ok(TlsMode::Allow),
+        "require" => Ok(TlsMode::Require),
+        _ => Err(format!(
+            "pgwire TLS mode {value:?} must be allow or require"
+        )),
+    }
+}
+
 fn parse_initial_peers_value(value: &str) -> Result<InitialPeers, String> {
     parse_initial_peers(value).map(InitialPeers)
 }
@@ -231,7 +261,7 @@ fn parse_initial_peers(value: &str) -> Result<Vec<InitialPeer>, String> {
 mod tests {
     use super::*;
     use opendb_consensus::root_range::RootRangeAuthority;
-    use std::{env, ffi::OsString, panic, sync::Mutex};
+    use std::{env, ffi::OsString, panic, path::Path, sync::Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -278,6 +308,61 @@ mod tests {
 
             assert_eq!(config.node_id, 2);
         });
+    }
+
+    #[test]
+    fn clap_defaults_the_pgwire_tls_policy_to_plaintext() {
+        // Read with the environment at rest: the test below selects `require`
+        // through a variable while holding the same lock.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+
+        assert_eq!(config.pgwire_tls_mode, TlsMode::Allow);
+        assert_eq!(config.pgwire_tls_cert, None);
+        assert_eq!(config.pgwire_tls_key, None);
+    }
+
+    #[test]
+    fn clap_reads_the_pgwire_tls_pair_and_mode() {
+        let config = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=1",
+            "--pgwire-tls-cert=/etc/opendb/tls/server-cert.pem",
+            "--pgwire-tls-key=/etc/opendb/tls/server-key.pem",
+            "--pgwire-tls-mode=require",
+        ])
+        .unwrap();
+
+        assert_eq!(config.pgwire_tls_mode, TlsMode::Require);
+        assert_eq!(
+            config.pgwire_tls_cert.as_deref(),
+            Some(Path::new("/etc/opendb/tls/server-cert.pem"))
+        );
+        assert_eq!(
+            config.pgwire_tls_key.as_deref(),
+            Some(Path::new("/etc/opendb/tls/server-key.pem"))
+        );
+    }
+
+    #[test]
+    fn clap_reads_the_pgwire_tls_mode_from_env() {
+        with_env_var("OPENDB_PGWIRE_TLS_MODE", "require", || {
+            let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+
+            assert_eq!(config.pgwire_tls_mode, TlsMode::Require);
+        });
+    }
+
+    #[test]
+    fn rejects_an_unknown_pgwire_tls_mode() {
+        let error =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=1", "--pgwire-tls-mode=on"])
+                .expect_err("an unknown mode");
+
+        assert!(
+            error.to_string().contains("must be allow or require"),
+            "{error}"
+        );
     }
 
     #[test]
