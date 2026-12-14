@@ -290,7 +290,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `BRANCH.md` in the last commit before merge.
 - [ ] **Lot 18 — Deployment and launcher verifier handoff (BR01-EX4)**
   - [x] Declare the lot and BR01-EX4 with the exact `deploy/**` and `tools/**` paths it covers.
-  - [ ] Mount the verifier as a read-only Secret copy the owner-only loader accepts: a staging init
+  - [x] Mount the verifier as a read-only Secret copy the owner-only loader accepts: a staging init
     container writes an owner-readable 0400 file for the pod's runtime UID, the node gets
     `OPENDB_PGWIRE_VERIFIER_FILE`, and clients read their password from a second Secret.
   - [ ] Document both Secret names and keys in `deploy/k8s/README.md`, and extend
