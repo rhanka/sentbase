@@ -12,8 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
+use super::super::{CopyLimits, serve_on_with_preauth};
 use super::{
-    AuthMode, MAX_STARTUP_PACKET_LEN, RejectReason, log_rejection, negotiate, startup_message,
+    AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, log_rejection, negotiate,
+    startup_message,
 };
 
 /// Formatted output of one capturing subscriber.
@@ -357,4 +359,121 @@ fn only_a_loopback_pair_is_trusted() {
     assert_eq!(AuthMode::select(bound, loopback), AuthMode::Transitional);
     assert_eq!(AuthMode::select(loopback, remote), AuthMode::Transitional);
     assert_eq!(AuthMode::select(bound, remote), AuthMode::Transitional);
+}
+
+/// Boots one ephemeral pgwire listener with explicit pre-auth limits. The
+/// returned temp dir keeps the durable files alive for the whole test.
+async fn serve_listener(limits: PreAuthLimits) -> (SocketAddr, tempfile::TempDir) {
+    use crate::database::SharedDatabase;
+    use opendb_consensus::root_range::RootRange;
+
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let root_range = RootRange::new(temp_dir.path());
+    root_range
+        .ensure_bootstrapped()
+        .await
+        .expect("bootstrap root range");
+    let shared = Arc::new(
+        SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+            .await
+            .expect("open shared database"),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let _ = serve_on_with_preauth(listener, shared, CopyLimits::default(), limits).await;
+    });
+    (addr, temp_dir)
+}
+
+/// Holds a pre-auth permit: the probe is answered, so the listener has accepted
+/// the connection and is waiting for its startup packet.
+async fn stall(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let probe = super::super::SSL_REQUEST_CODE.to_be_bytes();
+    stream.write_all(&frame(&probe)).await.expect("write probe");
+    let mut refusal = [0_u8; 1];
+    stream
+        .read_exact(&mut refusal)
+        .await
+        .expect("read the probe refusal");
+    assert_eq!(&refusal, b"N");
+    stream
+}
+
+/// Whether the peer is closed, and closed promptly rather than at the test's
+/// own timeout.
+async fn closed(stream: &mut TcpStream) -> bool {
+    let mut byte = [0_u8; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await,
+        Ok(Ok(0))
+    )
+}
+
+/// Runs one full startup on a fresh connection and consumes ReadyForQuery.
+async fn login(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let startup = startup_message(&[("user", "opendb"), ("database", "opendb")]);
+    stream.write_all(&startup).await.expect("write startup");
+    loop {
+        let (tag, _payload) = read_frame(&mut stream).await;
+        if tag == b'Z' {
+            return stream;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_listener_at_its_cap_closes_the_excess_socket() {
+    let limits = PreAuthLimits {
+        budget: Duration::from_millis(500),
+        cap: 2,
+    };
+    let (addr, _guard) = serve_listener(limits).await;
+    // Both permits are held by peers that answered a probe and stopped, so the
+    // listener is certainly at its cap.
+    let mut held = [stall(addr).await, stall(addr).await];
+    let mut excess = TcpStream::connect(addr).await.expect("connect");
+    assert!(
+        closed(&mut excess).await,
+        "the socket beyond the cap stayed open"
+    );
+    // The stalled peers then time out and hand their permits back, so the same
+    // listener admits a session again.
+    for stream in &mut held {
+        assert!(closed(stream).await, "a stalled peer outlived its deadline");
+    }
+    let _session = login(addr).await;
+}
+
+#[tokio::test]
+async fn a_failed_startup_hands_its_permit_back() {
+    let limits = PreAuthLimits {
+        budget: Duration::from_secs(5),
+        cap: 1,
+    };
+    let (addr, _guard) = serve_listener(limits).await;
+    // A packet naming two users is refused, and the only permit comes back
+    // before the next peer arrives.
+    let mut refused = TcpStream::connect(addr).await.expect("connect");
+    let duplicate = startup_message(&[("user", "alice"), ("user", "bob")]);
+    refused.write_all(&duplicate).await.expect("write startup");
+    let (tag, _payload) = read_frame(&mut refused).await;
+    assert_eq!(tag, b'E', "the malformed startup was not refused");
+    assert!(closed(&mut refused).await);
+    let _session = login(addr).await;
+}
+
+#[tokio::test]
+async fn an_authenticated_session_holds_no_permit() {
+    let limits = PreAuthLimits {
+        budget: Duration::from_secs(5),
+        cap: 1,
+    };
+    let (addr, _guard) = serve_listener(limits).await;
+    // The first connection is a full session by the time the second one starts
+    // its startup: a session still holding the only permit would close it.
+    let _first = login(addr).await;
+    let _second = login(addr).await;
 }
