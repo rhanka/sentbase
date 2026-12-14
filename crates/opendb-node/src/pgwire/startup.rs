@@ -13,15 +13,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 
+use super::scram::{ScramError, auth_message, parse_final, parse_initial};
+use super::verifiers::Verifiers;
 use super::{
     ConnectionStream, FramingError, PROTOCOL_VERSION_3, SSL_REQUEST_CODE, push_error_response_full,
-    read_i32, read_len, write_and_flush, write_authentication_ok,
+    push_message, read_i32, read_len, write_and_flush, write_authentication_ok,
 };
 
 /// Largest startup packet accepted, its length word included.
@@ -152,6 +156,8 @@ pub(crate) enum RejectReason {
     Framing,
     /// A well-framed request this server does not serve.
     Policy,
+    /// A well-formed proof for a login this server cannot admit.
+    Credentials,
     /// The pre-auth deadline expired before the phase ended.
     Timeout,
     /// A well-formed CancelRequest ended the connection, silently.
@@ -177,6 +183,7 @@ impl RejectReason {
             Self::Tls => "tls",
             Self::Framing => "framing",
             Self::Policy => "policy",
+            Self::Credentials => "credentials",
             Self::Timeout => "timeout",
             Self::Cancel => "cancel",
         }
@@ -188,13 +195,42 @@ impl RejectReason {
 /// A shipping binary only ever holds `Transitional`: the path it already had,
 /// which admits the peer until Lot 14 requires a verifier file. `Trust` exists
 /// in test builds alone, for a pair that is loopback at both ends, so the Rust
-/// wire tests reach a session and no shipping binary contains the arm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// wire tests reach a session and no shipping binary contains the arm. `Scram`
+/// carries the verifier file the exchange runs against; tests select it
+/// explicitly until the Lot 14 cutover makes it the shipping mode.
+#[derive(Clone)]
 pub(crate) enum AuthMode {
     #[cfg(test)]
     Trust,
     Transitional,
+    #[allow(dead_code)]
+    Scram(Arc<Verifiers>),
 }
+
+impl std::fmt::Debug for AuthMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(test)]
+            Self::Trust => formatter.write_str("Trust"),
+            Self::Transitional => formatter.write_str("Transitional"),
+            Self::Scram(_) => formatter.write_str("Scram(..)"),
+        }
+    }
+}
+
+impl PartialEq for AuthMode {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(test)]
+            (Self::Trust, Self::Trust) => true,
+            (Self::Transitional, Self::Transitional) => true,
+            (Self::Scram(left), Self::Scram(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for AuthMode {}
 
 impl AuthMode {
     /// Picks the mode once per accepted connection.
@@ -208,15 +244,24 @@ impl AuthMode {
         Self::Transitional
     }
 
-    /// The phase's last write. Both arms send `AuthenticationOk` today: `Trust`
-    /// because a test build trusts a loopback pair, and the transitional path
-    /// until Lot 10a replaces its arm with the SCRAM exchange. Matching here
-    /// keeps the shipping build's single reachable arm next to the send.
-    async fn authenticate(self, stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
+    /// The phase's last write. `Trust` and the transitional path send
+    /// `AuthenticationOk` at once; the SCRAM arm drives the exchange and sends
+    /// it only behind a proof the verifier file admits. Matching here keeps the
+    /// shipping build's single reachable arm next to the send.
+    async fn authenticate(
+        self,
+        stream: &mut dyn ConnectionStream,
+        user: &str,
+    ) -> Result<(), RejectReason> {
         match self {
             #[cfg(test)]
-            Self::Trust => write_authentication_ok(stream).await,
-            Self::Transitional => write_authentication_ok(stream).await,
+            Self::Trust => write_authentication_ok(stream)
+                .await
+                .map_err(|_error| RejectReason::Io),
+            Self::Transitional => write_authentication_ok(stream)
+                .await
+                .map_err(|_error| RejectReason::Io),
+            Self::Scram(verifiers) => scram_exchange(stream, user, &verifiers).await,
         }
     }
 }
@@ -386,6 +431,117 @@ async fn refuse_plaintext(
     );
     fatal(stream, "28000", &message).await;
     RejectReason::Policy
+}
+
+/// Writes the one FATAL a refused SCRAM message earns and returns the reason
+/// the listener logs for it.
+async fn scram_fatal(stream: &mut dyn ConnectionStream, error: ScramError) -> RejectReason {
+    fatal(stream, error.sqlstate(), error.message()).await;
+    match error {
+        ScramError::Mechanism => RejectReason::Policy,
+        ScramError::Malformed | ScramError::Stage => RejectReason::Framing,
+    }
+}
+
+/// Reads one SASL frame body. Only the `p` tag belongs to this phase: any other
+/// tag is a frame this exchange cannot use, refused before its length is read.
+/// The length word is validated before its payload is allocated, both client
+/// stages under one 8 KiB cap. A vanished peer is a silent I/O close.
+async fn read_sasl_payload(stream: &mut dyn ConnectionStream) -> Result<Vec<u8>, RejectReason> {
+    let mut tag = [0_u8; 1];
+    stream
+        .read_exact(&mut tag)
+        .await
+        .map_err(|_error| RejectReason::Io)?;
+    if tag[0] != b'p' {
+        return Err(scram_fatal(stream, ScramError::Malformed).await);
+    }
+    let len = read_len(stream)
+        .await
+        .map_err(|error| RejectReason::of(&error))?;
+    let payload_len = match super::scram::sasl_payload_len(len) {
+        Ok(payload_len) => payload_len,
+        Err(error) => return Err(scram_fatal(stream, error).await),
+    };
+    let mut payload = vec![0_u8; payload_len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_error| RejectReason::Io)?;
+    Ok(payload)
+}
+
+/// Sends one Authentication message: its code word and the rest of its body.
+async fn send_authentication(
+    stream: &mut dyn ConnectionStream,
+    code: i32,
+    rest: &[u8],
+) -> Result<(), RejectReason> {
+    let mut payload = code.to_be_bytes().to_vec();
+    payload.extend_from_slice(rest);
+    let mut buffer = Vec::new();
+    push_message(&mut buffer, b'R', &payload).map_err(|_error| RejectReason::Io)?;
+    write_and_flush(stream, &buffer)
+        .await
+        .map_err(|_error| RejectReason::Io)
+}
+
+/// Drives one SCRAM-SHA-256 exchange for the startup login: offer the mechanism,
+/// answer the client-first message with the challenge for that login (a dummy
+/// one when the file does not list it), check the proof against the transcript
+/// exactly as it crossed the connection, and only then sign the server-final
+/// message and send `AuthenticationOk` in the same flush. A proof that does not
+/// verify, or a login with no record, earns the one credentials FATAL; the
+/// proof is checked either way, so the refusal does not name which.
+async fn scram_exchange(
+    stream: &mut dyn ConnectionStream,
+    user: &str,
+    verifiers: &Verifiers,
+) -> Result<(), RejectReason> {
+    send_authentication(stream, 10, b"SCRAM-SHA-256\0\0").await?;
+    let initial = read_sasl_payload(stream).await?;
+    let first = match parse_initial(&initial) {
+        Ok(first) => first,
+        Err(error) => return Err(scram_fatal(stream, error).await),
+    };
+    let challenge = super::scram::challenge(verifiers, user);
+    let Some(server_nonce) = super::scram::server_nonce(first.nonce()) else {
+        return Err(scram_fatal(stream, ScramError::Malformed).await);
+    };
+    let server_first = format!(
+        "r={server_nonce},s={},i={}",
+        STANDARD.encode(challenge.salt()),
+        challenge.iterations()
+    );
+    send_authentication(stream, 11, server_first.as_bytes()).await?;
+    let response = read_sasl_payload(stream).await?;
+    let last = match parse_final(&response, first.gs2_header(), &server_nonce) {
+        Ok(last) => last,
+        Err(error) => return Err(scram_fatal(stream, error).await),
+    };
+    let transcript = auth_message(first.bare(), server_first.as_bytes(), last.without_proof());
+    let admitted = super::scram::verify_proof(challenge.stored_key(), &transcript, last.proof())
+        && challenge.is_present();
+    if !admitted {
+        let message = format!(
+            "password authentication failed for user \"{}\"",
+            display_identity(user)
+        );
+        fatal(stream, "28P01", &message).await;
+        return Err(RejectReason::Credentials);
+    }
+    let signature = STANDARD.encode(super::scram::server_signature(
+        challenge.server_key(),
+        &transcript,
+    ));
+    let mut batch = Vec::new();
+    let mut final_payload = 12_i32.to_be_bytes().to_vec();
+    final_payload.extend_from_slice(format!("v={signature}").as_bytes());
+    push_message(&mut batch, b'R', &final_payload).map_err(|_error| RejectReason::Io)?;
+    push_message(&mut batch, b'R', &0_i32.to_be_bytes()).map_err(|_error| RejectReason::Io)?;
+    write_and_flush(stream, &batch)
+        .await
+        .map_err(|_error| RejectReason::Io)
 }
 
 /// Runs the pre-auth phase: the startup probes, the startup packet, then
@@ -590,9 +746,8 @@ async fn admit(
         return Err(refuse_plaintext(probed.stream.as_mut(), &identity).await);
     }
 
-    auth.authenticate(probed.stream.as_mut())
-        .await
-        .map_err(|_error| RejectReason::Io)?;
+    auth.authenticate(probed.stream.as_mut(), &identity.user)
+        .await?;
     Ok(probed.stream)
 }
 
