@@ -307,7 +307,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     like the pre-auth refusals; test a post-auth framing error over TLS sees FATAL then clean EOF.
   - [x] Item 2 — run the same dummy derivation on the known-user path as on the unknown path;
     structural test that both paths perform the same derivation.
-  - [ ] Item 3 — `tools/image-pgwire-libpq.sh` passes `PGPASSWORD` as a docker pass-through
+  - [x] Item 3 — `tools/image-pgwire-libpq.sh` passes `PGPASSWORD` as a docker pass-through
     (`-e PGPASSWORD` with the value only in the child env), never `-e PGPASSWORD=value` in argv.
   - [ ] Item 4 — k8s verifier init container runs as UID/GID 10001 (no root, no privilege
     escalation, drop all capabilities, read-only root filesystem); `tools/check-manifests.ts`
