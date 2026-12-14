@@ -22,10 +22,10 @@ use opendb_sql::{
         ReturningClause, SelectColumns, Statement,
     },
     executor::{
-        aggregate_item_default_name, expr_is_jsonb_typed, select_expr_column_name,
+        aggregate_item_default_name, expr_is_jsonb_typed, now_micros, select_expr_column_name,
         series_read_columns,
     },
-    parser::parse,
+    parser::{parse, parse_at},
 };
 use opendb_storage::commit_stream::{ColumnType, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -804,6 +804,16 @@ async fn run_statement(
     result
 }
 
+/// The clock a statement is parsed with: the open transaction's captured
+/// clock when there is one, the wall clock otherwise (design §3.6). Parsing
+/// folds `now()` and `CURRENT_TIMESTAMP` into literals, so a statement run
+/// inside a transaction must fold the clock that transaction captured.
+fn statement_clock(database: &Session) -> i64 {
+    database
+        .transaction_clock_micros()
+        .unwrap_or_else(now_micros)
+}
+
 /// Opens the pipeline's implicit transaction on its first Execute.
 async fn ensure_transaction(
     database: &mut Session,
@@ -1137,14 +1147,19 @@ async fn materialize(
     else {
         return Ok(());
     };
-    let mut statement = parse(&sql)?;
+    let mut statement = parse_at(&sql, statement_clock(database))?;
     // A read never materializes more rows than the session quota could hold:
     // the engine stops at the cap, and a result that reaches it overflows the
     // quota below (54000) exactly as the full result would have.
     let remaining =
         MAX_RETAINED_BYTES.saturating_sub(session.retained_bytes() + portal.retained_bytes());
     bound_read(&mut statement, remaining / MIN_BUFFERED_ROW_BYTES);
-    ensure_transaction(database, session).await?;
+    // Design §3.6: transaction control answers before the pipeline's implicit
+    // transaction opens, so Parse/Bind/Execute of COMMIT on an idle session
+    // reports 25P01 instead of committing an empty implicit block.
+    if !(session.txn == TxnState::Idle && matches!(statement, Statement::Commit)) {
+        ensure_transaction(database, session).await?;
+    }
     // Capture the execution snapshot first: validation must see the catalog
     // the statement will run against, also in an explicit transaction.
     database.sync_transaction_view().await?;
@@ -2782,7 +2797,7 @@ async fn execute_simple_query(
         .portals
         .retain(|name, portal| !name.is_empty() && !portal.statement.is_empty());
 
-    let (result, tag) = match parse(sql) {
+    let (result, tag) = match parse_at(sql, statement_clock(database)) {
         Ok(statement @ Statement::CopyFromStdin { .. }) => {
             return run_copy_from_stdin(stream, database, session, statement, copy_limits).await;
         }
@@ -3792,6 +3807,30 @@ mod tests {
         Ok((rows, error, tags.into_iter().next_back()))
     }
 
+    /// Runs one simple query and returns every DataRow as text fields (SQL
+    /// NULL becomes the empty string).
+    async fn text_rows(stream: &mut TcpStream, sql: &str) -> Vec<Vec<String>> {
+        send_simple_query(stream, sql).await.expect("send query");
+        let mut rows = Vec::new();
+        loop {
+            let (tag, payload) = read_tagged_frame(stream)
+                .await
+                .expect("read frame")
+                .expect("connection open");
+            match tag {
+                b'D' => rows.push(
+                    data_row_text_fields(&payload)
+                        .expect("decode row")
+                        .into_iter()
+                        .map(|field| field.unwrap_or_default())
+                        .collect(),
+                ),
+                b'Z' => return rows,
+                _ => {}
+            }
+        }
+    }
+
     /// Decodes the first DataRow of a response into its text fields: `None` is
     /// SQL NULL (field length -1).
     fn data_row_text_fields(payload: &[u8]) -> anyhow::Result<Vec<Option<String>>> {
@@ -4327,6 +4366,82 @@ mod tests {
             "repeated COMMIT warns 25P01"
         );
         assert_eq!(status, b'I', "repeated COMMIT stays idle");
+    }
+
+    /// ChatGPT linear review P1 (incomplete idle-COMMIT correction): the
+    /// pipeline must not open its implicit transaction before transaction
+    /// control answers, so Parse/Bind/Execute of COMMIT on an idle session
+    /// reports 25P01 and proposes nothing, like the simple protocol
+    /// (design §3.6).
+    #[tokio::test]
+    async fn extended_protocol_commit_on_an_idle_session_answers_25p01() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("commit", "COMMIT", &[]),
+                bind_msg("", "commit", &[], &[], &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12EZ", "no command tag before the error");
+        assert_eq!(error_code(&frames), "25P01", "{frames:?}");
+        assert_eq!(
+            frames.last().expect("ready for query").1.first().copied(),
+            Some(b'I'),
+            "an idle COMMIT leaves the session idle"
+        );
+        assert_eq!(
+            query(&mut stream, "SELECT 1").await.expect("select"),
+            (1, None),
+            "the session stays usable"
+        );
+    }
+
+    /// ChatGPT linear review P1 (transaction clock lost): statements are
+    /// parsed with the transaction clock, so two `SET ts = now()` assignments
+    /// in one transaction capture the same timestamp (design §3.6).
+    #[tokio::test]
+    async fn two_now_assignments_in_one_transaction_share_the_transaction_clock() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        query(
+            &mut stream,
+            "CREATE TABLE clocked (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT now())",
+        )
+        .await
+        .expect("create");
+        query(&mut stream, "INSERT INTO clocked (id) VALUES (1), (2)")
+            .await
+            .expect("insert");
+        assert_eq!(
+            query(&mut stream, "BEGIN").await.expect("begin"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut stream, "UPDATE clocked SET ts = now() WHERE id = 1")
+                .await
+                .expect("first update"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut stream, "UPDATE clocked SET ts = now() WHERE id = 2")
+                .await
+                .expect("second update"),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut stream, "COMMIT").await.expect("commit"),
+            (0, None)
+        );
+        let stamps = text_rows(&mut stream, "SELECT ts FROM clocked ORDER BY id").await;
+        assert_eq!(stamps.len(), 2, "{stamps:?}");
+        assert_eq!(
+            stamps[0], stamps[1],
+            "one transaction captures one now(): {stamps:?}"
+        );
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
