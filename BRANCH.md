@@ -130,3 +130,11 @@ materialized-source row bound (SQLSTATE 54000 beyond it).
 - [x] P2: `bound_read()` covers `SelectSeries`, so the remaining session budget caps the series before it materializes and the retention error replaces the source-bound error in an almost-full session.
 - [x] Series shapes are described but not promised across Parse/Bind: substituting a parameter can change a projection expression's type, which would break the "cached plan must not change result type" check.
 - [x] No new source file: round 7 touches `crates/opendb-sql/src/executor.rs`, `crates/opendb-node/src/pgwire.rs` and this file.
+
+## Review round 8 (rebase r2, Wonder)
+
+- [x] Rebase onto `origin/main` (toolchain image from PR #89) as `feat/sql-insert-select-v3`: the 21 commits replay with every patch identical, so no conflict needed a decision and `BRANCH.md` keeps this branch's scope.
+- [x] Reproduce the P2-1 finding on the rebased branch with an extended-protocol test (`series_projection_keeps_a_declared_parameter_type`).
+- [x] P2-1: `describe_shape` applies the declared parameter OIDs to a `Shape::Series` description and Bind fills `param_columns` for a series, so `SELECT $1 FROM generate_series(1, 2) AS g(n)` reports INT4 in Describe 'S' and encodes the bound value against INT4, as `SELECT $1` does on main.
+- [x] `select_list_params` scans only the projection, ending at a top-level `FROM`, so the series source no longer becomes part of the last select item.
+- [x] No new source file: round 8 touches `crates/opendb-node/src/pgwire.rs` and this file.
