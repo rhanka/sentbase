@@ -70,6 +70,14 @@ export type ExecOptions = {
   env?: NodeJS.ProcessEnv;
   input?: string;
   timeoutMs?: number;
+  /**
+   * Fixed step label for a subprocess that carries credential material in its
+   * output or on its stdin. A failure then reports that label and the exit code
+   * only: the command line, the captured stdout and stderr and the submitted
+   * patch stay out of the error, so a rejected Secret update cannot echo the
+   * Secret it carried.
+   */
+  credentialLabel?: string;
 };
 
 export function buildK3sSmokePlan(options: K3sSmokePlanOptions): K3sSmokePlanStep[] {
@@ -690,7 +698,9 @@ function pgwireCredentials(): PgwireRun {
 // The node pods read their verifier from a Secret, so the smoke provisions both
 // Secrets from this run's own material: the document the node loads, and the
 // login its clients authenticate with. `--from-file` keeps the password off the
-// kubectl command line.
+// kubectl command line, and both kubectl calls carry a fixed credential label,
+// so a failure reports the step and the exit code instead of the rendered
+// Secret or the patch this run submitted.
 async function applyPgwireSecrets(options: SmokeOptions): Promise<void> {
   const credentials = pgwireCredentials();
   const secrets = [
@@ -721,9 +731,13 @@ async function applyPgwireSecrets(options: SmokeOptions): Promise<void> {
     const yaml = await captureCommand(
       options.kubectl,
       [...secret.args, "-n", options.namespace, "--dry-run=client", "-o", "yaml"],
-      { timeoutMs: options.timeoutMs }
+      {
+        credentialLabel: `k3s smoke: render Secret ${secret.name}`,
+        timeoutMs: options.timeoutMs
+      }
     );
     await run(options.kubectl, ["apply", "-f", "-"], {
+      credentialLabel: `k3s smoke: apply Secret ${secret.name}`,
       input: yaml.stdout,
       timeoutMs: options.timeoutMs
     });
@@ -932,8 +946,29 @@ export async function captureCommand(
       timeout: options.timeoutMs ?? defaultTimeoutMs
     });
   } catch (error) {
+    if (options.credentialLabel !== undefined) {
+      throw credentialCommandFailure(
+        options.credentialLabel,
+        (error as { code?: unknown }).code
+      );
+    }
     throw new Error(`${commandText({ command, args })} failed\n${formatExecError(error)}`);
   }
+}
+
+/// The tail every withheld-diagnostic failure ends with.
+const CREDENTIALS_WITHHELD = "output withheld to keep the Secret material out of the log";
+
+/**
+ * The failure of one credential-bearing subprocess: the fixed step label and the
+ * exit code, and nothing the child wrote. A rejected Secret update can return
+ * the patch it was given on stderr, and a rendered Secret arrives on stdout, so
+ * neither stream — nor the command line that named the credential files — is
+ * reported.
+ */
+export function credentialCommandFailure(label: string, code: unknown): Error {
+  const exit = typeof code === "number" ? ` (exit code ${code})` : "";
+  return new Error(`${label} failed${exit}; ${CREDENTIALS_WITHHELD}`);
 }
 
 async function run(command: string, args: string[], options: ExecOptions = {}): Promise<void> {
@@ -951,6 +986,7 @@ function captureWithStdin(
       env: options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"]
     });
+    const label = options.credentialLabel;
     let stdout = "";
     let stderr = "";
     let finished = false;
@@ -960,7 +996,13 @@ function captureWithStdin(
       }
       finished = true;
       child.kill("SIGKILL");
-      reject(new Error(`${commandText({ command, args })} timed out after ${options.timeoutMs ?? defaultTimeoutMs}ms`));
+      reject(
+        label === undefined
+          ? new Error(
+              `${commandText({ command, args })} timed out after ${options.timeoutMs ?? defaultTimeoutMs}ms`
+            )
+          : new Error(`${label} timed out after ${options.timeoutMs ?? defaultTimeoutMs}ms; ${CREDENTIALS_WITHHELD}`)
+      );
     }, options.timeoutMs ?? defaultTimeoutMs);
     const finish = (result: () => void) => {
       if (finished) {
@@ -980,11 +1022,21 @@ function captureWithStdin(
       stderr = appendCapturedOutput(stderr, chunk);
     });
     child.once("error", (error) => {
-      finish(() => reject(error));
+      finish(() =>
+        reject(
+          label === undefined
+            ? error
+            : credentialCommandFailure(label, (error as { code?: unknown }).code)
+        )
+      );
     });
     child.once("close", (code, signal) => {
       if (code === 0) {
         finish(() => resolve({ stdout, stderr }));
+        return;
+      }
+      if (label !== undefined) {
+        finish(() => reject(credentialCommandFailure(label, code)));
         return;
       }
       finish(() =>

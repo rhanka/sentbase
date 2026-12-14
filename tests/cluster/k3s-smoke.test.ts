@@ -162,6 +162,61 @@ test("capture command writes stdin to child processes", async () => {
   expect(output.stdout).toBe("stdin-payload");
 });
 
+test("a failing credential command withholds the patch it submitted and the child output", async () => {
+  const patch = [
+    "apiVersion: v1",
+    "kind: Secret",
+    "stringData:",
+    "  verifiers.json: verifier-material",
+    ""
+  ].join("\n");
+  const error = await rejection(
+    captureCommand("/bin/sh", ["-c", "cat; echo verifier-material >&2; exit 3"], {
+      credentialLabel: "k3s smoke: apply Secret opendb-pgwire-verifiers",
+      input: patch,
+      timeoutMs: 5_000
+    })
+  );
+
+  // The step and the exit code are the whole diagnostic.
+  expect(error.message).toContain("k3s smoke: apply Secret opendb-pgwire-verifiers");
+  expect(error.message).toContain("exit code 3");
+  // Neither the patch echoed back on stdout nor the material on stderr, and no
+  // command line naming the credential file, reaches the error.
+  expect(error.message).not.toContain("verifier-material");
+  expect(error.message).not.toContain("stringData");
+  expect(error.message).not.toContain("/bin/sh");
+});
+
+test("a failing credential command without stdin reports its step instead of the child output", async () => {
+  const error = await rejection(
+    captureCommand("/bin/sh", ["-c", "echo verifier-material; echo password-material >&2; exit 7"], {
+      credentialLabel: "k3s smoke: render Secret opendb-pgwire-client",
+      timeoutMs: 5_000
+    })
+  );
+
+  expect(error.message).toContain("k3s smoke: render Secret opendb-pgwire-client");
+  expect(error.message).toContain("exit code 7");
+  expect(error.message).not.toContain("verifier-material");
+  expect(error.message).not.toContain("password-material");
+  expect(error.message).not.toContain("/bin/sh");
+});
+
+test("an unlabelled failing command still reports its diagnostics", async () => {
+  // Redaction is opt-in per credential-bearing call: an ordinary command keeps
+  // the stdout and stderr that make a failed smoke run diagnosable.
+  const error = await rejection(
+    captureCommand("/bin/sh", ["-c", "echo plain-output; echo plain-error >&2; exit 9"], {
+      timeoutMs: 5_000
+    })
+  );
+
+  expect(error.message).toContain("plain-output");
+  expect(error.message).toContain("plain-error");
+  expect(error.message).toContain("exit code: 9");
+});
+
 test("k3s smoke refuses non-local kube contexts unless explicitly allowed", () => {
   expect(kubeContextIsAllowed("k3d", false)).toBe(true);
   expect(kubeContextIsAllowed("k3d-opendb", false)).toBe(true);
@@ -203,6 +258,20 @@ test("port-forward readiness is tied to the launched kubectl output and expected
   expect(portForwardOutputShowsReady("Forwarding from 127.0.0.1:15433 -> 5432\n", 15432)).toBe(false);
   expect(portForwardOutputShowsReady("error: unable to listen on any requested ports\n", 15432)).toBe(false);
 });
+
+/// The error one rejected capture fails with, so a test can assert on what a
+/// failure reports without a try/catch of its own.
+async function rejection(captured: Promise<unknown>): Promise<Error> {
+  try {
+    await captured;
+  } catch (error) {
+    if (error instanceof Error) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error("the command was expected to fail");
+}
 
 function pod(name: string, nodeRunning: boolean, podReady: boolean): Record<string, unknown> {
   return {
