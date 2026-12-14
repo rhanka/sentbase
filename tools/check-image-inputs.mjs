@@ -54,8 +54,8 @@ const RUST_COMPONENTS = ['clippy', 'rustfmt'];
  * a build never reads rust-toolchain.toml: the pin is the source of truth. This keeps the file and
  * the package in agreement — a channel or component edit now fails here instead of doing nothing —
  * without needing the network. Whether the pinned series is the current `stable` one can only be
- * checked against the Wolfi index, at bump time (docs/notes/toolchain-image-2026-12-14.md, "Bumping
- * the pins").
+ * checked against the Wolfi index, at bump time (docs/notes/toolchain-image-2026-12-14.md,
+ * "Pinned inputs, the rolling Wolfi repository, and how to bump").
  */
 function checkToolchainAgreement(packages, toml) {
   const rust = packages.map((pkg) => RUST_PACKAGE.exec(pkg)).filter(Boolean);
