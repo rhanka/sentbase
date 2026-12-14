@@ -269,13 +269,19 @@ mod tests {
             return;
         };
         let other = uid.wrapping_add(1);
-        if let Err(error) = std::os::unix::fs::chown(&path, Some(other), None) {
-            eprintln!(
-                "skipping the foreign-owner descriptor check: giving {} to UID {other} needs a \
-                 privileged process ({error})",
-                path.display()
-            );
-            return;
+        match std::os::unix::fs::chown(&path, Some(other), None) {
+            Ok(()) => {}
+            // Only the missing privilege justifies stepping aside: any other
+            // error means the fixture itself is wrong and the test fails.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!(
+                    "skipping the foreign-owner descriptor check: giving {} to UID {other} needs \
+                     a privileged process",
+                    path.display()
+                );
+                return;
+            }
+            Err(error) => panic!("give {} to UID {other}: {error}", path.display()),
         }
         assert_eq!(refusal(&path), SecretFileError::Owner);
     }
