@@ -6,7 +6,11 @@
 //! secrets read-only as `0400` or `0600` and owned by the runtime UID; anything a
 //! group or another user could open is refused before a byte is loaded.
 //!
-//! Until Lot 4b loads the TLS key through this module, only its own tests call in.
+//! Opens are non-blocking where the platform offers it, so a FIFO is refused
+//! from the descriptor's type instead of hanging the open that precedes the
+//! check. A symlink is followed by the open itself: the descriptor and its
+//! metadata are the target's, which is the file the caller then reads — the
+//! shape a Secret volume mount (a symlink into its data directory) needs.
 #![allow(dead_code)]
 
 use std::fs::File;
@@ -43,11 +47,60 @@ impl std::fmt::Display for SecretFileError {
 
 impl std::error::Error for SecretFileError {}
 
+/// `O_NONBLOCK` for the platforms this node builds for: Linux and Android
+/// spell it `04000`; the BSDs and macOS spell it `04`. The value changes
+/// nothing for a regular file, whose reads never block on a writer, and it
+/// keeps the open of a FIFO from waiting for one that may never come.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = if cfg!(target_os = "linux") || cfg!(target_os = "android") {
+    0o4000
+} else {
+    0o0004
+};
+
+/// Opens one path for reading without letting a FIFO hold the open hostage:
+/// the descriptor comes back at once, and the caller's type check on it —
+/// not a writer appearing — decides whether anything is read.
+#[cfg(unix)]
+fn open_no_hang(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+/// Other platforms carry no non-blocking open flag here, so the open is the
+/// plain one and the type check still runs on its descriptor.
+#[cfg(not(unix))]
+fn open_no_hang(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// Opens one file for reading, refusing anything but a regular file. This is
+/// the check a public file such as a TLS certificate needs: the descriptor
+/// proves the type before a byte is read, and a FIFO is refused here instead
+/// of hanging the read that follows.
+pub(crate) fn open_regular(path: &Path) -> anyhow::Result<File> {
+    let file =
+        open_no_hang(path).with_context(|| format!("open secret file {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("read secret file metadata {}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(SecretFileError::NotRegular)
+            .with_context(|| format!("check secret file {}", path.display()));
+    }
+    Ok(file)
+}
+
 /// Opens one secret for reading, refusing anything but an owner-readable regular
 /// file. Metadata comes from the descriptor, so the bytes the caller reads are
 /// the bytes that were checked.
 pub(crate) fn open_owner_only(path: &Path) -> anyhow::Result<File> {
-    let file = File::open(path).with_context(|| format!("open secret file {}", path.display()))?;
+    let file =
+        open_no_hang(path).with_context(|| format!("open secret file {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("read secret file metadata {}", path.display()))?;
