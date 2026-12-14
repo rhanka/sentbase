@@ -607,7 +607,12 @@ async fn handle_connection(
                 continue;
             }
             b'S' => {
-                handle_sync(&mut stream, &mut database, &mut session).await?;
+                if matches!(
+                    handle_sync(&mut stream, &mut database, &mut session).await?,
+                    Flow::Close
+                ) {
+                    return Ok(());
+                }
                 continue;
             }
             // CopyData / CopyDone / CopyFail outside a COPY are stragglers of a
@@ -710,7 +715,7 @@ async fn handle_sync(
     stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     let mut buffer = Vec::new();
     match session.txn {
         TxnState::Implicit => {
@@ -721,6 +726,14 @@ async fn handle_sync(
             };
             if let Err(error) = database.execute(statement).await {
                 push_open_db_error_response(&mut buffer, &error)?;
+                // Design §3.6: a 08007 outcome is FATAL, so the session ends
+                // here without a ReadyForQuery.
+                if matches!(error, OpenDbError::OutcomeUnknown(_)) {
+                    session.end_transaction();
+                    session.failed = false;
+                    write_and_flush(stream, &buffer).await?;
+                    return Ok(Flow::Close);
+                }
             }
             session.end_transaction();
         }
@@ -730,7 +743,7 @@ async fn handle_sync(
     session.failed = false;
     push_ready_for_query(&mut buffer, session.txn)?;
     write_and_flush(stream, &buffer).await?;
-    Ok(())
+    Ok(Flow::Ok)
 }
 
 /// Runs one statement under the connection's transaction state machine
