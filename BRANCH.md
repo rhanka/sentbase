@@ -339,18 +339,18 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     recommended production setting with the exact stanza to uncomment.
   - [x] Lot gate — `make test-node`, `make lint`, `make check-manifests`,
     `make image-integration`, `make check`, `make scope-check`, `make check-no-python`.
-- [ ] **Lot 21 — PR review hardening**
+- [x] **Lot 21 — PR review hardening**
   - [x] Record the lot. Paths stay within the declared Allowed Paths and the existing
     BR01-EX2/BR01-EX4 exceptions; no new path is introduced.
-  - [ ] Item 1 — `tools/k3s-smoke.ts` withholds the diagnostics of a credential-bearing
+  - [x] Item 1 — `tools/k3s-smoke.ts` withholds the diagnostics of a credential-bearing
     kubectl call: its stdout, its stderr and the patch it submitted never reach the error,
     which reports the fixed step label and the exit code only.
     `tests/cluster/k3s-smoke.test.ts` covers a failing credential call that echoes both
     streams and an unlabelled failing call that still reports its diagnostics.
-  - [ ] Item 2 — `pgwire/secret_file.rs` refuses a secret when the process's effective UID
+  - [x] Item 2 — `pgwire/secret_file.rs` refuses a secret when the process's effective UID
     cannot be read, instead of skipping the owner match, and reports that refusal under its
     own fixed reason. Tests cover the unreadable UID, the matching owner and the foreign one.
-  - [ ] Item 3 — `pgwire/scram/first.rs` enforces the RFC 5802 order of
+  - [x] Item 3 — `pgwire/scram/first.rs` enforces the RFC 5802 order of
     `client-first-message-bare`: `n=` then `r=`, the reserved `m=` refused, extensions kept
     after the nonce, and PostgreSQL's empty-username acceptance preserved. Tests cover the
     reversed order, the reserved extension and the empty username.
@@ -359,6 +359,6 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     its ownership, permissions, authentication and credential rotation on k3s before this
     base is presented as deployable; the note stays in `deploy/k8s/README.md` and in the
     StatefulSet comments.
-  - [ ] Lot gate — `make lint`, `make test-node`, `make check-ts vitest`,
+  - [x] Lot gate — `make lint`, `make test-node`, `make check-ts vitest`,
     `make check-manifests`, `make image-integration`, `make check`, `make scope-check`,
     `make check-no-python`.
