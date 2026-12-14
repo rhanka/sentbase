@@ -108,6 +108,13 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+            # Spelled out rather than inherited from the pod: the verifier and
+            # key loaders also require the secret's owner to be the process's
+            # own UID, which holds only while the node runs as the UID that
+            # staged the copies.
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
           env:
             - name: OPENDB_POD_NAME
               valueFrom:

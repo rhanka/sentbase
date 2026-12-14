@@ -15,9 +15,9 @@ const expectedInitialPeers = [
   "1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000",
   "2=opendb-2.opendb-peer.opendb-system.svc.cluster.local:7000"
 ].join(",");
-// The stager runs as root, owns the copy it writes, and the node reads it as
-// this UID: one number, so a mount that satisfies the loader cannot drift from
-// the pod that uses it.
+// The stager creates the copy as this UID and the node loads it as the same one:
+// the loader also requires the secret's owner to be the reading process's UID,
+// so one number keeps the mount, the copy and the pod from drifting apart.
 const runtimeUid = 10001;
 const verifierSecretMount = "/run/opendb/pgwire-secret";
 const verifierFileName = PGWIRE_VERIFIER_SECRET.key;
@@ -486,6 +486,14 @@ function assertPgwireVerifier(
   const nodeContext = "StatefulSet/opendb container opendb-node";
   const nodeSecurity = requireRecordField(nodeContainer, "securityContext", nodeContext);
   expectEqual(nodeSecurity.allowPrivilegeEscalation, false, `${nodeContext}.securityContext.allowPrivilegeEscalation`);
+  // The node reads the staged verifier and key as this UID, and the loader
+  // refuses a secret another user owns, so the pod-level value is pinned here
+  // too: an override that disagrees with the stager leaves the node unable to
+  // start rather than quietly widening the audience.
+  for (const field of ["runAsUser", "runAsGroup"] as const) {
+    expectEqual(nodeSecurity[field], runtimeUid, `${nodeContext}.securityContext.${field}`);
+  }
+  expectEqual(nodeSecurity.runAsNonRoot, true, `${nodeContext}.securityContext.runAsNonRoot`);
   const nodeCapabilities = requireRecordField(nodeSecurity, "capabilities", `${nodeContext}.securityContext`);
   expectIncludes(
     requireStringArrayField(nodeCapabilities, "drop", `${nodeContext}.securityContext.capabilities`),
