@@ -318,7 +318,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     PLUS, plus a `pg` client test with `enableChannelBinding`.
   - [x] Item 7 — TLS certificate and key loading go through the fd-based regular-file check
     before reading (no FIFO hang) with a 1 MiB read cap; FIFO, oversized and symlink tests.
-  - [ ] Item 8 — k8s base manifests and README show how to select TLS `require` with a
+  - [x] Item 8 — k8s base manifests and README show how to select TLS `require` with a
     Secret-mounted certificate pair, and state that the default is plaintext-allowed.
   - [ ] Lot gate — `make test-node`, `make lint`, `make check-ts vitest`,
     `make check-manifests`, `make image-integration`, `make check`, `make scope-check`,
