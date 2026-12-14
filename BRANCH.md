@@ -121,13 +121,13 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     Cover allowed/unsafe modes there and add disposable CA, certificate and key under
     `tests/parity/fixtures/pgwire/`, using compact ECDSA PEM fixtures valid for localhost and database.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 4b — PEM and certificate validation**
-  - [ ] In `pgwire/tls.rs`, validate all raw PEM block boundaries and enforce each file's label
+- [x] **Lot 4b — PEM and certificate validation**
+  - [x] In `pgwire/tls.rs`, validate all raw PEM block boundaries and enforce each file's label
     allowlist before decoding isolated blocks with pinned `PemObject::from_pem_slice`. Use the
     explicit provider and copy the public test key into an owner-only temporary file before loading.
-  - [ ] Test a valid key with an appended certificate or a prepended unknown label, and a valid
+  - [x] Test a valid key with an appended certificate or a prepended unknown label, and a valid
     chain with a non-certificate block. Keep the bad-file, absent/extra/encrypted-key and mismatch cases.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 5a — SSL upgrade and plaintext policy**
   - [ ] In `pgwire.rs` and `pgwire/startup.rs`, handle the raw SSL decision and transfer socket
     ownership after `S`. Enforce `require` before auth. Verify SSL refusal and required TLS with
