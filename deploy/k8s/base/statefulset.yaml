@@ -21,6 +21,41 @@ spec:
         app.kubernetes.io/instance: opendb
     spec:
       terminationGracePeriodSeconds: 30
+      # The node loads its verifier through an owner-only check that refuses any
+      # group or other mode bit, so the pod runs as one fixed non-root UID and
+      # the verifier is staged for that UID with 0400.
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+      initContainers:
+        # kubelet mounts a Secret root-owned and, with fsGroup set, widens it to
+        # group-read; both are refused by the node. Copy the mounted document
+        # into a memory-backed volume as a 0400 file of the runtime UID instead,
+        # which is the mount the node accepts.
+        - name: pgwire-verifier
+          image: opendb-node:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - >-
+              install -m 0400 -o 10001 -g 10001
+              /run/opendb/pgwire-secret/verifiers.json
+              /run/opendb/pgwire/verifiers.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsGroup: 0
+            runAsNonRoot: false
+            runAsUser: 0
+          volumeMounts:
+            - name: pgwire-verifier-secret
+              mountPath: /run/opendb/pgwire-secret
+              readOnly: true
+            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
       containers:
         - name: opendb-node
           image: opendb-node:dev
@@ -50,6 +85,9 @@ spec:
               value: "0"
             - name: OPENDB_DATA_DIR
               value: /var/lib/opendb
+            # The stager's 0400 copy; the node refuses to bind without it.
+            - name: OPENDB_PGWIRE_VERIFIER_FILE
+              value: /run/opendb/pgwire/verifiers.json
           ports:
             - name: pgwire
               containerPort: 5432
@@ -75,6 +113,24 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/opendb
+            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+              readOnly: true
+      volumes:
+        # Provisioned out of band: the verifier document is a credential, so no
+        # manifest carries a copy of it. See deploy/k8s/README.md.
+        - name: pgwire-verifier-secret
+          secret:
+            secretName: opendb-pgwire-verifiers
+            # 0400, spelled in decimal so no YAML revision decides for us.
+            defaultMode: 256
+            items:
+              - key: verifiers.json
+                path: verifiers.json
+        - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
   volumeClaimTemplates:
     - metadata:
         name: data
