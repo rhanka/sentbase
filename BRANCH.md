@@ -202,11 +202,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
 - [x] **Lot 12b — SQL smoke helper removal**
   - [x] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
   - [x] Lot gate — `make check-ts vitest`.
-- [ ] **Lot 12c — SQL parity credential fixture**
-  - [ ] Create the bounded fixture launch/provisioning helpers in `tests/parity/pgwire-fixtures.ts`.
+- [x] **Lot 12c — SQL parity credential fixture**
+  - [x] Create the bounded fixture launch/provisioning helpers in `tests/parity/pgwire-fixtures.ts`.
     Reuse the generator, isolated pgwire/health/admin ports and private temp files in
     `tests/parity/sql-smoke.test.ts`. Supply verifier path and matching client credentials.
-  - [ ] Lot gate — `make check-ts vitest`.
+  - [x] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 13a — Image credential fixture**
   - [ ] Use the shared generator via `tools/image-integration.sh`. Stage the fixture in a disposable
     volume owned by the image's `opendb` user, mount read-only and exercise the `pg` write/read and
