@@ -100,12 +100,12 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     Flush AuthenticationOk at the pre-auth boundary. In `pgwire/startup/tests.rs`, capture tracing
     and assert marker input and chained errors stay out.
   - [x] Lot gate — `make test-node`, including the captured-log regression.
-- [ ] **Lot 3b — Strict startup, Rust fixture and test-only Trust**
-  - [ ] Land bounded parsing and fixed fatal responses in `pgwire/startup.rs` and `pgwire.rs` alongside
+- [x] **Lot 3b — Strict startup, Rust fixture and test-only Trust**
+  - [x] Land bounded parsing and fixed fatal responses in `pgwire/startup.rs` and `pgwire.rs` alongside
     the corrected shared `connect()` fixture and explicit `cfg(test)` loopback Trust selection.
     Cover missing/duplicate user, malformed lengths/layout, and a database different from the user
     in `pgwire/startup/tests.rs`. Keep the existing shipping path until Lot 14.
-  - [ ] Lot gate — `make test-node`, including all existing Rust wire tests and the strict cases.
+  - [x] Lot gate — `make test-node`, including all existing Rust wire tests and the strict cases.
 - [ ] **Lot 3c — Absolute pre-auth deadline**
   - [ ] Start the deadline at accept in `pgwire.rs`, apply it through the AuthenticationOk flush and
     test incomplete startup and timeout closure in `pgwire/startup/tests.rs`. Reuse the deadline
