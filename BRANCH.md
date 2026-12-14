@@ -207,11 +207,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     Reuse the generator, isolated pgwire/health/admin ports and private temp files in
     `tests/parity/sql-smoke.test.ts`. Supply verifier path and matching client credentials.
   - [x] Lot gate — `make check-ts vitest`.
-- [ ] **Lot 13a — Image credential fixture**
-  - [ ] Use the shared generator via `tools/image-integration.sh`. Stage the fixture in a disposable
+- [x] **Lot 13a — Image credential fixture**
+  - [x] Use the shared generator via `tools/image-integration.sh`. Stage the fixture in a disposable
     volume owned by the image's `opendb` user, mount read-only and exercise the `pg` write/read and
     restart probes with the matching password and existing health and receipt assertions.
-  - [ ] Lot gate — `make image-integration`.
+  - [x] Lot gate — `make image-integration`.
 - [ ] **Lot 13b — Local DB client cutover**
   - [ ] In `tools/pgwire-exec.ts`, switch configured credential handling and output to `pg` while
     preserving the existing output contract. Validate configured passwords before connecting and
