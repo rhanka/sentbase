@@ -31,13 +31,21 @@ import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { preparePgwireRun, type PgwireRun } from "./pgwire-run.js";
+
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const reportDir = "docs/bench";
 const tempDir = ".worktrees/.tmp-claude";
+// The comparison container is disposable and local: its bootstrap credential
+// is this constant, while the node's password comes from the run helper.
+const pgContainerPassword = "bench";
+const pgContainerUser = "opendb";
 
 export type CommandSpec = {
   command: string;
   args: string[];
+  /** Extra child environment, which is how the credential reaches docker. */
+  env?: NodeJS.ProcessEnv;
 };
 
 export type BenchTarget = "opendb" | "pg";
@@ -93,7 +101,8 @@ export type PgbenchRunnerDeps = {
   ensureDirs: () => Promise<void>;
   makeDataDir: () => Promise<string>;
   removeDir: (path: string) => Promise<void>;
-  startOpenDb: (config: PgbenchRunnerConfig, dataDir: string) => OpenDbProcess;
+  prepareCredentials: () => PgwireRun;
+  startOpenDb: (config: PgbenchRunnerConfig, dataDir: string, verifierFile: string) => OpenDbProcess;
   waitForTcp: (port: number) => Promise<void>;
   runToLog: (spec: CommandSpec, logPath: string) => Promise<number>;
   runCommand: (spec: CommandSpec) => Promise<number>;
@@ -217,7 +226,8 @@ export function pgbenchLogPaths(config: PgbenchRunnerConfig, dateStamp: string):
 
 export function buildOpenDbStartCommand(
   config: PgbenchRunnerConfig,
-  dataDir: string
+  dataDir: string,
+  verifierFile: string
 ): CommandSpec {
   return {
     command: "target/release/opendb-node",
@@ -235,7 +245,9 @@ export function buildOpenDbStartCommand(
       "--internal-addr",
       `127.0.0.1:${config.opendbPort + 3}`,
       "--advertise-addr",
-      `127.0.0.1:${config.opendbPort + 3}`
+      `127.0.0.1:${config.opendbPort + 3}`,
+      "--pgwire-verifier-file",
+      verifierFile
     ]
   };
 }
@@ -259,9 +271,9 @@ export function buildPgContainerStartCommand(
       "-p",
       `${config.pgPort}:5432`,
       "-e",
-      "POSTGRES_PASSWORD=bench",
+      `POSTGRES_PASSWORD=${pgContainerPassword}`,
       "-e",
-      "POSTGRES_USER=opendb",
+      `POSTGRES_USER=${pgContainerUser}`,
       "postgres:16-alpine",
       "-c",
       "synchronous_commit=on"
@@ -270,7 +282,7 @@ export function buildPgContainerStartCommand(
 }
 
 export function buildPgIsReadyCommand(container: string): CommandSpec {
-  return { command: "docker", args: ["exec", container, "pg_isready", "-q", "-U", "opendb"] };
+  return { command: "docker", args: ["exec", container, "pg_isready", "-q", "-U", pgContainerUser] };
 }
 
 export function buildPgContainerRemoveCommand(container: string): CommandSpec {
@@ -279,9 +291,9 @@ export function buildPgContainerRemoveCommand(container: string): CommandSpec {
 
 function pgbenchBaseArgs(target: BenchTarget, port: number): string[] {
   const args = ["run", "--rm", "--network", "host"];
-  if (target === "pg") {
-    args.push("-e", "PGPASSWORD=bench");
-  }
+  // Pass-through: docker copies PGPASSWORD from its own environment, so the
+  // password itself never appears in the command line.
+  args.push("-e", "PGPASSWORD");
   args.push(
     "postgres:16-alpine",
     "pgbench",
@@ -290,7 +302,7 @@ function pgbenchBaseArgs(target: BenchTarget, port: number): string[] {
     "-p",
     String(port),
     "-U",
-    "opendb",
+    pgContainerUser,
     "-d",
     "postgres"
   );
@@ -299,7 +311,8 @@ function pgbenchBaseArgs(target: BenchTarget, port: number): string[] {
 
 export function buildPgbenchInitCommand(
   target: BenchTarget,
-  config: PgbenchRunnerConfig
+  config: PgbenchRunnerConfig,
+  password?: string
 ): CommandSpec {
   const port = target === "opendb" ? config.opendbPort : config.pgPort;
   const args = pgbenchBaseArgs(target, port);
@@ -308,12 +321,13 @@ export function buildPgbenchInitCommand(
     args.push("-I", config.initSteps);
   }
   args.push("-s", String(config.scale));
-  return { command: "docker", args };
+  return withCredential({ command: "docker", args }, password);
 }
 
 export function buildPgbenchBenchCommand(
   target: BenchTarget,
-  config: PgbenchRunnerConfig
+  config: PgbenchRunnerConfig,
+  password?: string
 ): CommandSpec {
   const port = target === "opendb" ? config.opendbPort : config.pgPort;
   const args = pgbenchBaseArgs(target, port);
@@ -327,7 +341,13 @@ export function buildPgbenchBenchCommand(
     "-M",
     config.mode
   );
-  return { command: "docker", args };
+  return withCredential({ command: "docker", args }, password);
+}
+
+// Attaches the password as a child environment entry, which is the only place
+// a credential reaches the docker command above.
+function withCredential(spec: CommandSpec, password: string | undefined): CommandSpec {
+  return password === undefined ? spec : { ...spec, env: { PGPASSWORD: password } };
 }
 
 export function formatSummary(
@@ -354,6 +374,7 @@ export async function runPgbenchRunner(
   deps: PgbenchRunnerDeps = defaultDeps()
 ): Promise<PgbenchRunnerResults> {
   const paths = pgbenchLogPaths(config, formatDateStamp(deps.now()));
+  const credentials = deps.prepareCredentials();
 
   let openDbProcess: OpenDbProcess | undefined;
   let openDbData: string | undefined;
@@ -381,6 +402,7 @@ export async function runPgbenchRunner(
         openDbData = undefined;
         await deps.removeDir(dataDir).catch(() => undefined);
       }
+      credentials.cleanup();
     })();
     return cleaning;
   };
@@ -412,14 +434,19 @@ export async function runPgbenchRunner(
   try {
     await wait(deps.ensureDirs());
     openDbData = await wait(deps.makeDataDir());
-    deps.log(`[opendb] starting on ${config.opendbPort}, data=${openDbData}`);
-    openDbProcess = deps.startOpenDb(config, openDbData);
+    deps.log(
+      `[opendb] starting on ${config.opendbPort}, data=${openDbData}, user=${credentials.user}`
+    );
+    openDbProcess = deps.startOpenDb(config, openDbData, credentials.verifierFile);
     await wait(deps.waitForTcp(config.opendbPort));
     deps.log(`[opendb] pid=${openDbProcess.pid} port=${config.opendbPort} ready`);
 
     deps.log(`[opendb] running pgbench -i -s ${config.scale} ...`);
     const opendbInitRc = await wait(
-      deps.runToLog(buildPgbenchInitCommand("opendb", config), paths.opendbInitLog)
+      deps.runToLog(
+        buildPgbenchInitCommand("opendb", config, credentials.password),
+        paths.opendbInitLog
+      )
     );
     deps.log(`[opendb] pgbench -i rc=${opendbInitRc} (log: ${paths.opendbInitLog})`);
 
@@ -429,7 +456,10 @@ export async function runPgbenchRunner(
         `[opendb] running pgbench -c ${config.clients} -j ${config.threads} -T ${config.duration} -M ${config.mode} ...`
       );
       opendbBenchRc = await wait(
-        deps.runToLog(buildPgbenchBenchCommand("opendb", config), paths.opendbLog)
+        deps.runToLog(
+          buildPgbenchBenchCommand("opendb", config, credentials.password),
+          paths.opendbLog
+        )
       );
       deps.log(`[opendb] pgbench bench rc=${opendbBenchRc} (log: ${paths.opendbLog})`);
     } else {
@@ -457,7 +487,10 @@ export async function runPgbenchRunner(
 
       deps.log(`[pg] running pgbench -i -s ${config.scale} ...`);
       const pgInitRc = await wait(
-        deps.runToLog(buildPgbenchInitCommand("pg", config), paths.pgInitLog)
+        deps.runToLog(
+          buildPgbenchInitCommand("pg", config, pgContainerPassword),
+          paths.pgInitLog
+        )
       );
       results.pgInitRc = pgInitRc;
 
@@ -465,7 +498,9 @@ export async function runPgbenchRunner(
         deps.log(
           `[pg] running pgbench -c ${config.clients} -j ${config.threads} -T ${config.duration} -M ${config.mode} ...`
         );
-        const pgBenchRc = await wait(deps.runToLog(buildPgbenchBenchCommand("pg", config), paths.pgLog));
+        const pgBenchRc = await wait(
+          deps.runToLog(buildPgbenchBenchCommand("pg", config, pgContainerPassword), paths.pgLog)
+        );
         results.pgBenchRc = pgBenchRc;
         deps.log(`[pg] pgbench bench rc=${pgBenchRc} (log: ${paths.pgLog})`);
       } else {
@@ -484,6 +519,9 @@ export async function runPgbenchRunner(
     await cleanup();
     throw error;
   } finally {
+    // The verifier is useless once the node is down, and the happy path never
+    // reaches `cleanup`, so the run directory goes here on both paths.
+    credentials.cleanup();
     unregister();
   }
 }
@@ -511,8 +549,9 @@ export function defaultDeps(): PgbenchRunnerDeps {
     },
     makeDataDir: () => mkdtemp(join(repoRoot, tempDir, "pgbench-")),
     removeDir: (path: string) => rm(path, { recursive: true, force: true }),
-    startOpenDb: (config, dataDir) =>
-      startOpenDbProcess(buildOpenDbStartCommand(config, dataDir), repoRoot),
+    prepareCredentials: () => preparePgwireRun({ label: "pgbench" }),
+    startOpenDb: (config, dataDir, verifierFile) =>
+      startOpenDbProcess(buildOpenDbStartCommand(config, dataDir, verifierFile), repoRoot),
     waitForTcp: (port) => waitForTcp(port),
     runToLog: (spec, logPath) => runToLog(spec, join(repoRoot, logPath)),
     runCommand: (spec) => runCommand(spec, { stdout: "ignore" }),
@@ -605,6 +644,7 @@ export function runToLog(spec: CommandSpec, absoluteLogPath: string): Promise<nu
     stream.on("error", () => resolve(COMMAND_NOT_FOUND_RC));
     const child = spawn(spec.command, spec.args, {
       cwd: repoRoot,
+      env: childEnvironment(spec),
       stdio: ["ignore", "pipe", "pipe"]
     });
     child.stdout.pipe(stream, { end: false });
@@ -629,6 +669,7 @@ export function runCommand(
   return new Promise((resolve) => {
     const child = spawn(spec.command, spec.args, {
       cwd: repoRoot,
+      env: childEnvironment(spec),
       stdio: ["ignore", stdio.stdout, stdio.stderr ?? "inherit"]
     });
     child.once("error", () => resolve(COMMAND_NOT_FOUND_RC));
@@ -637,6 +678,12 @@ export function runCommand(
 }
 
 const COMMAND_NOT_FOUND_RC = 127;
+
+// One command environment: the caller's process environment plus the entries
+// the command carries, which is where a password travels.
+function childEnvironment(spec: CommandSpec): NodeJS.ProcessEnv {
+  return spec.env === undefined ? process.env : { ...process.env, ...spec.env };
+}
 
 function envString(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
   const value = env[name];
