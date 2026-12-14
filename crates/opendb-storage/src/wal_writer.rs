@@ -652,7 +652,15 @@ mod tests {
         records: Vec<CommitRecord>,
     ) -> oneshot::Receiver<OpenDbResult<u64>> {
         let (reply, receiver) = oneshot::channel();
-        assert!(sender.try_send(WalAppendRequest { records, reply }).is_ok());
+        assert!(
+            sender
+                .try_send(WalAppendRequest {
+                    records,
+                    encoding: FrameEncoding::Group,
+                    reply,
+                })
+                .is_ok()
+        );
         receiver
     }
 
