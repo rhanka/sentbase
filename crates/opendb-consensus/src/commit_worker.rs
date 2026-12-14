@@ -267,10 +267,21 @@ async fn worker_loop(root_range: Arc<RootRange>, mut rx: mpsc::Receiver<CommitRe
             }
             (true, None) => {
                 // Nothing durable from this round to report: give the probes
-                // the durable length we can see.
-                let current = root_range.wal.byte_len().await;
-                for reply in probes {
-                    let _ = reply.send(current.clone());
+                // the durable length we can see, unless the WAL is already
+                // fenced — a probe must never answer a length the writer would
+                // refuse to extend (main WAL-14).
+                match root_range.wal.failure() {
+                    Some(error) => {
+                        for reply in probes {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                    }
+                    None => {
+                        let current = root_range.wal.byte_len().await;
+                        for reply in probes {
+                            let _ = reply.send(current.clone());
+                        }
+                    }
                 }
             }
             (false, _) => {
