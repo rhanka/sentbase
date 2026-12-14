@@ -35,6 +35,8 @@ struct UnitDeadlines {
 
 #[derive(Clone, Debug)]
 enum UnitStatement {
+    // Constructed by the fixture forward entry and by `execute_sql`.
+    #[allow(dead_code)]
     Sql(String),
     Parsed(Box<Statement>),
 }
@@ -814,6 +816,7 @@ impl Database {
             engine: SqlEngine::checkpoint(projection, next_tx, clock_micros, budget),
             range_catalog,
             last_replayed_wal_len: wal_len,
+            last_copy_guard: None,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
         }
@@ -831,6 +834,7 @@ impl Database {
                 engine: SqlEngine::from_projection(projection, next_tx),
                 range_catalog,
                 last_replayed_wal_len,
+                last_copy_guard: None,
                 #[cfg(test)]
                 refresh_engine_from_wal_replay_count: 0,
             });
@@ -2375,6 +2379,9 @@ impl Session {
         self.execute_at(statement, self.txn_clock_micros).await
     }
 
+    // Programmatic entry (tests and embedding callers); the pgwire drivers
+    // execute parsed statements directly.
+    #[allow(dead_code)]
     pub async fn execute_sql(&mut self, sql: &str) -> OpenDbResult<QueryResult> {
         let deadlines = self.database.shared.unit_deadlines(Instant::now());
         let clock = self
