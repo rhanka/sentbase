@@ -65,16 +65,16 @@ across engines.
 - [x] **Lot 1 — Pin the hardened base**
   - [x] Add `FROM ghcr.io/rhanka/base/node-dev@sha256:c5040c… AS nodedev` to `tools/Dockerfile.pins`.
   - [x] Lot gate: `make check-image-inputs`.
-- [ ] **Lot 2 — Toolchain image from the hardened base**
-  - [ ] Build the toolchain `FROM` the `nodedev` pin, install Rust/clippy/rustfmt from Wolfi packages,
+- [x] **Lot 2 — Toolchain image from the hardened base**
+  - [x] Build the toolchain `FROM` the `nodedev` pin, install Rust/clippy/rustfmt from Wolfi packages,
     clean the apk cache, keep the ambient Docker context.
-  - [ ] Drop the `rustup` shim from `TOOLCHAIN_RUN`/`ADMISSION_RUN` (no rustup in the image).
-  - [ ] Lot gate: `make toolchain`, `python3` absent, `cargo`/`clippy`/`rustfmt` present.
-- [ ] **Lot 3 — Verification**
-  - [ ] Bind mounts, `--user uid:gid` and file ownership on the ambient `kiri` context.
-  - [ ] Gates: `make lint`, `make test`, `make check-no-python`, `make scope-check` (Rust compiles under
+  - [x] Drop the `rustup` shim from `TOOLCHAIN_RUN`/`ADMISSION_RUN` (no rustup in the image).
+  - [x] Lot gate: `make toolchain`, `python3` absent, `cargo`/`clippy`/`rustfmt` present.
+- [x] **Lot 3 — Verification**
+  - [x] Bind mounts, `--user uid:gid` and file ownership on the ambient `kiri` context.
+  - [x] Gates: `make lint`, `make test`, `make check-no-python`, `make scope-check` (Rust compiles under
     the `flock` prefix).
-  - [ ] After: image size and `make toolchain` / `make lint` / `make test-node` wall times.
+  - [x] After: image size and `make toolchain` / `make lint` / `make test-node` wall times.
 - [ ] **Lot 4 — Note & close**
   - [ ] `docs/notes/toolchain-image-2026-12-14.md` (English, ≤100 lines).
   - [ ] `make clean-target`.
