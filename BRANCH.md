@@ -199,9 +199,9 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     credentials. Validate configured passwords before connecting and use the explicit missing-password
     callback for the pre-cutover gate. Preserve text results and assert SQLSTATE via the driver.
   - [x] Lot gate — `make check-ts vitest`, including typed SQL parity against the normal binary.
-- [ ] **Lot 12b — SQL smoke helper removal**
-  - [ ] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
-  - [ ] Lot gate — `make check-ts vitest`.
+- [x] **Lot 12b — SQL smoke helper removal**
+  - [x] Remove the superseded startup and framing helpers in `tools/pgwire-smoke.ts`.
+  - [x] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 12c — SQL parity credential fixture**
   - [ ] Create the bounded fixture launch/provisioning helpers in `tests/parity/pgwire-fixtures.ts`.
     Reuse the generator, isolated pgwire/health/admin ports and private temp files in
