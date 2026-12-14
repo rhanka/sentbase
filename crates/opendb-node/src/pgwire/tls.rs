@@ -31,6 +31,26 @@ const CERTIFICATE_LABELS: [&str; 1] = ["CERTIFICATE"];
 const KEY_LABELS: [&str; 3] = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"];
 /// Longest PEM label accepted. RFC 7468 labels are a few uppercase words.
 const MAX_LABEL_LEN: usize = 64;
+/// Largest certificate or key file read, one byte past it refused while
+/// reading, like the verifier file: a PEM pair a listener presents is small,
+/// and an unbounded read would load whatever the path happens to name.
+const MAX_TLS_FILE_LEN: usize = 1024 * 1024;
+
+/// Reads one already-checked descriptor to the end, capped as
+/// `MAX_TLS_FILE_LEN`: one byte past the cap refuses the file, so no read is
+/// unbounded however large the file grew after its check. The bytes must be
+/// UTF-8 PEM text.
+fn read_bounded(file: std::fs::File, path: &Path, kind: &str) -> anyhow::Result<String> {
+    let mut contents = Vec::new();
+    file.take(MAX_TLS_FILE_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read {kind} file {}", path.display()))?;
+    if contents.len() > MAX_TLS_FILE_LEN {
+        bail!("{kind} file {} exceeds {MAX_TLS_FILE_LEN} bytes", path.display());
+    }
+    String::from_utf8(contents)
+        .with_context(|| format!("decode {kind} file {} as UTF-8", path.display()))
+}
 
 /// One PEM block as the file wrote it, with LF line endings, so the decoder reads
 /// exactly the bytes the scan validated.
@@ -132,9 +152,12 @@ fn is_base64(line: &str) -> bool {
 }
 
 /// Reads one certificate file: one or more `CERTIFICATE` blocks, leaf first.
+/// The descriptor's regular-file check runs before any byte is read, so a
+/// FIFO path is refused instead of hanging, and the read is capped like the
+/// verifier file's. A certificate is public, so no owner-only mode applies.
 fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("read certificate file {}", path.display()))?;
+    let file = secret_file::open_regular(path)?;
+    let contents = read_bounded(file, path, "certificate")?;
     let blocks = scan_blocks(&contents)
         .with_context(|| format!("scan certificate file {}", path.display()))?;
     if blocks.is_empty() {
@@ -164,10 +187,8 @@ fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>
 /// Reads the one key file: exactly one unencrypted `PRIVATE KEY`,
 /// `RSA PRIVATE KEY` or `EC PRIVATE KEY` block, out of an owner-only descriptor.
 fn read_private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let mut file = secret_file::open_owner_only(path)?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .with_context(|| format!("read key file {}", path.display()))?;
+    let file = secret_file::open_owner_only(path)?;
+    let contents = read_bounded(file, path, "key")?;
     let blocks =
         scan_blocks(&contents).with_context(|| format!("scan key file {}", path.display()))?;
     // Every block is checked for its label before the count, so a file that mixes
@@ -522,6 +543,83 @@ mod tests {
             .expect_err("a mismatched key");
         assert!(
             format!("{error:#}").contains("check the TLS certificate chain against its key"),
+            "{error:#}"
+        );
+    }
+
+    /// Creates one FIFO where the platform provides `mkfifo`; reports whether
+    /// it did, so a platform without one skips instead of failing.
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_pair_is_refused_without_hanging() {
+        // A blocking open of a FIFO waits for a writer that never comes; the
+        // loaders open without hanging and refuse the descriptor's type.
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pipe = dir.path().join("pipe.pem");
+        if !make_fifo(&pipe) {
+            return;
+        }
+        let certificate = super::read_certificates(&pipe).expect_err("a FIFO certificate");
+        assert!(
+            format!("{certificate:#}").contains("secret is not a regular file"),
+            "{certificate:#}"
+        );
+        let key = super::read_private_key(&pipe).expect_err("a FIFO key");
+        assert!(
+            format!("{key:#}").contains("secret is not a regular file"),
+            "{key:#}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_certificate_and_key_are_refused() {
+        let oversized = "A".repeat(super::MAX_TLS_FILE_LEN + 1);
+        let certificate = certificate_refusal(&oversized);
+        assert!(
+            certificate.contains("exceeds 1048576 bytes"),
+            "{certificate}"
+        );
+        let key = key_refusal(&oversized);
+        assert!(key.contains("exceeds 1048576 bytes"), "{key}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_judged_by_their_target_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A Secret volume presents its files as symlinks, so a link to a
+        // sound file loads: the open descriptor is the target's.
+        let (_key_guard, key) = staged_key();
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let key_link = dir.path().join("key-link.pem");
+        std::os::unix::fs::symlink(&key, &key_link).expect("link the key");
+        let cert_link = dir.path().join("cert-link.pem");
+        std::os::unix::fs::symlink(fixture("server-cert.pem"), &cert_link).expect("link the cert");
+        let loaded = super::load(Some(&cert_link), Some(&key_link))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(loaded.is_some());
+
+        // A link to a group-readable key is refused by the target's mode:
+        // following the link widened nobody's audience.
+        let (_wide_guard, wide) = staged(&fixture_text("server-key.pem"));
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o644))
+            .expect("widen the key");
+        let wide_link = dir.path().join("wide-link.pem");
+        std::os::unix::fs::symlink(&wide, &wide_link).expect("link the wide key");
+        let error = super::load(Some(&fixture("server-cert.pem")), Some(&wide_link))
+            .expect_err("a wide key behind a symlink");
+        assert!(
+            format!("{error:#}").contains("secret mode is neither 0400 nor 0600"),
             "{error:#}"
         );
     }

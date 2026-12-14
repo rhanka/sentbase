@@ -316,7 +316,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     the pods); `tools/k3s-smoke.ts` restarts the pods after applying new Secrets.
   - [x] Item 6 — end-to-end GS2 `y,,` test over TLS against a server that does not advertise
     PLUS, plus a `pg` client test with `enableChannelBinding`.
-  - [ ] Item 7 — TLS certificate and key loading go through the fd-based regular-file check
+  - [x] Item 7 — TLS certificate and key loading go through the fd-based regular-file check
     before reading (no FIFO hang) with a 1 MiB read cap; FIFO, oversized and symlink tests.
   - [ ] Item 8 — k8s base manifests and README show how to select TLS `require` with a
     Secret-mounted certificate pair, and state that the default is plaintext-allowed.
