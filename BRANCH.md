@@ -111,11 +111,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     test incomplete startup and timeout closure in `pgwire/startup/tests.rs`. Reuse the deadline
     for TLS and SASL as those phases land.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 3d — Pre-auth concurrency cap**
-  - [ ] In `pgwire.rs`, acquire a per-listener permit before spawning and immediately close excess
+- [x] **Lot 3d — Pre-auth concurrency cap**
+  - [x] In `pgwire.rs`, acquire a per-listener permit before spawning and immediately close excess
     sockets. Test saturation, prompt rejection, permit recovery after failure/timeout and the
     AuthenticationOk release boundary with a small injected cap in `pgwire/startup/tests.rs`.
-  - [ ] Lot gate — `make test-node`, including the loopback flood test.
+  - [x] Lot gate — `make test-node`, including the loopback flood test.
 - [ ] **Lot 4a — Secret file permissions and test certificates**
   - [ ] Add `pgwire/secret_file.rs` for regular-file and Unix owner-only checks on an open descriptor.
     Cover allowed/unsafe modes there and add disposable CA, certificate and key under

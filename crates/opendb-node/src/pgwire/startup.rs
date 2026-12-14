@@ -22,20 +22,24 @@ const MAX_STARTUP_PACKET_LEN: usize = 10_000;
 /// Largest login name accepted, in UTF-8 bytes.
 const MAX_USER_LEN: usize = 63;
 
-/// Budget of the pre-auth phase: how long one connection has, from accept
-/// through the AuthenticationOk flush, before the phase gives up on it.
+/// Limits of the pre-auth phase: how long one connection has, from accept
+/// through the AuthenticationOk flush, and how many may be in it at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreAuthLimits {
     /// Absolute time from accept to the AuthenticationOk flush.
     pub(crate) budget: Duration,
+    /// Concurrent connections one listener may hold before a session attaches.
+    pub(crate) cap: usize,
 }
 
 impl Default for PreAuthLimits {
     fn default() -> Self {
-        // One absolute 10-second deadline per connection. TLS and the SASL
-        // exchange reuse it as those phases land instead of adding their own.
+        // One absolute 10-second deadline and 64 pre-auth permits per listener.
+        // TLS and the SASL exchange reuse the deadline as those phases land
+        // instead of adding their own.
         Self {
             budget: Duration::from_secs(10),
+            cap: 64,
         }
     }
 }
