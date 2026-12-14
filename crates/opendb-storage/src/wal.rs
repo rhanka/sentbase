@@ -158,17 +158,17 @@ impl Wal {
         records: &[CommitRecord],
         coalesced_requests: usize,
     ) -> OpenDbResult<u64> {
-        if records.is_empty() {
-            return self.append_encoded(Vec::new(), 0, coalesced_requests).await;
-        }
-        let buffer = {
-            let _encode_span = Span::start(&WAL_ENCODE);
-            // Design §3.4 S3: one v2 group frame per accepted command/batch,
-            // synced as a whole before the caller advances `A`/`W`.
-            encode_group_frame(records)?
-        };
-        self.append_encoded(buffer, records.len(), coalesced_requests)
-            .await
+        self.append_encoded(
+            || {
+                let _encode_span = Span::start(&WAL_ENCODE);
+                // Design §3.4 S3: one v2 group frame per accepted command/batch,
+                // synced as a whole before the caller advances `A`/`W`.
+                encode_group_frame(records)
+            },
+            records.len(),
+            coalesced_requests,
+        )
+        .await
     }
 
     /// Atomically append `records` as one v1 frame each, with a single fsync.
@@ -187,20 +187,25 @@ impl Wal {
         records: &[CommitRecord],
         coalesced_requests: usize,
     ) -> OpenDbResult<u64> {
-        if records.is_empty() {
-            return self.append_encoded(Vec::new(), 0, coalesced_requests).await;
-        }
-        let buffer = {
-            let _encode_span = Span::start(&WAL_ENCODE);
-            encode_legacy_frames(records)?
-        };
-        self.append_encoded(buffer, records.len(), coalesced_requests)
-            .await
+        self.append_encoded(
+            || {
+                let _encode_span = Span::start(&WAL_ENCODE);
+                encode_legacy_frames(records)
+            },
+            records.len(),
+            coalesced_requests,
+        )
+        .await
     }
 
+    /// Append one encoded request under the durable-length lock.
+    ///
+    /// `encode` runs only once the WAL is known to accept the append: a
+    /// fenced WAL reports its fence before the request is encoded, so an
+    /// oversize request never hides the recovery requirement behind 54000.
     async fn append_encoded(
         &self,
-        buffer: Vec<u8>,
+        encode: impl FnOnce() -> OpenDbResult<Vec<u8>>,
         record_count: usize,
         coalesced_requests: usize,
     ) -> OpenDbResult<u64> {
@@ -236,6 +241,8 @@ impl Wal {
         if record_count == 0 {
             return Ok(append_offset);
         }
+
+        let buffer = encode()?;
 
         let open_span = Span::start(&WAL_OPEN);
         let mut file = OpenOptions::new()
@@ -2004,6 +2011,40 @@ mod tests {
             "a fenced WAL keeps its last acknowledged prefix"
         );
         assert_eq!(wal.sync_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn wal_reports_the_recovery_fence_before_an_oversize_request() {
+        // Merge review P2: an append on an already fenced WAL reports the
+        // fence even when the request would not fit a v2 frame, so the caller
+        // sees the recovery requirement instead of the frame cap.
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let durable_len = wal
+            .append_with_len(&insert_record(1, 10, "1", "Ada"))
+            .await
+            .expect("durable prefix");
+        wal.write_recovery_fence(durable_len)
+            .await
+            .expect("persist fence");
+        let oversized = [
+            text_insert_record(2, 11, "2", 9 * 1024 * 1024),
+            text_insert_record(3, 12, "3", 9 * 1024 * 1024),
+        ];
+        let error = wal
+            .append_many_with_len(&oversized)
+            .await
+            .expect_err("a fenced WAL must not grow");
+        assert!(
+            error.to_string().contains("before reopening"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("WAL length").len(),
+            durable_len,
+            "a fenced WAL keeps its last acknowledged prefix"
+        );
     }
 
     #[tokio::test]

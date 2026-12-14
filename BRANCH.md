@@ -197,3 +197,10 @@ ODB-RAFT-11).
 - [x] Confirm the extended target fails on the pre-fix source and passes with the build script; record the new source file under BR08-EX3 above.
 - [x] P2-1, P2-2 and P2-3 are closed or deferred by the review itself. P2-4 (the `(ChatGPT)` mention in commit `a3e2f32`) stays deferred: rewriting a commit subject rewrites branch history, which is out of scope for a fix run.
 - [x] Pass the build dossier gates and record the regression results in `.h2a/FIX-CHATGPT-R11-REPORT.md`.
+
+## Merge review (linear fix r1)
+
+- [x] `COPY ... FROM STDIN` fills column defaults from the captured unit clock (`self.clock()`), like INSERT, so `BEGIN; INSERT; COPY` writes one `DEFAULT now()` value and a replayed unit reproduces it (design §3.6, §4).
+- [x] `Wal::append_encoded` reads the recovered-tail fence before encoding, so an append on an already fenced WAL reports the recovery requirement even when the request is over the v2 frame cap.
+- [x] Add the regressions: an explicit transaction shares one clock between an INSERT row and a COPY row; a leader checkpoint at the captured clock reproduces the COPY default; a fenced WAL answers an oversize append with the fence error.
+- [x] Pass `make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make scope-check` and `make check-no-python`; record the results in `.h2a/FIX-LINEAR-R1-REPORT.md`.
