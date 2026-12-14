@@ -1,7 +1,45 @@
 import net from "node:net";
 
+import { Client, types } from "pg";
+
+import { validatePassword } from "./pgwire-verifier.js";
+
 const host = process.env.OPENDB_PGWIRE_HOST ?? "127.0.0.1";
 const port = Number.parseInt(process.env.OPENDB_PGWIRE_PORT ?? "5432", 10);
+const user = process.env.OPENDB_PGWIRE_USER ?? "opendb";
+const database = process.env.OPENDB_PGWIRE_DATABASE ?? user;
+const configuredPassword = process.env.OPENDB_PGWIRE_PASSWORD;
+
+// A configured password is checked against the shared byte domain before any
+// connection, so a client never offers bytes the server cannot authenticate.
+if (configuredPassword !== undefined) {
+  validatePassword(Buffer.from(configuredPassword, "utf8"));
+}
+
+// The fixed diagnostic the missing-password callback fails with when the
+// server asks for a password none was configured for. Supplying the callback
+// in place of an absent password also keeps implicit password-file and
+// environment fallbacks out of the pre-cutover gate.
+const MISSING_PASSWORD_DIAGNOSTIC = "OPENDB_PGWIRE_PASSWORD is required";
+
+// Keep every result value in the text form the wire carried: the assertions
+// below compare text, so no column type is parsed into another shape.
+for (const oid of [16, 20, 21, 23, 25, 700, 701, 1043, 1082, 1114, 1184, 3802]) {
+  types.setTypeParser(oid, (value: string) => value);
+}
+
+const pgClient = new Client({
+  connectionTimeoutMillis: 5_000,
+  database,
+  host,
+  password:
+    configuredPassword ??
+    (() => {
+      throw new Error(MISSING_PASSWORD_DIAGNOSTIC);
+    }),
+  port,
+  user
+});
 
 const client = new net.Socket();
 let buffer = Buffer.alloc(0);
@@ -114,38 +152,27 @@ async function waitForReady(): Promise<void> {
   }
 }
 
-async function exec(sql: string): Promise<Buffer[]> {
-  client.write(query(sql));
-  const rows: Buffer[] = [];
-  for (;;) {
-    const message = await readMessage();
-    if (message.tag === "E") {
-      throw new Error(`pgwire error: ${message.payload.toString("utf8")}`);
-    }
-    if (message.tag === "D") {
-      rows.push(message.payload);
-    }
-    if (message.tag === "Z") {
-      return rows;
-    }
-  }
+/** One driver error: the SQLSTATE and primary text the server sent. */
+type SqlError = { code: string; message: string };
+
+async function exec(sql: string): Promise<string[][]> {
+  const result = await pgClient.query({ rowMode: "array", text: sql });
+  return (result.rows as unknown[][]).map((row) =>
+    row.map((value) => (value === null ? "" : String(value)))
+  );
 }
 
-async function execExpectError(sql: string): Promise<string> {
-  client.write(query(sql));
-  let errorPayload: string | undefined;
-  for (;;) {
-    const message = await readMessage();
-    if (message.tag === "E") {
-      errorPayload = message.payload.toString("utf8");
-    }
-    if (message.tag === "Z") {
-      if (errorPayload === undefined) {
-        throw new Error(`expected pgwire error for ${sql}`);
-      }
-      return errorPayload;
-    }
+async function execExpectError(sql: string): Promise<SqlError> {
+  try {
+    await pgClient.query(sql);
+  } catch (error) {
+    const driverError = error as { code?: unknown; message?: unknown };
+    return {
+      code: typeof driverError.code === "string" ? driverError.code : "",
+      message: typeof driverError.message === "string" ? driverError.message : String(error)
+    };
   }
+  throw new Error(`expected pgwire error for ${sql}`);
 }
 
 function rowText(row: Buffer): string[] {
@@ -161,32 +188,39 @@ function rowText(row: Buffer): string[] {
   return values;
 }
 
-await connect();
+await pgClient.connect();
 
 try {
-  client.write(startup());
-  await waitForReady();
   await exec(`CREATE TABLE ${tableName} (id INT PRIMARY KEY, name TEXT)`);
   await exec(`INSERT INTO ${tableName} VALUES (1, 'Ada')`);
   await exec(`INSERT INTO ${tableName} VALUES (2, 'Grace')`);
   const rows = await exec(`SELECT * FROM ${tableName}`);
 
-  if (!rows.some((row) => rowText(row).includes("Ada"))) {
+  if (!rows.some((row) => row.includes("Ada"))) {
     throw new Error("Ada row was not returned");
   }
   const filteredRows = await exec(`SELECT * FROM ${tableName} WHERE id = 1`);
   const filteredRow = filteredRows[0];
-  if (filteredRows.length !== 1 || filteredRow === undefined || !rowText(filteredRow).includes("Ada")) {
-    throw new Error(`primary-key filtered select returned unexpected rows: ${filteredRows.map(rowText).join(";")}`);
+  if (filteredRows.length !== 1 || filteredRow === undefined || !filteredRow.includes("Ada")) {
+    throw new Error(
+      `primary-key filtered select returned unexpected rows: ${filteredRows.map((row) => row.join("|")).join(";")}`
+    );
   }
   const textFilteredRows = await exec(`SELECT * FROM ${tableName} WHERE name = 'Ada'`);
   const textFilteredRow = textFilteredRows[0];
-  if (textFilteredRows.length !== 1 || textFilteredRow === undefined || !rowText(textFilteredRow).includes("Ada")) {
-    throw new Error(`text filtered select returned unexpected rows: ${textFilteredRows.map(rowText).join(";")}`);
+  if (textFilteredRows.length !== 1 || textFilteredRow === undefined || !textFilteredRow.includes("Ada")) {
+    throw new Error(
+      `text filtered select returned unexpected rows: ${textFilteredRows.map((row) => row.join("|")).join(";")}`
+    );
   }
   const duplicateError = await execExpectError(`INSERT INTO ${tableName} VALUES (1, 'Grace')`);
-  if (!duplicateError.includes("C23505") || !duplicateError.includes("duplicate key value violates unique constraint")) {
-    throw new Error(`duplicate primary key was not rejected as expected: ${duplicateError}`);
+  if (
+    duplicateError.code !== "23505" ||
+    !duplicateError.message.includes("duplicate key value violates unique constraint")
+  ) {
+    throw new Error(
+      `duplicate primary key was not rejected as expected: ${duplicateError.code} ${duplicateError.message}`
+    );
   }
 
   // Sprint 6: extended types (BOOL, FLOAT8, TIMESTAMP), NOT NULL, DEFAULT,
@@ -206,8 +240,8 @@ try {
   if (firstRow === undefined || secondRow === undefined) {
     throw new Error("typed smoke missing rows");
   }
-  const firstText = rowText(firstRow);
-  const secondText = rowText(secondRow);
+  const firstText = firstRow;
+  const secondText = secondRow;
   if (!firstText.includes("completed") || !firstText.includes("f") || !firstText.includes("0.5")) {
     throw new Error(`typed smoke first row missing default values: ${firstText}`);
   }
@@ -237,11 +271,11 @@ try {
   if (explicitJsonRow === undefined || defaultJsonRow === undefined) {
     throw new Error("jsonb smoke missing rows");
   }
-  const explicitRowText = rowText(explicitJsonRow).join("|");
+  const explicitRowText = explicitJsonRow.join("|");
   if (!explicitRowText.includes('"k":"v"') || !explicitRowText.includes('"n":7')) {
     throw new Error(`jsonb smoke explicit row missing values: ${explicitRowText}`);
   }
-  const defaultRowText = rowText(defaultJsonRow).join("|");
+  const defaultRowText = defaultJsonRow.join("|");
   if (!defaultRowText.includes("{}")) {
     throw new Error(`jsonb smoke default row missing empty object: ${defaultRowText}`);
   }
@@ -269,7 +303,7 @@ try {
   if (alterRow === undefined) {
     throw new Error("alter smoke missing row");
   }
-  const alterRowText = rowText(alterRow).join("|");
+  const alterRowText = alterRow.join("|");
   if (!alterRowText.includes("active")) {
     throw new Error(`alter smoke missing default backfill: ${alterRowText}`);
   }
@@ -290,14 +324,16 @@ try {
   const duplicateUniqueError = await execExpectError(
     `INSERT INTO ${parents} (id, name) VALUES (2, 'p1')`
   );
-  if (!duplicateUniqueError.includes("C23505")) {
-    throw new Error(`UNIQUE constraint not rejected: ${duplicateUniqueError}`);
+  if (duplicateUniqueError.code !== "23505") {
+    throw new Error(
+      `UNIQUE constraint not rejected: ${duplicateUniqueError.code} ${duplicateUniqueError.message}`
+    );
   }
   const fkError = await execExpectError(
     `INSERT INTO ${children} (id, parent_id) VALUES (11, 99)`
   );
-  if (!fkError.includes("FK")) {
-    throw new Error(`FK not enforced: ${fkError}`);
+  if (fkError.code !== "22023" || !fkError.message.includes("FK")) {
+    throw new Error(`FK not enforced: ${fkError.code} ${fkError.message}`);
   }
   await exec(`DELETE FROM ${parents} WHERE id = 1`);
   const remainingChildren = await exec(`SELECT * FROM ${children}`);
@@ -323,7 +359,7 @@ try {
   if (firstOrdered === undefined) {
     throw new Error("order smoke missing first row");
   }
-  const firstOrderedText = rowText(firstOrdered).join("|");
+  const firstOrderedText = firstOrdered.join("|");
   if (!firstOrderedText.startsWith("4|")) {
     throw new Error(`order smoke expected id=4 first, got ${firstOrderedText}`);
   }
@@ -360,9 +396,7 @@ try {
     throw new Error(`expected 3 rows after BEGIN/COMMIT, got ${finalA.length}`);
   }
 
-  client.end();
   console.log("pgwire smoke passed");
-} catch (error) {
-  client.destroy();
-  throw error;
+} finally {
+  await pgClient.end().catch(() => undefined);
 }
