@@ -72,6 +72,30 @@ test(
 );
 
 test(
+  "a pg client with enableChannelBinding authenticates over TLS without PLUS",
+  async () => {
+    await buildOpenDbNode();
+    const node = await launchOpenDbNode({ tls: { mode: "allow" }, users: [LOGIN_RECORD] });
+
+    try {
+      // With channel binding enabled the driver prefers SCRAM-SHA-256-PLUS;
+      // this server advertises only SCRAM-SHA-256, so over TLS the driver
+      // falls back to GS2 `y,,` (binding `c=eSws`), which the server accepts
+      // because it never offered PLUS.
+      expect(
+        await rowsOf(node, "SELECT $1 AS label", ["Ada"], {
+          enableChannelBinding: true,
+          ssl: VERIFYING_TLS
+        })
+      ).toEqual([{ label: "Ada" }]);
+    } finally {
+      await node.stop();
+    }
+  },
+  TEST_TIMEOUT
+);
+
+test(
   "a wrong password and an unknown login earn 28P01",
   async () => {
     await buildOpenDbNode();
