@@ -9,7 +9,9 @@
 // the same workload is replayed against a PostgreSQL instance for a
 // side-by-side comparison. Skips silently otherwise.
 //
-// No external runtime deps (raw socket pgwire), TypeScript-only.
+// Queries go through the pinned `pg` client, whose parameterless `query()`
+// uses the same simple-query wire path a raw socket did, so the numbers stay
+// comparable while the connection authenticates like every other client.
 
 import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
@@ -20,9 +22,16 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { Client } from "pg";
+
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const nodeBin = join(repoRoot, "target", "debug", process.platform === "win32" ? "opendb-node.exe" : "opendb-node");
+// One disposable login for the node this bench starts. The `--with-pg`
+// comparison target keeps its own credentials from PGPASSWORD.
+const pgwireRun = preparePgwireRun({ label: "bench-jsonb" });
 
 type BenchOptions = {
   rows: number;
@@ -31,11 +40,6 @@ type BenchOptions = {
   pgPort: number;
   pgUser: string;
   pgDatabase: string;
-};
-
-type SocketState = {
-  socket: net.Socket;
-  buffer: Buffer;
 };
 
 function parseOptions(argv: string[]): BenchOptions {
@@ -131,143 +135,6 @@ async function waitForListener(host: string, port: number, timeoutMs: number): P
   throw new Error(`listener ${host}:${port} did not come up in ${timeoutMs}ms`);
 }
 
-function startupMessage(user: string, database: string): Buffer {
-  const params: Array<[string, string]> = [
-    ["user", user],
-    ["database", database]
-  ];
-  let payloadLength = 4; // protocol version
-  for (const [key, value] of params) {
-    payloadLength += key.length + 1 + value.length + 1;
-  }
-  payloadLength += 1; // trailing null
-  const length = 4 + payloadLength;
-  const buffer = Buffer.alloc(length);
-  let offset = 0;
-  buffer.writeUInt32BE(length, offset);
-  offset += 4;
-  buffer.writeUInt32BE(0x00030000, offset);
-  offset += 4;
-  for (const [key, value] of params) {
-    offset += buffer.write(key, offset);
-    buffer.writeUInt8(0, offset);
-    offset += 1;
-    offset += buffer.write(value, offset);
-    buffer.writeUInt8(0, offset);
-    offset += 1;
-  }
-  buffer.writeUInt8(0, offset);
-  return buffer;
-}
-
-function queryMessage(sql: string): Buffer {
-  const payload = Buffer.from(`${sql}\0`, "utf8");
-  const buffer = Buffer.alloc(1 + 4 + payload.length);
-  buffer.writeUInt8(0x51, 0); // 'Q'
-  buffer.writeUInt32BE(4 + payload.length, 1);
-  payload.copy(buffer, 5);
-  return buffer;
-}
-
-function connectSocket(host: string, port: number): Promise<SocketState> {
-  return new Promise((resolve, reject) => {
-    const socket = new net.Socket();
-    socket.setTimeout(10_000);
-    socket.once("connect", () => {
-      resolve({ socket, buffer: Buffer.alloc(0) });
-    });
-    socket.once("error", reject);
-    socket.once("timeout", () => {
-      socket.destroy();
-      reject(new Error("socket connect timeout"));
-    });
-    socket.connect({ host, port });
-  });
-}
-
-function readBytes(state: SocketState, count: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const tryConsume = () => {
-      if (state.buffer.length >= count) {
-        const chunk = state.buffer.subarray(0, count);
-        state.buffer = state.buffer.subarray(count);
-        state.socket.off("data", onData);
-        state.socket.off("error", onError);
-        state.socket.off("close", onClose);
-        resolve(chunk);
-      }
-    };
-    const onData = (chunk: Buffer) => {
-      state.buffer = Buffer.concat([state.buffer, chunk]);
-      tryConsume();
-    };
-    const onError = (error: Error) => {
-      state.socket.off("data", onData);
-      state.socket.off("error", onError);
-      state.socket.off("close", onClose);
-      reject(error);
-    };
-    const onClose = () => {
-      state.socket.off("data", onData);
-      state.socket.off("error", onError);
-      state.socket.off("close", onClose);
-      reject(new Error("connection closed while reading"));
-    };
-    state.socket.on("data", onData);
-    state.socket.on("error", onError);
-    state.socket.on("close", onClose);
-    tryConsume();
-  });
-}
-
-async function readUntilReady(state: SocketState): Promise<void> {
-  for (;;) {
-    const tagFrame = await readBytes(state, 5);
-    const tag = tagFrame.readUInt8(0);
-    const length = tagFrame.readUInt32BE(1);
-    if (length < 4) {
-      throw new Error(`malformed pgwire frame length ${length}`);
-    }
-    if (length > 4) {
-      await readBytes(state, length - 4);
-    }
-    if (tag === 0x5a) {
-      // 'Z' ReadyForQuery
-      return;
-    }
-    if (tag === 0x45) {
-      // 'E' ErrorResponse — surface to caller
-      throw new Error("pgwire error response");
-    }
-  }
-}
-
-async function performStartup(state: SocketState, user: string, database: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    state.socket.write(startupMessage(user, database), (error) => {
-      if (error === undefined || error === null) {
-        resolve();
-      } else {
-        reject(error);
-      }
-    });
-  });
-  await readUntilReady(state);
-}
-
-async function runQuery(state: SocketState, sql: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    state.socket.write(queryMessage(sql), (error) => {
-      if (error === undefined || error === null) {
-        resolve();
-      } else {
-        reject(error);
-      }
-    });
-  });
-  await readUntilReady(state);
-}
-
 function percentile(samples: number[], p: number): number {
   if (samples.length === 0) {
     return Number.NaN;
@@ -293,15 +160,16 @@ async function runEngineBench(
   host: string,
   port: number,
   user: string,
+  password: string | undefined,
   database: string,
   rows: number
 ): Promise<EngineSummary> {
-  const state = await connectSocket(host, port);
+  const client = new Client({ database, host, password, port, user });
+  await client.connect();
   try {
-    await performStartup(state, user, database);
     const tableName = `bench_jsonb_${Date.now()}_${process.pid}`;
-    await runQuery(state, `DROP TABLE IF EXISTS ${tableName}`).catch(() => {});
-    await runQuery(state, `CREATE TABLE ${tableName} (id INT PRIMARY KEY, data JSONB NOT NULL)`);
+    await client.query(`DROP TABLE IF EXISTS ${tableName}`).catch(() => {});
+    await client.query(`CREATE TABLE ${tableName} (id INT PRIMARY KEY, data JSONB NOT NULL)`);
 
     const blob = JSON.stringify({
       title: "bench",
@@ -313,7 +181,7 @@ async function runEngineBench(
     for (let i = 0; i < rows; i += 1) {
       const stmt = `INSERT INTO ${tableName} (id, data) VALUES (${i}, '${blob.replace(/'/g, "''")}'::jsonb)`;
       const t0 = performance.now();
-      await runQuery(state, stmt);
+      await client.query(stmt);
       insertSamples.push(performance.now() - t0);
     }
     const insertTotal = performance.now() - insertStart;
@@ -323,7 +191,7 @@ async function runEngineBench(
     for (let i = 0; i < rows; i += 1) {
       const stmt = `SELECT * FROM ${tableName} WHERE id = ${i}`;
       const t0 = performance.now();
-      await runQuery(state, stmt);
+      await client.query(stmt);
       selectSamples.push(performance.now() - t0);
     }
     const selectTotal = performance.now() - selectStart;
@@ -339,8 +207,7 @@ async function runEngineBench(
       select_total_ms: selectTotal
     };
   } finally {
-    state.socket.end();
-    state.socket.destroy();
+    await client.end().catch(() => undefined);
   }
 }
 
@@ -363,7 +230,8 @@ async function spawnOpenDbNode(): Promise<{
       "--pgwire-addr",
       `127.0.0.1:${pgwirePort}`,
       "--health-addr",
-      `127.0.0.1:${healthPort}`
+      `127.0.0.1:${healthPort}`,
+      ...pgwireRun.nodeArgs()
     ],
     {
       cwd: repoRoot,
@@ -400,6 +268,7 @@ async function main(): Promise<void> {
       "127.0.0.1",
       node.port,
       "bench",
+      pgwireRun.password,
       "bench",
       options.rows
     );
@@ -416,6 +285,7 @@ async function main(): Promise<void> {
         options.pgHost,
         options.pgPort,
         options.pgUser,
+        process.env.PGPASSWORD,
         options.pgDatabase,
         options.rows
       );
