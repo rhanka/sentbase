@@ -239,8 +239,7 @@ async fn writer_loop(
             let result = match encoding {
                 FrameEncoding::Group => wal.append_group_with_len(&records, coalesced).await,
                 FrameEncoding::Legacy => {
-                    wal.append_legacy_group_with_len(&records, coalesced)
-                        .await
+                    wal.append_legacy_group_with_len(&records, coalesced).await
                 }
             };
             match result {
