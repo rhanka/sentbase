@@ -493,9 +493,17 @@ async fn handle_connection(
     // One session per connection: the transaction buffer lives and dies with
     // this connection loop. AuthenticationOk already left the socket, so a
     // failure here is a session error, not a rejected login.
-    let mut database = Session::open((*shared).clone())
-        .await
-        .map_err(|error| ConnectionError::Session(error.into()))?;
+    // Attachment runs under its own deadline from the flush above: a failure
+    // or a stall writes the one attachment FATAL behind AuthenticationOk and
+    // closes without a session-ready frame, instead of leaving the peer to
+    // read a silent socket after a successful login.
+    let mut database = startup::attach(
+        stream.as_mut(),
+        startup::ATTACH_BUDGET,
+        Session::open((*shared).clone()),
+    )
+    .await
+    .map_err(ConnectionError::Session)?;
     write_startup_ready(&mut stream)
         .await
         .map_err(ConnectionError::Session)?;
@@ -2847,29 +2855,28 @@ async fn write_and_flush(stream: &mut dyn ConnectionStream, buffer: &[u8]) -> an
 }
 
 /// Writes the session-ready batch that follows the AuthenticationOk flush: the
-/// parameters the client needs before its first statement, then ReadyForQuery.
+/// parameters the client needs before its first statement, then ReadyForQuery,
+/// in one flush so no session-ready frame leaves ahead of the batch.
 async fn write_startup_ready(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
-    write_parameter_status(stream, "server_version", "16.0").await?;
-    write_parameter_status(stream, "client_encoding", "UTF8").await?;
-    write_parameter_status(stream, "DateStyle", "ISO").await?;
-    write_ready_for_query(stream, TxnState::Idle).await
+    let mut buffer = Vec::new();
+    for (key, value) in [
+        ("server_version", "16.0"),
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO"),
+    ] {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(key.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+        push_message(&mut buffer, b'S', &payload)?;
+    }
+    push_ready_for_query(&mut buffer, TxnState::Idle)?;
+    write_and_flush(stream, &buffer).await
 }
 
 async fn write_authentication_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_message(stream, b'R', &0_i32.to_be_bytes()).await
-}
-
-async fn write_parameter_status(
-    stream: &mut dyn ConnectionStream,
-    key: &str,
-    value: &str,
-) -> anyhow::Result<()> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(key.as_bytes());
-    payload.push(0);
-    payload.extend_from_slice(value.as_bytes());
-    payload.push(0);
-    write_message(stream, b'S', &payload).await
 }
 
 async fn write_ready_for_query(

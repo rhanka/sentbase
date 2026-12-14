@@ -174,11 +174,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     fixed errors at the auth boundary. Test the exchange in `pgwire/startup/tests.rs` before enabling
     it in the normal binary. Assert refusal of pre-auth SQL, unknown/wrong credentials and SASL stalls.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 10b — Post-auth session attachment**
-  - [ ] In `pgwire.rs` and `pgwire/startup.rs`, flush AuthenticationOk, attach under the separate
+- [x] **Lot 10b — Post-auth session attachment**
+  - [x] In `pgwire.rs` and `pgwire/startup.rs`, flush AuthenticationOk, attach under the separate
     deadline, then send ParameterStatus and ReadyForQuery. Inject attach failure and stall in
     `pgwire/startup/tests.rs` and assert one `08006`, closure and no session-ready frames.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 11a — Supported provisioning inputs**
   - [ ] In `tools/pgwire-verifier.ts`, define the shared nonempty printable-ASCII byte check and
     validate the inclusive 4,096–100,000 count range. In `tests/parity/pgwire-verifier.test.ts`,
