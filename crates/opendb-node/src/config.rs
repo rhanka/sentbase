@@ -5,6 +5,10 @@ use opendb_consensus::root_range::{OpenDbRaftNodeId, RootRangeAuthority, RootRan
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
 const DEFAULT_ADVERTISE_ADDR: &str = "127.0.0.1:7000";
+pub const ADMIN_ADDR_ENV: &str = "OPENDB_ADMIN_ADDR";
+pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:7300";
+pub const ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV: &str =
+    "OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE";
 
 #[derive(Clone, Debug, Parser)]
 #[command(name = "opendb-node", about = "OpenDB node")]
@@ -43,7 +47,7 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_HEALTH_ADDR", default_value = "0.0.0.0:8080")]
     pub health_addr: SocketAddr,
 
-    #[arg(long, env = "OPENDB_ADMIN_ADDR", default_value = "0.0.0.0:7300")]
+    #[arg(long, env = ADMIN_ADDR_ENV, default_value = DEFAULT_ADMIN_ADDR)]
     pub admin_addr: SocketAddr,
 
     #[arg(long, env = "OPENDB_INTERNAL_ADDR", default_value = "0.0.0.0:7000")]
@@ -79,6 +83,10 @@ impl NodeConfig {
                 },
             })
             .collect()
+    }
+
+    pub fn validate_admin_addr(&self) -> OpenDbResult<()> {
+        validate_admin_addr(self.admin_addr, allow_unauthenticated_remote_from_env())
     }
 
     pub fn validate_openraft_runtime(&self) -> OpenDbResult<()> {
@@ -151,6 +159,44 @@ impl NodeConfig {
             ))
         }
     }
+}
+
+pub fn allow_unauthenticated_remote_from_env() -> bool {
+    matches!(
+        std::env::var(ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV).as_deref(),
+        Ok("true")
+    )
+}
+
+pub fn admin_addr_refused_error(addr: SocketAddr) -> OpenDbError {
+    OpenDbError::InvalidInput(format!(
+        "refusing to bind unauthenticated admin listener on non-loopback address {addr} \
+         ({ADMIN_ADDR_ENV}): set {ADMIN_ADDR_ENV} to a loopback address such as \
+         {DEFAULT_ADMIN_ADDR}, or set {ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV}=true \
+         (unsafe, test-only)"
+    ))
+}
+
+pub fn validate_admin_addr(
+    addr: SocketAddr,
+    allow_unauthenticated_remote: bool,
+) -> OpenDbResult<()> {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+
+    if allow_unauthenticated_remote {
+        tracing::warn!(
+            %addr,
+            admin_addr_env = ADMIN_ADDR_ENV,
+            escape_hatch_env = ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV,
+            "allowing unauthenticated admin listener on non-loopback address via unsafe \
+             test-only escape hatch ({ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV}=true)"
+        );
+        return Ok(());
+    }
+
+    Err(admin_addr_refused_error(addr))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -266,7 +312,13 @@ fn parse_initial_peers(value: &str) -> Result<Vec<InitialPeer>, String> {
 mod tests {
     use super::*;
     use opendb_consensus::root_range::RootRangeAuthority;
-    use std::{env, ffi::OsString, panic, path::Path, sync::Mutex};
+    use std::{
+        env,
+        ffi::OsString,
+        panic,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -605,23 +657,168 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn default_admin_addr_is_loopback() {
+        with_env_overrides(
+            &[
+                (ADMIN_ADDR_ENV, None),
+                (ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV, None),
+            ],
+            || {
+                let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+
+                assert_eq!(config.admin_addr, DEFAULT_ADMIN_ADDR.parse().unwrap());
+                assert!(config.admin_addr.ip().is_loopback());
+                assert!(config.validate_admin_addr().is_ok());
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_ipv4_and_ipv6_loopback_admin_addresses() {
+        for raw in ["127.0.0.1:7300", "127.0.0.2:17300", "[::1]:7300"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            let (result, logs) = capture_warn_logs(|| validate_admin_addr(addr, false));
+            assert!(result.is_ok(), "{raw} should be accepted");
+            assert!(logs.is_empty(), "loopback {raw} should not warn: {logs}");
+        }
+    }
+
+    #[test]
+    fn refuses_non_loopback_admin_addresses_without_escape_hatch() {
+        for raw in ["0.0.0.0:7300", "[::]:7300", "192.168.1.10:7300"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            let result = validate_admin_addr(addr, false);
+            assert!(
+                matches!(
+                    result,
+                    Err(OpenDbError::InvalidInput(message))
+                        if message.contains(ADMIN_ADDR_ENV)
+                            && message.contains(ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV)
+                            && message.contains(&addr.to_string())
+                ),
+                "{raw} should be refused with variable names"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_hatch_requires_explicit_true_and_warns_when_used() {
+        with_env_overrides(
+            &[
+                (ADMIN_ADDR_ENV, Some("0.0.0.0:7300")),
+                (ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV, Some("false")),
+            ],
+            || {
+                let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+                assert!(config.validate_admin_addr().is_err());
+            },
+        );
+
+        with_env_overrides(
+            &[
+                (ADMIN_ADDR_ENV, Some("0.0.0.0:7300")),
+                (ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV, Some("1")),
+            ],
+            || {
+                let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+                assert!(config.validate_admin_addr().is_err());
+            },
+        );
+
+        for raw in ["0.0.0.0:7300", "[::]:7300", "192.168.1.10:7300"] {
+            with_env_overrides(
+                &[
+                    (ADMIN_ADDR_ENV, Some(raw)),
+                    (ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV, Some("true")),
+                ],
+                || {
+                    let config =
+                        NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+                    let (result, logs) = capture_warn_logs(|| config.validate_admin_addr());
+                    assert!(result.is_ok(), "escape hatch should accept {raw}");
+                    assert!(logs.contains("WARN"), "expected WARN log, got: {logs}");
+                    assert!(
+                        logs.contains(ADMIN_ALLOW_UNAUTHENTICATED_REMOTE_ENV),
+                        "expected escape hatch env var in log: {logs}"
+                    );
+                    assert!(
+                        logs.contains(&config.admin_addr.to_string()),
+                        "expected address in log: {logs}"
+                    );
+                },
+            );
+        }
+    }
+
     fn with_env_var<R>(key: &'static str, value: &str, test: impl FnOnce() -> R) -> R {
+        with_env_overrides(&[(key, Some(value))], test)
+    }
+
+    fn with_env_overrides<R>(
+        overrides: &[(&'static str, Option<&str>)],
+        test: impl FnOnce() -> R,
+    ) -> R {
         let _lock = ENV_LOCK.lock().unwrap();
-        let previous = env::var_os(key);
+        let previous: Vec<(&'static str, Option<OsString>)> = overrides
+            .iter()
+            .map(|(key, _)| (*key, env::var_os(key)))
+            .collect();
 
         // SAFETY: This test helper serializes process environment mutation with
-        // ENV_LOCK and restores the previous value before releasing the lock.
+        // ENV_LOCK and restores all previous values before releasing the lock.
         unsafe {
-            env::set_var(key, value);
+            for (key, value) in overrides {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
         }
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(test));
-        restore_env_var(key, previous);
+        for (key, prev) in previous.into_iter().rev() {
+            restore_env_var(key, prev);
+        }
 
         match result {
             Ok(result) => result,
             Err(payload) => panic::resume_unwind(payload),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_warn_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let buffer = SharedLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (result, text)
     }
 
     fn restore_env_var(key: &'static str, previous: Option<OsString>) {

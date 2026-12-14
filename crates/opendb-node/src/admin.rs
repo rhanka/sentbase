@@ -242,6 +242,9 @@ async fn handle_merge_body(state: &AdminState, body: &[u8]) -> AdminResponse {
 }
 
 pub async fn serve(addr: SocketAddr, state: AdminState) -> anyhow::Result<()> {
+    if !addr.ip().is_loopback() && !crate::config::allow_unauthenticated_remote_from_env() {
+        return Err(crate::config::admin_addr_refused_error(addr).into());
+    }
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind admin listener on {addr}"))?;
@@ -462,5 +465,20 @@ mod tests {
         assert!(http.starts_with("HTTP/1.1 202 Accepted\r\n"));
         assert!(http.contains("content-length: 2"));
         assert!(http.contains("content-type: application/json"));
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_non_loopback_address_before_binding() {
+        let (_temp, session) = open_database_with_table().await;
+        let state = AdminState { session };
+        for raw in ["0.0.0.0:7300", "[::]:7300", "192.168.1.10:7300"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            let err = serve(addr, state.clone()).await.unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(crate::config::ADMIN_ADDR_ENV),
+                "expected env var name in error for {raw}: {message}"
+            );
+        }
     }
 }
