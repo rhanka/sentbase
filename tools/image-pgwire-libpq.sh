@@ -97,8 +97,11 @@ cell() {
   want=$3
   conn="host=database port=5432 dbname=opendb user=$user sslmode=$mode \
 sslrootcert=$client_ca gssencmode=disable channel_binding=prefer connect_timeout=5"
-  if out=$(docker run --rm --network "$network" --entrypoint psql \
-      -e HOME=/tmp -e PGPASSWORD="$password" -v "$fixtures:/fixtures:ro" \
+  # The password reaches docker only through this child's environment, which
+  # docker forwards by the pass-through `-e PGPASSWORD`: argv carries the
+  # variable name, never `-e PGPASSWORD=value`.
+  if out=$(PGPASSWORD="$password" docker run --rm --network "$network" --entrypoint psql \
+      -e HOME=/tmp -e PGPASSWORD -v "$fixtures:/fixtures:ro" \
       "$pg_image" "$conn" -v ON_ERROR_STOP=1 -Atqc '\conninfo' -qc 'SELECT 1' 2>&1); then
     status=0
   else
