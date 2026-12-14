@@ -217,9 +217,9 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     preserving the existing output contract. Validate configured passwords before connecting and
     use the explicit missing-password callback for the pre-cutover gate.
   - [x] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
-- [ ] **Lot 13c — Local DB client helper removal**
-  - [ ] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
-  - [ ] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+- [x] **Lot 13c — Local DB client helper removal**
+  - [x] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
+  - [x] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
 - [ ] **Lot 13d — Local DB verifier mount (BR01-EX2)**
   - [ ] Forward the prepared owner-readable verifier mount and client credentials through `db-up`
     and `db-query`. Use a disposable verifier for this gate and the post-cutover DB check.
