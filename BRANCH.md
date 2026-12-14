@@ -165,10 +165,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `pgwire/scram/first.rs`, bound the initial frame and validate mechanism, GS2 and required
     attributes. Test both GS2 flags, malformed fields and `28000` for an unadvertised mechanism.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 9 — SASL final message**
-  - [ ] In `pgwire/scram/final_message.rs`, validate the raw transcript, nonce, binding and proof
+- [x] **Lot 9 — SASL final message**
+  - [x] In `pgwire/scram/final_message.rs`, validate the raw transcript, nonce, binding and proof
     length. Test wrong stages and malformed, duplicate or mismatched attributes.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 10a — Bounded SCRAM exchange**
   - [ ] In `pgwire/startup.rs`, drive the SASL stages under the pre-auth deadline, writing success and
     fixed errors at the auth boundary. Test the exchange in `pgwire/startup/tests.rs` before enabling

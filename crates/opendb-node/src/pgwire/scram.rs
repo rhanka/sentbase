@@ -14,10 +14,12 @@
 //! would, and the caller refuses the login for its absence alone.
 //!
 //! The client's two messages are read here too: `first` bounds and validates the
-//! initial response that carries the nonce, so the bytes the proof is checked
-//! against are the ones that passed validation.
+//! initial response that carries the nonce, and `final_message` checks the
+//! response that carries the proof against what the exchange issued. The bytes
+//! kept for the transcript are the ones that passed validation.
 #![allow(dead_code)]
 
+mod final_message;
 mod first;
 
 use base64::Engine;
