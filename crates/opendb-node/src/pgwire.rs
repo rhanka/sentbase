@@ -800,6 +800,7 @@ async fn run_statement(
         (Some(Statement::Begin), TxnState::Implicit) => {
             // An explicit BEGIN inside a pipeline adopts the open transaction.
             session.txn = TxnState::Explicit;
+            database.promote_implicit_transaction();
             return Ok(QueryResult::Command {
                 tag: "BEGIN".to_owned(),
             });
@@ -830,17 +831,14 @@ fn statement_clock(database: &Session) -> i64 {
         .unwrap_or_else(now_micros)
 }
 
-/// Opens the pipeline's implicit transaction on its first Execute. A replay
-/// session (a Raft-backed node or a forwarding follower) keeps every statement
-/// an autocommit unit: an implicit BEGIN there opens the transaction-prefix
-/// replay, which refuses DDL and COPY (0A000). PostgreSQL's implicit
-/// transaction covers one statement anyway.
+/// Opens the pipeline's implicit transaction on its first Execute at the clock
+/// already captured for that statement.
 async fn ensure_transaction_at(
     database: &mut Session,
     session: &mut ExtendedSession,
     clock_micros: i64,
 ) -> Result<(), OpenDbError> {
-    if session.txn == TxnState::Idle && !database.is_replay_session() {
+    if session.txn == TxnState::Idle {
         database.begin_implicit_transaction_at(clock_micros).await?;
         session.txn = TxnState::Implicit;
     }
@@ -4843,6 +4841,423 @@ mod tests {
                 "round {round}: first UPDATE now() must match DEFAULT now() in the same pipeline: {rows:?}"
             );
         }
+    }
+
+    /// PR #90 review P1-1: an extended pipeline must remain ONE implicit
+    /// transaction on a Raft-backed leader: a failure late in the pipeline
+    /// rolls back earlier writes, no write is visible to another session
+    /// before Sync, and explicit `BEGIN; CREATE TABLE` still enforces replay
+    /// isolation (0A000).
+    #[tokio::test]
+    async fn pipeline_is_atomic_until_sync_on_raft_leader() {
+        let (addr, _shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        let (mut observer, _obs_state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE raft_atomic (id INT PRIMARY KEY)").await;
+
+        // 1. Failure late in the pipeline rolls back the earlier INSERT.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("ins", "INSERT INTO raft_atomic VALUES ($1)", &[OID_INT4]),
+                bind_msg("p1", "ins", &[1], &[some(&1_i32.to_be_bytes())], &[]),
+                execute_msg("p1", 0),
+                bind_msg("p2", "ins", &[1], &[some(&1_i32.to_be_bytes())], &[]),
+                execute_msg("p2", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C2EZ", "{frames:?}");
+        assert_eq!(error_code(&frames), "23505", "{frames:?}");
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM raft_atomic")
+                .await
+                .expect("observer query")
+                .0,
+            0,
+            "failed pipeline must leave zero rows behind"
+        );
+
+        // 2. Writes are not visible to another session before Sync.
+        let mut pre_sync = Vec::new();
+        pre_sync.extend_from_slice(&bind_msg(
+            "p1",
+            "ins",
+            &[1],
+            &[some(&7_i32.to_be_bytes())],
+            &[],
+        ));
+        pre_sync.extend_from_slice(&execute_msg("p1", 0));
+        pre_sync.extend_from_slice(&frame(b'H', &[]));
+        stream.write_all(&pre_sync).await.expect("send pre-sync");
+        let (t1, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read")
+            .expect("open");
+        let (t2, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!((t1, t2), (b'2', b'C'));
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM raft_atomic")
+                .await
+                .expect("observer pre-sync")
+                .0,
+            0,
+            "uncommitted pipeline write must not be visible before Sync"
+        );
+        stream.write_all(&frame(b'S', &[])).await.expect("sync");
+        let (t3, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!(t3, b'Z');
+        assert_eq!(
+            query(&mut observer, "SELECT * FROM raft_atomic")
+                .await
+                .expect("observer post-sync")
+                .0,
+            1,
+            "pipeline write becomes visible once Sync commits it"
+        );
+
+        // 3. Explicit BEGIN still rejects DDL with 0A000 (design §3.6).
+        assert_eq!(query(&mut stream, "BEGIN").await.expect("begin"), (0, None));
+        assert_eq!(
+            query(
+                &mut stream,
+                "CREATE TABLE explicit_forbidden (id INT PRIMARY KEY)"
+            )
+            .await
+            .expect("explicit ddl")
+            .1
+            .as_deref(),
+            Some("0A000")
+        );
+        assert_eq!(
+            query(&mut stream, "ROLLBACK").await.expect("rollback"),
+            (0, None)
+        );
+        server.shutdown().await.expect("shutdown");
+    }
+
+    /// PR #90 review P1-1: an extended pipeline on a forwarding follower must
+    /// remain ONE implicit transaction: a late failure leaves zero rows on the
+    /// leader, writes stay invisible before Sync, and a prepared CREATE TABLE
+    /// succeeds inside its implicit pipeline.
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn pipeline_is_atomic_until_sync_on_forwarding_follower() {
+        use crate::database::Database;
+        use opendb_consensus::forward::{ForwardHandler, ForwardServer};
+        use opendb_consensus::root_range::RootRangeAuthority;
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::Duration;
+
+        let leader_dir = tempfile::tempdir().expect("leader dir");
+        let follower_dir = tempfile::tempdir().expect("follower dir");
+        let leader_root = RootRange::new(leader_dir.path());
+        let leader_shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&leader_root))
+                .await
+                .expect("open leader"),
+        );
+        {
+            let mut leader_db = Database::attach((*leader_shared).clone())
+                .await
+                .expect("attach leader");
+            leader_db
+                .execute(parse("CREATE TABLE fwd_atomic (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create table on leader");
+        }
+        // Seed the follower's local catalog with the same schema so Parse
+        // resolves `fwd_atomic`, mirroring a replicated follower.
+        let seed_root = RootRange::new(follower_dir.path());
+        let seed_shared = SharedDatabase::open_with_root_range(Arc::clone(&seed_root))
+            .await
+            .expect("open seed");
+        {
+            let mut seed_db = Database::attach(seed_shared).await.expect("attach seed");
+            seed_db
+                .execute(parse("CREATE TABLE fwd_atomic (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create table on follower");
+        }
+        drop(seed_root);
+
+        let follower_root = RootRange::new_with_authority(
+            follower_dir.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:7000".to_owned())),
+        );
+        let handler_shared = Arc::clone(&leader_shared);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            Box::pin(async move { shared.execute_forward_unit(envelope).await })
+        });
+        let forward_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forward");
+        let forward_addr = forward_listener.local_addr().expect("forward addr");
+        let forward_server = Arc::new(ForwardServer::new(
+            0,
+            HashSet::from([0_u64, 1_u64]),
+            handler,
+            Duration::from_secs(10),
+        ));
+        tokio::spawn(async move {
+            let _ = forward_server.serve_on(forward_listener).await;
+        });
+
+        let follower_shared = SharedDatabase::open_with_root_range(Arc::clone(&follower_root))
+            .await
+            .expect("open follower");
+        follower_shared
+            .configure_test_forwarding(1, BTreeMap::from([(0_u64, forward_addr.to_string())]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+        let addr = listener.local_addr().expect("pgwire addr");
+        let shared = Arc::new(follower_shared);
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut stream, _state) = connect(addr).await;
+
+        // 1. Failing second INSERT rolls back the first on the leader.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("ins", "INSERT INTO fwd_atomic VALUES ($1)", &[OID_INT4]),
+                bind_msg("p1", "ins", &[1], &[some(&1_i32.to_be_bytes())], &[]),
+                execute_msg("p1", 0),
+                bind_msg("p2", "ins", &[1], &[some(&1_i32.to_be_bytes())], &[]),
+                execute_msg("p2", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C2EZ", "{frames:?}");
+        assert_eq!(error_code(&frames), "23505", "{frames:?}");
+        assert_eq!(
+            leader_root.replay().await.expect("leader replay").len(),
+            2,
+            "bootstrap + create only: failed follower pipeline must leave zero inserts on leader"
+        );
+
+        // 2. First write is invisible on the leader before Sync; Sync commits both.
+        let mut pre_sync = Vec::new();
+        pre_sync.extend_from_slice(&bind_msg(
+            "p1",
+            "ins",
+            &[1],
+            &[some(&10_i32.to_be_bytes())],
+            &[],
+        ));
+        pre_sync.extend_from_slice(&execute_msg("p1", 0));
+        pre_sync.extend_from_slice(&frame(b'H', &[]));
+        stream.write_all(&pre_sync).await.expect("send pre-sync");
+        let (t1, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read")
+            .expect("open");
+        let (t2, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read")
+            .expect("open");
+        assert_eq!((t1, t2), (b'2', b'C'));
+        assert_eq!(
+            leader_root
+                .replay()
+                .await
+                .expect("leader replay pre-sync")
+                .len(),
+            2,
+            "follower pipeline write must not commit on leader before Sync"
+        );
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg("p2", "ins", &[1], &[some(&11_i32.to_be_bytes())], &[]),
+                execute_msg("p2", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2CZ", "{frames:?}");
+        assert_eq!(
+            leader_root
+                .replay()
+                .await
+                .expect("leader replay post-sync")
+                .len(),
+            4,
+            "bootstrap + create + both follower inserts committed at Sync"
+        );
+
+        // 3. Prepared CREATE TABLE works on a forwarding follower.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("ddl", "CREATE TABLE fwd_ddl (id INT PRIMARY KEY)", &[]),
+                bind_msg("", "ddl", &[], &[], &[]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12CZ", "{frames:?}");
+        assert_eq!(
+            leader_root.replay().await.expect("leader replay ddl").len(),
+            5,
+            "bootstrap + create + 2 inserts + forwarded CREATE TABLE"
+        );
+    }
+
+    /// PR #90 review P1-1: prepared COPY FROM STDIN succeeds on a Raft leader
+    /// inside an implicit pipeline AND rolls back if a later statement in the
+    /// same pipeline fails before Sync.
+    #[tokio::test]
+    async fn extended_copy_runs_atomically_on_a_raft_backed_leader() {
+        let (addr, _shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE raft_copy (id INT PRIMARY KEY)").await;
+
+        // 1. Standalone prepared COPY succeeds at Sync.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&parse_msg("cp", "COPY raft_copy FROM STDIN", &[]));
+        msg.extend_from_slice(&bind_msg("", "cp", &[], &[], &[]));
+        msg.extend_from_slice(&execute_msg("", 0));
+        stream.write_all(&msg).await.expect("send copy");
+        loop {
+            let (tag, _) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read")
+                .expect("open");
+            if tag == b'G' {
+                break;
+            }
+        }
+        send_copy_data(&mut stream, "1\n2\n")
+            .await
+            .expect("copy data");
+        send_copy_done(&mut stream).await.expect("copy done");
+        stream.write_all(&frame(b'S', &[])).await.expect("sync");
+        let (rows, err, cmd_tags) = read_query_results(&mut stream).await.expect("copy result");
+        assert_eq!((rows, err), (0, None));
+        assert_eq!(cmd_tags, vec!["COPY 2".to_owned()]);
+        assert_eq!(
+            query(&mut stream, "SELECT * FROM raft_copy")
+                .await
+                .expect("select")
+                .0,
+            2
+        );
+
+        // 2. Prepared COPY followed by a failing INSERT before Sync rolls back
+        // the COPY so row 3 never commits.
+        let frames = roundtrip(
+            &mut stream,
+            vec![parse_msg("dup", "INSERT INTO raft_copy VALUES (1)", &[])],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1Z", "{frames:?}");
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&bind_msg("p_cp", "cp", &[], &[], &[]));
+        msg.extend_from_slice(&execute_msg("p_cp", 0));
+        stream.write_all(&msg).await.expect("send second copy");
+        loop {
+            let (tag, _) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read")
+                .expect("open");
+            if tag == b'G' {
+                break;
+            }
+        }
+        send_copy_data(&mut stream, "3\n").await.expect("copy data");
+        send_copy_done(&mut stream).await.expect("copy done");
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&bind_msg("p_dup", "dup", &[], &[], &[]));
+        tail.extend_from_slice(&execute_msg("p_dup", 0));
+        tail.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&tail).await.expect("send failing tail");
+        let (_, err, cmd_tags) = read_query_results(&mut stream).await.expect("pipeline end");
+        assert_eq!(cmd_tags, vec!["COPY 1".to_owned()]);
+        assert_eq!(err.as_deref(), Some("23505"));
+        assert_eq!(
+            query(&mut stream, "SELECT * FROM raft_copy")
+                .await
+                .expect("select after rollback")
+                .0,
+            2,
+            "COPY row 3 must roll back when a later statement in the same pipeline fails"
+        );
+        server.shutdown().await.expect("shutdown");
+    }
+
+    /// PR #90 review P1-2: row-limited Execute (PortalSuspended) and completed
+    /// portals must survive until Sync on a Raft-backed leader instead of
+    /// answering 34000 on the next Execute.
+    #[tokio::test]
+    async fn interleaved_portals_and_row_limited_execute_on_raft_leader() {
+        let (addr, _shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        table(&mut stream, "CREATE TABLE raft_r (id INT PRIMARY KEY)").await;
+        for id in 1..=5 {
+            query(&mut stream, &format!("INSERT INTO raft_r VALUES ({id})"))
+                .await
+                .expect("insert");
+        }
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("all", "SELECT id FROM raft_r ORDER BY id", &[]),
+                parse_msg(
+                    "big",
+                    "SELECT id FROM raft_r WHERE id > $1 ORDER BY id",
+                    &[OID_INT4],
+                ),
+                bind_msg("p1", "all", &[], &[], &[]),
+                bind_msg("p2", "big", &[1], &[some(&2_i32.to_be_bytes())], &[1]),
+                execute_msg("p1", 2),
+                execute_msg("p2", 1),
+                execute_msg("p1", 2),
+                execute_msg("p2", 10),
+                execute_msg("p1", 2),
+                // Completed portal stays alive until Sync and answers empty CommandComplete.
+                execute_msg("p1", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1122DDsDsDDsDDCDCCZ", "{frames:?}");
+        let ids: Vec<Vec<u8>> = rows_of(&frames)
+            .into_iter()
+            .map(|row| row[0].clone().expect("id"))
+            .collect();
+        let text = |n: &str| n.as_bytes().to_vec();
+        let bin = |n: i64| n.to_be_bytes().to_vec();
+        assert_eq!(
+            ids,
+            vec![
+                text("1"),
+                text("2"),
+                bin(3),
+                text("3"),
+                text("4"),
+                bin(4),
+                bin(5),
+                text("5")
+            ]
+        );
+        let completes: Vec<String> = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'C')
+            .map(|(_, p)| String::from_utf8_lossy(p).trim_end_matches('\0').to_owned())
+            .collect();
+        assert_eq!(completes, vec!["SELECT 2", "SELECT 1", "SELECT 0"]);
+        let suspended = frames.iter().filter(|(tag, _)| *tag == b's').count();
+        assert_eq!(suspended, 3);
+        server.shutdown().await.expect("shutdown");
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak

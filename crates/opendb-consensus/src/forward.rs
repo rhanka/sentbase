@@ -58,6 +58,7 @@ pub struct ForwardEnvelope {
     pub mode: UnitMode,
     pub statements: Vec<String>,
     pub expect: Option<Vec<ForwardResult>>,
+    pub implicit: bool,
     pub submission_deadline: Instant,
     pub outcome_deadline: Instant,
 }
@@ -317,6 +318,7 @@ impl ForwardServer {
                 mode: unit.mode,
                 statements: unit.statements,
                 expect: unit.expect,
+                implicit: unit.implicit,
                 submission_deadline,
                 outcome_deadline,
             })
@@ -561,6 +563,7 @@ mod tests {
             statements: vec!["INSERT INTO t VALUES (1)".to_owned()],
             mode: UnitMode::Commit,
             expect: None,
+            implicit: false,
         }
     }
 
