@@ -144,11 +144,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     TLS handshake expires under the original accept deadline. Close a refused TLS peer cleanly:
     the FATAL is followed by a flushed `close_notify` instead of a bare drop.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 6a — Verifier format**
-  - [ ] In `pgwire/verifiers.rs`, require a nonempty user list, valid keys and salts, unique users
+- [x] **Lot 6a — Verifier format**
+  - [x] In `pgwire/verifiers.rs`, require a nonempty user list, valid keys and salts, unique users
     and exact iteration equality within 4,096–100,000 inclusive. Test malformed records, both range
     endpoints, 4,095 and 100,001, and a single mismatched iteration count.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 6b — Verifier configuration and bounded loading**
   - [ ] Add the verifier file setting in `config.rs` and the bounded loader in `pgwire/verifiers.rs`
     using `secret_file.rs`. Test empty, oversized and inaccessible files and unsafe Unix modes.

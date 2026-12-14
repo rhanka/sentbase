@@ -1,6 +1,7 @@
 mod secret_file;
 mod startup;
 mod tls;
+mod verifiers;
 
 /// The transport policy a listener applies to a plaintext startup packet, named
 /// by `config.rs` for its own flag and passed back to `serve`.
