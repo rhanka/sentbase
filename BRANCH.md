@@ -300,7 +300,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     worktree temp directory, and cut the POC, bench, pgbench and k3s launchers over to it.
   - [x] Lot gate — `make check-ts vitest`, `make lint`, `make test-node`, `make test`,
     `make check-manifests`, `make scope-check`, `make check-no-python` and `make check`.
-- [ ] **Lot 19 — Review round 1 hardening**
+- [x] **Lot 19 — Review round 1 hardening**
   - [x] Record the lot. Paths stay within the declared Allowed Paths and the existing
     BR01-EX2/BR01-EX4 exceptions; no new path is introduced.
   - [x] Item 1 — `end_connection` flushes then shuts the TLS session down cleanly (bounded),
@@ -320,6 +320,6 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     before reading (no FIFO hang) with a 1 MiB read cap; FIFO, oversized and symlink tests.
   - [x] Item 8 — k8s base manifests and README show how to select TLS `require` with a
     Secret-mounted certificate pair, and state that the default is plaintext-allowed.
-  - [ ] Lot gate — `make test-node`, `make lint`, `make check-ts vitest`,
+  - [x] Lot gate — `make test-node`, `make lint`, `make check-ts vitest`,
     `make check-manifests`, `make image-integration`, `make check`, `make scope-check`,
     `make check-no-python`.
