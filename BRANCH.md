@@ -21,6 +21,8 @@ across engines.
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
   - `docs/notes/toolchain-image-2026-12-14.md`
+  - `admission/evidence/images/**`, `admission/verdicts.json`, `admission/REPORT.md` (BR01-EX2)
+  - `tests/admission/register.test.ts` (BR01-EX2)
 - **Forbidden Paths (must not change in this branch)**:
   - `crates/**`, `Cargo.toml`, `Cargo.lock`
   - `package.json`, `package-lock.json`
@@ -48,6 +50,19 @@ across engines.
   pinned `rust:bookworm` + `node:26-bookworm` digests, and the old image stays tagged on the `default`
   engine until it is pruned.
 
+### BR01-EX2 — `admission/evidence/images/**`, `admission/verdicts.json`, `admission/REPORT.md`, `tests/admission/register.test.ts`
+- **Reason**: the admission register enumerates every pin of `tools/Dockerfile.pins`; the `nodedev` pin
+  added under `BR01-EX1` has no `admission/evidence/images/<digest>.json`, and the committed `verdicts.json`
+  and `REPORT.md` are computed from the register. Clearing that drift needs one scan of the new digest, one
+  verdict recomputation and the two literals that count `tools/Dockerfile.pins` entries in the register test.
+- **Impact**: admission evidence, verdicts and report gain one `toolchain`-scoped subject, and
+  `tests/admission/register.test.ts` asserts the new counts of `tools/Dockerfile.pins` entries
+  (distinct digests 37 -> 38, pins 4 -> 5) without weakening any assertion. No `tools/admission/**` logic
+  changes; the evidence format, the policy, the decisions and the scope of every other subject stay
+  unchanged.
+- **Rollback**: `git revert` this commit; the register returns to the pre-`nodedev` evidence set, which
+  fails `make check-admission-offline` again until the pin is reverted as well.
+
 ## Feedback Loop
 - subagent/agent: `attention`
   - The admission register counts toolchain pins (`tests/admission/register.test.ts` expects 4 pins and 37
@@ -55,6 +70,8 @@ across engines.
     makes 5 pins and 38 digests, and the new digest has no `admission/evidence/images/<digest>.json` yet.
     Both fixes live in `tools/admission/**` and `tests/**`, outside this scope: reported as follow-up in
     the note and in the build report, not done here.
+  - Closed in round 2 under `BR01-EX2`: the evidence is scanned, `verdicts.json` and `REPORT.md` are
+    recomputed, and the two counting literals are updated. No `tools/admission/**` change was needed.
 - conductor/owner: `acknowledge`
 
 ## Plan / Todo (lot-based)
@@ -79,3 +96,13 @@ across engines.
   - [x] `docs/notes/toolchain-image-2026-12-14.md` (English, ≤100 lines).
   - [x] `make clean-target`.
   - [x] Report `.h2a/BUILD-REPORT.md`; no push.
+- [x] **Lot 5 — Admission drift closure (round 2)**
+  - [x] Declare `BR01-EX2`.
+  - [x] `make admission-scan IMAGES=ghcr.io/rhanka/base/node-dev`, then `make admission-verdicts`
+    (evidence, verdicts and report kept exactly as produced; no decision, no waiver).
+  - [x] Update the two `tools/Dockerfile.pins` counting literals in `tests/admission/register.test.ts`.
+  - [x] Report `rust`/`node` pin usage after the toolchain switch (no pin removed).
+  - [x] Admission section in the note with the register reasons.
+  - [x] Gates: `make test-admission`, `check-admission-offline`, `check-admission`, `lint`,
+    `scope-check`, `check-no-python`; commit; `make clean-target`.
+  - [x] Report `.h2a/ADMISSION-REPORT-R2.md`.
