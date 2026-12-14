@@ -39,8 +39,11 @@ without the pins the image would link with whatever gcc and glibc Wolfi served t
 rolling repository and prunes old builds — once `1.100.1-r1` is dropped, `apk add` fails instead of
 silently installing something else. That failure is the bump signal, and the procedure is:
 
-1. Find the new versions: on any Wolfi image, `apk list -v` (or `apk policy <pkg>`) after
-   `apk update`, e.g. `docker run --rm --user 0 ghcr.io/rhanka/base/node-dev:latest sh -c 'apk update && apk list -v rust-1.\*'`.
+1. Read the versions the Wolfi index serves, from the current toolchain image (it already has the Wolfi
+   repository configured): `docker run --rm --user 0 <tag> sh -c 'apk update && apk list -v "rust-1.*" "gcc-1*" "binutils-2.*" "glibc-dev"'`.
+   Take the newest `-rN` of the package you pin (`apk list -v` also prints `-doc`/`-dev` subpackages) and stay
+   on the same `rust-1.NN` name unless you are moving the series; if the version you want is gone, it was pruned
+   and the newest available is the bump.
 2. Edit `TOOLCHAIN_APK` in the `Makefile` (packages and versions), or the `nodedev`/`rust`/`node` digests
    in `tools/Dockerfile.pins` for a base bump.
 3. The tag changes by construction: `make -n toolchain | head -3` shows the new

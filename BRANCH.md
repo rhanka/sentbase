@@ -142,7 +142,7 @@ across engines.
   - [x] P2 wording: "no Python interpreter or package" plus the 11 node-gyp `.py` files, in the note,
     `tools/Dockerfile.pins` and the `Makefile`.
   - [x] P2 `make cargo-audit` (exit 0, 9 allowed warnings) and `make sbom` (no drift) on the exact-pin image.
-  - [x] Note extended to the pins, the bump runbook and the anonymity proof (162 lines, above the ≤100 of
+  - [x] Note extended to the pins, the bump runbook and the anonymity proof (163 lines, above the ≤100 of
     Lot 4: the review asked for the runbook and the proof in the note).
   - [x] Gates: `make toolchain`, `lint`, `test`, `test-admission`, `check-admission-offline`,
     `check-image-inputs`, `test-image-inputs`, `check-base-pull`, `cargo-audit`, `sbom`, `scope-check`,
