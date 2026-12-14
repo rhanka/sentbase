@@ -314,7 +314,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     and its tests require the non-root staging.
   - [x] Item 5 — README documents Secret rotation (rotate both Secrets together, then restart
     the pods); `tools/k3s-smoke.ts` restarts the pods after applying new Secrets.
-  - [ ] Item 6 — end-to-end GS2 `y,,` test over TLS against a server that does not advertise
+  - [x] Item 6 — end-to-end GS2 `y,,` test over TLS against a server that does not advertise
     PLUS, plus a `pg` client test with `enableChannelBinding`.
   - [ ] Item 7 — TLS certificate and key loading go through the fd-based regular-file check
     before reading (no FIFO hang) with a 1 MiB read cap; FIFO, oversized and symlink tests.
