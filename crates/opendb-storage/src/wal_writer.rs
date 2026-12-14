@@ -258,19 +258,16 @@ async fn writer_loop(
                             let _ = request.reply.send(Err(error.clone()));
                             continue;
                         }
-                        let request_len = match bounded_json_len(
-                            &request.records,
-                            MAX_WAL_GROUP_JSON_LEN,
-                        ) {
-                            Ok(len) => len,
-                            Err(error) => {
-                                let _ = request.reply.send(Err(error));
-                                continue;
-                            }
-                        };
+                        let request_len =
+                            match bounded_json_len(&request.records, MAX_WAL_GROUP_JSON_LEN) {
+                                Ok(len) => len,
+                                Err(error) => {
+                                    let _ = request.reply.send(Err(error));
+                                    continue;
+                                }
+                            };
                         if !chunk_records.is_empty()
-                            && chunk_encoded + request_len - chunk_merged
-                                > MAX_WAL_GROUP_JSON_LEN
+                            && chunk_encoded + request_len - chunk_merged > MAX_WAL_GROUP_JSON_LEN
                         {
                             match wal
                                 .append_group_with_len(&chunk_records, chunk_merged - 1)
@@ -490,10 +487,7 @@ mod tests {
             .expect("second append fits the cap alone");
         assert!(first_len > 0 && second_len > first_len);
         assert_eq!(second_len, wal.byte_len().await.expect("durable length"));
-        assert_eq!(
-            wal.read_all().await.expect("read all"),
-            vec![first, second]
-        );
+        assert_eq!(wal.read_all().await.expect("read all"), vec![first, second]);
         assert_eq!(wal.sync_count(), 2);
     }
 
