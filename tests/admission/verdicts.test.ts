@@ -574,6 +574,40 @@ describe("verdicts", () => {
     expect(subjectReasons(nodeSub("27-bookworm", "27.0.0"), POLICY)).toContain("node-major-not-allowed");
   });
 
+  it("enforces rule 8 on the tagless nodedev base, reading its Node from the scan", () => {
+    // The toolchain base has no Node tag and no NODE_VERSION: the apk package is the source, the
+    // `dev.rhanka.base.track` label the fallback, and an unreadable base is refused, not assumed.
+    const nodePkg = (name: string, version: string) =>
+      ({ origin: "apk", name, version, licences: ["MIT"], licenceSource: "apk-L", families: [] });
+    const base = (overrides: Partial<Evidence> = {}): Subject => ({
+      kind: "image",
+      ref: "ghcr.io/rhanka/base/node-dev",
+      digest: "sha256:" + "2".repeat(64),
+      scope: "toolchain",
+      nodeDevStage: true,
+      evidence: operand({ config: { diffIds: [], labels: {}, env: {} }, packages: [], ...overrides }),
+    });
+    const scanned = (name: string, version: string, overrides: Partial<Evidence> = {}) =>
+      base({ packages: [nodePkg(name, version)], ...overrides });
+
+    expect(nodeMajorReasons(scanned("nodejs-26-official", "26.13.1-r0"), POLICY)).toEqual([]);
+    expect(nodeMajorReasons(scanned("nodejs-26-official", "26.13.1-r0", {
+      packages: [nodePkg("nodejs-26-official", "26.13.1-r0"), nodePkg("nodejs-26-official-npm", "26.13.1-r0")],
+    }), POLICY)).toEqual([]);
+    expect(nodeMajorReasons(scanned("nodejs-27-official", "27.0.0-r0"), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(scanned("nodejs-26-official", "27.0.0-r0"), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(base({ config: { diffIds: [], labels: { "dev.rhanka.base.track": "26" }, env: {} } }), POLICY)).toEqual([]);
+    expect(nodeMajorReasons(base({ config: { diffIds: [], labels: { "dev.rhanka.base.track": "27" }, env: {} } }), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(base(), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(nodeMajorReasons(scanned("nodejs-26-official", "26.13.1-r0", {
+      config: { diffIds: [], labels: {}, env: { NODE_VERSION: "27.0.0" } },
+    }), POLICY)).toEqual(["node-major-not-allowed"]);
+    expect(subjectReasons(scanned("nodejs-27-official", "27.0.0-r0"), POLICY)).toContain("node-major-not-allowed");
+    // The repository alone is enough: register.ts sets the flag, a hand-built subject may not.
+    expect(nodeMajorReasons({ ...base(), nodeDevStage: undefined, evidence: operand({ packages: [nodePkg("nodejs-27-official", "27.0.0-r0")] }) }, POLICY))
+      .toEqual(["node-major-not-allowed"]);
+  });
+
   it("renders Base and Python columns in REPORT.md", () => {
     const withBase = {
       ...image("ghcr.io/x/y:1", "sha256:" + "8".repeat(64)),

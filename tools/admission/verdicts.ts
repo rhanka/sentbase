@@ -203,6 +203,8 @@ export interface Subject {
   firstParty?: boolean;
   /** True for the `node` stage of `tools/Dockerfile.pins` (rule 8). */
   nodeStage?: boolean;
+  /** True for the `nodedev` stage of `tools/Dockerfile.pins`: the toolchain base, also rule 8. */
+  nodeDevStage?: boolean;
 }
 
 export interface DecisionSubject {
@@ -578,9 +580,32 @@ export interface EvaluateOptions {
 }
 
 /**
+ * The Node major of an image that carries no Node tag. The toolchain base is tagless: its Node comes
+ * from the Wolfi package it ships (`nodejs-26-official`, `nodejs-26-official-npm` on the `nodedev`
+ * scan), with the `dev.rhanka.base.track` label of the base build as the fallback. A package whose
+ * name and version disagree is no answer at all.
+ */
+function evidenceNodeMajor(evidence: Evidence | undefined): number | null {
+  for (const pkg of evidence?.packages ?? []) {
+    const name = /^nodejs-(\d+)-official/.exec(pkg.name);
+    if (!name) continue;
+    const version = /^v?(\d+)/.exec(pkg.version ?? "");
+    return version?.[1] === name[1] ? Number(name[1]) : null;
+  }
+  const track = evidence?.config?.labels?.["dev.rhanka.base.track"];
+  const match = typeof track === "string" ? /^v?(\d+)/.exec(track.trim()) : null;
+  return match ? Number(match[1]) : null;
+}
+
+/**
  * Rule 8 (§3.6): Node major of the `node` pin in `tools/Dockerfile.pins` must be in
  * `policy.allowedNodeMajors`, cross-checked against `config.env.NODE_VERSION` and `package.json`
  * `engines.node` when present.
+ *
+ * The `nodedev` stage is the base the toolchain image is built `FROM`, so it carries the Node the
+ * toolchain actually runs and is checked the same way. It has no tag to read a major from, and its
+ * environment declares no `NODE_VERSION`: the major comes from its scan (see `evidenceNodeMajor`),
+ * and a base whose Node cannot be read at all is refused rather than assumed.
  */
 export function nodeMajorReasons(
   subject: Subject,
@@ -589,19 +614,20 @@ export function nodeMajorReasons(
 ): string[] {
   if (subject.kind !== "image") return [];
   const { repository, tag } = splitRef(subject.ref);
-  const isNodePin = subject.nodeStage === true || repository === "node" || repository === "docker.io/library/node";
+  const isNodeDev = subject.nodeDevStage === true || repository === "ghcr.io/rhanka/base/node-dev";
+  const isNodePin = isNodeDev || subject.nodeStage === true || repository === "node" || repository === "docker.io/library/node";
   if (!isNodePin) return [];
   const tagMatch = /^(\d+)/.exec(tag ?? "");
-  if (!tagMatch) return ["node-major-not-allowed"];
-  const tagMajor = Number(tagMatch[1]);
-  if (!policy.allowedNodeMajors.includes(tagMajor)) return ["node-major-not-allowed"];
+  const declaredMajor = tagMatch ? Number(tagMatch[1]) : isNodeDev ? evidenceNodeMajor(subject.evidence) : null;
+  if (declaredMajor === null) return ["node-major-not-allowed"];
+  if (!policy.allowedNodeMajors.includes(declaredMajor)) return ["node-major-not-allowed"];
 
   const envVersion = subject.evidence?.config?.env?.NODE_VERSION;
   if (typeof envVersion === "string" && envVersion.trim().length > 0) {
     const envMatch = /^v?(\d+)/.exec(envVersion.trim());
     if (!envMatch) return ["node-major-not-allowed"];
     const envMajor = Number(envMatch[1]);
-    if (envMajor !== tagMajor || !policy.allowedNodeMajors.includes(envMajor)) {
+    if (envMajor !== declaredMajor || !policy.allowedNodeMajors.includes(envMajor)) {
       return ["node-major-not-allowed"];
     }
   }
@@ -613,9 +639,9 @@ export function nodeMajorReasons(
       const op = m[1] ?? "=";
       const major = Number(m[2]);
       if (op === "<") {
-        if (!(tagMajor < major)) return ["node-major-not-allowed"];
+        if (!(declaredMajor < major)) return ["node-major-not-allowed"];
       } else if (op === "<=") {
-        if (!(tagMajor <= major)) return ["node-major-not-allowed"];
+        if (!(declaredMajor <= major)) return ["node-major-not-allowed"];
       } else if (!policy.allowedNodeMajors.includes(major)) {
         return ["node-major-not-allowed"];
       }

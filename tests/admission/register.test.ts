@@ -316,6 +316,25 @@ describe("register subjects", () => {
     archived(root);
   });
 
+  it("marks the nodedev base as the rule 8 subject the toolchain actually runs", () => {
+    const NODEDEV_DIGEST = "sha256:" + "6".repeat(64);
+    const pins = [`FROM ghcr.io/rhanka/base/node-dev@${NODEDEV_DIGEST} AS nodedev`, DOCKERFILE_PINS].join("\n");
+    const scanned = (major: number) => ({
+      ...CLEAN_IMAGE_EVIDENCE(NODEDEV_DIGEST),
+      packages: [{ origin: "apk", name: `nodejs-${major}-official`, version: `${major}.1.0-r0`, licences: ["MIT"], licenceSource: "apk-L", families: [] }],
+    });
+    const current = tree({ dockerfilePins: pins, imageEvidence: { [NODEDEV_DIGEST.slice(7)]: scanned(26) } });
+    const subject = buildRegisterSubjects(current, POLICY).find((s) => s.ref === "ghcr.io/rhanka/base/node-dev");
+    expect(subject).toMatchObject({ kind: "image", scope: "toolchain", nodeDevStage: true });
+    expect(subject!.reasons).toEqual([]);
+    archived(current);
+
+    const bumped = tree({ dockerfilePins: pins, imageEvidence: { [NODEDEV_DIGEST.slice(7)]: scanned(27) } });
+    const next = buildRegisterSubjects(bumped, POLICY).find((s) => s.ref === "ghcr.io/rhanka/base/node-dev");
+    expect(next!.reasons).toEqual(["node-major-not-allowed"]);
+    archived(bumped);
+  });
+
   it("enumerates all 38 distinct image digests and 6 URL artifact pins from the committed repo", () => {
     const images = allImagePins(process.cwd());
     const distinct = new Set(images.map((p) => p.digest));

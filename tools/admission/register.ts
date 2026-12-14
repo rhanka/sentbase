@@ -222,11 +222,14 @@ export function buildRegisterSubjects(root = ROOT, policy: Policy): Subject[] {
     if (operand && operand.forbiddenTagPatterns.some((pattern) => new RegExp(pattern).test(pin.tag))) forbidden.add(pin.digest);
   }
 
-  const images = imageSubjects(pins, evidence).map((subject, idx) =>
-    pins[idx]?.source === "tools/Dockerfile.pins" && pins[idx]?.stage === "node"
-      ? { ...subject, nodeStage: true }
-      : subject,
-  );
+  // Rule 8 follows the Node the toolchain actually runs: the `node` stage and the `nodedev` base the
+  // toolchain image is built `FROM` (the base carries no tag, so its major comes from its evidence).
+  const images = imageSubjects(pins, evidence).map((subject, idx) => {
+    const stage = pins[idx]?.source === "tools/Dockerfile.pins" ? pins[idx]?.stage : undefined;
+    if (stage === "node") return { ...subject, nodeStage: true };
+    if (stage === "nodedev") return { ...subject, nodeDevStage: true };
+    return subject;
+  });
   const npm = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/npm.cdx.json"), {}), "npm");
   const cargo = sbomSubjects(readJsonIfPresent<Sbom>(join(admission, "sbom/cargo.cdx.json"), {}), "crate");
   const artifacts = artifactSubjects(admission, artifactPins, ledgerReferences(ledgerOnlyPins));
