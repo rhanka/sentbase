@@ -63,6 +63,37 @@ spec:
               readOnly: true
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
+        # Optional TLS pair staging, commented out with the rest of the TLS
+        # stanza below: uncomment it together with the commented env, mount
+        # and volumes, and create the Secret (keys tls.crt and tls.key)
+        # first. The key loader refuses any group or other mode bit, so the
+        # staged 0400 copy is the mount the node accepts, staged by a
+        # non-root stager exactly like the verifier above.
+        # - name: pgwire-tls
+        #   image: opendb-node:dev
+        #   imagePullPolicy: IfNotPresent
+        #   command:
+        #     - /bin/sh
+        #     - -ec
+        #     - >-
+        #       install -m 0400 /run/opendb/pgwire-tls-secret/tls.crt
+        #       /run/opendb/pgwire-tls/server-cert.pem
+        #       && install -m 0400 /run/opendb/pgwire-tls-secret/tls.key
+        #       /run/opendb/pgwire-tls/server-key.pem
+        #   securityContext:
+        #     allowPrivilegeEscalation: false
+        #     capabilities:
+        #       drop: ["ALL"]
+        #     readOnlyRootFilesystem: true
+        #     runAsGroup: 10001
+        #     runAsNonRoot: true
+        #     runAsUser: 10001
+        #   volumeMounts:
+        #     - name: pgwire-tls-secret
+        #       mountPath: /run/opendb/pgwire-tls-secret
+        #       readOnly: true
+        #     - name: pgwire-tls
+        #       mountPath: /run/opendb/pgwire-tls
       containers:
         - name: opendb-node
           image: opendb-node:dev
@@ -99,6 +130,16 @@ spec:
             # The stager's 0400 copy; the node refuses to bind without it.
             - name: OPENDB_PGWIRE_VERIFIER_FILE
               value: /run/opendb/pgwire/verifiers.json
+            # TLS selection, commented out: this base runs the node default
+            # mode `allow`, which admits plaintext pgwire. Uncomment these
+            # three entries with the pair staging, mount and volumes above
+            # and below to require TLS. See deploy/k8s/README.md.
+            # - name: OPENDB_PGWIRE_TLS_MODE
+            #   value: require
+            # - name: OPENDB_PGWIRE_TLS_CERT
+            #   value: /run/opendb/pgwire-tls/server-cert.pem
+            # - name: OPENDB_PGWIRE_TLS_KEY
+            #   value: /run/opendb/pgwire-tls/server-key.pem
           ports:
             - name: pgwire
               containerPort: 5432
@@ -127,6 +168,9 @@ spec:
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
               readOnly: true
+            # - name: pgwire-tls
+            #   mountPath: /run/opendb/pgwire-tls
+            #   readOnly: true
       volumes:
         # Provisioned out of band: the verifier document is a credential, so no
         # manifest carries a copy of it. See deploy/k8s/README.md.
@@ -142,6 +186,22 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        # TLS pair Secret and its staging volume, commented out with the
+        # rest of the TLS stanza. Created out of band, keys tls.crt (leaf
+        # first) and tls.key (one unencrypted PEM block).
+        # - name: pgwire-tls-secret
+        #   secret:
+        #     secretName: opendb-pgwire-tls
+        #     defaultMode: 256
+        #     items:
+        #       - key: tls.crt
+        #         path: tls.crt
+        #       - key: tls.key
+        #         path: tls.key
+        # - name: pgwire-tls
+        #   emptyDir:
+        #     medium: Memory
+        #     sizeLimit: 1Mi
   volumeClaimTemplates:
     - metadata:
         name: data

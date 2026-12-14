@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,19 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
 const checkManifestsPath = join(repoRoot, "tools", "check-manifests.ts");
 const tempDirs: string[] = [];
+
+test("base StatefulSet shows how to select TLS require with a Secret pair", () => {
+  // The stanza stays commented so the shipped default remains the node's
+  // plaintext-allowed mode; this pins that the selection path (the mode
+  // entry, the pair Secret and its staging volume) stays documented in the
+  // manifest an operator edits.
+  const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
+
+  expect(yaml).toContain("OPENDB_PGWIRE_TLS_MODE");
+  expect(yaml).toContain("value: require");
+  expect(yaml).toContain("secretName: opendb-pgwire-tls");
+  expect(yaml).toContain("OPENDB_PGWIRE_TLS_KEY");
+});
 
 test("kubernetes manifests pass static checks", async () => {
   const { stdout } = await execFileAsync("npm", ["run", "check:manifests"], { cwd: repoRoot });

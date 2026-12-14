@@ -73,9 +73,38 @@ env:
 ```
 
 `psql` and other libpq clients read the same secret through `PGUSER` and
-`PGPASSWORD`. Cleartext pgwire is accepted by default (`--pgwire-tls-mode
-allow`); a cluster that must refuse it sets `OPENDB_PGWIRE_TLS_MODE=require` and
-mounts a TLS pair the same way.
+`PGPASSWORD`.
+
+## Transport encryption
+
+The default is plaintext-allowed, stated plainly: this base configures no TLS
+pair, so the node runs its default mode `allow`, admits a plaintext startup
+packet (after SCRAM authentication), and carries SQL traffic unencrypted
+across the cluster network. SCRAM without TLS channel binding can be relayed
+by an on-path attacker, so a cluster reachable from outside a trusted network
+should select `require` as follows.
+
+Provision the pair as a Secret, then uncomment the whole TLS stanza in
+`base/statefulset.yaml` (staging init container, the three environment
+entries, the node mount and the two volumes):
+
+```sh
+kubectl create secret generic opendb-pgwire-tls \
+  --namespace opendb-system \
+  --from-file=tls.crt=<leaf-chain.pem> \
+  --from-file=tls.key=<key.pem>
+```
+
+The Secret carries `tls.crt` (the leaf chain, leaf first) and `tls.key` (one
+unencrypted PEM block). A commented `pgwire-tls` init container stages both
+into a memory-backed volume as `0400` copies owned by UID 10001, the same
+pattern as the verifier: the key loader refuses any group or other mode bit,
+which a Secret mounted directly would carry once `fsGroup` widens it. The
+node then reads the staged pair through `OPENDB_PGWIRE_TLS_CERT` and
+`OPENDB_PGWIRE_TLS_KEY` with `OPENDB_PGWIRE_TLS_MODE=require`, and refuses a
+plaintext startup packet with `28000` before any password challenge. Restart
+the pods after uncommenting the stanza or rotating the pair, as with the
+verifier Secrets below: the pair is loaded once, before the node binds.
 
 ## Rotating credentials
 
