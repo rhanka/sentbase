@@ -12,6 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
+use super::super::tests::{
+    bind_msg, count_rows, execute_msg, parse_msg, read_response, run, send_copy_data,
+    send_copy_done, start_copy, sync_msg,
+};
 use super::super::{CopyLimits, serve_on_with_preauth};
 use super::{
     AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, TlsMode, TlsOffering, attach,
@@ -399,6 +403,15 @@ fn only_a_loopback_pair_is_trusted() {
 /// Boots one ephemeral pgwire listener with explicit pre-auth limits. The
 /// returned temp dir keeps the durable files alive for the whole test.
 async fn serve_listener(limits: PreAuthLimits) -> (SocketAddr, tempfile::TempDir) {
+    serve_listener_with(limits, TlsOffering::plaintext()).await
+}
+
+/// Boots one ephemeral pgwire listener with explicit pre-auth limits and TLS
+/// offering, so the session regressions drive either transport.
+async fn serve_listener_with(
+    limits: PreAuthLimits,
+    tls: TlsOffering,
+) -> (SocketAddr, tempfile::TempDir) {
     use crate::database::SharedDatabase;
     use opendb_consensus::root_range::RootRange;
 
@@ -421,7 +434,7 @@ async fn serve_listener(limits: PreAuthLimits) -> (SocketAddr, tempfile::TempDir
             shared,
             CopyLimits::default(),
             limits,
-            TlsOffering::plaintext(),
+            tls,
             scram_verifiers(),
         )
         .await;
@@ -670,6 +683,32 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
 /// The name the fixture leaf carries, checked against the CA above.
 fn server_name() -> rustls_pki_types::ServerName<'static> {
     rustls_pki_types::ServerName::try_from("localhost").expect("server name")
+}
+
+/// Completes the probe, the handshake and the startup on one connection and
+/// returns the encrypted stream, ReadyForQuery already consumed.
+async fn tls_login(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        probe_answer(&mut stream, super::SSL_REQUEST_CODE).await,
+        b'S'
+    );
+    let mut tls = tls_connector()
+        .connect(server_name(), stream)
+        .await
+        .expect("handshake");
+    tls.write_all(&startup_message(&[
+        ("user", "opendb"),
+        ("database", "opendb"),
+    ]))
+    .await
+    .expect("write startup");
+    loop {
+        let (tag, _payload) = read_frame(&mut tls).await;
+        if tag == b'Z' {
+            return tls;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1350,4 +1389,175 @@ async fn attach_success_writes_nothing() {
             .await
             .is_err()
     );
+}
+
+/// COPY belongs to the session, not to the transport: the text copy
+/// sub-protocol runs on the encrypted stream, CopyInResponse included.
+#[tokio::test]
+async fn a_simple_copy_runs_on_the_tls_stream() {
+    let (_guard, offering) = required_offering();
+    let (addr, _data) = serve_listener_with(PreAuthLimits::default(), offering).await;
+    let mut tls = tls_login(addr).await;
+    assert_eq!(
+        run(
+            &mut tls,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+        )
+        .await
+        .code(),
+        None
+    );
+
+    assert_eq!(
+        start_copy(&mut tls, "COPY accounts FROM STDIN")
+            .await
+            .expect("copy start"),
+        (0, 2),
+        "CopyInResponse announces text format and both table columns"
+    );
+    send_copy_data(&mut tls, "1\tAda\n")
+        .await
+        .expect("first frame");
+    // A second frame proves the payload is accumulated on the encrypted stream.
+    send_copy_data(&mut tls, "2\tGrace\n")
+        .await
+        .expect("second frame");
+    send_copy_done(&mut tls).await.expect("copy done");
+
+    let response = read_response(&mut tls).await.expect("copy result");
+    assert_eq!(response.code(), None);
+    assert_eq!(response.tags, vec!["COPY 2".to_string()]);
+    assert_eq!(count_rows(&mut tls, "accounts").await, 2);
+}
+
+/// The extended protocol carries the same copy: Execute enters the copy
+/// sub-protocol, Sync closes the pipeline inside the open transaction and the
+/// commit makes the copied rows visible.
+#[tokio::test]
+async fn an_extended_copy_commits_with_its_transaction_over_tls() {
+    let (_guard, offering) = required_offering();
+    let (addr, _data) = serve_listener_with(PreAuthLimits::default(), offering).await;
+    let mut tls = tls_login(addr).await;
+    assert_eq!(
+        run(
+            &mut tls,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+        )
+        .await
+        .code(),
+        None
+    );
+    let begin = run(&mut tls, "BEGIN").await;
+    assert_eq!(begin.code(), None);
+    assert_eq!(begin.status, b'T', "BEGIN did not open a transaction");
+
+    let mut pipeline = parse_msg("", "COPY accounts FROM STDIN", &[]);
+    pipeline.extend_from_slice(&bind_msg("", "", &[], &[], &[]));
+    pipeline.extend_from_slice(&execute_msg("", 0));
+    tls.write_all(&pipeline)
+        .await
+        .expect("parse, bind, execute");
+
+    // ParseComplete and BindComplete precede the copy-in announcement: the
+    // copy reached through Execute is served, not refused.
+    let mut headers = Vec::new();
+    let (format, columns) = loop {
+        let (tag, payload) = read_frame(&mut tls).await;
+        if tag == b'G' {
+            assert!(payload.len() >= 3, "CopyInResponse truncated");
+            break (payload[0], u16::from_be_bytes([payload[1], payload[2]]));
+        }
+        assert_ne!(
+            tag,
+            b'E',
+            "the extended copy was refused: {:?}",
+            error_fields(&payload)
+        );
+        headers.push(tag);
+    };
+    assert_eq!(headers, vec![b'1', b'2']);
+    assert_eq!((format, columns), (0, 2), "text format, both columns");
+
+    send_copy_data(&mut tls, "1\tAda\n2\tGrace\n")
+        .await
+        .expect("copy data");
+    send_copy_done(&mut tls).await.expect("copy done");
+    let (tag, payload) = read_frame(&mut tls).await;
+    assert_eq!(
+        tag,
+        b'C',
+        "expected the COPY tag: {:?}",
+        error_fields(&payload)
+    );
+    assert_eq!(payload, "COPY 2\0".as_bytes());
+
+    // Sync ends the pipeline, and the transaction it ran in is still open.
+    tls.write_all(&sync_msg()).await.expect("sync");
+    let (tag, payload) = read_frame(&mut tls).await;
+    assert_eq!(tag, b'Z');
+    assert_eq!(payload, vec![b'T']);
+
+    let commit = run(&mut tls, "COMMIT").await;
+    assert_eq!(commit.code(), None);
+    assert_eq!(commit.status, b'I');
+    assert_eq!(count_rows(&mut tls, "accounts").await, 2);
+}
+
+/// Sync is the recovery boundary on the encrypted stream too: a copy that
+/// fails in an open block leaves it aborted, and the ReadyForQuery that
+/// answers Sync says so instead of leaving the peer on a silent socket.
+#[tokio::test]
+async fn sync_recovers_an_aborted_block_after_a_failed_copy_over_tls() {
+    let (_guard, offering) = required_offering();
+    let (addr, _data) = serve_listener_with(PreAuthLimits::default(), offering).await;
+    let mut tls = tls_login(addr).await;
+    assert_eq!(
+        run(
+            &mut tls,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT)"
+        )
+        .await
+        .code(),
+        None
+    );
+    assert_eq!(run(&mut tls, "BEGIN").await.status, b'T');
+
+    let mut pipeline = parse_msg("", "COPY accounts FROM STDIN", &[]);
+    pipeline.extend_from_slice(&bind_msg("", "", &[], &[], &[]));
+    pipeline.extend_from_slice(&execute_msg("", 0));
+    tls.write_all(&pipeline)
+        .await
+        .expect("parse, bind, execute");
+    loop {
+        let (tag, _payload) = read_frame(&mut tls).await;
+        if tag == b'G' {
+            break;
+        }
+        assert_ne!(tag, b'E', "the copy was refused before CopyInResponse");
+    }
+
+    // A duplicate primary key fails the whole copy: nothing of the payload is
+    // written, and the block stays aborted until the client syncs.
+    send_copy_data(&mut tls, "1\tAda\n1\tGrace\n")
+        .await
+        .expect("copy data");
+    send_copy_done(&mut tls).await.expect("copy done");
+    let (tag, payload) = read_frame(&mut tls).await;
+    assert_eq!(tag, b'E', "expected the copy to fail");
+    let sqlstate = error_fields(&payload)
+        .into_iter()
+        .find(|(field, _)| *field == b'C')
+        .map(|(_, text)| text)
+        .unwrap_or_default();
+    assert_eq!(sqlstate, "23505");
+
+    tls.write_all(&sync_msg()).await.expect("sync");
+    let (tag, payload) = read_frame(&mut tls).await;
+    assert_eq!(tag, b'Z', "Sync did not recover the connection");
+    assert_eq!(payload, vec![b'E'], "the block must still be aborted");
+
+    let rollback = run(&mut tls, "ROLLBACK").await;
+    assert_eq!(rollback.code(), None);
+    assert_eq!(rollback.status, b'I');
+    assert_eq!(count_rows(&mut tls, "accounts").await, 0);
 }

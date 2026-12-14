@@ -240,10 +240,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     spaces and punctuation. Assert generation and both first-party clients reject the Unicode
     normalization cases before deriving or connecting.
   - [x] Lot gate — `make check-ts vitest`.
-- [ ] **Lot 15b — TLS COPY regressions**
-  - [ ] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
+- [x] **Lot 15b — TLS COPY regressions**
+  - [x] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
     TLS stream, including CopyInResponse, an extended transaction and Sync recovery.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 16 — libpq matrix in the exact-image gate (BR01-EX2)**
   - [ ] Pass the existing PostgreSQL image pin through `Makefile` and call
     `tools/image-pgwire-libpq.sh` from `tools/image-integration.sh`. Run `psql` across three server
