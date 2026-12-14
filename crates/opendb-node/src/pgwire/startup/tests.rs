@@ -1114,9 +1114,14 @@ async fn serve_scram_with(
     let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (stream, _peer) = listener.accept().await.expect("accept");
-        let reason = negotiate(stream, AuthMode::Scram(verifiers), Instant::now() + budget, tls)
-            .await
-            .err();
+        let reason = negotiate(
+            stream,
+            AuthMode::Scram(verifiers),
+            Instant::now() + budget,
+            tls,
+        )
+        .await
+        .err();
         let _ = ended_tx.send(reason);
     });
     (bind, ended_rx)

@@ -390,7 +390,11 @@ mod tests {
         reset_dummy_derivation_count();
         let known = challenge(&verifiers, "alice");
         assert!(known.is_present());
-        assert_eq!(dummy_derivation_count(), 3, "the known path derives the dummy");
+        assert_eq!(
+            dummy_derivation_count(),
+            3,
+            "the known path derives the dummy"
+        );
 
         reset_dummy_derivation_count();
         let unknown = challenge(&verifiers, "mallory");
