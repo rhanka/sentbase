@@ -20,7 +20,7 @@ scratch="$root/tmp/ci/$name"
 rm -f tmp/ci/image-integration.json
 cleanup() {
   status=$?
-  if [ "$status" -ne 0 ]; then docker logs "$name" >&2 || true; fi
+  if [ "$status" -ne 0 ]; then docker logs "$name" >&2 2>/dev/null || true; fi
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker volume rm "$name" "$verifier_volume" >/dev/null 2>&1 || true
   docker network rm "$name" >/dev/null 2>&1 || true
@@ -41,6 +41,11 @@ docker run --rm --user 0 -v "$scratch:/source:ro" -v "$verifier_volume:/verifier
     chown opendb:opendb /verifiers/verifiers.json && chmod 0600 /verifiers/verifiers.json && \
     test "$(stat -c %a:%u /verifiers/verifiers.json)" = "600:$(id -u opendb)"'
 docker network create "$name" >/dev/null
+# The libpq matrix takes the `database` alias for its one-at-a-time nodes, so
+# it runs before the gate node below takes the same alias for the probes.
+PGWIRE_LIBPQ_PREFIX="$name" IMAGE_ID="$image_id" NETWORK="$name" \
+  VERIFIER_VOLUME="$verifier_volume" VERIFIER_DIR="$verifier_dir" ROOT="$root" \
+  bash tools/image-pgwire-libpq.sh
 docker volume create "$name" >/dev/null
 docker run -d --name "$name" --network "$name" --network-alias database \
   -v "$name:/var/lib/opendb" -v "$verifier_volume:$verifier_dir:ro" \
@@ -92,6 +97,6 @@ const imageDigest = metadata['containerimage.digest'];
 if (!/^sha256:[a-f0-9]{64}$/.test(imageDigest)) throw Error('Invalid build digest');
 writeFileSync('tmp/ci/image-integration.json', JSON.stringify({ result: 'success',
   sourceSha: process.env.SOURCE_SHA, imageDigest, imageId: process.env.IMAGE_ID,
-  checks: ['sql-write-read', 'restart-recovery'] }, null, 2) + '\n');
-console.log(`image-integration: OK (sql-write-read, restart-recovery); exercised ${imageDigest}; ${process.env.IMAGE_ID}`);
+  checks: ['sql-write-read', 'restart-recovery', 'pgwire-libpq-matrix'] }, null, 2) + '\n');
+console.log(`image-integration: OK (sql-write-read, restart-recovery, pgwire-libpq-matrix); exercised ${imageDigest}; ${process.env.IMAGE_ID}`);
 JS

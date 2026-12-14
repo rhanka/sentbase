@@ -244,14 +244,14 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
     TLS stream, including CopyInResponse, an extended transaction and Sync recovery.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 16 — libpq matrix in the exact-image gate (BR01-EX2)**
-  - [ ] Pass the existing PostgreSQL image pin through `Makefile` and call
+- [x] **Lot 16 — libpq matrix in the exact-image gate (BR01-EX2)**
+  - [x] Pass the existing PostgreSQL image pin through `Makefile` and call
     `tools/image-pgwire-libpq.sh` from `tools/image-integration.sh`. Run `psql` across three server
     configurations and all three client sslmodes. Assert `\conninfo` TLS status and expected rejection
     cause. Use fresh per-configuration data volumes, the existing isolated network, certificate
     fixtures and a disposable verifier for a literal password with boundary spaces and punctuation
     at the default count. Record matrix success only after all nine cells pass.
-  - [ ] Lot gate — `make image-integration`, covering all nine libpq cells and restart recovery.
+  - [x] Lot gate — `make image-integration`, covering all nine libpq cells and restart recovery.
 - [ ] **Lot 17 — Final validation**
   - [ ] Confirm credential/mount handoff for deployments and smoke/benchmark launchers.
   - [ ] Lot gate — `make check`, `make image-receipt`, `make verify-image-receipt` and
