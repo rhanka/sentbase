@@ -28,7 +28,7 @@
 //! writer acknowledges them only once the whole round is durable.
 
 use crate::commit_stream::CommitRecord;
-use crate::wal::Wal;
+use crate::wal::{MAX_WAL_GROUP_JSON_LEN, Wal, bounded_json_len};
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -168,14 +168,17 @@ async fn wait_for_commit_delay(delay: Duration) {
 }
 
 /// One append of a coalesced round: the requests that share an encoding,
-/// their records, the reply channels the appended byte length answers, and
-/// how many further requests coalesced into this append (the diagnostics
-/// counter main's group commit maintains).
+/// kept per request so a group-frame append can split the round at the
+/// frame cap without splitting a request (see the writer loop).
 struct PendingAppend {
     encoding: FrameEncoding,
+    requests: Vec<PendingRequest>,
+}
+
+/// One request of a coalesced round: its records stay together.
+struct PendingRequest {
     records: Vec<CommitRecord>,
-    replies: Vec<oneshot::Sender<OpenDbResult<u64>>>,
-    coalesced: usize,
+    reply: oneshot::Sender<OpenDbResult<u64>>,
 }
 
 async fn writer_loop(
@@ -209,15 +212,17 @@ async fn writer_loop(
             }
             match appends.last_mut() {
                 Some(pending) if pending.encoding == req.encoding => {
-                    pending.records.extend(req.records);
-                    pending.replies.push(req.reply);
-                    pending.coalesced += 1;
+                    pending.requests.push(PendingRequest {
+                        records: req.records,
+                        reply: req.reply,
+                    });
                 }
                 _ => appends.push(PendingAppend {
                     encoding: req.encoding,
-                    records: req.records,
-                    replies: vec![req.reply],
-                    coalesced: 0,
+                    requests: vec![PendingRequest {
+                        records: req.records,
+                        reply: req.reply,
+                    }],
                 }),
             }
         }
@@ -229,37 +234,121 @@ async fn writer_loop(
         let mut last_len: Option<u64> = None;
         let mut failure: Option<OpenDbError> = None;
         let mut appends = appends.into_iter();
-        while let Some(PendingAppend {
-            encoding,
-            records,
-            replies,
-            coalesced,
-        }) = appends.next()
-        {
-            let result = match encoding {
-                FrameEncoding::Group => wal.append_group_with_len(&records, coalesced).await,
-                FrameEncoding::Legacy => {
-                    wal.append_legacy_group_with_len(&records, coalesced).await
+        while let Some(pending) = appends.next() {
+            if let Some(error) = &failure {
+                for request in pending.requests {
+                    let _ = request.reply.send(Err(error.clone()));
                 }
-            };
-            match result {
-                Ok(new_len) => {
-                    last_len = Some(new_len);
-                    for reply in replies {
-                        let _ = reply.send(Ok(new_len));
+                continue;
+            }
+            match pending.encoding {
+                FrameEncoding::Group => {
+                    // Split the coalesced requests into frame-sized chunks,
+                    // as the commit worker splits its rounds: a request
+                    // that fits the v2 frame cap alone must not fail
+                    // because the requests it coalesced with overflow it.
+                    // A request over the cap alone fails on its own,
+                    // without fencing the round.
+                    let mut chunk_records: Vec<CommitRecord> = Vec::new();
+                    let mut chunk_replies: Vec<oneshot::Sender<OpenDbResult<u64>>> = Vec::new();
+                    let mut chunk_encoded = 0usize;
+                    let mut chunk_merged = 0usize;
+                    for request in pending.requests {
+                        if let Some(error) = &failure {
+                            let _ = request.reply.send(Err(error.clone()));
+                            continue;
+                        }
+                        let request_len = match bounded_json_len(
+                            &request.records,
+                            MAX_WAL_GROUP_JSON_LEN,
+                        ) {
+                            Ok(len) => len,
+                            Err(error) => {
+                                let _ = request.reply.send(Err(error));
+                                continue;
+                            }
+                        };
+                        if !chunk_records.is_empty()
+                            && chunk_encoded + request_len - chunk_merged
+                                > MAX_WAL_GROUP_JSON_LEN
+                        {
+                            match wal
+                                .append_group_with_len(&chunk_records, chunk_merged - 1)
+                                .await
+                            {
+                                Ok(new_len) => {
+                                    last_len = Some(new_len);
+                                    for reply in chunk_replies.drain(..) {
+                                        let _ = reply.send(Ok(new_len));
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(error.clone());
+                                    for reply in chunk_replies.drain(..) {
+                                        let _ = reply.send(Err(error.clone()));
+                                    }
+                                }
+                            }
+                            chunk_records = Vec::new();
+                            chunk_encoded = 0;
+                            chunk_merged = 0;
+                            if let Some(error) = &failure {
+                                let _ = request.reply.send(Err(error.clone()));
+                                continue;
+                            }
+                        }
+                        chunk_encoded += request_len;
+                        chunk_merged += 1;
+                        chunk_records.extend(request.records);
+                        chunk_replies.push(request.reply);
                     }
-                }
-                Err(error) => {
-                    failure = Some(error.clone());
-                    for reply in replies {
-                        let _ = reply.send(Err(error.clone()));
-                    }
-                    for rest in appends.by_ref() {
-                        for reply in rest.replies {
-                            let _ = reply.send(Err(error.clone()));
+                    if failure.is_none() && !chunk_records.is_empty() {
+                        match wal
+                            .append_group_with_len(&chunk_records, chunk_merged - 1)
+                            .await
+                        {
+                            Ok(new_len) => {
+                                last_len = Some(new_len);
+                                for reply in chunk_replies {
+                                    let _ = reply.send(Ok(new_len));
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(error.clone());
+                                for reply in chunk_replies {
+                                    let _ = reply.send(Err(error.clone()));
+                                }
+                            }
                         }
                     }
-                    break;
+                }
+                FrameEncoding::Legacy => {
+                    let coalesced = pending.requests.len() - 1;
+                    let total: usize = pending
+                        .requests
+                        .iter()
+                        .map(|request| request.records.len())
+                        .sum();
+                    let mut records = Vec::with_capacity(total);
+                    let mut replies = Vec::with_capacity(pending.requests.len());
+                    for request in pending.requests {
+                        records.extend(request.records);
+                        replies.push(request.reply);
+                    }
+                    match wal.append_legacy_group_with_len(&records, coalesced).await {
+                        Ok(new_len) => {
+                            last_len = Some(new_len);
+                            for reply in replies {
+                                let _ = reply.send(Ok(new_len));
+                            }
+                        }
+                        Err(error) => {
+                            failure = Some(error.clone());
+                            for reply in replies {
+                                let _ = reply.send(Err(error.clone()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -351,6 +440,61 @@ mod tests {
     #[tokio::test]
     async fn writer_waits_only_one_window_for_a_lone_append() {
         verify_commit_window(1).await;
+    }
+
+    /// Group commit (this writer's coalescing) meets the v2 frame cap
+    /// (main WAL-14 delay window + the branch frame-size split): two
+    /// appends that each fit the cap but not together must both land,
+    /// in two frames, instead of failing the coalesced round.
+    #[tokio::test]
+    async fn writer_splits_a_coalesced_round_at_the_frame_cap() {
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new(temp.path().join("commit.wal"));
+        let big = "x".repeat(12 * 1024 * 1024);
+        let first = insert_record(1, 100, "1", &big);
+        let second = insert_record(2, 101, "2", &big);
+        let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
+        let first_reply = enqueue(&sender, first.clone());
+        let (release, gate) = oneshot::channel();
+        let mut gate = Some(gate);
+        let wait_entered = Cell::new(false);
+        let mut writer = std::pin::pin!(writer_loop(
+            wal.clone(),
+            receiver,
+            "1000".parse().expect("maximum delay"),
+            async |delay| {
+                assert_eq!(delay, Duration::from_micros(1_000));
+                wait_entered.set(true);
+                gate.take().expect("single wait").await.expect("release");
+            },
+        ));
+        assert_eq!(
+            writer
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        );
+        assert!(wait_entered.get());
+        let second_reply = enqueue(&sender, second.clone());
+        drop(sender);
+        release.send(()).expect("writer waiting");
+        writer.await;
+
+        let first_len = first_reply
+            .await
+            .expect("writer reply")
+            .expect("first append fits the cap alone");
+        let second_len = second_reply
+            .await
+            .expect("writer reply")
+            .expect("second append fits the cap alone");
+        assert!(first_len > 0 && second_len > first_len);
+        assert_eq!(second_len, wal.byte_len().await.expect("durable length"));
+        assert_eq!(
+            wal.read_all().await.expect("read all"),
+            vec![first, second]
+        );
+        assert_eq!(wal.sync_count(), 2);
     }
 
     async fn verify_commit_window(request_count: u64) {
