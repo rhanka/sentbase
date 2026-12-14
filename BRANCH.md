@@ -210,5 +210,5 @@ ODB-RAFT-11).
 - [x] P1-3: close the session with FATAL `08007` and no `ReadyForQuery` on `OutcomeUnknown` from simple and extended `COPY` (`execute_copy_portal` and `run_copy_from_stdin`), with pre-fix failing tests kept as regressions.
 - [x] P2-1: parse the first statement of a standalone implicit pipeline at the transaction clock captured for the pipeline.
 - [x] P1-1 & P1-2: keep extended pipelines as one implicit transaction on Raft-backed leaders and forwarding followers (supporting DDL and COPY inside implicit pipelines, preserving suspended/completed portals until Sync), with regressions.
-- [ ] P2-2: add missing coverage tests (fatal `08007` close at Sync, split-chunk second-flush failure in `wal_writer`, and document cross-crate fenced probe constraints).
+- [x] P2-2: add missing coverage tests (fatal `08007` close at Sync, split-chunk second-flush failure in `wal_writer`, and document cross-crate fenced probe constraints).
 - [ ] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/FIX-PR90-R3-REPORT.md`.
