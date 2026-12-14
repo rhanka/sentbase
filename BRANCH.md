@@ -25,6 +25,7 @@ across engines.
   - `tests/admission/register.test.ts`, `tests/admission/verdicts.test.ts` (BR01-EX2, BR01-EX3)
   - `tools/check-image-inputs.mjs`, `tools/check-image-inputs.test.mjs` (BR01-EX3)
   - `tools/admission/register.ts`, `tools/admission/verdicts.ts` (BR01-EX3)
+  - `.github/workflows/ci.yml` (BR01-EX4)
 - **Forbidden Paths (must not change in this branch)**:
   - `crates/**`, `Cargo.toml`, `Cargo.lock`
   - `package.json`, `package-lock.json`
@@ -82,6 +83,19 @@ across engines.
 - **Rollback**: `git revert` the three commits; `tools/check-image-inputs.mjs`, `tools/admission/*.ts` and
   `tests/admission/*` return to their `main` behaviour, and the `nodedev` base loses its digest and Node
   checks until the rules are restored.
+
+### BR01-EX4 — `.github/workflows/ci.yml`
+- **Reason**: the round-2 review found the anonymous pull proven only locally. `make check-base-pull` existed
+  but no CI job ran it, and `make check` is deliberately offline (no other gate needs the network), so proving
+  it on a clean runner needs one line in the `lint` job — and `.github/workflows/**` is forbidden by default.
+- **Impact**: the `lint` job runs `make check-base-pull` before `make lint`, so every CI run repeats the
+  pipeline's own read of the public GHCR registry API: an anonymous pull token, then a manifest HEAD. No new
+  credential, no new permission (the job keeps `permissions: contents: read` and `persist-credentials: false`),
+  no secret, no other job and no other step changes. The target reads only `ghcr.io` with `curl` and writes one
+  line; `make check` still touches no network.
+- **Rollback**: `git revert` the commit; the `lint` job returns to
+  `make lint check-ci check-manifests check-license check-admission-offline scope-check ci-source` and the
+  anonymity proof stays a local, on-demand target.
 
 ## Feedback Loop
 - subagent/agent: `attention`
@@ -147,3 +161,23 @@ across engines.
   - [x] Gates: `make toolchain`, `lint`, `test`, `test-admission`, `check-admission-offline`,
     `check-image-inputs`, `test-image-inputs`, `check-base-pull`, `cargo-audit`, `sbom`, `scope-check`,
     `check-no-python`; `make clean-target`; report `.h2a/FIX-R1-REPORT.md`; no push.
+- [x] **Lot 7 — Review fixes R2 (`REVIEW-toolchain-wonder-r2.md`, verdict CHANGES)**
+  - [x] P1 `make`: `make=4.4.1-r14` pinned in `TOOLCHAIN_APK` — the base ships git, bash and busybox but no
+    `make`, and `make vitest` / `make test-workflow` spawn it inside the container
+    (`tools/workflow.test.mjs`, `tests/tools/makefile-paths.test.ts`, both in `make check` and CI). Every
+    other binary a `TOOLCHAIN_RUN` target or the vitest suites spawn (git, sh, bash, node, npm, cargo, tar,
+    find, diff, which, chmod) was checked present in the image.
+  - [x] P1 follow-up, found by `make vitest` on the new image: the base's busybox `grep` rejects the
+    `--include` the `audit-sentropic-*` targets pass, so Wolfi GNU `grep=3.12-r12` is pinned too.
+  - [x] P1 follow-up, found by `make test-workflow` on the new image: Wolfi's GNU make 4.4 also hands
+    exported variables to `$(shell ...)`, so a command-line `MSG` ran `$(shell touch …)` at parse time.
+    `MSG` is now simply expanded from `$(value MSG)` at the top of the `Makefile`, before any `$(shell ...)`.
+  - [x] P2 reproducibility wording: the note and the `Makefile` comment say what is pinned (the six direct
+    packages) and that their transitive Wolfi packages resolve at build time, so two builds under one tag
+    can differ there.
+  - [x] P2 anonymous pull: `make check-base-pull` in the CI `lint` job under `BR01-EX4`; `make check` stays
+    offline.
+  - [x] P2 note count: the six exact packages, `make` and `grep` in the pins table of the note.
+  - [x] Gates: `make toolchain` (new tag `v1-1f5b8f6f8bbbcabb`), `lint`, `vitest`, `test-workflow`, `test`,
+    `check`, `check-image-inputs`, `test-image-inputs`, `scope-check`, `check-no-python`, `check-ci`.
+  - [x] Report `.h2a/FIX-R2-REPORT.md`; `make clean-target`; no push.
