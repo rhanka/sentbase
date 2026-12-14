@@ -185,11 +185,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     test space and punctuation preservation, invalid UTF-8, controls, DEL and Unicode normalization
     cases. Accept both iteration endpoints and reject 4,095 and 100,001.
   - [x] Lot gate — `make check-ts vitest`.
-- [ ] **Lot 11b — Reusable verifier derivation**
-  - [ ] In `tools/pgwire-verifier.ts`, generate records and whole files with Node crypto from the
+- [x] **Lot 11b — Reusable verifier derivation**
+  - [x] In `tools/pgwire-verifier.ts`, generate records and whole files with Node crypto from the
     validated password bytes. In `tests/parity/pgwire-verifier.test.ts`, cover the RFC vector,
     matching iteration counts and independent salts.
-  - [ ] Lot gate — `make check-ts vitest`.
+  - [x] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 11c — Operator entry point (BR01-EX2)**
   - [ ] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
     owner-only output file. Test mode, readback and safe failure with disposable inputs.

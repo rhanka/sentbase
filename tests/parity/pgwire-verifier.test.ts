@@ -1,12 +1,19 @@
+import { createHash, createHmac } from "node:crypto";
+
 import { describe, expect, test } from "vitest";
 
 import {
+  DUPLICATE_DIAGNOSTIC,
   ITERATIONS_DIAGNOSTIC,
   MAX_ITERATIONS,
   MIN_ITERATIONS,
   PASSWORD_DIAGNOSTIC,
+  USER_DIAGNOSTIC,
+  USERS_DIAGNOSTIC,
+  generateVerifierFile,
   validateIterations,
-  validatePassword
+  validatePassword,
+  verifierRecord
 } from "../../tools/pgwire-verifier.js";
 
 // A password the generator accepts, with boundary spaces and punctuation: the
@@ -65,3 +72,106 @@ describe("iteration count", () => {
     }
   });
 });
+
+// RFC 7677 section 3: the proof the client sent, the signature the server sent
+// back and the exact transcript both were computed over.
+const RFC_SALT = Buffer.from("W22ZaJ0SNY7soEsUEjb6gQ==", "base64");
+const RFC_PROOF = Buffer.from("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=", "base64");
+const RFC_SERVER_SIGNATURE = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+const RFC_AUTH_MESSAGE = [
+  "n=user,r=rOprNGfwEbeRWgbNEkqO",
+  "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+  "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+].join(",");
+
+describe("record derivation", () => {
+  test("reproduces the RFC 7677 verifier for its fixed salt", () => {
+    const record = verifierRecord(Buffer.from("pencil"), RFC_SALT, 4_096);
+    const { salt, storedKey, serverKey } = recordParts(record);
+
+    expect(record.startsWith("SCRAM-SHA-256$4096:")).toBe(true);
+    expect(Buffer.compare(salt, RFC_SALT)).toBe(0);
+    // ServerKey signs the server-final message: the RFC's signature is what an
+    // independent derivation has to reproduce.
+    expect(hmacBase64(serverKey, RFC_AUTH_MESSAGE)).toBe(RFC_SERVER_SIGNATURE);
+    // The proof recovers ClientKey and StoredKey is its hash, so the record
+    // keeps a hash of the client key and never the password itself.
+    const clientKey = xor(RFC_PROOF, hmacTag(storedKey, RFC_AUTH_MESSAGE));
+    expect(Buffer.compare(createHash("sha256").update(clientKey).digest(), storedKey)).toBe(0);
+  });
+});
+
+describe("one verifier document", () => {
+  test("carries the common count into every record", () => {
+    const users = [
+      { password: Buffer.from(LITERAL_PASSWORD), user: "alice" },
+      { password: Buffer.from("bob"), user: "bob" }
+    ];
+
+    expect(documentOf(generateVerifierFile(users)).iterations).toBe(MIN_ITERATIONS);
+    for (const iterations of [MIN_ITERATIONS, MAX_ITERATIONS]) {
+      const document = documentOf(generateVerifierFile(users, iterations));
+      expect(document.iterations).toBe(iterations);
+      for (const entry of document.users) {
+        expect(entry.verifier.startsWith(`SCRAM-SHA-256$${iterations}:`)).toBe(true);
+      }
+    }
+  });
+
+  test("gives every record a salt of its own", () => {
+    const password = Buffer.from("one shared password");
+    const document = documentOf(
+      generateVerifierFile(
+        ["alice", "bob", "carol"].map((user) => ({ password, user }))
+      )
+    );
+    const salts = document.users.map((entry) => recordParts(entry.verifier).salt.toString("base64"));
+
+    expect(new Set(salts).size).toBe(salts.length);
+  });
+
+  test("refuses a document the loader would not accept", () => {
+    const alice = { password: Buffer.from("pencil"), user: "alice" };
+
+    expect(() => generateVerifierFile([])).toThrow(USERS_DIAGNOSTIC);
+    expect(() => generateVerifierFile([alice, alice])).toThrow(DUPLICATE_DIAGNOSTIC);
+    expect(() => generateVerifierFile([{ ...alice, user: "" }])).toThrow(USER_DIAGNOSTIC);
+    expect(() => generateVerifierFile([{ ...alice, password: Buffer.from("\n") }])).toThrow(
+      PASSWORD_DIAGNOSTIC
+    );
+    expect(() => generateVerifierFile([alice], MAX_ITERATIONS + 1)).toThrow(ITERATIONS_DIAGNOSTIC);
+  });
+});
+
+// One HMAC-SHA-256 tag over the transcript, as the SCRAM derivations take it.
+function hmacTag(key: Uint8Array, data: string): Buffer {
+  return createHmac("sha256", key).update(data).digest();
+}
+
+function hmacBase64(key: Uint8Array, data: string): string {
+  return hmacTag(key, data).toString("base64");
+}
+
+// The three decoded parts of one record, as the loader reads them.
+function recordParts(record: string): { salt: Buffer; serverKey: Buffer; storedKey: Buffer } {
+  const match = /^SCRAM-SHA-256\$\d+:([^$]+)\$([^:]+):(.+)$/.exec(record);
+  if (match === null) {
+    throw new Error(`unexpected record ${record}`);
+  }
+  const [, salt = "", storedKey = "", serverKey = ""] = match;
+
+  return {
+    salt: Buffer.from(salt, "base64"),
+    serverKey: Buffer.from(serverKey, "base64"),
+    storedKey: Buffer.from(storedKey, "base64")
+  };
+}
+
+// The document as a reader sees it, with the fields the loader requires.
+function documentOf(text: string): { iterations: number; users: { user: string; verifier: string }[] } {
+  return JSON.parse(text) as { iterations: number; users: { user: string; verifier: string }[] };
+}
+
+function xor(left: Buffer, right: Buffer): Buffer {
+  return Buffer.from(left.map((byte, index) => byte ^ (right[index] ?? 0)));
+}
