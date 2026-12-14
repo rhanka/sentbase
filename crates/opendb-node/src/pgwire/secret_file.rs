@@ -1,0 +1,165 @@
+//! Secret files: a verifier or private key is read only once the open
+//! descriptor itself proves what the file is.
+//!
+//! The check runs on the descriptor, not on the path, so a file swapped between
+//! the check and the read cannot widen its own audience. Deployments mount these
+//! secrets read-only as `0400` or `0600` and owned by the runtime UID; anything a
+//! group or another user could open is refused before a byte is loaded.
+//!
+//! Until Lot 4b loads the TLS key through this module, only its own tests call in.
+#![allow(dead_code)]
+
+use std::fs::File;
+use std::path::Path;
+
+use anyhow::Context;
+
+/// The only mode bits a secret may carry: the owner's read and write bits.
+const OWNER_ONLY_MODE: u32 = 0o600;
+/// The owner's read bit: without it the runtime cannot load the secret at all.
+const OWNER_READ_MODE: u32 = 0o400;
+
+/// Why one file is not an acceptable secret. The set is closed, so a loader
+/// reports a fixed reason instead of describing whatever the filesystem held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretFileError {
+    /// A directory, a device or a pipe.
+    NotRegular,
+    /// A mode other than owner read-only, so someone else could read it.
+    Mode,
+    /// No group or other bit, but the owner cannot read it either.
+    Unreadable,
+}
+
+impl std::fmt::Display for SecretFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotRegular => "secret is not a regular file",
+            Self::Mode => "secret mode is neither 0400 nor 0600",
+            Self::Unreadable => "secret is not readable by its owner",
+        })
+    }
+}
+
+impl std::error::Error for SecretFileError {}
+
+/// Opens one secret for reading, refusing anything but an owner-readable regular
+/// file. Metadata comes from the descriptor, so the bytes the caller reads are
+/// the bytes that were checked.
+pub(crate) fn open_owner_only(path: &Path) -> anyhow::Result<File> {
+    let file = File::open(path).with_context(|| format!("open secret file {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("read secret file metadata {}", path.display()))?;
+    check_owner_only(&metadata).with_context(|| format!("check secret file {}", path.display()))?;
+    Ok(file)
+}
+
+/// Applies the owner-only rule to one descriptor's metadata.
+#[cfg(unix)]
+fn check_owner_only(metadata: &std::fs::Metadata) -> Result<(), SecretFileError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !metadata.is_file() {
+        return Err(SecretFileError::NotRegular);
+    }
+    // Narrowed to the mode bits a secret may carry before the read, so a group
+    // or other bit, or an owner execute bit no mounted secret needs, is refused
+    // rather than trusted to the deployment.
+    if metadata.mode() & 0o777 & !OWNER_ONLY_MODE != 0 {
+        return Err(SecretFileError::Mode);
+    }
+    if metadata.mode() & OWNER_READ_MODE == 0 {
+        return Err(SecretFileError::Unreadable);
+    }
+    Ok(())
+}
+
+/// Other platforms carry no POSIX mode, so the owner-only ACL that keeps a
+/// secret private stays a provisioning duty and only the file type is checked.
+#[cfg(not(unix))]
+fn check_owner_only(metadata: &std::fs::Metadata) -> Result<(), SecretFileError> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(SecretFileError::NotRegular)
+    }
+}
+
+/// The rules pinned here are POSIX ones: no other platform carries the mode.
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::SecretFileError;
+
+    /// Writes one secret with an explicit mode. The guard keeps the directory
+    /// alive for the whole test.
+    fn secret(mode: u32) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("secret");
+        std::fs::write(&path, "payload").expect("write secret");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("set mode");
+        (dir, path)
+    }
+
+    /// The fixed reason one path is refused with.
+    fn refusal(path: &Path) -> SecretFileError {
+        let error = super::open_owner_only(path).expect_err("a refused secret");
+        *error
+            .downcast_ref::<SecretFileError>()
+            .unwrap_or_else(|| panic!("unexpected error: {error:#}"))
+    }
+
+    #[test]
+    fn an_owner_readable_secret_is_opened() {
+        for mode in [0o400, 0o600] {
+            let (_guard, path) = secret(mode);
+            let mut file = super::open_owner_only(&path).expect("owner-readable secret");
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).expect("read secret");
+            assert_eq!(bytes, b"payload", "mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_wider_mode_is_refused() {
+        // Every accepted widening: group read/write/execute and other
+        // read/write/execute, and the owner execute bit a secret never needs.
+        for mode in [0o640, 0o604, 0o644, 0o660, 0o607, 0o700, 0o777] {
+            let (_guard, path) = secret(mode);
+            assert_eq!(refusal(&path), SecretFileError::Mode, "mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_secret_its_owner_cannot_read_is_refused() {
+        // The descriptor is checked, not only the open: an unreadable mode is
+        // refused as itself even where the runtime could open it anyway.
+        let (_guard, path) = secret(0o200);
+        let metadata = std::fs::metadata(&path).expect("read mode");
+        assert_eq!(
+            super::check_owner_only(&metadata),
+            Err(SecretFileError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn only_a_regular_file_is_a_secret() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        assert_eq!(refusal(dir.path()), SecretFileError::NotRegular);
+        assert_eq!(refusal(Path::new("/dev/null")), SecretFileError::NotRegular);
+    }
+
+    #[test]
+    fn a_missing_secret_names_its_path() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("absent");
+        let error = super::open_owner_only(&path).expect_err("a missing secret");
+        let described = format!("{error:#}");
+        assert!(described.contains("open secret file"), "{described}");
+        assert!(described.contains("absent"), "{described}");
+    }
+}
