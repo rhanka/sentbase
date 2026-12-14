@@ -42,6 +42,27 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - `tools/pgwire-exec.ts`
   - `tools/image-integration.sh`
   - `tools/image-pgwire-libpq.sh`
+  - `deploy/k8s/base/statefulset.yaml` (BR01-EX4)
+  - `deploy/k8s/README.md` (BR01-EX4)
+  - `crates/opendb-operator/src/crd.rs` (BR01-EX4)
+  - `crates/opendb-operator/src/main.rs` (BR01-EX4)
+  - `tools/check-manifests.ts` (BR01-EX4)
+  - `tests/cluster/manifests.test.ts` (BR01-EX4)
+  - `tools/pgwire-run.ts` (BR01-EX4)
+  - `tools/k3s-smoke.ts` (BR01-EX4)
+  - `tests/cluster/k3s-smoke.test.ts` (BR01-EX4)
+  - `tools/sentropic-poc/smoke.ts` (BR01-EX4)
+  - `tools/sentropic-poc/real-smoke.ts` (BR01-EX4)
+  - `tools/sentropic-poc/seed-poc.ts` (BR01-EX4)
+  - `tools/sentropic-poc/migrate-poc.ts` (BR01-EX4)
+  - `tools/sentropic-poc/http-poc.ts` (BR01-EX4)
+  - `tools/sentropic-poc/bench-poc.ts` (BR01-EX4)
+  - `tools/sentropic-poc/bench-concurrent.ts` (BR01-EX4)
+  - `tools/bench/jsonb.ts` (BR01-EX4)
+  - `tools/bench/alter-then-select.ts` (BR01-EX4)
+  - `tools/bench/fk-insert-delete.ts` (BR01-EX4)
+  - `tools/pgbench-runner.ts` (BR01-EX4)
+  - `tests/tools/pgbench-runner.test.ts` (BR01-EX4)
 - **Forbidden Paths (must not change in this branch)**
   - `Cargo.toml`
   - `Dockerfile*`
@@ -51,7 +72,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - `.githooks/**`
   - `tools/check-attribution.sh`
   - `LICENSE`
-  - deployment manifests
+  - `deploy/**` outside the BR01-EX4 paths listed under Allowed Paths
 - **Conditional Paths (allowed only with explicit exception)**
   - `crates/opendb-node/Cargo.toml` (BR01-EX1)
   - `Cargo.lock` (BR01-EX1)
@@ -69,6 +90,15 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   the `pgwire-verifier` recipe and passing the existing `L03_PG_IMAGE` to the image gate.
   Impact is local Docker, offline verifier provisioning and libpq test coverage. Roll back the
   affected recipes together with their tools and call sites.
+- BR01-EX4 (declared) covers the deployment and launcher verifier handoff: the k8s base StatefulSet
+  Secret volume, staging init container, mount and env; the deployment README; the operator CRD
+  Secret field and its use; the manifest checker and its tests; the k3s smoke plan and its test; and
+  the shared launcher helper plus the POC, bench, pgbench and k3s launchers that hand it the verifier
+  and client credentials.
+  Reason: the Lot 14 cutover makes the verifier file mandatory, so a launcher or cluster manifest
+  without it starts a node that refuses to bind. Impact: k8s base manifests, operator CRD contract,
+  offline manifest checks and the manual POC/benchmark launchers. Rollback: revert the Lot 18
+  commits; nothing outside those paths depends on them.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Design and declared scope**
@@ -258,3 +288,15 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Use this branch plan as the PR body. Require green CI and owner sign-off, then remove
     `BRANCH.md` in the last commit before merge.
+- [ ] **Lot 18 — Deployment and launcher verifier handoff (BR01-EX4)**
+  - [x] Declare the lot and BR01-EX4 with the exact `deploy/**` and `tools/**` paths it covers.
+  - [ ] Mount the verifier as a read-only Secret copy the owner-only loader accepts: a staging init
+    container writes an owner-readable 0400 file for the pod's runtime UID, the node gets
+    `OPENDB_PGWIRE_VERIFIER_FILE`, and clients read their password from a second Secret.
+  - [ ] Document both Secret names and keys in `deploy/k8s/README.md`, and extend
+    `tools/check-manifests.ts` and its tests to require the handoff and refuse a credential literal.
+  - [ ] Add the optional verifier Secret field to the cluster CRD with its documented default name.
+  - [ ] Add one shared launcher helper that derives a disposable verifier under the run's own
+    worktree temp directory, and cut the POC, bench, pgbench and k3s launchers over to it.
+  - [ ] Lot gate — `make check-ts vitest`, `make lint`, `make test-node`, `make test`,
+    `make check-manifests`, `make scope-check`, `make check-no-python` and `make check`.
