@@ -47,6 +47,7 @@ struct LeaderUnit {
     statements: Vec<UnitStatement>,
     expect: Option<Vec<ForwardResult>>,
     mode: UnitMode,
+    implicit: bool,
     limit_results: bool,
 }
 
@@ -472,6 +473,7 @@ impl SharedDatabase {
                 .collect(),
             expect: envelope.expect,
             mode: envelope.mode,
+            implicit: envelope.implicit,
             limit_results: true,
         };
         let deadlines = UnitDeadlines {
@@ -1857,6 +1859,7 @@ impl LeaderUnit {
             statements: vec![statement],
             expect: None,
             mode: UnitMode::Commit,
+            implicit: false,
             limit_results,
         }
     }
@@ -1932,7 +1935,10 @@ impl LeaderUnit {
                 }
                 UnitStatement::Parsed(statement) => *statement,
             };
-            if self.expect.is_some() && !forward_replay_allowed(&statement, &checkpoint.engine) {
+            if !self.implicit
+                && self.expect.is_some()
+                && !forward_replay_allowed(&statement, &checkpoint.engine)
+            {
                 return Err(failure(replay_statement_error(
                     expected,
                     OpenDbError::Sql(
@@ -2060,6 +2066,7 @@ struct ReplayTransaction {
     clock_micros: i64,
     statements: Vec<UnitStatement>,
     results: Vec<ForwardResult>,
+    implicit: bool,
 }
 
 /// An in-memory transaction buffer owned by a single `Session`.
@@ -2116,24 +2123,37 @@ impl Session {
         clock_micros: i64,
     ) -> OpenDbResult<QueryResult> {
         if self.uses_replay() {
-            let deadlines = self.database.shared.unit_deadlines(Instant::now());
-            return self
-                .execute_replay(
-                    UnitStatement::Parsed(Box::new(Statement::Begin)),
-                    Statement::Begin,
-                    clock_micros,
-                    deadlines,
-                )
-                .await;
+            if self.aborted {
+                return Err(OpenDbError::Sql(
+                    "25P02: current transaction is aborted, commands ignored until ROLLBACK"
+                        .to_owned(),
+                ));
+            }
+            if self.replay_txn.is_some() {
+                return Err(OpenDbError::Sql(
+                    "BEGIN: a transaction is already open".to_owned(),
+                ));
+            }
+            self.txn_clock_micros = Some(clock_micros);
+            self.replay_txn = Some(ReplayTransaction {
+                clock_micros,
+                statements: vec![],
+                results: vec![],
+                implicit: true,
+            });
+            return Ok(QueryResult::Command {
+                tag: "BEGIN".to_owned(),
+            });
         }
         self.execute_at(Statement::Begin, Some(clock_micros)).await
     }
 
-    /// Whether this session writes through the replay lane: a Raft-backed node
-    /// or a forwarding follower. The wire layer keeps such a session out of an
-    /// implicit transaction, whose prefix replay refuses DDL and COPY.
-    pub(crate) fn is_replay_session(&self) -> bool {
-        self.uses_replay()
+    /// Promotes an implicit pipeline transaction into an explicit `BEGIN`
+    /// block, enabling the explicit-transaction replay restrictions.
+    pub(crate) fn promote_implicit_transaction(&mut self) {
+        if let Some(txn) = self.replay_txn.as_mut() {
+            txn.implicit = false;
+        }
     }
 
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
@@ -2232,6 +2252,7 @@ impl Session {
                         statements,
                         mode: unit.mode,
                         expect: unit.expect.clone(),
+                        implicit: unit.implicit,
                     };
                     self.forward_request_seq = self.forward_request_seq.saturating_add(1);
                     match shared
@@ -2278,7 +2299,9 @@ impl Session {
                 .is_none_or(|floor| floor.index < log_id.index)
         {
             self.min_applied = Some(*log_id);
-            let _ = self.wait_for_min_applied(deadline).await;
+            if self.wait_for_min_applied(deadline).await.is_ok() {
+                let _ = self.database.refresh_engine_from_wal().await;
+            }
         }
     }
 
@@ -2315,6 +2338,7 @@ impl Session {
                     clock_micros: clock,
                     statements: vec![],
                     results: vec![],
+                    implicit: false,
                 });
                 return Ok(QueryResult::Command {
                     tag: "BEGIN".to_owned(),
@@ -2331,6 +2355,7 @@ impl Session {
                         statements: buffer.statements,
                         expect: Some(buffer.results),
                         mode: UnitMode::Commit,
+                        implicit: buffer.implicit,
                         limit_results: true,
                     };
                     let outcome = self.dispatch_unit(&unit, deadlines).await?;
@@ -2350,6 +2375,7 @@ impl Session {
                 statements: buffer.statements.clone(),
                 expect: Some(buffer.results.clone()),
                 mode: UnitMode::DryRun,
+                implicit: buffer.implicit,
                 limit_results: true,
             };
             return match self.dispatch_unit(&unit, deadlines).await {
@@ -2559,6 +2585,8 @@ impl Session {
         {
             self.database.refresh_engine_from_wal().await?;
             buffer.opener = Some(self.database.transaction_opener());
+        } else if self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed() {
+            self.database.refresh_engine_from_wal().await?;
         }
         Ok(())
     }
@@ -2569,6 +2597,10 @@ impl Session {
     pub fn fail_transaction(&mut self) {
         if let Some(buffer) = self.transaction.as_mut() {
             buffer.failed = true;
+        }
+        if self.replay_txn.take().is_some() {
+            self.aborted = true;
+            self.txn_clock_micros = None;
         }
     }
 
@@ -3368,6 +3400,7 @@ mod session_txn {
             )],
             expect: Some(vec![]),
             mode: UnitMode::DryRun,
+            implicit: false,
             limit_results: true,
         };
         let run = |unit: LeaderUnit| {
@@ -3810,6 +3843,7 @@ mod session_txn {
                     })
                     .collect()
             }),
+            implicit: false,
             submission_deadline: super::Instant::now() + std::time::Duration::from_secs(5),
             outcome_deadline: super::Instant::now() + std::time::Duration::from_secs(8),
         };
