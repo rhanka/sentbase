@@ -128,6 +128,16 @@ impl Described {
     fn oids(&self) -> Vec<i32> {
         self.columns.iter().map(|(_, oid)| *oid).collect()
     }
+
+    /// A result column that is a bare parameter keeps the parameter's declared
+    /// type, over the one derived from a dummy or an executed value.
+    fn apply_param_oids(&mut self, param_columns: &[Option<i32>]) {
+        for ((_, oid), declared) in self.columns.iter_mut().zip(param_columns) {
+            if let Some(declared) = declared {
+                *oid = *declared;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -701,8 +711,8 @@ async fn handle_parse(
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
         // Expression-typed columns (a table-less select, a series) are
-        // described on demand instead of promised: substituting a parameter
-        // can change their type.
+        // described on demand instead of promised: a bare parameter keeps its
+        // declared type, but any other substitution can change the type.
         Shape::NoRows | Shape::Constant(_) | Shape::Series(_) => None,
     };
 
@@ -912,8 +922,12 @@ async fn handle_bind(
     if let Some(columns) = shape.arity() {
         check_result_formats(&result_formats, columns)?;
     }
-    let param_columns = match shape {
-        Shape::Constant(arity) => param_column_oids(&statement.sql, &statement.param_oids, arity),
+    let param_columns = match &shape {
+        Shape::Constant(_) | Shape::Series(_) => param_column_oids(
+            &statement.sql,
+            &statement.param_oids,
+            shape.arity().unwrap_or(0),
+        ),
         _ => Vec::new(),
     };
     let portal = BoundPortal {
@@ -1447,6 +1461,9 @@ fn select_list_params(sql: &str) -> Vec<Option<usize>> {
         return Vec::new();
     }
     let list = &text[6..];
+    // Only the projection is scanned: the source of a `generate_series` read
+    // follows its last item and must not become part of it.
+    let list = &list[..select_list_end(list)];
     let mut items = Vec::new();
     let (mut start, mut depth, mut quote) = (0usize, 0i32, None::<char>);
     for (index, ch) in list.char_indices() {
@@ -1486,6 +1503,44 @@ fn param_only_item(item: &str) -> Option<usize> {
         }
     }
     digits.parse().ok()
+}
+
+/// End of a select list: the first top-level `FROM` keyword, or the whole
+/// text. Quoted identifiers and string literals are skipped.
+fn select_list_end(list: &str) -> usize {
+    let (mut depth, mut quote) = (0i32, None::<char>);
+    for (index, ch) in list.char_indices() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                'f' | 'F' if depth == 0 && keyword_starts_at(list, index, "from") => return index,
+                _ => {}
+            },
+        }
+    }
+    list.len()
+}
+
+/// True when `keyword` starts at `index` as a whole word.
+fn keyword_starts_at(text: &str, index: usize, keyword: &str) -> bool {
+    let Some(candidate) = text.get(index..index + keyword.len()) else {
+        return false;
+    };
+    candidate.eq_ignore_ascii_case(keyword)
+        && text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+        && text
+            .get(index + keyword.len()..)
+            .is_none_or(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Declared wire OID of the result columns of `SELECT $1, ...` (an unspecified
@@ -1595,7 +1650,13 @@ async fn describe_shape(
 ) -> Result<Option<Described>, OpenDbError> {
     match analyze(database, statement)? {
         Shape::NoRows => Ok(None),
-        Shape::Known(described) | Shape::Series(described) => Ok(Some(described)),
+        Shape::Known(described) => Ok(Some(described)),
+        Shape::Series(mut described) => {
+            // The series projection is typed from the AST, where a bare `$n`
+            // is a dummy NULL: the declared type wins, as for `SELECT $1`.
+            described.apply_param_oids(param_columns);
+            Ok(Some(described))
+        }
         Shape::Constant(_) => {
             if txn == TxnState::Failed {
                 return Err(OpenDbError::Sql(
@@ -5459,6 +5520,21 @@ mod tests {
             .collect()
     }
 
+    /// OID of the first column of every RowDescription frame, in order.
+    fn every_row_description_oid(frames: &Frames) -> Vec<i32> {
+        frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'T')
+            .map(|(_, payload)| {
+                let mut cursor = 0usize;
+                read_u16_at(payload, &mut cursor).expect("column count");
+                read_cstring_from(payload, &mut cursor).expect("name");
+                cursor += 4 + 2;
+                read_i32_at(payload, &mut cursor).expect("oid")
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn statement_describe_returns_the_real_row_description_without_executing() {
         let (addr, _guard) = start_server().await;
@@ -7887,5 +7963,54 @@ mod tests {
             message.contains("session retains more than"),
             "the budget must stop the series before its row bound: {message}"
         );
+    }
+
+    /// Review (rebase r2) P2-1: a bare parameter in a series projection keeps
+    /// its declared type, as `SELECT $1` does, so Describe 'S' and a binary
+    /// Bind agree instead of reporting the dummy NULL's text type.
+    #[tokio::test]
+    async fn series_projection_keeps_a_declared_parameter_type() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let sql = "SELECT $1 FROM generate_series(1, 2) AS g(n)";
+        let value = 7_i32.to_be_bytes().to_vec();
+        // Describe 'S' describes the dummy parse, where `$1` is a NULL: the
+        // declared INT4 must still reach the RowDescription.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", sql, &[OID_INT4]),
+                describe_msg(b'S', "s"),
+                bind_msg("p", "s", &[1], &[Some(value.clone())], &[1]),
+                describe_msg(b'P', "p"),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        // Statement and portal Describe both name the declared type, and each
+        // series row is encoded as those int4 bytes.
+        assert_eq!(tags(&frames), "1tT2TDDCZ");
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(every_row_description_oid(&frames), vec![OID_INT4; 2]);
+        assert_eq!(completes(&frames), vec!["SELECT 2"]);
+        assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2]);
+
+        // Without a Describe 'S', the portal's own parameter columns carry the
+        // declared type into Describe 'P' and into the row encoding.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("t", sql, &[OID_INT4]),
+                bind_msg("q", "t", &[1], &[Some(value.clone())], &[1]),
+                describe_msg(b'P', "q"),
+                execute_msg("q", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12TDDCZ");
+        assert_eq!(error_code_or_empty(&frames), "");
+        assert_eq!(row_description_oids(&frames), vec![OID_INT4]);
+        assert_eq!(completes(&frames), vec!["SELECT 2"]);
+        assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2]);
     }
 }
