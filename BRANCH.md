@@ -190,10 +190,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     validated password bytes. In `tests/parity/pgwire-verifier.test.ts`, cover the RFC vector,
     matching iteration counts and independent salts.
   - [x] Lot gate — `make check-ts vitest`.
-- [ ] **Lot 11c — Operator entry point (BR01-EX2)**
-  - [ ] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
+- [x] **Lot 11c — Operator entry point (BR01-EX2)**
+  - [x] In `tools/pgwire-verifier-cli.ts` and `Makefile`, use private stdin and publish to a fresh
     owner-only output file. Test mode, readback and safe failure with disposable inputs.
-  - [ ] Lot gate — `make pgwire-verifier` with disposable inputs, then `make check-ts vitest`.
+  - [x] Lot gate — `make pgwire-verifier` with disposable inputs, then `make check-ts vitest`.
 - [ ] **Lot 12a — SQL smoke client cutover**
   - [ ] In `tools/pgwire-smoke.ts`, route the existing SQL assertions through `pg` and parameterize
     credentials. Validate configured passwords before connecting and use the explicit missing-password
