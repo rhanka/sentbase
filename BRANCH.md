@@ -323,7 +323,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Lot gate — `make test-node`, `make lint`, `make check-ts vitest`,
     `make check-manifests`, `make image-integration`, `make check`, `make scope-check`,
     `make check-no-python`.
-- [ ] **Lot 20 — Review round 2 hardening**
+- [x] **Lot 20 — Review round 2 hardening**
   - [x] Record the lot. Paths stay within the declared Allowed Paths and the existing
     BR01-EX4 exception; no new path is introduced.
   - [x] Item 1 — the `pgwire/secret_file.rs` descriptor check also requires the secret's owner
@@ -337,5 +337,5 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     non-root staging relies on fsGroup group-read of the Secret volume and has not been run
     on a cluster yet (recorded for the CNPG/k3s lab), and that TLS `require` is the
     recommended production setting with the exact stanza to uncomment.
-  - [ ] Lot gate — `make test-node`, `make lint`, `make check-manifests`,
+  - [x] Lot gate — `make test-node`, `make lint`, `make check-manifests`,
     `make image-integration`, `make check`, `make scope-check`, `make check-no-python`.
