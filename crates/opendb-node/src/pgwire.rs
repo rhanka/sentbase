@@ -2154,9 +2154,11 @@ async fn execute_copy_portal(
                     ));
                 }
                 Err(error) => {
+                    let fatal = matches!(error, OpenDbError::OutcomeUnknown(_));
                     push_open_db_error_response(&mut buffer, &error)?;
                     write_and_flush(stream, &buffer).await?;
-                    return Ok(Flow::Failed);
+                    // Fatal 08007 (design §3.6): the error is already sent; close.
+                    return Ok(if fatal { Flow::Close } else { Flow::Failed });
                 }
             }
             push_notices(&mut buffer, std::mem::take(&mut session.notices))?;
@@ -2945,8 +2947,10 @@ async fn run_copy_from_stdin(
         CopyIn::Payload { statement, data } => {
             let result =
                 run_statement(database, session, statement.with_copy_data(data), None).await;
+            let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
             let notices = std::mem::take(&mut session.notices);
             write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
+            return Ok(fatal);
         }
         CopyIn::Failed => write_ready_for_query(stream, session.txn).await?,
         CopyIn::Disconnect => return Ok(true),
@@ -4510,6 +4514,211 @@ mod tests {
             (0, None),
             "the table the pipeline created is usable"
         );
+        server.shutdown().await.expect("shutdown");
+    }
+
+    async fn start_raft_leader() -> (
+        SocketAddr,
+        Arc<SharedDatabase>,
+        Arc<opendb_consensus::root_range::RootRangePeerServer>,
+        tempfile::TempDir,
+    ) {
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let peers = vec![RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_owned(),
+        }];
+        let (root, server) = RootRange::new_raft_backed(directory.path(), 0, peers)
+            .await
+            .expect("raft root range");
+        server.initialize_cluster().await.expect("init cluster");
+        #[cfg(feature = "test-forward-auth")]
+        server.elect_fixture().await.expect("elect fixture");
+        let server = Arc::new(server);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !server.is_leader(0).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("elect a root range leader");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range_peer_server(root, Arc::clone(&server))
+                .await
+                .expect("open shared"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+        let addr = listener.local_addr().expect("pgwire addr");
+        let server_shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let _ = serve_on(
+                listener,
+                server_shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
+        });
+        (addr, shared, server, directory)
+    }
+
+    fn error_message_severity(payload: &[u8]) -> String {
+        let mut cursor = 0usize;
+        while let Some(&field) = payload.get(cursor) {
+            if field == 0 {
+                break;
+            }
+            cursor += 1;
+            let Ok(value) = read_cstring_from(payload, &mut cursor) else {
+                break;
+            };
+            if field == b'S' {
+                return value.to_owned();
+            }
+        }
+        String::from("unknown")
+    }
+
+    /// PR #90 review P1-3: a fatal 08007 (OutcomeUnknown) from simple-protocol
+    /// COPY must send FATAL and close the connection with no ReadyForQuery,
+    /// before running any pipelined statement (design §3.6).
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn simple_copy_outcome_unknown_sends_fatal_and_closes_connection() {
+        use std::time::Duration;
+
+        let (addr, shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(&mut stream, "CREATE TABLE copy_fatal (id INT PRIMARY KEY)")
+                .await
+                .expect("create"),
+            (0, None)
+        );
+        shared.configure_write_deadline(200);
+
+        let (format, cols) = start_copy(&mut stream, "COPY copy_fatal FROM STDIN")
+            .await
+            .expect("start copy");
+        assert_eq!((format, cols), (0, 1));
+        let apply = server.pause_fixture_apply().await;
+        send_copy_data(&mut stream, "1\n").await.expect("copy data");
+        send_copy_done(&mut stream).await.expect("copy done");
+        // Pipeline a follow-up query that must never run after FATAL 08007.
+        send_simple_query(&mut stream, "SELECT 1")
+            .await
+            .expect("pipelined select");
+
+        let (tag, payload) =
+            tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+                .await
+                .expect("error frame before timeout")
+                .expect("read frame")
+                .expect("server must send FATAL error before closing");
+        assert_eq!(tag, b'E', "expected ErrorResponse");
+        assert_eq!(error_message_severity(&payload), "FATAL");
+        assert_eq!(error_message_code(&payload), "08007");
+
+        let next = tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+            .await
+            .expect("connection must close promptly");
+        match next {
+            Ok(None) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset) => {}
+            other => panic!(
+                "connection must close with no ReadyForQuery and no follow-up response, got: {other:?}"
+            ),
+        }
+
+        drop(apply);
+        server.shutdown().await.expect("shutdown");
+    }
+
+    /// PR #90 review P1-3: a fatal 08007 (OutcomeUnknown) from extended-protocol
+    /// COPY must send FATAL and close the connection with no ReadyForQuery
+    /// (design §3.6).
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn extended_copy_outcome_unknown_sends_fatal_and_closes_connection() {
+        use std::time::Duration;
+
+        let (addr, shared, server, _dir) = start_raft_leader().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut stream,
+                "CREATE TABLE copy_ext_fatal (id INT PRIMARY KEY)"
+            )
+            .await
+            .expect("create"),
+            (0, None)
+        );
+        shared.configure_write_deadline(200);
+
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&parse_msg("cp", "COPY copy_ext_fatal FROM STDIN", &[]));
+        startup.extend_from_slice(&bind_msg("", "cp", &[], &[], &[]));
+        startup.extend_from_slice(&execute_msg("", 0));
+        stream
+            .write_all(&startup)
+            .await
+            .expect("send extended copy");
+
+        loop {
+            let (tag, _payload) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read frame")
+                .expect("connection open");
+            if tag == b'G' {
+                break;
+            }
+        }
+
+        let apply = server.pause_fixture_apply().await;
+        send_copy_data(&mut stream, "1\n").await.expect("copy data");
+        send_copy_done(&mut stream).await.expect("copy done");
+        let sync = frame(b'S', &[]);
+        stream.write_all(&sync).await.expect("send sync");
+
+        let mut seen_fatal = false;
+        let mut unexpected = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), read_tagged_frame(&mut stream))
+                .await
+                .expect("server must send FATAL and close")
+            {
+                Ok(Some((b'C', _))) if !seen_fatal => {}
+                Ok(Some((b'E', payload))) if !seen_fatal => {
+                    assert_eq!(error_message_severity(&payload), "FATAL");
+                    assert_eq!(error_message_code(&payload), "08007");
+                    seen_fatal = true;
+                }
+                Ok(Some((other, _))) => unexpected.push(other),
+                Ok(None) => break,
+                Err(error)
+                    if seen_fatal
+                        && error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("unexpected read error: {error:?}"),
+            }
+        }
+        assert!(seen_fatal, "expected FATAL 08007 ErrorResponse");
+        assert!(
+            unexpected.is_empty(),
+            "connection must close after FATAL 08007 with no ReadyForQuery, got tags: {unexpected:?}"
+        );
+
+        drop(apply);
         server.shutdown().await.expect("shutdown");
     }
 
