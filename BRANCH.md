@@ -333,7 +333,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Item 2 — the node container runs as the stager's UID 10001 explicitly, so the staged
     copy's owner is the identity the node loads it under; `tools/check-manifests.ts` and its
     tests require that match.
-  - [ ] Item 3 — `deploy/k8s/README.md` and the `statefulset.yaml` comments state that the
+  - [x] Item 3 — `deploy/k8s/README.md` and the `statefulset.yaml` comments state that the
     non-root staging relies on fsGroup group-read of the Secret volume and has not been run
     on a cluster yet (recorded for the CNPG/k3s lab), and that TLS `require` is the
     recommended production setting with the exact stanza to uncomment.
