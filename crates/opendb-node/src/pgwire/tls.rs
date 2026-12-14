@@ -7,7 +7,8 @@
 //! and rustls checks it against the leaf, so a certificate without its key fails
 //! before a listener binds instead of on the first client.
 //!
-//! Until Lot 5b passes a configuration to both listeners, only the tests call in.
+//! A node loads one offering before either of its startup modes binds, so both
+//! listeners present the same pair under the same policy.
 #![allow(dead_code)]
 
 use std::io::Read;
@@ -20,6 +21,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls;
 
 use super::secret_file;
+use super::startup::{TlsMode, TlsOffering};
 
 /// Labels a certificate file may carry. The leaf comes first and the rest of the
 /// chain after it, as rustls presents them.
@@ -224,10 +226,29 @@ pub(crate) fn load(
     Ok(Some(Arc::new(config)))
 }
 
+/// Loads what one pgwire listener offers: the pair rustls presents and the policy
+/// that decides whether a plaintext startup packet is admitted.
+///
+/// Both are one configuration, refused before either node mode binds: a
+/// `require` listener without a pair would bind and then refuse every client, so
+/// it stops the node instead.
+pub(crate) fn offering(
+    certificate: Option<&Path>,
+    key: Option<&Path>,
+    mode: TlsMode,
+) -> anyhow::Result<TlsOffering> {
+    let config = load(certificate, key)?;
+    if mode == TlsMode::Require && config.is_none() {
+        bail!("pgwire TLS mode require needs a certificate file and a key file");
+    }
+    Ok(TlsOffering::new(config, mode))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use super::super::startup::TlsMode;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use tempfile::TempDir;
@@ -337,6 +358,50 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[test]
+    fn a_required_listener_without_a_pair_is_refused_before_bind() {
+        let Err(error) = super::offering(None, None, TlsMode::Require) else {
+            panic!("a required listener accepted an absent pair");
+        };
+        assert!(
+            format!("{error:#}").contains("require needs a certificate file and a key file"),
+            "{error:#}"
+        );
+        // Without the policy, the same absent pair is the plaintext listener.
+        let allowed = super::offering(None, None, TlsMode::Allow).expect("plaintext");
+        assert!(!allowed.upgrades());
+    }
+
+    #[test]
+    fn the_pair_travels_with_the_policy_it_loaded() {
+        for mode in [TlsMode::Allow, TlsMode::Require] {
+            let (_guard, key) = staged_key();
+            let offering = super::offering(Some(&fixture("server-cert.pem")), Some(&key), mode)
+                .unwrap_or_else(|error| panic!("{error:#}"));
+            assert!(offering.upgrades(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_required_listener_with_a_half_pair_is_refused() {
+        let (_guard, key) = staged_key();
+        let Err(error) = super::offering(Some(&fixture("server-cert.pem")), None, TlsMode::Require)
+        else {
+            panic!("a required listener accepted a certificate without its key");
+        };
+        assert!(
+            format!("{error:#}").contains("both a certificate file and a key file"),
+            "{error:#}"
+        );
+        let Err(error) = super::offering(None, Some(&key), TlsMode::Require) else {
+            panic!("a required listener accepted a key without its certificate");
+        };
+        assert!(
+            format!("{error:#}").contains("both a certificate file and a key file"),
+            "{error:#}"
+        );
     }
 
     #[test]
