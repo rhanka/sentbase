@@ -6,14 +6,34 @@
 //! key. The comparison is constant-time, so the answer does not leak how much
 //! of a forged proof matched. The server signature is the same HMAC shape over
 //! the transcript, keyed with `ServerKey`.
+//!
+//! An unknown login takes the same exchange shape as a known one: its salt
+//! and keys are derived from the file-wide dummy key, per login name, and the
+//! challenge advertises the same salt length and iteration count as a real
+//! record. The proof then verifies against those keys exactly as a real one
+//! would, and the caller refuses the login for its absence alone.
 #![allow(dead_code)]
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use ring::digest::{SHA256, digest};
 use ring::hmac::{HMAC_SHA256, Key, sign};
+use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
+
+use super::verifiers::Verifiers;
 
 /// Length of `StoredKey`, `ServerKey` and a client proof, in bytes.
 const KEY_LEN: usize = 32;
+/// Length of one account's salt, in bytes: the dummy salt matches it.
+const SALT_LEN: usize = 16;
+/// Random bytes appended to the client's nonce to form the server nonce.
+const NONCE_RANDOM_LEN: usize = 18;
+/// Domain labels of the dummy derivation, one per derived value, so the salt
+/// can never be replayed as a key or the other way round.
+const DUMMY_SALT_LABEL: &[u8] = b"opendb pgwire scram dummy salt\0";
+const DUMMY_STORED_KEY_LABEL: &[u8] = b"opendb pgwire scram dummy stored key\0";
+const DUMMY_SERVER_KEY_LABEL: &[u8] = b"opendb pgwire scram dummy server key\0";
 
 /// HMAC-SHA-256 of `data` under `key`, as the fixed-size array every SCRAM
 /// key and signature here takes.
@@ -47,11 +67,104 @@ pub(crate) fn server_signature(server_key: &[u8; KEY_LEN], auth_message: &[u8]) 
     hmac_sha256(server_key, auth_message)
 }
 
+/// The server nonce for one login: the client's nonce with fresh random bytes
+/// in base64 appended, so a replayed client nonce never yields the same
+/// challenge twice. No nonce at all to extend, or a failed random source,
+/// leaves nothing sound to send.
+pub(crate) fn server_nonce(client_nonce: &str) -> Option<String> {
+    if client_nonce.is_empty() {
+        return None;
+    }
+    let mut random = [0u8; NONCE_RANDOM_LEN];
+    SystemRandom::new().fill(&mut random).ok()?;
+    Some(format!("{client_nonce}{}", STANDARD.encode(random)))
+}
+
+/// What one server-first message is built from: a salt, the two keys the
+/// exchange runs on, their shared count, and whether a real record stands
+/// behind them. Both lookup paths hand back this shape, so the exchange code
+/// cannot tell a known login from an unknown one until it checks presence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Challenge {
+    salt: [u8; SALT_LEN],
+    stored_key: [u8; KEY_LEN],
+    server_key: [u8; KEY_LEN],
+    iterations: u32,
+    present: bool,
+}
+
+impl Challenge {
+    /// The salt this challenge advertises.
+    pub(crate) fn salt(&self) -> &[u8; SALT_LEN] {
+        &self.salt
+    }
+
+    /// The key a proof for this challenge is checked against.
+    pub(crate) fn stored_key(&self) -> &[u8; KEY_LEN] {
+        &self.stored_key
+    }
+
+    /// The key this challenge's server signature is made with.
+    pub(crate) fn server_key(&self) -> &[u8; KEY_LEN] {
+        &self.server_key
+    }
+
+    /// The count this challenge advertises, real record or dummy alike.
+    pub(crate) fn iterations(&self) -> u32 {
+        self.iterations
+    }
+
+    /// Whether the verifier file lists the login this challenge is for.
+    pub(crate) fn is_present(&self) -> bool {
+        self.present
+    }
+}
+
+/// Derives one dummy value: the file-wide dummy key over a domain label and
+/// the login name, so each value is stable per user and distinct per use.
+fn dummy_value(dummy_key: &[u8; KEY_LEN], label: &[u8], user: &str) -> [u8; KEY_LEN] {
+    let mut message = label.to_vec();
+    message.extend_from_slice(user.as_bytes());
+    hmac_sha256(dummy_key, &message)
+}
+
+/// The challenge an unknown login is given: a 16-byte dummy salt (the first
+/// half of its derivation, like a real record's) and dummy keys, all derived
+/// from the dummy key and stable for the name across connections.
+pub(crate) fn dummy_challenge(dummy_key: &[u8; KEY_LEN], user: &str, iterations: u32) -> Challenge {
+    let salt: [u8; SALT_LEN] = dummy_value(dummy_key, DUMMY_SALT_LABEL, user)[..SALT_LEN]
+        .try_into()
+        .expect("a truncated HMAC is a salt");
+    Challenge {
+        salt,
+        stored_key: dummy_value(dummy_key, DUMMY_STORED_KEY_LABEL, user),
+        server_key: dummy_value(dummy_key, DUMMY_SERVER_KEY_LABEL, user),
+        iterations,
+        present: false,
+    }
+}
+
+/// The challenge one exact login name is given: its record when the file
+/// lists it, the dummy derivation when it does not, both at the file's count.
+pub(crate) fn challenge(verifiers: &Verifiers, user: &str) -> Challenge {
+    match verifiers.verifier(user) {
+        Some(verifier) => Challenge {
+            salt: *verifier.salt(),
+            stored_key: *verifier.stored_key(),
+            server_key: *verifier.server_key(),
+            iterations: verifiers.iterations(),
+            present: true,
+        },
+        None => dummy_challenge(verifiers.dummy_key(), user, verifiers.iterations()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
 
+    use super::super::verifiers::{Verifiers, parse};
     use super::*;
 
     /// One base64 key of the accepted length.
@@ -98,5 +211,70 @@ mod tests {
         proof[0] ^= 1;
 
         assert!(!verify_proof(&stored_key, &auth_message, &proof));
+    }
+
+    /// A verifier file with one record, `alice`, at 4,096 iterations.
+    fn verifiers() -> Verifiers {
+        let document = serde_json::json!({
+            "iterations": 4096,
+            "dummy_key": STANDARD.encode([9u8; KEY_LEN]),
+            "users": [{
+                "user": "alice",
+                "verifier": format!(
+                    "SCRAM-SHA-256$4096:{}${}:{}",
+                    STANDARD.encode([7u8; SALT_LEN]),
+                    STANDARD.encode([1u8; KEY_LEN]),
+                    STANDARD.encode([2u8; KEY_LEN])
+                ),
+            }],
+        });
+        parse(document.to_string().as_bytes()).expect("a valid verifier file")
+    }
+
+    #[test]
+    fn the_dummy_challenge_is_stable_per_user() {
+        let verifiers = verifiers();
+        let first = challenge(&verifiers, "mallory");
+
+        assert_eq!(first, challenge(&verifiers, "mallory"));
+        assert_eq!(first, dummy_challenge(&[9u8; KEY_LEN], "mallory", 4096));
+        assert_ne!(first, challenge(&verifiers, "bob"));
+        assert_ne!(
+            first,
+            dummy_challenge(&[8u8; KEY_LEN], "mallory", first.iterations())
+        );
+        assert!(!first.is_present());
+    }
+
+    #[test]
+    fn known_and_unknown_challenges_share_salt_length_and_count() {
+        let verifiers = verifiers();
+        let known = challenge(&verifiers, "alice");
+        let unknown = challenge(&verifiers, "mallory");
+
+        assert!(known.is_present());
+        assert_eq!(known.salt(), &[7u8; SALT_LEN]);
+        assert_eq!(known.stored_key(), &[1u8; KEY_LEN]);
+        assert_eq!(known.server_key(), &[2u8; KEY_LEN]);
+        assert_eq!(
+            STANDARD.encode(unknown.salt()).len(),
+            STANDARD.encode(known.salt()).len()
+        );
+        assert_eq!(unknown.iterations(), known.iterations());
+        assert_eq!(unknown.iterations(), verifiers.iterations());
+    }
+
+    #[test]
+    fn the_server_nonce_extends_the_client_nonce_with_random_bytes() {
+        let nonce = server_nonce("clientnonce").expect("a server nonce");
+
+        assert!(nonce.starts_with("clientnonce"));
+        let suffix = &nonce["clientnonce".len()..];
+        assert_eq!(
+            STANDARD.decode(suffix).expect("base64").len(),
+            NONCE_RANDOM_LEN
+        );
+        assert_ne!(nonce, server_nonce("clientnonce").expect("a server nonce"));
+        assert!(server_nonce("").is_none());
     }
 }
