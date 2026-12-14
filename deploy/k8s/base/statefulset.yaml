@@ -39,6 +39,13 @@ spec:
         # mount the node accepts. The stager runs as the pod's own non-root
         # UID, so the copy it creates belongs to that UID with no chown: the
         # group-read widening is what lets it read the source at all.
+        #
+        # Two things are unverified here. The stager reaches the Secret only
+        # through that fsGroup group-read, so a kubelet that does not widen the
+        # mounted mode fails the copy and leaves the pods in Init:0/1 rather
+        # than starting a node without a verifier. And this staging has not yet
+        # been run on a cluster: it is recorded for the CNPG/k3s lab to
+        # reproduce before the base is presented as deployable.
         - name: pgwire-verifier
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
@@ -138,9 +145,12 @@ spec:
             - name: OPENDB_PGWIRE_VERIFIER_FILE
               value: /run/opendb/pgwire/verifiers.json
             # TLS selection, commented out: this base runs the node default
-            # mode `allow`, which admits plaintext pgwire. Uncomment these
-            # three entries with the pair staging, mount and volumes above
-            # and below to require TLS. See deploy/k8s/README.md.
+            # mode `allow`, which admits plaintext pgwire, so SQL traffic can
+            # be read by an on-path attacker. `require` is the recommended
+            # production setting. Uncomment these three entries, and the pair
+            # staging, mount and volumes marked the same way above and below,
+            # to make the node refuse every plaintext startup packet. See
+            # deploy/k8s/README.md.
             # - name: OPENDB_PGWIRE_TLS_MODE
             #   value: require
             # - name: OPENDB_PGWIRE_TLS_CERT
@@ -175,6 +185,8 @@ spec:
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
               readOnly: true
+            # The staged TLS pair, commented out with the rest of the stanza:
+            # uncomment it to present the certificate the pair staging wrote.
             # - name: pgwire-tls
             #   mountPath: /run/opendb/pgwire-tls
             #   readOnly: true
