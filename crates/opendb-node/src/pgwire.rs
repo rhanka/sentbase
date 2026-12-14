@@ -380,6 +380,23 @@ pub async fn serve_on_with_copy_limits(
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
 ) -> anyhow::Result<()> {
+    serve_on_with_preauth(
+        listener,
+        shared,
+        copy_limits,
+        startup::PreAuthLimits::default(),
+    )
+    .await
+}
+
+/// The listener with explicit pre-auth limits, so tests can expire a short
+/// budget instead of waiting out the shipping one.
+pub(crate) async fn serve_on_with_preauth(
+    listener: TcpListener,
+    shared: Arc<SharedDatabase>,
+    copy_limits: CopyLimits,
+    preauth: startup::PreAuthLimits,
+) -> anyhow::Result<()> {
     let addr = listener.local_addr().context("read pgwire listener addr")?;
     tracing::info!(%addr, "pgwire listener ready");
 
@@ -387,11 +404,13 @@ pub async fn serve_on_with_copy_limits(
         let (stream, peer) = listener.accept().await.context("accept pgwire client")?;
         // The pre-auth mode is fixed per connection here: a test build trusts a
         // pair that is loopback at both ends, and a shipping binary only holds
-        // the transitional path.
+        // the transitional path. The one absolute deadline starts here, at
+        // accept, and covers everything up to the AuthenticationOk flush.
         let auth = startup::AuthMode::select(addr, peer);
+        let deadline = preauth.deadline();
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            match handle_connection(stream, shared, copy_limits, auth).await {
+            match handle_connection(stream, shared, copy_limits, auth, deadline).await {
                 Ok(()) => {}
                 Err(ConnectionError::PreAuth(reason)) => startup::log_rejection(peer, reason),
                 Err(ConnectionError::Session(error)) => {
@@ -423,10 +442,11 @@ async fn handle_connection(
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
     auth: startup::AuthMode,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ConnectionError> {
     // The pre-auth phase owns the startup probes, the Nagle setting and the
     // AuthenticationOk flush: it returns the stream every later phase writes to.
-    let mut stream = startup::negotiate(stream, auth)
+    let mut stream = startup::negotiate(stream, auth, deadline)
         .await
         .map_err(ConnectionError::PreAuth)?;
 
