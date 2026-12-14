@@ -11,21 +11,32 @@ GIT      := git -C $(WORKTREE)
 NPM      := npm
 NODE_BIN := $(WORKTREE)/target/debug/opendb-node
 
+# Preserve command-line dollars as data, including Make function syntax. This must come before the
+# first `$(shell ...)` of this file: GNU make 4.4 also hands exported variables to `$(shell ...)`,
+# so a command-line `MSG` still recursive here would have `$(shell touch ...)` in a commit message
+# run at parse time. Simply expanded from `$(value ...)`, the message reaches commit.sh untouched.
+override export MSG := $(value MSG)
+
 # The toolchain base is the hardened image pinned in tools/Dockerfile.pins (ghcr.io/rhanka/base,
-# apko + Wolfi, Node 26 built in, no Python interpreter or package); `toolchain` adds Rust, clippy
-# and rustfmt as Wolfi packages. docker follows the ambient context (`docker context use kiri`),
-# never a --context flag.
+# apko + Wolfi, Node 26 built in, no Python interpreter or package); `toolchain` adds Rust, clippy,
+# rustfmt and the CLI tools the base lacks (make, GNU grep) as Wolfi packages. docker follows the
+# ambient context (`docker context use kiri`), never a --context flag.
 NODEDEV_IMAGE := $(shell awk '/^FROM .* AS nodedev$$/ { print $$2 }' tools/Dockerfile.pins)
 MUSL_IMAGE := $(shell awk '/^FROM .* AS musl$$/ { print $$2 }' tools/Dockerfile.pins)
 ACTIONLINT_IMAGE := $(shell awk '/^FROM .* AS actionlint$$/ { print $$2 }' tools/Dockerfile.pins)
 export BUILDX_CONFIG := $(WORKTREE)/tmp/toolchain/buildx
 # Rust from Wolfi is one package for rustc, cargo, clippy and rustfmt (cmd:cargo-clippy,
-# cmd:cargo-fmt); gcc, binutils and glibc-dev are only there to link (ring, build scripts). Every
-# package carries an exact version: Wolfi is rolling and prunes old builds, so a bump is a manual
-# edit here, never a live resolution. No rustup, no Python interpreter or package — the 11 `.py`
-# files in the image are node-gyp's gyp scripts shipped inside npm. Bump procedure:
+# cmd:cargo-fmt); gcc, binutils and glibc-dev are only there to link (ring, build scripts); make is
+# what `make vitest` and `make test-workflow` spawn inside the container (tools/workflow.test.mjs,
+# tests/tools/makefile-paths.test.ts); grep is GNU grep because the audit targets pass `--include`,
+# which the base's busybox grep does not know. Each of these six direct packages carries an exact
+# version, so none of them resolves live; the Wolfi packages they pull in transitively are not
+# pinned and still resolve at build time, so two builds under one tag can differ there. Wolfi is
+# rolling and prunes old builds, so a dropped version fails `apk add` instead of installing
+# something else, and that failure is the bump signal. No rustup, no Python interpreter or package —
+# the 11 `.py` files in the image are node-gyp's gyp scripts shipped inside npm. Bump procedure:
 # docs/notes/toolchain-image-2026-12-14.md, "Pinned inputs, the rolling Wolfi repository".
-TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25
+TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25 make=4.4.1-r14 grep=3.12-r12
 # The toolchain image has no Dockerfile of its own: TOOLCHAIN_RECIPE is its definition, written on
 # one line with `\n` between the Dockerfile lines, and the tag hashes that definition — the
 # `nodedev` digest, every apk package and version, the recipe lines — plus this repo's
@@ -329,8 +340,8 @@ scope-check: harness-tool ## Check: branch range plus staged/unstaged/untracked 
 	$(DOCKER_RUN) -v "$$($(GIT) rev-parse --path-format=absolute --git-common-dir):$$($(GIT) rev-parse --path-format=absolute --git-common-dir):ro" \
 	  -e CI -e SCOPE_RANGE $(TOOLCHAIN_IMAGE) node tools/scope-check.mjs
 
-# Preserve command-line dollars as data, including Make function syntax.
-override export MSG := $(value MSG)
+# `MSG` is declared at the top of this file, before any `$(shell ...)`, so make never expands a
+# message passed on the command line.
 .PHONY: commit test-workflow
 commit: $(if $(wildcard BRANCH.md),scope-check) ## Git: commit staged files with a literal single-line MSG
 	@sh tools/commit.sh
