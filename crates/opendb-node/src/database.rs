@@ -2108,6 +2108,13 @@ impl Session {
         self.txn_clock_micros
     }
 
+    /// Whether this session writes through the replay lane: a Raft-backed node
+    /// or a forwarding follower. The wire layer keeps such a session out of an
+    /// implicit transaction, whose prefix replay refuses DDL and COPY.
+    pub(crate) fn is_replay_session(&self) -> bool {
+        self.uses_replay()
+    }
+
     pub async fn open(shared: SharedDatabase) -> OpenDbResult<Self> {
         Ok(Self {
             database: Database::attach(shared).await?,
