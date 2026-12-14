@@ -36,10 +36,8 @@ pub struct NodeConfig {
     pub pgwire_tls_mode: TlsMode,
 
     /// JSON secret of SCRAM verifiers, at most 1 MiB and owner-readable only.
+    /// Required: the node refuses to start without a valid file.
     #[arg(long, env = "OPENDB_PGWIRE_VERIFIER_FILE")]
-    // The shipping cutover loads it before binding in both node modes; the setting
-    // lands here so deployments can provision the file before that switch.
-    #[allow(dead_code)]
     pub pgwire_verifier_file: Option<PathBuf>,
 
     #[arg(long, env = "OPENDB_HEALTH_ADDR", default_value = "0.0.0.0:8080")]

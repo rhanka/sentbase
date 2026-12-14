@@ -31,6 +31,11 @@ async fn main() -> anyhow::Result<()> {
         config.pgwire_tls_mode,
     )
     .context("load pgwire TLS configuration")?;
+    // The verifier file is loaded once, here with the TLS pair: a node without
+    // a valid file stops before either startup mode binds, and every pgwire
+    // connection authenticates SCRAM against this one file.
+    let pgwire_verifiers = pgwire::verifier_offering(config.pgwire_verifier_file.as_deref())
+        .context("load pgwire verifier file")?;
     let commit_delay = parse_wal_commit_delay(std::env::var(WAL_COMMIT_DELAY_ENV))?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
@@ -83,7 +88,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::try_join!(
             health_server,
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, Arc::clone(&shared), pgwire_tls.clone()),
+            pgwire::serve(
+                config.pgwire_addr,
+                Arc::clone(&shared),
+                pgwire_tls.clone(),
+                Arc::clone(&pgwire_verifiers),
+            ),
             readiness,
             recovery_refresh,
             bootstrap_retry,
@@ -98,7 +108,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::try_join!(
             health_server,
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, Arc::clone(&shared), pgwire_tls),
+            pgwire::serve(
+                config.pgwire_addr,
+                Arc::clone(&shared),
+                pgwire_tls,
+                pgwire_verifiers
+            ),
             recovery_refresh,
         )?;
     }

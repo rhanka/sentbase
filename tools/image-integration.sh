@@ -37,9 +37,9 @@ printf '[{"user":"%s","password_b64":"%s"}]' "$OPENDB_PGWIRE_USER" \
 # Stage it as one owner-readable file in a volume the image user owns.
 docker volume create "$verifier_volume" >/dev/null
 docker run --rm --user 0 -v "$scratch:/source:ro" -v "$verifier_volume:/verifiers" --entrypoint sh \
-  "$image_id" -ec 'mkdir -p /verifiers/pgwire && cp /source/verifiers.json /verifiers/pgwire/verifiers.json && \
-    chown opendb:opendb /verifiers/pgwire/verifiers.json && chmod 0600 /verifiers/pgwire/verifiers.json && \
-    test "$(stat -c %a:%u /verifiers/pgwire/verifiers.json)" = "600:$(id -u opendb)"'
+  "$image_id" -ec 'cp /source/verifiers.json /verifiers/verifiers.json && \
+    chown opendb:opendb /verifiers/verifiers.json && chmod 0600 /verifiers/verifiers.json && \
+    test "$(stat -c %a:%u /verifiers/verifiers.json)" = "600:$(id -u opendb)"'
 docker network create "$name" >/dev/null
 docker volume create "$name" >/dev/null
 docker run -d --name "$name" --network "$name" --network-alias database \

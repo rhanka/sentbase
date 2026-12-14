@@ -107,7 +107,7 @@ async fn serve_with(
         let (stream, peer) = listener.accept().await.expect("accept");
         let reason = negotiate(
             stream,
-            AuthMode::select(bind, peer),
+            AuthMode::select(bind, peer, scram_verifiers()),
             Instant::now() + budget,
             tls,
         )
@@ -379,11 +379,21 @@ fn only_a_loopback_pair_is_trusted() {
     let loopback: SocketAddr = "127.0.0.1:5432".parse().expect("addr");
     let bound: SocketAddr = "0.0.0.0:5432".parse().expect("addr");
     let remote: SocketAddr = "10.0.0.7:5432".parse().expect("addr");
+    let verifiers = scram_verifiers();
 
-    assert_eq!(AuthMode::select(loopback, loopback), AuthMode::Trust);
-    assert_eq!(AuthMode::select(bound, loopback), AuthMode::Transitional);
-    assert_eq!(AuthMode::select(loopback, remote), AuthMode::Transitional);
-    assert_eq!(AuthMode::select(bound, remote), AuthMode::Transitional);
+    // Test builds only: a pair that is loopback at both ends trusts, and every
+    // other pair runs SCRAM against the listener's verifier file.
+    assert_eq!(
+        AuthMode::select(loopback, loopback, Arc::clone(&verifiers)),
+        AuthMode::Trust
+    );
+    for (bind, peer) in [(bound, loopback), (loopback, remote), (bound, remote)] {
+        assert_eq!(
+            AuthMode::select(bind, peer, Arc::clone(&verifiers)),
+            AuthMode::Scram(Arc::clone(&verifiers)),
+            "{bind} {peer}"
+        );
+    }
 }
 
 /// Boots one ephemeral pgwire listener with explicit pre-auth limits. The
@@ -412,6 +422,7 @@ async fn serve_listener(limits: PreAuthLimits) -> (SocketAddr, tempfile::TempDir
             CopyLimits::default(),
             limits,
             TlsOffering::plaintext(),
+            scram_verifiers(),
         )
         .await;
     });

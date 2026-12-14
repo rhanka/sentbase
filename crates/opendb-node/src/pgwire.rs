@@ -9,6 +9,9 @@ mod verifiers;
 pub(crate) use startup::TlsMode;
 /// Loads the pair and the policy as one value, before either node mode binds.
 pub(crate) use tls::offering as tls_offering;
+/// Loads the verifier file a shipping listener authenticates against, before
+/// either node mode binds.
+pub(crate) use verifiers::offering as verifier_offering;
 
 use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
@@ -375,12 +378,13 @@ pub(crate) async fn serve(
     addr: SocketAddr,
     shared: Arc<SharedDatabase>,
     tls: startup::TlsOffering,
+    verifiers: Arc<verifiers::Verifiers>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind pgwire listener on {addr}"))?;
     tracing::info!(%addr, "pgwire listener ready");
-    serve_on(listener, shared, tls).await
+    serve_on(listener, shared, tls, verifiers).await
 }
 
 /// Accepts connections on an already-bound listener. Lets tests drive the wire
@@ -389,8 +393,9 @@ pub(crate) async fn serve_on(
     listener: TcpListener,
     shared: Arc<SharedDatabase>,
     tls: startup::TlsOffering,
+    verifiers: Arc<verifiers::Verifiers>,
 ) -> anyhow::Result<()> {
-    serve_on_with_copy_limits(listener, shared, CopyLimits::from_env(), tls).await
+    serve_on_with_copy_limits(listener, shared, CopyLimits::from_env(), tls, verifiers).await
 }
 
 /// `serve_on` with explicit COPY bounds, so tests can use small limits.
@@ -399,6 +404,7 @@ pub(crate) async fn serve_on_with_copy_limits(
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
     tls: startup::TlsOffering,
+    verifiers: Arc<verifiers::Verifiers>,
 ) -> anyhow::Result<()> {
     serve_on_with_preauth(
         listener,
@@ -406,6 +412,7 @@ pub(crate) async fn serve_on_with_copy_limits(
         copy_limits,
         startup::PreAuthLimits::default(),
         tls,
+        verifiers,
     )
     .await
 }
@@ -419,6 +426,7 @@ pub(crate) async fn serve_on_with_preauth(
     copy_limits: CopyLimits,
     preauth: startup::PreAuthLimits,
     tls: startup::TlsOffering,
+    verifiers: Arc<verifiers::Verifiers>,
 ) -> anyhow::Result<()> {
     let addr = listener.local_addr().context("read pgwire listener addr")?;
     tracing::info!(%addr, "pgwire listener ready");
@@ -435,10 +443,11 @@ pub(crate) async fn serve_on_with_preauth(
             continue;
         };
         // The pre-auth mode is fixed per connection here: a test build trusts a
-        // pair that is loopback at both ends, and a shipping binary only holds
-        // the transitional path. The one absolute deadline starts here, at
-        // accept, and covers everything up to the AuthenticationOk flush.
-        let auth = startup::AuthMode::select(addr, peer);
+        // pair that is loopback at both ends, and a shipping binary runs SCRAM
+        // against the verifier file loaded before binding. The one absolute
+        // deadline starts here, at accept, and covers everything up to the
+        // AuthenticationOk flush.
+        let auth = startup::AuthMode::select(addr, peer, Arc::clone(&verifiers));
         let deadline = preauth.deadline();
         let shared = Arc::clone(&shared);
         let tls = tls.clone();
@@ -2875,6 +2884,9 @@ async fn write_startup_ready(stream: &mut dyn ConnectionStream) -> anyhow::Resul
     write_and_flush(stream, &buffer).await
 }
 
+/// Test builds only: the loopback `Trust` arm ends authentication with this
+/// reply, and no shipping path sends it — SCRAM signs its own final batch.
+#[cfg(test)]
 async fn write_authentication_ok(stream: &mut dyn ConnectionStream) -> anyhow::Result<()> {
     write_message(stream, b'R', &0_i32.to_be_bytes()).await
 }
@@ -3437,6 +3449,29 @@ mod tests {
     use crate::database::SharedDatabase;
     use opendb_consensus::root_range::RootRange;
 
+    /// One verifier file with a single `alice` record at 4,096 iterations.
+    /// The loopback listeners in these tests trust without reading it; the
+    /// file only has to pass the loader the listener was handed.
+    fn test_verifiers() -> Arc<verifiers::Verifiers> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let document = serde_json::json!({
+            "iterations": 4096,
+            "dummy_key": STANDARD.encode([9_u8; 32]),
+            "users": [{
+                "user": "alice",
+                "verifier": format!(
+                    "SCRAM-SHA-256$4096:{}${}:{}",
+                    STANDARD.encode([7_u8; 16]),
+                    STANDARD.encode([1_u8; 32]),
+                    STANDARD.encode([2_u8; 32]),
+                ),
+            }],
+        });
+        Arc::new(verifiers::parse(document.to_string().as_bytes()).expect("a valid verifier file"))
+    }
+
     /// Opens one client connection and completes the startup handshake, the
     /// way the node does before it runs the session loop.
     async fn connect(addr: SocketAddr) -> (TcpStream, ExtendedSession) {
@@ -3709,6 +3744,7 @@ mod tests {
             listener,
             shared,
             startup::TlsOffering::plaintext(),
+            test_verifiers(),
         ));
         let (mut client, _) = connect(addr).await;
         assert_eq!(
@@ -3783,6 +3819,7 @@ mod tests {
             listener,
             shared,
             startup::TlsOffering::plaintext(),
+            test_verifiers(),
         ));
         let (mut client, _) = connect(addr).await;
         assert_eq!(
@@ -3905,7 +3942,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut first, _first_state) = connect(addr).await;
@@ -4000,7 +4043,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut setup, _setup_state) = connect(addr).await;
@@ -4083,7 +4132,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut setup, _setup_state) = connect(addr).await;
@@ -4170,6 +4225,7 @@ mod tests {
                 shared,
                 limits,
                 startup::TlsOffering::plaintext(),
+                test_verifiers(),
             )
             .await;
         });

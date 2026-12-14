@@ -10,13 +10,15 @@
 //! indistinguishable from a known one.
 //!
 //! Lot 6b adds the bounded read from an owner-only descriptor, so a file of any
-//! other shape or mode is refused before a listener binds; until the SCRAM lots
-//! consume their records, only the tests here load one.
+//! other shape or mode is refused before a listener binds. The shipping binary
+//! loads the file once at startup (see `offering`) and authenticates SCRAM
+//! against it; no path admits a peer without a record it holds.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -180,6 +182,20 @@ pub(crate) fn load(path: &Path) -> anyhow::Result<Verifiers> {
         );
     }
     parse(&contents).with_context(|| format!("check verifier file {}", path.display()))
+}
+
+/// Loads the verifier file a shipping listener authenticates against.
+///
+/// The setting and the file are one configuration: a node started without a
+/// verifier file stops here, before either startup mode binds, instead of
+/// admitting peers it cannot authenticate.
+pub(crate) fn offering(path: Option<&Path>) -> anyhow::Result<Arc<Verifiers>> {
+    match path {
+        Some(path) => Ok(Arc::new(load(path)?)),
+        None => bail!(
+            "pgwire verifier file is required: set --pgwire-verifier-file or OPENDB_PGWIRE_VERIFIER_FILE"
+        ),
+    }
 }
 
 /// Validates one whole verifier document: the common count and dummy key, then
