@@ -818,14 +818,6 @@ impl RootRange {
         }
     }
 
-    async fn validate_semantic_append(
-        &self,
-        record: &CommitRecord,
-    ) -> OpenDbResult<SemanticAppendSnapshot> {
-        self.validate_semantic_append_group(std::slice::from_ref(record))
-            .await
-    }
-
     /// Validate against the projected prefix without retaining or replaying
     /// historical records. A rejected group leaves the prefix untouched.
     pub(crate) fn validate_records_against_projection(
@@ -841,25 +833,9 @@ impl RootRange {
         Ok(replay)
     }
 
-    /// Pure validation of a whole command group against the snapshot at
-    /// the current applied count (design §3.4 S2). The caller owns the
-    /// returned snapshot and publishes it only after the WAL group and
-    /// the metadata are durable (S3–S5).
-    pub(crate) async fn validate_semantic_append_group(
-        &self,
-        records: &[CommitRecord],
-    ) -> OpenDbResult<SemanticAppendSnapshot> {
-        let mut snapshot = self.semantic_snapshot_for_append().await?;
-        for record in records {
-            self.validate_apply_record(record)?;
-            self.apply_record_to_semantic_snapshot(&mut snapshot, record)?;
-        }
-        Ok(snapshot)
-    }
-
     /// Validate and apply one record against an already-fetched semantic
-    /// snapshot, mutating it in place. Factored out of `validate_semantic_append`
-    /// so the batch path (`apply_committed_batch`) can thread one snapshot
+    /// snapshot, mutating it in place. Factored out so the batch path
+    /// (`apply_committed_batch`) can thread one snapshot
     /// through N records without re-fetching the cache per record.
     pub(crate) fn apply_record_to_semantic_snapshot(
         &self,
