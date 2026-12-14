@@ -220,10 +220,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
 - [x] **Lot 13c — Local DB client helper removal**
   - [x] In `tools/pgwire-exec.ts`, delete superseded raw helpers.
   - [x] Lot gate — `make check-ts` and `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
-- [ ] **Lot 13d — Local DB verifier mount (BR01-EX2)**
-  - [ ] Forward the prepared owner-readable verifier mount and client credentials through `db-up`
+- [x] **Lot 13d — Local DB verifier mount (BR01-EX2)**
+  - [x] Forward the prepared owner-readable verifier mount and client credentials through `db-up`
     and `db-query`. Use a disposable verifier for this gate and the post-cutover DB check.
-  - [ ] Lot gate — `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
+  - [x] Lot gate — `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
 - [ ] **Lot 14 — Shipping SCRAM cutover**
   - [ ] In `main.rs`, `pgwire.rs` and `pgwire/startup.rs`, require verifier loading before binding
     in both startup modes and enable SCRAM by default. Leave Rust Trust loopback and test-only.
