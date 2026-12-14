@@ -625,7 +625,9 @@ impl Wal {
     /// Truncate the WAL to `len` bytes and sync file and directory
     /// (design §3.4 R2: discard exactly the unverified suffix).
     pub async fn truncate_and_sync(&self, len: u64) -> OpenDbResult<()> {
-        let _guard = self.append_lock.lock().await;
+        // Appends hold `state.durable_len` for their whole append, so taking
+        // it here excludes them for the truncate, as the old append lock did.
+        let mut cached = self.state.durable_len.lock().await;
         let parent = containing_dir(&self.path);
         fs::create_dir_all(&parent)
             .await
@@ -645,7 +647,6 @@ impl Wal {
             .map_err(|error| storage_error(&self.path, "sync truncated wal", error))?;
         drop(file);
         sync_directory(&self.path, parent).await?;
-        let mut cached = self.durable_len.lock().await;
         *cached = Some(len);
         Ok(())
     }
