@@ -6,7 +6,10 @@
 //! secrets read-only as `0400` or `0600` and owned by the runtime UID; anything a
 //! group or another user could open, and anything another user owns, is refused
 //! before a byte is loaded: an owner keeps the right to rewrite the file, so its
-//! content at the next start would not be the one the deployment installed.
+//! content at the next start would not be the one the deployment installed. A
+//! process that cannot read its own effective UID cannot establish the owner
+//! either, so it refuses the secret instead of skipping the match: the owner
+//! check fails closed.
 //!
 //! Opens are non-blocking where the platform offers it, so a FIFO is refused
 //! from the descriptor's type instead of hanging the open that precedes the
@@ -37,6 +40,9 @@ pub(crate) enum SecretFileError {
     Unreadable,
     /// Owned by another user, who could rewrite it before the next start.
     Owner,
+    /// This process cannot read its own effective UID, so the owner it reads the
+    /// file as cannot be compared with the owner the file carries.
+    UnestablishedOwner,
 }
 
 impl std::fmt::Display for SecretFileError {
@@ -46,6 +52,7 @@ impl std::fmt::Display for SecretFileError {
             Self::Mode => "secret mode is neither 0400 nor 0600",
             Self::Unreadable => "secret is not readable by its owner",
             Self::Owner => "secret is owned by another user",
+            Self::UnestablishedOwner => "secret ownership cannot be established",
         })
     }
 }
@@ -115,9 +122,12 @@ pub(crate) fn open_owner_only(path: &Path) -> anyhow::Result<File> {
 
 /// The UID this process reads files as, where the platform reports it. Linux
 /// writes a process's four UIDs onto one `Uid:` line of `/proc/self/status`; the
-/// second is the effective one, the identity an ordinary read runs as. Other
-/// platforms report none here, so the owner match stays a provisioning duty
-/// there, like the owner-only ACL that replaces the mode bits off Unix.
+/// second is the effective one, the identity an ordinary read runs as. Nothing
+/// else writes that file, so the value is the kernel's; what can fail is reading
+/// it at all — a sandbox or a chroot without `/proc` — and a caller that could
+/// not read it refuses the secret rather than matching no owner. Other platforms
+/// report none here, so the owner match stays a provisioning duty there, like the
+/// owner-only ACL that replaces the mode bits off Unix.
 #[cfg(target_os = "linux")]
 fn effective_uid() -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -147,6 +157,14 @@ fn check_owner_only(metadata: &std::fs::Metadata) -> Result<(), SecretFileError>
 /// without the privilege handing a file to another UID would need.
 #[cfg(unix)]
 fn check_mode_and_owner(mode: u32, owner: u32) -> Result<(), SecretFileError> {
+    check_owner_rule(mode, owner, effective_uid())
+}
+
+/// The rule over the numbers a descriptor carries and the UID the read runs as,
+/// so the outcome for a process whose own UID is unavailable can be exercised
+/// wherever the platform reports none.
+#[cfg(unix)]
+fn check_owner_rule(mode: u32, owner: u32, reader: Option<u32>) -> Result<(), SecretFileError> {
     // Narrowed to the mode bits a secret may carry before the read, so a group
     // or other bit, or an owner execute bit no mounted secret needs, is refused
     // rather than trusted to the deployment.
@@ -158,8 +176,13 @@ fn check_mode_and_owner(mode: u32, owner: u32) -> Result<(), SecretFileError> {
     }
     // Reader and owner must be the same user, whatever the mode says: the owner
     // can rewrite the file, so a secret staged for another UID is not the one
-    // this process was given.
-    if effective_uid().is_some_and(|uid| owner != uid) {
+    // this process was given. A UID this process cannot read leaves no owner to
+    // compare with, and an unestablished owner is refused rather than trusted:
+    // the check fails closed.
+    let Some(reader) = reader else {
+        return Err(SecretFileError::UnestablishedOwner);
+    };
+    if owner != reader {
         return Err(SecretFileError::Owner);
     }
     Ok(())
@@ -205,6 +228,13 @@ mod tests {
 
     #[test]
     fn an_owner_readable_secret_is_opened() {
+        // The accepted case needs a process UID to match the owner against: a
+        // platform that reports none refuses the secret by design, so this case
+        // is exercised only where the platform reports one.
+        if super::effective_uid().is_none() {
+            eprintln!("skipping the accepted descriptor: this platform reports no process UID");
+            return;
+        }
         for mode in [0o400, 0o600] {
             let (_guard, path) = secret(mode);
             let mut file = super::open_owner_only(&path).expect("owner-readable secret");
@@ -253,6 +283,32 @@ mod tests {
         assert_eq!(
             super::check_mode_and_owner(0o400, other),
             Err(SecretFileError::Owner)
+        );
+    }
+
+    #[test]
+    fn a_secret_is_refused_when_the_process_uid_cannot_be_read() {
+        // The owner half over the numbers the rule sees. A UID this process
+        // cannot read leaves no owner to compare with, and the secret is
+        // refused rather than accepted for whoever owns the file.
+        assert_eq!(
+            super::check_owner_rule(0o400, 1000, None),
+            Err(SecretFileError::UnestablishedOwner)
+        );
+        assert_eq!(super::check_owner_rule(0o400, 1000, Some(1000)), Ok(()));
+        assert_eq!(
+            super::check_owner_rule(0o400, 1001, Some(1000)),
+            Err(SecretFileError::Owner)
+        );
+        // The mode rules answer first, so a wide secret is still refused as
+        // itself whatever the UID.
+        assert_eq!(
+            super::check_owner_rule(0o644, 1000, None),
+            Err(SecretFileError::Mode)
+        );
+        assert_eq!(
+            SecretFileError::UnestablishedOwner.to_string(),
+            "secret ownership cannot be established"
         );
     }
 
