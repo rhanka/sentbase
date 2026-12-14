@@ -330,7 +330,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     to be the process's effective UID, so a file another local user owns is refused whatever
     its mode. Tests cover the rule itself and one descriptor handed to another UID where the
     environment allows a chown, with a clear skip reason otherwise.
-  - [ ] Item 2 — the node container runs as the stager's UID 10001 explicitly, so the staged
+  - [x] Item 2 — the node container runs as the stager's UID 10001 explicitly, so the staged
     copy's owner is the identity the node loads it under; `tools/check-manifests.ts` and its
     tests require that match.
   - [ ] Item 3 — `deploy/k8s/README.md` and the `statefulset.yaml` comments state that the
