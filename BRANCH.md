@@ -133,10 +133,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     ownership after `S`. Enforce `require` before auth. Verify SSL refusal and required TLS with
     explicit settings in `pgwire/startup/tests.rs`. Keep the listener default until Lot 5b.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 5b — TLS configuration wiring**
-  - [ ] Add TLS flags and env settings in `config.rs`. Validate and pass one shared TLS configuration
+- [x] **Lot 5b — TLS configuration wiring**
+  - [x] Add TLS flags and env settings in `config.rs`. Validate and pass one shared TLS configuration
     through `main.rs` and `pgwire.rs` for both node modes. Test invalid configuration before bind.
-  - [ ] Lot gate — `make test-node poc-musl`.
+  - [x] Lot gate — `make test-node poc-musl`.
 - [ ] **Lot 5c — Special startup packets**
   - [ ] Finish probe ordering, repeat and inside-TLS rejection and silent 16-byte CancelRequest
     handling in `pgwire/startup.rs`. In its tests assert `N` then startup on the same socket,

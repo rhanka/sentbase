@@ -23,6 +23,14 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = NodeConfig::parse();
+    // The pair and the policy are loaded once, here: a configuration this node
+    // cannot present stops it before either startup mode binds a listener.
+    let pgwire_tls = pgwire::tls_offering(
+        config.pgwire_tls_cert.as_deref(),
+        config.pgwire_tls_key.as_deref(),
+        config.pgwire_tls_mode,
+    )
+    .context("load pgwire TLS configuration")?;
     let commit_delay = parse_wal_commit_delay(std::env::var(WAL_COMMIT_DELAY_ENV))?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
@@ -43,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         node_id = config.node_id,
         pgwire_addr = %config.pgwire_addr,
+        pgwire_tls_mode = config.pgwire_tls_mode.as_str(),
         health_addr = %config.health_addr,
         admin_addr = %config.admin_addr,
         internal_addr = %config.internal_addr,
@@ -74,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::try_join!(
             health_server,
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
+            pgwire::serve(config.pgwire_addr, Arc::clone(&shared), pgwire_tls.clone()),
             readiness,
             recovery_refresh,
             bootstrap_retry,
@@ -89,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::try_join!(
             health_server,
             admin::serve(config.admin_addr, admin_state),
-            pgwire::serve(config.pgwire_addr, Arc::clone(&shared)),
+            pgwire::serve(config.pgwire_addr, Arc::clone(&shared), pgwire_tls),
             recovery_refresh,
         )?;
     }

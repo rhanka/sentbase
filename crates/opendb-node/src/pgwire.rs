@@ -2,6 +2,12 @@ mod secret_file;
 mod startup;
 mod tls;
 
+/// The transport policy a listener applies to a plaintext startup packet, named
+/// by `config.rs` for its own flag and passed back to `serve`.
+pub(crate) use startup::TlsMode;
+/// Loads the pair and the policy as one value, before either node mode binds.
+pub(crate) use tls::offering as tls_offering;
+
 use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
@@ -363,32 +369,41 @@ impl CopyLimits {
 /// connection attaches its own projection over the shared `SharedDatabase`
 /// concurrently, and cross-session ordering is handled by the write sequencer
 /// inside it, not by a listener lock.
-pub async fn serve(addr: SocketAddr, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
+pub(crate) async fn serve(
+    addr: SocketAddr,
+    shared: Arc<SharedDatabase>,
+    tls: startup::TlsOffering,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind pgwire listener on {addr}"))?;
     tracing::info!(%addr, "pgwire listener ready");
-    serve_on(listener, shared).await
+    serve_on(listener, shared, tls).await
 }
 
 /// Accepts connections on an already-bound listener. Lets tests drive the wire
 /// protocol on an ephemeral port instead of racing a fixed one.
-pub async fn serve_on(listener: TcpListener, shared: Arc<SharedDatabase>) -> anyhow::Result<()> {
-    serve_on_with_copy_limits(listener, shared, CopyLimits::from_env()).await
+pub(crate) async fn serve_on(
+    listener: TcpListener,
+    shared: Arc<SharedDatabase>,
+    tls: startup::TlsOffering,
+) -> anyhow::Result<()> {
+    serve_on_with_copy_limits(listener, shared, CopyLimits::from_env(), tls).await
 }
 
 /// `serve_on` with explicit COPY bounds, so tests can use small limits.
-pub async fn serve_on_with_copy_limits(
+pub(crate) async fn serve_on_with_copy_limits(
     listener: TcpListener,
     shared: Arc<SharedDatabase>,
     copy_limits: CopyLimits,
+    tls: startup::TlsOffering,
 ) -> anyhow::Result<()> {
     serve_on_with_preauth(
         listener,
         shared,
         copy_limits,
         startup::PreAuthLimits::default(),
-        startup::TlsOffering::plaintext(),
+        tls,
     )
     .await
 }
@@ -3681,7 +3696,11 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_on(listener, shared));
+        let server = tokio::spawn(serve_on(
+            listener,
+            shared,
+            startup::TlsOffering::plaintext(),
+        ));
         let (mut client, _) = connect(addr).await;
         assert_eq!(
             query(
@@ -3751,7 +3770,11 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_on(listener, shared));
+        let server = tokio::spawn(serve_on(
+            listener,
+            shared,
+            startup::TlsOffering::plaintext(),
+        ));
         let (mut client, _) = connect(addr).await;
         assert_eq!(
             query(
@@ -3873,7 +3896,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
         });
 
         let (mut first, _first_state) = connect(addr).await;
@@ -3968,7 +3991,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
         });
 
         let (mut setup, _setup_state) = connect(addr).await;
@@ -4051,7 +4074,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(listener, shared, startup::TlsOffering::plaintext()).await;
         });
 
         let (mut setup, _setup_state) = connect(addr).await;
@@ -4133,7 +4156,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on_with_copy_limits(listener, shared, limits).await;
+            let _ = serve_on_with_copy_limits(
+                listener,
+                shared,
+                limits,
+                startup::TlsOffering::plaintext(),
+            )
+            .await;
         });
         (addr, temp_dir)
     }
