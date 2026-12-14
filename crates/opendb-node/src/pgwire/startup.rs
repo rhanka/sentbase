@@ -812,4 +812,4 @@ pub(crate) fn log_rejection(peer: std::net::SocketAddr, reason: RejectReason) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
