@@ -594,11 +594,14 @@ async fn handle_sync(
 
 /// Runs one statement under the connection's transaction state machine
 /// (`I/T/E`): BEGIN/COMMIT/ROLLBACK bookkeeping, 25P02 inside an aborted
-/// block, and portal teardown when a transaction ends.
+/// block, and portal teardown when a transaction ends. `origin` is the SQL
+/// text the client sent, kept so a follower can forward the unit as text; a
+/// COPY passes `None` because its rows live in the statement, not in the text.
 async fn run_statement(
     database: &mut Session,
     session: &mut ExtendedSession,
     statement: Statement,
+    origin: Option<&str>,
 ) -> Result<QueryResult, OpenDbError> {
     let control = match statement {
         Statement::Begin => Some(Statement::Begin),
@@ -649,7 +652,7 @@ async fn run_statement(
         }
         _ => {}
     }
-    let result = database.execute(statement).await;
+    let result = database.execute_with_origin(origin, statement).await;
     match control {
         Some(Statement::Begin) => {
             if result.is_ok() {
@@ -1026,7 +1029,7 @@ async fn materialize(
             "0A000: cached plan must not change result type".to_owned(),
         ));
     }
-    match run_statement(database, session, statement).await? {
+    match run_statement(database, session, statement, Some(&sql)).await? {
         QueryResult::Command { tag } => portal.state = PortalState::Done { tag },
         QueryResult::Rows {
             columns,
@@ -1887,7 +1890,8 @@ async fn execute_copy_portal(
     }
     match collect_copy_data(stream, database, session, statement, copy_limits).await? {
         CopyIn::Payload { statement, data } => {
-            let result = run_statement(database, session, statement.with_copy_data(data)).await;
+            let result =
+                run_statement(database, session, statement.with_copy_data(data), None).await;
             match result {
                 Ok(QueryResult::Command { tag }) => {
                     portal.state = PortalState::Done { tag: tag.clone() };
@@ -2513,7 +2517,7 @@ async fn execute_simple_query(
         }
         Ok(statement) => {
             let tag = TagKind::of(&statement);
-            (run_statement(database, session, statement).await, tag)
+            (run_statement(database, session, statement, Some(sql)).await, tag)
         }
         Err(error) => {
             session.note_error();
@@ -2686,7 +2690,8 @@ async fn run_copy_from_stdin(
 ) -> anyhow::Result<bool> {
     match collect_copy_data(stream, database, session, statement, copy_limits).await? {
         CopyIn::Payload { statement, data } => {
-            let result = run_statement(database, session, statement.with_copy_data(data)).await;
+            let result =
+                run_statement(database, session, statement.with_copy_data(data), None).await;
             let notices = std::mem::take(&mut session.notices);
             write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
         }
@@ -3993,6 +3998,82 @@ mod tests {
             (1, None),
             "the session stays usable"
         );
+    }
+
+    /// ChatGPT linear review P1 (forwarding on the wire): the wire layer keeps
+    /// the client's SQL text, so a follower INSERT forwards to its leader
+    /// instead of answering NotLeader (design §3.4/§3.10).
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn wire_insert_on_a_follower_forwards_to_the_leader() {
+        use crate::database::Database;
+        use opendb_consensus::forward::{ForwardHandler, ForwardServer};
+        use opendb_consensus::root_range::RootRangeAuthority;
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::Duration;
+
+        let leader_dir = tempfile::tempdir().expect("leader dir");
+        let follower_dir = tempfile::tempdir().expect("follower dir");
+        let leader_root = RootRange::new(leader_dir.path());
+        let leader_shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&leader_root))
+                .await
+                .expect("open leader"),
+        );
+        {
+            let mut leader_db = Database::attach((*leader_shared).clone())
+                .await
+                .expect("attach leader");
+            leader_db
+                .execute(parse("CREATE TABLE forward_wire (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create table on leader");
+        }
+        let follower_root = RootRange::new_with_authority(
+            follower_dir.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:7000".to_owned())),
+        );
+        let handler_shared = Arc::clone(&leader_shared);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            Box::pin(async move { shared.execute_forward_unit(envelope).await })
+        });
+        let forward_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forward ingress");
+        let forward_addr = forward_listener.local_addr().expect("forward addr");
+        let forward_server = Arc::new(ForwardServer::new(
+            0,
+            HashSet::from([0_u64, 1_u64]),
+            handler,
+            Duration::from_secs(10),
+        ));
+        tokio::spawn(async move {
+            let _ = forward_server.serve_on(forward_listener).await;
+        });
+
+        let follower_shared = SharedDatabase::open_with_root_range(Arc::clone(&follower_root))
+            .await
+            .expect("open follower");
+        follower_shared
+            .configure_test_forwarding(1, BTreeMap::from([(0_u64, forward_addr.to_string())]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+        let addr = listener.local_addr().expect("pgwire addr");
+        let shared = Arc::new(follower_shared);
+        tokio::spawn(async move {
+            let _ = serve_on(listener, shared).await;
+        });
+
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(&mut stream, "INSERT INTO forward_wire VALUES (7)")
+                .await
+                .expect("insert"),
+            (0, None),
+            "a follower INSERT reaches the leader instead of answering NotLeader"
+        );
+        let records = leader_root.replay().await.expect("leader replay");
+        assert_eq!(records.len(), 3, "bootstrap + create + one forwarded insert");
     }
 
     /// ChatGPT linear review P1 (transaction clock lost): statements are
