@@ -288,7 +288,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Use this branch plan as the PR body. Require green CI and owner sign-off, then remove
     `BRANCH.md` in the last commit before merge.
-- [ ] **Lot 18 — Deployment and launcher verifier handoff (BR01-EX4)**
+- [x] **Lot 18 — Deployment and launcher verifier handoff (BR01-EX4)**
   - [x] Declare the lot and BR01-EX4 with the exact `deploy/**` and `tools/**` paths it covers.
   - [x] Mount the verifier as a read-only Secret copy the owner-only loader accepts: a staging init
     container writes an owner-readable 0400 file for the pod's runtime UID, the node gets
@@ -296,7 +296,7 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Document both Secret names and keys in `deploy/k8s/README.md`, and extend
     `tools/check-manifests.ts` and its tests to require the handoff and refuse a credential literal.
   - [x] Add the optional verifier Secret field to the cluster CRD with its documented default name.
-  - [ ] Add one shared launcher helper that derives a disposable verifier under the run's own
+  - [x] Add one shared launcher helper that derives a disposable verifier under the run's own
     worktree temp directory, and cut the POC, bench, pgbench and k3s launchers over to it.
-  - [ ] Lot gate — `make check-ts vitest`, `make lint`, `make test-node`, `make test`,
+  - [x] Lot gate — `make check-ts vitest`, `make lint`, `make test-node`, `make test`,
     `make check-manifests`, `make scope-check`, `make check-no-python` and `make check`.

@@ -32,6 +32,26 @@ test("k3s smoke plan uses the configured kubectl command and static milestone ma
   expect(commands).toContain("/tmp/kubectl-custom port-forward service/opendb-pgwire 15433:5432 -n opendb-system");
 });
 
+test("k3s smoke plan provisions both pgwire Secrets before the base manifests", () => {
+  const plan = buildK3sSmokePlan(parseSmokeOptions([]));
+  const commands = plan.map((step) =>
+    step.command === undefined ? step.description : commandText(step.command)
+  );
+  const verifier = "kubectl create secret generic opendb-pgwire-verifiers --from-file=verifiers.json=<run>/verifiers.json -n opendb-system --dry-run=client -o yaml";
+  const client = "kubectl create secret generic opendb-pgwire-client --from-literal=user=opendb --from-file=password=<run>/password -n opendb-system --dry-run=client -o yaml";
+
+  expect(commands).toContain(verifier);
+  expect(commands).toContain(client);
+  // The node pods mount the verifier at startup, so both Secrets have to exist
+  // before the StatefulSet is applied.
+  expect(commands.indexOf(verifier)).toBeLessThan(
+    commands.indexOf("kubectl apply -f deploy/k8s/base/")
+  );
+  expect(commands.indexOf(client)).toBeLessThan(
+    commands.indexOf("kubectl apply -f deploy/k8s/base/")
+  );
+});
+
 test("k3s smoke plan documents restart recovery without destructive default commands", () => {
   const plan = buildK3sSmokePlan(parseSmokeOptions([]));
   const output = plan
