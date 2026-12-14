@@ -17,6 +17,7 @@ ODB-RAFT-11).
   - `BRANCH.md`
   - `Makefile` (BR08-EX2 fixture targets and BR08-EX3 release guard)
   - `crates/opendb-node/Cargo.toml` (BR08-EX1 passthrough only)
+  - `admission/sbom/cargo.cdx.json` (BR08-EX1: regenerated SBOM input digest after the new manifest feature)
   - `crates/opendb-node/build.rs` (BR08-EX4 release profile guard)
   - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
   - `crates/opendb-common/src/error.rs`
