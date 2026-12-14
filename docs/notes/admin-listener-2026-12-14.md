@@ -11,20 +11,27 @@ over the cluster/pod network could issue range split/merge proposals against the
 
 ## Decision
 Fail closed now by restricting the unauthenticated admin listener to loopback addresses by default
-and refusing non-loopback binds at startup; defer bearer-token authentication to a follow-up once
-the shared secret-file loader lands.
+and refusing non-loopback binds at startup; defer bearer-token authentication to a follow-up reusing
+the shared secret-file loader.
 
 ## Behaviour
 - `OPENDB_ADMIN_ADDR` now defaults to `127.0.0.1:7300` (`crates/opendb-node/src/config.rs`).
-- At startup in `crates/opendb-node/src/main.rs` (before opening storage/consensus or binding any
-  listener: health, pgwire, internal Raft RPC, or admin), `NodeConfig::validate_admin_addr` checks
-  `admin_addr.ip().is_loopback()`.
-  - IPv4 loopback (e.g. `127.0.0.1:7300`) and IPv6 loopback (`[::1]:7300`) are accepted.
+- At startup in `crates/opendb-node/src/main.rs` (before loading pgwire TLS/verifiers, opening
+  storage/consensus, or binding any listener: health, pgwire, internal Raft RPC, or admin),
+  `NodeConfig::validate_admin_addr` checks `admin_addr.ip().is_loopback()`.
+  - IPv4 loopback (`127.0.0.0/8`, e.g. `127.0.0.1:7300`) and IPv6 loopback (`[::1]:7300`) are
+    accepted.
   - Any non-loopback address — including IPv4 unspecified (`0.0.0.0`), IPv6 unspecified (`[::]`),
-    or LAN/routables — is refused with an error naming `OPENDB_ADMIN_ADDR` and
+    or LAN/routable addresses — is refused with an error naming `OPENDB_ADMIN_ADDR` and
     `OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE=true`.
-- `crates/opendb-node/src/admin.rs::serve` repeats the same check before `TcpListener::bind` as
-  defense-in-depth.
+  - **IPv4-mapped IPv6 addresses**: `[::ffff:0.0.0.0]`, `[::ffff:10.0.0.1]`, and mapped loopback
+    `[::ffff:127.0.0.1]` are all **deliberately refused** without the escape hatch. `IpAddr::is_loopback()`
+    admits only native IPv4 `127.0.0.0/8` and IPv6 `::1`, avoiding any `::ffff:0:0/96` canonicalization
+    or prefix logic that could accidentally expose mapped non-loopback addresses. Callers needing
+    loopback must use an IPv4 loopback address (`127.0.0.1`) or `[::1]`.
+- `crates/opendb-node/src/admin.rs::serve` takes the validated `allow_unauthenticated_remote`
+  boolean and calls `validate_admin_addr` again before `TcpListener::bind` as defense-in-depth,
+  refusing non-loopback binds and logging the escape-hatch warning on its own path too.
 
 ## Escape Hatch (`OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE=true`)
 - Setting `OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE=true` explicitly allows binding the
@@ -32,8 +39,9 @@ the shared secret-file loader lands.
 - Any other value (`false`, `1`, empty, unset) keeps fail-closed refusal active.
 - This escape hatch is **unsafe and test-only**. When used for a non-loopback address,
   `opendb-node` emits a `WARN` log naming `OPENDB_ADMIN_ALLOW_UNAUTHENTICATED_REMOTE` and the
-  bound address (`main.rs` also defaults `EnvFilter` to `warn` when `RUST_LOG` is unset so the
-  warning is never silently suppressed).
+  bound address. `main.rs` defaults `EnvFilter` to `warn` when `RUST_LOG` is unset so the warning
+  is emitted under the default configuration; operators who explicitly configure a stricter filter
+  (such as `RUST_LOG=error`) will suppress `WARN` logs, including this warning.
 
 ## Caller & Manifest Audit
 Nothing in the repository relies on reaching port `7300` from outside the pod:
@@ -42,16 +50,22 @@ Nothing in the repository relies on reaching port `7300` from outside the pod:
 - `tools/pgbench-runner.ts` and `tests/tools/pgbench-runner.test.ts`: pass `--admin-addr 127.0.0.1:<port>`.
 - `tools/sentropic-poc/` (`smoke.ts`, `real-smoke.ts`, `http-poc.ts`, `migrate-poc.ts`, `seed-poc.ts`,
   `bench-poc.ts`, `bench-concurrent.ts`): pass `--admin-addr 127.0.0.1:<adminPort>`.
-- `tests/parity/sql-smoke.test.ts`: omits `--admin-addr`, using the new `127.0.0.1:7300` default.
+- `tests/parity/pgwire-fixtures.ts` and `tests/parity/sql-smoke.test.ts`: pass `--admin-addr 127.0.0.1:<port>`.
+- `tools/bench/jsonb.ts`, `tools/bench/alter-then-select.ts`, `tools/bench/fk-insert-delete.ts`: omit
+  `--admin-addr` and take the new `127.0.0.1:7300` default. Because they share the fixed default port
+  `7300`, running two bench spawners concurrently on one host collides on `7300` (the same collision
+  that existed under `0.0.0.0:7300`).
+- `Makefile` (`db-up` target): omits `--admin-addr` and publishes only `5432` and `8080` on
+  `127.0.0.1`, so the container's admin listener takes `127.0.0.1:7300` inside the container.
 - `deploy/k8s/base/services.yaml`: exposes only `7000` (`opendb-peer`) and `5432` (`opendb-pgwire`);
   port `7300` is not exposed by any Kubernetes `Service`.
 - `crates/opendb-operator/`: queries the health endpoint (`/status`), not port `7300`.
 
 ## Follow-Ups
-1. **Kubernetes manifest (`deploy/k8s/base/statefulset.yaml`)**: `StatefulSet/opendb` still
-   declares `containerPort: 7300` (`name: admin`), and `Dockerfile.alpine` keeps `EXPOSE ... 7300`.
-   `deploy/k8s/base/statefulset.yaml` is intentionally untouched here (out of scope; another open
-   PR edits that file) and should be reviewed in a follow-up if port `7300` is kept loopback-only or
-   gated behind auth.
+1. **Kubernetes manifest (`deploy/k8s/base/statefulset.yaml`) and `Dockerfile.alpine`**:
+   `StatefulSet/opendb` still declares `containerPort: 7300` (`name: admin`), and `Dockerfile.alpine`
+   keeps `EXPOSE ... 7300`. Both `deploy/**` and `Dockerfile*` are forbidden paths in this branch, so
+   they are intentionally untouched here and recorded as a follow-up if port `7300` stays
+   loopback-only or is later gated behind authentication.
 2. **Bearer-token authentication**: add bearer-token authentication to the admin HTTP listener,
-   reusing the pgwire secret-file loader once **ODB-PLAT-01 (PR #88)** merges.
+   reusing `crates/opendb-node/src/pgwire/secret_file.rs` (landed via ODB-PLAT-01).

@@ -63,3 +63,9 @@ explicitly.
   - [x] `make check-no-python`
   - [x] `make check`
   - [x] Write `.h2a/ADM01-REPORT.md` and run `make clean-target`.
+- [x] **Lot 4 — Review r1**
+  - [x] Rebase onto `origin/main` (ODB-PLAT-01 pgwire SCRAM/TLS) keeping both sides, and update `crates/opendb-node/tests/admin_listener_bind.rs` with a valid `--pgwire-verifier-file`.
+  - [x] P1-1: pin IPv4-mapped matrix (`[::ffff:0.0.0.0]`, `[::ffff:10.0.0.1]`, `[::ffff:127.0.0.1]` refused) in unit/binary tests and `docs/notes/admin-listener-2026-12-14.md`.
+  - [x] P1-2 & P2-2: pass validated `allow_unauthenticated_remote` bool to `admin::serve`, assert refusal before bind with timeout (never binds remote or hangs), and warn on `admin::serve`'s own hatch path via `validate_admin_addr`.
+  - [x] P2-1, P2-3, P2-4: fix log-filter wording in note + add `RUST_LOG`-unset binary test case; complete caller audit (`tools/bench/*.ts`, `Makefile` `db-up`, `pgwire-fixtures.ts`); record `deploy/**` follow-up in note.
+  - [x] Lot gate: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, commit via `make commit`.
