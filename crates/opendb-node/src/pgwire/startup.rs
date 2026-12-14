@@ -9,6 +9,7 @@
 //! socket, `S` hands that socket to rustls, and the startup packet and every
 //! reply after it travel encrypted on the same deadline.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -542,6 +543,46 @@ async fn scram_exchange(
     write_and_flush(stream, &batch)
         .await
         .map_err(|_error| RejectReason::Io)
+}
+
+/// Seconds a session attachment may take once the AuthenticationOk flush that
+/// ends the pre-auth phase has left the socket. The budget is separate from the
+/// pre-auth deadline: a peer is not refused for its startup, it is closed
+/// behind one fixed FATAL after authentication already succeeded.
+pub(crate) const ATTACH_BUDGET: Duration = Duration::from_secs(10);
+/// Seconds the attachment-failure FATAL may take to flush. Best effort: the
+/// socket closes either way, so a peer that already vanished costs no wait.
+const ATTACH_FATAL_BUDGET: Duration = Duration::from_secs(1);
+
+/// Attaches one session over the stream authentication finished on, under its
+/// own deadline, and writes nothing on success: the caller sends the
+/// session-ready batch next. A failure or an expired deadline writes the one
+/// fixed attachment FATAL, bounded, and returns the failure: no
+/// ParameterStatus, ReadyForQuery or SQL follows it. The deadline is checked
+/// again after the future completes, so a poll that overran it is a timeout
+/// even when it then produced a session; a poll that never yields still delays
+/// the FATAL until it returns.
+pub(crate) async fn attach<T, E, F>(
+    stream: &mut dyn ConnectionStream,
+    budget: Duration,
+    opening: F,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    let deadline = Instant::now() + budget;
+    let failure = match tokio::time::timeout_at(deadline, opening).await {
+        Ok(Ok(value)) if Instant::now() <= deadline => return Ok(value),
+        Ok(Ok(_)) | Err(_) => anyhow::anyhow!("could not attach SQL session"),
+        Ok(Err(error)) => error.into(),
+    };
+    let _ = tokio::time::timeout(
+        ATTACH_FATAL_BUDGET,
+        fatal(stream, "08006", "could not attach SQL session"),
+    )
+    .await;
+    Err(failure)
 }
 
 /// Runs the pre-auth phase: the startup probes, the startup packet, then

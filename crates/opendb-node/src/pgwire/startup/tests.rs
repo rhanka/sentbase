@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use super::super::{CopyLimits, serve_on_with_preauth};
 use super::{
-    AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, TlsMode, TlsOffering,
+    AuthMode, MAX_STARTUP_PACKET_LEN, PreAuthLimits, RejectReason, TlsMode, TlsOffering, attach,
     log_rejection, negotiate, startup_message,
 };
 
@@ -1279,5 +1279,64 @@ async fn a_stalled_sasl_exchange_expires_on_the_accept_deadline() {
     assert_eq!(
         ended.await.expect("phase ended"),
         Some(RejectReason::Timeout)
+    );
+}
+
+/// A connected client-server pair on loopback, for the attachment tests: the
+/// server side is handed to `attach` and the client side reads what it writes.
+async fn socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("listener addr");
+    let client = TcpStream::connect(addr).await.expect("connect");
+    let (server, _peer) = listener.accept().await.expect("accept");
+    (client, server)
+}
+
+#[tokio::test]
+async fn attach_failure_sends_one_08006_and_no_session_ready_frames() {
+    // AuthenticationOk already flushed when attachment fails: the peer reads
+    // the one attachment FATAL and then the close, with no ParameterStatus or
+    // ReadyForQuery in between (`refusal` reads the first frame, then EOF).
+    let (mut client, mut server) = socket_pair().await;
+    let opening = async { Err::<(), anyhow::Error>(anyhow::anyhow!("injected attach failure")) };
+    assert!(
+        attach(&mut server, Duration::from_secs(5), opening)
+            .await
+            .is_err()
+    );
+    let (code, message) = refusal(&mut client).await;
+    assert_eq!(code, "08006");
+    assert_eq!(message, "could not attach SQL session");
+}
+
+#[tokio::test]
+async fn attach_stall_expires_to_the_same_08006() {
+    let (mut client, mut server) = socket_pair().await;
+    let opening = async { std::future::pending::<Result<(), anyhow::Error>>().await };
+    assert!(
+        attach(&mut server, Duration::from_millis(100), opening)
+            .await
+            .is_err()
+    );
+    let (code, message) = refusal(&mut client).await;
+    assert_eq!(code, "08006");
+    assert_eq!(message, "could not attach SQL session");
+}
+
+#[tokio::test]
+async fn attach_success_writes_nothing() {
+    // The session-ready batch belongs to the caller: a successful attachment
+    // leaves the socket silent for it.
+    let (mut client, mut server) = socket_pair().await;
+    let opened = attach(&mut server, Duration::from_secs(5), async {
+        Ok::<u32, anyhow::Error>(7)
+    })
+    .await;
+    assert_eq!(opened.expect("attached"), 7);
+    let mut byte = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.read(&mut byte))
+            .await
+            .is_err()
     );
 }
