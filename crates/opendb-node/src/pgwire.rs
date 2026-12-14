@@ -4623,6 +4623,7 @@ mod tests {
         (addr, shared, server, directory)
     }
 
+    #[cfg(feature = "test-forward-auth")]
     fn error_message_severity(payload: &[u8]) -> String {
         let mut cursor = 0usize;
         while let Some(&field) = payload.get(cursor) {
