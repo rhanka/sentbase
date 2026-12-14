@@ -76,16 +76,24 @@ pub(crate) fn parse_initial(payload: &[u8]) -> Result<ClientFirst<'_>, ScramErro
         .ok_or(ScramError::Malformed)?;
     let bare = &message[gs2_header.len()..];
     let attributes = attributes(bare)?;
-    // The login name the packet names is the one looked up: the SCRAM `n=` may be
-    // empty or a placeholder, so it only has to be present and well formed.
-    if !attributes.iter().any(|attribute| attribute.name == b'n') {
+    // RFC 5802 fixes the order of client-first-message-bare: the username
+    // attribute, then the nonce, then the optional extensions. `attributes`
+    // refuses the reserved `m=` prefix and a repeated name, so the first two
+    // attributes are exactly the two required ones, in that order, or this is
+    // not a client-first message. The login name the packet names is the one
+    // looked up, so the SCRAM `n=` may be empty or a placeholder and its value
+    // is not read here: PostgreSQL accepts an empty username, not a reordering.
+    let mut required = attributes.iter();
+    if required.next().map(|attribute| attribute.name) != Some(b'n') {
         return Err(ScramError::Malformed);
     }
-    let nonce = attributes
-        .iter()
-        .find(|attribute| attribute.name == b'r')
+    let Some(nonce) = required
+        .next()
+        .filter(|attribute| attribute.name == b'r')
         .map(|attribute| attribute.value)
-        .ok_or(ScramError::Malformed)?;
+    else {
+        return Err(ScramError::Malformed);
+    };
     if !nonce_is_sound(nonce) {
         return Err(ScramError::Malformed);
     }
@@ -141,11 +149,66 @@ mod tests {
 
     #[test]
     fn a_placeholder_login_name_is_accepted() {
-        let payload = request(b"n,,", b"n=,r=abc");
+        // PostgreSQL accepts an empty or placeholder SCRAM username: the login
+        // the packet names is the one looked up, so its value is not read.
+        for bare in [&b"n=,r=abc"[..], b"n=*,r=abc"] {
+            let payload = request(b"n,,", bare);
+            let client = parse_initial(&payload).expect("an initial response");
+
+            assert_eq!(client.nonce(), "abc");
+            assert_eq!(client.bare(), bare);
+        }
+    }
+
+    #[test]
+    fn a_bare_part_out_of_rfc_5802_order_is_refused() {
+        // The grammar is username then nonce: a client that swaps the two
+        // required attributes is refused even though both are present and well
+        // formed, because the message it sent is not a client-first one.
+        for bare in [
+            &b"r=abc,n=alice"[..],
+            b"r=abc,n=",
+            b"r=rOprNGfwEbeRWgbNEkqO,n=alice,x=1",
+        ] {
+            let payload = request(b"n,,", bare);
+            assert_eq!(
+                parse_initial(&payload).err(),
+                Some(ScramError::Malformed),
+                "{:?}",
+                std::str::from_utf8(bare)
+            );
+        }
+    }
+
+    #[test]
+    fn a_reserved_mandatory_extension_is_refused_wherever_it_appears() {
+        // `m=` asks the peer to implement an extension or fail, and neither
+        // stage implements one, so the refusal cannot depend on its position.
+        for bare in [
+            &b"m=first,n=alice,r=abc"[..],
+            b"n=alice,m=second,r=abc",
+            b"n=alice,r=abc,m=third",
+        ] {
+            let payload = request(b"n,,", bare);
+            assert_eq!(
+                parse_initial(&payload).err(),
+                Some(ScramError::Malformed),
+                "{:?}",
+                std::str::from_utf8(bare)
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_reserved_extension_keeps_the_transcript_bytes() {
+        // Extensions after the nonce are allowed; the bare part stays byte for
+        // byte because the proof is checked against it.
+        let bare = b"n=alice,r=abc,x=1";
+        let payload = request(b"n,,", bare);
         let client = parse_initial(&payload).expect("an initial response");
 
         assert_eq!(client.nonce(), "abc");
-        assert_eq!(client.bare(), b"n=,r=abc");
+        assert_eq!(client.bare(), bare);
     }
 
     #[test]
