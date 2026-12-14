@@ -323,3 +323,19 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Lot gate — `make test-node`, `make lint`, `make check-ts vitest`,
     `make check-manifests`, `make image-integration`, `make check`, `make scope-check`,
     `make check-no-python`.
+- [ ] **Lot 20 — Review round 2 hardening**
+  - [x] Record the lot. Paths stay within the declared Allowed Paths and the existing
+    BR01-EX4 exception; no new path is introduced.
+  - [x] Item 1 — the `pgwire/secret_file.rs` descriptor check also requires the secret's owner
+    to be the process's effective UID, so a file another local user owns is refused whatever
+    its mode. Tests cover the rule itself and one descriptor handed to another UID where the
+    environment allows a chown, with a clear skip reason otherwise.
+  - [ ] Item 2 — the node container runs as the stager's UID 10001 explicitly, so the staged
+    copy's owner is the identity the node loads it under; `tools/check-manifests.ts` and its
+    tests require that match.
+  - [ ] Item 3 — `deploy/k8s/README.md` and the `statefulset.yaml` comments state that the
+    non-root staging relies on fsGroup group-read of the Secret volume and has not been run
+    on a cluster yet (recorded for the CNPG/k3s lab), and that TLS `require` is the
+    recommended production setting with the exact stanza to uncomment.
+  - [ ] Lot gate — `make test-node`, `make lint`, `make check-manifests`,
+    `make image-integration`, `make check`, `make scope-check`, `make check-no-python`.
