@@ -2372,12 +2372,28 @@ impl Session {
 
     #[allow(dead_code)]
     pub async fn execute(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
+        self.execute_with_origin(None, statement).await
+    }
+
+    /// Wire entry (design §3.4/§3.10): runs `statement` and keeps the SQL text
+    /// the client sent, so a follower forwards the unit as text instead of
+    /// presenting its leader with a parsed statement the ingress cannot ship.
+    /// `origin` is `None` for a unit whose payload lives in the statement
+    /// itself (COPY FROM STDIN carries its rows there, not in the text).
+    pub async fn execute_with_origin(
+        &mut self,
+        origin: Option<&str>,
+        statement: Statement,
+    ) -> OpenDbResult<QueryResult> {
         if self.uses_replay() {
             let deadlines = self.database.shared.unit_deadlines(Instant::now());
             let clock = self
                 .txn_clock_micros
                 .unwrap_or_else(opendb_sql::executor::now_micros);
-            let input = UnitStatement::Parsed(Box::new(statement.clone()));
+            let input = match origin {
+                Some(sql) => UnitStatement::Sql(sql.to_owned()),
+                None => UnitStatement::Parsed(Box::new(statement.clone())),
+            };
             return self
                 .execute_replay(input, statement, clock, deadlines)
                 .await;
@@ -2385,8 +2401,8 @@ impl Session {
         self.execute_at(statement, self.txn_clock_micros).await
     }
 
-    // Programmatic entry (tests and embedding callers); the pgwire drivers
-    // execute parsed statements directly.
+    // Programmatic entry (tests and embedding callers); the wire layer goes
+    // through `execute_with_origin` with the client's own text.
     #[allow(dead_code)]
     pub async fn execute_sql(&mut self, sql: &str) -> OpenDbResult<QueryResult> {
         let deadlines = self.database.shared.unit_deadlines(Instant::now());
