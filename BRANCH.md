@@ -252,9 +252,9 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     fixtures and a disposable verifier for a literal password with boundary spaces and punctuation
     at the default count. Record matrix success only after all nine cells pass.
   - [x] Lot gate — `make image-integration`, covering all nine libpq cells and restart recovery.
-- [ ] **Lot 17 — Final validation**
-  - [ ] Confirm credential/mount handoff for deployments and smoke/benchmark launchers.
-  - [ ] Lot gate — `make check`, `make image-receipt`, `make verify-image-receipt` and
+- [x] **Lot 17 — Final validation**
+  - [x] Confirm credential/mount handoff for deployments and smoke/benchmark launchers.
+  - [x] Lot gate — `make check`, `make image-receipt`, `make verify-image-receipt` and
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Use this branch plan as the PR body. Require green CI and owner sign-off, then remove
     `BRANCH.md` in the last commit before merge.
