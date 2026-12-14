@@ -22,7 +22,9 @@ export BUILDX_CONFIG := $(WORKTREE)/tmp/toolchain/buildx
 # Rust from Wolfi is one package for rustc, cargo, clippy and rustfmt (cmd:cargo-clippy,
 # cmd:cargo-fmt); gcc, binutils and glibc-dev are only there to link (ring, build scripts). Every
 # package carries an exact version: Wolfi is rolling and prunes old builds, so a bump is a manual
-# edit here, never a live resolution (docs/notes/toolchain-image-2026-12-14.md, "Bumping the pins").
+# edit here, never a live resolution. No rustup, no Python interpreter or package — the 11 `.py`
+# files in the image are node-gyp's gyp scripts shipped inside npm. Bump procedure:
+# docs/notes/toolchain-image-2026-12-14.md, "Pinned inputs, the rolling Wolfi repository".
 TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25
 # The toolchain image has no Dockerfile of its own: TOOLCHAIN_RECIPE is its definition, written on
 # one line with `\n` between the Dockerfile lines, and the tag hashes that definition — the
