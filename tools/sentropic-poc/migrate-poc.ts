@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
 
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const nodeBin = join(
@@ -28,6 +30,8 @@ const nodeBin = join(
 const SENTROPIC_MIGRATIONS_DIR = "/home/antoinefa/src/sentropic/api/drizzle";
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// One disposable login for the node this probe starts and the client it uses.
+const pgwireRun = preparePgwireRun({ label: "sentropic-migrate" });
 
 type MigrationOutcome =
   | { kind: "pass"; statements: number }
@@ -113,7 +117,8 @@ async function spawnOpenDbNode(): Promise<{ port: number; cleanup: () => Promise
       "--internal-addr",
       `127.0.0.1:${internalPort}`,
       "--advertise-addr",
-      `127.0.0.1:${internalPort}`
+      `127.0.0.1:${internalPort}`,
+      ...pgwireRun.nodeArgs()
     ],
     {
       cwd: repoRoot,
@@ -229,7 +234,8 @@ async function runMigrations(port: number): Promise<void> {
   const client = new Client({
     host: "127.0.0.1",
     port,
-    user: "opendb",
+    user: pgwireRun.user,
+    password: pgwireRun.password,
     database: "opendb"
   });
   client.on("error", () => {});

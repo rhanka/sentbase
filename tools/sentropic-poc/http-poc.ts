@@ -20,6 +20,8 @@ import { Client, Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+
+import { preparePgwireRun } from "../pgwire-run.js";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 
@@ -33,6 +35,8 @@ const nodeBin = join(
 );
 const SENTROPIC_MIGRATIONS_DIR = "/home/antoinefa/src/sentropic/api/drizzle";
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// One disposable login for the node this probe starts and the pools it uses.
+const pgwireRun = preparePgwireRun({ label: "sentropic-http" });
 
 type PocUser = { workspaceId: string; role: "admin" };
 type PocHonoEnv = { Variables: { user: PocUser } };
@@ -168,7 +172,8 @@ async function spawnOpenDbNode(): Promise<{ port: number; cleanup: () => Promise
       "--internal-addr",
       `127.0.0.1:${internalPort}`,
       "--advertise-addr",
-      `127.0.0.1:${internalPort}`
+      `127.0.0.1:${internalPort}`,
+      ...pgwireRun.nodeArgs()
     ],
     {
       cwd: repoRoot,
@@ -266,7 +271,13 @@ async function replayMigrations(port: number): Promise<number> {
   const files = readdirSync(SENTROPIC_MIGRATIONS_DIR)
     .filter((n) => n.endsWith(".sql"))
     .sort();
-  const client = new Client({ host: "127.0.0.1", port, user: "opendb", database: "opendb" });
+  const client = new Client({
+    host: "127.0.0.1",
+    port,
+    user: pgwireRun.user,
+    password: pgwireRun.password,
+    database: "opendb"
+  });
   client.on("error", () => {});
   await client.connect();
   let ok = 0;
@@ -293,7 +304,8 @@ async function seedFixtures(port: number): Promise<void> {
   const pool = new Pool({
     host: "127.0.0.1",
     port,
-    user: "opendb",
+    user: pgwireRun.user,
+    password: pgwireRun.password,
     database: "opendb"
   });
   pool.on("error", () => {});
@@ -609,7 +621,8 @@ async function main(): Promise<void> {
     const pool = new Pool({
       host: "127.0.0.1",
       port: node.port,
-      user: "opendb",
+      user: pgwireRun.user,
+      password: pgwireRun.password,
       database: "opendb"
     });
     pool.on("error", () => {});

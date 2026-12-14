@@ -26,6 +26,8 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Client } from "pg";
 
+import { preparePgwireRun } from "../pgwire-run.js";
+
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function pickNodeBin(): string {
@@ -53,6 +55,9 @@ const SEED_ROWS = readPositiveInt("BENCH_SEED_ROWS", 200);
 const OPENDB_ONLY = process.env.BENCH_OPENDB_ONLY === "1";
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// One disposable login for the node this bench starts; the PG container keeps
+// its own bootstrap credential below.
+const pgwireRun = preparePgwireRun({ label: "sentropic-bench-concurrent" });
 
 function readPositiveInt(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -114,7 +119,8 @@ async function spawnOpenDbNode(): Promise<{ port: number; cleanup: () => Promise
     ["--node-id", "1", "--data-dir", dataDir,
      "--pgwire-addr", `127.0.0.1:${pgwirePort}`, "--health-addr", `127.0.0.1:${healthPort}`,
      "--admin-addr", `127.0.0.1:${adminPort}`, "--internal-addr", `127.0.0.1:${internalPort}`,
-     "--advertise-addr", `127.0.0.1:${internalPort}`],
+     "--advertise-addr", `127.0.0.1:${internalPort}`,
+     ...pgwireRun.nodeArgs()],
     { cwd: repoRoot, env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? "warn" },
       stdio: ["ignore", "pipe", "pipe"] }
   );
@@ -196,7 +202,13 @@ async function spawnPostgres(): Promise<{ port: number; cleanup: () => Promise<v
 
 function makeOpendbFactory(port: number): () => Promise<Client> {
   return async () => {
-    const client = new Client({ host: "127.0.0.1", port, user: "opendb", database: "postgres" });
+    const client = new Client({
+      host: "127.0.0.1",
+      password: pgwireRun.password,
+      port,
+      user: pgwireRun.user,
+      database: "postgres"
+    });
     await client.connect();
     return client;
   };
