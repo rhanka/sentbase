@@ -77,6 +77,28 @@ env:
 allow`); a cluster that must refuse it sets `OPENDB_PGWIRE_TLS_MODE=require` and
 mounts a TLS pair the same way.
 
+## Rotating credentials
+
+Rotate both Secrets together, then restart the pods:
+
+1. Derive a new verifier document from the new password with the generator
+   step above and publish it as `opendb-pgwire-verifiers`.
+2. Publish the matching login and password as `opendb-pgwire-client`.
+3. Restart the pods so they stage and load the new pair:
+
+   ```sh
+   kubectl rollout restart statefulset/opendb --namespace opendb-system
+   ```
+
+The restart is part of the rotation, not an optional extra. The init
+container stages the verifier once per pod start and the node reads the
+staged file once, before it binds, so a pod that is not restarted keeps
+authenticating with the previous password while clients present the new
+one. Changing only one of the two Secrets leaves the pair mismatched in
+the same way. `make smoke-k3s` performs this restart itself after applying
+the fresh Secrets it mints, so a second smoke run authenticates against
+the credentials that run just created.
+
 ## Cluster field
 
 `OpenDbCluster.spec.pgwireVerifierSecret` names the verifier Secret the base
