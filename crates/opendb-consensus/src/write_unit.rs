@@ -16,6 +16,11 @@ pub struct WriteUnit {
     pub statements: Vec<String>,
     pub mode: UnitMode,
     pub expect: Option<Vec<ForwardResult>>,
+    /// True for an extended-protocol implicit pipeline (Parse/Bind/Execute
+    /// through Sync). Unlike an explicit `BEGIN` block, an implicit pipeline
+    /// may carry DDL or COPY through the leader's checkpoint replay.
+    #[serde(default)]
+    pub implicit: bool,
 }
 
 /// One statement result inside a forwarded unit, mirroring the SQL
