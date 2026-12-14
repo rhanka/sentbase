@@ -230,16 +230,16 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
     Test startup refusal with a missing or invalid file in `tests/parity/sql-smoke.test.ts`.
   - [x] Lot gate — `make test-node lint vitest image-integration` and the authenticated
     `make db-up`, `make db-query SQL="SELECT 1"`, `make db-down` sequence.
-- [ ] **Lot 15a — Authenticated Node matrix**
-  - [ ] In `tests/parity/pgwire-auth.test.ts`, test plaintext and TLS, 28P01, 28000, TLS without a
+- [x] **Lot 15a — Authenticated Node matrix**
+  - [x] In `tests/parity/pgwire-auth.test.ts`, test plaintext and TLS, 28P01, 28000, TLS without a
     server certificate, CA and hostname checks, and a parameterized query. Keep server starts
     and owner-only key files isolated through `tests/parity/pgwire-fixtures.ts`.
-  - [ ] Authenticate and query with pinned `pg` defaults at 100,000 iterations. Assert that 100,001
+  - [x] Authenticate and query with pinned `pg` defaults at 100,000 iterations. Assert that 100,001
     fails generation and that a file with both counts set to 100,001 stops the node before bind.
     At the default count, authenticate with a printable-ASCII password including leading/trailing
     spaces and punctuation. Assert generation and both first-party clients reject the Unicode
     normalization cases before deriving or connecting.
-  - [ ] Lot gate — `make check-ts vitest`.
+  - [x] Lot gate — `make check-ts vitest`.
 - [ ] **Lot 15b — TLS COPY regressions**
   - [ ] In `pgwire/startup/tests.rs` and `pgwire.rs`, cover simple and extended COPY on the common
     TLS stream, including CopyInResponse, an extended transaction and Sync recovery.
