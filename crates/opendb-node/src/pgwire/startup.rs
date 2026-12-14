@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -31,6 +31,15 @@ const MAX_USER_LEN: usize = 63;
 /// Longest identity echoed in a client message, in characters: a startup packet
 /// may name a database of its own length, and the reply must not repeat it.
 const MAX_DISPLAY_IDENTITY_CHARS: usize = 63;
+/// GSSAPI encryption request. This server has no GSSAPI, so a plaintext probe is
+/// answered `N`.
+const GSSENC_REQUEST_CODE: i32 = 80877104;
+/// CancelRequest. This server issues no BackendKeyData, so nothing can be
+/// cancelled and a well-formed one only ends the connection.
+const CANCEL_REQUEST_CODE: i32 = 80877102;
+/// The only length a CancelRequest may carry, its own length word and the two
+/// words behind its code included.
+const CANCEL_REQUEST_LEN: u32 = 16;
 
 /// Limits of the pre-auth phase: how long one connection has, from accept
 /// through the AuthenticationOk flush, and how many may be in it at once.
@@ -145,6 +154,8 @@ pub(crate) enum RejectReason {
     Policy,
     /// The pre-auth deadline expired before the phase ended.
     Timeout,
+    /// A well-formed CancelRequest ended the connection, silently.
+    Cancel,
 }
 
 impl RejectReason {
@@ -167,6 +178,7 @@ impl RejectReason {
             Self::Framing => "framing",
             Self::Policy => "policy",
             Self::Timeout => "timeout",
+            Self::Cancel => "cancel",
         }
     }
 }
@@ -316,12 +328,22 @@ fn validate_startup(payload: &[u8]) -> Result<StartupIdentity, StartupError> {
     }
 }
 
-/// Writes one FATAL on the applicable PostgreSQL transport. Best effort: a peer
-/// that already vanished still leaves one.
+/// Writes one FATAL on the applicable PostgreSQL transport and then closes the
+/// connection cleanly. Best effort: a peer that already vanished still leaves
+/// one.
+///
+/// The write half is shut down after the flush. On a plain socket that is the
+/// final FIN; on the TLS face it sends the `close_notify` first, because rustls
+/// reports a socket that vanished without one as a truncated record, so the peer
+/// would read this reply as a broken stream instead of the close libpq expects.
+/// The silent closes, a cancel or an expired deadline, keep the bare drop: they
+/// carry no reply for a truncation to spoil.
 async fn fatal(stream: &mut dyn ConnectionStream, sqlstate: &str, message: &str) {
     let mut buffer = Vec::new();
     if push_error_response_full(&mut buffer, "FATAL", sqlstate, message, None, None, None).is_ok() {
         let _ = write_and_flush(stream, &buffer).await;
+        // Bounded by the phase deadline `negotiate` applies to this whole call.
+        let _ = stream.shutdown().await;
     }
 }
 
@@ -401,8 +423,15 @@ impl Frame {
     fn request(&self) -> Option<Probe> {
         match read_i32(&self.payload).ok()? {
             SSL_REQUEST_CODE => Some(Probe::Ssl),
+            GSSENC_REQUEST_CODE => Some(Probe::Gss),
             _ => None,
         }
+    }
+
+    /// Whether this frame is a CancelRequest. Its length is checked where the
+    /// request is answered, so a short one stays a framing error.
+    fn cancels(&self) -> bool {
+        read_i32(&self.payload).is_ok_and(|code| code == CANCEL_REQUEST_CODE)
     }
 }
 
@@ -411,6 +440,8 @@ impl Frame {
 enum Probe {
     /// SSLRequest: `S` and TLS, or `N` and a plaintext startup packet.
     Ssl,
+    /// GSSENCRequest: always `N`, this server has no GSSAPI.
+    Gss,
 }
 
 impl Probe {
@@ -419,7 +450,7 @@ impl Probe {
     /// framing error rather than a request.
     fn len(self) -> u32 {
         match self {
-            Self::Ssl => 8,
+            Self::Ssl | Self::Gss => 8,
         }
     }
 }
@@ -454,16 +485,25 @@ struct Probed {
     encrypted: bool,
 }
 
-/// Answers the SSL probe a peer may send before its startup packet, and reads
-/// that packet on the face the probe left.
+/// Answers the probes a peer may send before its startup packet, and reads that
+/// packet on the face the probes left.
 ///
 /// The probe phase reads the raw socket on purpose: `S` hands that socket to
 /// rustls, and a stream already adapted to the connection trait could not give
-/// the ownership back. `N` keeps the same socket for a plaintext startup packet.
+/// the ownership back. Either probe may come first and each is allowed once; `N`
+/// keeps the same socket for a plaintext startup packet. A CancelRequest is
+/// answered here too, on either face.
 async fn probe(socket: TcpStream, tls: &TlsOffering) -> Result<Probed, RejectReason> {
     let mut socket = socket;
+    // One of each: a second probe of the same kind asks for a negotiation this
+    // socket already answered.
+    let mut ssl_seen = false;
+    let mut gss_seen = false;
     loop {
         let frame = read_startup_frame(&mut socket).await?;
+        if frame.cancels() {
+            return Err(cancel(&mut socket, &frame).await);
+        }
         let Some(request) = frame.request() else {
             return Ok(Probed {
                 stream: Box::new(socket),
@@ -474,6 +514,13 @@ async fn probe(socket: TcpStream, tls: &TlsOffering) -> Result<Probed, RejectRea
         if frame.len != request.len() {
             return Err(reject(&mut socket, StartupError::Length).await);
         }
+        let seen = match request {
+            Probe::Ssl => std::mem::replace(&mut ssl_seen, true),
+            Probe::Gss => std::mem::replace(&mut gss_seen, true),
+        };
+        if seen {
+            return Err(reject(&mut socket, StartupError::Layout).await);
+        }
         match request {
             // `S` is flushed before the socket changes hands: rustls owns every
             // byte from here and never reads ahead of the handshake.
@@ -483,6 +530,16 @@ async fn probe(socket: TcpStream, tls: &TlsOffering) -> Result<Probed, RejectRea
                     .map_err(|_error| RejectReason::Io)?;
                 let mut stream = tls.upgrade(socket).await?;
                 let frame = read_startup_frame(stream.as_mut()).await?;
+                // Probes belong to the plaintext face: inside TLS the only frame
+                // before authentication is the startup packet, and a request code
+                // there asks for a second negotiation this stream cannot start.
+                // A cancel still closes the socket it was given.
+                if frame.cancels() {
+                    return Err(cancel(stream.as_mut(), &frame).await);
+                }
+                if frame.request().is_some() {
+                    return Err(reject(stream.as_mut(), StartupError::Layout).await);
+                }
                 return Ok(Probed {
                     stream,
                     frame,
@@ -490,12 +547,23 @@ async fn probe(socket: TcpStream, tls: &TlsOffering) -> Result<Probed, RejectRea
                 });
             }
             // Without a pair, TLS is unavailable and the peer is told so; it may
-            // then send a plaintext startup packet on the same socket.
-            Probe::Ssl => write_and_flush(&mut socket, b"N")
+            // then send a plaintext startup packet on the same socket. GSSAPI is
+            // not implemented here at all, so that probe is always `N`.
+            Probe::Ssl | Probe::Gss => write_and_flush(&mut socket, b"N")
                 .await
                 .map_err(|_error| RejectReason::Io)?,
         }
     }
+}
+
+/// Answers one CancelRequest: a well-formed frame ends the connection with no
+/// reply, and one of any other length takes the startup framing path. Nothing is
+/// cancelled, because this server never sent a key a peer could cancel with.
+async fn cancel(stream: &mut dyn ConnectionStream, frame: &Frame) -> RejectReason {
+    if frame.len != CANCEL_REQUEST_LEN {
+        return reject(stream, StartupError::Length).await;
+    }
+    RejectReason::Cancel
 }
 
 /// The phase itself, bounded by the deadline `negotiate` applies.
