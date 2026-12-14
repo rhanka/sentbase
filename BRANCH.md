@@ -224,11 +224,11 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] Forward the prepared owner-readable verifier mount and client credentials through `db-up`
     and `db-query`. Use a disposable verifier for this gate and the post-cutover DB check.
   - [x] Lot gate — `make db-up`, `make db-query SQL="SELECT 1"` and `make db-down`.
-- [ ] **Lot 14 — Shipping SCRAM cutover**
-  - [ ] In `main.rs`, `pgwire.rs` and `pgwire/startup.rs`, require verifier loading before binding
+- [x] **Lot 14 — Shipping SCRAM cutover**
+  - [x] In `main.rs`, `pgwire.rs` and `pgwire/startup.rs`, require verifier loading before binding
     in both startup modes and enable SCRAM by default. Leave Rust Trust loopback and test-only.
     Test startup refusal with a missing or invalid file in `tests/parity/sql-smoke.test.ts`.
-  - [ ] Lot gate — `make test-node lint vitest image-integration` and the authenticated
+  - [x] Lot gate — `make test-node lint vitest image-integration` and the authenticated
     `make db-up`, `make db-query SQL="SELECT 1"`, `make db-down` sequence.
 - [ ] **Lot 15a — Authenticated Node matrix**
   - [ ] In `tests/parity/pgwire-auth.test.ts`, test plaintext and TLS, 28P01, 28000, TLS without a

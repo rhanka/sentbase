@@ -24,9 +24,11 @@ use tokio_rustls::rustls;
 
 use super::scram::{ScramError, auth_message, parse_final, parse_initial};
 use super::verifiers::Verifiers;
+#[cfg(test)]
+use super::write_authentication_ok;
 use super::{
     ConnectionStream, FramingError, PROTOCOL_VERSION_3, SSL_REQUEST_CODE, push_error_response_full,
-    push_message, read_i32, read_len, write_and_flush, write_authentication_ok,
+    push_message, read_i32, read_len, write_and_flush,
 };
 
 /// Largest startup packet accepted, its length word included.
@@ -193,18 +195,14 @@ impl RejectReason {
 
 /// How the phase answers a peer whose startup packet parsed.
 ///
-/// A shipping binary only ever holds `Transitional`: the path it already had,
-/// which admits the peer until Lot 14 requires a verifier file. `Trust` exists
-/// in test builds alone, for a pair that is loopback at both ends, so the Rust
-/// wire tests reach a session and no shipping binary contains the arm. `Scram`
-/// carries the verifier file the exchange runs against; tests select it
-/// explicitly until the Lot 14 cutover makes it the shipping mode.
+/// A shipping binary only ever holds `Scram`: the verifier file loaded before
+/// binding, which admits the peer only behind a proof it verifies. `Trust`
+/// exists in test builds alone, for a pair that is loopback at both ends, so
+/// the Rust wire tests reach a session; no shipping binary contains the arm.
 #[derive(Clone)]
 pub(crate) enum AuthMode {
     #[cfg(test)]
     Trust,
-    Transitional,
-    #[allow(dead_code)]
     Scram(Arc<Verifiers>),
 }
 
@@ -213,7 +211,6 @@ impl std::fmt::Debug for AuthMode {
         match self {
             #[cfg(test)]
             Self::Trust => formatter.write_str("Trust"),
-            Self::Transitional => formatter.write_str("Transitional"),
             Self::Scram(_) => formatter.write_str("Scram(..)"),
         }
     }
@@ -224,8 +221,8 @@ impl PartialEq for AuthMode {
         match (self, other) {
             #[cfg(test)]
             (Self::Trust, Self::Trust) => true,
-            (Self::Transitional, Self::Transitional) => true,
             (Self::Scram(left), Self::Scram(right)) => Arc::ptr_eq(left, right),
+            #[cfg(test)]
             _ => false,
         }
     }
@@ -234,21 +231,23 @@ impl PartialEq for AuthMode {
 impl Eq for AuthMode {}
 
 impl AuthMode {
-    /// Picks the mode once per accepted connection.
-    pub(crate) fn select(bind: SocketAddr, peer: SocketAddr) -> Self {
+    /// Picks the mode once per accepted connection: the listener's verifier
+    /// file, or, in a test build alone, `Trust` for a pair that is loopback at
+    /// both ends.
+    pub(crate) fn select(bind: SocketAddr, peer: SocketAddr, verifiers: Arc<Verifiers>) -> Self {
         #[cfg(test)]
         if bind.ip().is_loopback() && peer.ip().is_loopback() {
             return Self::Trust;
         }
         #[cfg(not(test))]
         let _ = (bind, peer);
-        Self::Transitional
+        Self::Scram(verifiers)
     }
 
-    /// The phase's last write. `Trust` and the transitional path send
-    /// `AuthenticationOk` at once; the SCRAM arm drives the exchange and sends
-    /// it only behind a proof the verifier file admits. Matching here keeps the
-    /// shipping build's single reachable arm next to the send.
+    /// The phase's last write. `Trust` sends `AuthenticationOk` at once; the
+    /// SCRAM arm drives the exchange and sends it only behind a proof the
+    /// verifier file admits. Matching here keeps the shipping build's single
+    /// reachable arm next to the send.
     async fn authenticate(
         self,
         stream: &mut dyn ConnectionStream,
@@ -257,9 +256,6 @@ impl AuthMode {
         match self {
             #[cfg(test)]
             Self::Trust => write_authentication_ok(stream)
-                .await
-                .map_err(|_error| RejectReason::Io),
-            Self::Transitional => write_authentication_ok(stream)
                 .await
                 .map_err(|_error| RejectReason::Io),
             Self::Scram(verifiers) => scram_exchange(stream, user, &verifiers).await,
