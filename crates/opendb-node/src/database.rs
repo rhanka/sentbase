@@ -2108,6 +2108,27 @@ impl Session {
         self.txn_clock_micros
     }
 
+    /// Opens an implicit pipeline transaction at the clock already used to
+    /// parse its first statement, so folded `now()` literals and engine
+    /// defaults in that pipeline share one timestamp (design §3.6).
+    pub(crate) async fn begin_implicit_transaction_at(
+        &mut self,
+        clock_micros: i64,
+    ) -> OpenDbResult<QueryResult> {
+        if self.uses_replay() {
+            let deadlines = self.database.shared.unit_deadlines(Instant::now());
+            return self
+                .execute_replay(
+                    UnitStatement::Parsed(Box::new(Statement::Begin)),
+                    Statement::Begin,
+                    clock_micros,
+                    deadlines,
+                )
+                .await;
+        }
+        self.execute_at(Statement::Begin, Some(clock_micros)).await
+    }
+
     /// Whether this session writes through the replay lane: a Raft-backed node
     /// or a forwarding follower. The wire layer keeps such a session out of an
     /// implicit transaction, whose prefix replay refuses DDL and COPY.

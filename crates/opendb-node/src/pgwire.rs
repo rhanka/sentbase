@@ -835,12 +835,13 @@ fn statement_clock(database: &Session) -> i64 {
 /// an autocommit unit: an implicit BEGIN there opens the transaction-prefix
 /// replay, which refuses DDL and COPY (0A000). PostgreSQL's implicit
 /// transaction covers one statement anyway.
-async fn ensure_transaction(
+async fn ensure_transaction_at(
     database: &mut Session,
     session: &mut ExtendedSession,
+    clock_micros: i64,
 ) -> Result<(), OpenDbError> {
     if session.txn == TxnState::Idle && !database.is_replay_session() {
-        database.execute(Statement::Begin).await?;
+        database.begin_implicit_transaction_at(clock_micros).await?;
         session.txn = TxnState::Implicit;
     }
     Ok(())
@@ -1167,7 +1168,8 @@ async fn materialize(
     else {
         return Ok(());
     };
-    let mut statement = parse_at(&sql, statement_clock(database))?;
+    let clock = statement_clock(database);
+    let mut statement = parse_at(&sql, clock)?;
     // A read never materializes more rows than the session quota could hold:
     // the engine stops at the cap, and a result that reaches it overflows the
     // quota below (54000) exactly as the full result would have.
@@ -1178,7 +1180,7 @@ async fn materialize(
     // transaction opens, so Parse/Bind/Execute of COMMIT on an idle session
     // reports 25P01 instead of committing an empty implicit block.
     if !(session.txn == TxnState::Idle && matches!(statement, Statement::Commit)) {
-        ensure_transaction(database, session).await?;
+        ensure_transaction_at(database, session, clock).await?;
     }
     // Capture the execution snapshot first: validation must see the catalog
     // the statement will run against, also in an explicit transaction.
@@ -2133,7 +2135,8 @@ async fn execute_copy_portal(
     // The pipeline's transaction opens first: the copy is one of its
     // statements. An aborted block is refused inside `collect_copy_data`, the
     // entry point both protocols share.
-    if let Err(error) = ensure_transaction(database, session).await {
+    let clock = statement_clock(database);
+    if let Err(error) = ensure_transaction_at(database, session, clock).await {
         push_open_db_error_response(&mut buffer, &error)?;
         write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
@@ -4761,6 +4764,85 @@ mod tests {
             stamps[0], stamps[1],
             "one transaction captures one now(): {stamps:?}"
         );
+    }
+
+    /// PR #90 review P2-1: the first statement of a standalone implicit
+    /// pipeline must be parsed at the pipeline's transaction clock, so a
+    /// parse-folded `now()` in statement 1, a `DEFAULT now()` in the same
+    /// pipeline, and a second parse-folded `now()` all observe one identical
+    /// timestamp (design §3.6).
+    #[tokio::test]
+    async fn implicit_pipeline_first_statement_shares_transaction_clock() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        query(
+            &mut stream,
+            "CREATE TABLE implicit_clocked (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT now())",
+        )
+        .await
+        .expect("create");
+        query(
+            &mut stream,
+            "INSERT INTO implicit_clocked (id) VALUES (1), (2)",
+        )
+        .await
+        .expect("seed");
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "upd_clock",
+                    "UPDATE implicit_clocked SET ts = now() WHERE id = $1",
+                    &[OID_INT4],
+                ),
+                parse_msg(
+                    "ins_default",
+                    "INSERT INTO implicit_clocked (id) VALUES ($1)",
+                    &[OID_INT4],
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "11Z", "{frames:?}");
+
+        for round in 0_i32..10 {
+            let new_id = 100 + round;
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    bind_msg("p1", "upd_clock", &[1], &[some(&1_i32.to_be_bytes())], &[]),
+                    execute_msg("p1", 0),
+                    bind_msg("p2", "upd_clock", &[1], &[some(&2_i32.to_be_bytes())], &[]),
+                    execute_msg("p2", 0),
+                    bind_msg(
+                        "p3",
+                        "ins_default",
+                        &[1],
+                        &[some(&new_id.to_be_bytes())],
+                        &[],
+                    ),
+                    execute_msg("p3", 0),
+                ],
+            )
+            .await;
+            assert_eq!(tags(&frames), "2C2C2CZ", "{frames:?}");
+            let rows = text_rows(
+                &mut stream,
+                &format!(
+                    "SELECT ts FROM implicit_clocked WHERE id IN (1, 2, {new_id}) ORDER BY id"
+                ),
+            )
+            .await;
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(
+                rows[0][0], rows[1][0],
+                "round {round}: first and second UPDATE now() in one implicit pipeline must match: {rows:?}"
+            );
+            assert_eq!(
+                rows[0][0], rows[2][0],
+                "round {round}: first UPDATE now() must match DEFAULT now() in the same pipeline: {rows:?}"
+            );
+        }
     }
 
     /// B.4 (ODB-TXN-03) top risk: the pgwire connection refactor must not leak
