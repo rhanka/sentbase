@@ -211,9 +211,29 @@ impl Challenge {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Dummy derivations performed on this thread, counted so a test can
+    /// assert both challenge paths pay the same derivation work without
+    /// measuring time. Test builds only; shipping code carries no counter.
+    static DUMMY_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn dummy_derivation_count() -> usize {
+    DUMMY_DERIVATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_dummy_derivation_count() {
+    DUMMY_DERIVATIONS.with(|count| count.set(0));
+}
+
 /// Derives one dummy value: the file-wide dummy key over a domain label and
 /// the login name, so each value is stable per user and distinct per use.
 fn dummy_value(dummy_key: &[u8; KEY_LEN], label: &[u8], user: &str) -> [u8; KEY_LEN] {
+    #[cfg(test)]
+    DUMMY_DERIVATIONS.with(|count| count.set(count.get() + 1));
     let mut message = label.to_vec();
     message.extend_from_slice(user.as_bytes());
     hmac_sha256(dummy_key, &message)
@@ -237,7 +257,12 @@ pub(crate) fn dummy_challenge(dummy_key: &[u8; KEY_LEN], user: &str, iterations:
 
 /// The challenge one exact login name is given: its record when the file
 /// lists it, the dummy derivation when it does not, both at the file's count.
+/// The dummy derivation runs on both paths — the known login's three HMACs
+/// are computed and discarded — so issuing a challenge costs the same work
+/// whether the file lists the name or not, and the response time of the
+/// server-first message does not name which logins exist.
 pub(crate) fn challenge(verifiers: &Verifiers, user: &str) -> Challenge {
+    let dummy = dummy_challenge(verifiers.dummy_key(), user, verifiers.iterations());
     match verifiers.verifier(user) {
         Some(verifier) => Challenge {
             salt: *verifier.salt(),
@@ -246,7 +271,7 @@ pub(crate) fn challenge(verifiers: &Verifiers, user: &str) -> Challenge {
             iterations: verifiers.iterations(),
             present: true,
         },
-        None => dummy_challenge(verifiers.dummy_key(), user, verifiers.iterations()),
+        None => dummy,
     }
 }
 
@@ -353,6 +378,28 @@ mod tests {
         );
         assert_eq!(unknown.iterations(), known.iterations());
         assert_eq!(unknown.iterations(), verifiers.iterations());
+    }
+
+    #[test]
+    fn known_and_unknown_challenges_both_pay_the_dummy_derivation() {
+        // Structural stand-in for a timing measurement: both paths derive the
+        // salt and the two dummy keys (three HMACs) before anything is sent,
+        // so neither path is cheaper to a peer averaging response times.
+        let verifiers = verifiers();
+
+        reset_dummy_derivation_count();
+        let known = challenge(&verifiers, "alice");
+        assert!(known.is_present());
+        assert_eq!(dummy_derivation_count(), 3, "the known path derives the dummy");
+
+        reset_dummy_derivation_count();
+        let unknown = challenge(&verifiers, "mallory");
+        assert!(!unknown.is_present());
+        assert_eq!(
+            dummy_derivation_count(),
+            3,
+            "the unknown path derives the same dummy"
+        );
     }
 
     #[test]
