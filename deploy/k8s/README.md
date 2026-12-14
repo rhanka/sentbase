@@ -35,7 +35,9 @@ loader refuses any group or other mode bit, and it reads the mode from the open
 descriptor. Kubernetes mounts Secret volumes `root`-owned, and with `fsGroup`
 set it widens them to group-read, so the pod runs a `pgwire-verifier` init
 container that copies the mounted document into a memory-backed volume with
-`install -m 0400 -o 10001 -g 10001`. The node then reads
+`install -m 0400`. The stager runs as the pod's own UID 10001 with no privilege
+escalation, no capabilities and a read-only root filesystem, so the copy it
+creates belongs to UID 10001 with no chown. The node then reads
 `/run/opendb/pgwire/verifiers.json` through
 `OPENDB_PGWIRE_VERIFIER_FILE`. A cluster whose Secret is missing keeps its pods
 in `Init:0/1`: the stager fails before the node is ever started, rather than the

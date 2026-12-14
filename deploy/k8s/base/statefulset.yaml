@@ -30,11 +30,15 @@ spec:
         runAsGroup: 10001
         runAsNonRoot: true
         runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         # kubelet mounts a Secret root-owned and, with fsGroup set, widens it to
         # group-read; both are refused by the node. Copy the mounted document
-        # into a memory-backed volume as a 0400 file of the runtime UID instead,
-        # which is the mount the node accepts.
+        # into a memory-backed volume as a 0400 file instead, which is the
+        # mount the node accepts. The stager runs as the pod's own non-root
+        # UID, so the copy it creates belongs to that UID with no chown: the
+        # group-read widening is what lets it read the source at all.
         - name: pgwire-verifier
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
@@ -42,14 +46,17 @@ spec:
             - /bin/sh
             - -ec
             - >-
-              install -m 0400 -o 10001 -g 10001
+              install -m 0400
               /run/opendb/pgwire-secret/verifiers.json
               /run/opendb/pgwire/verifiers.json
           securityContext:
             allowPrivilegeEscalation: false
-            runAsGroup: 0
-            runAsNonRoot: false
-            runAsUser: 0
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
           volumeMounts:
             - name: pgwire-verifier-secret
               mountPath: /run/opendb/pgwire-secret
@@ -66,6 +73,10 @@ spec:
             - "--advertise-addr=$(OPENDB_ADVERTISE_ADDR)"
             - "--initial-peers=$(OPENDB_INITIAL_PEERS)"
             - "--bootstrap-node-id=$(OPENDB_BOOTSTRAP_NODE_ID)"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: OPENDB_POD_NAME
               valueFrom:

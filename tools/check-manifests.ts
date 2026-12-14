@@ -478,6 +478,20 @@ function assertPgwireVerifier(
   for (const field of ["runAsUser", "runAsGroup", "fsGroup"] as const) {
     expectEqual(podSecurity[field], runtimeUid, `${podContext}.securityContext.${field}`);
   }
+  const seccomp = requireRecordField(podSecurity, "seccompProfile", `${podContext}.securityContext`);
+  expectEqual(seccomp.type, "RuntimeDefault", `${podContext}.securityContext.seccompProfile.type`);
+
+  // The restricted Pod Security Standard pins every container, not only the
+  // stager: no privilege escalation and no retained capability anywhere.
+  const nodeContext = "StatefulSet/opendb container opendb-node";
+  const nodeSecurity = requireRecordField(nodeContainer, "securityContext", nodeContext);
+  expectEqual(nodeSecurity.allowPrivilegeEscalation, false, `${nodeContext}.securityContext.allowPrivilegeEscalation`);
+  const nodeCapabilities = requireRecordField(nodeSecurity, "capabilities", `${nodeContext}.securityContext`);
+  expectIncludes(
+    requireStringArrayField(nodeCapabilities, "drop", `${nodeContext}.securityContext.capabilities`),
+    "ALL",
+    `${nodeContext}.securityContext.capabilities.drop`
+  );
 
   const initContainers = requireArrayField(templateSpec, "initContainers", podContext);
   const initContext = `${podContext}.initContainers`;
@@ -489,8 +503,6 @@ function assertPgwireVerifier(
   const staging = command[command.length - 1] ?? "";
   for (const fragment of [
     "install -m 0400",
-    `-o ${runtimeUid}`,
-    `-g ${runtimeUid}`,
     `${verifierSecretMount}/${verifierFileName}`,
     verifierMountPath
   ]) {
@@ -498,9 +510,23 @@ function assertPgwireVerifier(
       fail(`${stagerContext}.command must include ${formatValue(fragment)}`);
     }
   }
+  // The stager runs as the runtime UID itself, so it creates the copy as its
+  // own owner: an `-o`/`-g` chown would need the root it no longer has.
+  if (staging.includes("-o ") || staging.includes("-g ")) {
+    fail(`${stagerContext}.command must not chown the staged verifier file`);
+  }
   const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
-  expectEqual(stagerSecurity.runAsUser, 0, `${stagerContext}.securityContext.runAsUser`);
+  expectEqual(stagerSecurity.runAsUser, runtimeUid, `${stagerContext}.securityContext.runAsUser`);
+  expectEqual(stagerSecurity.runAsGroup, runtimeUid, `${stagerContext}.securityContext.runAsGroup`);
+  expectEqual(stagerSecurity.runAsNonRoot, true, `${stagerContext}.securityContext.runAsNonRoot`);
   expectEqual(stagerSecurity.allowPrivilegeEscalation, false, `${stagerContext}.securityContext.allowPrivilegeEscalation`);
+  expectEqual(stagerSecurity.readOnlyRootFilesystem, true, `${stagerContext}.securityContext.readOnlyRootFilesystem`);
+  const stagerCapabilities = requireRecordField(stagerSecurity, "capabilities", `${stagerContext}.securityContext`);
+  expectIncludes(
+    requireStringArrayField(stagerCapabilities, "drop", `${stagerContext}.securityContext.capabilities`),
+    "ALL",
+    `${stagerContext}.securityContext.capabilities.drop`
+  );
   const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
   const secretMount = requireNamedRecord(stagerMounts, "pgwire-verifier-secret", `${stagerContext}.volumeMounts`);
   expectEqual(secretMount.mountPath, verifierSecretMount, `${stagerContext}.volumeMounts[name=pgwire-verifier-secret].mountPath`);
