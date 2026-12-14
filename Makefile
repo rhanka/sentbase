@@ -122,6 +122,19 @@ pgwire-lock: toolchain ## Check: refresh the opendb-node lock entry offline, the
 	$(DOCKER_RUN) -v "$$($(GIT) rev-parse --path-format=absolute --git-common-dir):$$($(GIT) rev-parse --path-format=absolute --git-common-dir):ro" \
 	  -e LOCK_BASE $(TOOLCHAIN_IMAGE) node tools/check-pgwire-lock.mjs
 
+# BR01-EX2: the operator entry point of the verifier generator. The login records
+# arrive on private stdin and the output path as VERIFIER_OUT, so no credential
+# reaches argv, and the CLI publishes the whole document at a fresh 0600 path.
+# Only the worktree is mounted, so a path under it is rewritten to the mount.
+VERIFIER_OUT ?=
+VERIFIER_ITERATIONS ?= 4096
+VERIFIER_OUT_MOUNT = $(patsubst $(WORKTREE)/%,/workspace/%,$(VERIFIER_OUT))
+.PHONY: pgwire-verifier
+pgwire-verifier: npm-ci ## Check: provision a pgwire verifier file from private stdin (VERIFIER_OUT=<path>, VERIFIER_ITERATIONS=4096)
+	@test -n "$(VERIFIER_OUT)" || { echo 'pgwire-verifier requires VERIFIER_OUT' >&2; exit 3; }
+	$(DOCKER_RUN) -i -e "VERIFIER_OUT=$(VERIFIER_OUT_MOUNT)" -e "VERIFIER_ITERATIONS=$(VERIFIER_ITERATIONS)" \
+	  $(TOOLCHAIN_IMAGE) sh -ec 'exec node --import tsx tools/pgwire-verifier-cli.ts'
+
 .PHONY: fmt
 fmt: toolchain ## Apply rustfmt to the whole workspace
 	$(TOOLCHAIN_RUN) $(CARGO) fmt --all
