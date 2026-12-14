@@ -10,15 +10,25 @@ Owner request: `sentbase-toolchain` weighed 2.48 GB and was built twice, once pe
   (apko + Wolfi, cosign-signed, SBOM + provenance, Node 26.13.1 built in, no Python interpreter or
   package). 87 MB in the local store. The `rust`, `node`, `musl` and `actionlint` stages stay: `musl` and
   `actionlint` are used unchanged, and `rust`/`node` are kept as register and rule 8 inputs.
-- `Makefile` (`toolchain`): the image is now `FROM` the `nodedev` pin plus five exact Wolfi packages
+- `Makefile` (`toolchain`): the image is now `FROM` the `nodedev` pin plus six exact Wolfi packages
   (`TOOLCHAIN_APK`). The two-stage node copy, `rustup component add` and the `rust:bookworm` base are gone;
   the apk cache is removed in the same layer.
+- Round 2 of the review added two packages the suites need and the base does not provide: Wolfi
+  `make=4.4.1-r14` and GNU `grep=3.12-r12`. `tools/workflow.test.mjs` runs `make commit` and `make push`,
+  `tests/tools/makefile-paths.test.ts` runs the `audit-sentropic-*` targets, and those targets pass
+  `--include` to grep, which the base's busybox grep rejects. `make vitest`, `make test-workflow` and
+  `make check` are green on this image.
+- Wolfi's make is GNU make 4.4, which also hands exported variables to `$(shell ...)`. A command-line
+  `MSG` still recursive at the first `$(shell ...)` of the `Makefile` therefore ran `$(shell touch …)` from
+  a commit message at parse time, and `make test-workflow` caught it. `MSG` is now simply expanded from
+  `$(value MSG)` at the top of the file, before any `$(shell ...)`.
 - The tag hashes the **whole recipe**: the `nodedev` digest, every package and version of `TOOLCHAIN_APK`,
   the recipe lines, and the content of `rust-toolchain.toml`. `TOOLCHAIN_RECIPE` is both the hashed text
   and the Dockerfile piped to `docker build`, so one edit cannot update one and not the other. Current tag
-  `sentbase-toolchain:v1-ba8405518b4410fb` (was `v1-3abf70205804206a`, hashed from the base digest alone).
-  With the old tag a `rust-1.100` bump, a `glibc-dev` bump or a `rust-toolchain.toml` edit reused the
-  stale local image while a fresh checkout or CI built another compiler under the same tag.
+  `sentbase-toolchain:v1-1f5b8f6f8bbbcabb` (was `v1-ff9a01d057a2608b` with `make` alone, `v1-ba8405518b4410fb`
+  with the four round-1 packages, and `v1-3abf70205804206a` when the tag hashed the base digest alone). With the old tag a `rust-1.100` bump,
+  a `glibc-dev` bump or a `rust-toolchain.toml` edit reused the stale local image while a fresh checkout or
+  CI built another compiler under the same tag.
 - `TOOLCHAIN_RUN`/`ADMISSION_RUN` and `cargo-audit` lost the `RUSTUP_TOOLCHAIN` shim (no rustup in the
   image). `poc-musl` keeps its shim: it still runs in `rust:alpine`.
 - No `TOOLCHAIN_CONTEXT` variable and no `--context` flag: `docker` follows the ambient context, `kiri`
@@ -33,14 +43,18 @@ Owner request: `sentbase-toolchain` weighed 2.48 GB and was built twice, once pe
 | C compiler | `gcc=16.2.0-r5` | `Makefile`, `TOOLCHAIN_APK` |
 | Linker | `binutils=2.47-r4` | `Makefile`, `TOOLCHAIN_APK` |
 | libc headers | `glibc-dev=2.44-r25` | `Makefile`, `TOOLCHAIN_APK` |
+| GNU make | `make=4.4.1-r14` | `Makefile`, `TOOLCHAIN_APK` |
+| grep with `--include` | `grep=3.12-r12` | `Makefile`, `TOOLCHAIN_APK` |
 
-Every `apk add` package carries an exact version, so no build of this commit resolves a version live:
-without the pins the image would link with whatever gcc and glibc Wolfi served that day. Wolfi is a
-rolling repository and prunes old builds — once `1.100.1-r1` is dropped, `apk add` fails instead of
-silently installing something else. That failure is the bump signal, and the procedure is:
+The six direct packages carry exact versions, so none of them resolves live: without the pins the image
+would link with whatever gcc and glibc Wolfi served that day. This is not a lock on the whole image — the
+Wolfi packages those six pull in transitively are not pinned, so `apk add` resolves them at build time and
+two builds under the same tag can differ in that transitive set. Wolfi is a rolling repository and prunes
+old builds — once `1.100.1-r1` is dropped, `apk add` fails instead of silently installing something else.
+That failure is the bump signal, and the procedure is:
 
 1. Read the versions the Wolfi index serves, from the current toolchain image (it already has the Wolfi
-   repository configured): `docker run --rm --user 0 <tag> sh -c 'apk update && apk list -v "rust-1.*" "gcc-1*" "binutils-2.*" "glibc-dev"'`.
+   repository configured): `docker run --rm --user 0 <tag> sh -c 'apk update && apk list -v "rust-1.*" "gcc-1*" "binutils-2.*" "glibc-dev" "make" "grep"'`.
    Take the newest `-rN` of the package you pin (`apk list -v` also prints `-doc`/`-dev` subpackages) and stay
    on the same `rust-1.NN` name unless you are moving the series; if the version you want is gone, it was pruned
    and the newest available is the bump.
@@ -50,8 +64,10 @@ silently installing something else. That failure is the bump signal, and the pro
    `sentbase-toolchain:v1-…`, and `make toolchain` builds it instead of reusing the old one.
 4. Verify: `make check-image-inputs` (digests, exact versions, `rust-toolchain.toml` agreement; and
    `make test-image-inputs` for the gate itself), `make check-base-pull`, then the version probe
-   `docker run --rm <tag> sh -c 'rustc -V; gcc --version | head -1; node -v'`, then `make lint`, `make test`.
-5. No mirror, no snapshot and no credential is involved: the pins are the whole lock.
+   `docker run --rm <tag> sh -c 'rustc -V; gcc --version | head -1; make --version | head -1; grep --version | head -1; node -v'`, then
+   `make lint`, `make test`.
+5. No mirror, no snapshot and no credential is involved. The pins cover the six direct packages; the
+   transitive ones come from the same rolling repository at build time.
 
 ## CI can pull the base anonymously
 
@@ -63,6 +79,10 @@ stdin, never printed and never an argument). Result on `c5040cd5…5b51`: `HTTP 
 confirmed; the same target returns `403` on a private repository name and `404` on a wrong digest, so the
 result is not a blanket pass. Independently, `docker --config <empty dir> manifest inspect
 ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` resolved the OCI index with an empty credential store.
+
+The `lint` job of `.github/workflows/ci.yml` runs `make check-base-pull`, so a CI run repeats the proof on a
+clean runner; `make check` stays offline. What that target cannot prove is the blob pull and the build that
+follow: the first CI run on this branch is the merge gate for those.
 
 ## Rust path: Wolfi packages, not rustup
 
@@ -83,13 +103,14 @@ still the current `stable` needs the Wolfi index and is checked at bump time (st
 
 | Measure | before | after |
 |---|---|---|
-| `docker images` SIZE, ambient `kiri` | 637 MB | 434 MB |
-| `docker image inspect .Size`, `kiri` | 637,373,305 B | 434,038,064 B |
+| `docker images` SIZE, ambient `kiri` | 637 MB | 435 MB |
+| `docker image inspect .Size`, `kiri` | 637,373,305 B | 434,995,930 B |
 | `docker images` SIZE, `default` engine | 2.48 GB (legacy accounting) | not rebuilt there |
 
-The image is 203.3 MB smaller (−31.9 %) and the second copy on the `default` engine no longer appears. The exact
-pins cost no size: the rebuild at `v1-ba8405518b4410fb` is also 434 MB. The old image stays in the `default`
-store until someone prunes it: `docker --context default rmi sentbase-toolchain:v1-236ca2b21a959ca8` (not run here).
+The image is 202.4 MB smaller (−31.8 %) and the second copy on the `default` engine no longer appears. The exact
+pins cost no size: the four-package recipe measured 434,038,064 B, `make` adds 0.6 MB and GNU `grep` 0.3 MB. The
+old image stays in the `default` store until someone prunes it:
+`docker --context default rmi sentbase-toolchain:v1-236ca2b21a959ca8` (not run here).
 
 ## Timings (ambient `kiri`, CLI serialised, `nice -n 19`)
 
@@ -112,7 +133,9 @@ load (one run was killed externally after 1 381 s and the next went through unch
   `/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/` — node-gyp's gyp scripts shipped inside npm, with no
   interpreter to run them.
 - Gates run on the new image: `make lint`, `make test`, `make check-no-python`, `make scope-check`,
-  `make check-image-inputs`, `make test-image-inputs`, `make check-base-pull` (`HTTP 200`, above).
+  `make check-image-inputs`, `make test-image-inputs`, `make check-base-pull` (`HTTP 200`, above). Round 2
+  added `make vitest`, `make test-workflow` and the whole `make check` pipeline to that list, which is what
+  the missing `make` blocked: `make check` is green on `v1-1f5b8f6f8bbbcabb`.
 - `make cargo-audit`: exit 0 on the exact-pin image, 1 641 advisories loaded, 297 crates scanned, no
   vulnerability, 9 allowed warnings: 2 unmaintained (`chrono`, `unsafe-libyaml`), 3 unsound
   (`event-listener`, `rustix`, `tokio`) and 4 yanked (`pin-project-lite`, `serde`, `serde_core`,
