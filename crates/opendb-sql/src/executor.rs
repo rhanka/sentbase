@@ -1116,7 +1116,10 @@ impl SqlEngine {
         }
         let schema = table_state.columns.clone();
         let named_columns = Some(target_columns.clone());
-        let now_microseconds = wall_clock_microseconds();
+        // Same clock source as INSERT: the captured transaction/unit clock
+        // when present, the wall clock otherwise, so `BEGIN; INSERT; COPY`
+        // writes one `now()` value and a replayed unit reproduces it.
+        let now_microseconds = self.clock();
         let mut mutations = Vec::with_capacity(records.len());
         let mut lines: Vec<usize> = Vec::with_capacity(records.len());
         let mut route: Option<RouteIntent> = None;
