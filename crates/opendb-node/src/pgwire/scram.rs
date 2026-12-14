@@ -12,7 +12,13 @@
 //! challenge advertises the same salt length and iteration count as a real
 //! record. The proof then verifies against those keys exactly as a real one
 //! would, and the caller refuses the login for its absence alone.
+//!
+//! The client's two messages are read here too: `first` bounds and validates the
+//! initial response that carries the nonce, so the bytes the proof is checked
+//! against are the ones that passed validation.
 #![allow(dead_code)]
+
+mod first;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -29,11 +35,91 @@ const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 /// Random bytes appended to the client's nonce to form the server nonce.
 const NONCE_RANDOM_LEN: usize = 18;
+/// Largest SASL frame accepted, its own length word included and its `p` tag
+/// excluded. Both client messages of one exchange share the cap.
+const MAX_SASL_FRAME_LEN: usize = 8 * 1024;
 /// Domain labels of the dummy derivation, one per derived value, so the salt
 /// can never be replayed as a key or the other way round.
 const DUMMY_SALT_LABEL: &[u8] = b"opendb pgwire scram dummy salt\0";
 const DUMMY_STORED_KEY_LABEL: &[u8] = b"opendb pgwire scram dummy stored key\0";
 const DUMMY_SERVER_KEY_LABEL: &[u8] = b"opendb pgwire scram dummy server key\0";
+
+/// Why one client message of the exchange is refused. The set is closed, so the
+/// reply a peer earns is chosen from the failure and never from the bytes that
+/// caused it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScramError {
+    /// A well-framed selection of a mechanism this server did not advertise.
+    Mechanism,
+    /// An attribute, nonce, binding or proof this exchange cannot use.
+    Malformed,
+    /// A well-formed message of the other stage of the exchange.
+    Stage,
+}
+
+impl ScramError {
+    /// The SQLSTATE of the one FATAL this failure earns.
+    pub(crate) fn sqlstate(self) -> &'static str {
+        match self {
+            Self::Mechanism => "28000",
+            Self::Malformed | Self::Stage => "08P01",
+        }
+    }
+
+    /// The fixed primary text of that FATAL.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Mechanism => "unsupported SASL mechanism",
+            Self::Malformed | Self::Stage => "invalid SCRAM response",
+        }
+    }
+}
+
+/// Validates one SASL frame's length word before its payload is allocated: a
+/// frame carries its own four bytes and at least one byte of message, and the
+/// exchange caps every frame at 8 KiB.
+pub(crate) fn sasl_payload_len(len: u32) -> Result<usize, ScramError> {
+    let len = usize::try_from(len).map_err(|_error| ScramError::Malformed)?;
+    if !(5..=MAX_SASL_FRAME_LEN).contains(&len) {
+        return Err(ScramError::Malformed);
+    }
+    Ok(len - 4)
+}
+
+/// One `name=value` attribute of a client message, with the offset of its first
+/// byte so a caller can keep the exact bytes it arrived in.
+struct Attribute<'a> {
+    name: u8,
+    value: &'a [u8],
+    at: usize,
+}
+
+/// Splits one client message into its attributes. A name is one ASCII letter and
+/// a value runs to the next comma, so a segment without `=`, a name that is not a
+/// letter and a repeated name are refused: a second `r=` is how a peer would make
+/// two nonces true at once. The reserved mandatory extension `m=` is refused here
+/// as well, because neither stage implements an extension a peer may require.
+/// Other extensions are ignored and stay in the bytes their message is kept from.
+fn attributes(message: &[u8]) -> Result<Vec<Attribute<'_>>, ScramError> {
+    let mut parsed: Vec<Attribute<'_>> = Vec::new();
+    let mut at = 0;
+    for segment in message.split(|byte| *byte == b',') {
+        if segment.len() < 2 || segment[1] != b'=' || !segment[0].is_ascii_alphabetic() {
+            return Err(ScramError::Malformed);
+        }
+        let name = segment[0];
+        if name == b'm' || parsed.iter().any(|other| other.name == name) {
+            return Err(ScramError::Malformed);
+        }
+        parsed.push(Attribute {
+            name,
+            value: &segment[2..],
+            at,
+        });
+        at += segment.len() + 1;
+    }
+    Ok(parsed)
+}
 
 /// HMAC-SHA-256 of `data` under `key`, as the fixed-size array every SCRAM
 /// key and signature here takes.
