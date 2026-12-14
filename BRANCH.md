@@ -157,10 +157,10 @@ following `docs/notes/pgwire-auth-tls-2026-12-13.md`.
   - [x] In `pgwire/scram.rs`, implement constant-time proof verification and replay the RFC 7677
     section 3 transcript through the server signature in a unit test.
   - [x] Lot gate — `make test-node`.
-- [ ] **Lot 7b — Dummy challenge and server nonce**
-  - [ ] In `pgwire/scram.rs`, add nonce generation and the dummy derivation used on both lookup paths.
+- [x] **Lot 7b — Dummy challenge and server nonce**
+  - [x] In `pgwire/scram.rs`, add nonce generation and the dummy derivation used on both lookup paths.
     Test the dummy challenge's stability, salt length and shared count.
-  - [ ] Lot gate — `make test-node`.
+  - [x] Lot gate — `make test-node`.
 - [ ] **Lot 8 — SASL initial message**
   - [ ] In `pgwire/scram/first.rs`, bound the initial frame and validate mechanism, GS2 and required
     attributes. Test both GS2 flags, malformed fields and `28000` for an unadvertised mechanism.
