@@ -142,6 +142,20 @@ export function buildK3sSmokePlan(options: K3sSmokePlanOptions): K3sSmokePlanSte
       command: { command: options.kubectl, args: ["apply", "-f", "deploy/k8s/base/"] }
     },
     {
+      description: "Restart the opendb pods so they stage and load the newly applied pgwire Secrets",
+      command: {
+        command: options.kubectl,
+        args: ["rollout", "restart", "statefulset/opendb", "-n", options.namespace]
+      }
+    },
+    {
+      description: "Wait for the restarted opendb StatefulSet rollout",
+      command: {
+        command: options.kubectl,
+        args: ["rollout", "status", "statefulset/opendb", "-n", options.namespace, "--timeout=120s"]
+      }
+    },
+    {
       description: "Wait for operator Deployment availability",
       command: {
         command: options.kubectl,
@@ -311,6 +325,19 @@ async function runK3sSmoke(options: SmokeOptions): Promise<void> {
   );
   await applyPgwireSecrets(options);
   await run(options.kubectl, ["apply", "-f", "deploy/k8s/base/"], { timeoutMs: options.timeoutMs });
+  // The init container stages the verifier once per pod start and the node
+  // loads it once, before binding: pods from an earlier run would keep the
+  // previous run's verifier while this run's clients present the new
+  // password. Restarting the StatefulSet makes every pod stage and load the
+  // Secrets this run just applied, so a second smoke run works.
+  await run(options.kubectl, ["rollout", "restart", "statefulset/opendb", "-n", options.namespace], {
+    timeoutMs: options.timeoutMs
+  });
+  await run(
+    options.kubectl,
+    ["rollout", "status", "statefulset/opendb", "-n", options.namespace, "--timeout=120s"],
+    { timeoutMs: options.timeoutMs }
+  );
   await run(
     options.kubectl,
     [

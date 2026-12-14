@@ -10,7 +10,7 @@ import {
   summarizeOpenDbPods
 } from "../../tools/k3s-smoke.js";
 
-test("k3s smoke plan waits for DB process readiness instead of StatefulSet rollout", () => {
+test("k3s smoke plan restarts the StatefulSet after applying the pgwire Secrets", () => {
   const plan = buildK3sSmokePlan(parseSmokeOptions([]));
   const commands = plan.map((step) => step.command === undefined ? step.description : commandText(step.command));
 
@@ -19,7 +19,10 @@ test("k3s smoke plan waits for DB process readiness instead of StatefulSet rollo
   expect(commands).toContain("kubectl get pods -n opendb-system -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb -o json");
   expect(commands).toContain("kubectl get opendbcluster opendb -n opendb-system -o json");
   expect(commands).toContain("kubectl port-forward service/opendb-pgwire 15432:5432 -n opendb-system");
-  expect(commands).not.toContain("kubectl rollout status statefulset/opendb -n opendb-system --timeout=120s");
+  // The pods stage and load their verifier once at start, so the plan
+  // restarts them after the fresh Secrets land and waits for that rollout.
+  expect(commands).toContain("kubectl rollout restart statefulset/opendb -n opendb-system");
+  expect(commands).toContain("kubectl rollout status statefulset/opendb -n opendb-system --timeout=120s");
 });
 
 test("k3s smoke plan uses the configured kubectl command and static milestone manifests", () => {
@@ -50,6 +53,11 @@ test("k3s smoke plan provisions both pgwire Secrets before the base manifests", 
   expect(commands.indexOf(client)).toBeLessThan(
     commands.indexOf("kubectl apply -f deploy/k8s/base/")
   );
+  // And the pods restart only after both Secrets and the base manifests are
+  // applied, so a rerun stages this run's credentials instead of the last.
+  const restart = commands.indexOf("kubectl rollout restart statefulset/opendb -n opendb-system");
+  expect(restart).toBeGreaterThan(commands.indexOf("kubectl apply -f deploy/k8s/base/"));
+  expect(restart).toBeGreaterThan(commands.indexOf(client));
 });
 
 test("k3s smoke plan documents restart recovery without destructive default commands", () => {
