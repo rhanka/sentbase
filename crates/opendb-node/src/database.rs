@@ -5459,6 +5459,86 @@ mod session_txn {
         session.execute(bound.with_copy_data(data.to_owned())).await
     }
 
+    /// Merge review P1 (fix linear r1): an explicit transaction runs on one
+    /// clock, so a `DEFAULT now()` filled by INSERT and one filled by COPY
+    /// carry the same timestamp (design §3.6). The follower's BEGIN receives
+    /// its clock from the wire, pinned here to the value the wire would send.
+    #[tokio::test]
+    async fn explicit_transaction_copy_shares_the_insert_default_now_clock() {
+        const CLOCK: i64 = 1_700_000_000_000_000;
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut session = open_session(&shared).await;
+        session
+            .execute(statement(
+                "CREATE TABLE clocked (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT now())",
+            ))
+            .await
+            .expect("create table");
+        session
+            .execute_at(Statement::Begin, Some(CLOCK))
+            .await
+            .expect("begin at the captured clock");
+        session
+            .execute(statement("INSERT INTO clocked (id) VALUES (1)"))
+            .await
+            .expect("insert");
+        copy_in(&mut session, "COPY clocked (id) FROM STDIN", "2\n")
+            .await
+            .expect("copy");
+        session.execute(statement("COMMIT")).await.expect("commit");
+        assert_eq!(
+            rows_of(
+                session
+                    .execute(statement("SELECT id, ts FROM clocked ORDER BY id"))
+                    .await
+                    .expect("read")
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Timestamp(CLOCK)],
+                vec![Value::Int64(2), Value::Timestamp(CLOCK)],
+            ]
+        );
+    }
+
+    /// Merge review P1 (fix linear r1): a unit replayed on a leader checkpoint
+    /// at its captured clock reproduces the COPY `DEFAULT now()` instead of
+    /// reading the leader's wall clock (design §3.6, §4 replay isolation).
+    #[tokio::test]
+    async fn leader_unit_replays_copy_defaults_at_the_captured_clock() {
+        use super::{ForwardOutcome, Instant, LeaderUnit, UnitStatement};
+        const CLOCK: i64 = 1_700_000_000_000_000;
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        let shared = open_shared(&root_range).await;
+        let mut reader = open_session(&shared).await;
+        reader
+            .execute(statement(
+                "CREATE TABLE clocked (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT now())",
+            ))
+            .await
+            .expect("create table");
+        let copy = statement("COPY clocked (id) FROM STDIN").with_copy_data("7\n".to_owned());
+        let unit = LeaderUnit::autocommit(UnitStatement::Parsed(Box::new(copy)), CLOCK, false);
+        let outcome = shared
+            .execute_leader_unit(&unit, shared.unit_deadlines(Instant::now()))
+            .await;
+        assert!(
+            matches!(outcome, ForwardOutcome::Committed { .. }),
+            "copy unit outcome: {outcome:?}"
+        );
+        assert_eq!(
+            rows_of(
+                reader
+                    .execute(statement("SELECT id, ts FROM clocked"))
+                    .await
+                    .expect("read")
+            ),
+            vec![vec![Value::Int64(7), Value::Timestamp(CLOCK)]]
+        );
+    }
+
     /// Review round 3 P1: an explicit transaction keeps its old projection, so
     /// a sibling that renames the target away and recreates it must make the
     /// COMMIT fail (55000) instead of landing the rows in the replacement.
