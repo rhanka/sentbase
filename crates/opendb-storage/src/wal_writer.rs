@@ -233,8 +233,7 @@ async fn writer_loop(
         // answers a fenced round.
         let mut last_len: Option<u64> = None;
         let mut failure: Option<OpenDbError> = None;
-        let mut appends = appends.into_iter();
-        while let Some(pending) = appends.next() {
+        for pending in appends {
             if let Some(error) = &failure {
                 for request in pending.requests {
                     let _ = request.reply.send(Err(error.clone()));
