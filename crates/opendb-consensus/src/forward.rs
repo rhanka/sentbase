@@ -50,7 +50,7 @@ pub const MAX_FORWARD_SLOTS: usize = 16;
 /// Maximum statements in one forwarded unit (design §3.5).
 pub const MAX_FORWARD_STATEMENTS: usize = 128;
 
-pub use crate::write_unit::{ForwardOutcome, ForwardResult, UnitMode, WriteUnit};
+pub use crate::write_unit::{ForwardOutcome, ForwardResult, ForwardStatement, UnitMode, WriteUnit};
 
 /// Handler input after authentication, origin verification and budget
 /// clamping at the leader.
@@ -59,7 +59,7 @@ pub struct ForwardEnvelope {
     pub origin_node_id: u64,
     pub clock_micros: i64,
     pub mode: UnitMode,
-    pub statements: Vec<String>,
+    pub statements: Vec<ForwardStatement>,
     pub expect: Option<Vec<ForwardResult>>,
     pub implicit: bool,
     pub submission_deadline: Instant,
@@ -123,14 +123,17 @@ async fn write_frame(
     }
     let body_len = u32::try_from(payload.len())
         .map_err(|_| OpenDbError::InvalidInput("forward frame payload too large".to_owned()))?;
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame.push(FORWARD_FRAME_VERSION);
-    frame.extend_from_slice(&body_len.to_be_bytes());
-    frame.extend_from_slice(&submission_ms.to_be_bytes());
-    frame.extend_from_slice(&deadline_ms.to_be_bytes());
-    frame.extend_from_slice(payload);
+    let mut header = [0; FRAME_HEADER_LEN];
+    header[0] = FORWARD_FRAME_VERSION;
+    header[1..5].copy_from_slice(&body_len.to_be_bytes());
+    header[5..9].copy_from_slice(&submission_ms.to_be_bytes());
+    header[9..].copy_from_slice(&deadline_ms.to_be_bytes());
     stream
-        .write_all(&frame)
+        .write_all(&header)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write forward frame header: {err}")))?;
+    stream
+        .write_all(payload)
         .await
         .map_err(|err| OpenDbError::Storage(format!("write forward frame: {err}")))?;
     stream
@@ -578,7 +581,12 @@ mod tests {
                     results: envelope
                         .statements
                         .iter()
-                        .map(|sql| ForwardResult::Command { tag: sql.clone() })
+                        .map(|statement| match statement {
+                            ForwardStatement::Sql(sql) => {
+                                ForwardResult::Command { tag: sql.clone() }
+                            }
+                            ForwardStatement::Copy(_) => panic!("expected a SQL statement"),
+                        })
                         .collect(),
                 }
             })
@@ -603,7 +611,7 @@ mod tests {
     fn unit() -> WriteUnit {
         WriteUnit {
             clock_micros: 42,
-            statements: vec!["INSERT INTO t VALUES (1)".to_owned()],
+            statements: vec![ForwardStatement::Sql("INSERT INTO t VALUES (1)".to_owned())],
             mode: UnitMode::Commit,
             expect: None,
             implicit: false,
@@ -651,7 +659,7 @@ mod tests {
             false
         });
         let mut unit = unit();
-        unit.statements = vec!["CREATE TABLE t (id INT)".to_owned()];
+        unit.statements = vec![ForwardStatement::Sql("CREATE TABLE t (id INT)".to_owned())];
         unit.implicit = true;
         let result = forward_unit(
             &addr.to_string(),
