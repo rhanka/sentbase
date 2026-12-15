@@ -62,10 +62,10 @@ Nothing in the repository relies on reaching port `7300` from outside the pod:
 - `crates/opendb-operator/`: queries the health endpoint (`/status`), not port `7300`.
 
 ## Follow-Ups
-1. **Kubernetes manifest (`deploy/k8s/base/statefulset.yaml`) and `Dockerfile.alpine`**:
-   `StatefulSet/opendb` still declares `containerPort: 7300` (`name: admin`), and `Dockerfile.alpine`
-   keeps `EXPOSE ... 7300`. Both `deploy/**` and `Dockerfile*` are forbidden paths in this branch, so
-   they are intentionally untouched here and recorded as a follow-up if port `7300` stays
-   loopback-only or is later gated behind authentication.
-2. **Bearer-token authentication**: add bearer-token authentication to the admin HTTP listener,
-   reusing `crates/opendb-node/src/pgwire/secret_file.rs` (landed via ODB-PLAT-01).
+1. **Kubernetes port declaration (done); Alpine EXPOSE (deferred).** Removed the admin port from
+   `deploy/k8s/base/statefulset.yaml`. `EXPOSE 7300` in `Dockerfile.alpine` stays until the next change to that
+   file, because its digest is bound by admission decision `EX-20261208-01` (advisory metadata only). Numeric
+   `kubectl port-forward pod/<leader> <localAdminPort>:7300` still reaches the pod's loopback
+   listener without a declared container port.
+2. **Bearer-token authentication (open).** Add it only if remote admin access is required.
+   Reuse `crates/opendb-node/src/pgwire/secret_file.rs` (landed via ODB-PLAT-01).
