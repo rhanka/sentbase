@@ -227,11 +227,13 @@ ODB-RAFT-11).
 
 ## PR #99 review (round 4)
 
-- [ ] **Lot R4 — Replay catalog, COPY, and protocol handling**
+- [x] **Lot R4 — Replay catalog, COPY, and protocol handling**
   - [x] Resolve Parse, Bind, Describe, and COPY layout against the open unit's catalog (P1-1).
+  - [x] Defer snapshot pinning to execution and retain the cached-plan checks for concurrent DDL.
   - [x] Preserve COPY target identities across durable and tentative SQL checkpoints.
   - [x] Forward simple and extended COPY with its pinned layout and cumulative byte limit (P1-2, P2-3).
   - [x] Roll back an implicit pipeline after a malformed Query (P1-3).
   - [x] Preserve the leader's SQLSTATE across forwarding (P2-1).
   - [x] Negotiate the unit protocol version before sending a request (P2-2).
-  - [ ] Reproduce the six regressions before the fixes and pass all requested gates.
+  - [x] Reproduce the six regressions before the fixes.
+  - [x] Pass all requested gates and record the results in `.h2a/RAFT08-R4-REPORT.md`.

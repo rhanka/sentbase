@@ -2661,16 +2661,26 @@ impl Session {
     /// are visible. The view captured here is also the rollback point, so a
     /// ROLLBACK puts the session back on a WAL offset it has really replayed.
     /// No-op outside a transaction or once the view is captured. pgwire calls
-    /// it before catalog validation so a stale catalog is seen inside an
-    /// explicit transaction too; COPY goes through here as well, so it never
-    /// resolves its target on a stale projection.
+    /// it at execution, including COPY, to pin the transaction view.
     pub async fn sync_transaction_view(&mut self) -> OpenDbResult<()> {
+        self.refresh_catalog_view().await?;
         if let Some(buffer) = self.transaction.as_mut()
             && buffer.opener.is_none()
         {
-            self.database.refresh_engine_from_wal().await?;
             buffer.opener = Some(self.database.transaction_opener());
-        } else if self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed() {
+        }
+        Ok(())
+    }
+
+    /// Refresh the base catalog while the transaction still lacks an execution
+    /// snapshot. Parse and Bind can inspect it without pinning the WAL offset.
+    pub(crate) async fn refresh_catalog_view(&mut self) -> OpenDbResult<()> {
+        if self
+            .transaction
+            .as_ref()
+            .is_some_and(|buffer| buffer.opener.is_none())
+            || self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed()
+        {
             self.database.refresh_engine_from_wal().await?;
         }
         Ok(())
