@@ -29,6 +29,9 @@ use tokio::{
 };
 
 pub const FORWARD_FRAME_VERSION: u8 = 1;
+// Keep Hello readable by v1 peers so version mismatch is definite before SQL
+// is sent. A missing capability identifies the legacy unit protocol.
+const FORWARD_UNIT_VERSION: u8 = 2;
 const FRAME_HEADER_LEN: usize = 13;
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const MAX_HELLO_LEN: usize = 128;
@@ -73,6 +76,8 @@ pub type ForwardHandler = Arc<dyn Fn(ForwardEnvelope) -> ForwardHandlerFuture + 
 enum ClientMessage {
     Hello {
         node_id: u64,
+        #[serde(default)]
+        unit_version: Option<u8>,
     },
     Unit {
         request_id: u64,
@@ -86,6 +91,11 @@ enum ClientMessage {
 enum ServerMessage {
     HelloAck {
         node_id: u64,
+        #[serde(default)]
+        unit_version: Option<u8>,
+    },
+    IncompatibleVersion {
+        unit_version: u8,
     },
     Outcome {
         request_id: u64,
@@ -255,16 +265,31 @@ impl ForwardServer {
     ) -> OpenDbResult<()> {
         let _ = stream.set_nodelay(true);
         let (_, hello_body) = read_frame(&mut stream, MAX_HELLO_LEN, HANDSHAKE_TIMEOUT).await?;
-        let hello_node_id = match serde_json::from_slice::<ClientMessage>(&hello_body) {
-            Ok(ClientMessage::Hello { node_id }) if self.members.contains(&node_id) => node_id,
-            _ => return Ok(()),
-        };
+        let (hello_node_id, unit_version) =
+            match serde_json::from_slice::<ClientMessage>(&hello_body) {
+                Ok(ClientMessage::Hello {
+                    node_id,
+                    unit_version,
+                }) if self.members.contains(&node_id) => (node_id, unit_version),
+                _ => return Ok(()),
+            };
+        if unit_version != Some(FORWARD_UNIT_VERSION) {
+            return write_json(
+                &mut stream,
+                &ServerMessage::IncompatibleVersion {
+                    unit_version: FORWARD_UNIT_VERSION,
+                },
+                Instant::now() + HANDSHAKE_TIMEOUT,
+            )
+            .await;
+        }
         let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
             return Ok(());
         };
         drop(handshake);
         let ack = serde_json::to_vec(&ServerMessage::HelloAck {
             node_id: self.node_id,
+            unit_version: Some(FORWARD_UNIT_VERSION),
         })
         .map_err(|err| OpenDbError::Storage(format!("encode forward hello ack: {err}")))?;
         // The shared fixture clock has a unit rate ratio.
@@ -381,6 +406,8 @@ pub enum ForwardClientError {
     /// Hello or leader-identity failure): definite, may re-enter leader
     /// resolution within `R` (design §3.7).
     NotSent(String),
+    /// The peer uses a different SQL unit protocol. No unit was sent.
+    IncompatibleVersion(String),
     /// The unit write started or the reply was lost: a Commit unit maps
     /// to 08007, a DryRun transport failure is definite (§3.7).
     AfterSend(String),
@@ -428,6 +455,7 @@ pub async fn forward_unit_until(
 
     let hello = serde_json::to_vec(&ClientMessage::Hello {
         node_id: self_node_id,
+        unit_version: Some(FORWARD_UNIT_VERSION),
     })
     .map_err(|err| ForwardClientError::NotSent(format!("encode forward hello: {err}")))?;
     tokio::time::timeout_at(
@@ -450,7 +478,16 @@ pub async fn forward_unit_until(
     .map_err(|_| ForwardClientError::NotSent("forward hello ack timed out".to_owned()))?
     .map_err(|err| ForwardClientError::NotSent(format!("forward hello ack failed: {err}")))?;
     let ack_leader = match serde_json::from_slice::<ServerMessage>(&ack_body) {
-        Ok(ServerMessage::HelloAck { node_id }) => node_id,
+        Ok(ServerMessage::HelloAck {
+            node_id,
+            unit_version,
+        }) if unit_version == Some(FORWARD_UNIT_VERSION) => node_id,
+        Ok(ServerMessage::HelloAck { unit_version, .. }) => {
+            return Err(incompatible_version(unit_version.unwrap_or(1)));
+        }
+        Ok(ServerMessage::IncompatibleVersion { unit_version }) => {
+            return Err(incompatible_version(unit_version));
+        }
         _ => {
             return Err(ForwardClientError::NotSent(
                 "unexpected forward hello ack".to_owned(),
@@ -521,6 +558,12 @@ pub async fn forward_unit_until(
     }
 }
 
+fn incompatible_version(peer_version: u8) -> ForwardClientError {
+    ForwardClientError::IncompatibleVersion(format!(
+        "forward unit protocol version {FORWARD_UNIT_VERSION} is incompatible with peer version {peer_version}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +608,95 @@ mod tests {
             expect: None,
             implicit: false,
         }
+    }
+
+    #[tokio::test]
+    async fn round_4_new_follower_rejects_legacy_leader_before_sending_unit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let legacy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, hello) = read_frame(&mut stream, MAX_HELLO_LEN, HANDSHAKE_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&hello).unwrap()["node_id"],
+                7
+            );
+            let ack = br#"{"kind":"hello_ack","node_id":3}"#;
+            write_frame(&mut stream, 0, 0, ack, MAX_HELLO_LEN)
+                .await
+                .unwrap();
+            if let Ok((_, body)) =
+                read_frame(&mut stream, MAX_FORWARD_REQUEST_LEN, HANDSHAKE_TIMEOUT).await
+            {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                // The #90 decoder ignores implicit and attempts explicit replay.
+                assert_eq!(body["unit"]["statements"][0], "CREATE TABLE t (id INT)");
+                write_json(
+                    &mut stream,
+                    &ServerMessage::Outcome {
+                        request_id: 1,
+                        outcome: rejected(
+                            "0A000",
+                            "statement is not allowed in transaction replay",
+                        ),
+                    },
+                    Instant::now() + HANDSHAKE_TIMEOUT,
+                )
+                .await
+                .unwrap();
+                return true;
+            }
+            false
+        });
+        let mut unit = unit();
+        unit.statements = vec!["CREATE TABLE t (id INT)".to_owned()];
+        unit.implicit = true;
+        let result = forward_unit(
+            &addr.to_string(),
+            7,
+            3,
+            &unit,
+            HANDSHAKE_TIMEOUT,
+            HANDSHAKE_TIMEOUT,
+            1,
+        )
+        .await;
+        assert!(
+            !legacy.await.unwrap(),
+            "legacy leader received an implicit unit: {result:?}"
+        );
+        let error = result.expect_err("legacy HelloAck cannot authorize the new unit protocol");
+        assert!(
+            format!("{error:?}").contains("protocol version"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn round_4_new_leader_rejects_legacy_follower_during_hello() {
+        let addr = start_server([3, 7].into_iter().collect()).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_frame(
+            &mut stream,
+            0,
+            0,
+            br#"{"kind":"hello","node_id":7}"#,
+            MAX_HELLO_LEN,
+        )
+        .await
+        .unwrap();
+        let (_, reply) = read_frame(&mut stream, MAX_HELLO_LEN, HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["kind"], "incompatible_version", "{reply}");
+        assert!(
+            read_frame(&mut stream, MAX_HELLO_LEN, HANDSHAKE_TIMEOUT)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -629,7 +761,11 @@ mod tests {
     async fn forward_rejects_origin_mismatch_before_dispatch() {
         let addr = start_server([3, 7].into_iter().collect()).await;
         let mut stream = TcpStream::connect(addr).await.expect("connect");
-        let hello = serde_json::to_vec(&ClientMessage::Hello { node_id: 7 }).expect("hello");
+        let hello = serde_json::to_vec(&ClientMessage::Hello {
+            node_id: 7,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .expect("hello");
         write_frame(&mut stream, 0, 0, &hello, MAX_FORWARD_REQUEST_LEN)
             .await
             .expect("write hello");
@@ -642,7 +778,10 @@ mod tests {
         .expect("read ack");
         assert!(matches!(
             serde_json::from_slice::<ServerMessage>(&ack),
-            Ok(ServerMessage::HelloAck { node_id: 3 })
+            Ok(ServerMessage::HelloAck {
+                node_id: 3,
+                unit_version: Some(FORWARD_UNIT_VERSION)
+            })
         ));
 
         let forged = serde_json::to_vec(&ClientMessage::Unit {

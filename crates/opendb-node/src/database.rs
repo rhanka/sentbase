@@ -2243,6 +2243,9 @@ impl Session {
                         {
                             return Err(OpenDbError::OutcomeUnknown(message));
                         }
+                        Err(ForwardClientError::IncompatibleVersion(message)) => {
+                            return Err(OpenDbError::Sql(format!("0A000: {message}")));
+                        }
                         Err(_) => Err(error),
                     }
                 }
