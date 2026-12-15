@@ -5142,6 +5142,30 @@ mod tests {
         );
     }
 
+    /// Review P2-1: the projection scanner reads the text the way the parser
+    /// does, so a comment or a dollar quote never ends the projection early nor
+    /// turns a bare parameter into an expression.
+    #[test]
+    fn projection_scanner_splits_where_the_parser_splits() {
+        let params = select_list_params;
+        assert_eq!(params("SELECT $1 -- from x\nFROM t"), vec![Some(1)]);
+        assert_eq!(params("SELECT $1 /* FROM x */ FROM t"), vec![Some(1)]);
+        // PostgreSQL nests block comments: the inner `*/` closes nothing.
+        assert_eq!(
+            params("SELECT $1 /* /* note */ still a comment */ FROM t"),
+            vec![Some(1)]
+        );
+        // A comment separates the parameter from its alias.
+        assert_eq!(params("SELECT $1 /* a */ AS n FROM t"), vec![Some(1)]);
+        // A dollar-quoted body hides its `FROM` and its commas too.
+        assert_eq!(
+            params("SELECT $$FROM t, x$$ AS s, $1 FROM t"),
+            vec![None, Some(1)]
+        );
+        // An expression is not a bare parameter, comments or not.
+        assert_eq!(params("SELECT $1 || 'x' /* c */ FROM t"), vec![None]);
+    }
+
     #[test]
     fn substitution_skips_comments_and_never_fuses_signs() {
         let values = vec![Some(b"-5".to_vec())];
@@ -8321,5 +8345,47 @@ mod tests {
         assert_eq!(row_description_oids(&frames), vec![OID_INT4]);
         assert_eq!(completes(&frames), vec!["SELECT 2"]);
         assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2]);
+    }
+
+    /// Review P2-1: a comment inside the projection is non-code for the
+    /// projection scan, as it is for the parser, so the declared parameter type
+    /// still reaches Describe 'S', Describe 'P' and the binary row encoding.
+    #[tokio::test]
+    async fn series_projection_reads_comments_as_the_parser_does() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        let value = 7_i32.to_be_bytes().to_vec();
+        for (index, sql) in [
+            // A line comment holding a `FROM`.
+            "SELECT $1 -- from the source\nFROM generate_series(1, 2) AS g(n)",
+            // A block comment holding one.
+            "SELECT $1 /* FROM x */ FROM generate_series(1, 2) AS g(n)",
+            // PostgreSQL nests block comments: the inner `*/` closes nothing.
+            "SELECT $1 /* /* note */ still a comment */ FROM generate_series(1, 2) AS g(n)",
+            // A comment between `FROM` and the source.
+            "SELECT $1 FROM /* the source */ generate_series(1, 2) AS g(n)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let statement = format!("s{index}");
+            let portal = format!("p{index}");
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    parse_msg(&statement, sql, &[OID_INT4]),
+                    describe_msg(b'S', &statement),
+                    bind_msg(&portal, &statement, &[1], &[Some(value.clone())], &[1]),
+                    describe_msg(b'P', &portal),
+                    execute_msg(&portal, 0),
+                ],
+            )
+            .await;
+            assert_eq!(tags(&frames), "1tT2TDDCZ", "{sql}");
+            assert_eq!(error_code_or_empty(&frames), "", "{sql}");
+            assert_eq!(every_row_description_oid(&frames), vec![OID_INT4; 2], "{sql}");
+            assert_eq!(completes(&frames), vec!["SELECT 2"], "{sql}");
+            assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2], "{sql}");
+        }
     }
 }
