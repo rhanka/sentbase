@@ -8461,6 +8461,9 @@ mod tests {
         }
     }
 
+    /// Loopback Trust authentication, not SCRAM: `AuthMode::select` trusts a
+    /// pair that is loopback at both ends, so the tests below exercise the wire
+    /// protocol, not credential verification.
     async fn start_authenticated_plaintext_server() -> (SocketAddr, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let root_range = RootRange::new(temp_dir.path());
@@ -8485,6 +8488,36 @@ mod tests {
             .await;
         });
         (addr, temp_dir)
+    }
+
+    /// One `pairs` row as its wire bytes. The whole-table reads below skip
+    /// Describe, so no RowDescription announces a wire OID and the server
+    /// encodes the engine's own storage types: `a` as eight-byte INT8, `b` and
+    /// `v` as their text bytes.
+    fn pair_row(a: i64, b: &str, v: &str) -> Vec<Option<Vec<u8>>> {
+        vec![
+            some(&a.to_be_bytes()),
+            some(b.as_bytes()),
+            some(v.as_bytes()),
+        ]
+    }
+
+    /// Reads a named whole-table statement through a fresh unnamed portal with
+    /// every column in binary format, then sorts the rows by their wire bytes,
+    /// so a full-table assertion never depends on the scan order.
+    async fn sorted_rows(stream: &mut TcpStream, statement: &str) -> Vec<Vec<Option<Vec<u8>>>> {
+        let frames = roundtrip(
+            stream,
+            vec![
+                bind_msg("", statement, &[], &[], &[1, 1, 1]),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "", "reading the whole table");
+        let mut rows = rows_of(&frames);
+        rows.sort();
+        rows
     }
 
     /// ODB-SQL-30 Gap 2: end-to-end extended-protocol CRUD on a composite
@@ -8527,13 +8560,46 @@ mod tests {
                     &[],
                 ),
                 execute_msg("", 0),
+                // Two more rows so that one shares the first key component
+                // (a = 7) and another shares the second (b = 'alpha'): every
+                // statement below then has a sibling that a regression dropping
+                // either comparison would touch.
+                bind_msg(
+                    "",
+                    "ins_bin",
+                    &[0, 0, 0],
+                    &[some(b"7"), some(b"gamma"), some(b"shared-a")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "ins_bin",
+                    &[0, 0, 0],
+                    &[some(b"9"), some(b"alpha"), some(b"shared-b")],
+                    &[],
+                ),
+                execute_msg("", 0),
             ],
         )
         .await;
-        assert_eq!(tags(&frames), "12C2CZ");
+        assert_eq!(tags(&frames), "12C2C2C2CZ");
+        assert_eq!(completes(&frames), vec!["INSERT 0 1".to_owned(); 4]);
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![parse_msg("sel_all", "SELECT a, b, v FROM pairs", &[])],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1Z");
         assert_eq!(
-            completes(&frames),
-            vec!["INSERT 0 1".to_owned(), "INSERT 0 1".to_owned()]
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![
+                pair_row(7, "alpha", "initial"),
+                pair_row(7, "gamma", "shared-a"),
+                pair_row(8, "beta", "second"),
+                pair_row(9, "alpha", "shared-b"),
+            ]
         );
 
         let frames = roundtrip(
@@ -8555,15 +8621,11 @@ mod tests {
             ],
         )
         .await;
+        // Exactly its own row: dropping `b =` would also return (7, gamma) and
+        // dropping `a =` would also return (9, alpha).
         assert_eq!(tags(&frames), "12DCZ");
-        assert_eq!(
-            rows_of(&frames),
-            vec![vec![
-                some(&7_i64.to_be_bytes()),
-                some(b"alpha"),
-                some(b"initial"),
-            ]]
-        );
+        assert_eq!(completes(&frames), vec!["SELECT 1"]);
+        assert_eq!(rows_of(&frames), vec![pair_row(7, "alpha", "initial")]);
 
         let frames = roundtrip(
             &mut stream,
@@ -8581,6 +8643,26 @@ mod tests {
                     &[],
                 ),
                 execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12CZ");
+        assert_eq!(completes(&frames), vec!["UPDATE 1"]);
+        // One row changed: dropping `a =` would also rewrite (9, alpha) and
+        // dropping `b =` would also rewrite (7, gamma), which this set shows.
+        assert_eq!(
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![
+                pair_row(7, "alpha", "updated"),
+                pair_row(7, "gamma", "shared-a"),
+                pair_row(8, "beta", "second"),
+                pair_row(9, "alpha", "shared-b"),
+            ]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
                 parse_msg(
                     "rekey",
                     "UPDATE pairs SET a = $1 WHERE a = $2 AND b = $3",
@@ -8601,10 +8683,18 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(tags(&frames), "12C12CZ");
+        assert_eq!(tags(&frames), "12CZ");
+        assert_eq!(completes(&frames), vec!["UPDATE 1"]);
+        // Only (7, alpha) moved, to (70, alpha): the rows sharing one component
+        // keep their key and their value.
         assert_eq!(
-            completes(&frames),
-            vec!["UPDATE 1".to_owned(), "UPDATE 1".to_owned()]
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![
+                pair_row(7, "gamma", "shared-a"),
+                pair_row(8, "beta", "second"),
+                pair_row(9, "alpha", "shared-b"),
+                pair_row(70, "alpha", "updated"),
+            ]
         );
 
         let frames = roundtrip(
@@ -8626,13 +8716,69 @@ mod tests {
                     &[],
                 ),
                 execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&7_i32.to_be_bytes()), some(b"gamma")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&9_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
             ],
         )
         .await;
-        assert_eq!(tags(&frames), "2C2DCZ");
+        // The old key returns nothing, the new key returns the row, and each
+        // sibling returns only its own row. Text format here, so `a` is digits.
+        assert_eq!(tags(&frames), "2C2DC2DC2DCZ");
+        assert_eq!(
+            completes(&frames),
+            vec!["SELECT 0", "SELECT 1", "SELECT 1", "SELECT 1"]
+        );
         assert_eq!(
             rows_of(&frames),
-            vec![vec![some(b"70"), some(b"alpha"), some(b"updated")]]
+            vec![
+                vec![some(b"70"), some(b"alpha"), some(b"updated")],
+                vec![some(b"7"), some(b"gamma"), some(b"shared-a")],
+                vec![some(b"9"), some(b"alpha"), some(b"shared-b")],
+            ]
+        );
+
+        // (9, gamma) shares `a` with (9, alpha) and `b` with (7, gamma), so the
+        // DELETE below is the statement where dropping either comparison also
+        // removes a second row: the tag and the surviving set both show it.
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg(
+                    "",
+                    "ins_bin",
+                    &[0, 0, 0],
+                    &[some(b"9"), some(b"gamma"), some(b"both")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2CZ");
+        assert_eq!(completes(&frames), vec!["INSERT 0 1"]);
+        assert_eq!(
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![
+                pair_row(7, "gamma", "shared-a"),
+                pair_row(8, "beta", "second"),
+                pair_row(9, "alpha", "shared-b"),
+                pair_row(9, "gamma", "both"),
+                pair_row(70, "alpha", "updated"),
+            ]
         );
 
         let frames = roundtrip(
@@ -8647,7 +8793,33 @@ mod tests {
                     "",
                     "del_key",
                     &[1, 1],
-                    &[some(&70_i32.to_be_bytes()), some(b"alpha")],
+                    &[some(&9_i32.to_be_bytes()), some(b"gamma")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12CZ");
+        assert_eq!(completes(&frames), vec!["DELETE 1"]);
+        // Only the targeted key is gone: both siblings keep their row and value.
+        assert_eq!(
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![
+                pair_row(7, "gamma", "shared-a"),
+                pair_row(8, "beta", "second"),
+                pair_row(9, "alpha", "shared-b"),
+                pair_row(70, "alpha", "updated"),
+            ]
+        );
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&9_i32.to_be_bytes()), some(b"gamma")],
                     &[],
                 ),
                 execute_msg("", 0),
@@ -8655,15 +8827,19 @@ mod tests {
                     "",
                     "sel_key",
                     &[1, 1],
-                    &[some(&70_i32.to_be_bytes()), some(b"alpha")],
+                    &[some(&9_i32.to_be_bytes()), some(b"alpha")],
                     &[],
                 ),
                 execute_msg("", 0),
             ],
         )
         .await;
-        assert_eq!(tags(&frames), "12C2CZ");
-        assert_eq!(completes(&frames), vec!["DELETE 1", "SELECT 0"]);
+        assert_eq!(tags(&frames), "2C2DCZ");
+        assert_eq!(completes(&frames), vec!["SELECT 0", "SELECT 1"]);
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![some(b"9"), some(b"alpha"), some(b"shared-b")]]
+        );
     }
 
     /// ODB-SQL-30 Gap 2: duplicate composite keys via Bind return 23505 with
@@ -8851,7 +9027,9 @@ mod tests {
 
         // Tuple-form row-value comparison `WHERE (a, b) = ($1, $2)` over extended protocol:
         // the SQL parser does not yet support row-value LHS expressions and rejects at Parse
-        // with SQLSTATE 42601.
+        // with SQLSTATE 42601. This is a temporary characterisation, tracked as Track
+        // ODB-SQL-32: PostgreSQL supports row-value equality, and 0A000 (feature_not_supported)
+        // would be the interim code rather than 42601 (syntax_error).
         let tuple_where = roundtrip(
             &mut stream,
             vec![
