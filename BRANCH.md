@@ -218,3 +218,9 @@ ODB-RAFT-11).
 - [x] Replay `feat/raft-forward-linear3` linearly onto `origin/main` (`d696207`), keeping `main`'s pre-auth/TLS/SCRAM state machine and `write_and_flush` alongside this branch's post-auth Raft forwarding and transaction replay semantics, and regenerating `admission/sbom/cargo.cdx.json`.
 - [x] Update branch pgwire tests to pass `startup::TlsOffering::plaintext()` and `test_verifiers()` to `serve_on`, and provision a `0600` verifier file via `tools/pgwire-verifier-cli.ts` in `make test-release-forward-gates`.
 - [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/REBASE-LINEAR3-REPORT.md`.
+
+## Rebase onto origin/main (ODB-SQL-23 / PR #94 + admin loopback / PR #95)
+
+- [x] Replay `feat/raft-forward-linear3` linearly onto `origin/main` (`ef6e590`), keeping `main`'s `INSERT ... SELECT` / `generate_series`, PostgreSQL SQLSTATEs (`42601`/`42804`/`23503`), `SqlEngine::default` seeding, pgwire pre-auth/TLS boundary, and admin loopback checks alongside this branch's Raft forwarding, captured unit clock, implicit-pipeline atomicity, and `08007` close semantics.
+- [x] Wire `INSERT ... SELECT` and `generate_series` to the captured transaction/unit clock (`self.clock()` / `self.clock_micros`), execution budget / memory tracking, `order_keys`, and forwarding replay allowlist (`forward_replay_allowed`), with deterministic clock regression coverage.
+- [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/REBASE-LINEAR3B-REPORT.md`.

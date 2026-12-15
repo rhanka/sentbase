@@ -3463,11 +3463,7 @@ fn parse_order_by_mode(text: &str, column_name: fn(&str) -> String) -> OpenDbRes
     Ok(OrderBy { column, direction })
 }
 
-fn parse_predicate(
-    raw: &str,
-    columns: ExprColumns,
-    clock: Option<i64>,
-) -> OpenDbResult<Predicate> {
+fn parse_predicate(raw: &str, columns: ExprColumns, clock: Option<i64>) -> OpenDbResult<Predicate> {
     // Sprint 14: support `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=` as operators.
     // Sprint 14.C also handles `col IN (v1, v2, ...)`, `col IS NULL`, and
     // `col IS NOT NULL` as alternative predicate shapes.
