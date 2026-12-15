@@ -63,12 +63,12 @@ them never splits a statement.
         block comment, and with a comment between `FROM` and the source.
   - [x] Lot gate: `make test-node` fails on the new tests only — 301 passed, the
         two new tests failed (TEXT 25 where INT4 23 was declared).
-- [ ] **Lot 2 — Fix**
-  - [ ] Extract the comment/quote/dollar-quote skipping of `scan_placeholders`
+- [x] **Lot 2 — Fix**
+  - [x] Extract the comment/quote/dollar-quote skipping of `scan_placeholders`
         into one shared skipper and read the projection scanners through it.
-  - [ ] Drop comments from a projection item so a comment cannot make a bare
+  - [x] Drop comments from a projection item so a comment cannot make a bare
         `$n` look like an expression.
-  - [ ] Lot gate: `make test-node` green.
+  - [x] Lot gate: `make test-node` green (303 passed, 0 failed).
 - [ ] **Lot N — Final validation**
   - [ ] `make lint`, `make test-node`, `make test`, `make check`, `make scope-check`, `make check-no-python` one at a time.
   - [ ] Report in `.h2a/SQL31-REPORT.md`; commits left for conductor review (no push).
