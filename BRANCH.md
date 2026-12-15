@@ -237,3 +237,14 @@ ODB-RAFT-11).
   - [x] Negotiate the unit protocol version before sending a request (P2-2).
   - [x] Reproduce the six regressions before the fixes.
   - [x] Pass all requested gates and record the results in `.h2a/RAFT08-R4-REPORT.md`.
+
+## PR #105 review (round 5)
+
+- [ ] **Lot R5 — Catalog consistency and replay boundaries**
+  - [x] Verify the worktree scope at review head `0ab19ff`.
+  - [x] Reject embedded NUL bytes before a malformed Query can commit an implicit pipeline (P1-1).
+  - [ ] Wait for the session's applied log floor before catalog access, including COPY (P1-2).
+  - [ ] Reject changes to promised result types using the leader's result metadata (P1-3).
+  - [ ] Defer snapshot capture at extended BEGIN until the first data statement (P2-1).
+  - [ ] Budget the full expected-results array before accepting a replay prefix (P2-2).
+  - [ ] Record the failing regressions and validation results in `.h2a/RAFT08-R5-REPORT.md`.

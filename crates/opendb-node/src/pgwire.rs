@@ -3111,6 +3111,9 @@ fn cstring_payload(payload: &[u8]) -> anyhow::Result<&str> {
     let Some(sql) = payload.strip_suffix(&[0]) else {
         bail!("simple query payload is missing terminator");
     };
+    if sql.contains(&0) {
+        bail!("simple query payload contains an embedded NUL");
+    }
     std::str::from_utf8(sql).context("simple query payload is not utf8")
 }
 
@@ -5180,31 +5183,33 @@ mod tests {
     #[cfg(feature = "test-forward-auth")]
     #[tokio::test]
     async fn round_4_malformed_query_rolls_back_forwarded_pipeline() {
-        let (mut stream, leader, _leader_dir, _follower_dir) =
-            forwarding_follower_fixture(&["CREATE TABLE rollback_test (id INT PRIMARY KEY)"]).await;
-        let mut valid = b"INSERT INTO rollback_test VALUES (2)".to_vec();
-        valid.push(0);
-        let requests = [
-            parse_msg("write", "INSERT INTO rollback_test VALUES (1)", &[]),
-            bind_msg("", "write", &[], &[], &[]),
-            execute_msg("", 0),
-            frame(b'Q', b"SELECT 1"),
-            sync_msg(),
-            frame(b'Q', &valid),
-        ];
-        stream.write_all(&requests.concat()).await.unwrap();
-        let (_, error, commands) = read_query_results(&mut stream).await.unwrap();
-        assert_eq!(error.as_deref(), Some("08P01"));
-        assert_eq!(commands, ["INSERT 0 1"]);
-        // Consume through the valid Query, which runs after Sync in both cases.
-        loop {
+        for payload in [b"SELECT 1".as_slice(), b"SELECT 1\0junk\0"] {
+            let (mut stream, leader, _leader_dir, _follower_dir) =
+                forwarding_follower_fixture(&["CREATE TABLE rollback_test (id INT PRIMARY KEY)"])
+                    .await;
+            let requests = [
+                parse_msg("write", "INSERT INTO rollback_test VALUES (1)", &[]),
+                bind_msg("", "write", &[], &[], &[]),
+                execute_msg("", 0),
+                frame(b'Q', payload),
+                sync_msg(),
+            ];
+            stream.write_all(&requests.concat()).await.unwrap();
             let (_, error, commands) = read_query_results(&mut stream).await.unwrap();
-            assert_eq!(error, None);
-            if commands == ["INSERT 0 1"] {
-                break;
-            }
+            assert_eq!(
+                (error.as_deref(), leader.replay().await.unwrap().len()),
+                (Some("08P01"), 2),
+                "malformed payload {payload:?} must roll back at Sync"
+            );
+            assert_eq!(commands, ["INSERT 0 1"]);
+            assert_eq!(
+                query(&mut stream, "INSERT INTO rollback_test VALUES (2)")
+                    .await
+                    .unwrap(),
+                (0, None)
+            );
+            assert_eq!(leader.replay().await.unwrap().len(), 3);
         }
-        assert_eq!(leader.replay().await.unwrap().len(), 3);
     }
 
     #[cfg(feature = "test-forward-auth")]
