@@ -245,6 +245,6 @@ ODB-RAFT-11).
   - [x] Reject embedded NUL bytes before a malformed Query can commit an implicit pipeline (P1-1).
   - [x] Wait for the session's applied log floor before catalog access, including COPY (P1-2).
   - [x] Reject changes to promised result types using the leader's result metadata (P1-3).
-  - [ ] Defer snapshot capture at extended BEGIN until the first data statement (P2-1).
+  - [x] Defer snapshot capture at extended BEGIN until the first data statement (P2-1).
   - [ ] Budget the full expected-results array before accepting a replay prefix (P2-2).
   - [ ] Record the failing regressions and validation results in `.h2a/RAFT08-R5-REPORT.md`.
