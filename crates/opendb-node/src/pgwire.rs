@@ -4670,6 +4670,13 @@ mod tests {
         error_message_code(payload)
     }
 
+    fn frame_error_field(frames: &Frames, wanted: u8) -> Option<String> {
+        frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .and_then(|(_, payload)| error_field(payload, wanted))
+    }
+
     fn some(bytes: &[u8]) -> Option<Vec<u8>> {
         Some(bytes.to_vec())
     }
@@ -8321,5 +8328,349 @@ mod tests {
         assert_eq!(row_description_oids(&frames), vec![OID_INT4]);
         assert_eq!(completes(&frames), vec!["SELECT 2"]);
         assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2]);
+    }
+
+    async fn start_authenticated_plaintext_server() -> (SocketAddr, tempfile::TempDir) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root_range = RootRange::new(temp_dir.path());
+        root_range
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap root range");
+        let shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&root_range))
+                .await
+                .expect("open shared database"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
+        });
+        (addr, temp_dir)
+    }
+
+    /// ODB-SQL-30 Gap 2: end-to-end extended-protocol CRUD on a composite
+    /// primary key table, including binary-format INT4 and TEXT Bind parameters.
+    #[tokio::test]
+    async fn composite_primary_key_extended_protocol_crud_and_binary_params() {
+        let (addr, _guard) = start_authenticated_plaintext_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut stream,
+                "CREATE TABLE pairs (a INT, b TEXT, v TEXT, CONSTRAINT pairs_custom_pk PRIMARY KEY (a, b))"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "ins_bin",
+                    "INSERT INTO pairs VALUES ($1, $2, $3)",
+                    &[OID_INT4, OID_TEXT, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "ins_bin",
+                    &[1, 1, 1],
+                    &[some(&7_i32.to_be_bytes()), some(b"alpha"), some(b"initial")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "ins_bin",
+                    &[0, 0, 0],
+                    &[some(b"8"), some(b"beta"), some(b"second")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C2CZ");
+        assert_eq!(
+            completes(&frames),
+            vec!["INSERT 0 1".to_owned(), "INSERT 0 1".to_owned()]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "sel_key",
+                    "SELECT a, b, v FROM pairs WHERE a = $1 AND b = $2",
+                    &[OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&7_i32.to_be_bytes()), some(b"alpha")],
+                    &[1, 1, 0],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12DCZ");
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![
+                some(&7_i64.to_be_bytes()),
+                some(b"alpha"),
+                some(b"initial"),
+            ]]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "upd_val",
+                    "UPDATE pairs SET v = $1 WHERE a = $2 AND b = $3",
+                    &[OID_TEXT, OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "upd_val",
+                    &[1, 1, 1],
+                    &[some(b"updated"), some(&7_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                parse_msg(
+                    "rekey",
+                    "UPDATE pairs SET a = $1 WHERE a = $2 AND b = $3",
+                    &[OID_INT4, OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "rekey",
+                    &[1, 1, 1],
+                    &[
+                        some(&70_i32.to_be_bytes()),
+                        some(&7_i32.to_be_bytes()),
+                        some(b"alpha"),
+                    ],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C12CZ");
+        assert_eq!(
+            completes(&frames),
+            vec!["UPDATE 1".to_owned(), "UPDATE 1".to_owned()]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&7_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&70_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2C2DCZ");
+        assert_eq!(
+            rows_of(&frames),
+            vec![vec![some(b"70"), some(b"alpha"), some(b"updated")]]
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "del_key",
+                    "DELETE FROM pairs WHERE a = $1 AND b = $2",
+                    &[OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "del_key",
+                    &[1, 1],
+                    &[some(&70_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "sel_key",
+                    &[1, 1],
+                    &[some(&70_i32.to_be_bytes()), some(b"alpha")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C2CZ");
+        assert_eq!(completes(&frames), vec!["DELETE 1", "SELECT 0"]);
+    }
+
+    /// ODB-SQL-30 Gap 2: duplicate composite keys via Bind return 23505 with
+    /// the constraint name, and NULL key Bind parameters return 23502.
+    #[tokio::test]
+    async fn composite_primary_key_extended_protocol_duplicate_and_null_errors() {
+        let (addr, _guard) = start_authenticated_plaintext_server().await;
+        let (mut stream, _state) = connect(addr).await;
+        assert_eq!(
+            query(
+                &mut stream,
+                "CREATE TABLE pairs (a INT, b TEXT, v TEXT, CONSTRAINT pairs_custom_pk PRIMARY KEY (a, b))"
+            )
+            .await
+            .expect("create table"),
+            (0, None)
+        );
+
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "ins",
+                    "INSERT INTO pairs VALUES ($1, $2, $3)",
+                    &[OID_INT4, OID_TEXT, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "ins",
+                    &[1, 1, 1],
+                    &[some(&1_i32.to_be_bytes()), some(b"one"), some(b"v1")],
+                    &[],
+                ),
+                execute_msg("", 0),
+                bind_msg(
+                    "",
+                    "ins",
+                    &[1, 1, 1],
+                    &[some(&2_i32.to_be_bytes()), some(b"two"), some(b"v2")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12C2CZ");
+
+        let dup_insert = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg(
+                    "",
+                    "ins",
+                    &[1, 1, 1],
+                    &[some(&1_i32.to_be_bytes()), some(b"one"), some(b"dup")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code(&dup_insert), "23505");
+        assert_eq!(
+            frame_error_field(&dup_insert, b'M').as_deref(),
+            Some("duplicate key value violates unique constraint \"pairs_custom_pk\"")
+        );
+        assert_eq!(
+            frame_error_field(&dup_insert, b'D').as_deref(),
+            Some("Key (a, b)=(1, one) already exists.")
+        );
+
+        let dup_rekey = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "rekey",
+                    "UPDATE pairs SET a = $1, b = $2 WHERE a = $3 AND b = $4",
+                    &[OID_INT4, OID_TEXT, OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "rekey",
+                    &[1, 1, 1, 1],
+                    &[
+                        some(&1_i32.to_be_bytes()),
+                        some(b"one"),
+                        some(&2_i32.to_be_bytes()),
+                        some(b"two"),
+                    ],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code(&dup_rekey), "23505");
+        assert_eq!(
+            frame_error_field(&dup_rekey, b'M').as_deref(),
+            Some("duplicate key value violates unique constraint \"pairs_custom_pk\"")
+        );
+
+        for (label, values) in [
+            ("null first key column", vec![None, some(b"x"), some(b"v")]),
+            (
+                "null second key column",
+                vec![some(&9_i32.to_be_bytes()), None, some(b"v")],
+            ),
+        ] {
+            let frames = roundtrip(
+                &mut stream,
+                vec![
+                    bind_msg("", "ins", &[1, 1, 1], &values, &[]),
+                    execute_msg("", 0),
+                ],
+            )
+            .await;
+            assert_eq!(error_code(&frames), "23502", "{label}");
+        }
+
+        let null_update = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "null_upd",
+                    "UPDATE pairs SET b = $1 WHERE a = $2 AND b = $3",
+                    &[OID_TEXT, OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "null_upd",
+                    &[1, 1, 1],
+                    &[None, some(&1_i32.to_be_bytes()), some(b"one")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code(&null_update), "23502");
     }
 }
