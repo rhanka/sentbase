@@ -2,13 +2,18 @@
 
 Status: implemented in worktree `tmp/toolchain-slim` (branch `chore/toolchain-slim-kiri`), not pushed.
 Owner request: `sentbase-toolchain` weighed 2.48 GB and was built twice, once per Docker engine.
+Repin: worktree `tmp/tcrepin` (branch `chore/toolchain-repin-node-dev`) moves the `nodedev` base to the
+`2026-12-14` security rollout — Node 26.15.0, npm 11.21.3 — see
+"Repin to the 2026-12-14 security rollout" below.
 
 ## What changed
 
 - `tools/Dockerfile.pins`: new stage `nodedev` —
   `ghcr.io/rhanka/base/node-dev@sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51`
-  (apko + Wolfi, cosign-signed, SBOM + provenance, Node 26.13.1 built in, no Python interpreter or
-  package). 87 MB in the local store. The `rust`, `node`, `musl` and `actionlint` stages stay: `musl` and
+  on the `2026-11-24` rollout (apko + Wolfi, cosign-signed, SBOM + provenance, Node 26.13.1 built in, no
+  Python interpreter or package), moved to the `2026-12-14` rollout on this branch (Node 26.15.0, see
+  below). The image is pulled by the build and dropped again by the admission scan (`KEEP=1` keeps it).
+  The `rust`, `node`, `musl` and `actionlint` stages stay: `musl` and
   `actionlint` are used unchanged, and `rust`/`node` are kept as register and rule 8 inputs.
 - `Makefile` (`toolchain`): the image is now `FROM` the `nodedev` pin plus six exact Wolfi packages
   (`TOOLCHAIN_APK`). The two-stage node copy, `rustup component add` and the `rust:bookworm` base are gone;
@@ -38,7 +43,7 @@ Owner request: `sentbase-toolchain` weighed 2.48 GB and was built twice, once pe
 
 | Input | Pinned value | Where |
 |---|---|---|
-| Base image | `ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` | `tools/Dockerfile.pins`, stage `nodedev` |
+| Base image | `ghcr.io/rhanka/base/node-dev@sha256:11975b72…62f2dd` (2026-12-14 rollout) | `tools/Dockerfile.pins`, stage `nodedev` |
 | Rust, clippy, rustfmt | `rust-1.100=1.100.1-r1` | `Makefile`, `TOOLCHAIN_APK` |
 | C compiler | `gcc=16.2.0-r5` | `Makefile`, `TOOLCHAIN_APK` |
 | Linker | `binutils=2.47-r4` | `Makefile`, `TOOLCHAIN_APK` |
@@ -69,16 +74,54 @@ That failure is the bump signal, and the procedure is:
 5. No mirror, no snapshot and no credential is involved. The pins cover the six direct packages; the
    transitive ones come from the same rolling repository at build time.
 
+## Repin to the 2026-12-14 security rollout
+
+`rhanka/base-images` published rollout `2026-12-14`
+(`chore(rollout): 2026-12-14 config-change, initial (security)`, commit `8f3be71`): `rollout.json`
+moves `node-dev` from `sha256:c5040cd5…5b51` to `sha256:11975b72…62f2dd`, lockSha256 `79a10617…a0249`,
+on the Node.js 26.15.0 security release with npm moved to tar 8. This branch follows that pin.
+
+- `tools/Dockerfile.pins`, stage `nodedev`: new digest, comment updated to Node 26.15.0 and to what the
+  new npm ships. One file changes; `rust`, `node`, `musl` and `actionlint` keep their digests.
+- `TOOLCHAIN_APK` does **not** move. `apk add --simulate` on the new base resolves all six exact pins —
+  `rust-1.100 1.100.1-r1`, `gcc 16.2.0-r5`, `binutils 2.47-r4`, `glibc-2.44-dev 2.44-r25`,
+  `make 4.4.1-r14`, `grep 3.12-r12` — in 21 packages, 1 215 MiB in 75 packages, with no downgrade
+  proposed. The new base points at the same `https://packages.wolfi.dev/os` index, so the base bump is
+  not a package bump and the `Makefile` stays untouched (`BR01-EX1` closed).
+- Tag by construction: `sentbase-toolchain:v1-a01e17675fb50ef1` (was `v1-1f5b8f6f8bbbcabb`).
+- What the base now carries: node `v26.15.0`, npm `11.21.3`, 54 apk packages (was 52: the rollout adds
+  `glibc-2.44-iconv-common` and `wolfi-openssl-cbom`), no Python interpreter, no Python apk package.
+  The 11 node-gyp `gyp/` scripts are gone; one `.py` file is left,
+  `/usr/lib/libstdc++.so.6.0.36-gdb.py`, libstdc++'s GDB pretty-printer (not executable, no shebang), so
+  the new evidence's `python` block is empty and the `python-present` reason disappears.
+- Sizes on ambient `kiri`: `docker image inspect .Size` 434 995 807 B → 437 395 689 B (+2 399 882 B,
+  +0.55 %), `docker images` SIZE 435 MB → 437 MB. The delta is the base: the recipe, the six packages
+  and the tag inputs are otherwise identical.
+- Versions in the built image: node 26.15.0, npm 11.21.3, rustc/cargo 1.100.1 (2026-11-25),
+  gcc (Wolfi 16.2.0-r5) 16.2.0, GNU Make 4.4.1, GNU grep 3.12, apk-tools 2.14.13, 75 installed packages
+  (was 71). The toolchain image's own `.py` files (17) are the `rust-1.100` `rustlib` pretty-printers and
+  gcc's libstdc++/libisl GDB helpers; there is still no interpreter to run any of them.
+- Admission: evidence `admission/evidence/images/11975b72…62f2dd.json` (54 apk packages,
+  `os-release` wolfi/20230201, empty `python` block, closure verified) replaces the `c5040cd5…5b51` file,
+  which the pin set no longer covers (`orphan-evidence` drift otherwise — one evidence file per pinned
+  digest). `make admission-verdicts`: the `toolchain` row verdict is **blocked**, as it was before,
+  recorded as-is: 27 reasons (22 `copyleft`, 5 `licence-not-allowed`), `python-present` dropped and
+  `glibc-2.44-iconv-common` added. The register totals do not move: 419 subjects, 51 blocked,
+  356 conforming, 12 exception-received; `admission/REPORT.md` now shows Python `no` for this row.
+  No waiver: the scope is outside `policy.gatedScopes`, and every toolchain image on `main` is blocked.
+- `make check-base-pull` on the new digest: `ghcr anonymous pull: rhanka/base/node-dev@sha256:11975b72… -> HTTP 200`.
+
 ## CI can pull the base anonymously
 
 CI builds this image in every `make` job with `permissions: contents: read`,
 `persist-credentials: false` and no registry login step, so the base must be readable with no credential.
 `make check-base-pull` proves it with two unauthenticated calls: a pull token for
 `repository:rhanka/base/node-dev:pull`, then a manifest HEAD carrying that token (fed to `curl` through
-stdin, never printed and never an argument). Result on `c5040cd5…5b51`: `HTTP 200` — anonymous pull
-confirmed; the same target returns `403` on a private repository name and `404` on a wrong digest, so the
-result is not a blanket pass. Independently, `docker --config <empty dir> manifest inspect
-ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` resolved the OCI index with an empty credential store.
+stdin, never printed and never an argument). Result: `HTTP 200` on `c5040cd5…5b51` and on
+`11975b72…62f2dd` — anonymous pull confirmed; the same target returns `403` on a private repository name
+and `404` on a wrong digest, so the result is not a blanket pass. Independently, `docker --config <empty dir>
+manifest inspect ghcr.io/rhanka/base/node-dev@sha256:c5040cd5…5b51` resolved the OCI index with an empty
+credential store.
 
 The `lint` job of `.github/workflows/ci.yml` runs `make check-base-pull`, so a CI run repeats the proof on a
 clean runner; `make check` stays offline. What that target cannot prove is the blob pull and the build that
@@ -89,9 +132,9 @@ follow: the first CI run on this branch is the merge gate for those.
 Wolfi ships `rust-1.100` 1.100.1 and provides `cmd:cargo-clippy`/`cmd:cargo-fmt`, i.e. clippy and rustfmt are
 in the package. 1.100.1 is the current stable series (the previous image pinned rustup 1.100.0) and satisfies
 `edition = "2024"` (needs ≥1.85). The workspace builds, lints and tests on it without a single change, so no
-checksum-verified `rustup-init` was needed. Versions in the image: rustc/cargo 1.100.1, clippy 0.1.100,
-rustfmt 1.11.0-stable, node 26.13.1, npm 11.21.2, gcc 16.2.0-r5, binutils 2.47-r4, glibc 2.44-dev,
-libLLVM 22.1.8.
+checksum-verified `rustup-init` was needed. Versions in the image at the time of the switch: rustc/cargo
+1.100.1, clippy 0.1.100, rustfmt 1.11.0-stable, node 26.13.1, npm 11.21.2, gcc 16.2.0-r5, binutils 2.47-r4,
+glibc 2.44-dev, libLLVM 22.1.8 (the repin below moves node and npm only, to 26.15.0 and 11.21.3).
 
 `rust-toolchain.toml` is inert in this image: a non-rustup cargo never reads it, and the Wolfi package is
 the single source of the compiler. `tools/check-image-inputs.mjs` now fails when the two drift apart — a
@@ -112,11 +155,17 @@ pins cost no size: the four-package recipe measured 434,038,064 B, `make` adds 0
 old image stays in the `default` store until someone prunes it:
 `docker --context default rmi sentbase-toolchain:v1-236ca2b21a959ca8` (not run here).
 
+The `2026-12-14` repin adds 2 399 882 B (+0.55 %): 434 995 807 B on `v1-1f5b8f6f8bbbcabb`
+(`c5040cd5…5b51`) against 437 395 689 B on `v1-a01e17675fb50ef1` (`11975b72…62f2dd`), both measured with
+`docker image inspect .Size` on ambient `kiri`. The recipe and the six packages are identical on both
+sides, so the delta is the base's own two extra packages.
+
 ## Timings (ambient `kiri`, CLI serialised, `nice -n 19`)
 
 | Command | before | after |
 |---|---|---|
 | `make toolchain` | 25.7 s with every layer in the build cache | 97.2 s from scratch (apk add 50.7 s, layer export 45.1 s); 65.4 s to rebuild the exact-pin recipe with the base layers already in the store; 0.02 s once the tag exists |
+| `make toolchain` after the `2026-12-14` repin | — | 101 s from `make` to the built tag: base pull 18 s, `apk add` 30 s, layer export 44 s (the base layers were cold; the tag did not exist) |
 | `make lint` | 5.7 s warm | 43.4 s on the first run after the switch (workspace recheck), 7.8 s warm |
 | `make test-node` | 50.2 s warm | 3.3 s warm (187 tests) |
 | `make test` | not measured | 250.7 s, green |
@@ -141,6 +190,13 @@ load (one run was killed externally after 1 381 s and the next went through unch
   (`event-listener`, `rustix`, `tokio`) and 4 yanked (`pin-project-lite`, `serde`, `serde_core`,
   `serde_derive`). `make sbom`: regenerated `admission/sbom/*.cdx.json` and left `git status` clean, so
   no SBOM drift against the committed files.
+
+Gates re-run on `v1-a01e17675fb50ef1` (`2026-12-14` base), one at a time behind the `kiri` fleet lock,
+03:29:26Z → 03:33:00Z, all exit 0: `make lint` 26 s, `make test` 62 s (792 cargo tests: 4 + 52 + 308 + 3 +
+45 + 249 + 121 + 10, no failure), `make check-ts` 4 s, `make vitest` 78 s (83 files, 1 526 tests),
+`make check` 41 s (whole pipeline, including `test-workflow`, `test-attribution`, `check-image-inputs`,
+`test-image-inputs`, `check-admission` and the 423 admission unit tests), `make scope-check`,
+`make check-no-python`, `make check-attribution` on `origin/main..HEAD`.
 
 ## Admission
 
@@ -171,11 +227,25 @@ Pin usage after the switch: `nodedev`, `musl` and `actionlint` are read by the `
 by `tools/check-image-inputs.mjs` only (every stage must stay digest-pinned), and `node` also feeds admission rule 8.
 They stay in place, unused as build inputs.
 
+On the `2026-12-14` repin the register moves by one scan: `admission/evidence/images/11975b72…62f2dd.json`
+replaces the `c5040cd5…5b51` file (one evidence file per pinned digest; the old one becomes
+`orphan-evidence` drift), and `make admission-verdicts` recomputes `verdicts.json` and `REPORT.md`. The
+`toolchain` row is still **blocked**, still without a covering decision, and now reads 27 reasons: 22
+`copyleft` (the same 21 plus `glibc-2.44-iconv-common`) and the same 5 `licence-not-allowed`. The
+`python-present` reason is gone — the base's `python` block is empty — and `admission/REPORT.md` shows
+Python `no` on that row. Totals do not move: 419 subjects, 51 blocked, 356 conforming, 12
+exception-received. Rule 8 reads the new base's own scan, `nodejs-26-official` 26.15.0-r0, and the
+scope stays outside `policy.gatedScopes`, so no waiver is opened and no gate fails on it.
+
 ## Rollback
 
 `git revert` the code commits: the pins and the inline `toolchain` recipe come back byte for byte, and the
 old image still exists on `kiri` as `sentbase-toolchain:v1-236ca2b21a959ca8` (also tagged `bench-before`, the
 baseline copy). No other target changed behaviour.
+
+For the `2026-12-14` repin, `git revert` of the pin and admission commits restores `c5040cd5…5b51`, the
+old evidence file and the previous verdicts in one step; `sentbase-toolchain:v1-1f5b8f6f8bbbcabb` still
+builds from that digest, and the new image `v1-a01e17675fb50ef1` stays usable if the revert is reverted.
 
 ## Proposal for the `rhanka/base-images` owner
 
