@@ -232,5 +232,5 @@ ODB-RAFT-11).
   - [ ] Forward simple and extended COPY with its pinned layout and cumulative byte limit (P1-2, P2-3).
   - [x] Roll back an implicit pipeline after a malformed Query (P1-3).
   - [x] Preserve the leader's SQLSTATE across forwarding (P2-1).
-  - [ ] Negotiate the unit protocol version before sending a request (P2-2).
+  - [x] Negotiate the unit protocol version before sending a request (P2-2).
   - [ ] Reproduce the six regressions before the fixes and pass all requested gates.
