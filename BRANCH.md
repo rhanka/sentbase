@@ -73,20 +73,26 @@ and verdict for that digest, and re-prove the size, the anonymous pull and the g
     (`rust-1.100 1.100.1-r1`, `gcc 16.2.0-r5`, `binutils 2.47-r4`, `glibc-2.44-dev 2.44-r25`,
     `make 4.4.1-r14`, `grep 3.12-r12`), 21 direct-plus-transitive packages, 1 215 MiB in 75 packages,
     no downgrade: the six pins stay.
-- [ ] **Lot 1 — Repin and rebuild**
-  - [ ] `tools/Dockerfile.pins`: `nodedev` digest `c5040cd5…5b51` → `11975b72…62f2dd`, comment updated
-    to Node 26.15.0 and to the gyp `gyp/` removal.
-  - [ ] `make toolchain` on the new digest; record the new tag, `.Size`, `docker images` SIZE and the
+- [x] **Lot 1 — Repin and rebuild**
+  - [x] `tools/Dockerfile.pins`: `nodedev` digest `c5040cd5…5b51` → `11975b72…62f2dd`, comment updated
+    to Node 26.15.0 and to the gyp `gyp/` removal (one `.py` file left: libstdc++'s gdb.py).
+  - [x] `make toolchain` on the new digest; record the new tag, `.Size`, `docker images` SIZE and the
     version probe (`node -v`, `npm -v`, `rustc -V`, `gcc`, `make`, `grep`, `apk list -I` count).
-  - [ ] Lot gate: `make check-image-inputs` + `make test-image-inputs`.
-- [ ] **Lot 2 — Admission for the new digest**
-  - [ ] `make admission-scan IMAGES=…node-dev…` for `11975b72…62f2dd`.
-  - [ ] Drop `admission/evidence/images/c5040cd5…5b51.json`, which the unchanged pin set no longer
+    Tag `sentbase-toolchain:v1-a01e17675fb50ef1`, 437 395 689 B (437 MB) against 434 995 807 B
+    (435 MB) on the old pin; node 26.15.0, npm 11.21.3, rustc/cargo 1.100.1, gcc 16.2.0-r5,
+    GNU make 4.4.1, grep 3.12, apk-tools 2.14.13, 75 installed packages (base 54).
+  - [x] Lot gate: `make check-image-inputs` + `make test-image-inputs` (green).
+- [x] **Lot 2 — Admission for the new digest**
+  - [x] `make admission-scan IMAGES=…node-dev…` for `11975b72…62f2dd` (new evidence, 54 apk packages,
+    `os-release` wolfi/20230201, empty `python` block).
+  - [x] Drop `admission/evidence/images/c5040cd5…5b51.json`, which the unchanged pin set no longer
     covers (`orphan-evidence` drift otherwise).
-  - [ ] `make admission-verdicts`; record the `toolchain` row verdict as-is.
-  - [ ] Lot gate: `make check-admission` + `make check-admission-offline`.
+  - [x] `make admission-verdicts`; the `toolchain` row verdict stays **blocked**, recorded as-is
+    (27 reasons: 22 copyleft, 5 licence-not-allowed; `python-present` gone, `glibc-2.44-iconv-common`
+    new). Register: 419 subjects, 51 blocked, 356 conforming, 12 exception-received.
+  - [x] Lot gate: `make check-admission` + `make check-admission-offline` (green).
 - [ ] **Lot 3 — Gates, one at a time**
-  - [ ] `make check-base-pull` (anonymous pull of the new digest).
+  - [x] `make check-base-pull` (anonymous pull of the new digest: `HTTP 200`).
   - [ ] `make lint`, then `make test`, then `make check-ts`, then `make vitest`.
   - [ ] `make check` (full pipeline), then `make scope-check`, then `make check-no-python`.
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.

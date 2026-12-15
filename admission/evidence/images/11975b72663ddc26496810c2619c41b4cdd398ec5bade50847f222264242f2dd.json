@@ -4,17 +4,17 @@
   "binaries": {},
   "config": {
     "diffIds": [
-      "sha256:a9af55cb8d2cb40eae5f01877d0728c35d815bbb584da21fe2d6df1ba9fb935a",
-      "sha256:84d5da8f8e8e81619e657118deef285aae72796260dcbe1406173f800cf71919",
-      "sha256:22c1a09d34fc8fe48d939d837b46c074ff0a1af4828a5aff0b64241ef436a6ce",
-      "sha256:44f57715d533273cdbbf256f70207ba8d25ca3cf38e293ec573c3c0507d88a23",
+      "sha256:e6ede99724e41ce000419059e8f77e851834d9e1720ee45075594e97a39f303e",
+      "sha256:b56bd20c76c98af347d5d47cd91116609c91dffd4160de0796bc8b71a6ab1e0c",
+      "sha256:dfc15ee856fe741b2cb0237521d6c47ba6d039e5d74efb1cf5ed1c141f63e7be",
+      "sha256:27f2349c9d31f5fabe0a0fa533410f7b971445388e62a546c2c1da5cc140001f",
       "sha256:72a8856cd873a97bb9a0619852c2abf00aac66e689c6dd79c0881ebbdcefb45d",
       "sha256:fb651c64ed16c13b778f8857959c5737b009d218354290c119cc7fd7d7761071",
       "sha256:9c9847b3ed9c052a1c20854edd4a78634caaf956a2badf1b17d5b367c694e57e",
       "sha256:ca2acfe5184d49eff3d45bbfa4aad140cad89c52f241d8fd00e9414683f4659b",
       "sha256:3908c7bd49a30312878dae9324ed918480dc51b2d888cb57c54740217ddd10a1",
-      "sha256:c3bd1b46202dbec84be10e785fead8392b15632874dfd5cea2e4cbe8d38a17e8",
-      "sha256:16bf9a91bbf9f13d86214158cc17eb73a1045dc2032a0a7303d6fc78afc7abef"
+      "sha256:dbdb067535dc389f7311fb53b7e66eaa5150dbb21b56603b0a85ff550148271e",
+      "sha256:fec3379c63d8dbbae34d6bbe52375ba8c2564da0420fb89db401a54900bd88fd"
     ],
     "env": {
       "HOME": "/home/nonroot",
@@ -22,15 +22,15 @@
       "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"
     },
     "labels": {
-      "dev.rhanka.base.lock-sha256": "f8f719d35666048424873990e8b0f37beac40254a5d8b5c541913f1dfce0af4d",
+      "dev.rhanka.base.lock-sha256": "79a106179ceea4060e0cadb424a2f941d33e88754aa6aede1cc5c1a6a2da0249",
       "dev.rhanka.base.track": "26",
-      "org.opencontainers.image.created": "2026-11-24T16:09:16Z",
+      "org.opencontainers.image.created": "2026-12-14T12:59:28Z",
       "org.opencontainers.image.source": "https://github.com/rhanka/base-images",
       "org.opencontainers.image.title": "ghcr.io/rhanka/base/node-dev",
       "org.opencontainers.image.vendor": "rhanka"
     }
   },
-  "fileBytes": 233134815,
+  "fileBytes": 239346501,
   "inventoryBinaries": {
     "pg_dump": [],
     "pg_restore": []
@@ -79,7 +79,7 @@
       ],
       "name": "ca-certificates-bundle",
       "origin": "apk",
-      "version": "20261020-r1"
+      "version": "20261118-r0"
     },
     {
       "families": [],
@@ -109,7 +109,7 @@
       ],
       "name": "git",
       "origin": "apk",
-      "version": "2.56.1-r1"
+      "version": "2.56.1-r4"
     },
     {
       "families": [],
@@ -119,7 +119,17 @@
       ],
       "name": "glibc-2.44",
       "origin": "apk",
-      "version": "2.44-r25"
+      "version": "2.44-r35"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-2.1-or-later"
+      ],
+      "name": "glibc-2.44-iconv-common",
+      "origin": "apk",
+      "version": "2.44-r35"
     },
     {
       "families": [],
@@ -129,7 +139,7 @@
       ],
       "name": "glibc-2.44-locale-posix",
       "origin": "apk",
-      "version": "2.44-r25"
+      "version": "2.44-r35"
     },
     {
       "families": [],
@@ -179,7 +189,7 @@
       ],
       "name": "ld-linux-2.44",
       "origin": "apk",
-      "version": "2.44-r25"
+      "version": "2.44-r35"
     },
     {
       "families": [],
@@ -239,7 +249,7 @@
       ],
       "name": "libcrypt1-2.44",
       "origin": "apk",
-      "version": "2.44-r25"
+      "version": "2.44-r35"
     },
     {
       "families": [],
@@ -249,7 +259,7 @@
       ],
       "name": "libcurl-openssl4",
       "origin": "apk",
-      "version": "8.23.0-r4"
+      "version": "8.24.0-r0"
     },
     {
       "families": [],
@@ -299,7 +309,7 @@
       ],
       "name": "libldap-2.7",
       "origin": "apk",
-      "version": "2.7.2-r1"
+      "version": "2.7.2-r2"
     },
     {
       "families": [],
@@ -339,7 +349,7 @@
       ],
       "name": "libselinux",
       "origin": "apk",
-      "version": "3.11-r3"
+      "version": "3.12.1-r0"
     },
     {
       "families": [],
@@ -349,7 +359,7 @@
       ],
       "name": "libsepol",
       "origin": "apk",
-      "version": "3.11-r4"
+      "version": "3.12-r1"
     },
     {
       "families": [],
@@ -409,7 +419,7 @@
       ],
       "name": "ncurses",
       "origin": "apk",
-      "version": "6.6.20261121-r0"
+      "version": "6.6.20261212-r0"
     },
     {
       "families": [],
@@ -419,7 +429,7 @@
       ],
       "name": "ncurses-terminfo-base",
       "origin": "apk",
-      "version": "6.6.20261121-r0"
+      "version": "6.6.20261212-r0"
     },
     {
       "families": [],
@@ -449,7 +459,7 @@
       ],
       "name": "nodejs-26-official",
       "origin": "apk",
-      "version": "26.13.1-r0"
+      "version": "26.15.0-r0"
     },
     {
       "families": [],
@@ -459,7 +469,7 @@
       ],
       "name": "nodejs-26-official-npm",
       "origin": "apk",
-      "version": "26.13.1-r0"
+      "version": "26.15.0-r0"
     },
     {
       "families": [],
@@ -479,7 +489,7 @@
       ],
       "name": "openssl-4.0-libcrypto",
       "origin": "apk",
-      "version": "4.0.3-r8"
+      "version": "4.0.4-r4"
     },
     {
       "families": [],
@@ -489,7 +499,7 @@
       ],
       "name": "openssl-4.0-libssl",
       "origin": "apk",
-      "version": "4.0.3-r8"
+      "version": "4.0.4-r4"
     },
     {
       "families": [],
@@ -499,7 +509,7 @@
       ],
       "name": "openssl-provider-legacy-allowed",
       "origin": "apk",
-      "version": "4.1.0-r1"
+      "version": "4.1.1-r0"
     },
     {
       "families": [],
@@ -519,7 +529,7 @@
       ],
       "name": "sqlite-libs",
       "origin": "apk",
-      "version": "3.54.1-r1"
+      "version": "3.55.0-r0"
     },
     {
       "families": [],
@@ -555,16 +565,26 @@
       "families": [],
       "licenceSource": "apk-L",
       "licences": [
+        "Apache-2.0"
+      ],
+      "name": "wolfi-openssl-cbom",
+      "origin": "apk",
+      "version": "1-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
         "MPL-2.0 AND MIT"
       ],
       "name": "zlib",
       "origin": "apk",
-      "version": "1.4-r0"
+      "version": "1.4-r1"
     }
   ],
-  "pinnedDigest": "sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51",
+  "pinnedDigest": "sha256:11975b72663ddc26496810c2619c41b4cdd398ec5bade50847f222264242f2dd",
   "platform": "linux/amd64",
-  "platformManifestDigest": "sha256:1776fbf5ae9f035c45a3e371dd6e59ce75a49c5f4b0b510b1e34aacaad233a75",
+  "platformManifestDigest": "sha256:9325a26ed1cda441c2a57676f5d191cf616639c24d4f88e3c41d64e65c99b80d",
   "postgres": {
     "clientPackage": null,
     "major": null,
@@ -575,19 +595,7 @@
     "libraries": [],
     "markers": [],
     "packages": [],
-    "shebangs": [
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/gyp_main.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/MSVSSettings_test.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/__init__.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/common_test.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/easy_xml_test.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/flock_tool.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/generator/msvs_test.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/input_test.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/mac_tool.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/pylib/gyp/win_tool.py",
-      "/usr/lib/node_modules/npm/node_modules/node-gyp/gyp/test_gyp.py"
-    ]
+    "shebangs": []
   },
   "scanner": {
     "version": 2
