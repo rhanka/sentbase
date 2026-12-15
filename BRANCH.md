@@ -91,11 +91,13 @@ and verdict for that digest, and re-prove the size, the anonymous pull and the g
     (27 reasons: 22 copyleft, 5 licence-not-allowed; `python-present` gone, `glibc-2.44-iconv-common`
     new). Register: 419 subjects, 51 blocked, 356 conforming, 12 exception-received.
   - [x] Lot gate: `make check-admission` + `make check-admission-offline` (green).
-- [ ] **Lot 3 — Gates, one at a time**
+- [x] **Lot 3 — Gates, one at a time**
   - [x] `make check-base-pull` (anonymous pull of the new digest: `HTTP 200`).
-  - [ ] `make lint`, then `make test`, then `make check-ts`, then `make vitest`.
-  - [ ] `make check` (full pipeline), then `make scope-check`, then `make check-no-python`.
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [x] `make lint`, then `make test`, then `make check-ts`, then `make vitest` (26 s, 62 s with 792 cargo
+    tests, 4 s, 78 s with 83 files / 1 526 tests; all exit 0).
+  - [x] `make check` (full pipeline, 41 s), then `make scope-check`, then `make check-no-python`
+    (all exit 0).
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (exit 0).
 - [ ] **Lot 4 — Note, report, close**
   - [ ] `docs/notes/toolchain-image-2026-12-14.md`: base row, Node/npm versions, size before/after,
     admission numbers, and the record of why the six package pins did not move.
