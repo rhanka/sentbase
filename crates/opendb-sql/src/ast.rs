@@ -224,7 +224,7 @@ pub enum Statement {
         /// `None` fills every table column, in declaration order.
         columns: Option<Vec<String>>,
         options: CopyOptions,
-        data: String,
+        data: std::sync::Arc<String>,
         /// Layout and limits pinned by the wire layer at `CopyInResponse`; `None`
         /// for a statement executed outside the copy sub-protocol.
         binding: Option<CopyBinding>,
@@ -490,6 +490,11 @@ impl Statement {
     /// and `CopyDone` to a `COPY ... FROM STDIN` statement. Any other
     /// statement is returned unchanged.
     pub fn with_copy_data(self, data: String) -> Self {
+        self.with_shared_copy_data(std::sync::Arc::new(data))
+    }
+
+    /// Attaches shared COPY input to a statement replayed from a write unit.
+    pub fn with_shared_copy_data(self, data: std::sync::Arc<String>) -> Self {
         match self {
             Self::CopyFromStdin {
                 table,
