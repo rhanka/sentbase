@@ -572,8 +572,10 @@ async fn handle_connection(
                         }
                     },
                     Err(error) => {
-                        // A malformed Query is an error, not a dropped connection.
                         session.note_error();
+                        // A protocol error inside an extended pipeline must
+                        // roll back at Sync and discard messages until then.
+                        session.failed = session.txn == TxnState::Implicit;
                         let mut buffer = Vec::new();
                         push_error_response_with_sqlstate(
                             &mut buffer,
@@ -582,7 +584,9 @@ async fn handle_connection(
                             None,
                             None,
                         )?;
-                        push_ready_for_query(&mut buffer, session.txn)?;
+                        if !session.failed {
+                            push_ready_for_query(&mut buffer, session.txn)?;
+                        }
                         write_and_flush(&mut stream, &buffer).await?;
                     }
                 }
@@ -5012,13 +5016,15 @@ mod tests {
         server.shutdown().await.expect("shutdown");
     }
 
-    /// PR #90 review P1-1: an extended pipeline on a forwarding follower must
-    /// remain ONE implicit transaction: a late failure leaves zero rows on the
-    /// leader, writes stay invisible before Sync, and a prepared CREATE TABLE
-    /// succeeds inside its implicit pipeline.
     #[cfg(feature = "test-forward-auth")]
-    #[tokio::test]
-    async fn pipeline_is_atomic_until_sync_on_forwarding_follower() {
+    async fn forwarding_follower_fixture(
+        schema: &[&str],
+    ) -> (
+        TcpStream,
+        Arc<RootRange>,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
         use crate::database::Database;
         use opendb_consensus::forward::{ForwardHandler, ForwardServer};
         use opendb_consensus::root_range::RootRangeAuthority;
@@ -5033,27 +5039,19 @@ mod tests {
                 .await
                 .expect("open leader"),
         );
-        {
-            let mut leader_db = Database::attach((*leader_shared).clone())
-                .await
-                .expect("attach leader");
-            leader_db
-                .execute(parse("CREATE TABLE fwd_atomic (id INT PRIMARY KEY)").expect("parse"))
-                .await
-                .expect("create table on leader");
-        }
-        // Seed the follower's local catalog with the same schema so Parse
-        // resolves `fwd_atomic`, mirroring a replicated follower.
         let seed_root = RootRange::new(follower_dir.path());
         let seed_shared = SharedDatabase::open_with_root_range(Arc::clone(&seed_root))
             .await
             .expect("open seed");
-        {
-            let mut seed_db = Database::attach(seed_shared).await.expect("attach seed");
-            seed_db
-                .execute(parse("CREATE TABLE fwd_atomic (id INT PRIMARY KEY)").expect("parse"))
-                .await
-                .expect("create table on follower");
+        // Seed both catalogs like replicas caught up to the same WAL prefix.
+        for shared in [(*leader_shared).clone(), seed_shared] {
+            let mut database = Database::attach(shared).await.expect("attach");
+            for sql in schema {
+                database
+                    .execute(parse(sql).expect("parse schema"))
+                    .await
+                    .expect("seed schema");
+            }
         }
         drop(seed_root);
 
@@ -5098,7 +5096,16 @@ mod tests {
             .await;
         });
 
-        let (mut stream, _state) = connect(addr).await;
+        let (stream, _) = connect(addr).await;
+        (stream, leader_root, leader_dir, follower_dir)
+    }
+
+    /// An extended pipeline on a forwarding follower commits only at Sync.
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn pipeline_is_atomic_until_sync_on_forwarding_follower() {
+        let (mut stream, leader_root, _leader, _follower) =
+            forwarding_follower_fixture(&["CREATE TABLE fwd_atomic (id INT PRIMARY KEY)"]).await;
 
         // 1. Failing second INSERT rolls back the first on the leader.
         let frames = roundtrip(
@@ -5185,6 +5192,36 @@ mod tests {
             5,
             "bootstrap + create + 2 inserts + forwarded CREATE TABLE"
         );
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_malformed_query_rolls_back_forwarded_pipeline() {
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&["CREATE TABLE rollback_test (id INT PRIMARY KEY)"]).await;
+        let mut valid = b"INSERT INTO rollback_test VALUES (2)".to_vec();
+        valid.push(0);
+        let requests = [
+            parse_msg("write", "INSERT INTO rollback_test VALUES (1)", &[]),
+            bind_msg("", "write", &[], &[], &[]),
+            execute_msg("", 0),
+            frame(b'Q', b"SELECT 1"),
+            sync_msg(),
+            frame(b'Q', &valid),
+        ];
+        stream.write_all(&requests.concat()).await.unwrap();
+        let (_, error, commands) = read_query_results(&mut stream).await.unwrap();
+        assert_eq!(error.as_deref(), Some("08P01"));
+        assert_eq!(commands, ["INSERT 0 1"]);
+        // Consume through the valid Query, which runs after Sync in both cases.
+        loop {
+            let (_, error, commands) = read_query_results(&mut stream).await.unwrap();
+            assert_eq!(error, None);
+            if commands == ["INSERT 0 1"] {
+                break;
+            }
+        }
+        assert_eq!(leader.replay().await.unwrap().len(), 3);
     }
 
     /// PR #90 review P1-1: prepared COPY FROM STDIN succeeds on a Raft leader

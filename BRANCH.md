@@ -224,3 +224,13 @@ ODB-RAFT-11).
 - [x] Replay `feat/raft-forward-linear3` linearly onto `origin/main` (`ef6e590`), keeping `main`'s `INSERT ... SELECT` / `generate_series`, PostgreSQL SQLSTATEs (`42601`/`42804`/`23503`), `SqlEngine::default` seeding, pgwire pre-auth/TLS boundary, and admin loopback checks alongside this branch's Raft forwarding, captured unit clock, implicit-pipeline atomicity, and `08007` close semantics.
 - [x] Wire `INSERT ... SELECT` and `generate_series` to the captured transaction/unit clock (`self.clock()` / `self.clock_micros`), execution budget / memory tracking, `order_keys`, and forwarding replay allowlist (`forward_replay_allowed`), with deterministic clock regression coverage.
 - [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/REBASE-LINEAR3B-REPORT.md`.
+
+## PR #99 review (round 4)
+
+- [ ] **Lot R4 — Replay catalog, COPY, and protocol handling**
+  - [ ] Resolve Parse, Bind, Describe, and COPY layout against the open unit's catalog (P1-1).
+  - [ ] Forward simple and extended COPY with its pinned layout and cumulative byte limit (P1-2, P2-3).
+  - [x] Roll back an implicit pipeline after a malformed Query (P1-3).
+  - [ ] Preserve the leader's SQLSTATE across forwarding (P2-1).
+  - [ ] Negotiate the unit protocol version before sending a request (P2-2).
+  - [ ] Reproduce the six regressions before the fixes and pass all requested gates.
