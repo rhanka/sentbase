@@ -753,8 +753,8 @@ async fn handle_sync(
 /// Runs one statement under the connection's transaction state machine
 /// (`I/T/E`): BEGIN/COMMIT/ROLLBACK bookkeeping, 25P02 inside an aborted
 /// block, and portal teardown when a transaction ends. `origin` is the SQL
-/// text the client sent, kept so a follower can forward the unit as text; a
-/// COPY passes `None` because its rows live in the statement, not in the text.
+/// text the client sent, kept so a follower can forward the unit. COPY also
+/// carries its rows and the pinned target layout.
 async fn run_statement(
     database: &mut Session,
     session: &mut ExtendedSession,
@@ -2169,7 +2169,7 @@ async fn execute_copy_portal(
     match collect_copy_data(stream, database, session, statement, copy_limits).await? {
         CopyIn::Payload { statement, data } => {
             let result =
-                run_statement(database, session, statement.with_copy_data(data), None).await;
+                run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
             match result {
                 Ok(QueryResult::Command { tag }) => {
                     portal.state = PortalState::Done { tag: tag.clone() };
@@ -2827,7 +2827,8 @@ async fn execute_simple_query(
 
     let (result, tag) = match parse_at(sql, statement_clock(database)) {
         Ok(statement @ Statement::CopyFromStdin { .. }) => {
-            return run_copy_from_stdin(stream, database, session, statement, copy_limits).await;
+            return run_copy_from_stdin(stream, database, session, sql, statement, copy_limits)
+                .await;
         }
         Ok(statement) => {
             let tag = TagKind::of(&statement);
@@ -3002,13 +3003,14 @@ async fn run_copy_from_stdin(
     stream: &mut dyn ConnectionStream,
     database: &mut Session,
     session: &mut ExtendedSession,
+    sql: &str,
     statement: Statement,
     copy_limits: CopyLimits,
 ) -> anyhow::Result<bool> {
     match collect_copy_data(stream, database, session, statement, copy_limits).await? {
         CopyIn::Payload { statement, data } => {
             let result =
-                run_statement(database, session, statement.with_copy_data(data), None).await;
+                run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
             let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
             let notices = std::mem::take(&mut session.notices);
             write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
@@ -5209,6 +5211,59 @@ mod tests {
             [Some(String::from("42804")), Some(String::from("23503"))]
         );
         assert_eq!(leader.replay().await.unwrap().len(), 6);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    async fn assert_round_4_prefix(stream: &mut TcpStream, expected: &[u8]) {
+        for &expected in expected {
+            let (tag, payload) = read_tagged_frame(stream).await.unwrap().unwrap();
+            assert_eq!(tag, expected, "{}: {payload:?}", char::from(tag));
+        }
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_forwards_simple_and_extended_copy() {
+        let (mut stream, leader, _leader_dir, _follower_dir) = forwarding_follower_fixture(&[
+            "CREATE TABLE imported (id INT PRIMARY KEY, label TEXT)",
+        ])
+        .await;
+        let mut outcomes = Vec::new();
+        for extended in [false, true] {
+            if extended {
+                let messages = [
+                    parse_msg("copy", "COPY imported (id) FROM STDIN", &[]),
+                    bind_msg("", "copy", &[], &[], &[]),
+                    execute_msg("", 0),
+                ];
+                stream.write_all(&messages.concat()).await.unwrap();
+                assert_round_4_prefix(&mut stream, b"12G").await;
+            } else {
+                assert_eq!(
+                    start_copy(&mut stream, "COPY imported FROM STDIN WITH (FORMAT csv)")
+                        .await
+                        .unwrap(),
+                    (0, 2)
+                );
+            }
+            send_copy_data(&mut stream, if extended { "2\n" } else { "1,\"café\"\n" })
+                .await
+                .unwrap();
+            send_copy_done(&mut stream).await.unwrap();
+            if extended {
+                stream.write_all(&sync_msg()).await.unwrap();
+            }
+            let (_, error, tags) = read_query_results(&mut stream).await.unwrap();
+            outcomes.push((error, tags));
+        }
+        assert_eq!(
+            outcomes,
+            [
+                (None, vec![String::from("COPY 1")]),
+                (None, vec![String::from("COPY 1")])
+            ]
+        );
+        assert_eq!(leader.replay().await.unwrap().len(), 4);
     }
 
     /// PR #90 review P1-1: prepared COPY FROM STDIN succeeds on a Raft leader

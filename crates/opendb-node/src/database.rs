@@ -4,7 +4,7 @@ use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{
     RootRange, RootRangeCommand, RootRangeLogId, RootRangePeerServer,
 };
-use opendb_consensus::write_unit::{ForwardOutcome, ForwardResult, UnitMode};
+use opendb_consensus::write_unit::{ForwardCopy, ForwardOutcome, ForwardResult, UnitMode};
 use opendb_sql::{
     ast::{CopyBinding, QueryResult, Statement},
     execution_budget::ExecutionBudget,
@@ -38,6 +38,7 @@ enum UnitStatement {
     // Constructed by the fixture forward entry and by `execute_sql`.
     #[allow(dead_code)]
     Sql(String),
+    Copy(ForwardCopy),
     Parsed(Box<Statement>),
 }
 
@@ -469,7 +470,14 @@ impl SharedDatabase {
             statements: envelope
                 .statements
                 .into_iter()
-                .map(UnitStatement::Sql)
+                .map(|statement| match statement {
+                    opendb_consensus::write_unit::ForwardStatement::Sql(sql) => {
+                        UnitStatement::Sql(sql)
+                    }
+                    opendb_consensus::write_unit::ForwardStatement::Copy(copy) => {
+                        UnitStatement::Copy(copy)
+                    }
+                })
                 .collect(),
             expect: envelope.expect,
             mode: envelope.mode,
@@ -490,9 +498,10 @@ impl SharedDatabase {
         unit: &LeaderUnit,
         deadlines: UnitDeadlines,
     ) -> ForwardOutcome {
-        if let Err(error) = unit.validate() {
-            return error_to_rejected(&error, None);
-        }
+        let remaining = match unit.validate() {
+            Ok(remaining) => remaining,
+            Err(error) => return error_to_rejected(&error, None),
+        };
         loop {
             let proposal = match self
                 .root_range
@@ -513,7 +522,7 @@ impl SharedDatabase {
             let work = unit.clone();
             let execute = tokio::task::spawn_blocking(move || {
                 let _worker = worker;
-                work.prepare(shared, &snapshot, budget)
+                work.prepare(shared, &snapshot, budget, remaining)
             });
             let prepared = match tokio::time::timeout_at(deadlines.submission, execute).await {
                 Ok(Ok(prepared)) => prepared,
@@ -1721,6 +1730,7 @@ fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
         | Statement::UpdateWhere { .. }
         | Statement::DeleteWhere { .. } => true,
         Statement::Insert { table, .. } => !engine.table_uses_auto_rowid(table),
+        Statement::CopyFromStdin { table, .. } => !engine.table_uses_auto_rowid(table),
         Statement::InsertSelect { table, query, .. } => {
             !engine.table_uses_auto_rowid(table) && forward_replay_allowed(query, engine)
         }
@@ -1839,8 +1849,7 @@ impl LeaderUnit {
         }
     }
 
-    fn validate(&self) -> OpenDbResult<()> {
-        use opendb_storage::wal::bounded_json_len;
+    fn validate(&self) -> OpenDbResult<usize> {
         let len = self.statements.len();
         if len == 0 || len > MAX_REPLAY_STATEMENTS {
             return Err(OpenDbError::Sql(
@@ -1858,18 +1867,37 @@ impl LeaderUnit {
                     "0A000: missing transaction replay evidence".to_owned(),
                 ));
             }
-            let mut remaining = MAX_REPLAY_BYTES - bounded_json_len(expect, MAX_REPLAY_BYTES)?;
-            for statement in &self.statements {
-                if let UnitStatement::Sql(sql) = statement {
-                    remaining -= bounded_json_len(sql, remaining)?;
-                }
-            }
         } else if len != 1 || self.mode != UnitMode::Commit {
             return Err(OpenDbError::Sql(
                 "0A000: missing transaction replay evidence".to_owned(),
             ));
         }
-        Ok(())
+        let remaining = self.replay_bytes_remaining()?;
+        if let Some(expect) = &self.expect {
+            opendb_storage::wal::bounded_json_len(expect, remaining)?;
+        }
+        Ok(remaining)
+    }
+
+    fn replay_bytes_remaining(&self) -> OpenDbResult<usize> {
+        use opendb_storage::wal::bounded_json_len;
+        let mut remaining = MAX_REPLAY_BYTES;
+        for statement in &self.statements {
+            remaining -= match statement {
+                UnitStatement::Sql(sql) if self.expect.is_some() => {
+                    bounded_json_len(sql, remaining)?
+                }
+                UnitStatement::Copy(copy) => bounded_json_len(copy, remaining)?,
+                UnitStatement::Parsed(statement) => match &**statement {
+                    Statement::CopyFromStdin { data, .. } => {
+                        bounded_json_len(data.as_str(), remaining)?
+                    }
+                    _ => 0,
+                },
+                UnitStatement::Sql(_) => 0,
+            };
+        }
+        Ok(remaining)
     }
 
     fn prepare(
@@ -1877,6 +1905,7 @@ impl LeaderUnit {
         shared: SharedDatabase,
         snapshot: &opendb_consensus::root_range::SemanticAppendSnapshot,
         budget: ExecutionBudget,
+        mut remaining: usize,
     ) -> Result<PreparedUnit, (OpenDbError, Option<usize>)> {
         use opendb_storage::wal::bounded_json_len;
         let mut retained = budget.memory();
@@ -1891,7 +1920,6 @@ impl LeaderUnit {
             Database::checkpoint_database(shared, snapshot, self.clock_micros, budget.clone());
         let mut records = Vec::new();
         let mut results = Vec::new();
-        let mut remaining = MAX_REPLAY_BYTES;
         for (index, input) in self.statements.into_iter().enumerate() {
             let expected = self.expect.as_ref().and_then(|expect| expect.get(index));
             let failure = |error| (error, Some(index));
@@ -1902,11 +1930,28 @@ impl LeaderUnit {
                     parsing
                         .grow(sql.len().saturating_mul(16))
                         .map_err(failure)?;
-                    if self.expect.is_some() {
-                        remaining -= bounded_json_len(&sql, remaining).map_err(failure)?;
-                    }
                     opendb_sql::parser::parse_at(&sql, self.clock_micros)
                         .map_err(|error| failure(replay_statement_error(expected, error)))?
+                }
+                UnitStatement::Copy(copy) => {
+                    parsing
+                        .grow(copy.sql.len().saturating_mul(16))
+                        .map_err(failure)?;
+                    let parsed = opendb_sql::parser::parse_at(&copy.sql, self.clock_micros)
+                        .map_err(|error| failure(replay_statement_error(expected, error)))?;
+                    if !matches!(parsed, Statement::CopyFromStdin { .. }) {
+                        return Err(failure(OpenDbError::Sql(
+                            "08P01: COPY payload requires COPY FROM STDIN".to_owned(),
+                        )));
+                    }
+                    parsed
+                        .with_copy_binding(CopyBinding {
+                            table_generation: copy.table_generation,
+                            columns: copy.columns,
+                            max_rows: copy.max_rows,
+                            max_decoded_bytes: copy.max_decoded_bytes,
+                        })
+                        .with_shared_copy_data(copy.data)
                 }
                 UnitStatement::Parsed(statement) => *statement,
             };
@@ -2210,12 +2255,15 @@ impl Session {
                         ..
                     },
                 ) if shared.test_forwarding_enabled() => {
-                    use opendb_consensus::forward::{ForwardClientError, WriteUnit};
+                    use opendb_consensus::forward::{
+                        ForwardClientError, ForwardStatement, WriteUnit,
+                    };
                     let statements = unit
                         .statements
                         .iter()
                         .map(|statement| match statement {
-                            UnitStatement::Sql(sql) => Some(sql.clone()),
+                            UnitStatement::Sql(sql) => Some(ForwardStatement::Sql(sql.clone())),
+                            UnitStatement::Copy(copy) => Some(ForwardStatement::Copy(copy.clone())),
                             UnitStatement::Parsed(_) => None,
                         })
                         .collect::<Option<Vec<_>>>();
@@ -2410,8 +2458,7 @@ impl Session {
     /// Wire entry (design §3.4/§3.10): runs `statement` and keeps the SQL text
     /// the client sent, so a follower forwards the unit as text instead of
     /// presenting its leader with a parsed statement the ingress cannot ship.
-    /// `origin` is `None` for a unit whose payload lives in the statement
-    /// itself (COPY FROM STDIN carries its rows there, not in the text).
+    /// For COPY the text is carried together with its bound payload.
     pub async fn execute_with_origin(
         &mut self,
         origin: Option<&str>,
@@ -2422,9 +2469,24 @@ impl Session {
             let clock = self
                 .txn_clock_micros
                 .unwrap_or_else(opendb_sql::executor::now_micros);
-            let input = match origin {
-                Some(sql) => UnitStatement::Sql(sql.to_owned()),
-                None => UnitStatement::Parsed(Box::new(statement.clone())),
+            let input = match (origin, &statement) {
+                (
+                    Some(sql),
+                    Statement::CopyFromStdin {
+                        data,
+                        binding: Some(binding),
+                        ..
+                    },
+                ) => UnitStatement::Copy(ForwardCopy {
+                    sql: sql.to_owned(),
+                    data: Arc::clone(data),
+                    table_generation: binding.table_generation,
+                    columns: binding.columns.clone(),
+                    max_rows: binding.max_rows,
+                    max_decoded_bytes: binding.max_decoded_bytes,
+                }),
+                (Some(sql), _) => UnitStatement::Sql(sql.to_owned()),
+                (None, _) => UnitStatement::Parsed(Box::new(statement.clone())),
             };
             return self
                 .execute_replay(input, statement, clock, deadlines)
@@ -3354,6 +3416,34 @@ mod session_txn {
     use opendb_storage::commit_stream::{AlterTableOp, Value};
     use std::sync::Arc;
 
+    #[test]
+    fn round_4_parsed_copy_counts_toward_cumulative_replay_limit() {
+        use super::{ForwardResult, LeaderUnit, MAX_REPLAY_BYTES, UnitMode, UnitStatement};
+
+        let payload = "x".repeat(MAX_REPLAY_BYTES / 2);
+        let copy = || {
+            let statement = opendb_sql::parser::parse("COPY imported FROM STDIN").unwrap();
+            UnitStatement::Parsed(Box::new(statement.with_copy_data(payload.clone())))
+        };
+        let mut unit = LeaderUnit {
+            clock_micros: 42,
+            statements: vec![copy()],
+            expect: Some(vec![]),
+            mode: UnitMode::DryRun,
+            implicit: true,
+            limit_results: true,
+        };
+        unit.validate().expect("one COPY fits");
+        unit.statements.push(copy());
+        unit.expect = Some(vec![ForwardResult::Command {
+            tag: "COPY 1".into(),
+        }]);
+        let error = unit
+            .validate()
+            .expect_err("two COPY payloads exceed the cumulative cap");
+        assert!(error.to_string().contains("54000"), "{error}");
+    }
+
     #[tokio::test]
     async fn round_2_replay_compares_hidden_sort_key_ties() {
         use super::{ForwardOutcome, Instant, LeaderUnit, UnitMode, UnitStatement};
@@ -3803,7 +3893,9 @@ mod session_txn {
         // Design §3.1/§3.6: the leader executes on a private checkpoint
         // at the captured clock, commits through the proposal lane, and
         // dry-run replay rejects unsupported operations before evaluation.
-        use opendb_consensus::forward::{ForwardEnvelope, ForwardOutcome, UnitMode};
+        use opendb_consensus::forward::{
+            ForwardEnvelope, ForwardOutcome, ForwardStatement, UnitMode,
+        };
         let directory = tempfile::tempdir().unwrap();
         let root = RootRange::new(directory.path());
         let shared = SharedDatabase::open_with_root_range(root.clone())
@@ -3813,7 +3905,10 @@ mod session_txn {
             origin_node_id: 1,
             clock_micros: 1_700_000_000_000_000,
             mode,
-            statements: statements.iter().map(|sql| (*sql).to_owned()).collect(),
+            statements: statements
+                .iter()
+                .map(|sql| ForwardStatement::Sql((*sql).to_owned()))
+                .collect(),
             expect: (mode == UnitMode::DryRun).then(|| {
                 (1..statements.len())
                     .map(|_| super::ForwardResult::Command {
