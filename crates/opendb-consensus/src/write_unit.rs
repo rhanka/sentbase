@@ -1,6 +1,6 @@
 use crate::root_range::RootRangeLogId;
 use opendb_storage::commit_stream::{ColumnType, Value};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UnitMode {
@@ -57,6 +57,16 @@ fn deserialize_copy_data<'de, D: serde::Deserializer<'de>>(
     <String as serde::Deserialize>::deserialize(deserializer).map(Arc::new)
 }
 
+/// Final layouts of relations changed by the replay prefix. A missing value
+/// records a dropped or renamed relation that must stay hidden on the origin.
+pub type ForwardCatalog = BTreeMap<String, Option<ForwardTable>>;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForwardTable {
+    pub generation: u64,
+    pub columns: Vec<(String, ColumnType)>,
+}
+
 /// One statement result inside a forwarded unit, mirroring the SQL
 /// layer's `QueryResult` without depending on it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -87,7 +97,10 @@ pub enum ForwardOutcome {
         results: Vec<ForwardResult>,
     },
     /// Fenced result without a log entry (Rule N path).
-    Completed { results: Vec<ForwardResult> },
+    Completed {
+        results: Vec<ForwardResult>,
+        catalog: ForwardCatalog,
+    },
     /// Definite outcome: the unit was not applied. `statement_index`
     /// names the failing statement in a replayed prefix when known.
     Rejected {

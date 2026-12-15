@@ -4,7 +4,9 @@ use opendb_consensus::commit_worker::CommitWorker;
 use opendb_consensus::root_range::{
     RootRange, RootRangeCommand, RootRangeLogId, RootRangePeerServer,
 };
-use opendb_consensus::write_unit::{ForwardCopy, ForwardOutcome, ForwardResult, UnitMode};
+use opendb_consensus::write_unit::{
+    ForwardCatalog, ForwardCopy, ForwardOutcome, ForwardResult, ForwardTable, UnitMode,
+};
 use opendb_sql::{
     ast::{CopyBinding, QueryResult, Statement},
     execution_budget::ExecutionBudget,
@@ -63,6 +65,7 @@ impl Drop for CancelExecution {
 struct PreparedUnit {
     records: Vec<CommitRecord>,
     results: Vec<ForwardResult>,
+    catalog: ForwardCatalog,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -574,6 +577,7 @@ impl SharedDatabase {
                             return match prepared {
                                 Ok(prepared) => ForwardOutcome::Completed {
                                     results: prepared.results,
+                                    catalog: prepared.catalog,
                                 },
                                 Err((error, index)) => error_to_rejected(&error, index),
                             };
@@ -922,22 +926,6 @@ impl Database {
     async fn execute_read(&mut self, statement: Statement) -> OpenDbResult<QueryResult> {
         self.ensure_leader_for_client_query().await?;
         self.execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()))
-    }
-
-    /// Resolves the columns (name and type) a `COPY ... FROM STDIN` will fill,
-    /// so the wire layer can answer `CopyInResponse` before the payload arrives. `refresh`
-    /// follows the same rule as the execute paths: a session with an open
-    /// transaction must not replay the WAL, which would discard the in-memory
-    /// mutations it has not flushed yet.
-    pub async fn copy_target_layout(
-        &mut self,
-        statement: &Statement,
-        refresh: bool,
-    ) -> OpenDbResult<Vec<(String, ColumnType)>> {
-        if refresh {
-            self.refresh_engine_from_wal().await?;
-        }
-        self.engine.copy_target_layout(statement)
     }
 
     async fn execute_reserved(
@@ -1822,7 +1810,7 @@ fn replay_results_match(expected: &ForwardResult, actual: &ForwardResult) -> boo
 
 fn unit_result(outcome: ForwardOutcome) -> OpenDbResult<QueryResult> {
     match outcome {
-        ForwardOutcome::Committed { results, .. } | ForwardOutcome::Completed { results } => {
+        ForwardOutcome::Committed { results, .. } | ForwardOutcome::Completed { results, .. } => {
             results.last().map(from_forward_result).ok_or_else(|| {
                 OpenDbError::Storage("SQL unit returned no statement result".to_owned())
             })
@@ -1998,8 +1986,51 @@ impl LeaderUnit {
             }
             results.push(forwarded);
         }
-        Ok(PreparedUnit { records, results })
+        let catalog = if self.mode == UnitMode::DryRun {
+            replay_catalog(&checkpoint.engine, &records, remaining)
+                .map_err(|error| (error, None))?
+        } else {
+            ForwardCatalog::new()
+        };
+        Ok(PreparedUnit {
+            records,
+            results,
+            catalog,
+        })
     }
+}
+
+fn replay_catalog(
+    engine: &SqlEngine,
+    records: &[CommitRecord],
+    mut remaining: usize,
+) -> OpenDbResult<ForwardCatalog> {
+    use opendb_storage::{commit_stream::AlterTableOp, wal::bounded_json_len};
+    let mut catalog = ForwardCatalog::new();
+    for mutation in records.iter().flat_map(|record| &record.mutations) {
+        let (table, renamed) = match mutation {
+            Mutation::AlterTable {
+                table,
+                op: AlterTableOp::RenameTable { to, .. },
+            } => (table, Some(to)),
+            Mutation::CreateTable { table, .. }
+            | Mutation::AlterTable { table, .. }
+            | Mutation::DropTable { table } => (table, None),
+            _ => continue,
+        };
+        for name in std::iter::once(table).chain(renamed) {
+            if !catalog.contains_key(name) {
+                engine.check_execution()?;
+                let layout = engine.table_columns(name).map(|columns| ForwardTable {
+                    generation: engine.table_generation(name),
+                    columns,
+                });
+                remaining -= bounded_json_len(&(name, &layout), remaining)?;
+                catalog.insert(name.clone(), layout);
+            }
+        }
+    }
+    Ok(catalog)
 }
 
 fn replay_statement_error(expected: Option<&ForwardResult>, error: OpenDbError) -> OpenDbError {
@@ -2086,6 +2117,7 @@ struct ReplayTransaction {
     clock_micros: i64,
     statements: Vec<UnitStatement>,
     results: Vec<ForwardResult>,
+    catalog: ForwardCatalog,
     implicit: bool,
 }
 
@@ -2159,6 +2191,7 @@ impl Session {
                 clock_micros,
                 statements: vec![],
                 results: vec![],
+                catalog: ForwardCatalog::new(),
                 implicit: true,
             });
             return Ok(QueryResult::Command {
@@ -2199,7 +2232,14 @@ impl Session {
 
     /// Read-only column list of a table; never executes anything.
     pub fn table_columns(&self, table: &str) -> Option<Vec<(String, ColumnType)>> {
-        self.database.table_columns(table)
+        match self.replay_table(table) {
+            Some(layout) => layout.as_ref().map(|layout| layout.columns.clone()),
+            None => self.database.table_columns(table),
+        }
+    }
+
+    fn replay_table(&self, table: &str) -> Option<&Option<ForwardTable>> {
+        self.replay_txn.as_ref()?.catalog.get(table)
     }
 
     /// Wait until this node's WAL tail reaches the session's
@@ -2364,6 +2404,7 @@ impl Session {
                     clock_micros: clock,
                     statements: vec![],
                     results: vec![],
+                    catalog: ForwardCatalog::new(),
                     implicit: false,
                 });
                 return Ok(QueryResult::Command {
@@ -2398,19 +2439,23 @@ impl Session {
             buffer.statements.push(input);
             let unit = LeaderUnit {
                 clock_micros: buffer.clock_micros,
-                statements: buffer.statements.clone(),
-                expect: Some(buffer.results.clone()),
+                statements: buffer.statements,
+                expect: Some(buffer.results),
                 mode: UnitMode::DryRun,
                 implicit: buffer.implicit,
                 limit_results: true,
             };
             return match self.dispatch_unit(&unit, deadlines).await {
-                Ok(ForwardOutcome::Completed { mut results })
-                    if results.len() == buffer.statements.len() =>
-                {
+                Ok(ForwardOutcome::Completed {
+                    mut results,
+                    catalog,
+                }) if results.len() == unit.statements.len() => {
                     let last = results.pop().expect("dry-run result");
                     let result = from_forward_result(&last);
+                    buffer.statements = unit.statements;
+                    buffer.results = unit.expect.expect("dry-run prefix evidence");
                     buffer.results.push(last);
+                    buffer.catalog = catalog;
                     self.replay_txn = Some(buffer);
                     Ok(result)
                 }
@@ -2665,35 +2710,52 @@ impl Session {
         if matches!(self.transaction_status(), b'E' | b'F') {
             return Err(transaction_aborted_error());
         }
-        let in_transaction = self.transaction.is_some();
-        if in_transaction && let Err(error) = self.sync_transaction_view().await {
+        let binding = self.copy_binding(&statement, copy_limits).await;
+        if binding.is_err() {
             self.fail_transaction();
-            return Err(error);
         }
-        match self
-            .database
-            .copy_target_layout(&statement, !in_transaction)
-            .await
-        {
-            Ok(columns) => {
-                let count = columns.len();
-                // Same engine snapshot as the layout: no await intervenes.
-                let table = match &statement {
-                    Statement::CopyFromStdin { table, .. } => table.clone(),
-                    _ => String::new(),
-                };
-                let pinned = CopyBinding {
-                    table_generation: self.database.engine.table_generation(&table),
-                    columns,
-                    max_rows: copy_limits.max_rows,
-                    max_decoded_bytes: copy_limits.max_bytes,
-                };
-                Ok((statement.with_copy_binding(pinned), count))
-            }
-            Err(error) => {
-                self.fail_transaction();
-                Err(error)
-            }
+        let binding = binding?;
+        let count = binding.columns.len();
+        Ok((statement.with_copy_binding(binding), count))
+    }
+
+    async fn copy_binding(
+        &mut self,
+        statement: &Statement,
+        limits: CopyLimits,
+    ) -> OpenDbResult<CopyBinding> {
+        let Statement::CopyFromStdin { table, columns, .. } = statement else {
+            return Err(OpenDbError::InvalidInput(
+                "expected COPY FROM STDIN".to_owned(),
+            ));
+        };
+        self.sync_transaction_view().await?;
+        if self.transaction.is_none() && self.replay_txn.is_none() {
+            self.database.refresh_engine_from_wal().await?;
+        }
+        let available = self
+            .table_columns(table)
+            .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
+        let table_generation = self
+            .replay_table(table)
+            .and_then(Option::as_ref)
+            .map_or_else(
+                || self.database.engine.table_generation(table),
+                |layout| layout.generation,
+            );
+        Ok(CopyBinding {
+            table_generation,
+            columns: SqlEngine::copy_layout_from_catalog(table, columns.as_deref(), available)?,
+            max_rows: limits.max_rows,
+            max_decoded_bytes: limits.max_bytes,
+        })
+    }
+
+    pub(crate) fn copy_payload_limit(&self, configured: usize) -> usize {
+        if self.uses_replay() {
+            configured.min(MAX_REPLAY_BYTES)
+        } else {
+            configured
         }
     }
 
@@ -3480,7 +3542,7 @@ mod session_txn {
             }
         };
         let result = run(unit.clone()).await;
-        let ForwardOutcome::Completed { results } = result else {
+        let ForwardOutcome::Completed { results, .. } = result else {
             panic!("dry-run SELECT failed: {result:?}");
         };
         writer
@@ -3988,7 +4050,7 @@ mod session_txn {
             ))
             .await;
         assert!(
-            matches!(dry, ForwardOutcome::Completed { ref results } if results.len() == 2),
+            matches!(dry, ForwardOutcome::Completed { ref results, .. } if results.len() == 2),
             "dry run outcome: {dry:?}"
         );
         assert_eq!(
