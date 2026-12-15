@@ -4434,7 +4434,13 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut stream, _state) = connect(addr).await;
@@ -4489,7 +4495,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
         let addr = listener.local_addr().expect("pgwire addr");
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut stream, _state) = connect(addr).await;
@@ -5020,7 +5032,13 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut stream, _state) = connect(addr).await;
@@ -5406,7 +5424,13 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(listener, shared).await;
+            let _ = serve_on(
+                listener,
+                shared,
+                startup::TlsOffering::plaintext(),
+                test_verifiers(),
+            )
+            .await;
         });
 
         let (mut stream, _state) = connect(addr).await;
