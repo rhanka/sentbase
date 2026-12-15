@@ -228,7 +228,7 @@ ODB-RAFT-11).
 ## PR #99 review (round 4)
 
 - [ ] **Lot R4 — Replay catalog, COPY, and protocol handling**
-  - [ ] Resolve Parse, Bind, Describe, and COPY layout against the open unit's catalog (P1-1).
+  - [x] Resolve Parse, Bind, Describe, and COPY layout against the open unit's catalog (P1-1).
   - [x] Preserve COPY target identities across durable and tentative SQL checkpoints.
   - [x] Forward simple and extended COPY with its pinned layout and cumulative byte limit (P1-2, P2-3).
   - [x] Roll back an implicit pipeline after a malformed Query (P1-3).

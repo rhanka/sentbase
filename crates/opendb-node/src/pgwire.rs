@@ -22,8 +22,8 @@ use opendb_sql::{
         ReturningClause, SelectColumns, Statement,
     },
     executor::{
-        aggregate_item_default_name, expr_is_jsonb_typed, now_micros, select_expr_column_name,
-        series_read_columns,
+        SqlEngine, aggregate_item_default_name, expr_is_jsonb_typed, now_micros,
+        select_expr_column_name, series_read_columns,
     },
     parser::{parse, parse_at},
 };
@@ -592,8 +592,8 @@ async fn handle_connection(
                 }
                 continue;
             }
-            b'P' => handle_parse(&mut stream, &database, &mut session, &payload).await,
-            b'B' => handle_bind(&mut stream, &database, &mut session, &payload).await,
+            b'P' => handle_parse(&mut stream, &mut database, &mut session, &payload).await,
+            b'B' => handle_bind(&mut stream, &mut database, &mut session, &payload).await,
             b'D' => handle_describe(&mut stream, &mut database, &mut session, &payload).await,
             b'E' => {
                 handle_execute(
@@ -851,7 +851,7 @@ async fn ensure_transaction_at(
 
 async fn handle_parse(
     stream: &mut dyn ConnectionStream,
-    database: &Session,
+    database: &mut Session,
     session: &mut ExtendedSession,
     payload: &[u8],
 ) -> anyhow::Result<Flow> {
@@ -879,6 +879,7 @@ async fn handle_parse(
     // placeholder stand-ins) and its relations and columns must exist, so
     // invalid SQL fails at Parse as in PostgreSQL.
     let parsed = parse_with_dummies(sql, &param_oids)?;
+    database.sync_transaction_view().await?;
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
         // Expression-typed columns (a table-less select, a series) are
@@ -964,7 +965,7 @@ fn read_format_code(payload: &[u8], cursor: &mut usize) -> anyhow::Result<u16> {
 
 async fn handle_bind(
     stream: &mut dyn ConnectionStream,
-    database: &Session,
+    database: &mut Session,
     session: &mut ExtendedSession,
     payload: &[u8],
 ) -> anyhow::Result<Flow> {
@@ -1065,6 +1066,7 @@ async fn handle_bind(
         &statement.param_oids,
         &statement.reported_oids,
     )?;
+    database.sync_transaction_view().await?;
     let analyzed = parse(&sql_substituted).and_then(|parsed| {
         let shape = analyze(database, &parsed)?;
         Ok((parsed, shape))
@@ -1842,13 +1844,14 @@ fn static_expr_oid(expr: &opendb_sql::ast::SelectExpr) -> i32 {
 
 /// Result shape for Describe: catalog shapes need no execution; the only
 /// probe left is a table-less constant SELECT, which touches no table.
-async fn describe_shape(
-    database: &mut Session,
+fn describe_shape(
+    database: &Session,
     txn: TxnState,
     statement: &Statement,
+    shape: Shape,
     param_columns: &[Option<i32>],
 ) -> Result<Option<Described>, OpenDbError> {
-    match analyze(database, statement)? {
+    match shape {
         Shape::NoRows => Ok(None),
         Shape::Known(described) => Ok(Some(described)),
         Shape::Series(mut described) => {
@@ -1864,7 +1867,10 @@ async fn describe_shape(
                         .to_owned(),
                 ));
             }
-            let executed = match database.execute(statement.clone()).await {
+            // A table-less metadata probe must leave the replay prefix alone.
+            let executed = match SqlEngine::default()
+                .execute_at(statement.clone(), statement_clock(database))
+            {
                 Ok(result) => result,
                 // Metadata that cannot be derived without evaluating dummy
                 // values must not fail a valid statement: describe it from
@@ -1946,6 +1952,7 @@ async fn handle_describe(
     };
     let name = read_cstring_from(payload, &mut cursor)?.to_owned();
     expect_consumed(payload, cursor, "Describe")?;
+    database.sync_transaction_view().await?;
     let mut buffer = Vec::new();
     match kind {
         b'S' => {
@@ -1967,13 +1974,21 @@ async fn handle_describe(
                 body.extend_from_slice(&oid.to_be_bytes());
             }
             push_message(&mut buffer, b't', &body)?;
+            let parsed = parse_with_dummies(&sql, &oids)?;
+            let shape = analyze(database, &parsed)?;
             let described = match promised {
+                Some(described) if matches!(&shape, Shape::Known(current) if described.columns != current.columns) =>
+                {
+                    return Err(protocol_error(
+                        "0A000",
+                        "cached plan must not change result type",
+                    ));
+                }
                 Some(described) => Some(described),
                 None => {
-                    let parsed = parse_with_dummies(&sql, &oids)?;
-                    let arity = analyze(database, &parsed)?.arity().unwrap_or(0);
+                    let arity = shape.arity().unwrap_or(0);
                     let param_columns = param_column_oids(&sql, &oids, arity);
-                    describe_shape(database, session.txn, &parsed, &param_columns).await?
+                    describe_shape(database, session.txn, &parsed, shape, &param_columns)?
                 }
             };
             if let (Some(described), Some(statement)) =
@@ -1991,9 +2006,9 @@ async fn handle_describe(
             let described = match (&portal.described, &portal.state) {
                 (Some(described), _) => Some(described.clone()),
                 (None, PortalState::Fresh(sql)) => {
-                    let parsed = parse(&sql.clone())?;
-                    let param_columns = portal.param_columns.clone();
-                    describe_shape(database, session.txn, &parsed, &param_columns).await?
+                    let parsed = parse(sql)?;
+                    let shape = analyze(database, &parsed)?;
+                    describe_shape(database, session.txn, &parsed, shape, &portal.param_columns)?
                 }
                 (None, PortalState::Rows { columns, types, .. }) => Some(Described {
                     columns: columns.iter().cloned().zip(types.iter().copied()).collect(),
@@ -2924,6 +2939,7 @@ async fn collect_copy_data(
     };
     write_copy_in_response(stream, columns).await?;
 
+    let payload_limit = database.copy_payload_limit(copy_limits.max_bytes);
     let mut payload: Vec<u8> = Vec::new();
     loop {
         let Some((tag, frame)) = read_tagged_frame(stream).await? else {
@@ -2932,11 +2948,15 @@ async fn collect_copy_data(
         };
         match tag {
             b'd' => {
-                if payload.len().saturating_add(frame.len()) > copy_limits.max_bytes {
+                if payload.len().saturating_add(frame.len()) > payload_limit {
                     drop(payload);
+                    let hint = if payload_limit == copy_limits.max_bytes {
+                        "Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES."
+                    } else {
+                        "Split the input across transactions."
+                    };
                     let error = OpenDbError::InvalidInput(format!(
-                        "54000: COPY data exceeds the {} byte limit\nHINT:  Split the input into several COPY statements or raise OPENDB_COPY_MAX_BYTES.",
-                        copy_limits.max_bytes
+                        "54000: COPY data exceeds the {payload_limit} byte limit\nHINT:  {hint}"
                     ));
                     return fail_copy(stream, database, session, &error).await;
                 }
@@ -5263,6 +5283,113 @@ mod tests {
                 (None, vec![String::from("COPY 1")])
             ]
         );
+        assert_eq!(leader.replay().await.unwrap().len(), 4);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_forwarded_pipeline_resolves_its_own_ddl() {
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&[]).await;
+        let messages = [
+            parse_msg("ddl", "CREATE TABLE pending (id INT PRIMARY KEY)", &[]),
+            bind_msg("ddl", "ddl", &[], &[], &[]),
+            execute_msg("ddl", 0),
+            parse_msg("constant", "SELECT 1", &[]),
+            describe_msg(b'S', "constant"),
+            parse_msg("insert", "INSERT INTO pending VALUES (1) RETURNING id", &[]),
+            describe_msg(b'S', "insert"),
+            bind_msg("insert", "insert", &[], &[], &[]),
+            describe_msg(b'P', "insert"),
+            execute_msg("insert", 0),
+            parse_msg("copy", "COPY pending FROM STDIN", &[]),
+            bind_msg("copy", "copy", &[], &[], &[]),
+            execute_msg("copy", 0),
+        ];
+        stream.write_all(&messages.concat()).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"12C1tT1tT2TDC12G").await;
+        send_copy_data(&mut stream, "2\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"C").await;
+        assert_eq!(leader.replay().await.unwrap().len(), 1);
+        assert_eq!(tags(&roundtrip(&mut stream, vec![]).await), "Z");
+        assert_eq!(leader.replay().await.unwrap().len(), 4);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_describe_sees_a_provisional_drop() {
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&["CREATE TABLE pending (id INT PRIMARY KEY)"]).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("read", "SELECT * FROM pending", &[]),
+                parse_msg("drop", "DROP TABLE pending", &[]),
+                bind_msg("", "drop", &[], &[], &[]),
+                execute_msg("", 0),
+                describe_msg(b'S', "read"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "112CEZ");
+        assert_eq!(error_code(&frames), "42P01");
+        assert_eq!(leader.replay().await.unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_forwarded_copy_budget_rolls_back_an_accepted_prefix() {
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&["CREATE TABLE imported (id INT PRIMARY KEY)"]).await;
+        let header_half = "x".repeat(800 * 1024);
+        let parse = parse_msg(
+            "copy",
+            "COPY imported FROM STDIN WITH (FORMAT csv, HEADER)",
+            &[],
+        );
+        stream.write_all(&parse).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"1").await;
+        for id in [1, 2] {
+            let request = [bind_msg("", "copy", &[], &[], &[]), execute_msg("", 0)];
+            stream.write_all(&request.concat()).await.unwrap();
+            assert_round_4_prefix(&mut stream, b"2G").await;
+            send_copy_data(&mut stream, &header_half).await.unwrap();
+            send_copy_data(&mut stream, &header_half).await.unwrap();
+            send_copy_data(&mut stream, &format!("\n{id}\n"))
+                .await
+                .unwrap();
+            send_copy_done(&mut stream).await.unwrap();
+            if id == 1 {
+                assert_round_4_prefix(&mut stream, b"C").await;
+            }
+        }
+        let frames = roundtrip(&mut stream, vec![]).await;
+        assert_eq!(tags(&frames), "EZ");
+        assert_eq!(error_code(&frames), "54000");
+        assert_eq!(leader.replay().await.unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_forwarded_copy_refuses_a_recreated_target() {
+        let schema = "CREATE TABLE imported (id INT PRIMARY KEY)";
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&[schema]).await;
+        start_copy(&mut stream, "COPY imported FROM STDIN")
+            .await
+            .unwrap();
+        let shared = SharedDatabase::open_with_root_range(Arc::clone(&leader))
+            .await
+            .unwrap();
+        let mut writer = Session::open(shared).await.unwrap();
+        writer.execute_sql("DROP TABLE imported").await.unwrap();
+        writer.execute_sql(schema).await.unwrap();
+        send_copy_data(&mut stream, "1\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        let (_, error, tags) = read_query_results(&mut stream).await.unwrap();
+        assert_eq!(error.as_deref(), Some("55000"));
+        assert!(tags.is_empty());
         assert_eq!(leader.replay().await.unwrap().len(), 4);
     }
 
