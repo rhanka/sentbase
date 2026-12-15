@@ -180,6 +180,12 @@ Check header length and budgets before allocating the body. Read and decode with
 limits. Verify `origin_node_id` against the authenticated peer before dispatch. Accept the response only on that
 authenticated connection with the matching version and request ID.
 
+Hello and HelloAck negotiate SQL unit protocol version 2 before a unit can be sent. The frame header
+stays at version 1 so the origin can read a legacy HelloAck. A missing unit version identifies a
+legacy peer. A version mismatch is definite before dispatch. A v2 origin reports `0A000`, and a v2
+leader answers an authenticated legacy Hello with `incompatible_version` and closes the connection.
+Upgrade both forwarding peers to use implicit pipeline replay or COPY forwarding.
+
 `Committed` carries the applied log ID, tx IDs and result. `Completed` carries a fenced result without a log entry.
 `Rejected` carries a definite outcome, including 57P03 with a leader hint when known, 40001, 54000, SQL errors or
 `XX000` for a committed no-op. `Unknown` maps to 08007. Once a Commit request write starts, a transport failure
