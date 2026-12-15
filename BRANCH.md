@@ -98,8 +98,8 @@ and verdict for that digest, and re-prove the size, the anonymous pull and the g
   - [x] `make check` (full pipeline, 41 s), then `make scope-check`, then `make check-no-python`
     (all exit 0).
   - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (exit 0).
-- [ ] **Lot 4 — Note, report, close**
-  - [ ] `docs/notes/toolchain-image-2026-12-14.md`: base row, Node/npm versions, size before/after,
+- [x] **Lot 4 — Note, report, close**
+  - [x] `docs/notes/toolchain-image-2026-12-14.md`: base row, Node/npm versions, size before/after,
     admission numbers, and the record of why the six package pins did not move.
-  - [ ] `.h2a/TCREPIN-REPORT.md`, then `make clean-target`.
-  - [ ] PR body = this `BRANCH.md`; remove `BRANCH.md` in the last commit before merge.
+  - [x] `.h2a/TCREPIN-REPORT.md`, then `make clean-target`.
+  - [x] PR body = this `BRANCH.md`; remove `BRANCH.md` in the last commit before merge.
