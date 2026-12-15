@@ -49,10 +49,10 @@ authenticated connection with composite-key tables.
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/sql30` on branch `test/sql-composite-key-gaps`, cut from `origin/main`.
   - [x] Confirm scope boundaries in `BRANCH.md` and run `make scope-check`.
-- [ ] **Lot 1 — Gap 1: 3-column and 4-column composite primary keys**
-  - [ ] Add 3-column and 4-column composite PK tests in `crates/opendb-sql/src/executor.rs`: create, insert, duplicate detection (`23505` with constraint name), NULL/omitted component (`23502`), lookup/UPDATE/DELETE by full key, rekey of one component, `ON CONFLICT` on full key, FK referencing a 3-column key, and WAL replay durability after reopen.
-  - [ ] Add 3-column and 4-column composite PK projection & rebuild tests in `crates/opendb-storage/src/row_projection.rs`.
-  - [ ] Lot gate: `make lint` + `make test-sql` + `make test-storage`
+- [x] **Lot 1 — Gap 1: 3-column and 4-column composite primary keys**
+  - [x] Add 3-column and 4-column composite PK tests in `crates/opendb-sql/src/executor.rs`: create, insert, duplicate detection (`23505` with constraint name), NULL/omitted component (`23502`), lookup/UPDATE/DELETE by full key, rekey of one component, `ON CONFLICT` on full key, FK referencing a 3-column key, and WAL replay durability after reopen.
+  - [x] Add 3-column and 4-column composite PK projection & rebuild tests in `crates/opendb-storage/src/row_projection.rs`.
+  - [x] Lot gate: `make lint` + `make test-sql` + `make test-storage`
 - [ ] **Lot 2 — Gap 2: end-to-end pgwire extended protocol for composite keys**
   - [ ] Add end-to-end pgwire tests in `crates/opendb-node/src/pgwire.rs` using `serve_on(..., startup::TlsOffering::plaintext(), test_verifiers())` driving Parse/Bind/Execute over a real TCP connection: Bind parameter substitution into key columns for `INSERT`, `SELECT ... WHERE a = $1 AND b = $2` (and verify `(a, b) = ($1, $2)` behaviour if supported or rejected), `UPDATE`, `DELETE`; duplicate via Bind returning `23505` with constraint name; NULL parameter for key column returning `23502`; binary-format `INT4` and `TEXT` parameters.
   - [ ] Lot gate: `make lint` + `make test-node`
