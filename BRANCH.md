@@ -248,3 +248,4 @@ ODB-RAFT-11).
   - [x] Defer snapshot capture at extended BEGIN until the first data statement (P2-1).
   - [x] Budget the full expected-results array before accepting a replay prefix (P2-2).
   - [x] Record the failing regressions and validation results in `.h2a/RAFT08-R5-REPORT.md`.
+- [x] **Lot L5 — Replay on main after PR #104**: the ODB-SQL-30 tests merged from #104 destructure `PreparedQuery::Read` without the `order_keys` field this branch adds; four patterns gain `..` (test-only, `crates/opendb-sql/src/executor.rs`).
