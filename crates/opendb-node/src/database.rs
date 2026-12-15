@@ -1897,13 +1897,20 @@ impl LeaderUnit {
     ) -> Result<PreparedUnit, (OpenDbError, Option<usize>)> {
         use opendb_storage::wal::bounded_json_len;
         let mut retained = budget.memory();
-        if let Some(expect) = &self.expect {
-            let bytes =
-                bounded_json_len(expect, MAX_REPLAY_BYTES).map_err(|error| (error, None))?;
+        let expected_tail_budget = if let Some(expect) = &self.expect {
+            let bytes = bounded_json_len(expect, remaining).map_err(|error| (error, None))?;
             retained
                 .grow(bytes.saturating_mul(4))
                 .map_err(|error| (error, None))?;
-        }
+            // Sync reuses the original prefix, whose encoding can differ from
+            // an equivalent replay result. Reserve its array and the next comma.
+            let tail_budget = remaining.saturating_sub(bytes + usize::from(!expect.is_empty()));
+            // The replayed results also need their brackets and separators.
+            remaining = remaining.saturating_sub(self.statements.len() + 1);
+            tail_budget
+        } else {
+            remaining
+        };
         let mut checkpoint =
             Database::checkpoint_database(shared, snapshot, self.clock_micros, budget.clone());
         let mut records = Vec::new();
@@ -1975,7 +1982,12 @@ impl LeaderUnit {
                 *order_keys = sort_keys;
             }
             if self.limit_results || self.expect.is_some() {
-                let bytes = bounded_json_len(&forwarded, remaining).map_err(failure)?;
+                let limit = if self.mode == UnitMode::DryRun && expected.is_none() {
+                    remaining.min(expected_tail_budget)
+                } else {
+                    remaining
+                };
+                let bytes = bounded_json_len(&forwarded, limit).map_err(failure)?;
                 remaining -= bytes;
                 retained.grow(bytes.saturating_mul(4)).map_err(failure)?;
             }
@@ -3519,6 +3531,82 @@ mod session_txn {
             .validate()
             .expect_err("two COPY payloads exceed the cumulative cap");
         assert!(error.to_string().contains("54000"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn round_5_dry_run_charges_the_full_expected_results_array() {
+        use super::{ForwardOutcome, ForwardResult, Instant, LeaderUnit, MAX_REPLAY_BYTES};
+        use super::{UnitMode, UnitStatement};
+        use opendb_storage::{commit_stream::ColumnType, wal::bounded_json_len};
+
+        let directory = tempfile::tempdir().unwrap();
+        let shared = SharedDatabase::open_with_root_range(RootRange::new(directory.path()))
+            .await
+            .unwrap();
+        let mut writer = Session::open(shared.clone()).await.unwrap();
+        writer
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)")
+            .await
+            .unwrap();
+        let sql = "SELECT payload FROM items";
+        let empty_result = ForwardResult::Rows {
+            columns: vec!["payload".into()],
+            column_types: vec![ColumnType::Text],
+            order_keys: None,
+            rows: vec![vec![Value::Text(String::new())]],
+            command_tag: None,
+        };
+        let fixed = 2
+            * (bounded_json_len(sql, MAX_REPLAY_BYTES).unwrap()
+                + bounded_json_len(&empty_result, MAX_REPLAY_BYTES).unwrap())
+            + 3; // brackets and the comma for the two results
+        let payload = "x".repeat((MAX_REPLAY_BYTES - fixed) / 2);
+        writer
+            .execute_sql(&format!("INSERT INTO items VALUES (1, '{payload}')"))
+            .await
+            .unwrap();
+
+        let mut unit = LeaderUnit {
+            clock_micros: 123,
+            statements: vec![UnitStatement::Sql(sql.into())],
+            expect: Some(vec![]),
+            mode: UnitMode::DryRun,
+            implicit: false,
+            limit_results: true,
+        };
+        let run = |unit: LeaderUnit| {
+            let shared = shared.clone();
+            async move {
+                shared
+                    .execute_leader_unit(&unit, shared.unit_deadlines(Instant::now()))
+                    .await
+            }
+        };
+        let first = run(unit.clone()).await;
+        let ForwardOutcome::Completed { results, .. } = first else {
+            panic!("first result must fit: {first:?}");
+        };
+        unit.expect = Some(results);
+        let padding = " ".repeat((MAX_REPLAY_BYTES - fixed) % 2);
+        unit.statements
+            .push(UnitStatement::Sql(format!("{sql}{padding}")));
+        let exact = run(unit.clone()).await;
+        let ForwardOutcome::Completed { results, .. } = exact else {
+            panic!("exactly full result array must fit: {exact:?}");
+        };
+        let mut commit = unit.clone();
+        commit.expect = Some(results);
+        commit.mode = UnitMode::Commit;
+        assert!(matches!(
+            run(commit).await,
+            ForwardOutcome::Completed { .. }
+        ));
+
+        unit.statements[1] = UnitStatement::Sql(format!("{sql}{padding} "));
+        match run(unit).await {
+            ForwardOutcome::Rejected { sqlstate, .. } => assert_eq!(sqlstate, "54000"),
+            _ => panic!("dry run accepted a result array one byte over the replay limit"),
+        }
     }
 
     #[tokio::test]
