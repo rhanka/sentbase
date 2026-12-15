@@ -1582,6 +1582,8 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
 /// Splits the select list of `SELECT a, b AS c, ...` at top-level commas and
 /// reports, per item, the parameter number when the item is a bare `$n`
 /// (optionally aliased). Anything else, including `$1 || 'x AS y'`, is `None`.
+/// A comment is dropped from an item, so it cannot turn a bare `$n` into an
+/// expression.
 fn select_list_params(sql: &str) -> Vec<Option<usize>> {
     let text = sql.trim().trim_end_matches(';').trim();
     let Some(prefix) = text.get(..6) else {
@@ -1594,29 +1596,44 @@ fn select_list_params(sql: &str) -> Vec<Option<usize>> {
     // Only the projection is scanned: the source of a `generate_series` read
     // follows its last item and must not become part of it.
     let list = &list[..select_list_end(list)];
-    let mut items = Vec::new();
-    let (mut start, mut depth, mut quote) = (0usize, 0i32, None::<char>);
-    for (index, ch) in list.char_indices() {
-        match quote {
-            Some(open) => {
-                if ch == open {
-                    quote = None;
+    let bytes = list.as_bytes();
+    let mut items: Vec<String> = Vec::new();
+    let mut item = String::new();
+    let (mut start, mut depth, mut index) = (0usize, 0i32, 0usize);
+    while index < bytes.len() {
+        match skip_non_code(list, index) {
+            Ok(Some(unit)) => {
+                if unit.comment {
+                    item.push_str(&list[start..index]);
+                    item.push(' ');
+                    start = unit.end;
                 }
+                index = unit.end;
+                continue;
             }
-            None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    items.push(&list[start..index]);
-                    start = index + 1;
-                }
-                _ => {}
-            },
+            // Parse rejects an unterminated unit long before the projection is
+            // read; when one is seen anyway, the rest is read as code.
+            Err(_) => break,
+            Ok(None) => {}
         }
+        match bytes[index] {
+            b',' if depth == 0 => {
+                item.push_str(&list[start..index]);
+                items.push(std::mem::take(&mut item));
+                start = index + 1;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
     }
-    items.push(&list[start..]);
-    items.into_iter().map(param_only_item).collect()
+    item.push_str(&list[start..]);
+    items.push(item);
+    items
+        .into_iter()
+        .map(|item| param_only_item(&item))
+        .collect()
 }
 
 fn param_only_item(item: &str) -> Option<usize> {
@@ -1636,24 +1653,30 @@ fn param_only_item(item: &str) -> Option<usize> {
 }
 
 /// End of a select list: the first top-level `FROM` keyword, or the whole
-/// text. Quoted identifiers and string literals are skipped.
+/// text. The list is read the way the parser reads the statement, so a `FROM`
+/// inside a quoted string, a quoted identifier, a dollar-quoted body or a
+/// comment does not end the projection.
 fn select_list_end(list: &str) -> usize {
-    let (mut depth, mut quote) = (0i32, None::<char>);
-    for (index, ch) in list.char_indices() {
-        match quote {
-            Some(open) => {
-                if ch == open {
-                    quote = None;
-                }
+    let bytes = list.as_bytes();
+    let (mut depth, mut index) = (0i32, 0usize);
+    while index < bytes.len() {
+        match skip_non_code(list, index) {
+            Ok(Some(unit)) => {
+                index = unit.end;
+                continue;
             }
-            None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                'f' | 'F' if depth == 0 && keyword_starts_at(list, index, "from") => return index,
-                _ => {}
-            },
+            // Parse rejects an unterminated unit long before the projection is
+            // read; one that reaches here cannot hide a `FROM`.
+            Err(_) => return list.len(),
+            Ok(None) => {}
         }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'f' | b'F' if depth == 0 && keyword_starts_at(list, index, "from") => return index,
+            _ => {}
+        }
+        index += 1;
     }
     list.len()
 }
@@ -2185,101 +2208,135 @@ fn syntax_error(message: &str) -> anyhow::Error {
     protocol_error("42601", message)
 }
 
-/// Finds every `$N` placeholder in code position. String literals, quoted
-/// identifiers, dollar-quoted bodies and comments are skipped, so a `$1`
-/// inside them is neither counted nor substituted. Unterminated quotes,
-/// comments and dollar quotes are rejected (42601) instead of being allowed to
-/// swallow the text that follows a substituted value.
+/// One non-code unit of a SQL text: a quoted string, a quoted identifier, a
+/// dollar-quoted body, or a comment (PostgreSQL nests block comments).
+struct NonCode {
+    /// Index just past the unit.
+    end: usize,
+    /// A comment separates tokens, so the projection scanners blank it.
+    comment: bool,
+}
+
+/// Skips the non-code unit that starts at `index`, or `None` when `index` is at
+/// code position. Every scanner in this module reads SQL through it, so a
+/// `FROM`, a comma or a `$1` inside a quote or a comment never splits a
+/// statement. Unterminated quotes, comments and dollar quotes are rejected
+/// (42601) instead of being allowed to swallow the text that follows a
+/// substituted value.
+fn skip_non_code(sql: &str, index: usize) -> anyhow::Result<Option<NonCode>> {
+    let bytes = sql.as_bytes();
+    match bytes.get(index).copied() {
+        Some(b'-') if bytes.get(index + 1) == Some(&b'-') => {
+            let mut end = index + 2;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            Ok(Some(NonCode { end, comment: true }))
+        }
+        Some(b'/') if bytes.get(index + 1) == Some(&b'*') => {
+            let mut depth = 1usize;
+            let mut end = index + 2;
+            while depth > 0 {
+                if end + 1 >= bytes.len() {
+                    return Err(syntax_error("unterminated /* comment"));
+                }
+                if bytes[end] == b'/' && bytes[end + 1] == b'*' {
+                    depth += 1;
+                    end += 2;
+                } else if bytes[end] == b'*' && bytes[end + 1] == b'/' {
+                    depth -= 1;
+                    end += 2;
+                } else {
+                    end += 1;
+                }
+            }
+            Ok(Some(NonCode { end, comment: true }))
+        }
+        Some(quote @ (b'\'' | b'"')) => {
+            let mut end = index + 1;
+            loop {
+                if end >= bytes.len() {
+                    return Err(syntax_error(if quote == b'\'' {
+                        "unterminated quoted string"
+                    } else {
+                        "unterminated quoted identifier"
+                    }));
+                }
+                if bytes[end] == quote {
+                    // A doubled quote escapes it; the unit goes on.
+                    if bytes.get(end + 1) == Some(&quote) {
+                        end += 2;
+                        continue;
+                    }
+                    return Ok(Some(NonCode {
+                        end: end + 1,
+                        comment: false,
+                    }));
+                }
+                end += 1;
+            }
+        }
+        Some(b'$') => {
+            // `$tag$ ... $tag$` (the tag may be empty).
+            let mut end = index + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            // A tag follows the identifier rule, so `$1` is a parameter and
+            // never the start of a dollar quote.
+            if bytes.get(end) != Some(&b'$') || bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+            {
+                return Ok(None);
+            }
+            let tag = &sql[index..=end];
+            match sql[end + 1..].find(tag) {
+                Some(offset) => Ok(Some(NonCode {
+                    end: end + 1 + offset + tag.len(),
+                    comment: false,
+                })),
+                None => Err(syntax_error("unterminated dollar-quoted string")),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Finds every `$N` placeholder in code position. A `$1` inside a string, a
+/// quoted identifier, a dollar-quoted body or a comment is neither counted nor
+/// substituted.
 fn scan_placeholders(sql: &str) -> anyhow::Result<Vec<Placeholder>> {
     let bytes = sql.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"') => {
-                i += 1;
-                loop {
-                    if i >= bytes.len() {
-                        return Err(syntax_error(if quote == b'\'' {
-                            "unterminated quoted string"
-                        } else {
-                            "unterminated quoted identifier"
-                        }));
-                    }
-                    if bytes[i] == quote {
-                        if bytes.get(i + 1) == Some(&quote) {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let mut depth = 1usize;
-                i += 2;
-                while depth > 0 {
-                    if i + 1 >= bytes.len() {
-                        return Err(syntax_error("unterminated /* comment"));
-                    }
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'$' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let index: usize = sql[i + 1..j]
-                    .parse()
-                    .ok()
-                    .filter(|index| (1..=usize::from(u16::MAX)).contains(index))
-                    .ok_or_else(|| {
-                        protocol_error(
-                            "42P02",
-                            format!("there is no parameter ${}", &sql[i + 1..j]),
-                        )
-                    })?;
-                found.push(Placeholder {
-                    start: i,
-                    end: j,
-                    index,
-                });
-                i = j;
-            }
-            b'$' => {
-                // `$tag$ ... $tag$` (the tag may be empty).
-                let mut j = i + 1;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'$') {
-                    let tag = &sql[i..=j];
-                    match sql[j + 1..].find(tag) {
-                        Some(offset) => i = j + 1 + offset + tag.len(),
-                        None => return Err(syntax_error("unterminated dollar-quoted string")),
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
+        if let Some(unit) = skip_non_code(sql, i)? {
+            i = unit.end;
+            continue;
         }
+        if bytes[i] == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let index: usize = sql[i + 1..end]
+                .parse()
+                .ok()
+                .filter(|index| (1..=usize::from(u16::MAX)).contains(index))
+                .ok_or_else(|| {
+                    protocol_error(
+                        "42P02",
+                        format!("there is no parameter ${}", &sql[i + 1..end]),
+                    )
+                })?;
+            found.push(Placeholder {
+                start: i,
+                end,
+                index,
+            });
+            i = end;
+            continue;
+        }
+        i += 1;
     }
     Ok(found)
 }
@@ -8383,9 +8440,17 @@ mod tests {
             .await;
             assert_eq!(tags(&frames), "1tT2TDDCZ", "{sql}");
             assert_eq!(error_code_or_empty(&frames), "", "{sql}");
-            assert_eq!(every_row_description_oid(&frames), vec![OID_INT4; 2], "{sql}");
+            assert_eq!(
+                every_row_description_oid(&frames),
+                vec![OID_INT4; 2],
+                "{sql}"
+            );
             assert_eq!(completes(&frames), vec!["SELECT 2"], "{sql}");
-            assert_eq!(rows_of(&frames), vec![vec![Some(value.clone())]; 2], "{sql}");
+            assert_eq!(
+                rows_of(&frames),
+                vec![vec![Some(value.clone())]; 2],
+                "{sql}"
+            );
         }
     }
 }
