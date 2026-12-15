@@ -2051,38 +2051,152 @@ mod tests {
         ];
         let mut projection = RowProjection::rebuild(&applied).unwrap();
 
-        for bad in [
-            insert_triple(
-                "1:x1:11:2",
-                Value::Int64(1),
-                Value::Text("x".to_owned()),
-                Value::Null,
+        // NULL PK component (using fresh non-colliding keys so storage NULL
+        // rejection is isolated from duplicate-key or key/value-mismatch).
+        let triple_null = projection
+            .apply(&make_record(
+                3,
+                vec![insert_triple(
+                    "1:x1:11:9",
+                    Value::Int64(1),
+                    Value::Text("x".to_owned()),
+                    Value::Null,
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                triple_null,
+                OpenDbError::NotNullViolation { ref table, ref column }
+                    if table == "triple" && column == "c"
             ),
-            insert_triple(
-                "1:x1:11:9",
-                Value::Int64(1),
-                Value::Text("x".to_owned()),
-                Value::Int64(2),
+            "got {triple_null:?}"
+        );
+        let quad_null = projection
+            .apply(&make_record(
+                3,
+                vec![insert_quad(
+                    "1:11:a2:105:false",
+                    Value::Int64(1),
+                    Value::Text("a".to_owned()),
+                    Value::Int64(10),
+                    Value::Null,
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                quad_null,
+                OpenDbError::NotNullViolation { ref table, ref column }
+                    if table == "quad" && column == "k4"
             ),
-            insert_quad(
-                "1:11:a2:104:true",
-                Value::Int64(1),
-                Value::Text("a".to_owned()),
-                Value::Int64(10),
-                Value::Null,
+            "got {quad_null:?}"
+        );
+
+        // Omitted PK component in InsertRow values.
+        let triple_omitted = projection
+            .apply(&make_record(
+                3,
+                vec![Mutation::InsertRow {
+                    table: "triple".to_owned(),
+                    key: "1:x1:1".to_owned(),
+                    values: vec![
+                        ColumnValue {
+                            column: "a".to_owned(),
+                            value: Value::Int64(1),
+                        },
+                        ColumnValue {
+                            column: "b".to_owned(),
+                            value: Value::Text("x".to_owned()),
+                        },
+                    ],
+                }],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                triple_omitted,
+                OpenDbError::InvalidInput(ref msg)
+                    if msg == "column set does not match table triple"
             ),
-            insert_quad(
-                "1:11:a2:105:false",
-                Value::Int64(1),
-                Value::Text("a".to_owned()),
-                Value::Int64(10),
-                Value::Bool(true),
+            "got {triple_omitted:?}"
+        );
+        let quad_omitted = projection
+            .apply(&make_record(
+                3,
+                vec![Mutation::InsertRow {
+                    table: "quad".to_owned(),
+                    key: "1:11:a2:10".to_owned(),
+                    values: vec![
+                        ColumnValue {
+                            column: "k1".to_owned(),
+                            value: Value::Int64(1),
+                        },
+                        ColumnValue {
+                            column: "k2".to_owned(),
+                            value: Value::Text("a".to_owned()),
+                        },
+                        ColumnValue {
+                            column: "k3".to_owned(),
+                            value: Value::Int64(10),
+                        },
+                    ],
+                }],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                quad_omitted,
+                OpenDbError::InvalidInput(ref msg)
+                    if msg == "column set does not match table quad"
             ),
-        ] {
-            assert!(projection.apply(&make_record(3, vec![bad])).is_err());
-        }
-        assert!(matches!(
-            projection.apply(&make_record(
+            "got {quad_omitted:?}"
+        );
+
+        // Key/value mismatch on InsertRow.
+        let triple_mismatch = projection
+            .apply(&make_record(
+                3,
+                vec![insert_triple(
+                    "1:x1:11:9",
+                    Value::Int64(1),
+                    Value::Text("x".to_owned()),
+                    Value::Int64(2),
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                triple_mismatch,
+                OpenDbError::InvalidInput(ref msg)
+                    if msg == "row key 1:x1:11:9 does not match primary key on table triple"
+            ),
+            "got {triple_mismatch:?}"
+        );
+        let quad_mismatch = projection
+            .apply(&make_record(
+                3,
+                vec![insert_quad(
+                    "1:11:a2:105:false",
+                    Value::Int64(1),
+                    Value::Text("a".to_owned()),
+                    Value::Int64(10),
+                    Value::Bool(true),
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                quad_mismatch,
+                OpenDbError::InvalidInput(ref msg)
+                    if msg == "row key 1:11:a2:105:false does not match primary key on table quad"
+            ),
+            "got {quad_mismatch:?}"
+        );
+
+        // Duplicate key error pins constraint name and detail.
+        let quad_dup = projection
+            .apply(&make_record(
                 3,
                 vec![insert_quad(
                     "1:11:a2:104:true",
@@ -2090,10 +2204,18 @@ mod tests {
                     Value::Text("a".to_owned()),
                     Value::Int64(10),
                     Value::Bool(true),
-                )]
-            )),
-            Err(OpenDbError::DuplicateKey { .. })
-        ));
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                quad_dup,
+                OpenDbError::DuplicateKey { ref constraint, ref detail }
+                    if constraint == "quad_pkey"
+                        && detail == "Key (k1, k2, k3, k4)=(1, a, 10, true) already exists."
+            ),
+            "got {quad_dup:?}"
+        );
 
         let mutations = make_record(
             4,

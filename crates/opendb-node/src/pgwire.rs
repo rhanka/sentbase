@@ -8765,10 +8765,15 @@ mod tests {
             Some("duplicate key value violates unique constraint \"pairs_custom_pk\"")
         );
 
-        for (label, values) in [
-            ("null first key column", vec![None, some(b"x"), some(b"v")]),
+        for (label, expected_col, values) in [
+            (
+                "null first key column",
+                "a",
+                vec![None, some(b"x"), some(b"v")],
+            ),
             (
                 "null second key column",
+                "b",
                 vec![some(&9_i32.to_be_bytes()), None, some(b"v")],
             ),
         ] {
@@ -8781,6 +8786,16 @@ mod tests {
             )
             .await;
             assert_eq!(error_code(&frames), "23502", "{label}");
+            assert_eq!(
+                frame_error_field(&frames, b'M').as_deref(),
+                Some(
+                    format!(
+                        "null value in column \"{expected_col}\" of relation \"pairs\" violates NOT NULL constraint"
+                    )
+                    .as_str()
+                ),
+                "{label}"
+            );
         }
 
         let null_update = roundtrip(
@@ -8803,5 +8818,64 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(&null_update), "23502");
+        assert_eq!(
+            frame_error_field(&null_update, b'M').as_deref(),
+            Some("null value in column \"b\" of relation \"pairs\" violates NOT NULL constraint")
+        );
+
+        // Omitted PK column in extended-protocol INSERT returns 23502 naming the missing PK column.
+        let omitted_insert = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "ins_omit_b",
+                    "INSERT INTO pairs (a, v) VALUES ($1, $2)",
+                    &[OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "ins_omit_b",
+                    &[1, 1],
+                    &[some(&9_i32.to_be_bytes()), some(b"v")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code(&omitted_insert), "23502");
+        assert_eq!(
+            frame_error_field(&omitted_insert, b'M').as_deref(),
+            Some("null value in column \"b\" of relation \"pairs\" violates NOT NULL constraint")
+        );
+
+        // Tuple-form row-value comparison `WHERE (a, b) = ($1, $2)` over extended protocol:
+        // the SQL parser does not yet support row-value LHS expressions and rejects at Parse
+        // with SQLSTATE 42601.
+        let tuple_where = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg(
+                    "sel_tuple",
+                    "SELECT a, b, v FROM pairs WHERE (a, b) = ($1, $2)",
+                    &[OID_INT4, OID_TEXT],
+                ),
+                bind_msg(
+                    "",
+                    "sel_tuple",
+                    &[1, 1],
+                    &[some(&1_i32.to_be_bytes()), some(b"one")],
+                    &[],
+                ),
+                execute_msg("", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&tuple_where), "EZ");
+        assert_eq!(error_code(&tuple_where), "42601");
+        assert_eq!(
+            frame_error_field(&tuple_where, b'M').as_deref(),
+            Some("sql error: unsupported WHERE predicate LHS expression: (a, b)")
+        );
     }
 }

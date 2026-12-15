@@ -6025,20 +6025,25 @@ mod tests {
                 if constraint == "triple_pk" && detail == "Key (b, a, c)=(x, 1, 1) already exists.")
         );
 
-        for sql in [
-            "INSERT INTO triple VALUES (NULL, 'x', 1, 'bad')",
-            "INSERT INTO triple VALUES (1, NULL, 1, 'bad')",
-            "INSERT INTO triple VALUES (1, 'x', NULL, 'bad')",
-            "INSERT INTO triple (a, b, v) VALUES (1, 'x', 'omitted-c')",
-            "INSERT INTO triple (a, c) VALUES (1, 1)",
-            "INSERT INTO triple (b, c) VALUES ('x', 1)",
+        for (sql, expected_column) in [
+            ("INSERT INTO triple VALUES (NULL, 'x', 1, 'bad')", "a"),
+            ("INSERT INTO triple VALUES (1, NULL, 1, 'bad')", "b"),
+            ("INSERT INTO triple VALUES (1, 'x', NULL, 'bad')", "c"),
+            (
+                "INSERT INTO triple (a, b, v) VALUES (1, 'x', 'omitted-c')",
+                "c",
+            ),
+            ("INSERT INTO triple (a, c) VALUES (1, 1)", "b"),
+            ("INSERT INTO triple (b, c) VALUES ('x', 1)", "a"),
         ] {
+            let err = exec(&mut engine, sql).unwrap_err();
             assert!(
                 matches!(
-                    exec(&mut engine, sql),
-                    Err(OpenDbError::NotNullViolation { .. })
+                    err,
+                    OpenDbError::NotNullViolation { ref table, ref column }
+                        if table == "triple" && column == expected_column
                 ),
-                "{sql}"
+                "{sql}: got {err:?}"
             );
         }
 
@@ -6130,12 +6135,18 @@ mod tests {
             "ALTER TABLE triple_child ADD CONSTRAINT child_triple_fk FOREIGN KEY (cb, ca, cc) REFERENCES triple (b, a, c) ON UPDATE CASCADE",
         )
         .unwrap();
+        let fk_err = exec(
+            &mut engine,
+            "INSERT INTO triple_child VALUES (1, 1, 'x', 99)",
+        )
+        .unwrap_err();
         assert!(
-            exec(
-                &mut engine,
-                "INSERT INTO triple_child VALUES (1, 1, 'x', 99)"
-            )
-            .is_err()
+            matches!(
+                fk_err,
+                OpenDbError::InvalidInput(ref message)
+                    if message.starts_with("23503:") && message.contains("child_triple_fk")
+            ),
+            "got {fk_err:?}"
         );
         exec(
             &mut engine,
@@ -6171,18 +6182,30 @@ mod tests {
                 "SELECT * FROM triple WHERE a = 1 AND b = 'x' AND c = 3"
             )
             .unwrap(),
-            QueryResult::Rows { rows, .. } if rows.len() == 1
+            QueryResult::Rows { rows, .. }
+                if rows == [vec![
+                    Value::Int64(1),
+                    Value::Text("x".to_owned()),
+                    Value::Int64(3),
+                    Value::Text("added".to_owned()),
+                ]]
         ));
         assert!(matches!(
             exec(&mut replayed, "INSERT INTO triple VALUES (1, 'x', 3, 'dup')"),
             Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "triple_pk"
         ));
+        let replayed_fk_err = exec(
+            &mut replayed,
+            "INSERT INTO triple_child VALUES (2, 1, 'x', 10)",
+        )
+        .unwrap_err();
         assert!(
-            exec(
-                &mut replayed,
-                "INSERT INTO triple_child VALUES (2, 1, 'x', 10)"
-            )
-            .is_err()
+            matches!(
+                replayed_fk_err,
+                OpenDbError::InvalidInput(ref message)
+                    if message.starts_with("23503:") && message.contains("child_triple_fk")
+            ),
+            "got {replayed_fk_err:?}"
         );
         exec(
             &mut replayed,
@@ -6216,19 +6239,24 @@ mod tests {
                 if constraint == "quad_pkey" && detail == "Key (k1, k2, k3, k4)=(1, a, 10, true) already exists.")
         );
 
-        for sql in [
-            "INSERT INTO quad VALUES (NULL, 'a', 10, true, 'bad')",
-            "INSERT INTO quad VALUES (1, NULL, 10, true, 'bad')",
-            "INSERT INTO quad VALUES (1, 'a', NULL, true, 'bad')",
-            "INSERT INTO quad VALUES (1, 'a', 10, NULL, 'bad')",
-            "INSERT INTO quad (k1, k2, k3, v) VALUES (1, 'a', 10, 'omitted-k4')",
+        for (sql, expected_column) in [
+            ("INSERT INTO quad VALUES (NULL, 'a', 10, true, 'bad')", "k1"),
+            ("INSERT INTO quad VALUES (1, NULL, 10, true, 'bad')", "k2"),
+            ("INSERT INTO quad VALUES (1, 'a', NULL, true, 'bad')", "k3"),
+            ("INSERT INTO quad VALUES (1, 'a', 10, NULL, 'bad')", "k4"),
+            (
+                "INSERT INTO quad (k1, k2, k3, v) VALUES (1, 'a', 10, 'omitted-k4')",
+                "k4",
+            ),
         ] {
+            let err = exec(&mut engine, sql).unwrap_err();
             assert!(
                 matches!(
-                    exec(&mut engine, sql),
-                    Err(OpenDbError::NotNullViolation { .. })
+                    err,
+                    OpenDbError::NotNullViolation { ref table, ref column }
+                        if table == "quad" && column == expected_column
                 ),
-                "{sql}"
+                "{sql}: got {err:?}"
             );
         }
 
