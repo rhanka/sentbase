@@ -1952,6 +1952,206 @@ mod tests {
     }
 
     #[test]
+    fn three_and_four_column_composite_primary_keys_hold_during_projection_and_rebuild() {
+        let make_record =
+            |tx, mutations| CommitRecord::new(TransactionId(tx), LogicalTimestamp(tx), mutations);
+        let mut triple_columns = vec![
+            ColumnDefinition::primary_key("a", ColumnType::Int64),
+            ColumnDefinition::primary_key("b", ColumnType::Text),
+            ColumnDefinition::primary_key("c", ColumnType::Int64),
+        ];
+        triple_columns[0].primary_key_position = Some(1);
+        triple_columns[1].primary_key_position = Some(0);
+        triple_columns[2].primary_key_position = Some(2);
+
+        let mut quad_columns = vec![
+            ColumnDefinition::primary_key("k1", ColumnType::Int64),
+            ColumnDefinition::primary_key("k2", ColumnType::Text),
+            ColumnDefinition::primary_key("k3", ColumnType::Int64),
+            ColumnDefinition::primary_key("k4", ColumnType::Bool),
+        ];
+        for (pos, column) in quad_columns.iter_mut().enumerate() {
+            column.primary_key_position = Some(pos);
+        }
+
+        let create = make_record(
+            1,
+            vec![
+                Mutation::CreateTable {
+                    table: "triple".to_owned(),
+                    columns: triple_columns,
+                },
+                Mutation::CreateTable {
+                    table: "quad".to_owned(),
+                    columns: quad_columns,
+                },
+            ],
+        );
+        let insert_triple = |key: &str, a, b, c| Mutation::InsertRow {
+            table: "triple".to_owned(),
+            key: key.to_owned(),
+            values: vec![
+                ColumnValue {
+                    column: "a".to_owned(),
+                    value: a,
+                },
+                ColumnValue {
+                    column: "b".to_owned(),
+                    value: b,
+                },
+                ColumnValue {
+                    column: "c".to_owned(),
+                    value: c,
+                },
+            ],
+        };
+        let insert_quad = |key: &str, k1, k2, k3, k4| Mutation::InsertRow {
+            table: "quad".to_owned(),
+            key: key.to_owned(),
+            values: vec![
+                ColumnValue {
+                    column: "k1".to_owned(),
+                    value: k1,
+                },
+                ColumnValue {
+                    column: "k2".to_owned(),
+                    value: k2,
+                },
+                ColumnValue {
+                    column: "k3".to_owned(),
+                    value: k3,
+                },
+                ColumnValue {
+                    column: "k4".to_owned(),
+                    value: k4,
+                },
+            ],
+        };
+
+        let mut applied = vec![
+            create,
+            make_record(
+                2,
+                vec![
+                    insert_triple(
+                        "1:x1:11:2",
+                        Value::Int64(1),
+                        Value::Text("x".to_owned()),
+                        Value::Int64(2),
+                    ),
+                    insert_quad(
+                        "1:11:a2:104:true",
+                        Value::Int64(1),
+                        Value::Text("a".to_owned()),
+                        Value::Int64(10),
+                        Value::Bool(true),
+                    ),
+                ],
+            ),
+        ];
+        let mut projection = RowProjection::rebuild(&applied).unwrap();
+
+        for bad in [
+            insert_triple(
+                "1:x1:11:2",
+                Value::Int64(1),
+                Value::Text("x".to_owned()),
+                Value::Null,
+            ),
+            insert_triple(
+                "1:x1:11:9",
+                Value::Int64(1),
+                Value::Text("x".to_owned()),
+                Value::Int64(2),
+            ),
+            insert_quad(
+                "1:11:a2:104:true",
+                Value::Int64(1),
+                Value::Text("a".to_owned()),
+                Value::Int64(10),
+                Value::Null,
+            ),
+            insert_quad(
+                "1:11:a2:105:false",
+                Value::Int64(1),
+                Value::Text("a".to_owned()),
+                Value::Int64(10),
+                Value::Bool(true),
+            ),
+        ] {
+            assert!(projection.apply(&make_record(3, vec![bad])).is_err());
+        }
+        assert!(matches!(
+            projection.apply(&make_record(
+                3,
+                vec![insert_quad(
+                    "1:11:a2:104:true",
+                    Value::Int64(1),
+                    Value::Text("a".to_owned()),
+                    Value::Int64(10),
+                    Value::Bool(true),
+                )]
+            )),
+            Err(OpenDbError::DuplicateKey { .. })
+        ));
+
+        let mutations = make_record(
+            4,
+            vec![
+                insert_triple(
+                    "1:x1:11:3",
+                    Value::Int64(1),
+                    Value::Text("x".to_owned()),
+                    Value::Int64(3),
+                ),
+                Mutation::UpdateRow {
+                    table: "triple".to_owned(),
+                    key: "1:x1:11:2".to_owned(),
+                    assignments: vec![ColumnValue {
+                        column: "c".to_owned(),
+                        value: Value::Int64(9),
+                    }],
+                },
+                Mutation::UpdateRow {
+                    table: "quad".to_owned(),
+                    key: "1:11:a2:104:true".to_owned(),
+                    assignments: vec![ColumnValue {
+                        column: "k4".to_owned(),
+                        value: Value::Bool(false),
+                    }],
+                },
+                Mutation::DeleteRow {
+                    table: "triple".to_owned(),
+                    key: "1:x1:11:3".to_owned(),
+                },
+            ],
+        );
+        projection.apply(&mutations).unwrap();
+        applied.push(mutations);
+        assert_eq!(projection, RowProjection::rebuild(&applied).unwrap());
+        assert_eq!(
+            projection
+                .table("triple")
+                .unwrap()
+                .rows
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["1:x1:11:9"]
+        );
+        assert_eq!(
+            projection
+                .table("quad")
+                .unwrap()
+                .rows
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["1:11:a2:105:false"]
+        );
+    }
+
+    #[test]
     fn insert_row_values_must_match_schema_types() {
         let mut projection = rebuilt_accounts_projection();
         let invalid_id = CommitRecord::new(
