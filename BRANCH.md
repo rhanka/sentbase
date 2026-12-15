@@ -54,9 +54,11 @@ authenticated connection with composite-key tables.
   - [x] Add 3-column and 4-column composite PK projection & rebuild tests in `crates/opendb-storage/src/row_projection.rs`.
   - [x] Lot gate: `make lint` + `make test-sql` + `make test-storage`
 - [x] **Lot 2 — Gap 2: end-to-end pgwire extended protocol for composite keys**
-  - [x] Add end-to-end pgwire tests in `crates/opendb-node/src/pgwire.rs` using `serve_on(..., startup::TlsOffering::plaintext(), test_verifiers())` driving Parse/Bind/Execute over a real TCP connection: Bind parameter substitution into key columns for `INSERT`, `SELECT ... WHERE a = $1 AND b = $2` (and verify `(a, b) = ($1, $2)` behaviour if supported or rejected), `UPDATE`, `DELETE`; duplicate via Bind returning `23505` with constraint name; NULL parameter for key column returning `23502`; binary-format `INT4` and `TEXT` parameters.
+  - [x] Add end-to-end pgwire tests in `crates/opendb-node/src/pgwire.rs` using `serve_on(..., startup::TlsOffering::plaintext(), test_verifiers())` driving Parse/Bind/Execute over a real TCP connection: Bind parameter substitution into key columns for `INSERT`, `SELECT ... WHERE a = $1 AND b = $2` (and verify `(a, b) = ($1, $2)` behaviour: rejected at Parse with `42601` `sql error: unsupported WHERE predicate LHS expression: (a, b)`), `UPDATE`, `DELETE`; duplicate via Bind returning `23505` with constraint name; NULL parameter for key column returning `23502` with column name; binary-format `INT4` and `TEXT` parameters.
   - [x] Lot gate: `make lint` + `make test-node`
-- [x] **Lot 3 — Final validation**
+- [x] **Lot 3 — Review R1 remediation & final validation**
+  - [x] Remediate P2-1..P2-5 from `.h2a/REVIEW-sql30-pr96-wonder.md`: pin `23503` + `child_triple_fk` on FK violations & replay; split storage NULL vs omitted key checks and pin exact `NotNullViolation`/`InvalidInput`/`DuplicateKey` fields; assert 3-col replay payload values; pin `NotNullViolation` `table`/`column` and wire `23502` column message; add extended-protocol `WHERE (a, b) = ($1, $2)` test asserting `42601`.
   - [x] Gates one at a time: `make lint`, `make test-sql`, `make test-node`, `make test`, `make check`, `make scope-check`, `make check-no-python`.
-  - [x] Write concise report to `.h2a/SQL30-REPORT.md` and run `make clean-target` at the end.
+  - [x] Write concise report to `.h2a/SQL30-R1-REPORT.md` and run `make clean-target` at the end.
+  - [ ] Follow-up (out of test-only scope): support PostgreSQL row-value comparison `WHERE (a, b) = ($1, $2)` in `opendb-sql` parser/executor (currently rejected at Parse with SQLSTATE `42601`).
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
