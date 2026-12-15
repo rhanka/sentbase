@@ -1875,18 +1875,20 @@ impl SqlEngine {
                 AggregateOrColumn::Column(_) => None,
             })
             .collect();
-        let all_columns = table_state.column_names();
         // Sprint 15.F: a qualified `qualifier.col` reference is valid as long
         // as `col` exists on the table; the qualifier check is only enforced
         // in the joined aggregator. We compare by basename here.
-        let column_exists = |name: &str| -> bool {
+        let find_column = |name: &str| {
             let basename = column_basename(name);
-            all_columns.iter().any(|c| c == name || c == basename)
+            table_state
+                .columns
+                .iter()
+                .find(|column| column.name == name || column.name == basename)
         };
         // Validate group_by columns + bare projection columns belong to the table
         // and are listed in GROUP BY.
         for g in group_by {
-            if !column_exists(g) {
+            if find_column(g).is_none() {
                 return Err(OpenDbError::Sql(format!(
                     "GROUP BY column {g} not in table {table}"
                 )));
@@ -1912,7 +1914,7 @@ impl SqlEngine {
             }
             if let AggregateOrColumn::Aggregate(expr) = &item.expr
                 && let AggregateArg::Column(name) = &expr.arg
-                && !column_exists(name)
+                && find_column(name).is_none()
             {
                 return Err(OpenDbError::Sql(format!(
                     "aggregate column {name} not in table {table}"
@@ -2048,10 +2050,27 @@ impl SqlEngine {
             .transpose()?;
         let (final_rows, order_keys) =
             self.select_window(output_rows, sort, limit, offset, &mut group_memory)?;
+        let column_types = if self.execution_budget.is_some() {
+            projection
+                .items
+                .iter()
+                .map(|item| {
+                    aggregate_item_type(&item.expr, |name| {
+                        find_column(name)
+                            .map(|column| column.data_type.clone())
+                            .ok_or_else(|| {
+                                OpenDbError::Sql(format!("column {name} not in table {table}"))
+                            })
+                    })
+                })
+                .collect::<OpenDbResult<_>>()?
+        } else {
+            Vec::new()
+        };
         Ok((
             QueryResult::Rows {
                 columns: column_names,
-                column_types: Vec::new(),
+                column_types,
                 command_tag: None,
                 rows: final_rows,
             },
@@ -2294,6 +2313,7 @@ fn aggregate_joined_rows(
     engine: &SqlEngine,
     left_table: &str,
     output_columns: &[String],
+    output_types: &[ColumnType],
     joined_rows: &[Vec<Value>],
     projection: &crate::ast::AggregateProjection,
     group_by: &[String],
@@ -2455,10 +2475,29 @@ fn aggregate_joined_rows(
         }
     }
 
+    let column_types = if engine.execution_budget.is_some() {
+        projection
+            .items
+            .iter()
+            .map(|item| {
+                aggregate_item_type(&item.expr, |name| {
+                    resolve(name)
+                        .map(|index| output_types[index].clone())
+                        .ok_or_else(|| {
+                            OpenDbError::Sql(format!(
+                                "column {name} not found in joined projection"
+                            ))
+                        })
+                })
+            })
+            .collect::<OpenDbResult<_>>()?
+    } else {
+        Vec::new()
+    };
     finish_joined(
         engine,
         column_names,
-        Vec::new(),
+        column_types,
         output_rows,
         order_by,
         limit,
@@ -2653,6 +2692,28 @@ pub fn aggregate_item_default_name(item: &crate::ast::AggregateSelectItem, index
                 AggregateArg::Star => func.to_owned(),
                 AggregateArg::Column(_) => func.to_owned(),
             }
+        }
+    }
+}
+
+/// Type of an aggregate projection item, even when it produces only NULLs.
+pub fn aggregate_item_type(
+    item: &crate::ast::AggregateOrColumn,
+    lookup: impl FnOnce(&str) -> OpenDbResult<ColumnType>,
+) -> OpenDbResult<ColumnType> {
+    use crate::ast::{AggregateArg, AggregateFunction, AggregateOrColumn};
+    match item {
+        AggregateOrColumn::Column(name) => lookup(name),
+        AggregateOrColumn::Aggregate(expr) => {
+            let AggregateArg::Column(name) = &expr.arg else {
+                return Ok(ColumnType::Int64);
+            };
+            let input = lookup(name)?;
+            Ok(match expr.func {
+                AggregateFunction::Count => ColumnType::Int64,
+                AggregateFunction::Avg => ColumnType::Float64,
+                _ => input,
+            })
         }
     }
 }
@@ -3551,6 +3612,7 @@ impl SqlEngine {
                 self,
                 &left_table,
                 &output_columns,
+                &output_types,
                 &joined_rows,
                 projection,
                 &group_by,
