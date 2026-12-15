@@ -80,15 +80,6 @@ pub struct SqlEngine {
     next_tx: u64,
     projection: RowProjection,
     commits: Vec<CommitRecord>,
-    /// Table identity (the OID-equivalent `CopyBinding` pins), keyed by the
-    /// current name. Every CREATE TABLE draws a fresh value from
-    /// `next_table_id`, a counter shared by all names and never rewound, so
-    /// an identity is never reused: not by a DROP/CREATE, nor by a
-    /// RENAME-away followed by a CREATE of the old name. RENAME moves the
-    /// identity with the table. Rebuilt deterministically by
-    /// `apply_committed`, hence by WAL replay.
-    table_generations: std::collections::BTreeMap<String, u64>,
-    next_table_id: u64,
     max_source_rows: usize,
     /// Captured transaction/unit clock in microseconds (design §3.6).
     /// `None` reads the wall clock. `prepare_at`/`execute_at` set it on a
@@ -104,8 +95,6 @@ impl Default for SqlEngine {
             next_tx: 0,
             projection: RowProjection::default(),
             commits: Vec::new(),
-            table_generations: std::collections::BTreeMap::new(),
-            next_table_id: 0,
             max_source_rows: DEFAULT_MAX_SOURCE_ROWS,
             clock_micros: None,
             execution_budget: None,
@@ -526,7 +515,7 @@ impl SqlEngine {
             Statement::CreateIndex { table, index } => self.prepare_write(
                 vec![Mutation::AlterTable {
                     table,
-                    op: opendb_storage::commit_stream::AlterTableOp::AddIndex(index),
+                    op: AlterTableOp::AddIndex(index),
                 }],
                 "CREATE INDEX",
                 RouteIntent::Root,
@@ -1198,30 +1187,6 @@ impl SqlEngine {
         } else {
             self.projection.apply(record)?;
         }
-        for mutation in &record.mutations {
-            match mutation {
-                Mutation::CreateTable { table, .. } => {
-                    self.next_table_id += 1;
-                    self.table_generations
-                        .insert(table.clone(), self.next_table_id);
-                }
-                // The identity dies with the table; the counter never
-                // rewinds, so a later CREATE of the name is a new table.
-                Mutation::DropTable { table } => {
-                    self.table_generations.remove(table);
-                }
-                Mutation::AlterTable {
-                    table,
-                    op: AlterTableOp::RenameTable { to, .. },
-                } => {
-                    if let Some(generation) = self.table_generations.remove(table) {
-                        self.table_generations.insert(to.clone(), generation);
-                    }
-                }
-                Mutation::AlterTable { .. } => {}
-                _ => {}
-            }
-        }
         self.next_tx = self.next_tx.max(record.tx_id.0);
         Ok(())
     }
@@ -1229,7 +1194,9 @@ impl SqlEngine {
     /// Stable identity of `table` (0 when the engine has never created it):
     /// the value `CopyBinding` pins at `CopyInResponse` time.
     pub fn table_generation(&self, table: &str) -> u64 {
-        self.table_generations.get(table).copied().unwrap_or(0)
+        self.projection
+            .table(table)
+            .map_or(0, |state| state.generation)
     }
 
     pub fn from_commits(records: Vec<CommitRecord>) -> OpenDbResult<Self> {
@@ -1341,6 +1308,50 @@ impl SqlEngine {
         }
     }
 
+    /// Resolve a COPY layout from the columns visible in a replayed unit.
+    pub fn copy_layout_from_catalog(
+        table: &str,
+        requested: Option<&[String]>,
+        columns: Vec<(String, ColumnType)>,
+    ) -> OpenDbResult<Vec<(String, ColumnType)>> {
+        let Some(requested) = requested else {
+            return Ok(columns);
+        };
+        Self::validate_copy_columns(table, requested, |name| {
+            columns.iter().any(|(column, _)| column == name)
+        })?;
+        Ok(requested
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .find(|(column, _)| column == name)
+                    .expect("validated column")
+                    .clone()
+            })
+            .collect())
+    }
+
+    fn validate_copy_columns(
+        table: &str,
+        names: &[String],
+        has_column: impl Fn(&str) -> bool,
+    ) -> OpenDbResult<()> {
+        for (position, name) in names.iter().enumerate() {
+            if !has_column(name) {
+                return Err(OpenDbError::Sql(format!(
+                    "unknown column {name} on table {table}"
+                )));
+            }
+            if names[..position].contains(name) {
+                return Err(OpenDbError::Sql(format!(
+                    "42701: column \"{name}\" specified more than once"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Target table plus the names of the columns the COPY fills, validated
     /// against the schema so `prepare_copy_from_stdin` can index into it. A
     /// column listed twice is refused here, independently of the row count, so
@@ -1356,22 +1367,9 @@ impl SqlEngine {
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
         let names = match columns {
             Some(names) => {
-                for (position, name) in names.iter().enumerate() {
-                    if !table_state
-                        .columns
-                        .iter()
-                        .any(|column| &column.name == name)
-                    {
-                        return Err(OpenDbError::Sql(format!(
-                            "unknown column {name} on table {table}"
-                        )));
-                    }
-                    if names[..position].contains(name) {
-                        return Err(OpenDbError::Sql(format!(
-                            "42701: column \"{name}\" specified more than once"
-                        )));
-                    }
-                }
+                Self::validate_copy_columns(table, names, |name| {
+                    table_state.columns.iter().any(|column| column.name == name)
+                })?;
                 names.to_vec()
             }
             None => table_state.column_names(),
@@ -1601,7 +1599,7 @@ impl SqlEngine {
     ) -> OpenDbResult<()> {
         // Only CREATE advances the counter. A table with a newer identity
         // was created by this batch, even if it has since been renamed.
-        let last_durable_table_id = self.next_table_id;
+        let last_durable_table_id = self.projection.last_table_generation();
         for (index, record) in batch.iter().enumerate() {
             if let Some((_, guard)) = guards.iter().find(|(at, _)| *at == index) {
                 self.validate_copy_guard(guard, record, last_durable_table_id)?;

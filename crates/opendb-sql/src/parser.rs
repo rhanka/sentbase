@@ -307,7 +307,7 @@ fn parse_copy(input: &str) -> OpenDbResult<Statement> {
         table,
         columns,
         options,
-        data: String::new(),
+        data: Default::default(),
         binding: None,
     })
 }

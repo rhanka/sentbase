@@ -72,6 +72,8 @@ pub struct Table {
     pub rows: BTreeMap<String, BTreeMap<String, Value>>,
     pub constraints: Vec<NamedConstraint>,
     pub indexes: Vec<IndexDescriptor>,
+    /// Assigned at creation and carried through RENAME and checkpoints.
+    pub generation: u64,
     legacy_json_keys: bool,
     reservations: ProjectionReservations,
 }
@@ -298,6 +300,7 @@ impl Table {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RowProjection {
     tables: Arc<ProjectedTables>,
+    next_table_generation: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -315,6 +318,10 @@ impl std::ops::Deref for ProjectedTables {
 }
 
 impl RowProjection {
+    pub fn last_table_generation(&self) -> u64 {
+        self.next_table_generation
+    }
+
     pub fn write_keys_since(&self, previous: &Self, records: &[CommitRecord]) -> Vec<WriteKey> {
         let mut keys = Vec::new();
         let mut check_row_changes = false;
@@ -472,10 +479,18 @@ impl RowProjection {
                             return Err(relation_exists(name));
                         }
                     }
+                    let generation =
+                        self.next_table_generation.checked_add(1).ok_or_else(|| {
+                            OpenDbError::NumericValueOutOfRange(
+                                "table generation overflow".to_owned(),
+                            )
+                        })?;
+                    self.next_table_generation = generation;
                     self.table_index_mut(budget)?.insert(
                         table.clone(),
                         Arc::new(Table {
                             columns: columns.clone(),
+                            generation,
                             ..Table::default()
                         }),
                     );
