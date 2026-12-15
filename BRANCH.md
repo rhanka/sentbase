@@ -69,8 +69,9 @@ them never splits a statement.
   - [x] Drop comments from a projection item so a comment cannot make a bare
         `$n` look like an expression.
   - [x] Lot gate: `make test-node` green (303 passed, 0 failed).
-- [ ] **Lot N — Final validation**
-  - [ ] `make lint`, `make test-node`, `make test`, `make check`, `make scope-check`, `make check-no-python` one at a time.
-  - [ ] Report in `.h2a/SQL31-REPORT.md`; commits left for conductor review (no push).
-  - [ ] `make clean-target`.
+- [x] **Lot N — Final validation**
+  - [x] `make lint`, `make test-node`, `make test`, `make check`, `make scope-check`,
+        `make check-no-python` one at a time — all green.
+  - [x] Report in `.h2a/SQL31-REPORT.md`; commits left for conductor review (no push).
+  - [x] `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
