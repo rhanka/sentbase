@@ -6002,6 +6002,25 @@ mod tests {
     fn three_column_primary_key_lifecycle_constraints_fk_and_replay() {
         let mut engine = SqlEngine::default();
         let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        // The whole table as sorted tuples, so the assertions below hold every
+        // stored value without depending on the scan order.
+        let triple_rows = |engine: &mut SqlEngine| {
+            let mut rows: Vec<(i64, String, i64, String)> =
+                select_rows(engine, "SELECT a, b, c, v FROM triple")
+                    .into_iter()
+                    .map(|row| match row.as_slice() {
+                        [
+                            Value::Int64(a),
+                            Value::Text(b),
+                            Value::Int64(c),
+                            Value::Text(v),
+                        ] => (*a, b.clone(), *c, v.clone()),
+                        other => panic!("unexpected triple row: {other:?}"),
+                    })
+                    .collect();
+            rows.sort();
+            rows
+        };
         exec(
             &mut engine,
             "CREATE TABLE triple (a INT, b TEXT, c INT, v TEXT, CONSTRAINT triple_pk PRIMARY KEY (b, a, c))",
@@ -6174,8 +6193,21 @@ mod tests {
         ));
 
         let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        // Everything the records carried, including the reordered-column insert
+        // (c, b, a) = (1, 'y', 1) that wrote 'r4' and the row ON CONFLICT added:
+        // a replay dropping either insertion changes the set below.
+        let expected = vec![
+            (1, "x".to_owned(), 1, "r1".to_owned()),
+            (1, "x".to_owned(), 3, "added".to_owned()),
+            (1, "y".to_owned(), 1, "r4".to_owned()),
+            (2, "x".to_owned(), 1, "r3".to_owned()),
+        ];
+        assert_eq!(triple_rows(&mut engine), expected);
         let mut replayed =
             SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
+        // The replay carries the same four rows: the reordered-column insert is
+        // read back by value, not only counted.
+        assert_eq!(triple_rows(&mut replayed), expected);
         assert!(matches!(
             exec(
                 &mut replayed,
@@ -6218,6 +6250,26 @@ mod tests {
     fn four_column_primary_key_lifecycle_constraints_and_replay() {
         let mut engine = SqlEngine::default();
         let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        // The whole table as sorted tuples: the reused four-column key is read
+        // back with its values, not only counted.
+        let quad_rows = |engine: &mut SqlEngine| {
+            let mut rows: Vec<(i64, String, i64, bool, String)> =
+                select_rows(engine, "SELECT k1, k2, k3, k4, v FROM quad")
+                    .into_iter()
+                    .map(|row| match row.as_slice() {
+                        [
+                            Value::Int64(k1),
+                            Value::Text(k2),
+                            Value::Int64(k3),
+                            Value::Bool(k4),
+                            Value::Text(v),
+                        ] => (*k1, k2.clone(), *k3, *k4, v.clone()),
+                        other => panic!("unexpected quad row: {other:?}"),
+                    })
+                    .collect();
+            rows.sort();
+            rows
+        };
         exec(
             &mut engine,
             "CREATE TABLE quad (k1 INT, k2 TEXT, k3 INT, k4 BOOL, v TEXT, PRIMARY KEY (k1, k2, k3, k4))",
@@ -6328,8 +6380,19 @@ mod tests {
         ));
 
         let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        // Every row the records carried: (1, 'a', 10, false) is the key the
+        // rekey freed and the ON CONFLICT insert then filled with 'reused', so
+        // a replay losing that insert changes the set below.
+        let expected = vec![
+            (1, "a".to_owned(), 10, false, "reused".to_owned()),
+            (1, "a".to_owned(), 10, true, "row1".to_owned()),
+            (1, "a".to_owned(), 99, false, "row2-updated".to_owned()),
+        ];
+        assert_eq!(quad_rows(&mut engine), expected);
         let mut replayed =
             SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
+        // The reused four-column key survives the replay with its value.
+        assert_eq!(quad_rows(&mut replayed), expected);
         assert!(matches!(
             exec(
                 &mut replayed,

@@ -2250,27 +2250,33 @@ mod tests {
         );
         projection.apply(&mutations).unwrap();
         applied.push(mutations);
-        assert_eq!(projection, RowProjection::rebuild(&applied).unwrap());
-        assert_eq!(
-            projection
-                .table("triple")
-                .unwrap()
-                .rows
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["1:x1:11:9"]
-        );
-        assert_eq!(
-            projection
-                .table("quad")
-                .unwrap()
-                .rows
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["1:11:a2:105:false"]
-        );
+        let rebuilt = RowProjection::rebuild(&applied).unwrap();
+        assert_eq!(projection, rebuilt);
+        // The expected rows carry their stored column values, and the
+        // incremental projection and the rebuild are each compared to them:
+        // comparing the two only to each other would let a rekey that moves the
+        // key while leaving the stale values under it pass.
+        let expected_triple = BTreeMap::from([(
+            "1:x1:11:9".to_owned(),
+            BTreeMap::from([
+                ("a".to_owned(), Value::Int64(1)),
+                ("b".to_owned(), Value::Text("x".to_owned())),
+                ("c".to_owned(), Value::Int64(9)),
+            ]),
+        )]);
+        let expected_quad = BTreeMap::from([(
+            "1:11:a2:105:false".to_owned(),
+            BTreeMap::from([
+                ("k1".to_owned(), Value::Int64(1)),
+                ("k2".to_owned(), Value::Text("a".to_owned())),
+                ("k3".to_owned(), Value::Int64(10)),
+                ("k4".to_owned(), Value::Bool(false)),
+            ]),
+        )]);
+        assert_eq!(projection.table("triple").unwrap().rows, expected_triple);
+        assert_eq!(rebuilt.table("triple").unwrap().rows, expected_triple);
+        assert_eq!(projection.table("quad").unwrap().rows, expected_quad);
+        assert_eq!(rebuilt.table("quad").unwrap().rows, expected_quad);
     }
 
     #[test]
