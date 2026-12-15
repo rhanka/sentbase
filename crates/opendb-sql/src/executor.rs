@@ -108,6 +108,7 @@ impl Default for SqlEngine {
             next_table_id: 0,
             max_source_rows: DEFAULT_MAX_SOURCE_ROWS,
             clock_micros: None,
+            execution_budget: None,
         }
     }
 }
@@ -506,10 +507,10 @@ impl SqlEngine {
                     limit,
                     offset,
                 )
-                .map(|result| PreparedQuery::Read {
+                .map(|(result, order_keys)| PreparedQuery::Read {
                     result,
                     route: RouteIntent::Root,
-                    order_keys: None,
+                    order_keys,
                 }),
             Statement::InsertSelect {
                 table,
@@ -978,17 +979,27 @@ impl SqlEngine {
             }
             None => None,
         };
-        let now_microseconds = wall_clock_microseconds();
+        let now_microseconds = self.clock();
+        let mut memory = self.memory();
         let mut mutations: Vec<Mutation> = Vec::with_capacity(source_rows.len());
-        let mut returning_maps = Vec::new();
+        let mut returning_maps: Vec<std::collections::BTreeMap<String, Value>> = Vec::new();
         for mut source_row in source_rows {
+            self.check_execution()?;
             for (value, (target, source_type)) in
                 source_row.iter_mut().zip(targets.iter().zip(&source_types))
             {
                 assign_source_value(value, source_type, &target.data_type)?;
             }
+            memory.row(&source_row)?;
             let column_values =
-                materialize_insert_values(&table, schema, &binding, source_row, now_microseconds)?;
+                materialize_insert_values(&table, schema, &binding, source_row, |column| {
+                    if let Some(DefaultExpr::Const(value)) = &column.default {
+                        memory.row(std::iter::once(value))?;
+                    }
+                    default_value_for_column(&table, column, now_microseconds, || {
+                        self.allocate_auto_rowid(table_state, &column.name)
+                    })
+                })?;
             // Reserve before the record is validated, as INSERT VALUES
             // does: a key another transaction deleted without committing
             // yet makes this statement wait for it instead of failing with
@@ -1030,7 +1041,14 @@ impl SqlEngine {
         // PostgreSQL answers `INSERT 0 n` even when rows come back.
         let command = format!("INSERT 0 {row_count}");
         let mut returning_result = match &returning {
-            Some(spec) => Some(project_returning_rows(schema, &returning_maps, spec)?),
+            Some(spec) => Some(project_returning_rows(
+                schema,
+                returning_maps
+                    .iter()
+                    .map(|row| move |name: &str| row.get(name)),
+                spec,
+                &mut memory,
+            )?),
             None => None,
         };
         if let Some(QueryResult::Rows { command_tag, .. }) = returning_result.as_mut() {
@@ -1043,6 +1061,7 @@ impl SqlEngine {
             return Ok(PreparedQuery::Read {
                 result,
                 route: RouteIntent::Scan { table },
+                order_keys: None,
             });
         }
         self.prepare_write_with_returning(
@@ -3165,7 +3184,7 @@ impl SqlEngine {
         order_by: Option<&crate::ast::OrderBy>,
         limit: Option<u64>,
         offset: Option<u64>,
-    ) -> OpenDbResult<QueryResult> {
+    ) -> OpenDbResult<(QueryResult, Option<Vec<Value>>)> {
         #[derive(Clone, Copy)]
         enum SeriesOrderKey {
             Projection(usize),
@@ -3199,17 +3218,27 @@ impl SqlEngine {
             return Err(materialized_source_too_large_error(bound));
         }
         if needed == Some(0) {
-            return Ok(QueryResult::Rows {
-                columns: column_names,
-                column_types,
-                command_tag: None,
-                rows: Vec::new(),
-            });
+            let order_keys = if order_key.is_some() && self.execution_budget.is_some() {
+                Some(Vec::new())
+            } else {
+                None
+            };
+            return Ok((
+                QueryResult::Rows {
+                    columns: column_names,
+                    column_types,
+                    command_tag: None,
+                    rows: Vec::new(),
+                },
+                order_keys,
+            ));
         }
+        let mut memory = self.memory();
         let mut passing: Vec<(i64, Vec<Value>)> = Vec::new();
         let mut scanned: u128 = 0;
         let mut current = source.start;
         loop {
+            self.check_execution()?;
             if (source.step > 0 && current > source.stop)
                 || (source.step < 0 && current < source.stop)
             {
@@ -3233,7 +3262,7 @@ impl SqlEngine {
                     Value::Int64(current),
                 );
             }
-            if predicates_match(&row, predicate)? {
+            if predicates_match(&row, predicate, self.clock_micros)? {
                 // Bound the materialized source before the excess row is
                 // projected, so 54000 wins over any error it would raise.
                 if passing.len() as u128 + 1 > max {
@@ -3241,8 +3270,13 @@ impl SqlEngine {
                 }
                 let mut projected = Vec::with_capacity(items.len());
                 for item in items {
-                    projected.push(eval_select_expr_with_row(&item.expr, Some(&row))?);
+                    projected.push(eval_select_expr_with_row_and_clock(
+                        &item.expr,
+                        Some(&row),
+                        self.clock_micros,
+                    )?);
                 }
+                memory.row(&projected)?;
                 passing.push((current, projected));
                 if needed.is_some_and(|n| passing.len() as u128 >= n) {
                     break;
@@ -3254,6 +3288,11 @@ impl SqlEngine {
             }
         }
         if let (Some(order), Some(key)) = (order_by, order_key) {
+            memory.grow(
+                passing
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(i64, Vec<Value>)>()),
+            )?;
             passing.sort_by(|left, right| {
                 let (left_value, right_value) = match key {
                     SeriesOrderKey::Projection(pos) => (
@@ -3269,20 +3308,42 @@ impl SqlEngine {
                 }
             });
         }
+        self.check_execution()?;
         let offset_count = offset.unwrap_or(0) as usize;
         let limit_count = limit.unwrap_or(u64::MAX) as usize;
-        let rows: Vec<Vec<Value>> = passing
+        let windowed: Vec<(i64, Vec<Value>)> = passing
             .into_iter()
             .skip(offset_count)
             .take(limit_count)
-            .map(|(_, row)| row)
             .collect();
-        Ok(QueryResult::Rows {
-            columns: column_names,
-            column_types,
-            command_tag: None,
-            rows,
-        })
+        let order_keys = match order_key {
+            Some(key) if self.execution_budget.is_some() => {
+                let mut keys = Vec::with_capacity(windowed.len());
+                for (series_value, row) in &windowed {
+                    self.check_execution()?;
+                    let value = match key {
+                        SeriesOrderKey::Projection(pos) => {
+                            row.get(pos).cloned().unwrap_or(Value::Null)
+                        }
+                        SeriesOrderKey::SeriesValue => Value::Int64(*series_value),
+                    };
+                    memory.row(std::iter::once(&value))?;
+                    keys.push(value);
+                }
+                Some(keys)
+            }
+            _ => None,
+        };
+        let rows: Vec<Vec<Value>> = windowed.into_iter().map(|(_, row)| row).collect();
+        Ok((
+            QueryResult::Rows {
+                columns: column_names,
+                column_types,
+                command_tag: None,
+                rows,
+            },
+            order_keys,
+        ))
     }
 
     fn select_expr(&self, items: Vec<crate::ast::SelectExprItem>) -> OpenDbResult<QueryResult> {
@@ -7284,6 +7345,89 @@ mod tests {
             panic!("expected rows");
         };
         assert_eq!(rows, vec![vec![Value::Timestamp(clock)]]);
+    }
+
+    #[test]
+    fn captured_clock_drives_generate_series_and_insert_select_deterministically() {
+        // Design §3.6 + ODB-SQL-23: generate_series projections/predicates
+        // and INSERT ... SELECT defaults/expressions must all use the captured
+        // transaction/unit clock rather than the wall clock.
+        let clock = 1_700_000_000_000_000i64;
+        let mut engine = SqlEngine::default();
+        engine
+            .execute_at(
+                parse(
+                    "CREATE TABLE t (id INT PRIMARY KEY, created_at TIMESTAMP NOT NULL DEFAULT NOW())",
+                )
+                .expect("parse"),
+                clock,
+            )
+            .expect("create");
+
+        let series = engine
+            .execute_at(
+                crate::parser::parse_at(
+                    "SELECT g, now(), CURRENT_TIMESTAMP FROM generate_series(1, 2) AS g WHERE g = 1",
+                    clock,
+                )
+                .expect("parse series"),
+                clock,
+            )
+            .expect("select series");
+        let QueryResult::Rows { rows, .. } = series else {
+            panic!("expected rows, got {series:?}");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::Timestamp(clock),
+                Value::Timestamp(clock),
+            ]]
+        );
+
+        // Omitted DEFAULT NOW() in INSERT ... SELECT uses the captured clock.
+        engine
+            .execute_at(
+                crate::parser::parse_at(
+                    "INSERT INTO t (id) SELECT g FROM generate_series(1, 2) AS g",
+                    clock,
+                )
+                .expect("parse insert select default"),
+                clock,
+            )
+            .expect("insert select default");
+
+        // Explicit now() in INSERT ... SELECT projection uses the captured clock.
+        engine
+            .execute_at(
+                crate::parser::parse_at(
+                    "INSERT INTO t (id, created_at) SELECT g, now() FROM generate_series(3, 4) AS g",
+                    clock,
+                )
+                .expect("parse insert select now"),
+                clock,
+            )
+            .expect("insert select now");
+
+        let selected = engine
+            .execute_at(
+                parse("SELECT id, created_at FROM t ORDER BY id").expect("parse"),
+                clock,
+            )
+            .expect("select rows");
+        let QueryResult::Rows { rows, .. } = selected else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1), Value::Timestamp(clock)],
+                vec![Value::Int64(2), Value::Timestamp(clock)],
+                vec![Value::Int64(3), Value::Timestamp(clock)],
+                vec![Value::Int64(4), Value::Timestamp(clock)],
+            ]
+        );
     }
 
     #[test]
