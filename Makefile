@@ -136,13 +136,16 @@ build-release: toolchain ## Build the Rust workspace in release mode
 	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build --workspace --release --locked
 
 .PHONY: test-release-forward-gates
-test-release-forward-gates: toolchain ## Check both forward flags against the release executable
+test-release-forward-gates: toolchain npm-ci ## Check both forward flags against the release executable
 	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build -p opendb-node --release --locked
 	$(TOOLCHAIN_RUN) bash -ec '\
 	  test_dir=$$(mktemp -d); trap "rm -r \"$$test_dir\"" EXIT; \
+	  verifier_file="$$test_dir/verifiers.json"; \
+	  printf '\''[{"user":"opendb","password_b64":"%s"}]'\'' "$$(printf '\''%s'\'' "forward-gate-password" | base64 -w0)" | \
+	    VERIFIER_OUT="$$verifier_file" node --import tsx tools/pgwire-verifier-cli.ts >/dev/null; \
 	  for flag in OPENDB_FORWARD_WRITES OPENDB_TEST_FORWARD_WRITES; do \
 	    if message=$$(timeout 10s env OPENDB_FORWARD_WRITES=off OPENDB_TEST_FORWARD_WRITES=off "$$flag=on" \
-	      target/release/opendb-node --node-id 0 --data-dir "$$test_dir/data" 2>&1); then exit 1; fi; \
+	      target/release/opendb-node --node-id 0 --data-dir "$$test_dir/data" --pgwire-verifier-file "$$verifier_file" 2>&1); then exit 1; fi; \
 	    printf "%s\n" "$$message"; printf "%s\n" "$$message" | grep -Fq "$$flag"; \
 	    test ! -e "$$test_dir/data"; \
 	  done'
