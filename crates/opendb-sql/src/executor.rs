@@ -6748,7 +6748,7 @@ mod tests {
             );
         }
 
-        let PreparedQuery::Read { route, result } = engine
+        let PreparedQuery::Read { route, result, .. } = engine
             .prepare(parse("SELECT * FROM triple WHERE a = 1 AND b = 'x' AND c = 2").unwrap())
             .unwrap()
         else {
@@ -6772,7 +6772,7 @@ mod tests {
             engine
                 .prepare(parse("SELECT * FROM triple WHERE a = 1 AND b = 'x'").unwrap())
                 .unwrap(),
-            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. } }
+            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. }, .. }
                 if rows.len() == 2
         ));
 
@@ -6995,7 +6995,7 @@ mod tests {
             );
         }
 
-        let PreparedQuery::Read { route, result } = engine
+        let PreparedQuery::Read { route, result, .. } = engine
             .prepare(
                 parse("SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 10 AND k4 = false")
                     .unwrap(),
@@ -7017,7 +7017,7 @@ mod tests {
             engine
                 .prepare(parse("SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 10").unwrap())
                 .unwrap(),
-            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. } }
+            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. }, .. }
                 if rows.len() == 2
         ));
 
