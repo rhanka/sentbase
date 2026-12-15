@@ -70,3 +70,7 @@ authenticated connection with composite-key tables.
   - [x] Prove each strengthened assertion locally, then revert (never committed): a keyed SELECT forced to a scan with `any()` predicate semantics failed with `12DDDCZ` instead of `12DCZ`; value breaks on the post-UPDATE sibling, on the post-DELETE survivors, on the replayed `r4` and `reused` rows and on the projected `c` value each failed their own assertion.
   - [x] Gates one at a time: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution`.
   - [x] Report `.h2a/SQL30-R2-REPORT.md`; commit via `make commit`; `make clean-target` at the end.
+- [x] **Lot 5 — Review R3 remediation (assertion strength only, no production change)**
+  - [x] P1-2 residual `crates/opendb-sql/src/executor.rs`: the reordered-column insert `r4` is now `(c, b, a) = (4, 'y', 1)` and is expected back as `(a, b, c) = (1, 'y', 4)` before and after replay, so a replay that swaps `a` and `c` fails.
+  - [x] P2 `crates/opendb-node/src/pgwire.rs`: the rejected-write test ends with an exact whole-table read (`(1, one, v1)`, `(2, two, v2)`), so a partial mutation left by a duplicate, NULL or omitted-key error fails.
+  - [x] Gates: `make lint`, `make test-sql`, `make check` (exit 0), `make scope-check`. One earlier `make check` hit the known Raft snapshot timing flake (Track ODB-RAFT-12) and one standalone `make test-node` run hit lock-wait timeouts in `session_txn` under host load 24; neither touches this lot.

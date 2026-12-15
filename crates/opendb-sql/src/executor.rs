@@ -6033,7 +6033,7 @@ mod tests {
         .unwrap();
         exec(
             &mut engine,
-            "INSERT INTO triple (c, b, a, v) VALUES (1, 'y', 1, 'r4')",
+            "INSERT INTO triple (c, b, a, v) VALUES (4, 'y', 1, 'r4')",
         )
         .unwrap();
 
@@ -6194,12 +6194,13 @@ mod tests {
 
         let persisted = serde_json::to_vec(engine.commits()).unwrap();
         // Everything the records carried, including the reordered-column insert
-        // (c, b, a) = (1, 'y', 1) that wrote 'r4' and the row ON CONFLICT added:
+        // (c, b, a) = (4, 'y', 1) that wrote 'r4' (a and c differ, so a swap shows)
+        // and the row ON CONFLICT added:
         // a replay dropping either insertion changes the set below.
         let expected = vec![
             (1, "x".to_owned(), 1, "r1".to_owned()),
             (1, "x".to_owned(), 3, "added".to_owned()),
-            (1, "y".to_owned(), 1, "r4".to_owned()),
+            (1, "y".to_owned(), 4, "r4".to_owned()),
             (2, "x".to_owned(), 1, "r3".to_owned()),
         ];
         assert_eq!(triple_rows(&mut engine), expected);
