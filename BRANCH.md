@@ -212,3 +212,9 @@ ODB-RAFT-11).
 - [x] P1-1 & P1-2: keep extended pipelines as one implicit transaction on Raft-backed leaders and forwarding followers (supporting DDL and COPY inside implicit pipelines, preserving suspended/completed portals until Sync), with regressions.
 - [x] P2-2: add missing coverage tests (fatal `08007` close at Sync, split-chunk second-flush failure in `wal_writer`, and document cross-crate fenced probe constraints).
 - [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/FIX-PR90-R3-REPORT.md`.
+
+## Rebase onto origin/main (ODB-PLAT-01 / PR #92)
+
+- [x] Replay `feat/raft-forward-linear3` linearly onto `origin/main` (`d696207`), keeping `main`'s pre-auth/TLS/SCRAM state machine and `write_and_flush` alongside this branch's post-auth Raft forwarding and transaction replay semantics, and regenerating `admission/sbom/cargo.cdx.json`.
+- [x] Update branch pgwire tests to pass `startup::TlsOffering::plaintext()` and `test_verifiers()` to `serve_on`, and provision a `0600` verifier file via `tools/pgwire-verifier-cli.ts` in `make test-release-forward-gates`.
+- [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make test-release-fixture-rejection`, `make test-release-forward-gates`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`) and write `.h2a/REBASE-LINEAR3-REPORT.md`.
