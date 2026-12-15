@@ -588,6 +588,7 @@ mod tests {
                             ForwardStatement::Copy(_) => panic!("expected a SQL statement"),
                         })
                         .collect(),
+                    catalog: Default::default(),
                 }
             })
         })
@@ -727,6 +728,7 @@ mod tests {
                 results: vec![ForwardResult::Command {
                     tag: "INSERT INTO t VALUES (1)".to_owned(),
                 }],
+                catalog: Default::default(),
             }
         );
     }
