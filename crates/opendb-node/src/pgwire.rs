@@ -879,7 +879,7 @@ async fn handle_parse(
     // placeholder stand-ins) and its relations and columns must exist, so
     // invalid SQL fails at Parse as in PostgreSQL.
     let parsed = parse_with_dummies(sql, &param_oids)?;
-    database.sync_transaction_view().await?;
+    database.refresh_catalog_view().await?;
     let described = match analyze(database, &parsed)? {
         Shape::Known(described) => Some(described),
         // Expression-typed columns (a table-less select, a series) are
@@ -1066,7 +1066,7 @@ async fn handle_bind(
         &statement.param_oids,
         &statement.reported_oids,
     )?;
-    database.sync_transaction_view().await?;
+    database.refresh_catalog_view().await?;
     let analyzed = parse(&sql_substituted).and_then(|parsed| {
         let shape = analyze(database, &parsed)?;
         Ok((parsed, shape))
@@ -1952,7 +1952,7 @@ async fn handle_describe(
     };
     let name = read_cstring_from(payload, &mut cursor)?.to_owned();
     expect_consumed(payload, cursor, "Describe")?;
-    database.sync_transaction_view().await?;
+    database.refresh_catalog_view().await?;
     let mut buffer = Vec::new();
     match kind {
         b'S' => {
