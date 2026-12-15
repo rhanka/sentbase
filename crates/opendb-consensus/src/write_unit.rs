@@ -1,5 +1,6 @@
 use crate::root_range::RootRangeLogId;
 use opendb_storage::commit_stream::{ColumnType, Value};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UnitMode {
@@ -13,14 +14,47 @@ pub enum UnitMode {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WriteUnit {
     pub clock_micros: i64,
-    pub statements: Vec<String>,
+    pub statements: Vec<ForwardStatement>,
     pub mode: UnitMode,
     pub expect: Option<Vec<ForwardResult>>,
     /// True for an extended-protocol implicit pipeline (Parse/Bind/Execute
     /// through Sync). Unlike an explicit `BEGIN` block, an implicit pipeline
     /// may carry DDL or COPY through the leader's checkpoint replay.
-    #[serde(default)]
     pub implicit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ForwardStatement {
+    Sql(String),
+    Copy(ForwardCopy),
+}
+
+/// COPY text and the relation metadata pinned before accepting CopyData.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForwardCopy {
+    pub sql: String,
+    #[serde(
+        serialize_with = "serialize_copy_data",
+        deserialize_with = "deserialize_copy_data"
+    )]
+    pub data: Arc<String>,
+    pub table_generation: u64,
+    pub columns: Vec<(String, ColumnType)>,
+    pub max_rows: usize,
+    pub max_decoded_bytes: usize,
+}
+
+fn serialize_copy_data<S: serde::Serializer>(
+    data: &Arc<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(data)
+}
+
+fn deserialize_copy_data<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Arc::new)
 }
 
 /// One statement result inside a forwarded unit, mirroring the SQL
