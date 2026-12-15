@@ -1743,12 +1743,16 @@ fn forward_replay_allowed(statement: &Statement, engine: &SqlEngine) -> bool {
     match statement {
         Statement::SelectAll { .. }
         | Statement::SelectExpr { .. }
+        | Statement::SelectSeries { .. }
         | Statement::Select { .. }
         | Statement::UpdateRow { .. }
         | Statement::DeleteRow { .. }
         | Statement::UpdateWhere { .. }
         | Statement::DeleteWhere { .. } => true,
         Statement::Insert { table, .. } => !engine.table_uses_auto_rowid(table),
+        Statement::InsertSelect { table, query, .. } => {
+            !engine.table_uses_auto_rowid(table) && forward_replay_allowed(query, engine)
+        }
         Statement::InsertBatch(rows) => rows.iter().all(|row| forward_replay_allowed(row, engine)),
         _ => false,
     }
