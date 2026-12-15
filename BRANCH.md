@@ -56,7 +56,7 @@ authenticated connection with composite-key tables.
 - [x] **Lot 2 — Gap 2: end-to-end pgwire extended protocol for composite keys**
   - [x] Add end-to-end pgwire tests in `crates/opendb-node/src/pgwire.rs` using `serve_on(..., startup::TlsOffering::plaintext(), test_verifiers())` driving Parse/Bind/Execute over a real TCP connection: Bind parameter substitution into key columns for `INSERT`, `SELECT ... WHERE a = $1 AND b = $2` (and verify `(a, b) = ($1, $2)` behaviour if supported or rejected), `UPDATE`, `DELETE`; duplicate via Bind returning `23505` with constraint name; NULL parameter for key column returning `23502`; binary-format `INT4` and `TEXT` parameters.
   - [x] Lot gate: `make lint` + `make test-node`
-- [ ] **Lot 3 — Final validation**
-  - [ ] Gates one at a time: `make lint`, `make test-sql`, `make test-node`, `make test`, `make check`, `make scope-check`, `make check-no-python`.
-  - [ ] Write concise report to `.h2a/SQL30-REPORT.md` and run `make clean-target` at the end.
+- [x] **Lot 3 — Final validation**
+  - [x] Gates one at a time: `make lint`, `make test-sql`, `make test-node`, `make test`, `make check`, `make scope-check`, `make check-no-python`.
+  - [x] Write concise report to `.h2a/SQL30-REPORT.md` and run `make clean-target` at the end.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
