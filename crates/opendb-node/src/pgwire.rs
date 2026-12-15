@@ -9055,5 +9055,18 @@ mod tests {
             frame_error_field(&tuple_where, b'M').as_deref(),
             Some("sql error: unsupported WHERE predicate LHS expression: (a, b)")
         );
+
+        // Every rejected write above left the table untouched: no partial
+        // mutation survives a duplicate, NULL or omitted-key error.
+        let frames = roundtrip(
+            &mut stream,
+            vec![parse_msg("sel_all", "SELECT a, b, v FROM pairs", &[])],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1Z");
+        assert_eq!(
+            sorted_rows(&mut stream, "sel_all").await,
+            vec![pair_row(1, "one", "v1"), pair_row(2, "two", "v2")]
+        );
     }
 }
