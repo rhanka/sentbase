@@ -243,7 +243,7 @@ ODB-RAFT-11).
 - [ ] **Lot R5 — Catalog consistency and replay boundaries**
   - [x] Verify the worktree scope at review head `0ab19ff`.
   - [x] Reject embedded NUL bytes before a malformed Query can commit an implicit pipeline (P1-1).
-  - [ ] Wait for the session's applied log floor before catalog access, including COPY (P1-2).
+  - [x] Wait for the session's applied log floor before catalog access, including COPY (P1-2).
   - [ ] Reject changes to promised result types using the leader's result metadata (P1-3).
   - [ ] Defer snapshot capture at extended BEGIN until the first data statement (P2-1).
   - [ ] Budget the full expected-results array before accepting a replay prefix (P2-2).

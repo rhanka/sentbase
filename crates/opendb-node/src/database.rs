@@ -2672,13 +2672,18 @@ impl Session {
         Ok(())
     }
 
-    /// Refresh the base catalog while the transaction still lacks an execution
-    /// snapshot. Parse and Bind can inspect it without pinning the WAL offset.
+    /// Refresh the base catalog without capturing an execution snapshot. A
+    /// session that wrote through Raft must see at least its applied log floor.
     pub(crate) async fn refresh_catalog_view(&mut self) -> OpenDbResult<()> {
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|buffer| buffer.opener.is_none())
+        if self.min_applied.is_some() {
+            let deadline = self.database.shared.unit_deadlines(Instant::now()).outcome;
+            self.wait_for_min_applied(deadline).await?;
+        }
+        if self.min_applied.is_some()
+            || self
+                .transaction
+                .as_ref()
+                .is_some_and(|buffer| buffer.opener.is_none())
             || self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed()
         {
             self.database.refresh_engine_from_wal().await?;
@@ -2740,7 +2745,7 @@ impl Session {
             ));
         };
         self.sync_transaction_view().await?;
-        if self.transaction.is_none() && self.replay_txn.is_none() {
+        if self.min_applied.is_none() && self.transaction.is_none() && self.replay_txn.is_none() {
             self.database.refresh_engine_from_wal().await?;
         }
         let available = self
@@ -3783,6 +3788,25 @@ mod session_txn {
         );
         assert!(session.min_applied.is_some());
         assert_eq!(nodes[follower].0.replay().await.unwrap().len(), 2);
+
+        session
+            .execute_sql("CREATE TABLE forwarded_ddl (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        assert!(session.table_columns("forwarded_ddl").is_none());
+        shared.configure_write_deadline(150);
+        let catalog = session.refresh_catalog_view().await;
+        let copy = session
+            .begin_copy(
+                parse("COPY forwarded_ddl FROM STDIN").unwrap(),
+                super::CopyLimits::default(),
+            )
+            .await;
+        assert!(
+            matches!(catalog, Err(OpenDbError::Busy(_)))
+                && matches!(copy, Err(OpenDbError::Busy(_))),
+            "lagging catalog and COPY must report 57P03: {catalog:?}, {copy:?}"
+        );
 
         nodes[leader].1.shutdown().await.unwrap();
         nodes[follower].1.elect_fixture().await.unwrap();
