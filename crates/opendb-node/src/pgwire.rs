@@ -1183,9 +1183,14 @@ async fn materialize(
     if !(session.txn == TxnState::Idle && matches!(statement, Statement::Commit)) {
         ensure_transaction_at(database, session, clock).await?;
     }
-    // Capture the execution snapshot first: validation must see the catalog
-    // the statement will run against, also in an explicit transaction.
-    database.sync_transaction_view().await?;
+    // Capture the snapshot for the first data statement. Transaction control
+    // leaves capture to that statement, including after an extended BEGIN.
+    if !matches!(
+        statement,
+        Statement::Begin | Statement::Commit | Statement::Rollback
+    ) {
+        database.sync_transaction_view().await?;
+    }
     // The catalog may have changed since the shape was promised (another
     // session's committed DDL): names, arity and types must all still match.
     if let Some(promised) = &portal.described
@@ -8005,6 +8010,44 @@ mod tests {
                 i32::from_be_bytes(payload[at..at + 4].try_into().expect("oid"))
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn round_5_extended_begin_defers_snapshot_until_first_data_statement() {
+        let (addr, _guard) = start_server().await;
+        let (mut stream, _) = connect(addr).await;
+        let (mut writer, _) = connect(addr).await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("b", "BEGIN", &[]),
+                bind_msg("b", "b", &[], &[], &[]),
+                execute_msg("b", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12CZ");
+        assert_eq!(frames.last().unwrap().1, b"T");
+
+        table(&mut writer, "CREATE TABLE after_begin (id INT PRIMARY KEY)").await;
+        assert_eq!(
+            query(&mut writer, "INSERT INTO after_begin VALUES (1)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT id FROM after_begin", &[]),
+                bind_msg("p", "s", &[], &[], &[]),
+                execute_msg("p", 0),
+            ],
+        )
+        .await;
+        assert_eq!(error_code_or_empty(&frames), "", "{frames:?}");
+        assert_eq!(tags(&frames), "12DCZ");
+        assert_eq!(query_status(&mut stream, "ROLLBACK").await, (b'I', None, 0));
     }
 
     #[tokio::test]
