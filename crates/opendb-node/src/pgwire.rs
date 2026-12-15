@@ -3468,7 +3468,7 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
     if let OpenDbError::DuplicateKey { detail, .. } = error {
         return push_error_response_with_sqlstate(
             buffer,
-            sqlstate(error),
+            crate::database::default_sqlstate(error),
             &error.to_string(),
             Some(detail),
             None,
@@ -3477,7 +3477,7 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
     let decoded = decode_error(error);
     push_error_fields(
         buffer,
-        decoded.code,
+        &decoded.code,
         &decoded.message,
         decoded.detail.as_deref(),
         decoded.hint.as_deref(),
@@ -3485,17 +3485,9 @@ fn push_open_db_error_response(buffer: &mut Vec<u8>, error: &OpenDbError) -> any
     )
 }
 
-/// SQLSTATEs the SQL layer may carry as a `<SQLSTATE>: ` message prefix.
-const PREFIXED_SQLSTATES: [&str; 32] = [
-    "54001", "54000", "08007", "57P03", "22P02", "22P04", "22003", "22007", "22008", "22021",
-    "22023", "23502", "23503", "23505", "25P01", "25P02", "42601", "42701", "42703", "42704",
-    "42804", "42883", "42P01", "42P07", "42P10", "40001", "40P01", "55000", "57014", "0A000",
-    "08P01", "XX000",
-];
-
 /// An error decoded into its wire fields.
 struct DecodedError {
-    code: &'static str,
+    code: String,
     message: String,
     detail: Option<String>,
     hint: Option<String>,
@@ -3504,7 +3496,7 @@ struct DecodedError {
 
 /// Decode an error into its wire SQLSTATE, message, and optional HINT.
 #[cfg(test)]
-fn error_code_message_hint(error: &OpenDbError) -> (&'static str, String, Option<String>) {
+fn error_code_message_hint(error: &OpenDbError) -> (String, String, Option<String>) {
     let decoded = decode_error(error);
     (decoded.code, decoded.message, decoded.hint)
 }
@@ -3531,7 +3523,7 @@ fn decode_error(error: &OpenDbError) -> DecodedError {
             (None, None) => None,
         };
         return DecodedError {
-            code: "57P03",
+            code: "57P03".to_owned(),
             message: "the database system is starting up".to_owned(),
             detail: None,
             hint,
@@ -3539,26 +3531,11 @@ fn decode_error(error: &OpenDbError) -> DecodedError {
         };
     }
     let rendered = error.to_string();
-    let inner = [
-        "invalid input: ",
-        "sql error: ",
-        "not found: ",
-        "storage error: ",
-    ]
-    .iter()
-    .find_map(|prefix| rendered.strip_prefix(prefix))
-    .unwrap_or(&rendered);
-    let (code, text) = PREFIXED_SQLSTATES
-        .iter()
-        .find_map(|code| {
-            inner
-                .strip_prefix(&format!("{code}: "))
-                .map(|rest| (*code, rest))
-        })
-        .unwrap_or((sqlstate(error), rendered.as_str()));
+    let (code, text) = crate::database::embedded_sqlstate(error)
+        .unwrap_or((crate::database::default_sqlstate(error), rendered.as_str()));
     let (message, detail, hint, context) = split_fields(text);
     DecodedError {
-        code,
+        code: code.to_owned(),
         message,
         detail,
         hint,
@@ -3591,22 +3568,6 @@ fn split_fields(message: &str) -> (String, Option<String>, Option<String>, Optio
         head = &head[..at];
     }
     (head.to_owned(), detail, hint, context)
-}
-
-fn sqlstate(error: &OpenDbError) -> &'static str {
-    match error {
-        OpenDbError::NotLeader { .. } | OpenDbError::Busy(_) => "57P03",
-        OpenDbError::OutcomeUnknown(_) => "08007",
-        OpenDbError::SerializationFailure(_) => "40001",
-        OpenDbError::NumericValueOutOfRange(_) => "22003",
-        OpenDbError::Sql(_) => "42601",
-        OpenDbError::NotFound(_) => "42P01",
-        OpenDbError::InvalidInput(_) => "22023",
-        OpenDbError::DuplicateKey { .. } => "23505",
-        OpenDbError::InvalidConflictTarget => "42P10",
-        OpenDbError::NotNullViolation { .. } => "23502",
-        OpenDbError::Storage(_) => "XX000",
-    }
 }
 
 fn push_error_response_with_sqlstate(
@@ -4025,13 +3986,13 @@ mod tests {
             leader_addr: Some("opendb-1.opendb-peer:7000".to_string()),
         };
 
-        assert_eq!(sqlstate(&error), "57P03");
+        assert_eq!(crate::database::default_sqlstate(&error), "57P03");
     }
 
     #[test]
     fn sql_errors_use_syntax_error_sqlstate() {
         assert_eq!(
-            sqlstate(&OpenDbError::Sql("bad query".to_string())),
+            crate::database::default_sqlstate(&OpenDbError::Sql("bad query".to_string())),
             "42601"
         );
     }
@@ -5222,6 +5183,32 @@ mod tests {
             }
         }
         assert_eq!(leader.replay().await.unwrap().len(), 3);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_4_forwarding_preserves_sqlstates() {
+        let (mut stream, leader, _leader_dir, _follower_dir) = forwarding_follower_fixture(&[
+            "CREATE TABLE src (id INT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE dst (id INT PRIMARY KEY)",
+            "CREATE TABLE child (id INT PRIMARY KEY)",
+            "ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (id) REFERENCES dst (id)",
+            "INSERT INTO src VALUES (1, 'label')",
+        ])
+        .await;
+        let mut codes = Vec::new();
+        for sql in [
+            "INSERT INTO dst SELECT label FROM src",
+            "INSERT INTO child VALUES (1)",
+        ] {
+            let (_, error) = query(&mut stream, sql).await.unwrap();
+            codes.push(error);
+        }
+        assert_eq!(
+            codes,
+            [Some(String::from("42804")), Some(String::from("23503"))]
+        );
+        assert_eq!(leader.replay().await.unwrap().len(), 6);
     }
 
     /// PR #90 review P1-1: prepared COPY FROM STDIN succeeds on a Raft leader

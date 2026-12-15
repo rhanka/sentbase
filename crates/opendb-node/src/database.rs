@@ -1577,42 +1577,8 @@ fn transaction_aborted_error() -> OpenDbError {
     )
 }
 
-/// SQLSTATE for a node-side error, mirroring the pgwire mapping
-/// (including `<SQLSTATE>: ` message prefixes) for forward outcomes.
-fn forward_sqlstate(error: &OpenDbError) -> &'static str {
-    let rendered = error.to_string();
-    let inner = [
-        "invalid input: ",
-        "sql error: ",
-        "not found: ",
-        "storage error: ",
-    ]
-    .iter()
-    .find_map(|prefix| rendered.strip_prefix(prefix))
-    .unwrap_or(&rendered);
-    for code in [
-        "54001", "54000", "08007", "57P03", "22P02", "42883", "22003", "0A000", "42704", "42P07",
-        "40001", "40P01", "25P01", "25P02",
-    ] {
-        if inner.starts_with(&format!("{code}: ")) {
-            return match code {
-                "54001" => "54001",
-                "54000" => "54000",
-                "08007" => "08007",
-                "57P03" => "57P03",
-                "22P02" => "22P02",
-                "42883" => "42883",
-                "22003" => "22003",
-                "0A000" => "0A000",
-                "42704" => "42704",
-                "42P07" => "42P07",
-                "40001" => "40001",
-                "40P01" => "40P01",
-                "25P01" => "25P01",
-                _ => "25P02",
-            };
-        }
-    }
+/// SQLSTATE when the error has no explicit code in its message.
+pub(crate) fn default_sqlstate(error: &OpenDbError) -> &'static str {
     match error {
         OpenDbError::NotLeader { .. } | OpenDbError::Busy(_) => "57P03",
         OpenDbError::OutcomeUnknown(_) => "08007",
@@ -1628,28 +1594,31 @@ fn forward_sqlstate(error: &OpenDbError) -> &'static str {
     }
 }
 
+fn error_text(error: &OpenDbError) -> Option<&str> {
+    match error {
+        OpenDbError::InvalidInput(message)
+        | OpenDbError::Sql(message)
+        | OpenDbError::NotFound(message)
+        | OpenDbError::Storage(message) => Some(message),
+        _ => None,
+    }
+}
+
+pub(crate) fn embedded_sqlstate(error: &OpenDbError) -> Option<(&str, &str)> {
+    let (code, message) = error_text(error)?.split_once(": ")?;
+    (code.len() == 5
+        && code
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+    .then_some((code, message))
+}
+
 fn clean_error_message(error: &OpenDbError) -> String {
     let rendered = error.to_string();
-    let inner = [
-        "invalid input: ",
-        "sql error: ",
-        "not found: ",
-        "storage error: ",
-    ]
-    .iter()
-    .find_map(|prefix| rendered.strip_prefix(prefix))
-    .unwrap_or(&rendered);
-    let stripped = match inner.split_once(": ") {
-        Some((code, rest))
-            if code.len() == 5
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) =>
-        {
-            rest
-        }
-        _ => inner,
-    };
+    let stripped = embedded_sqlstate(error)
+        .map(|(_, message)| message)
+        .or_else(|| error_text(error))
+        .unwrap_or(&rendered);
     stripped
         .split_once("\nHINT:  ")
         .map(|(head, _)| head)
@@ -1670,7 +1639,9 @@ fn error_to_rejected(error: &OpenDbError, statement_index: Option<usize>) -> For
         _ => None,
     };
     ForwardOutcome::Rejected {
-        sqlstate: forward_sqlstate(error).to_owned(),
+        sqlstate: embedded_sqlstate(error)
+            .map_or_else(|| default_sqlstate(error), |(code, _)| code)
+            .to_owned(),
         message: bounded_error_text(clean_error_message(error)),
         hint,
         statement_index,
