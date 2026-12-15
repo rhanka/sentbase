@@ -17,13 +17,10 @@ use crate::database::{Session, SharedDatabase};
 use anyhow::{Context, bail};
 use opendb_common::OpenDbError;
 use opendb_sql::{
-    ast::{
-        AggregateArg, AggregateFunction, AggregateOrColumn, AggregateProjection, QueryResult,
-        ReturningClause, SelectColumns, Statement,
-    },
+    ast::{AggregateProjection, QueryResult, ReturningClause, SelectColumns, Statement},
     executor::{
-        SqlEngine, aggregate_item_default_name, expr_is_jsonb_typed, now_micros,
-        select_expr_column_name, series_read_columns,
+        SqlEngine, aggregate_item_default_name, aggregate_item_type, expr_is_jsonb_typed,
+        now_micros, select_expr_column_name, series_read_columns,
     },
     parser::{parse, parse_at},
 };
@@ -1208,6 +1205,12 @@ async fn materialize(
             rows,
             command_tag,
         } => {
+            let mut types = derive_oids(&resolve_row_description_types(
+                &columns,
+                &column_types,
+                &rows,
+            ));
+            apply_param_oids(&mut types, &portal.param_columns);
             if let Some(promised) = &portal.described {
                 let renamed = promised.exact_names
                     && promised
@@ -1215,12 +1218,18 @@ async fn materialize(
                         .iter()
                         .map(|(name, _)| name)
                         .ne(columns.iter());
-                if promised.columns.len() != columns.len() || renamed {
+                // Catalog metadata from the executing node describes even an
+                // empty result. Row-based fallback types can be guesses.
+                let retyped = !column_types.is_empty()
+                    && (column_types.len() != columns.len()
+                        || promised.columns.iter().map(|(_, oid)| oid).ne(&types));
+                if promised.columns.len() != columns.len() || renamed || retyped {
                     session.note_error();
                     return Err(OpenDbError::Sql(
                         "0A000: cached plan must not change result type".to_owned(),
                     ));
                 }
+                types = promised.oids();
             }
             let formats = &portal.result_formats;
             if formats.len() > 1 && formats.len() != columns.len() {
@@ -1238,18 +1247,6 @@ async fn materialize(
                     "54000: session retains more than {MAX_RETAINED_BYTES} bytes of statements and portals"
                 )));
             }
-            let types = match &portal.described {
-                Some(described) => described.oids(),
-                None => {
-                    let mut oids = derive_oids(&resolve_row_description_types(
-                        &columns,
-                        &column_types,
-                        &rows,
-                    ));
-                    apply_param_oids(&mut oids, &portal.param_columns);
-                    oids
-                }
-            };
             portal.state = PortalState::Rows {
                 columns,
                 types,
@@ -1385,33 +1382,9 @@ fn returning_shape(
     }))
 }
 
-/// Wire type of an aggregate item over the given column lookup.
-fn aggregate_oid(
-    item: &AggregateOrColumn,
-    lookup: &dyn Fn(&str) -> Result<i32, OpenDbError>,
-) -> Result<i32, OpenDbError> {
-    match item {
-        AggregateOrColumn::Column(name) => lookup(name),
-        AggregateOrColumn::Aggregate(expr) => match (&expr.func, &expr.arg) {
-            (AggregateFunction::Count, arg) => {
-                if let AggregateArg::Column(name) = arg {
-                    lookup(name)?;
-                }
-                Ok(OID_INT8)
-            }
-            (AggregateFunction::Avg, AggregateArg::Column(name)) => {
-                lookup(name)?;
-                Ok(OID_FLOAT8)
-            }
-            (_, AggregateArg::Column(name)) => lookup(name),
-            (_, AggregateArg::Star) => Ok(OID_INT8),
-        },
-    }
-}
-
 fn aggregated_columns(
     projection: &AggregateProjection,
-    lookup: &dyn Fn(&str) -> Result<i32, OpenDbError>,
+    lookup: &dyn Fn(&str) -> Result<ColumnType, OpenDbError>,
 ) -> Result<Vec<(String, i32)>, OpenDbError> {
     projection
         .items
@@ -1420,7 +1393,7 @@ fn aggregated_columns(
         .map(|(index, item)| {
             Ok((
                 aggregate_item_default_name(item, index),
-                aggregate_oid(&item.expr, lookup)?,
+                oid_for_column_type(&aggregate_item_type(&item.expr, lookup)?),
             ))
         })
         .collect()
@@ -1469,7 +1442,7 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
                 ),
                 SelectColumns::Aggregated(projection) => (
                     aggregated_columns(projection, &|name| {
-                        catalog_column(&catalog, name).map(|(_, ty)| oid_for_column_type(ty))
+                        catalog_column(&catalog, name).map(|(_, ty)| ty.clone())
                     })?,
                     false,
                 ),
@@ -1491,7 +1464,7 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
             }
             // A qualified name resolves in its table, a bare one in the first
             // table that has it.
-            let lookup = |name: &str| -> Result<i32, OpenDbError> {
+            let lookup = |name: &str| -> Result<ColumnType, OpenDbError> {
                 let bare = bare_name(name);
                 let qualifier = name.rsplit_once('.').map(|(qualifier, _)| qualifier);
                 let scoped = tables
@@ -1499,7 +1472,7 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
                     .filter(|(table, _)| qualifier.is_none_or(|qualifier| qualifier == table));
                 for (_, catalog) in scoped {
                     if let Some((_, ty)) = catalog.iter().find(|(column, _)| column == bare) {
-                        return Ok(oid_for_column_type(ty));
+                        return Ok(ty.clone());
                     }
                 }
                 Err(sql_error(
@@ -1518,7 +1491,12 @@ fn analyze(database: &Session, statement: &Statement) -> Result<Shape, OpenDbErr
                     .collect(),
                 SelectColumns::Explicit(names) => names
                     .iter()
-                    .map(|name| Ok((bare_name(name).to_owned(), lookup(name)?)))
+                    .map(|name| {
+                        Ok((
+                            bare_name(name).to_owned(),
+                            oid_for_column_type(&lookup(name)?),
+                        ))
+                    })
                     .collect::<Result<Vec<_>, OpenDbError>>()?,
                 SelectColumns::Aggregated(projection) => aggregated_columns(projection, &lookup)?,
             };
@@ -5373,6 +5351,56 @@ mod tests {
         assert_eq!(tags(&frames), "EZ");
         assert_eq!(error_code(&frames), "54000");
         assert_eq!(leader.replay().await.unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_5_forwarded_result_rejects_a_same_name_type_change() {
+        let (mut stream, leader, _leader_dir, _follower_dir) =
+            forwarding_follower_fixture(&["CREATE TABLE retyped (id INT PRIMARY KEY, v INT)"])
+                .await;
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                parse_msg("s", "SELECT v FROM retyped", &[]),
+                describe_msg(b'S', "s"),
+                parse_msg("min", "SELECT MIN(v) FROM retyped", &[]),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tT1Z");
+        assert_eq!(row_description_oids(&frames), [OID_INT8]);
+
+        let shared = SharedDatabase::open_with_root_range(leader).await.unwrap();
+        let mut writer = Session::open(shared).await.unwrap();
+        writer.execute_sql("DROP TABLE retyped").await.unwrap();
+        writer
+            .execute_sql("CREATE TABLE retyped (id INT PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        // An empty result or a NULL aggregate still has a catalog type.
+        let plain = roundtrip(
+            &mut stream,
+            vec![bind_msg("p", "s", &[], &[], &[1]), execute_msg("p", 0)],
+        )
+        .await;
+        let aggregate = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg("min", "min", &[], &[], &[1]),
+                execute_msg("min", 0),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (error_code_or_empty(&plain), error_code_or_empty(&aggregate)),
+            ("0A000".to_owned(), "0A000".to_owned()),
+            "plain: {plain:?}, aggregate: {aggregate:?}"
+        );
+        assert_eq!(
+            (tags(&plain), tags(&aggregate)),
+            ("2EZ".into(), "2EZ".into())
+        );
     }
 
     #[cfg(feature = "test-forward-auth")]
