@@ -1,10 +1,11 @@
 # Make consumes these stage references; Dependabot scans this Dockerfile.
 # Toolchain licenses: Node MIT; Rust MIT OR Apache-2.0; actionlint MIT.
 # `nodedev` is the toolchain base: ghcr.io/rhanka/base, apko + Wolfi, cosign-signed, no Python
-# interpreter or package (its 11 `.py` files are node-gyp's gyp scripts shipped inside npm).
-# Node 26.13.1 is inside it; Rust, clippy and rustfmt come from Wolfi packages at build time, each
+# interpreter or package. The 2026-12-14 rollout (npm 11.21.3 on tar 8) ships node-gyp without its
+# `gyp/` scripts, leaving one `.py` file: libstdc++'s `libstdc++.so.6.0.36-gdb.py` pretty-printer.
+# Node 26.15.0 is inside it; Rust, clippy and rustfmt come from Wolfi packages at build time, each
 # pinned to an exact version in the Makefile (`TOOLCHAIN_APK`).
-FROM ghcr.io/rhanka/base/node-dev@sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51 AS nodedev
+FROM ghcr.io/rhanka/base/node-dev@sha256:11975b72663ddc26496810c2619c41b4cdd398ec5bade50847f222264242f2dd AS nodedev
 FROM node:26-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255 AS node
 FROM rust:bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS rust
 FROM rust:alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS musl
