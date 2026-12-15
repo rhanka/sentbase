@@ -158,7 +158,8 @@ old image stays in the `default` store until someone prunes it:
 The `2026-12-14` repin adds 2 399 882 B (+0.55 %): 434 995 807 B on `v1-1f5b8f6f8bbbcabb`
 (`c5040cd5…5b51`) against 437 395 689 B on `v1-a01e17675fb50ef1` (`11975b72…62f2dd`), both measured with
 `docker image inspect .Size` on ambient `kiri`. The recipe and the six packages are identical on both
-sides, so the delta is the base's own two extra packages.
+sides, so the delta comes from the new base: two extra packages plus version changes of existing base packages
+(Node.js 26.15.0, npm on tar 8); it was not broken down per package.
 
 ## Timings (ambient `kiri`, CLI serialised, `nice -n 19`)
 
