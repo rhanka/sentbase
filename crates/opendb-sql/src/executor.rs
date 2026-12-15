@@ -5999,6 +5999,335 @@ mod tests {
     }
 
     #[test]
+    fn three_column_primary_key_lifecycle_constraints_fk_and_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(
+            &mut engine,
+            "CREATE TABLE triple (a INT, b TEXT, c INT, v TEXT, CONSTRAINT triple_pk PRIMARY KEY (b, a, c))",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "INSERT INTO triple (a, b, c, v) VALUES (1, 'x', 1, 'r1'), (1, 'x', 2, 'r2'), (2, 'x', 1, 'r3')",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "INSERT INTO triple (c, b, a, v) VALUES (1, 'y', 1, 'r4')",
+        )
+        .unwrap();
+
+        let duplicate =
+            exec(&mut engine, "INSERT INTO triple VALUES (1, 'x', 1, 'dup')").unwrap_err();
+        assert!(
+            matches!(duplicate, OpenDbError::DuplicateKey { constraint, detail }
+                if constraint == "triple_pk" && detail == "Key (b, a, c)=(x, 1, 1) already exists.")
+        );
+
+        for sql in [
+            "INSERT INTO triple VALUES (NULL, 'x', 1, 'bad')",
+            "INSERT INTO triple VALUES (1, NULL, 1, 'bad')",
+            "INSERT INTO triple VALUES (1, 'x', NULL, 'bad')",
+            "INSERT INTO triple (a, b, v) VALUES (1, 'x', 'omitted-c')",
+            "INSERT INTO triple (a, c) VALUES (1, 1)",
+            "INSERT INTO triple (b, c) VALUES ('x', 1)",
+        ] {
+            assert!(
+                matches!(
+                    exec(&mut engine, sql),
+                    Err(OpenDbError::NotNullViolation { .. })
+                ),
+                "{sql}"
+            );
+        }
+
+        let PreparedQuery::Read { route, result } = engine
+            .prepare(parse("SELECT * FROM triple WHERE a = 1 AND b = 'x' AND c = 2").unwrap())
+            .unwrap()
+        else {
+            panic!("expected read");
+        };
+        assert_eq!(
+            route,
+            RouteIntent::Key {
+                table: "triple".to_owned(),
+                key: "triple/1:x1:11:2".to_owned(),
+            }
+        );
+        assert!(matches!(result, QueryResult::Rows { rows, .. }
+        if rows == [vec![
+            Value::Int64(1),
+            Value::Text("x".to_owned()),
+            Value::Int64(2),
+            Value::Text("r2".to_owned()),
+        ]]));
+        assert!(matches!(
+            engine
+                .prepare(parse("SELECT * FROM triple WHERE a = 1 AND b = 'x'").unwrap())
+                .unwrap(),
+            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. } }
+                if rows.len() == 2
+        ));
+
+        exec(
+            &mut engine,
+            "UPDATE triple SET v = 'r2-v2' WHERE a = 1 AND b = 'x' AND c = 2",
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "UPDATE triple SET c = 1 WHERE a = 1 AND b = 'x' AND c = 2"
+            ),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "triple_pk"
+        ));
+        exec(
+            &mut engine,
+            "UPDATE triple SET c = 9 WHERE a = 1 AND b = 'x' AND c = 2",
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "SELECT * FROM triple WHERE a = 1 AND b = 'x' AND c = 2"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows.is_empty()
+        ));
+
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "INSERT INTO triple VALUES (1, 'x', 1, 'skip'), (1, 'x', 3, 'added') ON CONFLICT (b, a, c) DO NOTHING"
+            )
+            .unwrap(),
+            QueryResult::Command { tag } if tag == "INSERT 0 1"
+        ));
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "INSERT INTO triple VALUES (1, 'x', 3, 'skip') ON CONFLICT ON CONSTRAINT triple_pk DO NOTHING"
+            )
+            .unwrap(),
+            QueryResult::Command { tag } if tag == "INSERT 0 0"
+        ));
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "INSERT INTO triple VALUES (1, 'x', 1, 'bad') ON CONFLICT (a, b) DO NOTHING"
+            ),
+            Err(OpenDbError::InvalidConflictTarget)
+        ));
+
+        exec(
+            &mut engine,
+            "CREATE TABLE triple_child (id INT PRIMARY KEY, ca INT, cb TEXT, cc INT)",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "ALTER TABLE triple_child ADD CONSTRAINT child_triple_fk FOREIGN KEY (cb, ca, cc) REFERENCES triple (b, a, c) ON UPDATE CASCADE",
+        )
+        .unwrap();
+        assert!(
+            exec(
+                &mut engine,
+                "INSERT INTO triple_child VALUES (1, 1, 'x', 99)"
+            )
+            .is_err()
+        );
+        exec(
+            &mut engine,
+            "INSERT INTO triple_child VALUES (1, 1, 'x', 9)",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "UPDATE triple SET c = 10 WHERE a = 1 AND b = 'x' AND c = 9",
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(&mut engine, "SELECT ca, cb, cc FROM triple_child WHERE id = 1").unwrap(),
+            QueryResult::Rows { rows, .. }
+                if rows == [vec![Value::Int64(1), Value::Text("x".to_owned()), Value::Int64(10)]]
+        ));
+        exec(&mut engine, "DELETE FROM triple_child WHERE id = 1").unwrap();
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "DELETE FROM triple WHERE a = 1 AND b = 'x' AND c = 10 RETURNING v"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows == [vec![Value::Text("r2-v2".to_owned())]]
+        ));
+
+        let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        let mut replayed =
+            SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            exec(
+                &mut replayed,
+                "SELECT * FROM triple WHERE a = 1 AND b = 'x' AND c = 3"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows.len() == 1
+        ));
+        assert!(matches!(
+            exec(&mut replayed, "INSERT INTO triple VALUES (1, 'x', 3, 'dup')"),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "triple_pk"
+        ));
+        assert!(
+            exec(
+                &mut replayed,
+                "INSERT INTO triple_child VALUES (2, 1, 'x', 10)"
+            )
+            .is_err()
+        );
+        exec(
+            &mut replayed,
+            "INSERT INTO triple_child VALUES (2, 1, 'x', 3)",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn four_column_primary_key_lifecycle_constraints_and_replay() {
+        let mut engine = SqlEngine::default();
+        let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
+        exec(
+            &mut engine,
+            "CREATE TABLE quad (k1 INT, k2 TEXT, k3 INT, k4 BOOL, v TEXT, PRIMARY KEY (k1, k2, k3, k4))",
+        )
+        .unwrap();
+        exec(
+            &mut engine,
+            "INSERT INTO quad VALUES (1, 'a', 10, true, 'row1'), (1, 'a', 10, false, 'row2'), (1, 'a', 11, true, 'row3')",
+        )
+        .unwrap();
+
+        let duplicate = exec(
+            &mut engine,
+            "INSERT INTO quad VALUES (1, 'a', 10, true, 'dup')",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(duplicate, OpenDbError::DuplicateKey { constraint, detail }
+                if constraint == "quad_pkey" && detail == "Key (k1, k2, k3, k4)=(1, a, 10, true) already exists.")
+        );
+
+        for sql in [
+            "INSERT INTO quad VALUES (NULL, 'a', 10, true, 'bad')",
+            "INSERT INTO quad VALUES (1, NULL, 10, true, 'bad')",
+            "INSERT INTO quad VALUES (1, 'a', NULL, true, 'bad')",
+            "INSERT INTO quad VALUES (1, 'a', 10, NULL, 'bad')",
+            "INSERT INTO quad (k1, k2, k3, v) VALUES (1, 'a', 10, 'omitted-k4')",
+        ] {
+            assert!(
+                matches!(
+                    exec(&mut engine, sql),
+                    Err(OpenDbError::NotNullViolation { .. })
+                ),
+                "{sql}"
+            );
+        }
+
+        let PreparedQuery::Read { route, result } = engine
+            .prepare(
+                parse("SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 10 AND k4 = false")
+                    .unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected read");
+        };
+        assert_eq!(
+            route,
+            RouteIntent::Key {
+                table: "quad".to_owned(),
+                key: "quad/1:11:a2:105:false".to_owned(),
+            }
+        );
+        assert!(matches!(result, QueryResult::Rows { rows, .. }
+            if rows == [vec![Value::Text("row2".to_owned())]]));
+        assert!(matches!(
+            engine
+                .prepare(parse("SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 10").unwrap())
+                .unwrap(),
+            PreparedQuery::Read { route: RouteIntent::Scan { .. }, result: QueryResult::Rows { rows, .. } }
+                if rows.len() == 2
+        ));
+
+        exec(
+            &mut engine,
+            "UPDATE quad SET v = 'row2-updated' WHERE k1 = 1 AND k2 = 'a' AND k3 = 10 AND k4 = false",
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "UPDATE quad SET k4 = true WHERE k1 = 1 AND k2 = 'a' AND k3 = 10 AND k4 = false"
+            ),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "quad_pkey"
+        ));
+        exec(
+            &mut engine,
+            "UPDATE quad SET k3 = 99 WHERE k1 = 1 AND k2 = 'a' AND k3 = 10 AND k4 = false",
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "INSERT INTO quad VALUES (1, 'a', 99, false, 'skip'), (1, 'a', 10, false, 'reused') ON CONFLICT (k1, k2, k3, k4) DO NOTHING"
+            )
+            .unwrap(),
+            QueryResult::Command { tag } if tag == "INSERT 0 1"
+        ));
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "INSERT INTO quad VALUES (1, 'a', 99, false, 'bad') ON CONFLICT (k1, k2, k3) DO NOTHING"
+            ),
+            Err(OpenDbError::InvalidConflictTarget)
+        ));
+        assert!(matches!(
+            exec(
+                &mut engine,
+                "DELETE FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 11 AND k4 = true RETURNING v"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows == [vec![Value::Text("row3".to_owned())]]
+        ));
+
+        let persisted = serde_json::to_vec(engine.commits()).unwrap();
+        let mut replayed =
+            SqlEngine::from_commits(serde_json::from_slice(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            exec(
+                &mut replayed,
+                "SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 99 AND k4 = false"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows == [vec![Value::Text("row2-updated".to_owned())]]
+        ));
+        assert!(matches!(
+            exec(
+                &mut replayed,
+                "SELECT v FROM quad WHERE k1 = 1 AND k2 = 'a' AND k3 = 11 AND k4 = true"
+            )
+            .unwrap(),
+            QueryResult::Rows { rows, .. } if rows.is_empty()
+        ));
+        assert!(matches!(
+            exec(
+                &mut replayed,
+                "INSERT INTO quad VALUES (1, 'a', 99, false, 'dup')"
+            ),
+            Err(OpenDbError::DuplicateKey { constraint, .. }) if constraint == "quad_pkey"
+        ));
+    }
+
+    #[test]
     fn single_jsonb_primary_key_and_conflict_use_numeric_equality() {
         let mut engine = SqlEngine::default();
         let exec = |engine: &mut SqlEngine, sql| engine.execute(parse(sql).unwrap());
