@@ -386,7 +386,10 @@ parent-graph and active-sibling invariants; for the manifest, per-pointer
 shape invariants, with cross-pointer conflict checks completed by the 09a
 follow-up in §12 before peer installs ship). The decoder must reject, before
 publishing anything: duplicate tables/keys, unknown column types, a
-`next_table_generation` not greater than every restored generation, and —
+`next_table_generation` below any restored generation (the counter holds
+the last assigned generation, so equality with the newest restored table
+is the normal shape — the built 09a check; r2's "not greater than every"
+would have rejected it), and —
 keyed on the per-table `legacy_json_keys` flag — bad row keys: when
 `legacy_json_keys` is false, every stored physical key must re-encode exactly
 to the projected key under the table's key columns; when it is true (the table
@@ -846,9 +849,13 @@ on its two new records; §12 lists the fix).
   mean nothing on this node's fresh WAL. (The built 09c persists the
   file-relative form; §12 states how its rework migrates the field before
   any rotation ships, still inside the unshipped v3.)
-- New `wal_base` (absent in v1/v2; `#[serde(default)]` on read; `null` until
-  the first rotation or snapshot install): `{ log_id, applied_normal_count,
-  wal_abs_offset }` — what has *actually* been rotated out of `commit.wal`.
+- New `wal_base` (absent in v1/v2; `#[serde(default,
+  skip_serializing_if = "Option::is_none")]`, so it stays *absent* — not
+  JSON `null` — until the first rotation or snapshot install, matching the
+  built lazy-v3 discipline for `snapshot_base`/`pending_wal_rotation`):
+  `{ log_id, applied_normal_count, wal_abs_offset }` — what has *actually*
+  been rotated out of `commit.wal`. ("Null" for any v3-only `Option` field
+  in this section means `None`, serialized as an absent key.)
   r1 tracked only the selected snapshot, so after `L_1` rotated, `L_2`
   selected and `snapshot-<L_1>.odsn` unlinked, a crash before `L_2`'s
   rotation left no record that the WAL starts at `L_1 + 1`: startup could
@@ -861,15 +868,26 @@ on its two new records; §12 lists the fix).
   `wal_base.log_id <= snapshot_base`'s `L_s` when both are set,
   `wal_base.applied_normal_count <= A_s`, `wal_unrotated >= 0`, and
   `wal_unrotated <= applied_wal_len`.
-- New `wal_generation: u64` (absent in v1/v2; default `1` on migration):
-  incremented on every WAL replacement — each rotation's final persist
-  (§7.3), each snapshot install's final persist (§8.3), and each R0'
-  adoption of a renamed WAL (§8.6). Generation `0` is never published; it is
-  the reserved "invalid watermark" value. Together `(wal_generation,
-  applied_wal_len)` form the WAL *watermark* every length-keyed consumer
-  must use (§8.5): a bare length aliases across rotation (the file shrinks,
-  then regrows through the same length with different bytes) and across
-  install (length `0` collides with the SQL layer's invalidated watermark).
+- New `wal_generation` (in memory a `u64`; in the document an
+  `Option<u64>` with `#[serde(default, skip_serializing_if =
+  "Option::is_none")]`, written **only when `version == 3`**): a v1/v2
+  document never carries the key — otherwise merely adding the field would
+  rewrite every lazily-still-v2 document and break §9.2's binary rollback
+  — and loads as `1` in memory; the first v3 persist writes
+  `"wal_generation": 1`, and every v3 document from then on carries
+  `Some(generation)` with `generation >= 1`. Load rejects, before
+  mutation, a v3 document whose `wal_generation` is absent or `Some(0)`,
+  and an explicit `Some(0)` in any version (lot 09c, where nothing can
+  increment it yet, additionally rejects any value other than `Some(1)`,
+  §12). The in-memory value is incremented on every WAL replacement —
+  each rotation's final persist (§7.3), each snapshot install's final
+  persist (§8.3), and each R0' adoption of a renamed WAL (§8.6).
+  Generation `0` is never published; it is the reserved "invalid
+  watermark" value. Together `(wal_generation, applied_wal_len)` form the
+  WAL *watermark* every length-keyed consumer must use (§8.5): a bare
+  length aliases across rotation (the file shrinks, then regrows through
+  the same length with different bytes) and across install (length `0`
+  collides with the SQL layer's invalidated watermark).
 - New `pending_wal_rotation` (`null` except between rotation steps W3-W4,
   §7.3): `{ from_wal_len, suffix_len, new_wal_base }`. Startup resolves it
   before any other validation.
@@ -888,10 +906,11 @@ on its two new records; §12 lists the fix).
   learn the base and the watermark.
 
 Migration v2 -> v3 with no snapshot is a pure metadata rewrite at startup,
-exactly like the v1 -> v2 migration in R3 (`snapshot_base: null`,
-`current_snapshot: null`, `wal_base: null`, `wal_generation: 1`, both intents
-`null`) — and, per §9.2, it is written *lazily*: documents stay v2 until the
-first snapshot selection persists v3. A v3 document with exactly one of
+exactly like the v1 -> v2 migration in R3 (in-memory `snapshot_base: None`,
+`wal_base: None`, `wal_generation: 1`, both intents `None`) — and, per
+§9.2, it is written *lazily*: documents stay byte-identical v2, with no
+v3-only key present at all (`wal_generation` included), until the first
+snapshot selection persists v3. A v3 document with exactly one of
 `current_snapshot` / `snapshot_base` set, a `wal_base` ahead of the selected
 snapshot, or both intents set fails startup before mutation.
 
@@ -1465,8 +1484,15 @@ scope, per decision D-5 (recommended: include the minimal plumbing):
   published index, then requires `state.logs.id(floor.index) == floor`. r2
   keeps that exact check wherever the entry still exists and relaxes it only
   for entries provably purged. Under one hold of the store mutex (after the
-  published wait; re-check `last_applied >= floor` as a full ID first, since
-  publication and the log can have moved between the wait and the lock):
+  published wait; first re-check `last_applied.index >= floor.index`,
+  since publication and the log can have moved between the wait and the
+  lock — if the index has not been reached, keep waiting and run none of
+  the branches below. The re-check is on the index, never on full-ID
+  order: `LogId`'s derived order is `(leader_id, index)` lexicographic
+  (`openraft-0.10.2/src/log_id/mod.rs`), so `last_applied >= floor` can
+  hold after a leader change while `last_applied.index` is still below
+  the floor, and entering branch 4 then would report a hole instead of
+  waiting):
   1. If `state.logs.id(floor.index)` is `Some(id)`: succeed iff `id ==
      floor`, else fail — exactly today's behavior. With `KEEP_LOGS > 0` this
      preserves full-ID checking for the whole `(last_purged ..= L_s]` window
