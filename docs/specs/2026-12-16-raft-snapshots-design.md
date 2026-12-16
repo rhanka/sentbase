@@ -1535,12 +1535,26 @@ the staged form below).
 ### 9.2 Two-phase enablement (mixed clusters)
 
 Snapshot support ships behind configuration (§10) with safe defaults, in
-two independently flippable capabilities:
+two independently flippable capabilities — and, reconciling r1 with owner
+decision D-6 (r1's §9.2/§10.1/§12 enabled the receiver in release builds with
+no gate at all, which the decision never approved), both capabilities sit
+behind the same production gate forwarding already uses (§10.1,
+`validate_snapshot_gates()`): in a shipping build,
+`OPENDB_RAFT_SNAPSHOTS=on` is refused at startup until ODB-RAFT-11, and the
+test switch `OPENDB_TEST_RAFT_SNAPSHOTS=on` works only in the fixture build.
+"Install-capable by default" below therefore means *by default within an
+enabled (test, for now) deployment*, not "live on an unauthenticated port in
+production".
 
 - **Install-capable** (receiver + `install_snapshot` + snapshot startup):
-  ships enabled-by-default in the new binary. An install-capable node with
-  policy `Never` behaves exactly as today until a leader actually sends it
-  a snapshot — which a pre-lot leader never does.
+  active whenever the gate above permits snapshots in this process,
+  independent of the local build switch. An install-capable node with policy
+  `Never` behaves exactly as today until a leader actually sends it a
+  snapshot — which a pre-lot leader never does. When the gate does *not*
+  permit snapshots (shipping build without test mode), the binary snapshot
+  dispatch is not served and the JSON `InstallSnapshot` arm keeps today's
+  vote-observation-plus-`Fatal` refusal verbatim — which is also what keeps
+  the incapable-peer signal below meaningful.
 - **Build-and-purge** (`SnapshotPolicy` non-`Never`, byte watchdog on,
   purge accepted, `full_snapshot` sending): ships **disabled** by default
   (`OPENDB_RAFT_SNAPSHOTS=off`). The danger it gates: a new leader purges
@@ -1563,21 +1577,36 @@ Rolling upgrade procedure (documented in the 09f lot, tested in 09g):
 Frame/version negotiation: the JSON peer RPC has no version field today
 (`RootRangeRaftRpcRequest` is `#[serde(tag = "method")]`). Adding a
 capability handshake to it is avoided on purpose: negotiation happens by
-configuration phase (above) plus one cheap runtime guard — a leader whose
-`full_snapshot` receives the exact pre-lot refusal (connection closed after
-the JSON `InstallSnapshot` probe, or the `Fatal` "disabled in milestone 1"
-response preserved in fallback framing) marks that peer snapshot-incapable
-for the process lifetime, stops retrying snapshots to it, and — critically —
-must then also stop purging below that peer's known match index. openraft
-already refuses to purge logs a voter still needs only in the sense that
-purge follows the *local* snapshot; it does not know a peer cannot install.
-So the store-level purge precondition P1 gains a cluster guard while any
-voter is marked incapable: purge only up to the minimum match index
-openraft reports for incapable voters (from `RaftMetrics` replication
-state; UNVERIFIED-5: exact 0.10.2 metrics field for per-peer match index
-must be confirmed in lot 09f — if unavailable, the guard degrades to "no
-purge while any voter is incapable", which is safe and simpler, and is the
-recommended v1 behavior per decision D-3).
+configuration phase (above) plus one runtime guard with a deliberately
+narrow trigger. A peer is marked snapshot-incapable for the process
+lifetime **only** on the explicit pre-lot refusal — the JSON `InstallSnapshot`
+`Fatal` response carrying "disabled in milestone 1" (preserved verbatim by
+gated builds, above). A closed connection, an EOF after a binary `H` frame,
+or any other send failure is *not* evidence (it is just as likely a restart
+or a TCP reset) and must never set the flag; r1 counted it, which would have
+let one flapping peer suppress snapshots cluster-wide until restart.
+
+D-3 enforcement then works by **suppressing builds, never by failing
+purge**: while any voter is flagged incapable, `try_create_snapshot_builder(false)`
+returns `None`, the byte watchdog is paused, and no background build starts
+(§6.1) — so no new snapshot is selected and `calc_purge_upto` cannot advance
+past the snapshot that already existed when the flag was set. r1's mechanism
+(a store-level guard inside P1, optionally purging to a per-peer minimum
+match index) is removed: in 0.10.2 a purge error stops the leader and an
+`Ok`-without-purging desyncs the engine (§2.5, §7.2), so neither form of it
+can be implemented. Two honest limits follow. First, runtime detection is
+inherently *late*: `full_snapshot` only runs after a purge has already
+deleted logs the peer needs, so the flag limits further damage but cannot
+prevent the first purge — the phase discipline above (flip only after every
+voter runs the new binary) remains the primary guard, not a formality.
+Second, a purge already scheduled from the pre-flag snapshot still executes;
+the stuck peer then stalls until it upgrades, exactly the availability trap
+described above, with no data loss. D-3's decided intent — block purge
+progress while an incapable voter exists — is preserved; its mechanism
+changed because the decided mechanism is unimplementable on this openraft
+version. The residual first-purge window is flagged for the owner in "Open
+questions for the owner (r2)" (OQ-1). UNVERIFIED-5 (per-peer match-index
+metrics) is retired: the guard needs no metrics anymore.
 
 ### 9.3 Existing data directories
 
@@ -1608,10 +1637,11 @@ gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-purge (§9.2). `off` = `SnapshotPolicy::Never`, purge refused, install still accepted. `on` enables policy + watchdog + purge |
+| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-purge (§9.2). `off` = `SnapshotPolicy::Never`, purge refused, install still accepted when the D-6 gate permits. `on` enables policy + watchdog + purge. Refused at startup in shipping builds until ODB-RAFT-11 (`validate_snapshot_gates()`, below) |
+| `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture switch mirroring `OPENDB_TEST_FORWARD_WRITES`: permits snapshot build/install in a `test-forward-auth` fixture build and is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
 | `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
-| `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals; the 16 MiB frame cap is the hard ceiling after envelope overhead |
+| `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals. Hard startup bound: `>= 1` and `<= MAX_RAFT_RPC_FRAME_LEN - 13` for binary framing (4 length + 1 kind + 8 offset) — and, if the D-2 base64 fallback is ever used, small enough that the *encoded* JSON frame stays under the same cap; values outside the bound are refused before binding, never clamped silently |
 | `OPENDB_RAFT_SNAPSHOT_MAX_BYTES` | `0` (unlimited) | Hard cap on one snapshot file the receiver will stage and the builder will produce. `0` = bounded only by disk. Nonzero is the DoS guard until ODB-RAFT-11; exceeding it fails the build/transfer, never truncates state |
 | `OPENDB_RAFT_SNAPSHOT_KEEP_LOGS` | `1000` | openraft `max_in_snapshot_log_to_keep`: entries retained past the snapshot point so slightly-lagging followers still catch up by log, not snapshot |
 | `OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS` | `300` | Whole-transfer and per-chunk idle bounds on both sides; expiry abandons staging / returns `Unreachable` |
@@ -1620,6 +1650,24 @@ gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
 Validation mirrors existing config: parse at startup, fail before binding
 any socket, `0` rejected where it would mean "snapshot every entry"
 (threshold) or "no bytes per chunk".
+
+The D-6 gate is one function beside `validate_forwarding_gates()` in
+`config.rs`, called from `main.rs` at the same pre-bind point:
+`validate_snapshot_gates()` refuses `OPENDB_RAFT_SNAPSHOTS=on` while
+ODB-RAFT-11 is outstanding (same message shape as the forwarding refusal),
+and refuses `OPENDB_TEST_RAFT_SNAPSHOTS=on` outside the fixture build (same
+`TEST_FORWARD_AUTH_ENABLED`-style build constant; the shipping-build
+compile-time assertion in `main.rs` extends to it). Two derived predicates
+drive the rest of the node, mirroring `forward_test_enabled()`:
+`snapshots_permitted()` (gate allows receiver + install + snapshot startup
+in this process) and `snapshot_build_enabled()` (permitted *and* the master
+switch or test switch is on — drives policy, watchdog and sending). When not
+permitted, §9.2's gated behavior applies: no binary snapshot dispatch, the
+JSON `InstallSnapshot` refusal stays byte-identical to today, and a v3 state
+file with a selected snapshot still loads (refusing to *start* would brick a
+node that once ran with snapshots; the gate governs new builds and peer
+installs, not recovery of durable state). `/status` exposes
+`snapshot_test_mode` beside `forward_test_mode`.
 
 ### 10.2 Limits (enforced before allocation, Rule S-6)
 
@@ -1668,18 +1716,21 @@ any socket, `0` rejected where it would mean "snapshot every entry"
 
 | ID | Failure | Behavior | Recovery |
 |---|---|---|---|
-| F-1 | Build encode/IO error, ENOSPC during B2-B4 | Staging deleted, error to openraft, apply unaffected, metric + log | Next trigger retries from the then-current applied state |
+| F-1 | Build encode/IO error, ENOSPC during B2-B4 (incl. mid-encode, sync, verify, rename) | Background task deletes staging, records `snapshot_build_failures` + `lastError`, exits; **openraft is never notified** (an `Err` there would stop `RaftCore`, §2.5), apply unaffected | Next trigger (policy window or byte watchdog) retries from the then-current applied state; progress/failure visible on `/status` |
 | F-2 | First snapshot over a huge history takes minutes / needs full-size scratch | Writes continue (pinned view); disk needs ~1x snapshot size free plus `MIN_FREE` guard | Operator enables during a quiet window; progress visible on `/status` |
 | F-3 | Crash at any B/P/W/I point | Per-step matrices in §6.3, §7.2, §7.3, §8.3: always recovers to old or new complete state, never partial | Startup R0'-R3'; orphans reclaimed after validation |
 | F-4 | Corrupt snapshot file (bit rot) detected by CRC/counts at startup or install | Startup fails before mutation if it is the selected generation (no silent fallback to purged history — it no longer exists); install refuses and live state is untouched | Restore from peer (delete data dir, rejoin as learner) or backup. Risk R-3 covers the residual undetectable case |
 | F-5 | Leader purges, then crashes before any follower gets the snapshot; followers elect a node without it | Safe: snapshot covers only committed+applied entries, which a quorum already held as log entries; the new leader has them as logs or its own snapshot. Raft safety never depended on the purging node's file | Normal election; lagging nodes get logs or a snapshot from the new leader |
 | F-6 | Transfer stalls, peer dies mid-chunk, cancel fires | Sender drops connection, returns `Unreachable`, openraft backs off; receiver timeout deletes staging | Retry with fresh transfer ID, possibly newer snapshot |
-| F-7 | Snapshot from a divergent/forged source (wrong cluster, inconsistent `last_log_id`) | Refused at receiver pre-checks or I1 (bootstrap set, header/meta agreement, ordering) before any mutation; never reaches the panicking core call | Fix peer/config; until ODB-RAFT-11 this remains a trusted-network assumption (R-6) |
-| F-8 | Purge beyond selected snapshot requested (bug or bad trigger) | P1 refuses with an error; openraft surfaces `Fatal` for the purge request only | Fix the trigger source; state untouched |
+| F-7 | Snapshot from a divergent/forged source (wrong cluster, inconsistent `last_log_id`, corrupt sections) | Refused **in the receiver before `install_full_snapshot`** (full strict decode, bootstrap set, header/meta agreement, both panic preconditions, §8.2) before any mutation; never reaches the panicking core call or the fatal `install_snapshot` error path. I1 re-checks as defense in depth only | Fix peer/config; until ODB-RAFT-11 this remains a trusted-network assumption (R-6) |
+| F-8 | Purge beyond selected snapshot requested (openraft contract violation / store bug) | P1 returns `Err` without mutating; openraft surfaces `Fatal::StorageError`, which **stops `RaftCore` and the node** (r1's "for the purge request only" was wrong). Correct outcome for a contract violation; must stay unreachable — D-3 policy never uses this path (§7.2) | Fix the trigger source; state untouched; restart recovers normally |
 | F-9 | WAL rotation verify (W2) finds suffix copy mismatch | Rotation aborts, old WAL authoritative, error logged, purge state retained | Investigate as corruption; snapshot still bounds the Raft log even if WAL rotation keeps failing (degraded, alarmed on `/status`) |
 | F-10 | Disk full during purge persist or rotation final persist | `persist()` fails as today: apply stops (`apply_failed` posture), node requires recovery before serving | Free space, restart; R0'-R3' resolves by durable intents |
 | F-11 | Clock/timeout pathologies on transfer | Bounded by §10 timeouts; no correctness impact (timeouts only abandon staging) | Automatic retry |
-| F-12 | `get_current_snapshot` asked while a build holds the only other generation | Returns the selected generation (never the staging one); §5.3 handle tracking prevents unlink-under-reader | n/a |
+| F-12 | `get_current_snapshot` asked while a build holds the only other generation | Returns the selected generation (never the staging one); opened under the lock with its loan held (§5.3), so no unlink-under-reader and no open-after-unlink `ENOENT` (which would be fatal, §2.5) | n/a |
+| F-13 | Slow background build superseded by a newer leader snapshot install before B5 | B5 supersede check aborts the build silently (new file unlinked unless it is the selected path), selection never moves backwards (§6.3) | Next trigger builds from the installed state |
+| F-14 | Second snapshot selects before the first one's WAL rotation ran; first generation already unlinked | `wal_base` still names the first boundary; startup validates the unrotated middle by count + tail + CRCs (§8.6 R1'(b)); next rotation jumps `wal_base` to the newest selection | Automatic; rotation retried at startup/B5/P2 |
+| F-15 | Peer marked snapshot-incapable (explicit pre-lot refusal only) | Builds suppressed + watchdog paused cluster-wide on this node (D-3, §9.2); purge never errors for policy; already-scheduled purge from the pre-flag snapshot still runs and the peer stalls until upgraded | Upgrade the peer; restart clears the per-process flag |
 
 ## 12. Build plan (ODB-RAFT-09a..09g)
 
