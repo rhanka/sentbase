@@ -1021,8 +1021,20 @@ which is acceptable for the same reason metadata persist stalls today.
   sync the directory, update the `Wal` durable-length cache to the suffix
   length, then persist the final state (`applied_wal_len = suffix_len`,
   `wal_base = new_wal_base`, `wal_generation += 1`,
-  `pending_wal_rotation` cleared), install the equivalent applied view under
-  the new watermark `(wal_generation, suffix_len)` (same replay content,
+  `pending_wal_rotation` cleared). **Any failure of this closing
+  `persist()` — before or after its own `raft-state.json` rename — sets
+  `apply_failed = true` immediately (F-10).** That is stricter than B5
+  (§6.3), where a provably pre-rename failure can discard the candidate
+  because `commit.wal` was never touched; here the WAL has already been
+  replaced and the durable document still carries the intent, so letting
+  apply continue would append past `suffix_len` and leave R0'(b) a length
+  that is neither `from_wal_len` nor `suffix_len` — permanent "corruption"
+  on the next restart. With `apply_failed` set, nothing further mutates
+  the WAL and restart resolves the intent from exactly `suffix_len`. The
+  failure is still never returned through `purge()` (§7.2 P3 already
+  returned); it stops future applies in today's recovery-required posture.
+  On success, install the equivalent applied view under the new watermark
+  `(wal_generation, suffix_len)` (same replay content,
   §8.5) and publish — all in the same critical section, so no reader can
   observe the new generation with a stale view or vice versa (Rule S-4).
 
@@ -1290,11 +1302,21 @@ openraft's view and the store's agree.
   install.)
 - I2. Make the received generation durable as a local file: if the handle
   is the receiver staging file, rename it to `snapshot-<index>.odsn`
-  (already synced at `done`), sync the directory. If a same-index
-  generation already exists locally (retry of the same snapshot), keep the
-  existing file after verifying its CRC equals the received one; different
-  bytes for the same `last_log_id` are legal in Raft (same state, different
-  encoding) — keep the existing durable file and drop the duplicate.
+  (already synced at `done`), sync the directory. A pre-existing
+  same-index file is kept **only** when it is already the selected
+  generation (`current_snapshot.last_log_id` equals its verified header
+  `last_log_id` as a full ID) or it holds active loans (`loans > 0`, §5.3)
+  with a verified header whose `last_log_id` equals the received `meta`'s
+  as a full ID; different bytes for the same full `last_log_id` are legal
+  in Raft (same committed prefix, different encoding), so keeping the
+  already-durable lent/selected file and dropping the duplicate is safe
+  in those two cases. In every other case — an unselected residue from a
+  crashed local build, an unreadable header, or a same-index file from
+  another term whose header `last_log_id` differs — atomically rename the
+  fully verified (§8.2/I1) staging file over the generation path and sync
+  the directory. r2 kept any same-index file after a CRC comparison,
+  which could preserve a different-term residue whose header then
+  disagrees with the new selection at every later startup (R1'(a)).
 - I3. Under the store mutex, prepare (but do not yet publish) the
   replacement state: new `SemanticReplay` from I1, `last_applied = L_s`,
   `last_membership` from meta, `A = A_s`, rejection map cleared (all entries
@@ -1307,13 +1329,33 @@ openraft's view and the store's agree.
   Also require the WAL unfenced (§7.3 W1) and `pending_wal_rotation` null —
   rotation and install serialize on the mutex, and install waits for an
   in-flight rotation to finish its W4 rather than interleave intents. The
-  WAL cannot be patched incrementally to match: it is replaced.
+  WAL cannot be patched incrementally to match: it is replaced. Prepare,
+  as part of this same replacement state, the local-build cleanup r2
+  omitted: any populated completed slot (§6.3) is cleared and the prior
+  `current_snapshot` generation is retired through the §5.3 loan registry,
+  both taking effect with I4's closing persist below — never before it,
+  so a failed install leaves the old selection and slot exactly as they
+  were. Without the clear, a finished local build's stale
+  `(meta_old, generation_old)` would survive the install and a later
+  case-1 handoff could try to open a retired or superseded file. Retiring
+  is a no-op for the file itself when I2 kept the selected same-index
+  generation (the new selection *is* that file); otherwise the prior
+  generation becomes unlink-eligible once its loans drain, exactly as at
+  B6.
 - I4. WAL replacement under install's *own* intent record (r1 reused the
   rotation intent; §7.1 explains why that record cannot describe two
   different `last_applied` values). Steps, all under the store mutex plus
-  the WAL `durable_len` exclusion:
+  the WAL `durable_len` exclusion. *Empty-WAL shortcut:* when
+  `old_wal_len == 0` and `commit.wal` is already 0 bytes or absent (a
+  brand-new joining learner, §8.4/09g, or a follower with no normal
+  records since a prior install), skip steps 1-2 entirely — no intent is
+  ever written with `old_wal_len == 0`, because its two lengths would
+  coincide at recovery — and commit step 3 directly. That is safe: there
+  are no WAL bytes to lose, and a crash before step 3's persist simply
+  recovers the old (still consistent, `W == 0`) state for the leader to
+  resend to. Otherwise:
   1. Persist `pending_snapshot_install: { meta, snapshot_base, old_wal_len:
-     W }` while keeping the *old* `last_applied`, `logs`,
+     W }` (`W > 0`) while keeping the *old* `last_applied`, `logs`,
      `current_snapshot`, `snapshot_base`, `wal_base` and `applied_wal_len`
      untouched (candidate-first persist as in B5). After this persist, a
      crash still recovers the old state if the rename never happened.
@@ -1321,16 +1363,30 @@ openraft's view and the store's agree.
      rename it over `commit.wal`, sync the file and the directory, and reset
      the `Wal` durable-length cache to 0.
   3. Persist the final I3 state (`applied_wal_len = 0`,
-     `wal_generation += 1`, `pending_snapshot_install` cleared), then
-     publish the new watermark `(wal_generation, 0)` and install the decoded
-     replay as the applied view — persist, view swap and publish inside the
-     same critical section (Rule S-4), memory mutated only after the persist
-     succeeds, `apply_failed` on an ambiguous post-rename failure as in B5.
+     `wal_generation += 1`, `pending_snapshot_install` cleared), then, in
+     the same critical section, swap the replacement state into memory —
+     including clearing the completed slot, firing `completed_drained`
+     (§6.3 B6), and retiring the prior generation (I3) — publish the new
+     watermark `(wal_generation, 0)`, and install the decoded replay as
+     the applied view (Rule S-4; memory mutated only after the persist
+     succeeds). **Any failure of this closing `persist()` — before or
+     after its own rename — sets `apply_failed = true`,** exactly as at
+     W4 (§7.3) and for the same reason: `commit.wal` has already been
+     replaced (or, on the empty-WAL shortcut, the persist is the whole
+     commit), so no further apply may append until restart resolves the
+     intent. r2's "ambiguous post-rename failure as in B5" was too narrow:
+     a provably pre-rename failure here is *not* discardable, because the
+     WAL rename in step 2 already committed.
   Recovery (§8.6 R0') with the intent set: `commit.wal` length equal to
   `old_wal_len` means step 2 never renamed — clear the intent and recover
   the old state; length `0` means the rename committed — adopt the intent's
-  snapshot state exactly as step 3 would have persisted it, persist, and
-  recover into `L_s`; any other length fails startup without mutation.
+  snapshot state exactly as step 3 would have persisted it (including the
+  I3 slot clear and prior-generation retirement), persist, and recover
+  into `L_s`; any other length fails startup without mutation. An intent
+  found with `old_wal_len == 0` (never written by this protocol; a
+  hand-built or pre-r3 artifact) resolves by the `old_wal_len` arm —
+  clear it and recover the old state — which is safe because at length 0
+  no WAL records were lost on either arm and the leader resends.
 - I5. Return success only after I4's persist and publish. Postconditions
   openraft requires: `applied_state()` reports `(L_s, membership)`,
   `get_current_snapshot()` returns this generation, readers pin the new
@@ -1504,8 +1560,12 @@ truncate, persist or publish.
 - R0'. Resolve intents first, in this order, before any other validation
   reads the WAL. Both intents set at once fails before mutation (§7.1).
   (a) `pending_snapshot_install`: decide by `commit.wal` length exactly as
-  §8.3 I4 specifies — `old_wal_len` clears the intent and keeps the old
-  state; `0` adopts the intent's snapshot state (`wal_generation += 1`);
+  §8.3 I4 specifies, testing `old_wal_len` first so a (never-written,
+  hand-built) `old_wal_len == 0` intent resolves to the old state —
+  `old_wal_len` clears the intent and keeps the old state; `0` with
+  `old_wal_len > 0` adopts the intent's snapshot state
+  (`wal_generation += 1`, completed slot cleared, prior generation
+  retired, §8.3 I3);
   anything else fails. (b) `pending_wal_rotation`: decide as §7.3 specifies
   — `from_wal_len` keeps the old WAL and `wal_base`; `suffix_len` adopts
   `new_wal_base` (`wal_generation += 1`); anything else fails. R0' decides
