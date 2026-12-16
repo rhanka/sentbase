@@ -33,6 +33,7 @@ use std::net::SocketAddr;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -59,11 +60,12 @@ type RootRangeVote = VoteOf<RootRangeTypeConfig>;
 
 // `RootRangeTypeConfig` relies on the `declare_raft_types!` defaults, which openraft 0.10 keeps
 // serialization-compatible with 0.9 for the default types: `LeaderId` is still
-// `leader_id_adv::LeaderId` (same `single-term-leader`-off semantics as 0.9), `Entry` is
-// `<CommittedLeaderId, EntryPayload<D, Membership>>`, and `SnapshotData` moved from the type
-// config to the state machine and the network, where it stays `()`: the root range disables
-// snapshots and never transfers snapshot data (`SnapshotData` in 0.9 was unused for the same
-// reason).
+// `leader_id_adv::LeaderId` (same `single-term-leader`-off semantics as 0.9), and `Entry` is
+// `<CommittedLeaderId, EntryPayload<D, Membership>>`. `SnapshotData` moved from the type
+// config to the state machine, the builder and the network, where it is `tokio::fs::File`
+// (openraft requires the network handle to equal the state-machine handle). Lot 09b builds
+// local snapshot generations only: nothing is selected durably, purged, installed or
+// transferred, and `SnapshotPolicy` stays `Never`.
 openraft::declare_raft_types!(
     pub(crate) RootRangeTypeConfig:
         D = RootRangeCommand,
@@ -116,7 +118,8 @@ impl RootRangeRaftHarness {
             crate::root_range::RootRangeAuthority::Standalone,
             bootstrap_replica_node_ids,
         );
-        let store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
+        let mut store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
+        store.builder_node_id = node_id;
         let published = store.state.0.lock().await.published.subscribe();
         let harness_store = store.clone();
         let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
@@ -397,6 +400,49 @@ impl RootRangeRaftHarness {
             .map_err(|error| OpenDbError::Storage(format!("request fixture election: {error}")))
     }
 
+    /// Manual snapshot trigger (design section 6.1 trigger 3): legal under
+    /// `SnapshotPolicy::Never`, and the only way builds start in lot 09b.
+    /// Submission only queues the request with RaftCore; completion is
+    /// observed through the store generation registry.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn trigger_snapshot(&self) -> OpenDbResult<()> {
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|error| OpenDbError::Storage(format!("request root range snapshot: {error}")))
+    }
+
+    /// Hold the single snapshot-build slot so the next builder parks
+    /// before encoding, mirroring `pause_apply` for the apply lane.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn pause_snapshot_build(&self) -> OwnedMutexGuard<()> {
+        self.store
+            .snapshot_build_parked
+            .store(false, Ordering::SeqCst);
+        self.store.snapshot_build_gate.clone().lock_owned().await
+    }
+
+    /// Wait until a builder has reached the parked-on-the-build-gate
+    /// state, so tests can submit concurrently with certainty about
+    /// which applied prefix the builder pinned.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn wait_snapshot_build_parked(
+        &self,
+        timeout: std::time::Duration,
+    ) -> OpenDbResult<()> {
+        let deadline = Instant::now() + timeout;
+        while !self.store.snapshot_build_parked.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err(OpenDbError::Busy(
+                    "snapshot builder did not park on the build gate".to_owned(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ensure_linearizable_leader(&self) -> Result<(), Box<LeaderCheckError>> {
         // 0.9's `ensure_linearizable()` was the ReadIndex protocol: confirm leadership with a
         // quorum before serving the read. `ReadPolicy::ReadIndex` keeps that guarantee; the new
@@ -577,9 +623,28 @@ impl SharedRaftLogStore {
     }
 }
 
+/// One locally built snapshot generation (design section 5.3). The
+/// registry is in-memory only in lot 09b: `loans` counts handles lent
+/// out by the builder and by `get_current_snapshot`; a superseded
+/// generation is unlinked only after the current pointer has moved
+/// (POSIX keeps already-open handles readable).
+#[derive(Clone, Debug)]
+struct SnapshotGeneration {
+    meta: RootRangeSnapshotMeta,
+    path: PathBuf,
+    loans: usize,
+}
+
 #[derive(Clone, Debug)]
 struct RootRangeRaftStore {
     state: SharedRaftLogStore,
+    /// Diagnostics-only builder identity stamped into snapshot headers;
+    /// the harness sets its own node id after open.
+    builder_node_id: u64,
+    /// Store-owned single build slot (design section 6.1). The builder
+    /// holds it for the whole encode; tests hold it to park a builder.
+    snapshot_build_gate: Arc<tokio::sync::Mutex<()>>,
+    snapshot_build_parked: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -611,7 +676,15 @@ struct RootRangeRaftStoreState {
     committed: Option<RootRangeLogId>,
     last_applied: Option<RootRangeLogId>,
     last_membership: StoredMembershipOf<RootRangeTypeConfig>,
+    /// Persisted selection record. Lot 09b never sets it, so `persist()`
+    /// keeps writing `current_snapshot: null` and startup keeps requiring
+    /// the unpurged log; durable selection is lot 09c (Rule S-2).
     current_snapshot: Option<RootRangeSnapshotMeta>,
+    /// In-memory generation registry (lot 09b only): generations by
+    /// covered log index, the current pointer, and build failures.
+    snapshot_generations: BTreeMap<u64, SnapshotGeneration>,
+    current_snapshot_index: Option<u64>,
+    snapshot_build_failures: u64,
     last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
     /// Published WAL byte boundary `W` (design §3.4 S5). `None` only
@@ -663,13 +736,21 @@ impl<Logs> PersistedRootRangeRaftStoreState<Logs> {
 
 impl RootRangeRaftStore {
     async fn open(root_range: Arc<RootRange>, data_dir: &Path) -> OpenDbResult<Self> {
-        let state = RootRangeRaftStoreState::load(
-            root_range,
-            data_dir.join("root-range").join(RAFT_STORE_FILE),
-        )
-        .await?;
+        let snapshot_dir = data_dir.join("root-range");
+        let state =
+            RootRangeRaftStoreState::load(root_range, snapshot_dir.join(RAFT_STORE_FILE)).await?;
+        // Crash point B2/B3 residue: a build that died after creating its
+        // staging file leaves a `.odsn.tmp` orphan. Generation files are
+        // deliberately kept: with no persisted selection in lot 09b they
+        // are unselected orphans that startup ignores (R1-R3 unchanged),
+        // and lot 09c reclaims them only after the selected generation
+        // validates.
+        cleanup_snapshot_staging(&snapshot_dir).await?;
         Ok(Self {
             state: SharedRaftLogStore::new(state),
+            builder_node_id: 0,
+            snapshot_build_gate: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_build_parked: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
@@ -748,6 +829,9 @@ impl RootRangeRaftStoreState {
             last_applied: persisted.last_applied,
             last_membership: persisted.last_membership,
             current_snapshot: persisted.current_snapshot,
+            snapshot_generations: BTreeMap::new(),
+            current_snapshot_index: None,
+            snapshot_build_failures: 0,
             last_purged_log_id: persisted.last_purged_log_id,
             applied_normal_count: persisted.applied_normal_count,
             applied_wal_len: Some(verified_wal_len),
@@ -787,6 +871,9 @@ impl RootRangeRaftStoreState {
             last_applied: None,
             last_membership: StoredMembership::default(),
             current_snapshot: None,
+            snapshot_generations: BTreeMap::new(),
+            current_snapshot_index: None,
+            snapshot_build_failures: 0,
             last_purged_log_id: None,
             applied_normal_count: 0,
             applied_wal_len: Some(0),
@@ -1202,16 +1289,17 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         state.persist().await
     }
 
-    // Design §3.4/§5: prefix purge is rejected in storage (snapshots stay
-    // disabled with `SnapshotPolicy::Never`); the retained log from the
-    // initial index is required at startup.
+    // Design §3.4/section 7: prefix purge stays refused in lot 09b even
+    // though a local generation may exist in memory. Rule S-2 forbids
+    // discarding anything before a durable selection (lot 09c), and the
+    // retained log from the initial index is required at startup.
     async fn purge(&mut self, _log_id: RootRangeLogId) -> Result<(), std::io::Error> {
         Err(snapshots_disabled_error())
     }
 }
 
 impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
-    type SnapshotData = ();
+    type SnapshotData = fs::File;
     type SnapshotBuilder = RootRangeRaftSnapshotBuilder;
 
     async fn applied_state(
@@ -1297,10 +1385,102 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         result
     }
 
+    /// Design section 6.2 (B1): take the store mutex only long enough to
+    /// read `(last_applied, last_membership, A)` and pin the matching
+    /// applied view through the same cache path readers use. The builder
+    /// then owns the pinned `Arc` and encodes without the mutex, so apply
+    /// keeps running against its own working snapshot (Rule S-4).
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        RootRangeRaftSnapshotBuilder
+        let (snapshot_dir, pinned, pin_error) = {
+            let state = self.state.0.lock().await;
+            let dir = containing_dir(&state.state_path);
+            let pinned = async {
+                let last_applied = state
+                    .last_applied
+                    .ok_or_else(|| storage_io_error("no applied log entry to snapshot"))?;
+                let wal_len = state.applied_wal_len.unwrap_or(0);
+                let snapshot = state
+                    .root_range
+                    .cached_applied_projection(wal_len)
+                    .await
+                    .map_err(apply_io_error)?;
+                if snapshot.replay().count != state.applied_normal_count {
+                    return Err(storage_io_error(format!(
+                        "pinned snapshot has {} records but the store applied {}",
+                        snapshot.replay().count,
+                        state.applied_normal_count
+                    )));
+                }
+                Ok::<_, std::io::Error>((
+                    RootRangeSnapshotMeta {
+                        last_log_id: Some(last_applied),
+                        last_membership: state.last_membership.clone(),
+                    },
+                    snapshot,
+                    state.root_range.bootstrap_replica_node_ids.clone(),
+                ))
+            }
+            .await;
+            match pinned {
+                Ok((meta, snapshot, bootstrap)) => (dir, Some((meta, snapshot, bootstrap)), None),
+                Err(error) => (dir, None, Some(error.to_string())),
+            }
+        };
+        let (meta, snapshot, bootstrap) = match pinned {
+            Some((meta, snapshot, bootstrap)) => (Some(meta), Some(snapshot), bootstrap),
+            None => (None, None, Vec::new()),
+        };
+        RootRangeRaftSnapshotBuilder {
+            store: self.clone(),
+            snapshot_dir,
+            builder_node_id: self.builder_node_id,
+            meta,
+            pinned: snapshot,
+            bootstrap_replica_node_ids: bootstrap,
+            pin_error,
+        }
     }
 
+    /// Deferral probe (design F-1): openraft 0.10.2 turns a
+    /// `build_snapshot` io error into a core `Fatal`, so a build that
+    /// cannot even start — the staging directory is unwritable — must
+    /// not reach the builder. For policy/manual triggers (`force =
+    /// false`) such a build returns `None` here: the core records
+    /// "not built", apply is unaffected, and the next trigger retries.
+    /// A forced build (replication needs a snapshot) always returns a
+    /// builder and surfaces the error instead. Failures after the
+    /// encode has started (ENOSPC mid-write, rename failure) still
+    /// return `io::Error` from the builder and stop the core; the
+    /// store state is untouched and restart recovers as today.
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        let builder = self.get_snapshot_builder().await;
+        if force {
+            return Some(builder);
+        }
+        let Some(meta) = &builder.meta else {
+            return None;
+        };
+        let last_log_id = meta.last_log_id?;
+        {
+            let state = self.state.0.lock().await;
+            let current = state
+                .current_snapshot_index
+                .and_then(|index| state.snapshot_generations.get(&index));
+            if current.is_some_and(|generation| generation.meta == *meta) {
+                return Some(builder);
+            }
+        }
+        if probe_snapshot_staging_writable(&builder.snapshot_dir, last_log_id.index) {
+            Some(builder)
+        } else {
+            self.state.0.lock().await.snapshot_build_failures += 1;
+            None
+        }
+    }
+
+    /// Install is lot 09e: in lot 09b no transfer exists, so no snapshot
+    /// is ever offered for install, and startup never selects one
+    /// (the registry is empty after restart).
     async fn install_snapshot(
         &mut self,
         _meta: &RootRangeSnapshotMeta,
@@ -1309,24 +1489,304 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         Err(snapshots_disabled_error())
     }
 
+    /// Return the in-process generation (design section 5.3). After a
+    /// restart the registry is empty, so this is `None` until a new
+    /// build registers a generation in this process.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
-        Ok(None)
+        let (meta, path) = {
+            let mut state = self.state.0.lock().await;
+            let Some(index) = state.current_snapshot_index else {
+                return Ok(None);
+            };
+            let Some(generation) = state.snapshot_generations.get_mut(&index) else {
+                return Ok(None);
+            };
+            generation.loans += 1;
+            (generation.meta.clone(), generation.path.clone())
+        };
+        let file = fs::File::open(&path).await.map_err(|error| {
+            storage_io_error(format!(
+                "open current snapshot generation {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(openraft::storage::Snapshot {
+            meta,
+            snapshot: file,
+        }))
     }
 }
 
+/// Local snapshot builder (design section 6.3, B1-B4). B5 — the durable
+/// selection persist — is lot 09c and deliberately absent here: after B4
+/// the generation is registered in memory only, `current_snapshot` stays
+/// persisted as null, and a restart ignores the file.
 #[derive(Debug)]
-struct RootRangeRaftSnapshotBuilder;
+struct RootRangeRaftSnapshotBuilder {
+    store: RootRangeRaftStore,
+    snapshot_dir: PathBuf,
+    builder_node_id: u64,
+    meta: Option<RootRangeSnapshotMeta>,
+    pinned: Option<Arc<SemanticAppendSnapshot>>,
+    bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+    pin_error: Option<String>,
+}
+
+impl RootRangeRaftSnapshotBuilder {
+    async fn fail(&self, error: std::io::Error) -> std::io::Error {
+        self.store.state.0.lock().await.snapshot_build_failures += 1;
+        error
+    }
+}
 
 impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
-    type SnapshotData = ();
+    type SnapshotData = fs::File;
 
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>, std::io::Error> {
-        Err(snapshots_disabled_error())
+        let (meta, pinned) = match (&self.meta, &self.pinned) {
+            (Some(meta), Some(pinned)) => (meta.clone(), Arc::clone(pinned)),
+            _ => {
+                return Err(self
+                    .fail(storage_io_error(self.pin_error.clone().unwrap_or_else(
+                        || "no pinned applied view to snapshot".to_owned(),
+                    )))
+                    .await);
+            }
+        };
+        let Some(last_log_id) = meta.last_log_id else {
+            return Err(self
+                .fail(storage_io_error("pinned snapshot has no last log id"))
+                .await);
+        };
+        let index = last_log_id.index;
+        let generation_path = snapshot_generation_path(&self.snapshot_dir, index);
+        let staging_path = temp_state_path(&generation_path);
+
+        // B1 (idempotent rebuild): the in-memory current generation
+        // already covers exactly this prefix, so lend its file again
+        // instead of re-encoding the same state.
+        {
+            let mut state = self.store.state.0.lock().await;
+            let current = state
+                .current_snapshot_index
+                .and_then(|current| state.snapshot_generations.get_mut(&current));
+            if let Some(generation) = current
+                && generation.meta == meta
+            {
+                generation.loans += 1;
+                let path = generation.path.clone();
+                drop(state);
+                let file = fs::File::open(&path).await.map_err(|error| {
+                    storage_io_error(format!(
+                        "open snapshot generation {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                return Ok(openraft::storage::Snapshot {
+                    meta,
+                    snapshot: file,
+                });
+            }
+        }
+
+        // Single build slot (section 6.1): one encode at a time per node.
+        // The parked flag lets tests observe that the builder is waiting
+        // here while apply proceeds on the pinned view.
+        self.store
+            .snapshot_build_parked
+            .store(true, Ordering::SeqCst);
+        let _build_slot = self.store.snapshot_build_gate.clone().lock_owned().await;
+        self.store
+            .snapshot_build_parked
+            .store(false, Ordering::SeqCst);
+
+        // B2/B3 on a blocking task: encode to staging, sync, then
+        // self-verify header/trailer and cross-check against the pin.
+        let expected_tables = pinned.replay().projection().tables_in_name_order().count() as u64;
+        let expected_rows: u64 = pinned
+            .replay()
+            .projection()
+            .tables_in_name_order()
+            .map(|(_, table)| table.rows.len() as u64)
+            .sum();
+        let expected_records = pinned.replay().count as u64;
+        let source_meta = meta.clone();
+        let bootstrap = self.bootstrap_replica_node_ids.clone();
+        let builder_node_id = self.builder_node_id;
+        let staging_for_task = staging_path.clone();
+        let verified = tokio::task::spawn_blocking(
+            move || -> Result<snapshot::SnapshotHeader, snapshot::SnapshotError> {
+                use std::io::Write as _;
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&staging_for_task)?;
+                let mut writer = std::io::BufWriter::new(file);
+                let replay = pinned.replay();
+                snapshot::encode(
+                    &snapshot::SnapshotSource {
+                        last_log_id,
+                        last_membership: source_meta.last_membership.clone(),
+                        bootstrap_replica_node_ids: &bootstrap,
+                        builder_node_id,
+                        replay,
+                    },
+                    &mut writer,
+                )?;
+                writer.flush()?;
+                writer.get_ref().sync_all()?;
+                drop(writer);
+                let file = std::fs::File::open(&staging_for_task)?;
+                snapshot::verify(file)
+            },
+        )
+        .await;
+        let header = match verified {
+            Ok(Ok(header)) => header,
+            Ok(Err(error)) => {
+                let _ = fs::remove_file(&staging_path).await;
+                return Err(self.fail(std::io::Error::from(error)).await);
+            }
+            Err(join_error) => {
+                let _ = fs::remove_file(&staging_path).await;
+                return Err(self
+                    .fail(storage_io_error(format!(
+                        "snapshot encode task failed: {join_error}"
+                    )))
+                    .await);
+            }
+        };
+        if Some(header.last_log_id) != meta.last_log_id
+            || header.last_membership != meta.last_membership
+            || header.applied_normal_count != expected_records
+            || header.table_count != expected_tables
+            || header.row_count != expected_rows
+        {
+            let _ = fs::remove_file(&staging_path).await;
+            return Err(self
+                .fail(storage_io_error(
+                    "snapshot self-verify header disagrees with the pinned applied view",
+                ))
+                .await);
+        }
+
+        // B4: rename staging into the generation file, sync the parent
+        // directory. The generation is durable but not selected.
+        if let Err(error) = fs::rename(&staging_path, &generation_path).await {
+            let _ = fs::remove_file(&staging_path).await;
+            return Err(self
+                .fail(storage_io_error(format!(
+                    "rename snapshot staging {} to {}: {error}",
+                    staging_path.display(),
+                    generation_path.display()
+                )))
+                .await);
+        }
+        if let Err(error) = sync_directory(&generation_path, self.snapshot_dir.clone()).await {
+            return Err(self.fail(storage_io_error(error.to_string())).await);
+        }
+
+        // Register in memory (section 5.3): move the current pointer
+        // first, then unlink the superseded generation. Already-lent
+        // handles keep reading through the unlinked inode on POSIX.
+        let retired_path = {
+            let mut state = self.store.state.0.lock().await;
+            state.snapshot_generations.insert(
+                index,
+                SnapshotGeneration {
+                    meta: meta.clone(),
+                    path: generation_path.clone(),
+                    loans: 1,
+                },
+            );
+            let previous = state.current_snapshot_index.replace(index);
+            match previous {
+                Some(previous) if previous != index => state
+                    .snapshot_generations
+                    .remove(&previous)
+                    .map(|generation| generation.path),
+                _ => None,
+            }
+        };
+        if let Some(path) = retired_path {
+            let _ = fs::remove_file(&path).await;
+        }
+
+        let file = fs::File::open(&generation_path).await.map_err(|error| {
+            storage_io_error(format!(
+                "open snapshot generation {}: {error}",
+                generation_path.display()
+            ))
+        })?;
+        Ok(openraft::storage::Snapshot {
+            meta,
+            snapshot: file,
+        })
     }
+}
+
+/// Probe whether the staging file for `index` can be created right
+/// now, without encoding anything: create-new the staging path, then
+/// remove the empty probe file. An already-existing staging file
+/// (interrupted earlier build, or one a running builder owns) counts
+/// as writable — the encode truncates it. Runs on the state-machine
+/// worker at builder-creation time; two metadata syscalls.
+fn probe_snapshot_staging_writable(dir: &Path, index: u64) -> bool {
+    let staging_path = temp_state_path(&snapshot_generation_path(dir, index));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging_path)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&staging_path);
+            true
+        }
+        Err(error) => error.kind() == ErrorKind::AlreadyExists,
+    }
+}
+
+/// Generation file name (design section 5.1): the covered log index for
+/// operator visibility only; nothing ever selects by name (Rule S-3).
+fn snapshot_generation_path(dir: &Path, index: u64) -> PathBuf {
+    dir.join(format!("snapshot-{index:020}.odsn"))
+}
+
+/// Remove `.odsn.tmp` staging orphans left by interrupted builds. Only
+/// files matching the staging pattern are touched; generation files
+/// stay put (see `RootRangeRaftStore::open`).
+async fn cleanup_snapshot_staging(dir: &Path) -> OpenDbResult<()> {
+    let mut entries = match fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(storage_file_error(
+                dir,
+                "read snapshot directory for staging cleanup",
+                error,
+            ));
+        }
+    };
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| storage_file_error(dir, "read snapshot directory entry", error))?
+    {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("snapshot-") && name.ends_with(".odsn.tmp") {
+            fs::remove_file(entry.path()).await.map_err(|error| {
+                storage_file_error(&entry.path(), "remove snapshot staging orphan", error)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn snapshots_disabled_error() -> std::io::Error {
@@ -1416,7 +1876,10 @@ impl TcpRaftNetwork {
 }
 
 impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
-    type SnapshotData = ();
+    // Openraft requires the network handle to equal the state-machine
+    // handle. Lot 09b changes no transfer behaviour: `full_snapshot`
+    // below still refuses locally (transfer is lot 09e).
+    type SnapshotData = fs::File;
 
     async fn append_entries(
         &mut self,
@@ -1509,10 +1972,13 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
-        // The root range disables snapshots, so no state machine ever builds one and no leader
-        // ever reaches this call. Refuse it locally with the Unreachable streaming variant, which
-        // the replication layer backs off on, rather than StorageError which is reserved for
-        // local storage failure and would stop the node.
+        // Lot 09b builds local snapshot generations but transfers none:
+        // refuse locally with the Unreachable streaming variant, which the
+        // replication layer backs off on, rather than StorageError which
+        // is reserved for local storage failure and would stop the node.
+        // A leader only reaches this call when a follower needs a
+        // snapshot it cannot get from the retained log; transfer is
+        // lot 09e.
         let message = format!(
             "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
             self.target, self.node.addr
@@ -2658,7 +3124,9 @@ mod tests {
                 last_log_id: None,
                 last_membership: StoredMembership::default(),
             },
-            snapshot: (),
+            snapshot: fs::File::open("/dev/null")
+                .await
+                .expect("open dummy snapshot"),
         };
         let err = client
             .full_snapshot(
@@ -2828,5 +3296,369 @@ mod tests {
         );
 
         follower.shutdown().await.expect("shutdown");
+    }
+
+    fn snapshot_create_record(tx: u64, ts: u64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(ts),
+            vec![Mutation::CreateTable {
+                table: "snapshot_events".to_string(),
+                columns: vec![ColumnDefinition::primary_key("id", ColumnType::Int64)],
+            }],
+        )
+    }
+
+    fn snapshot_insert_record(tx: u64, ts: u64, id: i64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(ts),
+            vec![Mutation::InsertRow {
+                table: "snapshot_events".to_string(),
+                key: id.to_string(),
+                values: vec![opendb_storage::commit_stream::ColumnValue {
+                    column: "id".to_string(),
+                    value: Value::Int64(id),
+                }],
+            }],
+        )
+    }
+
+    async fn start_single_node_snapshot_harness(dir: &Path) -> RootRangeRaftHarness {
+        let harness = RootRangeRaftHarness::new_single_node(0, dir)
+            .await
+            .expect("start single-node snapshot harness");
+        harness
+            .initialize_single_node()
+            .await
+            .expect("initialize single-node snapshot harness");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("single node elects itself");
+        harness
+    }
+
+    async fn submit_snapshot_record(harness: &RootRangeRaftHarness, record: CommitRecord) {
+        let response = harness
+            .submit(RootRangeCommand {
+                records: vec![record],
+                base_records: None,
+            })
+            .await
+            .expect("submit snapshot test record");
+        assert_eq!(response, RootRangeResponse::Applied);
+    }
+
+    async fn wait_for_snapshot_generation(
+        harness: &RootRangeRaftHarness,
+        expected: RootRangeLogId,
+    ) -> (RootRangeSnapshotMeta, PathBuf) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            {
+                let state = harness.store.state.0.lock().await;
+                if let Some(generation) = state
+                    .current_snapshot_index
+                    .and_then(|index| state.snapshot_generations.get(&index))
+                    && generation.meta.last_log_id == Some(expected)
+                {
+                    return (generation.meta.clone(), generation.path.clone());
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "snapshot generation for {expected} was not registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_snapshot_build_failures(harness: &RootRangeRaftHarness, at_least: u64) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if harness.store.state.0.lock().await.snapshot_build_failures >= at_least {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "snapshot build failure was not recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn decode_snapshot_generation(path: &Path) -> snapshot::DecodedSnapshot {
+        snapshot::decode(std::fs::File::open(path).expect("open snapshot generation"))
+            .expect("decode snapshot generation")
+    }
+
+    fn assert_snapshot_replay_eq(actual: &SemanticReplay, expected: &SemanticReplay) {
+        assert_eq!(actual.projection(), expected.projection());
+        assert_eq!(
+            actual.range_catalog_arc().as_ref(),
+            expected.range_catalog_arc().as_ref()
+        );
+        assert_eq!(
+            actual.archive_manifest_arc().as_ref(),
+            expected.archive_manifest_arc().as_ref()
+        );
+        assert_eq!(actual.count, expected.count);
+        assert_eq!(actual.tail(), expected.tail());
+    }
+
+    fn persisted_snapshot_selection(
+        dir: &Path,
+    ) -> (Option<RootRangeSnapshotMeta>, Option<RootRangeLogId>) {
+        let file = std::fs::File::open(dir.join("root-range").join(RAFT_STORE_FILE))
+            .expect("open persisted raft state");
+        let persisted = RetainedLog::load(file).expect("decode persisted raft state");
+        (persisted.current_snapshot, persisted.last_purged_log_id)
+    }
+
+    #[tokio::test]
+    async fn single_node_snapshot_build_decodes_to_the_applied_state() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+
+        let pinned = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("pin applied state before snapshot");
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id before snapshot");
+
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        let (meta, path) = wait_for_snapshot_generation(&harness, applied).await;
+
+        assert_eq!(meta.last_log_id, Some(applied));
+        assert!(path.exists(), "generation file exists: {}", path.display());
+        assert!(
+            !temp_state_path(&path).exists(),
+            "staging file was renamed into the generation"
+        );
+        let decoded = decode_snapshot_generation(&path);
+        assert_eq!(decoded.header.last_log_id, applied);
+        assert_eq!(
+            decoded.header.applied_normal_count,
+            pinned.replay().count as u64
+        );
+        assert_snapshot_replay_eq(&decoded.replay, pinned.replay());
+
+        // `get_current_snapshot` lends the same generation at offset 0.
+        let mut fetched = harness
+            .raft
+            .get_snapshot()
+            .await
+            .expect("get current snapshot")
+            .expect("in-process generation is current");
+        assert_eq!(fetched.meta, meta);
+        let mut bytes = Vec::new();
+        fetched
+            .snapshot
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read lent snapshot generation");
+        assert_eq!(bytes, std::fs::read(&path).expect("read generation file"));
+
+        // Lot 09b selection is memory-only: the persisted selection
+        // record and the purge marker stay null (Rule S-2, lot 09c).
+        let (persisted_snapshot, purged) = persisted_snapshot_selection(dir.path());
+        assert_eq!(persisted_snapshot, None);
+        assert_eq!(purged, None);
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn apply_continues_during_snapshot_build_and_snapshot_pins_prefix() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+
+        let pinned_before = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("pin applied state before concurrent submit");
+        let applied_before = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id before concurrent submit");
+
+        // Park the builder on the build gate: the pin is already taken,
+        // the encode has not started, and apply must keep flowing.
+        let build_guard = harness.pause_snapshot_build().await;
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("builder parks on the build gate");
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.submit(RootRangeCommand {
+                records: vec![snapshot_insert_record(16, 20, 2)],
+                base_records: None,
+            }),
+        )
+        .await
+        .expect("apply completes while the build is parked")
+        .expect("submit during build");
+        assert_eq!(response, RootRangeResponse::Applied);
+        let applied_during = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id during build");
+        assert!(
+            applied_during.index > applied_before.index,
+            "apply advanced past the pinned prefix during the build"
+        );
+
+        drop(build_guard);
+        let (_, path) = wait_for_snapshot_generation(&harness, applied_before).await;
+        let decoded = decode_snapshot_generation(&path);
+        assert_eq!(
+            decoded.header.last_log_id, applied_before,
+            "snapshot describes the pinned prefix, not the concurrent apply"
+        );
+        assert_eq!(decoded.header.row_count, 1);
+        assert_snapshot_replay_eq(&decoded.replay, pinned_before.replay());
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn restart_with_unselected_generation_does_not_affect_recovery() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let bootstrap = CommitRecord::root_bootstrap(vec![0]);
+        let create = snapshot_create_record(14, 18);
+        let insert = snapshot_insert_record(15, 19, 1);
+        let expected_replay = vec![bootstrap.clone(), create.clone(), insert.clone()];
+
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, bootstrap).await;
+        submit_snapshot_record(&harness, create).await;
+        submit_snapshot_record(&harness, insert).await;
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id before snapshot");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        let (_, path) = wait_for_snapshot_generation(&harness, applied).await;
+        assert!(path.exists(), "generation file exists before restart");
+        harness.shutdown().await.expect("shutdown before restart");
+
+        // Interrupted-build residue next to the unselected generation.
+        let staging = temp_state_path(&path);
+        std::fs::write(&staging, b"orphan").expect("plant staging orphan");
+
+        let reopened = start_single_node_snapshot_harness(dir.path()).await;
+        assert!(!staging.exists(), "staging orphan cleaned on open");
+        assert!(
+            path.exists(),
+            "unselected generation file is left alone in lot 09b"
+        );
+        {
+            let state = reopened.store.state.0.lock().await;
+            assert!(
+                state.current_snapshot_index.is_none(),
+                "restart does not select the generation file"
+            );
+            assert!(state.snapshot_generations.is_empty());
+        }
+        let (persisted_snapshot, purged) = persisted_snapshot_selection(dir.path());
+        assert_eq!(persisted_snapshot, None);
+        assert_eq!(purged, None);
+
+        // R1-R3 recovery is exactly the pre-snapshot behaviour.
+        assert_eq!(
+            RootRange::new(dir.path())
+                .replay()
+                .await
+                .expect("replay after restart"),
+            expected_replay
+        );
+        submit_snapshot_record(&reopened, snapshot_insert_record(16, 20, 2)).await;
+
+        reopened.shutdown().await.expect("shutdown after restart");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_failure_unwritable_directory_leaves_apply_green() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        let applied_before = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id before failing build");
+
+        let snapshot_dir = dir.path().join("root-range");
+        let original = std::fs::metadata(&snapshot_dir)
+            .expect("snapshot dir metadata")
+            .permissions();
+        std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make snapshot dir unwritable");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build into unwritable dir");
+        wait_for_snapshot_build_failures(&harness, 1).await;
+        std::fs::set_permissions(&snapshot_dir, original).expect("restore snapshot dir");
+
+        // F-1: the build that cannot start is deferred by
+        // `try_create_snapshot_builder(false)` (openraft would turn a
+        // builder io error into a core Fatal): it registered nothing,
+        // left no staging behind, and apply stays green.
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.current_snapshot_index.is_none());
+            assert!(state.snapshot_generations.is_empty());
+        }
+        assert!(!snapshot_generation_path(&snapshot_dir, applied_before.index).exists());
+        assert!(
+            !temp_state_path(&snapshot_generation_path(
+                &snapshot_dir,
+                applied_before.index
+            ))
+            .exists()
+        );
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+
+        // The next trigger retries from the then-current applied state.
+        let applied_after = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id after retry submit");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("retry snapshot build");
+        let (_, path) = wait_for_snapshot_generation(&harness, applied_after).await;
+        let decoded = decode_snapshot_generation(&path);
+        assert_eq!(decoded.header.last_log_id, applied_after);
+        assert_eq!(decoded.header.row_count, 1);
+
+        harness.shutdown().await.expect("shutdown");
     }
 }

@@ -1548,6 +1548,14 @@ impl RootRangePeerServer {
         self.raft.elect_fixture().await
     }
 
+    /// Queue a manual snapshot build (lot 09b test surface, gated like
+    /// `elect_fixture`). Submission only queues the request; the build
+    /// runs under `SnapshotPolicy::Never` exactly like a manual trigger.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn trigger_snapshot_fixture(&self) -> OpenDbResult<()> {
+        self.raft.trigger_snapshot().await
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await

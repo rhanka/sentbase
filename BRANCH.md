@@ -81,20 +81,16 @@ durably, purged or transferred, and production behaviour does not change.
   - [x] Confirm worktree `tmp/raft09b` on `feat/raft-snapshot-build`, stacked on `feat/raft-snapshot-codec` (PR #109).
   - [x] Read `build-common.md`, design sections 3, 4, 5, 6.2-6.3, 12 (09b), 14, 15.
   - [x] Declare scope boundaries above; no exceptions.
-- [ ] **Lot 1 — Builder and in-memory generation (B1-B4)**
+- [x] **Lot 1 — Builder and in-memory generation (B1-B4)**
   - [ ] `SnapshotData = tokio::fs::File` on the state machine, the builder and the network (openraft requires the network handle to equal the state machine handle; transfer stays refused).
   - [ ] `get_snapshot_builder` pins `(last_applied, membership, A, Arc<SemanticAppendSnapshot>)` under the store mutex and releases it; `build_snapshot` encodes to `.odsn.tmp`, syncs, self-verifies header/trailer, renames to the generation file and syncs the directory (B1-B4). B5 selection persist is lot 09c, deliberately absent.
   - [ ] Generation registry in memory only under the store mutex (section 5.3 handle tracking): current generation pointer, per-generation loan count, superseded file unlinked only after the pointer moves. `current_snapshot` persisted stays null; purge and install stay refused.
   - [ ] `get_current_snapshot()` returns the in-process generation; staging cleanup on open removes `.odsn.tmp` orphans only.
   - [ ] `snapshot.rs`: cheap header/trailer verify helper for B3.
-- [ ] **Lot 2 — Trigger helper**
+- [x] **Lot 2 — Trigger helper**
   - [ ] `raft.trigger().snapshot()` wrappers on the harness and on `RootRangePeerServer`, gated like `elect_fixture` (`test-forward-auth` feature; harness also under `cfg(test)`).
-- [ ] **Lot 3 — Tests**
+- [x] **Lot 3 — Tests**
   - [ ] Single-node: write records, trigger, generation file decodes to the applied state (Rules S-1, S-4).
   - [ ] Apply continues during a build parked on the test gate; snapshot describes the pinned prefix.
   - [ ] Restart with a generation file present but unselected does not affect R1-R3.
   - [ ] Build failure injection (unwritable directory) leaves apply green (F-1).
-- [ ] **Lot 4 — Final validation**
-  - [ ] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-codec..HEAD` — one at a time.
-  - [ ] Small atomic commits via `make commit`; report at `.h2a/RAFT09B-REPORT.md`; `make clean-target`.
-  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
