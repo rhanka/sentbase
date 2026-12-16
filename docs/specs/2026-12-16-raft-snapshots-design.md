@@ -2232,10 +2232,14 @@ correct.
 - **As built on r1** (for the rework diff): B5 mutates the in-memory
   selection before `persist()` with no rollback and no `apply_failed` on
   failure; R1'(b) swallows suffix `group_disposition` errors
-  (`Err(_) => {}`); `decode_selected_snapshot` never checks the header
-  bootstrap set against local config and never cross-checks the persisted
-  snapshot WAL length against the WAL; `SnapshotBase`/`PendingWalRotation`
-  lack `deny_unknown_fields`; orphan reclamation accepts any
+  (`Err(_) => {}`) and never calls the suffix disposition at all when the
+  rebuild prefix rejects an entry; `decode_selected_snapshot` never checks
+  the header bootstrap set against local config and never cross-checks the
+  persisted snapshot WAL length against the WAL;
+  `SnapshotBase`/`PendingWalRotation` lack `deny_unknown_fields`,
+  `PendingWalRotation` carries only the two lengths (no `new_wal_base`),
+  and the persisted document has no `wal_base`, `wal_generation` or
+  `pending_snapshot_install` field at all; orphan reclamation accepts any
   `u64`-parseable infix; every restart test snapshots at the final entry,
   so suffix threading after `L_s` has never run in a test. It also persists
   r1's file-relative `snapshot_wal_len` where r2 needs the absolute
@@ -2245,7 +2249,20 @@ correct.
      Propagate every suffix disposition disagreement as a startup error
      before mutation (§8.6 R1'(c)): applied-vs-rejected flips and differing
      rejection reasons both fail, with the index in the message. No
-     swallowed arm anywhere in the threading loop. In (b1), entries at or
+     swallowed arm anywhere in the threading loop, and the suffix call
+     runs for every `index > L_s.index` in **both** prefix arms: the built
+     loop calls `group_disposition(root_range, suffix, command)` only
+     under prefix `Ok` (swallowing its `Err` there via `Err(_) => {}`),
+     while the prefix `Err(reason)` arm matches the rejection map and
+     never consults `suffix` — so a diverged snapshot that wrongly
+     *accepts* a suffix entry the rebuild rejects, or rejects it with a
+     different reason, starts cleanly today. The rework removes
+     `Err(_) => {}` and adds the same suffix evaluation inside the
+     `Err(reason)` arm: suffix `Err(reason)` with the identical reason
+     threads as rejected (no apply; the suffix rejection is what the map
+     match counts), suffix `Ok(..)` or `Err(other)` fails startup. The
+     prefix-`Ok` arm keeps its `Ok(Some)`/`Ok(None)` threading for both
+     prefixes, now failing on any suffix `Err`. In (b1), entries at or
      below `L_s` recompute dispositions for the rebuild oracle but skip
      `rejections.get(...)` and `matched_rejections` entirely (B5 pruned
      those keys — requiring them refuses every restart that ever rejected
@@ -2267,27 +2284,43 @@ correct.
      `root_range.bootstrap_replica_node_ids`; R1'(b1) asserts the verifier
      `offset()` at `L_s` equals the derived boundary (§8.6). Thread the
      expected bootstrap set through the load path explicitly.
-  4. *Format hygiene inside unshipped v3 (shape pinned in r3).* Rename
-     `snapshot_base.snapshot_wal_len` to the absolute `wal_abs_offset`
-     (§7.1) — in 09c, with no rotation yet, the values coincide. The
-     golden `raft-state-v3.json` fixture therefore changes in exactly two
-     ways: that field rename **and** a new `"wal_generation": 1` key (r2's
-     "field name only" was inconsistent with adding the field). Add
-     `wal_base` as `Option<WalBase>` with `skip_serializing_if =
-     "Option::is_none"` (always `None` in 09c output, hence *absent* from
-     the fixture; rejected if present at load) and `wal_generation` as
-     `Option<u64>` with the same skip, written only when `version == 3`
-     so v2 documents stay byte-identical (`persist()` projects the
-     in-memory `u64` to `None` while the document is v2). Load rejects
-     `Some(0)` in any version and, in 09c, any v3 value other than
-     `Some(1)`; add a golden test asserting a v2 document still has no
-     `wal_generation`/`wal_base` key after normal persists, and the v3
-     fixture carries `"wal_generation": 1` with no `wal_base` key. Add
+  4. *Format hygiene inside unshipped v3 (shape pinned in r3, fields
+     named in r4).* Rename `snapshot_base.snapshot_wal_len` to the
+     absolute `wal_abs_offset` (§7.1) — in 09c, with no rotation yet, the
+     values coincide. The golden `raft-state-v3.json` fixture therefore
+     changes in exactly two ways: that field rename **and** a new
+     `"wal_generation": 1` key (r2's "field name only" was inconsistent
+     with adding the field). Define `WalBase { log_id,
+     applied_normal_count, wal_abs_offset }` and `PendingSnapshotInstall
+     { meta, snapshot_base, old_wal_len }` now (§7.1), and add the fields
+     that carry them — defining the types alone leaves the built document
+     unable to represent, or reject, either intent. Specifically: add
+     `new_wal_base: WalBase` to `PendingWalRotation` (built record:
+     `from_wal_len`/`suffix_len` only; §7.3 W3 always writes the base to
+     adopt, so the field is required and a hand-built intent missing it
+     fails deserialization before mutation); add `wal_base` as
+     `Option<WalBase>` to `PersistedRootRangeRaftStoreState` with
+     `#[serde(default, skip_serializing_if = "Option::is_none")]`
+     (always `None` in 09c output, hence *absent* from the fixture;
+     rejected if present at load); add `pending_snapshot_install` as
+     `Option<PendingSnapshotInstall>` with the same serde discipline
+     (always `None`/absent in 09c output, rejected non-null at load until
+     09e — without the field, this lot's own `pending_snapshot_install:
+     Some` acceptance document would deserialize by silently ignoring the
+     key instead of failing); and add `wal_generation` as `Option<u64>`
+     with the same skip, written only when `version == 3` so v2 documents
+     stay byte-identical (`persist()` projects the in-memory `u64` to
+     `None` while the document is v2). Load rejects `Some(0)` in any
+     version and, in 09c, any v3 value other than `Some(1)`; add a golden
+     test asserting a v2 document still has no
+     `wal_generation`/`wal_base`/`pending_snapshot_install` key after
+     normal persists, and the v3 fixture carries `"wal_generation": 1`
+     with no `wal_base` or `pending_snapshot_install` key. Add
      `#[serde(deny_unknown_fields)]` to `SnapshotBase`,
-     `PendingWalRotation`, `WalBase` and `PendingSnapshotInstall` (define
-     the last two types now, refuse non-null values until their lots).
-     Strict 20-digit orphan filename parsing. B5 rejection pruning +
-     suffix-only counting as above.
+     `PendingWalRotation`, `WalBase` and `PendingSnapshotInstall`
+     (non-null intent/base values refused until their lots). Strict
+     20-digit orphan filename parsing. B5 rejection pruning + suffix-only
+     counting as above.
 - **Acceptance (unit + crash/restart).** Restart matrix: snapshot selected,
   WAL still full -> recovers, state equals pre-restart; crash between B4/B5
   (unselected generation) -> old state; v3-with-missing-`snapshot_base`
@@ -2305,7 +2338,10 @@ correct.
   boundary-offset mismatch vs
   the WAL at `L_s` fails before mutation; a snapshot whose suffix
   disposition diverges (crafted missing-table case) fails startup instead
-  of passing; wrong-cluster header (bootstrap set differs from config)
+  of passing, in both prefix arms — a suffix entry the rebuild applies
+  but the snapshot rejects, and one the rebuild rejects but the snapshot
+  accepts or rejects with a different reason (the built `Err`-arm hole,
+  item 1); wrong-cluster header (bootstrap set differs from config)
   fails; v2-with-selection, `(None, Some(base))`, `pending_wal_rotation:
   Some`, `pending_snapshot_install: Some` and `last_purged_log_id: Some`
   documents all fail before mutating WAL/state/generations; pre-rename
