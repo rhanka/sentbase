@@ -758,6 +758,17 @@ async fn run_statement(
     statement: Statement,
     origin: Option<&str>,
 ) -> Result<QueryResult, OpenDbError> {
+    let deadlines = database.unit_deadlines_now();
+    run_statement_with_deadlines(database, session, statement, origin, deadlines).await
+}
+
+async fn run_statement_with_deadlines(
+    database: &mut Session,
+    session: &mut ExtendedSession,
+    statement: Statement,
+    origin: Option<&str>,
+    deadlines: crate::database::UnitDeadlines,
+) -> Result<QueryResult, OpenDbError> {
     let control = match statement {
         Statement::Begin => Some(Statement::Begin),
         Statement::Commit => Some(Statement::Commit),
@@ -808,7 +819,9 @@ async fn run_statement(
         }
         _ => {}
     }
-    let result = database.execute_with_origin(origin, statement).await;
+    let result = database
+        .execute_with_origin_with_deadlines(origin, statement, deadlines)
+        .await;
     match control {
         Some(Statement::Begin) => {
             if result.is_ok() {
@@ -1163,6 +1176,7 @@ async fn materialize(
     database: &mut Session,
     session: &mut ExtendedSession,
     portal: &mut BoundPortal,
+    deadlines: crate::database::UnitDeadlines,
 ) -> Result<(), OpenDbError> {
     let PortalState::Fresh(sql) =
         std::mem::replace(&mut portal.state, PortalState::Done { tag: String::new() })
@@ -1189,7 +1203,12 @@ async fn materialize(
         statement,
         Statement::Begin | Statement::Commit | Statement::Rollback
     ) {
-        database.sync_transaction_view().await?;
+        let sync_deadline = if database.uses_replay() {
+            deadlines.submission
+        } else {
+            deadlines.outcome
+        };
+        database.sync_transaction_view_until(sync_deadline).await?;
     }
     // The catalog may have changed since the shape was promised (another
     // session's committed DDL): names, arity and types must all still match.
@@ -1202,7 +1221,7 @@ async fn materialize(
             "0A000: cached plan must not change result type".to_owned(),
         ));
     }
-    match run_statement(database, session, statement, Some(&sql)).await? {
+    match run_statement_with_deadlines(database, session, statement, Some(&sql), deadlines).await? {
         QueryResult::Command { tag } => portal.state = PortalState::Done { tag },
         QueryResult::Rows {
             columns,
@@ -2030,6 +2049,7 @@ async fn handle_execute(
     payload: &[u8],
     copy_limits: CopyLimits,
 ) -> anyhow::Result<Flow> {
+    let deadlines = database.unit_deadlines_now();
     let mut cursor = 0usize;
     let portal_name = read_cstring_from(payload, &mut cursor)?.to_owned();
     let max_rows = read_i32_at(payload, &mut cursor)?;
@@ -2059,11 +2079,19 @@ async fn handle_execute(
         &portal.state,
         PortalState::Fresh(sql) if matches!(parse(sql), Ok(Statement::CopyFromStdin { .. }))
     ) {
-        return execute_copy_portal(stream, database, session, portal, &portal_name, copy_limits)
-            .await;
+        return execute_copy_portal(
+            stream,
+            database,
+            session,
+            portal,
+            &portal_name,
+            copy_limits,
+            deadlines,
+        )
+        .await;
     }
     if matches!(portal.state, PortalState::Fresh(_))
-        && let Err(error) = materialize(database, session, &mut portal).await
+        && let Err(error) = materialize(database, session, &mut portal, deadlines).await
     {
         // The failed portal is dropped, as PostgreSQL does.
         let fatal = matches!(error, OpenDbError::OutcomeUnknown(_));
@@ -2142,6 +2170,7 @@ async fn execute_copy_portal(
     mut portal: BoundPortal,
     portal_name: &str,
     copy_limits: CopyLimits,
+    deadlines: crate::database::UnitDeadlines,
 ) -> anyhow::Result<Flow> {
     let PortalState::Fresh(sql) = &portal.state else {
         unreachable!("only a fresh portal starts a COPY");
@@ -2164,7 +2193,16 @@ async fn execute_copy_portal(
         write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
     }
-    match collect_copy_data(stream, database, session, statement, copy_limits).await? {
+    match collect_copy_data(
+        stream,
+        database,
+        session,
+        statement,
+        copy_limits,
+        deadlines.outcome,
+    )
+    .await?
+    {
         CopyIn::Payload { statement, data } => {
             let result =
                 run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
@@ -2900,6 +2938,7 @@ async fn collect_copy_data(
     session: &mut ExtendedSession,
     statement: Statement,
     copy_limits: CopyLimits,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<CopyIn> {
     // PostgreSQL refuses the statement before announcing `CopyInResponse`, so
     // the client never sends data the server would throw away. The wire state is
@@ -2916,7 +2955,10 @@ async fn collect_copy_data(
     // Resolve and pin the target layout first: an unknown table is reported
     // like any other failing statement, before a single byte of data is
     // accepted, and a layout change before CopyDone fails the copy.
-    let (statement, columns) = match database.begin_copy(statement, copy_limits).await {
+    let (statement, columns) = match database
+        .begin_copy_until(statement, copy_limits, deadline)
+        .await
+    {
         Ok(started) => started,
         Err(error) => return fail_copy(stream, database, session, &error).await,
     };
@@ -3010,7 +3052,8 @@ async fn run_copy_from_stdin(
     statement: Statement,
     copy_limits: CopyLimits,
 ) -> anyhow::Result<bool> {
-    match collect_copy_data(stream, database, session, statement, copy_limits).await? {
+    let deadline = database.unit_deadlines_now().outcome;
+    match collect_copy_data(stream, database, session, statement, copy_limits, deadline).await? {
         CopyIn::Payload { statement, data } => {
             let result =
                 run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
@@ -5406,6 +5449,280 @@ mod tests {
             (tags(&plain), tags(&aggregate)),
             ("2EZ".into(), "2EZ".into())
         );
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    struct RaftFollowerPgwireCluster {
+        follower_addr: SocketAddr,
+        follower_shared: Arc<SharedDatabase>,
+        follower_root: Arc<RootRange>,
+        follower_peer: Arc<opendb_consensus::root_range::RootRangePeerServer>,
+        leader_shared: Arc<SharedDatabase>,
+        nodes: Vec<(
+            Arc<RootRange>,
+            Arc<opendb_consensus::root_range::RootRangePeerServer>,
+        )>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    impl RaftFollowerPgwireCluster {
+        async fn start<F>(wrap_handler: F) -> Self
+        where
+            F: FnOnce(Arc<SharedDatabase>) -> opendb_consensus::forward::ForwardHandler,
+        {
+            use opendb_consensus::forward::ForwardServer;
+            use opendb_consensus::root_range::RootRangePeer;
+            use std::collections::{BTreeMap, HashSet};
+            use std::time::Duration;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut listeners = Vec::new();
+            for _ in 0..3 {
+                listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("bind raft"));
+            }
+            let peers: Vec<_> = listeners
+                .iter()
+                .enumerate()
+                .map(|(id, listener)| RootRangePeer {
+                    node_id: id as u64,
+                    addr: listener.local_addr().expect("raft addr").to_string(),
+                })
+                .collect();
+            let mut nodes = Vec::new();
+            let mut tasks = Vec::new();
+            for (id, listener) in listeners.into_iter().enumerate() {
+                let (root, peer) = RootRange::new_raft_backed(
+                    dir.path().join(id.to_string()),
+                    id as u64,
+                    peers.clone(),
+                )
+                .await
+                .expect("raft node");
+                let peer = Arc::new(peer);
+                let server = Arc::clone(&peer);
+                tasks.push(tokio::spawn(async move {
+                    let _ = server.serve_fixture_on(listener).await;
+                }));
+                nodes.push((root, peer));
+            }
+            nodes[0].1.initialize_cluster().await.expect("init cluster");
+            let leader = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some((id, _)) = nodes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (root, _))| root.check_proposal_leader().is_ok())
+                    {
+                        break id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("elect leader");
+            let follower = (leader + 1) % nodes.len();
+
+            let leader_shared = Arc::new(
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&nodes[leader].0),
+                    Arc::clone(&nodes[leader].1),
+                )
+                .await
+                .expect("open leader shared"),
+            );
+            let forward_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind forward");
+            let forward_addr = forward_listener.local_addr().expect("forward addr");
+            let forward = Arc::new(ForwardServer::new(
+                leader as u64,
+                HashSet::from([0_u64, 1_u64, 2_u64]),
+                wrap_handler(Arc::clone(&leader_shared)),
+                Duration::from_secs(10),
+            ));
+            tasks.push(tokio::spawn(async move {
+                let _ = forward.serve_on(forward_listener).await;
+            }));
+
+            let follower_root = Arc::clone(&nodes[follower].0);
+            let follower_peer = Arc::clone(&nodes[follower].1);
+            let follower_shared = Arc::new(
+                SharedDatabase::open_with_root_range_peer_server(
+                    Arc::clone(&follower_root),
+                    Arc::clone(&follower_peer),
+                )
+                .await
+                .expect("open follower shared"),
+            );
+            follower_shared.configure_test_forwarding(
+                follower as u64,
+                BTreeMap::from([(leader as u64, forward_addr.to_string())]),
+            );
+
+            let pg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
+            let follower_addr = pg_listener.local_addr().expect("pgwire addr");
+            let pg_shared = Arc::clone(&follower_shared);
+            tasks.push(tokio::spawn(async move {
+                let _ = serve_on(
+                    pg_listener,
+                    pg_shared,
+                    startup::TlsOffering::plaintext(),
+                    test_verifiers(),
+                )
+                .await;
+            }));
+
+            Self {
+                follower_addr,
+                follower_shared,
+                follower_root,
+                follower_peer,
+                leader_shared,
+                nodes,
+                tasks,
+                _dir: dir,
+            }
+        }
+
+        async fn shutdown(self) {
+            for (_, peer) in &self.nodes {
+                let _ = peer.shutdown().await;
+            }
+            for task in self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_6_extended_execute_propagates_deadline_across_sync_and_dispatch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let observed_budgets = Arc::new(std::sync::Mutex::new(Vec::<(Duration, Duration)>::new()));
+        let handler_delay = Arc::clone(&delay_ms);
+        let handler_observed = Arc::clone(&observed_budgets);
+
+        let cluster = RaftFollowerPgwireCluster::start(move |leader| {
+            Arc::new(move |envelope| {
+                let leader = Arc::clone(&leader);
+                let delay = handler_delay.load(Ordering::SeqCst);
+                let observed = Arc::clone(&handler_observed);
+                Box::pin(async move {
+                    if delay > 0 && envelope.mode == opendb_consensus::forward::UnitMode::DryRun {
+                        let now = tokio::time::Instant::now();
+                        observed.lock().unwrap().push((
+                            envelope.submission_deadline.saturating_duration_since(now),
+                            envelope.outcome_deadline.saturating_duration_since(now),
+                        ));
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    leader.execute_forward_unit(envelope).await
+                })
+            })
+        })
+        .await;
+
+        let mut leader_session = Session::open((*cluster.leader_shared).clone())
+            .await
+            .expect("leader session");
+        leader_session
+            .execute_sql("CREATE TABLE r6_budget (id INT PRIMARY KEY)")
+            .await
+            .expect("create budget table");
+        let base_wal = cluster
+            .leader_shared
+            .root_range()
+            .wal_byte_len()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster.follower_root.wal_byte_len().await.unwrap() < base_wal {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("follower applied budget table");
+
+        let (mut stream, _) = connect(cluster.follower_addr).await;
+        // Prepare and bind a named portal (Flush, not Sync, so the portal stays
+        // alive across the following simple query).
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&parse_msg(
+            "ins",
+            "INSERT INTO r6_budget VALUES ($1)",
+            &[OID_INT4],
+        ));
+        setup.extend_from_slice(&bind_msg(
+            "p_ins",
+            "ins",
+            &[1],
+            &[some(&2_i32.to_be_bytes())],
+            &[],
+        ));
+        setup.extend_from_slice(&frame(b'H', &[]));
+        stream.write_all(&setup).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"12").await;
+
+        // Pause follower apply and forward a write so this session has a
+        // min_applied floor ahead of local publication.
+        let apply = cluster.follower_peer.pause_fixture_apply().await;
+        cluster.follower_shared.configure_write_deadline(500);
+        assert_eq!(
+            query(&mut stream, "INSERT INTO r6_budget VALUES (1)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+
+        // Configure D = 1200ms (S = 900ms) and zero leader-retry. Release
+        // follower apply after 500ms so catalog sync consumes ~500ms, leaving
+        // ~400ms of S and ~700ms of D. A 650ms leader delay fits a fresh 900ms
+        // S budget (pre-fix bug) but exceeds the remaining 400ms S budget.
+        cluster.follower_shared.configure_write_deadline(1200);
+        cluster.follower_shared.configure_not_leader_retry(0);
+        delay_ms.store(650, Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(apply);
+        });
+
+        let frames = roundtrip(&mut stream, vec![execute_msg("p_ins", 0)]).await;
+        assert_eq!(
+            error_code_or_empty(&frames),
+            "57P03",
+            "Extended Execute must fail with 57P03 when sync + dispatch exceeds one budget: {frames:?}"
+        );
+        let budgets = observed_budgets.lock().unwrap().clone();
+        assert_eq!(
+            budgets.len(),
+            1,
+            "expected one forwarded dispatch: {budgets:?}"
+        );
+        assert!(
+            budgets[0].0 <= Duration::from_millis(600)
+                && budgets[0].1 <= Duration::from_millis(900),
+            "forwarded budgets must reflect time spent in catalog sync, got {budgets:?}"
+        );
+
+        // Recovery: once delay is cleared, a fresh Bind+Execute succeeds.
+        delay_ms.store(0, Ordering::SeqCst);
+        cluster.follower_shared.configure_write_deadline(5_000);
+        let frames = roundtrip(
+            &mut stream,
+            vec![
+                bind_msg("p_ins2", "ins", &[1], &[some(&2_i32.to_be_bytes())], &[]),
+                execute_msg("p_ins2", 0),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "2CZ", "{frames:?}");
+
+        cluster.shutdown().await;
     }
 
     #[cfg(feature = "test-forward-auth")]

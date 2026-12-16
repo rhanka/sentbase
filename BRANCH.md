@@ -254,6 +254,6 @@ ODB-RAFT-11).
 
 - [ ] **Lot R6 — Unified catalog-refresh deadline and Extended Execute budget propagation**
   - [x] Bound the session floor wait and subsequent catalog refresh (`applied_semantic_snapshot` / Raft store mutex) under one absolute deadline returning `57P03` on expiry for Parse, Bind, Describe, and COPY (P1).
-  - [ ] Capture Extended Execute deadlines at statement receipt and propagate them through catalog synchronization and dispatch (P2-1).
+  - [x] Capture Extended Execute deadlines at statement receipt and propagate them through catalog synchronization and dispatch (P2-1).
   - [ ] Add pgwire-level regressions for Parse, Bind, Describe, and COPY on a lagging follower covering expiry (`57P03`) and recovery after catch-up, including Raft store-lock contention (P2-2).
   - [ ] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution`) and record results in `.h2a/RAFT08-R6-REPORT.md`.

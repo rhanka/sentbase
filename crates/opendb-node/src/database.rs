@@ -2691,11 +2691,6 @@ impl Session {
     /// ROLLBACK puts the session back on a WAL offset it has really replayed.
     /// No-op outside a transaction or once the view is captured. pgwire calls
     /// it at execution, including COPY, to pin the transaction view.
-    pub async fn sync_transaction_view(&mut self) -> OpenDbResult<()> {
-        let deadline = self.unit_deadlines_now().outcome;
-        self.sync_transaction_view_until(deadline).await
-    }
-
     pub(crate) async fn sync_transaction_view_until(
         &mut self,
         deadline: Instant,
@@ -2761,6 +2756,7 @@ impl Session {
     /// by the same `OPENDB_COPY_MAX_BYTES` value. An unknown table is refused
     /// with 42P01 instead of failing mid-stream, and a failed or aborted
     /// session refuses the COPY with 25P02 like any other statement.
+    #[cfg(test)]
     pub async fn begin_copy(
         &mut self,
         statement: Statement,
