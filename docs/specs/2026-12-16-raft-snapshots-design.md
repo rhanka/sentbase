@@ -405,7 +405,7 @@ The file name carries the covered log index for operator visibility only;
 Rule S-3 forbids selecting by name. Staging files always use the `.tmp`
 suffix in the same directory, so rename stays on one filesystem, matching
 `temp_state_path()` today. Directories per generation were rejected: a single
-file keeps the `SnapshotData` handle trivial (`tokio::fs::File`), keeps the
+file keeps the `SnapshotData` handle a thin file wrapper (§5.3), keeps the
 fsync checklist short, and matches the openraft guidance that the transport
 prepares a private receive target and the state machine owns durable
 publication.
@@ -549,8 +549,8 @@ switch (§9):
    (`MAX_RAFT_COMMAND_LEN`), so entry count does not bound bytes.
 2. **Application byte watchdog.** The store tracks retained-log bytes plus
    WAL suffix bytes since `L_s` (both already known to the store: the
-   persisted document size class and `applied_wal_len` minus its snapshot
-   base). Crossing a configured byte threshold calls
+   persisted document size class and `applied_wal_len - wal_unrotated`,
+   §7.1). Crossing a configured byte threshold calls
    `raft.trigger().snapshot()` — legal even under `SnapshotPolicy::Never`,
    which is why lots before 09f can exercise the whole pipeline while the
    automatic policy stays off. The watchdog runs inside `apply()` after
@@ -1619,8 +1619,13 @@ metrics) is retired: the guard needs no metrics anymore.
   see the `round6_*` / `round5_*` tests and `raft/fixtures/`) still
   migrate through R1 before any snapshot exists, so the builder only ever
   encodes current-version in-memory state. The snapshot codec never has to
-  understand legacy WAL encodings; that is a deliberate benefit of the
-  materialized design.
+  understand legacy WAL *frame* encodings; that is a deliberate benefit of
+  the materialized design. It does have to preserve legacy *key* state that
+  survives into memory: tables carrying migrated rows with pre-semantic
+  physical keys keep `legacy_json_keys` set, the format stores it, and the
+  decoder validates those keys by normalization instead of exact
+  re-encoding (§4.3, §5.2) — a snapshot of such a cluster must build,
+  transfer and restore without weakening later duplicate-PK checks.
 - A data directory copied from a standalone node: unchanged behavior —
   Raft open with non-empty WAL and no state file still fails. Snapshots do
   not become a standalone-to-Raft conversion path in this lot.
@@ -1751,6 +1756,16 @@ tested, deterministic snapshot codec that nothing calls yet in production
 paths. Each later lot flips on exactly one new behavior behind the default
 that keeps the previous lot's behavior intact.
 
+**Status at r2:** 09a is built and approved; its ODS1 v1 byte format
+(including `legacy_json_keys`, §5.2) is frozen. 09b and 09c are built on r1
+and carry review findings. Their lots below are rewritten as "as built" plus
+an explicit **Rework (r2)** list — the rework lands as fix-up commits on the
+existing lot branches (or a small `09b-fix` / `09c-fix` lot stacked
+immediately on top, owner's sequencing choice), never silently folded into
+09d. Nothing in 09d may start until the 09b/09c rework items marked
+*blocking* are green, because 09d builds purge and rotation on exactly the
+selection/startup paths they correct.
+
 ### 09a — Snapshot codec and projection iteration surface
 
 - **Change.** New `crates/opendb-consensus/src/raft/snapshot.rs` (format
@@ -1763,8 +1778,27 @@ that keeps the previous lot's behavior intact.
 - **Files.** `crates/opendb-consensus/src/raft/snapshot.rs` (new),
   `crates/opendb-consensus/src/raft.rs` (module decl only),
   `crates/opendb-storage/src/row_projection.rs`,
-  `crates/opendb-storage/src/range_catalog.rs` /
-  `archive_manifest.rs` only if a missing accessor forces it.
+  `crates/opendb-storage/src/range_catalog.rs` and
+  `crates/opendb-storage/src/archive_manifest.rs` **unconditionally** —
+  r1's "only if forced" was wrong: neither container derives serde traits
+  nor exposes its fields (§4.3), so parts accessors plus validated
+  `from_snapshot_parts` constructors are required work, and the lot declares
+  both files up front. CRC-32 is a local implementation inside the codec
+  (IEEE check vector pinned by test); no `Cargo.toml` change and no
+  scope exception is needed for it.
+- **Status at r2: built, approved, frozen.** The as-built format is the
+  contract (§5.2). One additive **09a follow-up** is required *before 09e
+  enables peer installs* (decoder hardening for untrusted input; local
+  build/startup paths do not wait for it): replay the manifest cross-pointer
+  checks (`apply_inner` duplicate/conflicting object locations, overlapping
+  recovery-artifact `tx_id` coverage) inside
+  `ArchiveManifest::from_snapshot_parts`; re-verify `UNIQUE` constraints,
+  non-PK `NOT NULL`, and `FOREIGN KEY` parent existence (once all tables are
+  loaded) for decoded rows; reject a redundant trailing empty
+  `table_rows` section for a table that already had one. Each check gets a
+  crafted-snapshot rejection test. This follow-up changes no bytes an
+  encoder can produce, so the golden fixture must stay identical — that is
+  its regression guard.
 - **Acceptance (unit).** Golden-file test: fixed small state encodes to
   pinned bytes (guards format drift). Property round-trip: random
   record streams -> `rebuild` -> encode -> decode -> encode again; byte
@@ -1779,91 +1813,239 @@ that keeps the previous lot's behavior intact.
 
 ### 09b — Local snapshot building and `get_current_snapshot` (no purge, no transfer)
 
-- **Change.** `SnapshotData = tokio::fs::File` on state machine + builder;
-  `RootRangeRaftSnapshotBuilder` really encodes the pinned view (B1-B4);
-  store gains generation bookkeeping in memory only (`current_snapshot`
-  still persisted as `null`, purge still refused) plus
-  `get_current_snapshot()` returning the in-process generation.
-  `SnapshotPolicy` stays `Never`; builds happen only via
-  `raft.trigger().snapshot()` from tests. Staging cleanup on open for
-  `.odsn.tmp` orphans. Handle tracking per §5.3.
+- **Change (as designed in r2).** `SnapshotData = SnapshotFile` (§5.3
+  wrapper) on **all three** sites — state machine, builder and
+  `TcpRaftNetwork` (r1 named two; 0.10 requires the network type to match,
+  and the `full_snapshot_returns_unreachable_not_storage_error` fixture must
+  build its dummy snapshot over the new type while `full_snapshot` still
+  returns `StreamingError::Unreachable` in this lot). Builds run as §6.3's
+  background task with prebuilt handoff: `try_create_snapshot_builder(false)`
+  implements completed-slot / running / idle-spawn; `force = true` implements
+  §6.4. Store gains generation bookkeeping in memory only
+  (`current_snapshot` still persisted as `null`, purge still refused) plus
+  `get_current_snapshot()` returning the in-process generation, opened under
+  the lock with its loan held. `SnapshotPolicy` stays `Never`; builds happen
+  only via `raft.trigger().snapshot()` from tests (plus the completion
+  forwarder, §6.3 B6). Staging cleanup on open for `.odsn.tmp` orphans.
 - **Files.** `raft.rs`, `raft/snapshot.rs`, `root_range.rs` (test helper to
   trigger a snapshot, mirroring `elect_fixture` gating style).
+- **As built on r1** (for the rework diff): synchronous B1-B6 inside
+  `build_snapshot()` over a bare `tokio::fs::File`, a `loans` counter that is
+  only ever incremented, opens performed after dropping the store mutex,
+  superseded generations unlinked without consulting loans, and a
+  `probe_snapshot_staging_writable` deferral that treats `AlreadyExists` as
+  writable and runs synchronously on the async worker. Mid-encode disk-full
+  therefore still stops `RaftCore` (F-1 violated), and the one failure test
+  covers only an unwritable directory caught by the probe.
+- **Rework (r2) — all blocking for 09d:**
+  1. Replace the synchronous builder with §6.3 wholesale: build slot,
+     background B2-B5 task, completed slot, `PrebuiltBuilder` whose
+     `build_snapshot()` does no I/O, completion `Notify` + harness
+     forwarder, §6.4 `force` path. Delete
+     `probe_snapshot_staging_writable` (preflight is §6.3 case 3; nothing
+     probes by creating files on the worker thread).
+  2. `SnapshotData` becomes the §5.3 `SnapshotFile` wrapper with RAII
+     `SnapshotLoan` (atomic counter, decrement on drop, unlink only under
+     the mutex once retired and drained). Every lend path opens the file
+     *before* dropping the mutex; open failure rolls the loan back. No path
+     unlinks a generation with `loans > 0`.
+  3. Hygiene from the same root cause: gate the test-only
+     `snapshot_build_parked` field and its stores behind
+     `#[cfg(any(test, feature = "test-forward-auth"))]` like `apply_gate`;
+     route every build-path error through the failure counter (`fail()`),
+     including the final lend — in the new design that lend cannot fail,
+     and a test asserts it.
 - **Acceptance (unit + in-process cluster).** Single-node harness
   (`new_single_node`): write records, trigger snapshot, assert generation
   file decodes to the applied state, apply continues during build
   (concurrent submit while a large encode is parked on a test gate) and
   the snapshot still describes the pinned prefix. Restart ignored on
   purpose: generation file present but unselected must not affect R1-R3
-  (documents 09b's deliberate non-behavior). Build failure injection
-  (unwritable directory) leaves apply green (F-1).
+  (documents 09b's deliberate non-behavior). **Failure tests (rework):**
+  (a) mid-encode failure injection (a writer/size cap that fires *after*
+  staging creation — e.g. `MAX_BYTES` below the encoded size, or a failing
+  writer in the encode seam) leaves apply green, increments
+  `snapshot_build_failures`, and the next trigger succeeds; (b) loan test:
+  hold a `get_current_snapshot()` handle, build a newer snapshot, assert
+  the old `.odsn` still exists, drop the handle, assert it is unlinked at
+  the next selection sweep; (c) a build racing `get_current_snapshot()` in
+  a loop never yields `ENOENT`; (d) double trigger while building returns
+  deferral, and completion still reaches openraft via the forwarder
+  (assert `RaftMetrics::snapshot` advances without a second manual trigger).
 - **Gates.** `make lint`, `make test`, `make scope-check`.
 
 ### 09c — Durable selection and snapshot-aware startup (still no purge)
 
-- **Change.** Store format v3 (§7.1) with **lazy** v3 writing: documents
-  stay v2 until the first snapshot selection, preserving binary rollback
-  (§9.2 hard requirement). B5 selection persist; `load`/`from_persisted`
-  learn R1'(a) snapshot decode and the R2' transitional cross-check
-  (snapshot `(A, tail)` vs full-WAL rebuild prefix); `validate_persisted_
-  state_matches_wal` accepts a selected snapshot instead of rejecting it,
-  still rejects purge markers. `install_recovered_projection` path reuses
-  snapshot+suffix replay. Orphan reclamation after validation (R3').
+- **Change (as designed in r2).** Store format v3 (§7.1) with **lazy** v3
+  writing: documents stay v2 until the first snapshot selection, preserving
+  binary rollback (§9.2 hard requirement). B5 selection with candidate-first
+  persist and the supersede check (§6.3), inside the 09b background build;
+  `load`/`from_persisted` learn R1'(a) snapshot decode (header vs selection
+  *and* vs configured bootstrap set), segment (b) validation of the still-
+  full WAL up to the snapshot boundary (in 09c `wal_base` is genesis, so
+  (b) is the transitional `(A, tail)` rebuild cross-check plus the
+  verifier-offset equality at `L_s`), and segment (c) suffix threading with
+  mandatory disposition agreement; `validate_persisted_state_matches_wal`
+  accepts a selected snapshot instead of rejecting it, still rejects purge
+  markers and non-null intents. `install_recovered_projection` path reuses
+  snapshot+suffix replay. Orphan reclamation after validation (R3'), with
+  exact 20-digit generation filename parsing. B5 prunes rejections to
+  `> L_s.index` (exact `log_id_key` removal, §7.2) in the same persist, and
+  R1'(c) counts only that suffix key set.
 - **Files.** `raft.rs`, `raft/retained_log.rs` (document version handling),
   `raft/snapshot.rs`, fixtures under `raft/fixtures/` (new golden v3
-  document).
+  document), and — one accessor, declare a `BRxx-EXn` exception in the lot's
+  `BRANCH.md` — `crates/opendb-storage/src/wal.rs` for
+  `RetainedWalVerifier::offset()`.
+- **As built on r1** (for the rework diff): B5 mutates the in-memory
+  selection before `persist()` with no rollback and no `apply_failed` on
+  failure; R1'(b) swallows suffix `group_disposition` errors
+  (`Err(_) => {}`); `decode_selected_snapshot` never checks the header
+  bootstrap set against local config and never cross-checks the persisted
+  snapshot WAL length against the WAL; `SnapshotBase`/`PendingWalRotation`
+  lack `deny_unknown_fields`; orphan reclamation accepts any
+  `u64`-parseable infix; every restart test snapshots at the final entry,
+  so suffix threading after `L_s` has never run in a test. It also persists
+  r1's file-relative `snapshot_wal_len` where r2 needs the absolute
+  `wal_abs_offset` (§7.1).
+- **Rework (r2) — all blocking for 09d:**
+  1. *Suffix agreement (P0 in code review).* Propagate every suffix
+     disposition disagreement as a startup error before mutation (§8.6
+     R1'(c)): applied-vs-rejected flips and differing rejection reasons
+     both fail, with the index in the message. No swallowed arm anywhere in
+     the threading loop.
+  2. *Persist before publishing.* Restructure B5 onto the §6.3 background
+     build (09b rework item 1 lands first): build the candidate persisted
+     document, write it via `write_state_file_atomic` extended to report
+     whether the rename already committed, swap into memory only on `Ok`,
+     set `apply_failed = true` on an ambiguous post-rename failure, discard
+     cleanly (memory untouched, build counted as failed) on a provably
+     pre-rename one. Add the §6.3 supersede check
+     (`current_snapshot.last_log_id < L_s`, `last_purged_log_id < L_s`)
+     now, even though install lands in 09e — 09d tests will exercise it via
+     hand-built states.
+  3. *Missing startup checks.* `decode_selected_snapshot` (or its caller)
+     compares `header.bootstrap_replica_node_ids` against
+     `root_range.bootstrap_replica_node_ids`; R1'(b) asserts the verifier
+     `offset()` at `L_s` equals the derived boundary (§8.6). Thread the
+     expected bootstrap set through the load path explicitly.
+  4. *Format hygiene inside unshipped v3.* Rename
+     `snapshot_base.snapshot_wal_len` to the absolute `wal_abs_offset`
+     (§7.1) — in 09c, with no rotation yet, the values coincide, so the
+     golden v3 fixture changes field name only; add `wal_base` (always
+     `null` in 09c output, rejected non-null) and `wal_generation`
+     (persisted, constant `1` until 09d) so 09d does not change the document
+     shape again. Add `#[serde(deny_unknown_fields)]` to `SnapshotBase`,
+     `PendingWalRotation`, `WalBase` and `PendingSnapshotInstall` (define
+     the last two types now, refuse non-null values until their lots).
+     Strict 20-digit orphan filename parsing. B5 rejection pruning +
+     suffix-only counting as above.
 - **Acceptance (unit + crash/restart).** Restart matrix: snapshot selected,
   WAL still full -> recovers, state equals pre-restart; crash between B4/B5
   (unselected generation) -> old state; v3-with-missing-`snapshot_base`
   and header/selection mismatch -> fail before mutation (assert files
   byte-identical afterwards, the `round7_*` test style). Lazy-v3 proof:
   open a v2 store with snapshots never triggered, assert the file on disk
-  is still v2 after normal persists. Existing R1-R3 and `round5/6/10`
-  migration tests stay green unchanged.
+  is still v2 after normal persists. **New (rework):** snapshot at `L_s`
+  followed by applied *and* rejected suffix entries before restart,
+  asserting `applied_semantic_snapshot()` (not a WAL replay) equals
+  pre-restart state; snapshot `(A, tail)` or boundary-offset mismatch vs
+  the WAL at `L_s` fails before mutation; a snapshot whose suffix
+  disposition diverges (crafted missing-table case) fails startup instead
+  of passing; wrong-cluster header (bootstrap set differs from config)
+  fails; v2-with-selection, `(None, Some(base))`, `pending_wal_rotation:
+  Some`, `pending_snapshot_install: Some` and `last_purged_log_id: Some`
+  documents all fail before mutating WAL/state/generations; pre-rename
+  persist failure (injected) leaves memory and disk on the old selection
+  and apply green, post-rename directory-sync failure (injected) sets
+  `apply_failed`. Existing R1-R3 and `round5/6/10` migration tests stay
+  green unchanged.
 - **Gates.** `make lint`, `make test`, `make scope-check`.
 
 ### 09d — Purge, WAL rotation, floor semantics (single-node completeness)
 
-- **Change.** `RaftLogStorage::purge` for real (P1-P3) with `RetainedLog`
-  prefix-drop; WAL rotation W1-W4 with the intent record; `PublishedPrefix`
-  base fields; base-aware consumers listed in §7.3 (including the
-  `replay()` caller audit, UNVERIFIED-3); `wait_for_applied` floor
-  semantics (§8.5); S1 redelivery behavior across the purge point;
+- **Change.** `RaftLogStorage::purge` for real (P1-P3 as rewritten in
+  §7.2: candidate-first persist, exact-key rejection pruning, rotation
+  attempted *after* P2 and never returned from `purge`) with `RetainedLog`
+  prefix-drop; WAL rotation W1-W4 decoupled from the purge argument and due
+  on `wal_unrotated > 0` (§7.3), with `wal_base` adoption and
+  `wal_generation` increments; R0' resolution of `pending_wal_rotation`
+  (`pending_snapshot_install` still refused — install is 09e);
+  `PublishedPrefix` watermark/base fields and `SemanticAppendSnapshot`
+  watermark; every base/watermark consumer listed in §7.3 and §8.5
+  including `database.rs` session watermarks, `begin_proposal_until`
+  looping, `cached_applied_projection` rekeying, start-at-offset
+  `RetainedWalVerifier`, the `replay()`/`wal_byte_len()` caller audit
+  (UNVERIFIED-3, retired by doing it, `pgwire.rs` test helpers included)
+  and the `append_guarded_sequenced` guard reorder; `wait_for_applied`
+  four-branch floor semantics (§8.5); S1 redelivery behavior across the
+  purge point (prove B5/P2 rejection pruning cannot lose a needed reason:
+  redelivery only ever concerns entries above `last_applied`);
   `try_get_log_entries` boundary behavior. Policy still `Never`; tests
-  drive `trigger().snapshot()` + `trigger().purge_log()`.
+  drive `trigger().snapshot()` + `trigger().purge_log()` and the background
+  completion forwarder.
 - **Files.** `raft.rs`, `raft/retained_log.rs`, `raft/snapshot.rs`,
   `root_range.rs`, `crates/opendb-storage/src/wal.rs` (suffix copy/verify
-  helpers only), plus any `replay()` caller fix the audit finds
-  (declare paths in the lot's `BRANCH.md` before touching them).
+  helpers, start-at-offset verifier), `crates/opendb-node/src/database.rs`
+  (watermark pair + `append_guarded_sequenced` reorder only), plus any
+  `replay()` caller fix the audit finds (declare paths in the lot's
+  `BRANCH.md` before touching them).
 - **Acceptance (unit + crash/restart injection).** Power-loss fault at
   every P/W step using the existing WAL fault hooks (`fail_sync_on`,
   `fail_next_tail_truncation`, `fail_next_recovery_fence` patterns) plus
   process-restart tests at each persisted intermediate: after P2, after
   W3 intent with old WAL, after W4 rename without final persist, double
-  crash during recovery. Floor tests: inside prefix, at boundary (match
-  and divergent full ID), in suffix. Fence tests from forwarding §4
-  re-run with purge+rotation injected between prepare and enqueue.
-  Repeated snapshot/purge/rotate cycles (10x) end with identical SQL
-  state and bounded file sizes — the lot's headline proof.
+  crash during recovery, **and the successive-snapshot cell**: rotate at
+  `L_1`, select `L_2`, unlink `L_1`'s file, crash before `L_2`'s rotation
+  (recovers via segment (b) count+tail), then rotate to `L_2`. Rotation
+  must demonstrably happen with `KEEP_LOGS = 1000` while the purge point
+  stays at `L_s - 1000` (regression test for r1's `log_id == L_s` bug), and
+  a forced rotation failure (W2 mismatch, fenced WAL) leaves `purge`
+  returning `Ok`, apply green, alarm set (F-9). Floor tests: all four §8.5
+  branches. Watermark tests: rotate, regrow the WAL through a live
+  session's pre-rotation length and prove `refresh_engine_from_wal` still
+  rebuilds; `begin_proposal_until` across an injected rotation loops
+  instead of erroring. Fence tests from forwarding §4 re-run with
+  purge+rotation injected between prepare and enqueue. Repeated
+  snapshot/purge/rotate cycles (10x) end with identical SQL state and
+  bounded file sizes — the lot's headline proof.
 - **Gates.** `make lint`, `make test`, `make check-no-python`,
   `make scope-check`.
 
 ### 09e — Transfer and install (multi-node)
 
-- **Change.** `full_snapshot` sender + binary snapshot framing (or the
-  D-2 fallback), receiver state machine in `handle_peer_rpc`,
-  `install_snapshot` I1-I5, vote pre-checks, `SnapshotData = File` on the
-  network. Old refusal tests updated: unknown/stale snapshots still back
-  off (`install_snapshot_surfaces_vote_and_backs_off` adapted, not deleted).
-  UNVERIFIED-4 pinned against the real core.
+- **Prerequisite.** The 09a follow-up decoder hardening (cross-pointer,
+  UNIQUE/FK/NOT NULL, empty-trailing-section checks) lands first or in this
+  lot, because the receiver is the first caller that decodes untrusted bytes.
+- **Change.** `full_snapshot` sender + binary snapshot framing with
+  `first_byte == b'S'` dispatch (or the D-2 fallback), receiver state
+  machine in `handle_peer_rpc` with **full pre-validation before
+  `install_full_snapshot`** (§8.2: strict decode, bootstrap/meta agreement,
+  both panic preconditions via `with_raft_state`), `install_snapshot`
+  I1-I5 with the dedicated `pending_snapshot_install` intent (§8.3) and R0'
+  resolution of it, `SnapshotData = SnapshotFile` on the network (wrapper
+  lands with the 09b rework; this lot wires its `loan: None` receiver form).
+  Old refusal tests updated: unknown/stale snapshots still back off
+  (`install_snapshot_surfaces_vote_and_backs_off` adapted, not deleted), and
+  gated-off builds keep the exact pre-lot JSON refusal (§9.2). UNVERIFIED-4
+  pinned against the real core. A background build racing an install must
+  lose at B5's supersede check, never regress the selection (§6.3).
 - **Files.** `raft.rs` (network + handler + state machine),
   `raft/snapshot.rs`, `root_range.rs` (harness accessors for tests).
 - **Acceptance (multi-node in-process).** 3-node cluster on real peer
   listeners (existing harness pattern): partition a follower past the
   purge point, heal, assert it catches up by snapshot (transfer bytes
   observed, final SQL state equal, suffix replication resumes). Kill the
-  receiver mid-transfer and mid-install (crash points I2/I4), restart,
-  assert old-or-new state and eventual catch-up. Cancel a transfer
+  receiver mid-transfer and mid-install (crash points I2, I4 steps 1 and 2
+  separately — intent persisted with old WAL intact, and rename committed
+  without final persist), restart, assert old-or-new state and eventual
+  catch-up. Hostile-input suite against the receiver: wrong-cluster header,
+  header/meta disagreement, each `install_full_snapshot` panic precondition
+  crafted, corrupt section passing outer CRC framing but failing decode —
+  all refused with the node alive, apply green, and `RaftCore` never
+  stopped (the Rule S-8 proof for the peer path). A build parked before B5
+  while an install at a higher `L_s` completes must abort at the supersede
+  check. Cancel a transfer
   (leadership change mid-send) and assert no stale ack is taken as proof
   for the next snapshot. Follower-forwarding scenario 8.5(a) with the
   `test-forward-auth` fixture build: `make test-test-forward` plus
@@ -1874,34 +2056,55 @@ that keeps the previous lot's behavior intact.
 
 ### 09f — Enablement: policy, watchdog, config, observability
 
-- **Change.** `SnapshotConfig` + `NodeConfig` env knobs (§10.1),
+- **Change.** `SnapshotConfig` + `NodeConfig` env knobs (§10.1, including
+  the chunk-size startup bound), the D-6 gate (`validate_snapshot_gates()` +
+  `OPENDB_TEST_RAFT_SNAPSHOTS` + `/status` `snapshot_test_mode`, §10.1 —
+  nothing snapshot-related reaches a shipping binary before this lands),
   `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog with manual
-  trigger, incapable-peer purge guard (§9.2, UNVERIFIED-5 resolved here),
-  `/status` snapshot block + perf counters + tracing events (§10.3),
-  upgrade runbook section in this spec's companion note or
+  trigger, D-3 incapable-peer **build suppression** (§9.2: flag only on the
+  explicit JSON refusal; `try_create_snapshot_builder` deferral + watchdog
+  pause; UNVERIFIED-5 retired, no metrics plumbing), background-build
+  observability (`snapshot_build_failures`, `lastError`, build/rotation
+  state), `/status` snapshot block + perf counters + tracing events
+  (§10.3), upgrade runbook section in this spec's companion note or
   `docs/roadmap/` (declare the path in the lot scope).
 - **Files.** `crates/opendb-node/src/config.rs`,
   `crates/opendb-node/src/main.rs` / `database.rs` (threading only),
   `crates/opendb-node/src/health.rs`, `raft.rs`, `root_range.rs`.
 - **Acceptance (unit + behavior).** Config parse/validation table tests
-  (existing style in `config.rs`); with `off`, byte-for-byte pre-lot
-  behavior across the 09b-09e suites; with `on` and threshold 10, a
-  single-node run produces periodic snapshots and bounded files without
-  manual triggers; watchdog fires on one 15 MiB entry when the byte
-  threshold is below it (proves count-only policy was insufficient);
-  `/status` golden JSON includes the snapshot block; startup refusal on
-  invalid knob values happens before any bind.
+  (existing style in `config.rs`); **gate matrix**: shipping build refuses
+  `OPENDB_RAFT_SNAPSHOTS=on` and `OPENDB_TEST_RAFT_SNAPSHOTS=on` before
+  binding, fixture build accepts the test switch and reports
+  `snapshot_test_mode: true`, gated receiver keeps the byte-identical
+  pre-lot JSON refusal and serves no binary dispatch; with `off`,
+  byte-for-byte pre-lot behavior across the 09b-09e suites; with `on` and
+  threshold 10, a single-node run produces periodic snapshots and bounded
+  files without manual triggers; watchdog fires on one 15 MiB entry when
+  the byte threshold is below it (proves count-only policy was
+  insufficient); an incapable-flagged voter (explicit refusal injected)
+  stops new snapshot selections and purge progress *without* any purge
+  error and with the leader alive, while an EOF-flapping peer never sets
+  the flag; `/status` golden JSON includes the snapshot block; startup
+  refusal on invalid knob values (including out-of-bound chunk sizes)
+  happens before any bind.
 - **Gates.** `make lint`, `make test`, `make test-node`,
   `make check-no-python`, `make scope-check`.
 
 ### 09g — Learner join and cluster validation (k3s lab)
 
 - **Change.** `add_learner` / `change_membership` harness wrappers (§8.4),
-  empty-node join by snapshot, wrong-cluster refusal. No operator change;
-  the k3s manifests stay as-is unless a verification-only assertion needs
-  a knob (declare any `deploy/**` path explicitly — default scope for
-  this lot excludes manifests).
+  **join mode** separating cluster discovery/bootstrap peers from genesis
+  `initial_peers` (self not required in the set;
+  `bootstrap_replica_node_ids` = the existing cluster's set;
+  `initialize_cluster()` skipped in join mode), empty-node join by
+  snapshot, wrong-cluster refusal. No operator change; the k3s manifests
+  stay as-is unless a verification-only assertion needs a knob (declare
+  any `deploy/**` path explicitly — default scope for this lot excludes
+  manifests).
 - **Files.** `raft.rs`, `root_range.rs`,
+  `crates/opendb-node/src/config.rs` and `crates/opendb-node/src/main.rs`
+  (join-mode validation and startup only — declare both in the lot's
+  `BRANCH.md`),
   `tests/cluster/restart-recovery.test.ts` or a new
   `tests/cluster/snapshot-join.test.ts` (TypeScript, existing harness),
   recovery drill additions in `tests/recovery-lab/` if the drill shape
@@ -1921,12 +2124,29 @@ that keeps the previous lot's behavior intact.
 - **Gates.** `make lint`, `make test`, `make check` (full pipeline for the
   closing lot), k3s smoke under the fleet lock.
 
-Dependency order is strict: 09a -> 09b -> 09c -> 09d -> 09e -> 09f -> 09g.
-09d is the riskiest lot (base-aware `W`, floors); if it outgrows 400 lines
-it splits into 09d1 (purge + floors, rotation off) and 09d2 (rotation),
-keeping purge-only as a mergeable intermediate — the Raft log is bounded
-after 09d1, the WAL after 09d2. The owner sees that split request as a
-`BRANCH.md` feedback-loop entry, not a silent scope change.
+Dependency order is strict: 09a -> 09b -> 09c -> 09d -> 09e -> 09f -> 09g,
+with the 09a follow-up due before 09e and the 09b/09c rework items due
+before 09d. 09d is the riskiest lot (watermark-aware `W`, floors); if it
+outgrows 400 lines it splits into 09d1 (purge + floors + watermark,
+rotation off) and 09d2 (rotation), keeping purge-only as a mergeable
+intermediate — the Raft log is bounded after 09d1, the WAL after 09d2. The
+owner sees that split request as a `BRANCH.md` feedback-loop entry, not a
+silent scope change.
+
+Explicitly deferred (resolved by deferral, with the reason on record):
+
+- **Multi-section continuations** for catalog/manifest/schema payloads and
+  splitting a single oversized row entry: deferred to ODS format v2 (§5.2).
+  v1 fails the *build* cleanly and non-fatally (Rule S-8); state keeps
+  growing logs until then only in the pathological >16 MiB single-payload
+  case, which `/status` alarming must surface.
+- **Receiver-to-install decode sharing** (avoiding §8.2/I1 double decode):
+  deferred until field data shows install CPU matters; correctness first.
+- **Per-peer match-index-aware purge** (former UNVERIFIED-5): not deferred
+  but *dropped* — D-3 no longer needs it (§9.2).
+- **Load-shedding tuning** of background builds beyond the single build
+  slot (former R-8 future knob): deferred; v1 always completes a started
+  build, coalesces triggers (§6.1), and relies on thresholds.
 
 ## 13. Risks
 
@@ -1936,11 +2156,15 @@ after 09d1, the WAL after 09d2. The owner sees that split request as a
   encode-twice byte equality + rebuild-oracle property tests; a snapshot
   is never the only copy until 09d, by which point the codec has two lots
   of test history.
-- **R-2 (base-aware `W` fallout).** `wal_len` equality keys the applied
-  cache and several readers; a missed consumer serves stale or wrong
-  state after rotation. Mitigation: §7.3 names the audit as lot work with
-  grep targets, plus `PublishedPrefix` carries explicit base fields so
-  misuse is visible in review; recovery-lab drill as external check.
+- **R-2 (watermark-aware `W` fallout).** `wal_len` equality keys the applied
+  cache and several readers, including the SQL layer's per-session replay
+  watermark, which lives *outside* the Raft store (§8.5): a missed consumer serves stale or
+  wrong state after rotation regrows the WAL through an old length.
+  Mitigation: the `(wal_generation, wal_len)` watermark is the single key
+  everywhere, §7.3/§8.5 name the audit as lot work with grep targets and a
+  rotate-and-regrow acceptance test, plus `PublishedPrefix` carries
+  explicit base fields so misuse is visible in review; recovery-lab drill
+  as external check.
 - **R-3 (undetectable snapshot corruption).** After purge, startup can
   verify snapshot integrity (CRCs, strict decode, internal consistency)
   but not fidelity to the log, because the log is gone. CRC-32 detects
@@ -1978,10 +2202,131 @@ after 09d1, the WAL after 09d2. The owner sees that split request as a
 - **R-8 (transfer storms).** Aggressive thresholds on a write-heavy
   cluster could rebuild/resend snapshots continuously, crowding
   replication bandwidth. Mitigations: one build at a time, trigger
-  coalescing (§6.1), `KEEP_LOGS` so ordinary lag uses logs, and
-  `try_create_snapshot_builder(force = false)` may defer under load
-  (future tuning knob; v1 always builds when asked, to keep behavior
-  predictable).
+  coalescing (§6.1), `KEEP_LOGS` so ordinary lag uses logs, and the
+  background build's deferral path (§6.3) absorbs redundant triggers
+  without queueing encodes; further load-shedding tuning is deferred (§12)
+  to keep v1 behavior predictable.
+- **R-9 (openraft error surface as a standing hazard).** The 0.10.2
+  contract turns *any* new `Err` on the snapshot storage paths into a node
+  stop (§2.5), so every future change to build/install/purge code must be
+  reviewed against Rule S-8, not just its happy path. Mitigation: the
+  §6.3/§8.2 shapes leave no fallible call on those paths to add an error to
+  by accident (prebuilt handles, receiver pre-validation, purge that only
+  persists), and lots carry fault-injection acceptance tests proving apply
+  stays green. A future openraft upgrade that changes this contract must
+  re-verify §2.5 before any of it is relaxed.
+
+## Revision r2 — review disposition
+
+r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
+5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
+09c (CHANGES), and the conductor's F-1 note. Every finding was re-verified
+against `openraft 0.10.2` sources and this repo before it changed the text.
+"Accepted" means the finding is correct and r2 adopts its fix (with the
+noted modifications where r2's mechanism differs); nothing was accepted on
+the review's word alone, and two conductor alternatives are rejected below
+with reasons.
+
+### Design review (r1 spec)
+
+| ID | Verdict | Where r2 addresses it |
+|---|---|---|
+| P0-1 build `Err` is `Fatal` | Accepted, fix strengthened | §2.5, Rule S-8, §6.3 (background build; `PrebuiltBuilder` carries a handle opened under the lock, so `build_snapshot()` does no I/O at all — stronger than opening inside it), §6.4, F-1. The review's `raft.trigger()` nudge is implemented as a store `Notify` + harness forwarder (the store cannot hold the `Raft` handle) |
+| P0-2 rotation never fires with `KEEP_LOGS > 0` | Accepted | §2.5 (`calc_purge_upto`), §7.2 P3, §7.3 (due on `wal_unrotated > 0`), 09d regression test |
+| P0-3 multi-snapshot crash + B5 races | Accepted, one modification | §7.1 (`wal_base` vs `snapshot_base`, absolute offsets), §6.2 (`wal_abs_s` at B1), §6.3 B5 supersede check, §8.6 R1'(b). Modification: `wal_unrotated` is *derived* from the two absolute offsets, not stored separately — one source of truth, same information |
+| P0-4 install reusing rotation intent is unsafe | Accepted | §7.1 (`pending_snapshot_install`), §8.3 I4, §8.6 R0'(a) |
+| P0-5 `wal_len` watermark aliasing | Accepted | §7.1 (`wal_generation`), §7.3 consumers, §8.5 watermark contract (database sessions, `OpenerSnapshot`, `cached_applied_projection`, `begin_proposal_until` looping) |
+| P0-6 `legacy_json_keys` omitted | Accepted against r1 text; **no code/format change** | §4.1, §4.3 (two-branch decode rule), §5.2, §9.3. Verified the built, frozen 09a already stores the flag as a required field and implements the normalization rule; r2 documents the as-built format instead of requesting an additive format change |
+| P0-7 install/purge errors are `Fatal`; D-3 via purge impossible | Accepted | §2.5, Rule S-8, §8.2 (full receiver pre-validation incl. `with_raft_state`), §7.2 (purge has no policy refusal), §9.2 (D-3 by build suppression; detection-is-late stated), F-7/F-8 |
+| P1-1 rejections vs `L_s`; `log_id_key` unprunable | Accepted, mechanism tightened | §6.3 B5 pruning, §7.2 P2 exact-key removal via retained IDs (never string parsing/ranges), §8.6 R1'(c) suffix-only counting + contiguity from `last_purged.next_index()` |
+| P1-2 learner join conflicts | Accepted | §8.4 join mode; 09g declares `config.rs`/`main.rs` |
+| P1-3 network `SnapshotData` in 09b | Accepted as spec-text fix only | §5.3, §12 09b (all three sites + test fixture). Verified the built code already changed all three sites; the r2 change there is the wrapper type, tracked as 09b rework |
+| P1-4 no serde derives; `crc32fast` not a consensus dep | Accepted against r1 text; resolved as built | §4.1/§4.3 corrections, §5.2 (local CRC-32, no new dep, no exception needed), §12 09a (both storage files unconditional) |
+| P1-5 D-6 vs enabled-by-default receiver | Accepted | §9.2, §10.1 `validate_snapshot_gates()` + `OPENDB_TEST_RAFT_SNAPSHOTS` + `snapshot_test_mode`; 09e gated refusal, 09f gate matrix. Chosen sub-option is D-6's first (refused in shipping builds, forwarding-style); see OQ-2 |
+| P2-1 floor validation across `KEEP_LOGS` | Accepted | §8.5 four-branch floor algorithm (exact ID in KEEP window, full ID at boundary, leader-order inside prefix, hole fails) |
+| P2-2 prologue byte `0x01`; EOF ambiguity | Accepted | §8.1 (`first_byte == b'S'`), §9.2 (incapable flag only on explicit JSON refusal) |
+| P2-3 chunk bound; 16 MiB single-section cases | Accepted; multi-section explicitly deferred | §10.1 startup bound, §5.2 clean-failure statement, §12 deferred list |
+| P2-4 `append_guarded_sequenced` order; §7.1 contradiction; WAL fence | Accepted (drive-by scoped to 09d audit, not a standalone fix) | §7.3 audit item, §7.1 (non-null *iff*), §7.3 W1 + §8.3 I3 fence checks |
+
+### Code review (built lots)
+
+| ID | Verdict | Where r2 addresses it |
+|---|---|---|
+| 09a P2: cross-item manifest + UNIQUE/FK/NOT NULL checks skipped | Accepted as pre-09e follow-up | §4.3, §12 09a follow-up (golden bytes must not change), 09e prerequisite |
+| 09a P2: redundant trailing empty `table_rows` accepted | Accepted | Same follow-up (reject empty section after the first) |
+| 09b P1: dead `loans`, unlock-before-open `ENOENT` race | Accepted | §5.3 wrapper + open-under-lock + RAII loan (atomic counter; unlink under mutex only — `Drop` never unlinks or awaits), §12 09b rework item 2 + loan/race tests |
+| 09b P1: mid-encode failures still `Fatal`; probe unsound | Accepted (= design P0-1 in code form) | §6.3, §12 09b rework item 1 (delete probe), mid-encode fault-injection acceptance |
+| 09b P2: unconditional `snapshot_build_parked`; loan leaks on error paths | Accepted | §12 09b rework item 3 |
+| 09c P0: R1'(b) swallows suffix disposition errors | Accepted | §8.6 R1'(c) mandatory agreement incl. identical rejection reasons (disposition `Err` means *rejected*, so agreement is checked, not just propagation), §12 09c rework item 1 + suffix/divergence tests |
+| 09c P1: B5 mutates memory before persist | Accepted | §6.3 B5 persist-before-publishing + rename-side reporting + `apply_failed` on ambiguity, §12 09c rework item 2 + injected-failure tests |
+| 09c P1: no cluster/`W_s` checks; no suffix startup tests | Accepted | §8.6 R1'(a)/(b) (bootstrap vs config; verifier `offset()` equality), §12 09c rework items 3-4 + named test list |
+| 09c P2: missing `deny_unknown_fields`; loose orphan filename parse | Accepted | §7.1, §8.6 R3' (exactly 20 ASCII digits), §12 09c rework item 4 |
+| Conductor (a): free-space precheck sized to the snapshot | Rejected as the safety mechanism; kept as preflight | §6.3: an estimate cannot close the race with concurrent WAL/metadata growth, and any residual mid-build `ENOSPC` would still be `Fatal`; preflight only avoids obviously doomed builds |
+| Conductor (b): on build failure, return the current selected generation | Rejected | §6.3: no previous generation may exist (first snapshot); it reports success for a build that did not happen, hiding F-1 from metrics and purge scheduling; on the startup `force` path it could return a snapshot that does not cover purged logs. Background build + `None` deferral gives honest retry semantics instead |
+
+## Open questions for the owner (r2)
+
+D-1..D-8 (§14) stand as decided. Two r2 mechanisms implement a decided
+intent differently from the text the owner approved, because the approved
+mechanism proved unimplementable or incomplete on openraft 0.10.2. The spec
+above already proceeds with the recommended option in each case (lots before
+09f do not depend on the answers); these questions ask the owner to confirm
+or override before 09f/09e bake them in.
+
+- **OQ-1 (D-3 mechanism) — build suppression leaves a first-purge window.**
+  Decided intent: "block all purge while an incapable voter exists."
+  openraft 0.10.2 makes that literal reading unimplementable: failing
+  `purge()` stops the leader, and acking without purging desyncs the
+  engine (§2.5). r2 therefore blocks purge *progress* by suppressing
+  snapshot builds once a peer is flagged (§9.2). Consequence the owner
+  should accept explicitly: detection happens on the first snapshot *send*,
+  which is itself caused by a purge that already deleted logs that peer
+  needs — so one purge can escape before suppression engages, and that peer
+  stalls (no data loss) until upgraded. Options:
+  1. **Accept suppression + phase discipline (r2, recommended).** The
+     rolling-upgrade rule (flip `SNAPSHOTS=on` only after every voter runs
+     the new binary) is the real guard; suppression is the damage limiter.
+  2. **Additionally require an operator-set "all voters current" switch**
+     before the first build after upgrade. Closes the window by assertion
+     rather than detection; adds a runbook step every upgrade must perform
+     correctly.
+  3. **Revisit D-3's alternative** (purge only to the minimum incapable
+     match index). Still unimplementable as a purge-time guard for the same
+     `Fatal` reason; it would have to become a *build-target* cap (never
+     select a snapshot past the slowest voter), which couples snapshot
+     progress to the slowest peer permanently, not just during upgrades.
+  How the references handle the analogous gap: etcd avoids it by version
+  negotiation — members advertise capabilities and a leader will not compact
+  past what an old member can consume because snapshot *sending* to such a
+  member is how it catches up (snapshots are always receivable there);
+  CockroachDB gates new replica behaviors behind cluster-version settings
+  that only advance once every node reports the new binary (closest to
+  option 2); TiKV relies on rolling-upgrade ordering plus its ability to
+  always receive region snapshots (closest to option 1); PostgreSQL has no
+  in-core analogue (physical replication slots show the inverse hazard:
+  retention pinned by the slowest consumer, unbounded disk — what
+  `max_slot_wal_keep_size` caps at the cost of invalidating the slot, i.e.
+  option 3's trade in another form).
+- **OQ-2 (D-6 sub-option) — refused-in-shipping vs warn-and-flag.** D-6 as
+  decided allows either "refused in release builds until ODB-RAFT-11" or
+  "at minimum a loud startup warning + `forward_test_mode`-style flag".
+  r2 implements the first, byte-mirroring the forwarding gate (§10.1),
+  including refusing to serve the snapshot receiver in shipping builds.
+  Confirm, or switch to:
+  1. Refused in shipping builds + test-fixture switch (r2, recommended —
+     identical posture to forwarding, one mental model, no
+     unauthenticated state-replacement endpoint in production binaries).
+  2. Warn + `/status` flag, builds allowed on trusted networks now.
+     Operators get bounded logs before ODB-RAFT-11; the runbook must state
+     the trusted-network assumption, and R-6 becomes a live production
+     exposure rather than a gated one.
+  Reference points: etcd and CockroachDB both authenticate peer traffic by
+  default (mTLS) and treat running without it as an explicit insecure mode
+  — closer to option 2 with a warning, but their "insecure" toggles are
+  hard to miss; TiKV similarly assumes TLS configuration is the operator's
+  explicit choice; PostgreSQL's `trust` HBA mode is the cautionary tale for
+  warn-only defaults. Forwarding in this repo chose option 1; consistency
+  argues for the same here.
 
 ## 14. Owner decisions (decided 2026-12-16)
 
@@ -2073,12 +2418,55 @@ sources matching `Cargo.lock`):
 Marked unverified inline, with the lot that must pin each one:
 UNVERIFIED-1 (RowProjection copy-on-write completeness, 09a),
 UNVERIFIED-2 (per-table field classification, 09a),
-UNVERIFIED-3 (every `replay()`/length-keyed cache caller, 09d),
+UNVERIFIED-3 (every `replay()`/length-keyed cache caller — r2 completed the
+watermark-relevant part, §8.5; the full caller audit completes in 09d),
 UNVERIFIED-4 (core behavior for already-covered snapshots, 09e),
-UNVERIFIED-5 (per-peer match-index metrics field, 09f; D-3 makes it
-optional), UNVERIFIED-6 (free-space check without a new dependency, 09f).
+UNVERIFIED-5 **retired in r2** (D-3 no longer needs per-peer match-index,
+§9.2), UNVERIFIED-6 (free-space check without a new dependency, 09f — now
+preflight-only, §6.3, so a conservative answer cannot break safety).
 No cargo build or test was run for this design lane, per brief; every
 mechanism claim above is a source reading, not an execution result.
+
+Additional r2 verification (same posture — source readings, this lane):
+
+- openraft 0.10.2 fatal semantics: `core/sm/worker.rs`
+  (`try_create_snapshot_builder(false)`, `sto_write_snapshot` /
+  `sto_read_snapshot` propagation to the worker loop),
+  `core/raft_core.rs` (`handle_state_machine_result`, `run_purge_log`),
+  `engine/engine_impl.rs` (`on_building_snapshot_done` + `update_snapshot`
+  non-regression), `engine/handler/log_handler/mod.rs` (`calc_purge_upto`,
+  `accept_purge` before the storage call),
+  `engine/handler/following_handler/mod.rs` (both `install_full_snapshot`
+  panic asserts, purge-through-`L_s` on install),
+  `engine/handler/snapshot_handler/mod.rs`, `storage/helper.rs` (sole
+  `force = true` caller + `unwrap`), `storage/v2/raft_state_machine.rs`
+  (`force` contract), `raft/trigger.rs` (manual trigger is `force = false`;
+  manual purge ignores `max_in_snapshot_log_to_keep`),
+  `replication/snapshot_transmitter.rs` (replication reads
+  `get_current_snapshot`, never force-builds), `config/config.rs`
+  (`LogsSinceLast(5000)`, chunk/keep defaults), `raft/mod.rs`
+  (`with_raft_state`), `log_id/mod.rs` (derived full-ID order).
+- This repo: `database.rs` (`last_replayed_wal_len`,
+  `refresh_engine_from_wal`, `execute_reserved`,
+  `invalidate_replay_watermark`, `OpenerSnapshot`,
+  `append_guarded_sequenced` order), `root_range.rs`
+  (`begin_proposal_until` two-lock fence, `PublishedPrefix` /
+  `SemanticAppendSnapshot` shapes, `bootstrap_replica_node_ids` derivation,
+  self-in-peers requirement), `raft.rs` on `main` (`log_id_key`, rejection
+  count equality, frame-length constants and BE framing, all three
+  `SnapshotData = ()` sites), `row_projection.rs` (`legacy_json_keys` set
+  site + `has_primary_key_conflict`), `range_catalog.rs` /
+  `archive_manifest.rs` (no serde derives, private fields), consensus
+  `Cargo.toml` (no `crc32fast`), `config.rs` / `main.rs`
+  (`validate_forwarding_gates`, unconditional `initialize_cluster`),
+  `wal.rs` (`RetainedWalVerifier` private offset, recovery fence),
+  `pgwire.rs` (test-only `wal_byte_len` monotonicity assumptions).
+- Built lots (worktree `tmp/raft09c` at its review commits): 09a
+  `TableSchemaPayload.legacy_json_keys` + golden fixture containing the
+  field + local CRC-32; 09b all-three `SnapshotData` sites changed, loans
+  increment-only, probe `AlreadyExists` behavior; 09c swallowed suffix
+  disposition, B5 mutate-before-persist, header-vs-base-only decode check,
+  missing `deny_unknown_fields`, loose orphan parsing.
 
 
 
