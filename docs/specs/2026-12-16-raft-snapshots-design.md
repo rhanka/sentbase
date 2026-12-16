@@ -1000,9 +1000,10 @@ cannot be one atomic operation; it mirrors the WAL recovery fence idea in
 mutation) but scoped to rotation only, so the append hot path pays nothing.
 Successive snapshots compose: `L_2` selecting while `wal_base = L_1` leaves
 `wal_unrotated = W_abs(L_2) - W_abs(L_1) > 0`, startup validates that
-*unrotated middle* explicitly (§8.6 R1'), and the next rotation jumps
-`wal_base` straight to `L_2` — no step needs `snapshot-<L_1>.odsn` to still
-exist.
+*unrotated middle* by the strict-stream sub-case (§8.6 R1'(b2): count,
+tail, CRCs — no disposition recomputation, because no replay at `L_1`
+survives), and the next rotation jumps `wal_base` straight to `L_2` — no
+step needs `snapshot-<L_1>.odsn` to still exist.
 
 Consumers that must become base- and watermark-aware in the same lot (09d),
 each named so the lot cannot silently miss one (§8.5 gives the full
@@ -1050,11 +1051,16 @@ watermark contract):
   readers (publication swaps the `Arc`; pinned readers keep theirs) — the
   lot tests this.
 - `RetainedWalVerifier` gains `offset()` (the current verified byte offset —
-  needed to cross-check the snapshot boundary inside an unrotated WAL, §8.6)
-  and a start-at-offset constructor so suffix verification can begin at
-  `wal_unrotated` instead of byte 0. The offset accessor alone is small
-  enough to land in the 09c rework (§12); the start-at-offset form lands in
-  09d with rotation.
+  needed to cross-check the snapshot boundary inside an unrotated WAL in
+  the transitional sub-case §8.6 R1'(b1) only) and a start-at-offset
+  constructor so suffix verification can begin at `wal_unrotated` instead
+  of byte 0. The offset accessor alone is small enough to land in the 09c
+  rework (§12); the start-at-offset form lands in 09d with rotation. Lot
+  09d also adds a bounded strict-stream WAL reader (frame headers, CRCs,
+  strict record decode, record count and `(tx_id, ts)` monotonicity, no
+  retained-group matching) for §8.6 R1'(b2), where the span's base entries
+  or base snapshot file no longer exist and the group verifier therefore
+  cannot run.
 - `Wal::truncate_and_sync` (R2 suffix discard) keeps its meaning on the
   active file: `len` is now suffix-relative `W`. R1/R2 callers pass the
   verified suffix `W` (§8.6).
@@ -1482,46 +1488,85 @@ truncate, persist or publish.
   R-3 for the mitigation discussion (optional rebuild-compare audit mode).
   (b) *Unrotated-middle segment* (only when `wal_unrotated > 0`, i.e. a
   snapshot is selected whose prefix is still inside `commit.wal`): the bytes
-  `WAL[0, wal_unrotated)` hold the frames for `(wal_base.log_id, L_s]`.
-  Strict-stream them (frame headers, CRCs, record decode; bounded scratch,
-  no dispositions): the record count must equal
-  `A_s - wal_base.applied_normal_count` and the last record's `(tx_id, ts)`
-  must equal the snapshot tail. Where the retained log still covers part of
-  this span (purge pending, `KEEP_LOGS` window), today's disposition
-  recomputation runs over those entries as an additional cross-check, and
-  the verifier's offset after the entry at `L_s` must equal `wal_unrotated`
-  exactly — this needs `RetainedWalVerifier::offset()` (§7.3), and it is the
-  check the built 09c could not perform. When `wal_base` is genesis this
-  segment *is* r1's transitional full-WAL check, and the state rebuilt from
-  it must additionally match the header's `(A_s, tail)`; when `wal_base` is
-  an earlier snapshot, that snapshot's file may already be unlinked, so
-  count + tail + CRCs are the check — the same integrity trade as (a),
-  stated plainly.
+  `WAL[0, wal_unrotated)` hold the frames for `(wal_base.log_id, L_s]`
+  (genesis when `wal_base` is absent). This segment has exactly two
+  sub-cases, and r2's single procedure was wrong in the second one: B5
+  already pruned every rejection key at or below `L_s` (§6.3), so running
+  today's disposition recomputation — which requires
+  `rejections.get(key) == Some(reason)` for every rejected entry — over
+  that span refuses every restart that ever rejected an entry in it; and
+  once the span's base state is gone (entries purged, or
+  `snapshot-<wal_base>.odsn` unlinked at a later B6) there is no
+  `SemanticReplay` at `wal_base` or at `last_purged_log_id` to recompute
+  dispositions from, nor any way to map WAL frames to retained entries
+  (frames carry no Raft index and rejected entries emit no frame).
+  (b1) *Transitional full check* — only while a genesis replay is still
+  available: `wal_base` absent **and** `last_purged_log_id` absent, so the
+  retained log still covers the first entry through `L_s` (the 09c shape,
+  and 09d before its first purge, rotation, or install). Replay entries
+  through `L_s` from `SemanticReplay::default()` with today's disposition
+  recomputation and `RetainedWalVerifier` group checks, with one change:
+  for entries at `index <= L_s.index` do **not** look up or count the
+  rejection map (B5 pruned those keys in the same persist that selected
+  the snapshot). At the entry whose full ID is `L_s` require the rebuilt
+  `(A, tail)` to equal the header's `(A_s, tail)` and the verifier's
+  `offset()` (§7.3) to equal `wal_unrotated` exactly. A rejection key at or
+  below `L_s` that survived anyway is caught without parsing keys: segment
+  (c) ends with `rejections.len() == suffix_matched_rejections`, so any
+  unpruned key makes the counts differ and startup fails before mutation.
+  (b2) *Strict-stream check* — every other case (`wal_base` is some
+  earlier snapshot, or a purge already dropped the span's early entries):
+  **no** `group_disposition` recomputation and **no** verifier-offset
+  cross-check over this span. Strict-stream `WAL[0, wal_unrotated)`
+  frame-by-frame with bounded scratch (frame headers and CRCs, strict
+  record decode, strictly increasing `(tx_id, ts)` across the span's
+  records): the total record count must equal
+  `A_s - (wal_base.applied_normal_count or 0)`, and the final record's
+  `(tx_id, ts)` must equal the snapshot tail. `wal_base` stores no tail
+  (§7.1), so internal increase + final tail is all that can be checked
+  against the base — the same integrity trade as (a), stated plainly. The
+  strict-stream reader is its own bounded frame iterator (§7.3); it is not
+  `RetainedWalVerifier`, whose group checks need the retained entries this
+  sub-case no longer has at the span's base. Retained entries inside the
+  span, when any survive (the `KEEP_LOGS` window above the purge point),
+  get only envelope, contiguity, and — for the entry at `L_s.index` —
+  full-ID equality with `L_s`, all in segment (c); their dispositions and
+  rejection reasons are never recomputed here.
   (c) *Suffix segment*: today's R1, rebased — stream retained entries
-  through exact `last_applied`, recompute dispositions starting from the
-  snapshot replay as the initial prefix, strict-decode
-  `WAL[wal_unrotated, W)` with a start-at-offset `RetainedWalVerifier`
-  (§7.3). Contiguity is required **from `last_purged_log_id.next_index()`**,
-  not from `L_s.index + 1`: with `KEEP_LOGS > 0` (and in 09c, where nothing
-  is purged yet) the retained log legitimately starts well below `L_s`, and
-  r1's exact-`L_s + 1` rule would refuse every such restart. Entries at or
-  below `L_s` that are still retained are validated as today (also feeding
-  segment (b)); entries after `L_s` thread onto the snapshot replay.
-  *Disposition agreement is mandatory*: for every entry after `L_s`, the
-  disposition computed against the snapshot+suffix prefix must agree with
-  the one computed against the rebuilt full prefix — applied vs rejected,
-  and the same rejection reason. Any disagreement fails startup before
-  mutation. The built 09c silently swallowed suffix `group_disposition`
-  errors here (`Err(_) => {}`), which let a divergent snapshot start
-  cleanly (an empty-records command even kept the final count check green);
-  §12 makes propagation plus suffix-after-`L_s` tests (applied *and*
-  rejected suffix entries, asserting the recovered
+  through exact `last_applied`, recompute dispositions for entries
+  **after `L_s`** starting from the snapshot replay as the initial prefix,
+  strict-decode `WAL[wal_unrotated, W)` with a start-at-offset
+  `RetainedWalVerifier` (§7.3) fed by those suffix entries. Contiguity is
+  required **from `last_purged_log_id.next_index()`** (from the first
+  retained index before any purge), not from `L_s.index + 1`: with
+  `KEEP_LOGS > 0` (and in 09c, where nothing is purged yet) the retained
+  log legitimately starts below `L_s`, and r1's exact-`L_s + 1` rule would
+  refuse every such restart. What retained entries at or below `L_s`
+  receive depends on the sub-case above: in (b1) they were fully
+  disposition-recomputed as the genesis replay; in (b2) they are checked
+  only for envelope validity, contiguity from
+  `last_purged_log_id.next_index()`, and full-ID equality at `L_s.index`
+  when present.
+  *Disposition agreement is mandatory, in the form each sub-case can
+  check.* In (b1) the rebuilt full prefix still exists, so for every entry
+  after `L_s` the disposition against the snapshot+suffix prefix must
+  agree with the one against the rebuilt prefix — applied vs rejected, and
+  the same rejection reason — and a rejected result must equal the
+  persisted map entry. In (b2) no full prefix exists; the snapshot replay
+  is authoritative, and each suffix disposition must agree with the
+  persisted map directly (rejected with exactly the stored reason, applied
+  with no stored key). Either way a `group_disposition` result is never
+  swallowed: the built 09c's `Err(_) => {}` let a divergent snapshot start
+  cleanly (an empty-records command even kept the final count check
+  green); §12 makes propagation plus suffix-after-`L_s` tests (applied
+  *and* rejected suffix entries, asserting the recovered
   `applied_semantic_snapshot()`) a 09c rework item. The rejection map is
   matched over the suffix only: B5 pruned it to indices `> L_s.index`
   (§6.3), P2 prunes by exact keys (§7.2), so R1' counts and verifies only
   keys whose entries it recomputed in this segment — the whole-map
   `rejections.len() == matched_rejections` equality applies to that
-  suffix key set, never to keys at or below `L_s`.
+  suffix key set, never to keys at or below `L_s`, and is also what
+  rejects a stale unpruned key in (b1).
 - R2'. `truncate_and_sync(verified suffix W)` as today, now suffix-relative:
   the verified length is `wal_unrotated + verified suffix frame bytes`,
   still a single active-file length, and the intent/prefix bytes inside it
