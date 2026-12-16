@@ -44,9 +44,16 @@ const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_RAFT_COMMAND_LEN: usize = 15 * 1024 * 1024;
 /// Design §3.4: state format v2 adds `applied_wal_len` (`W`) and the
 /// rejection map keyed by full log ID. Format v1 documents still load and
-/// migrate at startup (R1 derives `W`, R3 persists v2).
+/// migrate at startup (R1 derives `W`, R3 persists v2). Format v3 (design
+/// §7.1) adds the durable snapshot selection (`current_snapshot` plus
+/// `snapshot_base`); it is written lazily, only once a snapshot is first
+/// selected, so an unselected store keeps writing v2 and stays readable by
+/// the pre-snapshot binary (design §9.2). The ODS1 header pin keeps using
+/// `RAFT_STORE_VERSION` (2): the snapshot codec's supported store version
+/// does not move with the document version.
 const RAFT_STORE_VERSION: u16 = 2;
 const RAFT_STORE_VERSION_V1: u16 = 1;
+const RAFT_STORE_VERSION_V3: u16 = 3;
 const RAFT_STORE_FILE: &str = "raft-state.json";
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
@@ -624,10 +631,12 @@ impl SharedRaftLogStore {
 }
 
 /// One locally built snapshot generation (design section 5.3). The
-/// registry is in-memory only in lot 09b: `loans` counts handles lent
-/// out by the builder and by `get_current_snapshot`; a superseded
-/// generation is unlinked only after the current pointer has moved
-/// (POSIX keeps already-open handles readable).
+/// registry mirrors the persisted selection: startup restores the selected
+/// generation into it, and the builder registers a generation only after
+/// its selection is durable (B5). `loans` counts handles lent out by the
+/// builder and by `get_current_snapshot`; a superseded generation is
+/// unlinked only after the current pointer has moved (POSIX keeps
+/// already-open handles readable).
 #[derive(Clone, Debug)]
 struct SnapshotGeneration {
     meta: RootRangeSnapshotMeta,
@@ -676,10 +685,18 @@ struct RootRangeRaftStoreState {
     committed: Option<RootRangeLogId>,
     last_applied: Option<RootRangeLogId>,
     last_membership: StoredMembershipOf<RootRangeTypeConfig>,
-    /// Persisted selection record. Lot 09b never sets it, so `persist()`
-    /// keeps writing `current_snapshot: null` and startup keeps requiring
-    /// the unpurged log; durable selection is lot 09c (Rule S-2).
+    /// Persisted selection record (design §7.1): `Some` only in a v3
+    /// document, together with `snapshot_base`. The builder's B5 step is
+    /// the only writer (lot 09c); startup validates the pair before any
+    /// mutation (Rule S-3).
     current_snapshot: Option<RootRangeSnapshotMeta>,
+    /// v3 selection base duplicating the snapshot header (design §7.1).
+    /// `Some` exactly when `current_snapshot` is `Some`.
+    snapshot_base: Option<SnapshotBase>,
+    /// Document version `persist()` writes: 2 until a snapshot is first
+    /// selected (lazy v3, design §9.2), then 3. A store loaded from a v3
+    /// document keeps writing v3.
+    store_version: u16,
     /// In-memory generation registry (lot 09b only): generations by
     /// covered log index, the current pointer, and build failures.
     snapshot_generations: BTreeMap<u64, SnapshotGeneration>,
@@ -694,6 +711,33 @@ struct RootRangeRaftStoreState {
     rejections: BTreeMap<String, String>,
     published: watch::Sender<PublishedPrefix>,
     apply_failed: bool,
+}
+
+/// v3 selection base (design §7.1): duplicates the selected snapshot's
+/// header on purpose, so startup can cross-check header against selection
+/// before decoding any section. `snapshot_wal_len` (`W_s`) is the applied
+/// WAL boundary at `L_s`; until purge/rotation lands (lot 09d) the WAL is
+/// still full and `W_s` is used only by the R2' transitional check.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SnapshotBase {
+    generation_index: u64,
+    applied_normal_count: u64,
+    snapshot_wal_len: u64,
+    tail_tx_id: Option<u64>,
+    tail_ts: Option<u64>,
+    last_split: Option<u64>,
+    last_merge: Option<u64>,
+    next_table_generation: u64,
+    bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+}
+
+/// v3 rotation intent record (design §7.1, steps W3-W4; lot 09d). Lot 09c
+/// never writes a non-null value and startup refuses one, so the field is
+/// format-complete without implementing rotation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingWalRotation {
+    from_wal_len: u64,
+    suffix_len: u64,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -714,6 +758,13 @@ struct PersistedRootRangeRaftStoreState<Logs = BTreeMap<u64, RootRangeEntry>> {
     /// v2 only; absent (empty) in v1 documents.
     #[serde(default)]
     rejections: Option<BTreeMap<String, String>>,
+    /// v3 only; absent in v1/v2 documents. `skip_serializing_if` keeps a
+    /// v2 document's key set byte-identical (lazy v3 writing, §9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_base: Option<SnapshotBase>,
+    /// v3 only; null outside an in-flight WAL rotation (lot 09d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_wal_rotation: Option<PendingWalRotation>,
 }
 
 impl<Logs> PersistedRootRangeRaftStoreState<Logs> {
@@ -730,6 +781,8 @@ impl<Logs> PersistedRootRangeRaftStoreState<Logs> {
             applied_normal_count: self.applied_normal_count,
             applied_wal_len: self.applied_wal_len,
             rejections: self.rejections,
+            snapshot_base: self.snapshot_base,
+            pending_wal_rotation: self.pending_wal_rotation,
         }
     }
 }
@@ -739,13 +792,13 @@ impl RootRangeRaftStore {
         let snapshot_dir = data_dir.join("root-range");
         let state =
             RootRangeRaftStoreState::load(root_range, snapshot_dir.join(RAFT_STORE_FILE)).await?;
-        // Crash point B2/B3 residue: a build that died after creating its
-        // staging file leaves a `.odsn.tmp` orphan. Generation files are
-        // deliberately kept: with no persisted selection in lot 09b they
-        // are unselected orphans that startup ignores (R1-R3 unchanged),
-        // and lot 09c reclaims them only after the selected generation
-        // validates.
-        cleanup_snapshot_staging(&snapshot_dir).await?;
+        // R3' (design §8.6): only after the selected state validated and
+        // published in `load` may startup reclaim snapshot orphans —
+        // staging files from interrupted builds (B2/B3 residue) and
+        // unselected generations (crash between B4 and B5). A failed
+        // validation returns before this point and leaves files untouched.
+        let selected_snapshot_index = state.current_snapshot_index;
+        reclaim_snapshot_orphans(&snapshot_dir, selected_snapshot_index).await?;
         Ok(Self {
             state: SharedRaftLogStore::new(state),
             builder_node_id: 0,
@@ -799,12 +852,16 @@ impl RootRangeRaftStoreState {
         state_path: PathBuf,
         persisted: PersistedRootRangeRaftStoreState<RetainedLog>,
     ) -> OpenDbResult<Self> {
-        if persisted.version != RAFT_STORE_VERSION && persisted.version != RAFT_STORE_VERSION_V1 {
+        if persisted.version != RAFT_STORE_VERSION
+            && persisted.version != RAFT_STORE_VERSION_V1
+            && persisted.version != RAFT_STORE_VERSION_V3
+        {
             return Err(OpenDbError::Storage(format!(
-                "unsupported root range raft state version {}, expected {}",
-                persisted.version, RAFT_STORE_VERSION
+                "unsupported root range raft state version {}, expected {} or {}",
+                persisted.version, RAFT_STORE_VERSION, RAFT_STORE_VERSION_V3
             )));
         }
+        let persisted_version = persisted.version;
         // Design §3.4 R1: validate the retained prefix, then R2 discard
         // the suffix, then R3 publish/migrate — all before serving.
         let recovery_root = Arc::clone(&root_range);
@@ -829,6 +886,12 @@ impl RootRangeRaftStoreState {
             last_applied: persisted.last_applied,
             last_membership: persisted.last_membership,
             current_snapshot: persisted.current_snapshot,
+            snapshot_base: persisted.snapshot_base,
+            store_version: if persisted_version == RAFT_STORE_VERSION_V3 {
+                RAFT_STORE_VERSION_V3
+            } else {
+                RAFT_STORE_VERSION
+            },
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
             snapshot_build_failures: 0,
@@ -839,7 +902,23 @@ impl RootRangeRaftStoreState {
             published: watch::Sender::new(PublishedPrefix::default()),
             apply_failed: false,
         };
-        if persisted.version == RAFT_STORE_VERSION_V1 {
+        // R1'(a) already validated the selected generation against the
+        // selection above; restore it as the in-memory current generation
+        // so `get_current_snapshot` lends it without a rebuild (design
+        // §5.3, Rule S-3: the state file selected it, never the filename).
+        if let (Some(meta), Some(base)) = (&state.current_snapshot, &state.snapshot_base) {
+            let index = base.generation_index;
+            state.snapshot_generations.insert(
+                index,
+                SnapshotGeneration {
+                    meta: meta.clone(),
+                    path: snapshot_generation_path(&containing_dir(&state.state_path), index),
+                    loans: 0,
+                },
+            );
+            state.current_snapshot_index = Some(index);
+        }
+        if persisted_version == RAFT_STORE_VERSION_V1 {
             // R3: persist the migrated metadata as v2 before publishing.
             state.persist().await.map_err(|err| {
                 OpenDbError::Storage(format!("persist migrated root range raft state: {err}"))
@@ -871,6 +950,8 @@ impl RootRangeRaftStoreState {
             last_applied: None,
             last_membership: StoredMembership::default(),
             current_snapshot: None,
+            snapshot_base: None,
+            store_version: RAFT_STORE_VERSION,
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
             snapshot_build_failures: 0,
@@ -897,8 +978,14 @@ impl RootRangeRaftStoreState {
                 "Raft apply failed and the store requires recovery",
             ));
         }
+        // Lazy v3 writing (design §9.2): the document stays v2 until a
+        // snapshot selection exists; once selected it stays v3.
         let persisted = PersistedRootRangeRaftStoreState {
-            version: RAFT_STORE_VERSION,
+            version: if self.snapshot_base.is_some() {
+                RAFT_STORE_VERSION_V3
+            } else {
+                self.store_version
+            },
             logs: self.logs.clone(),
             vote: self.vote,
             committed: self.committed,
@@ -909,6 +996,8 @@ impl RootRangeRaftStoreState {
             applied_normal_count: self.applied_normal_count,
             applied_wal_len: self.applied_wal_len,
             rejections: Some(self.rejections.clone()),
+            snapshot_base: self.snapshot_base.clone(),
+            pending_wal_rotation: None,
         };
 
         // openraft 0.10 storage methods return an `io::Error` and add the error subject and verb
@@ -1055,11 +1144,16 @@ fn group_disposition(
         .map_err(|error| error.to_string())
 }
 
-/// Design §3.4 R1: stream the retained entries through the exact
-/// `last_applied`, recompute dispositions against the accumulated
-/// prefix, match the persisted rejection map, and strictly decode the
-/// WAL within `W` (derived for v1). Returns the verified `W`; any
-/// mismatch fails before the caller mutates storage (R2/R3).
+/// Design §3.4 R1, extended by R1'/R2' (design §8.6): stream the retained
+/// entries through the exact `last_applied`, recompute dispositions against
+/// the accumulated prefix, match the persisted rejection map, and strictly
+/// decode the WAL within `W` (derived for v1). With a selected snapshot
+/// (v3 only), first decode the generation and cross-check its header
+/// against the selection (R1'(a)); the rebuild prefix at `L_s` must then
+/// match the snapshot `(A, tail)` (the R2' transitional check, valid while
+/// the WAL is still full) and the recovered replay is snapshot + suffix.
+/// Returns the verified `W` and the recovered replay; any mismatch fails
+/// before the caller mutates storage (R2/R3).
 fn validate_persisted_state_matches_wal(
     root_range: &RootRange,
     state_path: &Path,
@@ -1071,32 +1165,70 @@ fn validate_persisted_state_matches_wal(
             state_path.display()
         )));
     }
-    if persisted.current_snapshot.is_some() {
+    if persisted.pending_wal_rotation.is_some() {
         return Err(OpenDbError::Storage(format!(
-            "root range raft state {} has an installed snapshot; startup requires the retained log",
+            "root range raft state {} has a pending WAL rotation; startup requires the unrotated WAL",
             state_path.display()
         )));
     }
 
-    let (bound, rejections) = if persisted.version == RAFT_STORE_VERSION {
+    // Selection shape (design §7.1): `current_snapshot` and `snapshot_base`
+    // come as a pair, and only in a v3 document. Exactly one half set, or
+    // any selection marker in a v1/v2 document, fails before mutation.
+    let selected = match (&persisted.current_snapshot, &persisted.snapshot_base) {
+        (Some(meta), Some(base)) => {
+            if persisted.version != RAFT_STORE_VERSION_V3 {
+                return Err(OpenDbError::Storage(format!(
+                    "root range raft state {} version {} carries a snapshot selection; selection requires format v{}",
+                    state_path.display(),
+                    persisted.version,
+                    RAFT_STORE_VERSION_V3
+                )));
+            }
+            Some((meta, base))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(OpenDbError::Storage(format!(
+                "root range raft state {} format v{} has a mismatched snapshot selection (current_snapshot and snapshot_base must be set together)",
+                state_path.display(),
+                persisted.version
+            )));
+        }
+    };
+
+    let (bound, rejections) = if persisted.version == RAFT_STORE_VERSION_V1 {
+        (None, None)
+    } else {
         let rejections = persisted.rejections.as_ref().ok_or_else(|| {
             OpenDbError::Storage(format!(
-                "root range raft state {} format v2 is missing rejections",
-                state_path.display()
+                "root range raft state {} format v{} is missing rejections",
+                state_path.display(),
+                persisted.version
             ))
         })?;
         let bound = persisted.applied_wal_len.ok_or_else(|| {
             OpenDbError::Storage(format!(
-                "root range raft state {} format v2 is missing applied_wal_len",
-                state_path.display()
+                "root range raft state {} format v{} is missing applied_wal_len",
+                state_path.display(),
+                persisted.version
             ))
         })?;
         (Some(bound), Some(rejections))
-    } else {
-        (None, None)
+    };
+
+    // R1'(a): verify + cross-check + decode the selected generation.
+    let decoded = match selected {
+        Some((meta, base)) => Some(decode_selected_snapshot(state_path, meta, base)?),
+        None => None,
     };
     let mut wal = root_range.wal.retained_verifier(bound)?;
     let mut prefix = SemanticReplay::default();
+    // R1'(b)/R2': the rebuild prefix stays the transitional ground truth;
+    // the recovered replay additionally threads the decoded snapshot
+    // through the suffix after `L_s`.
+    let mut suffix_prefix = decoded.as_ref().map(|decoded| decoded.replay.clone());
+    let mut snapshot_boundary_checked = decoded.is_none();
     let mut matched_rejections = 0usize;
     let wrong_rejections = || {
         OpenDbError::Storage(format!(
@@ -1144,6 +1276,27 @@ fn validate_persisted_state_matches_wal(
                                 root_range.apply_record_to_projection(&mut prefix, record)?;
                             }
                         }
+                        // R1'(b): thread entries after `L_s` through the
+                        // decoded snapshot so the recovered replay is
+                        // snapshot + suffix. Rejection reasons were already
+                        // matched against the rebuild prefix above.
+                        if let Some(decoded) = &decoded
+                            && index > decoded.header.last_log_id.index
+                        {
+                            let suffix = suffix_prefix
+                                .as_mut()
+                                .expect("suffix prefix exists with a snapshot");
+                            match group_disposition(root_range, suffix, command) {
+                                Ok(Some(projected)) => *suffix = projected,
+                                Ok(None) => {
+                                    for record in &command.records {
+                                        root_range.validate_apply_record(record)?;
+                                        root_range.apply_record_to_projection(suffix, record)?;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
                     }
                     Err(reason) => {
                         if let Some(rejections) = rejections {
@@ -1155,6 +1308,49 @@ fn validate_persisted_state_matches_wal(
                     }
                 }
             }
+            // R2' transitional cross-check: at `L_s` the full-WAL rebuild
+            // prefix must match the snapshot `(A, tail)`. This catches a
+            // snapshot built from a different prefix than the retained log
+            // and WAL actually hold, while the WAL is still unrotated.
+            if let Some(decoded) = &decoded
+                && index == decoded.header.last_log_id.index
+            {
+                if entry.log_id != decoded.header.last_log_id {
+                    return Err(OpenDbError::Storage(format!(
+                        "root range raft state {} retained entry {index} has log id {} but the selected snapshot covers {}",
+                        state_path.display(),
+                        entry.log_id,
+                        decoded.header.last_log_id
+                    )));
+                }
+                let snapshot_tail = match (decoded.header.tail_tx_id, decoded.header.tail_ts) {
+                    (Some(tx_id), Some(ts)) => Some((tx_id, ts)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(OpenDbError::Storage(format!(
+                            "selected snapshot generation {} has inconsistent tail fields",
+                            snapshot_generation_path(
+                                &containing_dir(state_path),
+                                decoded.header.last_log_id.index
+                            )
+                            .display()
+                        )));
+                    }
+                };
+                let rebuilt_tail = prefix.tail().map(|(tx_id, ts)| (tx_id.0, ts.0));
+                if prefix.count as u64 != decoded.header.applied_normal_count
+                    || rebuilt_tail != snapshot_tail
+                {
+                    return Err(OpenDbError::Storage(format!(
+                        "root range raft state {} selected snapshot at {} describes {} records with tail {snapshot_tail:?} but the retained log rebuilds {} records with tail {rebuilt_tail:?} at that prefix",
+                        state_path.display(),
+                        decoded.header.last_log_id,
+                        decoded.header.applied_normal_count,
+                        prefix.count
+                    )));
+                }
+                snapshot_boundary_checked = true;
+            }
         }
         if last != Some(last_applied) {
             return Err(OpenDbError::Storage(format!(
@@ -1163,19 +1359,116 @@ fn validate_persisted_state_matches_wal(
             )));
         }
     }
-    if prefix.count != persisted.applied_normal_count {
+    if !snapshot_boundary_checked {
+        // The retained log never reached the selected snapshot's `L_s`
+        // (or nothing is applied yet): the selection is ahead of the log.
+        let decoded = decoded.expect("boundary unchecked only with a snapshot");
         return Err(OpenDbError::Storage(format!(
-            "root range raft state {} reports {} applied normal records but retained log contains {}",
+            "root range raft state {} retained log does not reach selected snapshot {}",
             state_path.display(),
-            persisted.applied_normal_count,
-            prefix.count
+            decoded.header.last_log_id
         )));
     }
+    let recovered = match suffix_prefix {
+        Some(suffix) => {
+            if suffix.count != persisted.applied_normal_count {
+                return Err(OpenDbError::Storage(format!(
+                    "root range raft state {} reports {} applied normal records but snapshot plus retained suffix contains {}",
+                    state_path.display(),
+                    persisted.applied_normal_count,
+                    suffix.count
+                )));
+            }
+            suffix
+        }
+        None => {
+            if prefix.count != persisted.applied_normal_count {
+                return Err(OpenDbError::Storage(format!(
+                    "root range raft state {} reports {} applied normal records but retained log contains {}",
+                    state_path.display(),
+                    persisted.applied_normal_count,
+                    prefix.count
+                )));
+            }
+            prefix
+        }
+    };
 
     if rejections.is_some_and(|rejections| rejections.len() != matched_rejections) {
         return Err(wrong_rejections());
     }
-    Ok((wal.finish()?, prefix))
+    Ok((wal.finish()?, recovered))
+}
+
+/// R1'(a) (design §8.6): open the selected generation, verify its header
+/// and trailer cheaply, cross-check the header against the persisted
+/// selection (`current_snapshot` + `snapshot_base`, design §7.1) before
+/// decoding any section, then stream-decode the whole file. Every failure
+/// leaves storage untouched.
+fn decode_selected_snapshot(
+    state_path: &Path,
+    meta: &RootRangeSnapshotMeta,
+    base: &SnapshotBase,
+) -> OpenDbResult<snapshot::DecodedSnapshot> {
+    let generation_path =
+        snapshot_generation_path(&containing_dir(state_path), base.generation_index);
+    let file = std::fs::File::open(&generation_path).map_err(|error| {
+        storage_file_error(&generation_path, "open selected snapshot generation", error)
+    })?;
+    let header = snapshot::verify(file.try_clone().map_err(|error| {
+        storage_file_error(
+            &generation_path,
+            "clone selected snapshot generation",
+            error,
+        )
+    })?)
+    .map_err(|error| {
+        storage_file_error(
+            &generation_path,
+            "verify selected snapshot generation",
+            error,
+        )
+    })?;
+    let mismatch = |field: &str| {
+        OpenDbError::Storage(format!(
+            "root range raft state {} selected snapshot header disagrees with selection on {field}",
+            state_path.display()
+        ))
+    };
+    if meta.last_log_id != Some(header.last_log_id) {
+        return Err(mismatch("last_log_id"));
+    }
+    if header.last_membership != meta.last_membership {
+        return Err(mismatch("last_membership"));
+    }
+    if header.applied_normal_count != base.applied_normal_count {
+        return Err(mismatch("applied_normal_count"));
+    }
+    if header.tail_tx_id != base.tail_tx_id || header.tail_ts != base.tail_ts {
+        return Err(mismatch("tail"));
+    }
+    if header.last_split != base.last_split {
+        return Err(mismatch("last_split"));
+    }
+    if header.last_merge != base.last_merge {
+        return Err(mismatch("last_merge"));
+    }
+    if header.next_table_generation != base.next_table_generation {
+        return Err(mismatch("next_table_generation"));
+    }
+    if header.bootstrap_replica_node_ids != base.bootstrap_replica_node_ids {
+        return Err(mismatch("bootstrap_replica_node_ids"));
+    }
+    if base.generation_index != header.last_log_id.index {
+        return Err(mismatch("generation_index"));
+    }
+    snapshot::decode(file).map_err(|error| {
+        storage_file_error(
+            &generation_path,
+            "decode selected snapshot generation",
+            error,
+        )
+    })
 }
 
 impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
@@ -1289,10 +1582,10 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         state.persist().await
     }
 
-    // Design §3.4/section 7: prefix purge stays refused in lot 09b even
-    // though a local generation may exist in memory. Rule S-2 forbids
-    // discarding anything before a durable selection (lot 09c), and the
-    // retained log from the initial index is required at startup.
+    // Design §3.4/section 7: prefix purge stays refused in lot 09c even
+    // though a selection is durable. Purge itself is lot 09d; until then
+    // the retained log from the initial index is required at startup
+    // (the R2' transitional check).
     async fn purge(&mut self, _log_id: RootRangeLogId) -> Result<(), std::io::Error> {
         Err(snapshots_disabled_error())
     }
@@ -1418,17 +1711,22 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                     },
                     snapshot,
                     state.root_range.bootstrap_replica_node_ids.clone(),
+                    wal_len,
                 ))
             }
             .await;
             match pinned {
-                Ok((meta, snapshot, bootstrap)) => (dir, Some((meta, snapshot, bootstrap)), None),
+                Ok((meta, snapshot, bootstrap, pin_wal_len)) => {
+                    (dir, Some((meta, snapshot, bootstrap, pin_wal_len)), None)
+                }
                 Err(error) => (dir, None, Some(error.to_string())),
             }
         };
-        let (meta, snapshot, bootstrap) = match pinned {
-            Some((meta, snapshot, bootstrap)) => (Some(meta), Some(snapshot), bootstrap),
-            None => (None, None, Vec::new()),
+        let (meta, snapshot, bootstrap, pin_wal_len) = match pinned {
+            Some((meta, snapshot, bootstrap, pin_wal_len)) => {
+                (Some(meta), Some(snapshot), bootstrap, pin_wal_len)
+            }
+            None => (None, None, Vec::new(), 0),
         };
         RootRangeRaftSnapshotBuilder {
             store: self.clone(),
@@ -1437,6 +1735,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             meta,
             pinned: snapshot,
             bootstrap_replica_node_ids: bootstrap,
+            pin_wal_len,
             pin_error,
         }
     }
@@ -1478,9 +1777,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         }
     }
 
-    /// Install is lot 09e: in lot 09b no transfer exists, so no snapshot
-    /// is ever offered for install, and startup never selects one
-    /// (the registry is empty after restart).
+    /// Install is lot 09e: no transfer exists in lot 09c, so no snapshot
+    /// is ever offered for install. Local builds select durably (B5) and
+    /// startup restores that selection; receiving one stays refused.
     async fn install_snapshot(
         &mut self,
         _meta: &RootRangeSnapshotMeta,
@@ -1489,9 +1788,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         Err(snapshots_disabled_error())
     }
 
-    /// Return the in-process generation (design section 5.3). After a
-    /// restart the registry is empty, so this is `None` until a new
-    /// build registers a generation in this process.
+    /// Return the current generation (design section 5.3): the in-process
+    /// build when one ran, otherwise the generation startup restored from
+    /// the persisted selection. `None` only when nothing is selected.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
@@ -1519,10 +1818,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
     }
 }
 
-/// Local snapshot builder (design section 6.3, B1-B4). B5 — the durable
-/// selection persist — is lot 09c and deliberately absent here: after B4
-/// the generation is registered in memory only, `current_snapshot` stays
-/// persisted as null, and a restart ignores the file.
+/// Local snapshot builder (design section 6.3, B1-B6): encode the pinned
+/// view to a durable generation (B1-B4), persist the v3 selection (B5),
+/// then register and retire the superseded generation (B6).
 #[derive(Debug)]
 struct RootRangeRaftSnapshotBuilder {
     store: RootRangeRaftStore,
@@ -1531,6 +1829,8 @@ struct RootRangeRaftSnapshotBuilder {
     meta: Option<RootRangeSnapshotMeta>,
     pinned: Option<Arc<SemanticAppendSnapshot>>,
     bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+    /// `W` at the pinned prefix (`W_s` in `snapshot_base`, design §7.1).
+    pin_wal_len: u64,
     pin_error: Option<String>,
 }
 
@@ -1566,16 +1866,18 @@ impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
         let generation_path = snapshot_generation_path(&self.snapshot_dir, index);
         let staging_path = temp_state_path(&generation_path);
 
-        // B1 (idempotent rebuild): the in-memory current generation
-        // already covers exactly this prefix, so lend its file again
-        // instead of re-encoding the same state.
+        // B1 (idempotent rebuild): the current generation already covers
+        // exactly this prefix and is the persisted selection, so lend its
+        // file again instead of re-encoding the same state.
         {
             let mut state = self.store.state.0.lock().await;
+            let selected = state.current_snapshot.as_ref() == Some(&meta);
             let current = state
                 .current_snapshot_index
                 .and_then(|current| state.snapshot_generations.get_mut(&current));
             if let Some(generation) = current
                 && generation.meta == meta
+                && selected
             {
                 generation.loans += 1;
                 let path = generation.path.clone();
@@ -1691,28 +1993,71 @@ impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
             return Err(self.fail(storage_io_error(error.to_string())).await);
         }
 
-        // Register in memory (section 5.3): move the current pointer
-        // first, then unlink the superseded generation. Already-lent
-        // handles keep reading through the unlinked inode on POSIX.
-        let retired_path = {
+        // B5: durable selection (design §6.3). Under the store mutex,
+        // re-check that `last_applied` still covers `L_s`, then persist
+        // the v3 selection record (`current_snapshot` + `snapshot_base`)
+        // in one atomic replacement. The selection is durable when the
+        // persist returns. A persist failure still leaves the previous
+        // selection authoritative on disk (the generation file becomes an
+        // orphan a later startup reclaims); the in-memory fields keep the
+        // attempted selection, whose atomic rename may already have
+        // landed, so memory and disk never silently diverge the other way.
+        let base = SnapshotBase {
+            generation_index: index,
+            applied_normal_count: header.applied_normal_count,
+            snapshot_wal_len: self.pin_wal_len,
+            tail_tx_id: header.tail_tx_id,
+            tail_ts: header.tail_ts,
+            last_split: header.last_split,
+            last_merge: header.last_merge,
+            next_table_generation: header.next_table_generation,
+            bootstrap_replica_node_ids: header.bootstrap_replica_node_ids.clone(),
+        };
+        let mut retired_path = None;
+        let selection_error = {
             let mut state = self.store.state.0.lock().await;
-            state.snapshot_generations.insert(
-                index,
-                SnapshotGeneration {
-                    meta: meta.clone(),
-                    path: generation_path.clone(),
-                    loans: 1,
-                },
-            );
-            let previous = state.current_snapshot_index.replace(index);
-            match previous {
-                Some(previous) if previous != index => state
-                    .snapshot_generations
-                    .remove(&previous)
-                    .map(|generation| generation.path),
-                _ => None,
+            if !state.already_applied(last_log_id) {
+                Some(storage_io_error(format!(
+                    "snapshot at {last_log_id} is not covered by applied prefix {:?}",
+                    state.last_applied
+                )))
+            } else {
+                state.current_snapshot = Some(meta.clone());
+                state.snapshot_base = Some(base);
+                state.store_version = RAFT_STORE_VERSION_V3;
+                match state.persist().await {
+                    Ok(()) => {
+                        // B6 register (section 5.3): move the current
+                        // pointer only after the selection is durable.
+                        state.snapshot_generations.insert(
+                            index,
+                            SnapshotGeneration {
+                                meta: meta.clone(),
+                                path: generation_path.clone(),
+                                loans: 1,
+                            },
+                        );
+                        let previous = state.current_snapshot_index.replace(index);
+                        retired_path = match previous {
+                            Some(previous) if previous != index => state
+                                .snapshot_generations
+                                .remove(&previous)
+                                .map(|generation| generation.path),
+                            _ => None,
+                        };
+                        None
+                    }
+                    Err(error) => Some(storage_io_error(format!(
+                        "persist snapshot selection for {last_log_id}: {error}"
+                    ))),
+                }
             }
         };
+        if let Some(error) = selection_error {
+            return Err(self.fail(error).await);
+        }
+        // Unlink the superseded generation after B5. Already-lent handles
+        // keep reading through the unlinked inode on POSIX.
         if let Some(path) = retired_path {
             let _ = fs::remove_file(&path).await;
         }
@@ -1758,17 +2103,19 @@ fn snapshot_generation_path(dir: &Path, index: u64) -> PathBuf {
     dir.join(format!("snapshot-{index:020}.odsn"))
 }
 
-/// Remove `.odsn.tmp` staging orphans left by interrupted builds. Only
-/// files matching the staging pattern are touched; generation files
-/// stay put (see `RootRangeRaftStore::open`).
-async fn cleanup_snapshot_staging(dir: &Path) -> OpenDbResult<()> {
+/// R3' orphan reclamation (design §8.6): remove `.odsn.tmp` staging files
+/// and generation files that are not the selected generation. Only files
+/// matching the snapshot/staging name patterns in the root-range directory
+/// are touched; the selected generation is never reclaimed here. Runs at
+/// open, after validation and publish (see `RootRangeRaftStore::open`).
+async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> OpenDbResult<()> {
     let mut entries = match fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(storage_file_error(
                 dir,
-                "read snapshot directory for staging cleanup",
+                "read snapshot directory for orphan reclamation",
                 error,
             ));
         }
@@ -1778,12 +2125,21 @@ async fn cleanup_snapshot_staging(dir: &Path) -> OpenDbResult<()> {
         .await
         .map_err(|error| storage_file_error(dir, "read snapshot directory entry", error))?
     {
+        let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("snapshot-") && name.ends_with(".odsn.tmp") {
-            fs::remove_file(entry.path()).await.map_err(|error| {
-                storage_file_error(&entry.path(), "remove snapshot staging orphan", error)
-            })?;
+        let orphan = if name.starts_with("snapshot-") && name.ends_with(".odsn.tmp") {
+            true
+        } else if name.starts_with("snapshot-") && name.ends_with(".odsn") {
+            let digits = &name["snapshot-".len()..name.len() - ".odsn".len()];
+            matches!(digits.parse::<u64>(), Ok(index) if Some(index) != selected_index)
+        } else {
+            false
+        };
+        if orphan {
+            fs::remove_file(&path)
+                .await
+                .map_err(|error| storage_file_error(&path, "remove snapshot orphan", error))?;
         }
     }
     Ok(())
@@ -2609,6 +2965,8 @@ mod tests {
             applied_normal_count: 1,
             applied_wal_len: Some(0),
             rejections: Some(BTreeMap::new()),
+            snapshot_base: None,
+            pending_wal_rotation: None,
         };
         write_json_file_atomic(&state_path, persisted)
             .await
@@ -2690,6 +3048,8 @@ mod tests {
             applied_normal_count: 0,
             applied_wal_len: Some(0),
             rejections: Some(BTreeMap::new()),
+            snapshot_base: None,
+            pending_wal_rotation: None,
         };
 
         let value = serde_json::to_value(&persisted).expect("encode raft state");
@@ -2926,6 +3286,50 @@ mod tests {
         assert_eq!(2, vote.leader_id.term);
         assert_eq!(3, vote.leader_id.node_id);
         assert!(!vote.committed, "the 0.9 dump records an uncommitted vote");
+    }
+
+    // Golden v3 document (design §7.1): same log/membership shapes as the
+    // 0.9 golden above, plus the durable selection pair. Both the plain
+    // serde decode and the streaming `RetainedLog::load` path must read it.
+    #[test]
+    fn persisted_state_decodes_v3_golden_with_selection() {
+        let golden = include_str!("raft/fixtures/raft-state-v3.json");
+        let decoded: PersistedRootRangeRaftStoreState =
+            serde_json::from_str(golden).expect("decode v3 golden");
+        assert_eq!(RAFT_STORE_VERSION_V3, decoded.version);
+        assert_eq!(1, decoded.applied_normal_count);
+        assert_eq!(Some(900), decoded.applied_wal_len);
+        let meta = decoded.current_snapshot.expect("v3 golden selection");
+        assert_eq!(6, meta.last_log_id.expect("selection log id").index);
+        assert_eq!(
+            6,
+            meta.last_membership
+                .log_id()
+                .expect("membership log id")
+                .index
+        );
+        let base = decoded.snapshot_base.expect("v3 golden base");
+        assert_eq!(6, base.generation_index);
+        assert_eq!(1, base.applied_normal_count);
+        assert_eq!(900, base.snapshot_wal_len);
+        assert_eq!(Some(42), base.tail_tx_id);
+        assert_eq!(Some(100), base.tail_ts);
+        assert_eq!(None, base.last_split);
+        assert_eq!(None, base.last_merge);
+        assert_eq!(1, base.next_table_generation);
+        assert_eq!(vec![1, 2, 3], base.bootstrap_replica_node_ids);
+        assert!(decoded.pending_wal_rotation.is_none());
+        assert!(decoded.last_purged_log_id.is_none());
+
+        let file = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/raft/fixtures/raft-state-v3.json"
+        ))
+        .expect("open v3 golden");
+        let loaded = RetainedLog::load(file).expect("load v3 golden through retained log");
+        assert_eq!(RAFT_STORE_VERSION_V3, loaded.version);
+        assert_eq!(base, loaded.snapshot_base.expect("loaded selection base"));
+        assert_eq!(6, loaded.logs.last_id().expect("golden last log id").index);
     }
 
     fn test_command_with_actor_len(len: usize, tx: u64) -> RootRangeCommand {
@@ -3416,6 +3820,57 @@ mod tests {
         (persisted.current_snapshot, persisted.last_purged_log_id)
     }
 
+    fn persisted_store_version(dir: &Path) -> u16 {
+        let file = std::fs::File::open(dir.join("root-range").join(RAFT_STORE_FILE))
+            .expect("open persisted raft state");
+        RetainedLog::load(file)
+            .expect("decode persisted raft state")
+            .version
+    }
+
+    fn persisted_snapshot_base(dir: &Path) -> Option<SnapshotBase> {
+        let file = std::fs::File::open(dir.join("root-range").join(RAFT_STORE_FILE))
+            .expect("open persisted raft state");
+        RetainedLog::load(file)
+            .expect("decode persisted raft state")
+            .snapshot_base
+    }
+
+    /// Build and durably select a snapshot on a fresh single-node store,
+    /// shut the harness down, and return the on-disk paths plus the
+    /// covered log ID: `(state_path, wal_path, generation_path, applied)`.
+    async fn selected_snapshot_store(dir: &Path) -> (PathBuf, PathBuf, PathBuf, RootRangeLogId) {
+        let harness = start_single_node_snapshot_harness(dir).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied before snapshot");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        let (_, generation_path) = wait_for_snapshot_generation(&harness, applied).await;
+        harness.shutdown().await.expect("shutdown selected store");
+        let root = dir.join("root-range");
+        (
+            root.join(RAFT_STORE_FILE),
+            root.join("commit.wal"),
+            generation_path,
+            applied,
+        )
+    }
+
+    /// Append bytes past the verified WAL boundary `W`, the residue a
+    /// failed startup must never truncate away (round7 style).
+    async fn append_unpublished_suffix(wal_path: &Path) {
+        let mut wal = fs::read(wal_path).await.expect("read wal");
+        wal.extend_from_slice(b"unpublished suffix");
+        fs::write(wal_path, &wal).await.expect("append suffix");
+    }
+
     #[tokio::test]
     async fn single_node_snapshot_build_decodes_to_the_applied_state() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -3469,11 +3924,13 @@ mod tests {
             .expect("read lent snapshot generation");
         assert_eq!(bytes, std::fs::read(&path).expect("read generation file"));
 
-        // Lot 09b selection is memory-only: the persisted selection
-        // record and the purge marker stay null (Rule S-2, lot 09c).
+        // B5 made the selection durable: the persisted record names this
+        // generation and the document is v3; the purge marker stays null
+        // (still no purge in lot 09c).
         let (persisted_snapshot, purged) = persisted_snapshot_selection(dir.path());
-        assert_eq!(persisted_snapshot, None);
+        assert_eq!(persisted_snapshot, Some(meta));
         assert_eq!(purged, None);
+        assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION_V3);
 
         harness.shutdown().await.expect("shutdown");
     }
@@ -3541,7 +3998,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_with_unselected_generation_does_not_affect_recovery() {
+    async fn restart_with_selected_snapshot_recovers_pre_restart_state() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bootstrap = CommitRecord::root_bootstrap(vec![0]);
         let create = snapshot_create_record(14, 18);
@@ -3560,33 +4017,41 @@ mod tests {
             .trigger_snapshot()
             .await
             .expect("trigger snapshot build");
-        let (_, path) = wait_for_snapshot_generation(&harness, applied).await;
+        let (meta, path) = wait_for_snapshot_generation(&harness, applied).await;
         assert!(path.exists(), "generation file exists before restart");
         harness.shutdown().await.expect("shutdown before restart");
 
-        // Interrupted-build residue next to the unselected generation.
+        // Interrupted-build residue and a stale unselected generation next
+        // to the selected one; R3' reclaims both after validation.
         let staging = temp_state_path(&path);
         std::fs::write(&staging, b"orphan").expect("plant staging orphan");
+        let stale = snapshot_generation_path(&dir.path().join("root-range"), applied.index + 100);
+        std::fs::write(&stale, b"stale").expect("plant unselected generation");
 
         let reopened = start_single_node_snapshot_harness(dir.path()).await;
-        assert!(!staging.exists(), "staging orphan cleaned on open");
-        assert!(
-            path.exists(),
-            "unselected generation file is left alone in lot 09b"
-        );
+        assert!(!staging.exists(), "staging orphan reclaimed on open");
+        assert!(!stale.exists(), "unselected generation reclaimed on open");
+        assert!(path.exists(), "selected generation survives restart");
         {
             let state = reopened.store.state.0.lock().await;
-            assert!(
-                state.current_snapshot_index.is_none(),
-                "restart does not select the generation file"
-            );
-            assert!(state.snapshot_generations.is_empty());
+            assert_eq!(state.current_snapshot_index, Some(applied.index));
+            assert_eq!(state.current_snapshot, Some(meta.clone()));
         }
         let (persisted_snapshot, purged) = persisted_snapshot_selection(dir.path());
-        assert_eq!(persisted_snapshot, None);
+        assert_eq!(persisted_snapshot, Some(meta.clone()));
         assert_eq!(purged, None);
 
-        // R1-R3 recovery is exactly the pre-snapshot behaviour.
+        // The restored registry lends the selected generation unchanged.
+        let fetched = reopened
+            .raft
+            .get_snapshot()
+            .await
+            .expect("get current snapshot after restart")
+            .expect("registry restored from selection");
+        assert_eq!(fetched.meta, meta);
+
+        // R1'/R2' recovery (selected snapshot, still-full WAL) equals the
+        // pre-restart state.
         assert_eq!(
             RootRange::new(dir.path())
                 .replay()
@@ -3660,5 +4125,229 @@ mod tests {
         assert_eq!(decoded.header.row_count, 1);
 
         harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn crash_between_b4_and_b5_recovers_old_state_and_reclaims_orphan() {
+        // Generation durable (B4) but selection never persisted (crash
+        // before B5): startup keeps the pre-snapshot v2 state, recovers
+        // from the full WAL, and reclaims the unselected generation (R3').
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let bootstrap = CommitRecord::root_bootstrap(vec![0]);
+        let create = snapshot_create_record(14, 18);
+        let insert = snapshot_insert_record(15, 19, 1);
+        let expected_replay = vec![bootstrap.clone(), create.clone(), insert.clone()];
+
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, bootstrap).await;
+        submit_snapshot_record(&harness, create).await;
+        submit_snapshot_record(&harness, insert).await;
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied log id before snapshot");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        let (_, path) = wait_for_snapshot_generation(&harness, applied).await;
+        harness.shutdown().await.expect("shutdown before rewind");
+
+        // Rewind the document to its pre-B5 shape: v2, no selection.
+        let state_path = dir.path().join("root-range").join(RAFT_STORE_FILE);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).await.expect("read state"))
+                .expect("parse state");
+        document["version"] = serde_json::json!(RAFT_STORE_VERSION);
+        document["current_snapshot"] = serde_json::Value::Null;
+        document
+            .as_object_mut()
+            .expect("state object")
+            .remove("snapshot_base");
+        fs::write(
+            &state_path,
+            serde_json::to_vec(&document).expect("encode rewound state"),
+        )
+        .await
+        .expect("write rewound state");
+
+        let store = RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+            .await
+            .expect("recover pre-selection state");
+        assert!(
+            !path.exists(),
+            "unselected generation reclaimed after validation"
+        );
+        {
+            let state = store.state.0.lock().await;
+            assert!(state.current_snapshot.is_none());
+            assert!(state.snapshot_base.is_none());
+            assert_eq!(state.current_snapshot_index, None);
+        }
+        assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION);
+        assert_eq!(
+            RootRange::new(dir.path())
+                .replay()
+                .await
+                .expect("replay after B4/B5 crash"),
+            expected_replay
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_v3_store_stays_v2_until_first_selection() {
+        // Design §9.2: documents stay v2 until the first snapshot
+        // selection, so a binary rollback during phase 1 still works.
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+
+        // Normal persists (append, apply) never flip the document.
+        assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION);
+        assert_eq!(persisted_snapshot_base(dir.path()), None);
+        let document: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.path().join("root-range").join(RAFT_STORE_FILE))
+                .await
+                .expect("read state"),
+        )
+        .expect("parse state");
+        assert!(document["current_snapshot"].is_null());
+        assert!(
+            document
+                .as_object()
+                .expect("state object")
+                .get("snapshot_base")
+                .is_none()
+        );
+
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied before snapshot");
+        let wal_len = harness.published_prefix().wal_len;
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        wait_for_snapshot_generation(&harness, applied).await;
+
+        // B5 is the first v3 write.
+        assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION_V3);
+        let base = persisted_snapshot_base(dir.path()).expect("selection base after B5");
+        assert_eq!(base.generation_index, applied.index);
+        assert_eq!(base.applied_normal_count, 3);
+        assert_eq!(base.snapshot_wal_len, wal_len);
+        assert_eq!(base.tail_tx_id, Some(15));
+        assert_eq!(base.tail_ts, Some(19));
+
+        // Later normal persists keep writing v3.
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION_V3);
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn v3_missing_snapshot_base_fails_before_mutation() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (state_path, wal_path, generation_path, _applied) =
+            selected_snapshot_store(dir.path()).await;
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).await.expect("read state"))
+                .expect("parse state");
+        document
+            .as_object_mut()
+            .expect("state object")
+            .remove("snapshot_base");
+        fs::write(
+            &state_path,
+            serde_json::to_vec(&document).expect("encode state"),
+        )
+        .await
+        .expect("write state");
+        append_unpublished_suffix(&wal_path).await;
+        let wal_before = fs::read(&wal_path).await.expect("read wal");
+        let state_before = fs::read(&state_path).await.expect("read state");
+
+        let error = RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+            .await
+            .expect_err("v3 with current_snapshot but no snapshot_base must fail");
+        assert!(error.to_string().contains("snapshot_base"), "{error}");
+        assert_eq!(fs::read(&wal_path).await.expect("read wal"), wal_before);
+        assert_eq!(
+            fs::read(&state_path).await.expect("read state"),
+            state_before
+        );
+        assert!(
+            generation_path.exists(),
+            "no reclamation after failed validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_header_selection_mismatch_fails_before_mutation() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (state_path, wal_path, generation_path, _applied) =
+            selected_snapshot_store(dir.path()).await;
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).await.expect("read state"))
+                .expect("parse state");
+        document["snapshot_base"]["applied_normal_count"] = serde_json::json!(99);
+        fs::write(
+            &state_path,
+            serde_json::to_vec(&document).expect("encode state"),
+        )
+        .await
+        .expect("write state");
+        append_unpublished_suffix(&wal_path).await;
+        let wal_before = fs::read(&wal_path).await.expect("read wal");
+        let state_before = fs::read(&state_path).await.expect("read state");
+
+        let error = RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+            .await
+            .expect_err("header/selection mismatch must fail");
+        assert!(
+            error.to_string().contains("applied_normal_count"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&wal_path).await.expect("read wal"), wal_before);
+        assert_eq!(
+            fs::read(&state_path).await.expect("read state"),
+            state_before
+        );
+        assert!(
+            generation_path.exists(),
+            "no reclamation after failed validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_snapshot_generation_missing_fails_before_mutation() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (state_path, wal_path, generation_path, _applied) =
+            selected_snapshot_store(dir.path()).await;
+        fs::remove_file(&generation_path)
+            .await
+            .expect("remove selected generation");
+        append_unpublished_suffix(&wal_path).await;
+        let wal_before = fs::read(&wal_path).await.expect("read wal");
+        let state_before = fs::read(&state_path).await.expect("read state");
+
+        let error = RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+            .await
+            .expect_err("missing selected generation must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("open selected snapshot generation"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&wal_path).await.expect("read wal"), wal_before);
+        assert_eq!(
+            fs::read(&state_path).await.expect("read state"),
+            state_before
+        );
     }
 }
