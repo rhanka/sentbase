@@ -5598,6 +5598,262 @@ mod tests {
 
     #[cfg(feature = "test-forward-auth")]
     #[tokio::test]
+    async fn round_6_lagging_follower_parse_bind_describe_copy_expire_and_recover() {
+        use std::time::Duration;
+
+        let cluster = RaftFollowerPgwireCluster::start(|leader| {
+            Arc::new(move |envelope| {
+                let leader = Arc::clone(&leader);
+                Box::pin(async move { leader.execute_forward_unit(envelope).await })
+            })
+        })
+        .await;
+
+        let mut leader_session = Session::open((*cluster.leader_shared).clone())
+            .await
+            .expect("leader session");
+        leader_session
+            .execute_sql("CREATE TABLE r6_base (id INT PRIMARY KEY)")
+            .await
+            .expect("create base table");
+        let base_wal = cluster
+            .leader_shared
+            .root_range()
+            .wal_byte_len()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster.follower_root.wal_byte_len().await.unwrap() < base_wal {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("follower applied base table");
+
+        let (mut stream1, _) = connect(cluster.follower_addr).await;
+        let (mut stream2, _) = connect(cluster.follower_addr).await;
+        let (mut stream3, _) = connect(cluster.follower_addr).await;
+
+        // Prepare and bind a named portal on stream1 and stream2 before pausing
+        // apply so Bind and Describe (Statement and Portal) can be exercised
+        // while lagging and under store-lock contention.
+        for stream in [&mut stream1, &mut stream2] {
+            let mut setup = Vec::new();
+            setup.extend_from_slice(&parse_msg("p_base", "SELECT id FROM r6_base", &[]));
+            setup.extend_from_slice(&bind_msg("portal_base", "p_base", &[], &[], &[]));
+            setup.extend_from_slice(&frame(b'H', &[]));
+            stream.write_all(&setup).await.unwrap();
+            assert_round_4_prefix(stream, b"12").await;
+        }
+        // stream2 enters BEGIN with min_applied == None so refresh_catalog_view
+        // skips wait_for_min_applied and hits applied_semantic_snapshot() directly.
+        assert_eq!(query_status(&mut stream2, "BEGIN").await, (b'T', None, 0));
+
+        // Phase 1: Pause follower apply and forward DDL on stream1, raising its
+        // session floor ahead of local publication.
+        let apply = cluster.follower_peer.pause_fixture_apply().await;
+        cluster.follower_shared.configure_write_deadline(500);
+        assert_eq!(
+            query(&mut stream1, "CREATE TABLE r6_lag (id INT PRIMARY KEY)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        assert_eq!(
+            query(&mut stream1, "ALTER TABLE r6_base ADD COLUMN note TEXT")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        let ddl_wal = cluster
+            .leader_shared
+            .root_range()
+            .wal_byte_len()
+            .await
+            .unwrap();
+        assert!(ddl_wal > base_wal);
+
+        cluster.follower_shared.configure_write_deadline(150);
+        for (label, msgs) in [
+            (
+                "describe portal while lagging",
+                vec![describe_msg(b'P', "portal_base")],
+            ),
+            (
+                "parse while lagging",
+                vec![parse_msg("p_lag", "SELECT id FROM r6_lag", &[])],
+            ),
+            (
+                "bind while lagging",
+                vec![bind_msg("", "p_base", &[], &[], &[])],
+            ),
+            (
+                "describe stmt while lagging",
+                vec![describe_msg(b'S', "p_base")],
+            ),
+        ] {
+            let frames =
+                tokio::time::timeout(Duration::from_secs(2), roundtrip(&mut stream1, msgs))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} timed out"));
+            assert_eq!(error_code_or_empty(&frames), "57P03", "{label}: {frames:?}");
+        }
+        let (_, copy_err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            query(&mut stream1, "COPY r6_lag FROM STDIN"),
+        )
+        .await
+        .expect("COPY while lagging timed out")
+        .unwrap();
+        assert_eq!(copy_err.as_deref(), Some("57P03"));
+
+        // Phase 2: Release apply, wait for publication to reach the new WAL
+        // length, then hold the Raft store mutex to simulate stalled append
+        // persistence during applied_semantic_snapshot().
+        drop(apply);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster.follower_root.wal_byte_len().await.unwrap() < ddl_wal {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("follower publication caught up");
+
+        let store_lock = cluster.follower_peer.lock_fixture_store().await;
+
+        // stream2 (min_applied == None, replay_txn == Some): Parse, Bind,
+        // Describe(S/P) go straight to applied_semantic_snapshot().
+        let frames = tokio::time::timeout(
+            Duration::from_secs(2),
+            roundtrip(&mut stream2, vec![describe_msg(b'P', "portal_base")]),
+        )
+        .await
+        .expect("Describe(P) must expire under store-lock contention");
+        assert_eq!(error_code_or_empty(&frames), "57P03", "{frames:?}");
+        for (label, msgs) in [
+            (
+                "parse under store lock",
+                vec![parse_msg("p_lag", "SELECT id FROM r6_lag", &[])],
+            ),
+            (
+                "bind under store lock",
+                vec![bind_msg("", "p_base", &[], &[], &[])],
+            ),
+            (
+                "describe stmt under store lock",
+                vec![describe_msg(b'S', "p_base")],
+            ),
+        ] {
+            assert_eq!(
+                query_status(&mut stream2, "ROLLBACK").await,
+                (b'I', None, 0)
+            );
+            assert_eq!(query_status(&mut stream2, "BEGIN").await, (b'T', None, 0));
+            let frames =
+                tokio::time::timeout(Duration::from_secs(2), roundtrip(&mut stream2, msgs))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} must expire under store-lock contention"));
+            assert_eq!(error_code_or_empty(&frames), "57P03", "{label}: {frames:?}");
+        }
+        assert_eq!(
+            query_status(&mut stream2, "ROLLBACK").await,
+            (b'I', None, 0)
+        );
+
+        // stream3 (min_applied == None, idle): COPY goes straight to
+        // applied_semantic_snapshot().
+        let (_, copy_lock_err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            query(&mut stream3, "COPY r6_lag FROM STDIN"),
+        )
+        .await
+        .expect("COPY must expire under store-lock contention")
+        .unwrap();
+        assert_eq!(copy_lock_err.as_deref(), Some("57P03"));
+
+        // stream1 (min_applied == Some, publication already caught up): store
+        // lock contention still returns 57P03 for Parse, Bind, Describe, COPY.
+        for (label, msgs) in [
+            (
+                "stream1 parse under store lock",
+                vec![parse_msg("p_lag", "SELECT id FROM r6_lag", &[])],
+            ),
+            (
+                "stream1 bind under store lock",
+                vec![bind_msg("", "p_base", &[], &[], &[])],
+            ),
+            (
+                "stream1 describe stmt under store lock",
+                vec![describe_msg(b'S', "p_base")],
+            ),
+        ] {
+            let frames =
+                tokio::time::timeout(Duration::from_secs(2), roundtrip(&mut stream1, msgs))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} timed out"));
+            assert_eq!(error_code_or_empty(&frames), "57P03", "{label}: {frames:?}");
+        }
+        let (_, s1_copy_err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            query(&mut stream1, "COPY r6_lag FROM STDIN"),
+        )
+        .await
+        .expect("stream1 COPY under store lock timed out")
+        .unwrap();
+        assert_eq!(s1_copy_err.as_deref(), Some("57P03"));
+
+        // Phase 3: Release the store lock and verify Parse, Bind, Describe and
+        // COPY all recover and observe the refreshed catalog.
+        drop(store_lock);
+        cluster.follower_shared.configure_write_deadline(5_000);
+
+        let frames = roundtrip(
+            &mut stream1,
+            vec![
+                parse_msg("p_lag", "SELECT id FROM r6_lag", &[]),
+                describe_msg(b'S', "p_lag"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "1tTZ", "{frames:?}");
+        assert_eq!(row_description_names(&frames), vec!["id"]);
+
+        let frames = roundtrip(
+            &mut stream1,
+            vec![
+                parse_msg("p_note", "SELECT id, note FROM r6_base", &[]),
+                bind_msg("portal_note", "p_note", &[], &[], &[]),
+                describe_msg(b'P', "portal_note"),
+            ],
+        )
+        .await;
+        assert_eq!(tags(&frames), "12TZ", "{frames:?}");
+        assert_eq!(row_description_names(&frames), vec!["id", "note"]);
+
+        let frames = roundtrip(&mut stream1, vec![bind_msg("", "p_base", &[], &[], &[])]).await;
+        assert_eq!(tags(&frames), "2Z", "{frames:?}");
+
+        start_copy(&mut stream1, "COPY r6_lag FROM STDIN")
+            .await
+            .unwrap();
+        send_copy_data(&mut stream1, "1\n").await.unwrap();
+        send_copy_done(&mut stream1).await.unwrap();
+        let (_, copy_ok_err, copy_tags) = read_query_results(&mut stream1).await.unwrap();
+        assert_eq!((copy_ok_err, copy_tags), (None, vec!["COPY 1".to_owned()]));
+
+        start_copy(&mut stream3, "COPY r6_lag FROM STDIN")
+            .await
+            .unwrap();
+        send_copy_data(&mut stream3, "2\n").await.unwrap();
+        send_copy_done(&mut stream3).await.unwrap();
+        let (_, s3_err, s3_tags) = read_query_results(&mut stream3).await.unwrap();
+        assert_eq!((s3_err, s3_tags), (None, vec!["COPY 1".to_owned()]));
+
+        cluster.shutdown().await;
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
     async fn round_6_extended_execute_propagates_deadline_across_sync_and_dispatch() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
