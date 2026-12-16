@@ -77,25 +77,25 @@ validates the whole retained history exactly as R1 does today.
 - No exceptions declared for this lot.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/raft09c` on `feat/raft-snapshot-select`, stacked on `feat/raft-snapshot-build` (PR #110).
-  - [ ] Read `build-common.md`, design sections 3, 4, 5, 7.1, 8.6, 9.2, 12 (09c), 14, 15.
-  - [ ] Declare scope boundaries above; no exceptions.
-- [ ] **Lot 1 — Store format v3 types and lazy versioned persist**
-  - [ ] `SnapshotBase` / `PendingWalRotation` document types; `RAFT_STORE_VERSION_V3 = 3` beside the kept v2 constant (the ODS1 header pin stays 2, so the 09a golden bytes do not move).
-  - [ ] `persist()` writes v3 only once a snapshot is selected; v2 documents keep their exact key set (`skip_serializing_if` on the new fields).
-- [ ] **Lot 2 — Snapshot-aware startup (R1', R2', R3')**
-  - [ ] `validate_persisted_state_matches_wal` accepts a selected snapshot in v3 (still rejects purge markers and a rotation intent), verifies the generation header/trailer, cross-checks header against `current_snapshot` + `snapshot_base` before decoding sections, then fully decodes (R1'(a)).
-  - [ ] Transitional cross-check (R2'): the full-WAL rebuild prefix at `L_s` must match the snapshot `(A, tail)`; the recovered replay is snapshot + suffix.
-  - [ ] `from_persisted` restores the in-memory generation registry from the selection; orphan reclamation (staging + unselected generations) runs only after validation and publish (R3').
-  - [ ] Fail-before-mutation tests in the `round7_*` style: v3 with missing `snapshot_base`, header/selection mismatch, missing generation file — files byte-identical afterwards.
-- [ ] **Lot 3 — B5 selection persist in the builder**
-  - [ ] After B4 rename + directory sync, persist v3 with `current_snapshot` + `snapshot_base` under the store mutex (re-checking `last_applied` still covers `L_s`), then register the generation and retire the previous file (B5/B6).
-  - [ ] Update the 09b assertions that pinned memory-only selection; restart matrix: selected snapshot with full WAL recovers the pre-restart state, crash between B4 and B5 (unselected generation) recovers the old state and reclaims the orphan.
-  - [ ] Lazy-v3 proof: a v2 store with snapshots never triggered stays v2 on disk after normal persists.
-- [ ] **Lot 4 — Golden v3 fixture**
-  - [ ] New golden v3 document under `raft/fixtures/`; decode test pins the selection fields (09a/0.9 golden style).
-- [ ] **Lot 5 — Final validation**
-  - [ ] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-build..HEAD` (with `SCOPE_RANGE` likewise) — one at a time, fleet lock outside / Rust lock inside.
-  - [ ] Small atomic commits via `make commit`; report at `.h2a/RAFT09C-REPORT.md`; `make clean-target`.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft09c` on `feat/raft-snapshot-select`, stacked on `feat/raft-snapshot-build` (PR #110).
+  - [x] Read `build-common.md`, design sections 3, 4, 5, 7.1, 8.6, 9.2, 12 (09c), 14, 15.
+  - [x] Declare scope boundaries above; no exceptions.
+- [x] **Lot 1 — Store format v3 types and lazy versioned persist**
+  - [x] `SnapshotBase` / `PendingWalRotation` document types; `RAFT_STORE_VERSION_V3 = 3` beside the kept v2 constant (the ODS1 header pin stays 2, so the 09a golden bytes do not move).
+  - [x] `persist()` writes v3 only once a snapshot is selected; v2 documents keep their exact key set (`skip_serializing_if` on the new fields).
+- [x] **Lot 2 — Snapshot-aware startup (R1', R2', R3')**
+  - [x] `validate_persisted_state_matches_wal` accepts a selected snapshot in v3 (still rejects purge markers and a rotation intent), verifies the generation header/trailer, cross-checks header against `current_snapshot` + `snapshot_base` before decoding sections, then fully decodes (R1'(a)).
+  - [x] Transitional cross-check (R2'): the full-WAL rebuild prefix at `L_s` must match the snapshot `(A, tail)`; the recovered replay is snapshot + suffix.
+  - [x] `from_persisted` restores the in-memory generation registry from the selection; orphan reclamation (staging + unselected generations) runs only after validation and publish (R3').
+  - [x] Fail-before-mutation tests in the `round7_*` style: v3 with missing `snapshot_base`, header/selection mismatch, missing generation file — files byte-identical afterwards.
+- [x] **Lot 3 — B5 selection persist in the builder**
+  - [x] After B4 rename + directory sync, persist v3 with `current_snapshot` + `snapshot_base` under the store mutex (re-checking `last_applied` still covers `L_s`), then register the generation and retire the previous file (B5/B6).
+  - [x] Update the 09b assertions that pinned memory-only selection; restart matrix: selected snapshot with full WAL recovers the pre-restart state, crash between B4 and B5 (unselected generation) recovers the old state and reclaims the orphan.
+  - [x] Lazy-v3 proof: a v2 store with snapshots never triggered stays v2 on disk after normal persists.
+- [x] **Lot 4 — Golden v3 fixture**
+  - [x] New golden v3 document under `raft/fixtures/`; decode test pins the selection fields (09a/0.9 golden style).
+- [x] **Lot 5 — Final validation**
+  - [x] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-build..HEAD` (with `SCOPE_RANGE` likewise) — one at a time, fleet lock outside / Rust lock inside.
+  - [x] Small atomic commits via `make commit`; report at `.h2a/RAFT09C-REPORT.md`; `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
