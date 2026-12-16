@@ -16,7 +16,7 @@ struct FkDependent {
 use crate::jsonb::{Jsonb, canonical_json_number};
 use opendb_common::{OpenDbError, OpenDbResult};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
 type RowUpdate = ((String, String), PendingFkUpdate);
@@ -66,6 +66,20 @@ struct CascadingUpdate<'a, 'reserve, 'budget> {
     budget: Option<&'a mut ReserveProjection<'budget>>,
 }
 
+// Snapshot field classification (ODB-RAFT-09a, spec UNVERIFIED-2).
+// Persisted in an ODS1 snapshot (see `RowProjection::from_snapshot_parts`):
+//   `Table.columns`, `Table.rows`, `Table.constraints`, `Table.indexes`,
+//   `Table.generation`, `Table.legacy_json_keys`,
+//   `ProjectedTables.entries` (the table map itself), and
+//   `RowProjection.next_table_generation`.
+// Runtime-only, decoded empty:
+//   `Table.reservations` and `ProjectedTables.reservations` hold
+//   `ProjectionReservation` budget tokens for executor work already in
+//   flight; cloning a projection drops them and equality ignores them,
+//   so a restored projection starts with none, exactly like a clone.
+// `legacy_json_keys` is persisted rather than runtime-only because it
+// changes primary-key conflict checks for rows stored under
+// pre-canonical JSON key spellings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Table {
     pub columns: Vec<ColumnDefinition>,
@@ -76,6 +90,21 @@ pub struct Table {
     pub generation: u64,
     legacy_json_keys: bool,
     reservations: ProjectionReservations,
+}
+
+/// Decoded parts of one table: every persisted `Table` field (see the
+/// classification comment on `Table`). `RowProjection::from_snapshot_parts`
+/// turns these back into a `Table` with empty runtime reservations,
+/// re-running the invariants `apply` maintains instead of trusting the
+/// stored bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableSnapshotParts {
+    pub columns: Vec<ColumnDefinition>,
+    pub rows: BTreeMap<String, BTreeMap<String, Value>>,
+    pub constraints: Vec<NamedConstraint>,
+    pub indexes: Vec<IndexDescriptor>,
+    pub generation: u64,
+    pub legacy_json_keys: bool,
 }
 
 pub enum ConflictArbiter {
@@ -1453,6 +1482,90 @@ impl RowProjection {
         self.tables.get(name).map(Arc::as_ref)
     }
 
+    /// Every table in name order (the backing map is a `BTreeMap`, so the
+    /// order is deterministic). Rows live in `Table::rows`, already in
+    /// physical-key order. This is the read-only iteration surface the
+    /// snapshot encoder streams; it never exposes a mutable borrow.
+    pub fn tables_in_name_order(&self) -> impl Iterator<Item = (&String, &Table)> {
+        self.tables
+            .entries
+            .iter()
+            .map(|(name, table)| (name, table.as_ref()))
+    }
+
+    /// Build a projection from decoded snapshot parts, restoring table
+    /// generations verbatim (generation assignment is not re-run) and
+    /// rejecting anything `apply` would not have produced: duplicate or
+    /// empty table/column names, an invalid primary-key shape, unknown
+    /// constraint/index columns, duplicate constraint/index names, a
+    /// zero or duplicate generation, a row whose columns or value types
+    /// do not match the schema, a NULL primary-key value, a stored row
+    /// key that does not re-encode from the row's primary-key values
+    /// (a legacy JSON spelling is accepted only when the table carries
+    /// `legacy_json_keys` and the stored key normalizes to the projected
+    /// key), and a `next_table_generation` below any restored
+    /// generation. (The counter holds the last assigned generation:
+    /// creation increments it before assigning, so equality with the
+    /// newest live table is the normal shape and the next creation
+    /// still lands strictly above every restored generation.)
+    pub fn from_snapshot_parts(
+        tables: impl IntoIterator<Item = (String, TableSnapshotParts)>,
+        next_table_generation: u64,
+    ) -> OpenDbResult<Self> {
+        let mut entries: BTreeMap<String, Arc<Table>> = BTreeMap::new();
+        let mut generations: BTreeSet<u64> = BTreeSet::new();
+        for (name, parts) in tables {
+            if name.trim().is_empty() {
+                return Err(OpenDbError::InvalidInput(
+                    "snapshot table name must not be empty".to_owned(),
+                ));
+            }
+            if entries.contains_key(&name) {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "duplicate snapshot table {name}"
+                )));
+            }
+            if parts.generation == 0 {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "snapshot table {name} has generation zero"
+                )));
+            }
+            if !generations.insert(parts.generation) {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "duplicate snapshot table generation {}",
+                    parts.generation
+                )));
+            }
+            validate_snapshot_table_parts(&name, &parts)?;
+            let table = Table {
+                columns: parts.columns,
+                rows: parts.rows,
+                constraints: parts.constraints,
+                indexes: parts.indexes,
+                generation: parts.generation,
+                legacy_json_keys: parts.legacy_json_keys,
+                reservations: ProjectionReservations::default(),
+            };
+            validate_snapshot_table_rows(&name, &table)?;
+            entries.insert(name, Arc::new(table));
+        }
+        if let Some(max_generation) = generations.last()
+            && next_table_generation < *max_generation
+        {
+            return Err(OpenDbError::InvalidInput(format!(
+                "snapshot next_table_generation {next_table_generation} is below \
+                 restored generation {max_generation}"
+            )));
+        }
+        Ok(Self {
+            tables: Arc::new(ProjectedTables {
+                entries,
+                reservations: ProjectionReservations::default(),
+            }),
+            next_table_generation,
+        })
+    }
+
     fn table_index_mut(
         &mut self,
         budget: &mut Option<&mut ReserveProjection<'_>>,
@@ -1509,6 +1622,122 @@ fn copy_table<'table>(
     let table = Arc::make_mut(table);
     table.reservations.0.extend(reservation);
     Ok(table)
+}
+
+/// Schema invariants `apply` maintains for a created table, re-checked
+/// for decoded snapshot parts (see `RowProjection::from_snapshot_parts`).
+fn validate_snapshot_table_parts(name: &str, parts: &TableSnapshotParts) -> OpenDbResult<()> {
+    let invalid =
+        |detail: String| OpenDbError::InvalidInput(format!("snapshot table {name}: {detail}"));
+    if parts.columns.is_empty() {
+        return Err(invalid("requires at least one column".to_owned()));
+    }
+    let mut column_names: BTreeSet<&str> = BTreeSet::new();
+    let mut positions: Vec<Option<usize>> = Vec::new();
+    for column in &parts.columns {
+        if column.name.trim().is_empty() || !column_names.insert(column.name.as_str()) {
+            return Err(invalid(format!(
+                "empty or duplicate column {}",
+                column.name
+            )));
+        }
+        if column.primary_key {
+            if column.primary_key_position.is_some() && column.nullable {
+                return Err(invalid(format!(
+                    "primary key column {} must be NOT NULL",
+                    column.name
+                )));
+            }
+            positions.push(column.primary_key_position);
+        } else if column.primary_key_position.is_some() {
+            return Err(invalid(format!(
+                "non-key column {} has a primary key position",
+                column.name
+            )));
+        }
+    }
+    positions.sort_unstable();
+    if positions != [None]
+        && (positions.len() < 2 || positions.iter().copied().ne((0..positions.len()).map(Some)))
+    {
+        return Err(invalid("requires a valid primary key".to_owned()));
+    }
+    let mut constraint_names: BTreeSet<&str> = BTreeSet::new();
+    for constraint in &parts.constraints {
+        if !constraint_names.insert(constraint.name.as_str()) {
+            return Err(invalid(format!("duplicate constraint {}", constraint.name)));
+        }
+        let columns = match &constraint.kind {
+            ConstraintKind::Unique { columns } => columns,
+            ConstraintKind::ForeignKey { columns, .. } => columns,
+        };
+        for column in columns {
+            if !column_names.contains(column.as_str()) {
+                return Err(invalid(format!(
+                    "constraint {} references unknown column {column}",
+                    constraint.name
+                )));
+            }
+        }
+    }
+    let mut index_names: BTreeSet<&str> = BTreeSet::new();
+    for index in &parts.indexes {
+        if !index_names.insert(index.name.as_str()) {
+            return Err(invalid(format!("duplicate index {}", index.name)));
+        }
+        for column in &index.columns {
+            if !column_names.contains(column.as_str()) {
+                return Err(invalid(format!(
+                    "index {} references unknown column {column}",
+                    index.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Row invariants `apply` maintains for inserted rows, re-checked for
+/// decoded snapshot parts (see `RowProjection::from_snapshot_parts`).
+fn validate_snapshot_table_rows(name: &str, table: &Table) -> OpenDbResult<()> {
+    let invalid =
+        |detail: String| OpenDbError::InvalidInput(format!("snapshot table {name}: {detail}"));
+    for (key, row) in &table.rows {
+        if row.len() != table.columns.len() {
+            return Err(invalid(format!(
+                "row {key} column set does not match the table schema"
+            )));
+        }
+        for column in &table.columns {
+            let value = row
+                .get(&column.name)
+                .ok_or_else(|| invalid(format!("row {key} is missing column {}", column.name)))?;
+            if column.primary_key && value.is_null() {
+                return Err(invalid(format!(
+                    "row {key} has NULL primary key column {}",
+                    column.name
+                )));
+            }
+            if !value_matches_type(value, &column.data_type) {
+                return Err(invalid(format!(
+                    "row {key} value for column {} does not match {:?}",
+                    column.name, column.data_type
+                )));
+            }
+        }
+        let projected = table
+            .row_key(|_, column| row.get(&column.name))
+            .ok_or_else(|| invalid(format!("row {key} primary key must not contain NULL")))?;
+        if projected != *key
+            && !(table.legacy_json_keys
+                && table.normalize_stored_key(key).as_deref() == Some(projected.as_str()))
+        {
+            return Err(invalid(format!(
+                "stored row key {key} does not re-encode to the primary key {projected}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn relation_exists(name: &str) -> OpenDbError {
@@ -2880,5 +3109,229 @@ mod tests {
         assert_eq!(accounts.constraints.len(), 1);
         assert_eq!(accounts.indexes.len(), 1);
         assert_eq!(accounts.indexes[0].name, "accounts_name_idx");
+    }
+
+    /// UNVERIFIED-1 pin (ODB-RAFT-09a): the snapshot builder reads a
+    /// pinned projection while apply works on a clone, so every mutation
+    /// kind must be copy-on-write at table granularity. The pinned value
+    /// is compared both to its pre-clone clone and to concrete facts, so
+    /// an in-place mutation that also rewrote the clone comparison could
+    /// not pass unnoticed.
+    #[test]
+    fn pinned_projection_survives_clone_apply_of_every_mutation_kind() {
+        let record = |tx_id: u64, mutation: Mutation| {
+            CommitRecord::new(
+                TransactionId(tx_id),
+                LogicalTimestamp(tx_id),
+                vec![mutation],
+            )
+        };
+        let json_insert = |tx_id: u64, stored_key: &str, number: f64| {
+            // Records built today are marked semantic; a legacy-spelled
+            // stored key only replays unmarked, as in the WAL fixtures.
+            let mut record = record(
+                tx_id,
+                Mutation::InsertRow {
+                    table: "jp".to_owned(),
+                    key: stored_key.to_owned(),
+                    values: vec![
+                        ColumnValue {
+                            column: "id".to_owned(),
+                            value: Value::Json(serde_json::json!(number)),
+                        },
+                        ColumnValue {
+                            column: "v".to_owned(),
+                            value: Value::Int64(7),
+                        },
+                    ],
+                },
+            );
+            record.semantic_jsonb_keys = false;
+            record
+        };
+        let pinned = RowProjection::rebuild(&[
+            create_accounts_record(1),
+            create_orders_record(2),
+            alter_orders_record(
+                3,
+                AlterTableOp::AddConstraint(fk_constraint(
+                    "orders_account_fk",
+                    ReferentialAction::Cascade,
+                )),
+            ),
+            record(
+                4,
+                Mutation::CreateTable {
+                    table: "jp".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Json),
+                        ColumnDefinition::new("v", ColumnType::Int64),
+                    ],
+                },
+            ),
+            insert_account_record(5, "1"),
+            insert_account_record(6, "2"),
+            insert_order_record(7, 10, 1),
+            json_insert(8, "1.0", 1.0),
+        ])
+        .expect("rebuild pinned");
+        let pinned_before = pinned.clone();
+
+        let mut working = pinned.clone();
+        working
+            .apply(&insert_account_record(9, "3"))
+            .expect("insert");
+        working
+            .apply(&record(
+                10,
+                Mutation::UpdateRow {
+                    table: "accounts".to_owned(),
+                    key: "1".to_owned(),
+                    assignments: vec![ColumnValue {
+                        column: "name".to_owned(),
+                        value: Value::Text("Grace".to_owned()),
+                    }],
+                },
+            ))
+            .expect("update");
+        working
+            .apply(&json_insert(11, "2.00", 2.0))
+            .expect("legacy-key insert");
+        working
+            .apply(&delete_record(12, "accounts", "1"))
+            .expect("cascade delete");
+        working
+            .apply(&record(
+                13,
+                Mutation::CreateTable {
+                    table: "temp".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        ColumnDefinition::new("v", ColumnType::Text),
+                    ],
+                },
+            ))
+            .expect("create temp");
+        working
+            .apply(&record(
+                14,
+                Mutation::InsertRow {
+                    table: "temp".to_owned(),
+                    key: "1".to_owned(),
+                    values: vec![
+                        ColumnValue {
+                            column: "id".to_owned(),
+                            value: Value::Int64(1),
+                        },
+                        ColumnValue {
+                            column: "v".to_owned(),
+                            value: Value::Text("x".to_owned()),
+                        },
+                    ],
+                },
+            ))
+            .expect("insert temp");
+        working
+            .apply(&record(
+                15,
+                Mutation::TruncateTable {
+                    table: "temp".to_owned(),
+                },
+            ))
+            .expect("truncate temp");
+        let alter_temp = |tx_id: u64, op: AlterTableOp| {
+            record(
+                tx_id,
+                Mutation::AlterTable {
+                    table: "temp".to_owned(),
+                    op,
+                },
+            )
+        };
+        working
+            .apply(&alter_temp(
+                16,
+                AlterTableOp::AddColumn(ColumnDefinition::new("extra", ColumnType::Int64)),
+            ))
+            .expect("add column");
+        working
+            .apply(&alter_temp(
+                17,
+                AlterTableOp::RenameColumn {
+                    from: "v".to_owned(),
+                    to: "w".to_owned(),
+                },
+            ))
+            .expect("rename column");
+        working
+            .apply(&alter_temp(
+                18,
+                AlterTableOp::AddIndex(IndexDescriptor {
+                    name: "temp_w_idx".to_owned(),
+                    columns: vec!["w".to_owned()],
+                    unique: false,
+                    if_not_exists: false,
+                }),
+            ))
+            .expect("add index");
+        working
+            .apply(&alter_temp(
+                19,
+                AlterTableOp::RenameTable {
+                    to: "temp2".to_owned(),
+                    preserve_primary_key_name: false,
+                    update_foreign_key_references: false,
+                },
+            ))
+            .expect("rename table");
+        working
+            .apply(&record(
+                20,
+                Mutation::DropTable {
+                    table: "temp2".to_owned(),
+                },
+            ))
+            .expect("drop table");
+        working
+            .apply(&record(
+                21,
+                Mutation::AlterTable {
+                    table: "accounts".to_owned(),
+                    op: AlterTableOp::RenameTable {
+                        to: "people".to_owned(),
+                        preserve_primary_key_name: false,
+                        update_foreign_key_references: true,
+                    },
+                },
+            ))
+            .expect("rename accounts");
+
+        assert_eq!(pinned, pinned_before);
+        assert_ne!(working, pinned);
+        assert_eq!(pinned.last_table_generation(), 3);
+        let accounts = pinned.table("accounts").expect("pinned accounts");
+        assert_eq!(accounts.rows.len(), 2);
+        assert_eq!(
+            accounts.rows.get("1").and_then(|row| row.get("name")),
+            Some(&Value::Text("Ada".to_owned()))
+        );
+        assert_eq!(accounts.columns.len(), 2);
+        let orders = pinned.table("orders").expect("pinned orders");
+        assert_eq!(orders.rows.len(), 1);
+        assert_eq!(
+            orders.rows.get("10").and_then(|row| row.get("account_id")),
+            Some(&Value::Int64(1))
+        );
+        assert_eq!(orders.constraints.len(), 1);
+        let jp = pinned.table("jp").expect("pinned jp");
+        assert_eq!(jp.rows.len(), 1);
+        assert!(jp.has_legacy_json_keys());
+        assert!(pinned.table("temp").is_none());
+        assert!(pinned.table("people").is_none());
+
+        let people = working.table("people").expect("working people");
+        assert_eq!(people.rows.len(), 2);
+        assert!(working.table("orders").unwrap().rows.is_empty());
+        assert!(working.table("temp2").is_none());
     }
 }

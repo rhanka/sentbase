@@ -89,6 +89,44 @@ impl RangeCatalog {
         self.descriptors.get(&range_id)
     }
 
+    /// Every descriptor by range id (the `BTreeMap` order is
+    /// deterministic). Read-only enumeration surface for the snapshot
+    /// encoder; inactive descriptors are included, unlike
+    /// `active_range_ids`.
+    pub fn descriptors(&self) -> &BTreeMap<RangeId, RangeDescriptor> {
+        &self.descriptors
+    }
+
+    /// Build a catalog from decoded snapshot parts, re-running the
+    /// descriptor and graph invariants `apply` maintains (shape, parent
+    /// graph, root descriptor, active sibling ranges) and requiring
+    /// each map key to equal its descriptor's range id.
+    pub fn from_snapshot_parts(
+        descriptors: BTreeMap<RangeId, RangeDescriptor>,
+        active_range_ids: BTreeSet<RangeId>,
+        split_history: Vec<RangeSplit>,
+        merge_history: Vec<RangeMerge>,
+    ) -> OpenDbResult<Self> {
+        for (range_id, descriptor) in &descriptors {
+            if *range_id != descriptor.range_id {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "range catalog key {range_id:?} does not match descriptor {:?}",
+                    descriptor.range_id
+                )));
+            }
+            validate_descriptor_shape(descriptor)?;
+        }
+        validate_parent_graph(&descriptors)?;
+        validate_root_descriptor(&descriptors)?;
+        validate_active_sibling_ranges(&descriptors, &active_range_ids)?;
+        Ok(Self {
+            descriptors,
+            active_range_ids,
+            split_history,
+            merge_history,
+        })
+    }
+
     pub fn route_key(&self, key: &str) -> Option<&RangeDescriptor> {
         self.active_range_ids
             .iter()
