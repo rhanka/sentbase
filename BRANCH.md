@@ -260,6 +260,6 @@ ODB-RAFT-11).
 
 ## PR #106 review (round 7)
 
-- [ ] **Lot R7 — COPY deadline propagation and discovery-deadline retry recheck**
+- [x] **Lot R7 — COPY deadline propagation and discovery-deadline retry recheck**
   - [x] Preserve `UnitDeadlines` captured at statement receipt across catalog synchronization and `CopyDone` dispatch in both extended and simple COPY paths (`run_statement_with_deadlines`), with extended and simple COPY regressions (P2-1).
-  - [ ] Recheck the absolute discovery deadline `R` before/after retry backoff sleeps in `database.rs`, returning the last definite outcome on expiry while keeping the initial-attempt exception for zero retry, with a backoff-crossing-`R` regression (P2-2).
+  - [x] Recheck the absolute discovery deadline `R` before/after retry backoff sleeps in `database.rs`, returning the last definite outcome on expiry while keeping the initial-attempt exception for zero retry, with a backoff-crossing-`R` regression (P2-2).
