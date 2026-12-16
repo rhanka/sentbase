@@ -143,9 +143,7 @@ impl From<SnapshotError> for io::Error {
     fn from(error: SnapshotError) -> Self {
         match error {
             SnapshotError::Io(error) => error,
-            SnapshotError::Invalid(message) => {
-                io::Error::new(io::ErrorKind::InvalidData, message)
-            }
+            SnapshotError::Invalid(message) => io::Error::new(io::ErrorKind::InvalidData, message),
         }
     }
 }
