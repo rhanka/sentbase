@@ -556,26 +556,35 @@ switch (§9):
    automatic policy stays off. The watchdog runs inside `apply()` after
    publish (threshold check only; the trigger itself is a bounded send to
    RaftCore), never inside the proposal lane.
-3. **Manual/forced.** When replication needs a snapshot for a follower whose
-   next index is below the purged point, openraft requests a builder with
-   `force = true` via `try_create_snapshot_builder`. The implementation must
-   return a builder then; returning `None` is reserved for policy-triggered
-   builds under load shedding (§10).
+3. **Manual.** `raft.trigger().snapshot()` (tests, the byte watchdog, an
+   operator path later). openraft forwards it to the same
+   `try_create_snapshot_builder(false)` call as the policy trigger
+   (`raft/trigger.rs`), so manual requests get exactly the §6.3 treatment —
+   including a `None` deferral while a background build runs. Replication is
+   *not* a build trigger in 0.10.2: a follower below the purge point is served
+   from `get_current_snapshot()` (§2.5), which Rule S-2 guarantees is populated
+   before anything it needs can be purged. The one `force = true` caller is
+   startup's `get_initial_state()` (§6.4).
 
 Only one build runs at a time per node (a store-owned build slot). A trigger
 that fires during a build records the newest applied index seen and is
 re-evaluated when the build finishes, instead of queueing a second encode of
-nearly the same state.
+nearly the same state. While any voter is marked snapshot-incapable (D-3,
+§9.2), all three triggers are suppressed before they start a build — that,
+not a purge refusal, is the D-3 mechanism.
 
 ### 6.2 Consistent view
 
-`get_snapshot_builder()` takes the store mutex only long enough to read
-`(last_applied, last_membership, A)` and pin the matching applied view
-`Arc<SemanticAppendSnapshot>` through the same path readers use
-(`cached_applied_projection(published.wal_len)`). It then releases the mutex
-and returns a builder owning `{ meta, Arc<SemanticAppendSnapshot>, paths,
-config }`. `build_snapshot()` streams sections from the pinned view on a
-blocking task (`spawn_blocking`, as `RetainedLog::load` and
+Pinning (step B1 in §6.3) takes the store mutex only long enough to read
+`(last_applied, last_membership, A)`, the current `wal_base` (§7.1), and pin
+the matching applied view `Arc<SemanticAppendSnapshot>` through the same path
+readers use (`cached_applied_projection` on the published watermark, §8.5).
+It records the *absolute* WAL boundary of the pin,
+`wal_abs_s = wal_base.wal_abs_offset + pinned.wal_len`, under the same lock;
+absolute offsets stay meaningful across any rotation that runs while the
+encode proceeds, where the pinned file-relative `wal_len` would go stale.
+The mutex is then released and the encode streams sections from the pinned
+view on a blocking task (`spawn_blocking`, as `RetainedLog::load` and
 `write_state_file_atomic` already do for file work). Apply proceeds
 concurrently: it clones-and-mutates its own working snapshot
 (`semantic_snapshot_for_append()` clones the pinned value;
@@ -593,16 +602,61 @@ any path mutates shared state in place, 09a fixes that path to `Arc::make_mut`
 semantics before any builder ships — that fix is in-scope for 09a and is the
 kind of same-root-cause place that must not be left as a finding.
 
-### 6.3 Build and persistence steps (crash points B1-B6)
+### 6.3 Background build with prebuilt handoff (crash points B1-B6)
 
-All steps run without the store mutex except B5's selection:
+r1 ran B1-B6 inside `build_snapshot()` and returned `Err(io::Error)` on
+failure, expecting openraft to retry. In 0.10.2 that error is
+`Fatal::StorageError` (§2.5): one `ENOSPC` during encode would stop the node,
+and disk pressure shared by all voters could stop every core at once. The
+built 09b's mitigation — deferring only builds whose staging file cannot be
+*created* — still left every mid-encode, sync, verify and rename failure on
+the fatal path, and its writability probe even reported success on
+`AlreadyExists` without testing writability. Two conductor alternatives were
+considered and rejected: a free-space precheck alone (kept below as preflight,
+but an estimate cannot close the race with concurrent WAL growth), and
+"return the previously selected generation when the new build fails" (there
+may be no previous generation; it reports success for a build that did not
+happen; and on the startup `force` path it could hand back a snapshot that
+does not cover the purged logs). r2 therefore inverts the flow: **all fallible
+work happens in a store-owned background task, and the builder openraft
+receives has nothing left that can fail.**
 
-- B1. Pin `(L_s, membership, A_s, Arc<SemanticAppendSnapshot>)` under the
-  store mutex; release it. If `L_s` equals the already-selected snapshot's
-  `last_log_id`, return the existing generation (idempotent rebuild).
+`try_create_snapshot_builder(false)` (the only runtime entry, §2.5) never
+blocks the state-machine worker and implements this state machine under the
+store's build slot:
+
+1. **Completed slot populated** — a finished background build left
+   `(meta, generation_index)` there. Take it, open the generation file under
+   the store mutex with its loan incremented (§5.3), and return
+   `Some(PrebuiltBuilder { meta, file: SnapshotFile })`.
+   `PrebuiltBuilder::build_snapshot()` performs no I/O at all: it moves the
+   pre-opened handle (fresh, at offset 0) into `Snapshot { meta, snapshot }`
+   and returns `Ok`. There is no encode, no open-by-path and no seek left to
+   fail, so the §2.5 fatal path is unreachable from a build.
+2. **Build already running** — return `None` immediately.
+   openraft records `BuildSnapshotDone(None)` and clears its building flag;
+   apply is untouched. The running build's completion (step B6 below)
+   re-triggers openraft, so the deferral costs no extra `LogsSinceLast`
+   window.
+3. **Idle** — run preflight (snapshots enabled and not D-3-suppressed,
+   `last_applied` present and ahead of the selected snapshot, free-space
+   floor §10, staged-size budget). If preflight fails, record the reason in
+   the build metrics (`lastError`, §10.3) and return `None`. Otherwise do B1
+   (pin under the mutex, §6.2), spawn the background task for B2-B5, and
+   return `None`.
+
+All build steps run without the store mutex except B1's pin and B5's
+selection:
+
+- B1. Pin `(L_s, membership, A_s, wal_abs_s, Arc<SemanticAppendSnapshot>)`
+  under the store mutex (§6.2); release it. If `L_s` equals the
+  already-selected snapshot's `last_log_id` *as a full ID*, skip the build:
+  the selected generation already answers `get_current_snapshot()`, and
+  reporting the same meta again would be ignored by the engine anyway.
 - B2. Encode to `snapshot-<index>.odsn.tmp`: header, catalog, manifest, per
   table schema+rows in deterministic order, end section, trailer. Chunked
-  writes with one reused buffer (Rule S-6). Encoding reads only the pinned
+  writes with one reused buffer (Rule S-6), staged bytes counted against
+  `OPENDB_RAFT_SNAPSHOT_MAX_BYTES` (§10). Encoding reads only the pinned
   view.
 - B3. `sync_all` the staging file. Then self-verify cheaply: re-read header
   and trailer, check CRCs and counts. (Full decode-compare against rebuild is
@@ -610,27 +664,92 @@ All steps run without the store mutex except B5's selection:
 - B4. Rename staging to `snapshot-<index>.odsn`; sync the parent directory
   (`sync_directory()`, existing helper). The generation is now durable but
   not yet selected.
-- B5. Take the store mutex; re-check that `last_applied` still covers `L_s`
-  (it can only have advanced; a snapshot is never selected for a rolled-back
-  prefix because `L_s` was applied, and applied entries are committed by
-  definition). Persist `raft-state.json` v3 with `current_snapshot` set to
-  the openraft `SnapshotMeta` and the generation reference (§7.1) — one
-  atomic replacement via the existing `persist()` path. Selection is durable
-  when that persist returns (file sync + rename + directory sync inside
-  `write_state_file_atomic`).
-- B6. Return `Snapshot { meta, snapshot: File }` to openraft. Unlink the
-  previously selected generation (§5.3) after B5. Purge is **not** part of
-  building; openraft drives it separately (§7).
+- B5. Take the store mutex and select, in this order:
+  1. *Supersede check.* Require `last_applied >= L_s` (full-ID order) and
+     `current_snapshot.last_log_id < L_s` and `last_purged_log_id < L_s`. The
+     r1 check (`last_applied` only) let a slow encode overwrite a newer
+     snapshot installed from the leader (§8.3) backwards; openraft's engine
+     would ignore the regression, but our persisted selection and startup
+     decode would not. If the check fails, this build lost the race: unlink
+     the new generation file (unless its path *is* the selected generation's
+     path — same index installed concurrently; B4's atomic rename already
+     swapped in an equivalent encoding of the same prefix, so keep the file),
+     clear the build slot, and exit silently. No completed slot, no error.
+  2. *Persist before publishing.* Build the candidate v3 document
+     (`current_snapshot`, `snapshot_base` with `wal_abs_offset = wal_abs_s`,
+     rejections pruned to indices `> L_s.index` per §7.2) and persist it
+     through `write_state_file_atomic` *without* mutating the in-memory
+     selection first. The built 09c mutated `current_snapshot` /
+     `snapshot_base` / `store_version` and then persisted, so a pre-rename
+     failure left memory ahead of disk for a later unrelated `persist()` to
+     flush. On `Ok`, swap the candidate into memory under the same lock hold.
+     On `Err`: if the rename inside the atomic write already committed and
+     only the directory sync failed, the outcome is ambiguous — set
+     `apply_failed = true` (the store requires recovery, F-10) rather than
+     guess; if the failure is provably pre-rename, discard the candidate,
+     leave memory untouched, record the build failure, and exit. Either way
+     openraft is never notified: this all runs in the background task.
+     `write_state_file_atomic` must therefore report which side of the rename
+     a failure fell on (§12 names this for the 09c rework).
+  3. Register the generation (§5.3), set
+     `wal_unrotated = wal_abs_s - wal_base.wal_abs_offset` (derived, §7.1;
+     `>= 0` because rotation never passes the selected boundary), store
+     `(meta, generation_index)` in the completed slot.
+- B6. Retire the previously selected generation per §5.3 (unlink-eligible once
+  its loans drain), clear the build slot, and nudge openraft: the store
+  exposes a completion `Notify`, and the harness owns a small forwarder task
+  that awaits it and calls `raft.trigger().snapshot()`. (The store cannot
+  hold the `Raft` handle — the state machine type is part of it — so the
+  nudge crosses this one `Notify`; the harness spawns the forwarder right
+  after `Raft::new`.) openraft then pulls the `PrebuiltBuilder` (case 1
+  above), records `BuildSnapshotDone(Some(meta))` and schedules purge (§7).
+  Purge and WAL rotation are **not** part of building; rotation is attempted
+  after B5 as its own step (§7.3) and its failure never fails the build.
+
+Failure handling inside the background task is uniform: any B2-B4 error
+(encode error, section-cap overflow, `MAX_BYTES`, `ENOSPC`, B3 CRC mismatch,
+rename/sync failure) deletes the staging file, increments
+`snapshot_build_failures`, records `lastError`, clears the build slot and
+exits. openraft hears nothing, apply never stopped, and the next trigger —
+the next `LogsSinceLast` window or byte-watchdog crossing — starts a fresh
+build from the then-current state. There is no writability probe anymore:
+preflight's cheap checks run before spawning, and everything else is learned
+by trying, off the fatal path. A fault-injection test that fails the encode
+*mid-stream* (not just at staging creation) and proves apply stays green is a
+09b rework acceptance item (§12).
 
 Crash matrix: before B4, only a `.tmp` orphan exists (reclaimed at startup).
 Between B4 and B5, a durable-but-unselected generation exists; startup keeps
 the previously selected snapshot (or none) and treats the new file as an
-orphan. After B5, the new generation is selected; the old file may or may not
-be unlinked yet — both states validate. At no point is the live WAL or the
-retained log touched by building, so a failed build costs disk scratch only.
-Build failure (encode error, ENOSPC, CRC mismatch at B3) deletes the staging
-file, records the failure in metrics (§10) and returns an `io::Error` to
-openraft, which retries per its own snapshot scheduling; apply is unaffected.
+orphan. After B5's persist, the new generation is selected whether or not the
+process lived to report it — startup recovers from the selection record
+(§8.6) and `get_current_snapshot()` agrees; whether openraft had already
+scheduled purge from it is immaterial because purge is idempotent. The old
+generation may or may not be unlinked yet — both states validate. At no
+point is the live WAL or the retained log touched by building, so a failed
+or crashed build costs disk scratch only.
+
+### 6.4 The startup `force = true` path
+
+`try_create_snapshot_builder(true)` is called only by
+`StorageHelper::get_initial_state()` before `Raft::new` returns, and it
+`unwrap`s the result (§2.5), so this path must always return `Some` and may
+legitimately abort startup on failure — there is no running core to protect
+yet. It behaves as follows:
+
+- If the completed slot or the selected generation already covers
+  `last_purged_log_id`, return the `PrebuiltBuilder` over it. Under Rule S-2
+  (`last_purged_log_id <= current_snapshot.last_log_id`) this is the normal
+  case — in fact the helper only enters its rebuild branch when
+  `get_current_snapshot()` returned `None` or a snapshot behind the purge
+  point, which for this persistent store means the selected generation file
+  was lost outside our protocol.
+- Otherwise pin the recovered applied view (startup recovery §8.6 has already
+  rebuilt it) and run B2-B5 *synchronously* in `build_snapshot()`. A failure
+  aborts startup before serving: the node has purged logs no snapshot covers
+  and cannot answer replication honestly until it can snapshot. This is the
+  one place a build error is allowed to be fatal, and it is fatal *at
+  startup*, in the same posture as an R1 validation failure.
 
 ## 7. Log purge and WAL rotation
 
