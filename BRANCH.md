@@ -257,3 +257,9 @@ ODB-RAFT-11).
   - [x] Capture Extended Execute deadlines at statement receipt and propagate them through catalog synchronization and dispatch (P2-1).
   - [x] Add pgwire-level regressions for Parse, Bind, Describe, and COPY on a lagging follower covering expiry (`57P03`) and recovery after catch-up, including Raft store-lock contention (P2-2).
   - [x] Pass all gates (`make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution`) and record results in `.h2a/RAFT08-R6-REPORT.md`.
+
+## PR #106 review (round 7)
+
+- [ ] **Lot R7 — COPY deadline propagation and discovery-deadline retry recheck**
+  - [x] Preserve `UnitDeadlines` captured at statement receipt across catalog synchronization and `CopyDone` dispatch in both extended and simple COPY paths (`run_statement_with_deadlines`), with extended and simple COPY regressions (P2-1).
+  - [ ] Recheck the absolute discovery deadline `R` before/after retry backoff sleeps in `database.rs`, returning the last definite outcome on expiry while keeping the initial-attempt exception for zero retry, with a backoff-crossing-`R` regression (P2-2).
