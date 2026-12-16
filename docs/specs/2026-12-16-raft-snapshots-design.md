@@ -301,10 +301,10 @@ entry `L_s + 1` through the unchanged S2-S5 path. Concretely:
 | `applied_normal_count = A_s` | `applied_normal_count` | `base_records` checks and `apply_normal_entry` prefix-length checks continue from `A_s` |
 | ID tail `(tx_id, ts)`, `last_split`, `last_merge` | `SemanticReplay::{tail, last_split, last_merge}` | ID stamping (`stamp_group_ids`) and strictly-increasing validation continue without the prefix records |
 | Bootstrap replica node IDs | `RootRange::bootstrap_replica_node_ids` | `expected_bootstrap_record()` validation for any later full replay; also detects installing a snapshot from a different cluster incarnation |
-| Materialized tables: per table, column definitions, constraints/indexes as held by `RowProjection`, table generation, and every live row (physical key plus column values) | `SemanticReplay::projection` | The SQL-visible data. Dead history (updated/deleted row versions, dropped tables) is exactly what compaction drops |
+| Materialized tables: per table, column definitions, constraints/indexes as held by `RowProjection`, table generation, `legacy_json_keys`, and every live row (physical key plus column values) | `SemanticReplay::projection` | The SQL-visible data. Dead history (updated/deleted row versions, dropped tables) is exactly what compaction drops. `legacy_json_keys` (below) decides how stored keys are validated and how future duplicate-PK checks behave |
 | `next_table_generation` | `RowProjection::next_table_generation` (`last_table_generation()`) | COPY guards and forward catalog generations must not reuse a generation after restore |
-| Range catalog state | `SemanticReplay::range_catalog` | Routing and descriptor validation; already `Serialize`/`Deserialize` |
-| Archive manifest state | `SemanticReplay::archive_manifest` | Archive/recovery pointers; already `Serialize`/`Deserialize` |
+| Range catalog state | `SemanticReplay::range_catalog` | Routing and descriptor validation. r1 wrongly claimed `Serialize`/`Deserialize`: `RangeCatalog` itself derives neither (only `RangeDescriptor` does) and its fields are private, so the codec serializes validated parts (descriptors, active IDs, split/merge history) and rebuilds through a `from_snapshot_parts` constructor that re-checks the catalog invariants (§4.3) |
+| Archive manifest state | `SemanticReplay::archive_manifest` | Archive/recovery pointers. Same correction: `ArchiveManifest` derives neither serde trait; the codec serializes the pointer lists and rebuilds through `from_snapshot_parts` (§4.3) |
 | Format pins: snapshot format version, `CommitRecord::VERSION` the state was built under, raft store version | constants in `raft.rs` / `commit_stream.rs` | Refuse, rather than misread, a snapshot from an incompatible binary (§9) |
 
 What is deliberately **not** in the snapshot:
@@ -347,21 +347,37 @@ format twice. Decision D-1 records this for the owner.
 
 ### 4.3 Encoding the projection without a second source of truth
 
-`RowProjection` has no `Serialize` derive on `main` (verified: only
-`RangeCatalog` and `ArchiveManifest` derive serde traits). The codec therefore
-needs a read-only iteration surface on the projection: tables in name order
+`RowProjection`, `RangeCatalog` and `ArchiveManifest` have no `Serialize`
+derive on `main` (re-verified in r2; r1's parenthetical was wrong — only leaf
+types such as `RangeDescriptor` and the pointer structs derive serde traits,
+and both containers keep private fields). The codec therefore needs a
+read-only iteration surface on the projection: tables in name order
 (the backing store is a `BTreeMap`, so iteration is already deterministic),
-and per table its columns, constraints, generation and rows in physical-key
-order. Lot 09a adds that surface as `pub(crate)` iterators plus a constructor
-that builds a projection from decoded parts and re-running the same internal
-invariants `apply` maintains (key encoding, generation assignment is *not*
-re-run: generations are restored verbatim). The decoder must reject, before
-publishing anything: duplicate tables/keys, a row key that does not re-encode
-to its stored physical key under the table's key columns, unknown column
-types, and a `next_table_generation` not greater than every restored
-generation. These mirror the strictness of `validate_entry_envelope()` in
-`retained_log.rs`: validate the envelope while streaming, with bounded
-scratch, and fail before mutation.
+and per table its columns, constraints, generation, `legacy_json_keys` and
+rows in physical-key order — plus parts accessors on the catalog and manifest.
+Lot 09a adds that surface as `pub(crate)` iterators plus `from_snapshot_parts`
+constructors that build each container from decoded parts while re-running the
+internal invariants `apply` maintains (key encoding; generation assignment is
+*not* re-run: generations are restored verbatim; for the catalog, the
+parent-graph and active-sibling invariants; for the manifest, per-pointer
+shape invariants, with cross-pointer conflict checks completed by the 09a
+follow-up in §12 before peer installs ship). The decoder must reject, before
+publishing anything: duplicate tables/keys, unknown column types, a
+`next_table_generation` not greater than every restored generation, and —
+keyed on the per-table `legacy_json_keys` flag — bad row keys: when
+`legacy_json_keys` is false, every stored physical key must re-encode exactly
+to the projected key under the table's key columns; when it is true (the table
+holds migrated legacy records whose physical keys were written before semantic
+JSONB key encoding, `row_projection.rs`), the stored key must instead
+*normalize* to the projected key, keys must be non-empty and well-formed, and
+no two stored keys may project to the same key. r1 specified only the strict
+rule and omitted the flag from the format, which would have rejected valid
+snapshots of migrated clusters and silently broken duplicate-PK checks after
+restore (`has_primary_key_conflict` consults the flag). Lot 09a as built
+already carries the flag and this two-branch rule, so r2 documents the frozen
+as-built format; no 09a format change is needed. These checks mirror the
+strictness of `validate_entry_envelope()` in `retained_log.rs`: validate the
+envelope while streaming, with bounded scratch, and fail before mutation.
 
 UNVERIFIED-2: the full set of per-table internal state (reservations in
 `ProjectionReservations`, secondary structures) was not enumerated
@@ -396,11 +412,15 @@ publication.
 
 ### 5.2 Byte format (format version 1)
 
-Little-endian integers, CRC-32 (`crc32fast`, already a workspace dependency
-and the WAL frame checksum) over explicitly named byte ranges. No new
-dependency. Payloads reuse the existing serde JSON types
-(`StoredMembership`, `RangeCatalog`, `ArchiveManifest`, `ColumnDefinition`,
-`Value`), so 0.9/0.10 `SnapshotMeta` wire compatibility and strict
+Little-endian integers, CRC-32 (IEEE, the same parameters as the `crc32fast`
+WAL frame checksum) over explicitly named byte ranges. No new dependency:
+`crc32fast` is a workspace dependency of `opendb-storage` but not of
+`opendb-consensus`, so the codec carries a small local CRC-32 implementation
+pinned against the IEEE check vector (as built in 09a) instead of widening the
+consensus crate's dependency list. Payloads reuse the existing serde JSON leaf
+types (`StoredMembership`, `RangeDescriptor`, the archive pointer structs,
+`ColumnDefinition`, `Value`) inside codec-owned parts payloads for the three
+containers (§4.3), so 0.9/0.10 `SnapshotMeta` wire compatibility and strict
 `deny_unknown_fields` behavior carry over; only the framing (magic,
 lengths, CRCs, section kinds) is binary.
 
@@ -432,18 +452,29 @@ EOF-4   4     file_crc32 (over all preceding bytes)
 - `table_count`, `row_count` (totals; decoder cross-checks while streaming)
 - `builder_node_id`, `built_at_log_index` (diagnostics only; never trusted)
 
-Sections: exactly one catalog (serialized `RangeCatalog`), exactly one
-manifest (serialized `ArchiveManifest`), then per table one `table_schema`
-(name, columns, constraints/index metadata, generation) followed by one or
-more `table_rows` sections (each a JSON array of `{key, values}` entries in
-physical-key order, split so one section stays under the 16 MiB cap — the
-same cap discipline as v2 WAL group frames), then one `end` section with
-final table/row counts. Unknown section kinds, out-of-order sections,
+Sections: exactly one catalog (catalog parts payload, §4.3), exactly one
+manifest (manifest parts payload), then per table one `table_schema`
+(name, columns, constraints/index metadata, generation, `legacy_json_keys`)
+followed by one or more `table_rows` sections (each a JSON array of
+`{key, values}` entries in physical-key order, split so one section stays
+under the 16 MiB cap — the same cap discipline as v2 WAL group frames), then
+one `end` section with final table/row counts. `legacy_json_keys` is a
+required field of the frozen v1 `table_schema` payload (`deny_unknown_fields`,
+no serde default; 09a's golden fixture already pins it), and §4.3 defines the
+decode rule it selects. Unknown section kinds, out-of-order sections,
 duplicate catalog/manifest, count mismatches and any trailing byte are
 errors. The decoder validates every length against the remaining file length
 before allocating (Rule S-6), streams section by section, and builds the
 replacement `SemanticReplay` off to the side; nothing publishes until the
-`end` section and the file CRC verify.
+`end` section and the file CRC verify. One format-v1 limit to state plainly:
+the catalog, manifest and each `table_schema` are single sections, so a state
+whose split/merge history, pointer lists, or one table's schema serializes
+past 16 MiB — or a single row whose entry alone exceeds the cap (possible
+only by accumulating wide columns across many updates, since one command is
+capped at 15 MiB) — fails encoding with a clean "section exceeds cap" error.
+Under Rule S-8 that is a non-fatal build failure (counted, retried, alarmed),
+never a truncated snapshot; multi-section continuations for these payloads
+are deferred to a format v2 (§12, deferred list).
 
 Two format consequences to state plainly:
 
@@ -459,29 +490,50 @@ Two format consequences to state plainly:
 
 ### 5.3 `SnapshotData` handle
 
-`SnapshotData = tokio::fs::File` for the state machine, the builder and the
+`SnapshotData` is one wrapper type for the state machine, the builder and the
 network (`RaftStateMachine::SnapshotData` and `RaftNetworkV2::SnapshotData`
-must denote the same handle type in 0.10). The builder returns a read handle
-positioned at offset 0 over the durable generation file. The receiver
-creates the staging file in `begin`-style fashion (§8.2), writes chunks at
-their offsets, flushes and rewinds before `install_full_snapshot`. Keeping
-the handle a plain file also keeps the door open to the legacy
-`SnapshotReceiverFactory` shape, whose receiver requires
-`AsyncWrite + AsyncSeek` — but §8.1 keeps the existing custom network
+must denote the same handle type in 0.10 — r1's lot text named only two of the
+three sites; all three change in 09b, as the built 09b already does for the
+raw file type):
+
+```text
+struct SnapshotFile {
+    file: tokio::fs::File,          // positioned at offset 0 when lent for reading
+    loan: Option<SnapshotLoan>,     // Some for a lent generation, None for receiver staging
+}
+```
+
+`SnapshotFile` forwards `AsyncRead + AsyncWrite + AsyncSeek + Unpin` to the
+inner file, which also keeps the door open to the legacy
+`SnapshotReceiverFactory` shape — but §8.1 keeps the existing custom network
 instead of adopting the legacy `Adapter`, because the root range already
 hand-rolls `RaftNetworkV2` with its own frame budget logic
 (`TcpRaftNetwork::append_entries` prefix splitting) that the adapter would
-replace wholesale.
+replace wholesale. r1 specified a bare `tokio::fs::File`; the built 09b showed
+why that cannot honor the lifetime rule below — a bare file carries no place
+to release the loan, its `loans` counter only ever incremented, and handles
+were opened *after* dropping the store mutex, so a concurrent build could
+unlink the target first and turn `get_current_snapshot` into a fatal `ENOENT`
+(§2.5). The wrapper plus these two rules close that whole class:
 
-Generation lifetime: a generation file is deleted only when (a) a newer
-generation is selected and durable, and (b) no builder result, outgoing
-transfer or `get_current_snapshot` handle still references it. In practice
-the store keeps at most the selected generation plus one staging file;
-lot 09b must track open handles by generation under the store mutex and
-unlink on last release, never while a `File` handle is lent out. On POSIX,
-unlinking an open file is safe for existing handles, but the design still
-forbids deleting the selected generation: selection changes first, then the
-retired file goes.
+- **Open under the lock, lend the handle.** Every path that lends a generation
+  (`get_current_snapshot`, the prebuilt-builder handoff in §6.3, the
+  idempotent-rebuild fast path) opens the `std::fs::File` while holding the
+  store mutex and while the generation's loan count is already incremented,
+  then converts it to `tokio::fs::File`. No path opens by path after releasing
+  the mutex, so unlink can never race an open. If the open itself fails, the
+  loan increment is rolled back before the error propagates, and the error is
+  a genuine storage failure (Rule S-8), never a lifecycle artifact.
+- **RAII loan release.** `SnapshotLoan` holds an `Arc` to the generation's
+  loan counter (`AtomicUsize`, so `Drop` never needs to await the store
+  mutex). On drop it decrements; a retired generation whose count reaches
+  zero becomes unlink-eligible. Unlink itself happens only under the store
+  mutex — at the next selection change (B6) and in the startup orphan sweep
+  (R3') — never from `Drop`, and never for the selected generation. On POSIX
+  an unlink of a still-open file would be safe for existing handles, but the
+  design does not rely on it: selection changes first, loans drain, then the
+  retired file goes. The receiver path uses `loan: None` for its staging file
+  (§8.2); the loan is created only when a durable generation is lent out.
 
 ## 6. Building a snapshot without stopping writes
 
