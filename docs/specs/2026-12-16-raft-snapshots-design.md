@@ -1,15 +1,18 @@
 # Raft snapshots and log compaction (ODB-RAFT-09)
 
-Date: 2026-12-16 (revision r2, same date; see "Revision r2 — review disposition")
+Date: 2026-12-16 (revision r3, same date; see "Revision r2 — review disposition",
+part r3)
 Status: design for owner review. No implementation in this branch.
 Base: `origin/main` (`e13d4f1`), worktree `tmp/raft09`, branch `docs/raft-snapshots-design`.
 Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
 (`Cargo.toml` requires `0.10`; `Cargo.lock` resolves both crates to `0.10.2`).
 Revision r2 folds in a cross-family design review (7 P0 / 5 P1 / 4 P2) and a code
-review of lots 09a–09c built on r1 (09a approved; 09b/09c changes requested).
-Every finding was re-verified against the sources before it changed this text;
-the disposition section near the end lists each finding, its verdict, and where
-r2 addresses it. Owner decisions D-1..D-8 (section 14) are unchanged.
+review of lots 09a-09c built on r1 (09a approved; 09b/09c changes requested).
+Revision r3 folds in the round-2 review of r2 (four round-1 findings only
+partial, plus new 2 P0 / 3 P1 / 2 P2). Every finding was re-verified against
+the sources before it changed this text; the disposition section near the end
+lists each finding, its verdict, and where r2/r3 address it. Owner decisions
+D-1..D-8 (section 14) are unchanged.
 
 ## 1. Problem and goal
 
@@ -181,7 +184,16 @@ Verified against the vendored crate sources for `openraft 0.10.2` and
   `snapshot.last_log_id.next_index() - max_in_snapshot_log_to_keep`
   (`calc_purge_upto`), so with the default keep of 1000 the argument is
   `L_s.index - 1000`, never `L_s` itself; only snapshot install and manual
-  `trigger().purge_log()` purge through `L_s`.
+  `trigger().purge_log()` purge through `L_s`. Install purges
+  *unconditionally*: `FollowingHandler::install_full_snapshot`
+  (`engine/handler/following_handler/mod.rs`) sets `purge_upto` to the
+  snapshot's last log ID and queues `purge_log` immediately after queueing
+  `install_snapshot`, so every successful install is followed at once by
+  `purge(L_s)`, whatever the local build policy is. A `purge` that refuses
+  merely because local *building* is switched off therefore crashes
+  `RaftCore` on exactly the nodes that just caught up (rolling-upgrade
+  phase 2, joining learners); section 7.2 forbids any build-switch gate in
+  `purge` for this reason.
 - `Config` carries `snapshot_policy` (`LogsSinceLast(u64)` or `Never`; 0 is
   rejected), `snapshot_max_chunk_size` (default 3 MiB),
   `max_in_snapshot_log_to_keep` and `purge_batch_size`. Defaults on `main` are
@@ -258,10 +270,17 @@ tests name them directly.
   decode). No length or count from disk or wire is trusted for allocation
   before it is checked against a cap and against the remaining file/frame
   length, matching the R1 decoder discipline.
-- **Rule S-7 (disabled stays a valid mode).** With snapshots disabled by
-  configuration (§9), behavior is byte-for-byte today's: `Never` policy, no
-  snapshot files, purge refused, same startup validation. Each build lot keeps
-  this mode working, so every lot is independently mergeable and revertible.
+- **Rule S-7 (disabled stays a valid mode).** With snapshots *not
+  permitted* in this process (the D-6 gate, §9.2/§10.1), behavior is
+  byte-for-byte today's: `Never` policy, no snapshot files, no receiver, the
+  pre-lot `InstallSnapshot` refusal, same startup validation (plus loading
+  an already-selected v3 snapshot, §10.1). With snapshots permitted but
+  local *building* switched off (`OPENDB_RAFT_SNAPSHOTS=off`), the node
+  still builds and sends nothing, but the receiver, install, snapshot-aware
+  startup and the purge that openraft queues immediately after an install
+  (§2.5) stay live; "builds off" must never mean "purge refused" (§7.2).
+  Each build lot keeps both modes working, so every lot is independently
+  mergeable and revertible.
 - **Rule S-8 (snapshot failure is never fatal).** No snapshot build, purge, or
   install error caused by a peer, by transient disk pressure (`ENOSPC` while
   staging one snapshot), or by policy (D-3) may reach openraft as an `Err` on
@@ -270,8 +289,12 @@ tests name them directly.
   store-owned background task and reach openraft only as an already-durable
   file (§6.3); received snapshots are fully validated before
   `install_full_snapshot` is called (§8.2); D-3 suppresses builds instead of
-  failing purge (§7.2, §9.2); WAL rotation failures degrade to "log bounded,
-  WAL not yet rotated", never to a purge or apply error (§7.3). The only
+  failing purge (§7.2, §9.2), and `purge` itself carries no configuration
+  gate at all — it executes whenever a durable selection covers its
+  argument, including the purge openraft queues immediately after an
+  install on a node whose own builds are off (§2.5, §7.2); WAL rotation
+  failures before its WAL rename degrade to "log bounded, WAL not yet
+  rotated", never to a purge or apply error (§7.3). The only
   snapshot-path failures allowed to stop the node are local persistence
   failures of already-validated state — the node can no longer persist
   anything, which is today's `apply_failed` posture, not a new failure class.
@@ -841,9 +864,24 @@ desyncs engine from storage. Purge therefore has exactly two honest
 outcomes — purge durably, or stop the node because persistence itself
 failed. Policy (D-3) is enforced by never creating new purgeable snapshots
 while an incapable voter is flagged (§6.1, §9.2), never inside this method;
-r1's store-level purge guard is removed.
+r1's store-level purge guard is removed. Configuration is likewise never
+consulted here (r2 still gated purge on the build switch in §9.2/§10.1,
+which crashes every install-capable node whose builds are off, because
+openraft queues `purge(L_s)` unconditionally right after an install,
+§2.5): `purge` does not read `snapshot_build_enabled()`,
+`snapshots_permitted()`, or any env-derived flag. Its only admission test
+is P1's coverage invariant against the durable selection. With builds off
+and no snapshot ever selected, `SnapshotPolicy::Never` plus
+`current_snapshot == None` means openraft never calls `purge` at all; a
+node that just installed `L_s` has a selection covering `L_s` (§8.3 I3/I4
+persist it before `install_snapshot` returns), so the queued `purge(L_s)`
+proceeds to P2 on that node even with `OPENDB_RAFT_SNAPSHOTS=off`. This
+does not weaken D-3: an install-driven purge only drops local entries the
+installed snapshot already covers on this node; it creates no new
+purgeable progress other nodes must consume.
 
 - P1. Under the store mutex, treat `log_id > current_snapshot.last_log_id`
+  (including any call while `current_snapshot` is `None`)
   or `log_id > last_applied` as a programming error: log it as such and
   return `Err` *without mutating anything*. openraft turns that into
   `Fatal`, which is the correct outcome for a contract violation (continuing
@@ -887,10 +925,14 @@ recovers either the old document (entries still present, snapshot already
 selected — valid, purge retried by openraft) or the new one (entries gone,
 snapshot covers them). `get_log_state()` already reports
 `last_purged_log_id` and falls back to it in `last_log_id()`, so openraft
-sees a consistent log state in both cases. With snapshots disabled (Rule
-S-7), `purge` keeps returning today's disabled error — reachable only if
-openraft is misconfigured to ask, since `SnapshotPolicy::Never` plus no
-snapshot means `calc_purge_upto` never yields a target.
+sees a consistent log state in both cases. Today's "disabled in
+milestone 1" purge error survives only as the P1 branch when no selection
+covers the argument — unreachable in every correctly driven mode, since
+`SnapshotPolicy::Never` plus no snapshot means `calc_purge_upto` never
+yields a target, gated processes never install (§9.2), and any process
+that did install already persisted the covering selection in I4. It is a
+contract-violation error, not a configuration refusal, and no lot may
+reintroduce a build-switch check in front of P2.
 
 `try_get_log_entries()` for a range starting below the purge point returns
 only the retained suffix (openraft treats a short read at the start as
@@ -1546,18 +1588,27 @@ test switch `OPENDB_TEST_RAFT_SNAPSHOTS=on` works only in the fixture build.
 enabled (test, for now) deployment*, not "live on an unauthenticated port in
 production".
 
-- **Install-capable** (receiver + `install_snapshot` + snapshot startup):
-  active whenever the gate above permits snapshots in this process,
-  independent of the local build switch. An install-capable node with policy
-  `Never` behaves exactly as today until a leader actually sends it a
-  snapshot — which a pre-lot leader never does. When the gate does *not*
-  permit snapshots (shipping build without test mode), the binary snapshot
-  dispatch is not served and the JSON `InstallSnapshot` arm keeps today's
+- **Install-capable** (receiver + `install_snapshot` + snapshot startup +
+  the install-driven `purge(L_s)` openraft queues right after every install,
+  §2.5/§7.2): active whenever the gate above permits snapshots in this
+  process, independent of the local build switch. An install-capable node
+  with policy `Never` and builds off behaves exactly as today until a
+  leader actually sends it a snapshot — which a pre-lot leader never does —
+  and then installs and purges without its build switch ever being read by
+  `purge`. When the gate does *not* permit snapshots (shipping build
+  without test mode), the binary snapshot dispatch is not served and the
+  JSON `InstallSnapshot` arm keeps today's
   vote-observation-plus-`Fatal` refusal verbatim — which is also what keeps
-  the incapable-peer signal below meaningful.
-- **Build-and-purge** (`SnapshotPolicy` non-`Never`, byte watchdog on,
-  purge accepted, `full_snapshot` sending): ships **disabled** by default
-  (`OPENDB_RAFT_SNAPSHOTS=off`). The danger it gates: a new leader purges
+  the incapable-peer signal below meaningful. In that gated mode
+  `install_full_snapshot` is never reached, so its queued purge never
+  arises either.
+- **Build-and-send** (`SnapshotPolicy` non-`Never`, byte watchdog on,
+  `full_snapshot` sending; r2 called this "build-and-purge" and put purge
+  acceptance behind it, which §7.2 now forbids): ships **disabled** by
+  default (`OPENDB_RAFT_SNAPSHOTS=off`). Purge *acceptance* is not part of
+  either capability: it follows the durable selection alone (§7.2 P1).
+  What this switch gates is creating new selections other nodes may have
+  to install. The danger it gates: a new leader purges
   entries a pre-lot follower still needs; that follower refuses
   `InstallSnapshot` with today's `Fatal`, replication to it stalls (backs
   off, cluster keeps quorum without it), and it can only recover by
@@ -1642,7 +1693,7 @@ gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-purge (§9.2). `off` = `SnapshotPolicy::Never`, purge refused, install still accepted when the D-6 gate permits. `on` enables policy + watchdog + purge. Refused at startup in shipping builds until ODB-RAFT-11 (`validate_snapshot_gates()`, below) |
+| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2). `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` enables policy + watchdog + sending. Refused at startup in shipping builds until ODB-RAFT-11 (`validate_snapshot_gates()`, below) |
 | `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture switch mirroring `OPENDB_TEST_FORWARD_WRITES`: permits snapshot build/install in a `test-forward-auth` fixture build and is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
 | `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
@@ -1666,7 +1717,9 @@ compile-time assertion in `main.rs` extends to it). Two derived predicates
 drive the rest of the node, mirroring `forward_test_enabled()`:
 `snapshots_permitted()` (gate allows receiver + install + snapshot startup
 in this process) and `snapshot_build_enabled()` (permitted *and* the master
-switch or test switch is on — drives policy, watchdog and sending). When not
+switch or test switch is on — drives policy, watchdog and sending; it
+drives nothing inside `purge`, which consults neither predicate, §7.2).
+When not
 permitted, §9.2's gated behavior applies: no binary snapshot dispatch, the
 JSON `InstallSnapshot` refusal stays byte-identical to today, and a v3 state
 file with a selected snapshot still loads (refusing to *start* would brick a
