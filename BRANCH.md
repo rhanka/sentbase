@@ -57,8 +57,18 @@ implementation in this branch.
   - [x] Write `docs/specs/2026-12-16-raft-snapshots-design.md` (format, lifecycle, transfer,
         compatibility, limits, build lots ODB-RAFT-09a..09g, risks and owner decisions).
   - [x] Lot gate: `make scope-check` (docs-only branch; no cargo build per design-lane brief).
+- [x] **Lot 1b — Revision r2 after cross-family review**
+  - [x] Re-verify every design-review (7 P0 / 5 P1 / 4 P2) and code-review (09a/09b/09c)
+        finding plus the conductor F-1 note against openraft 0.10.2 and repo sources.
+  - [x] Revise the spec: never-fatal snapshot paths (Rule S-8, background build with prebuilt
+        handoff, receiver pre-validation, D-3 by build suppression), decoupled WAL rotation,
+        `wal_base` vs selection, dedicated install intent, `wal_generation` watermark,
+        `legacy_json_keys` as-built, P1/P2 resolutions, 09b/09c rework lists in section 12,
+        disposition section and "Open questions for the owner (r2)" (OQ-1, OQ-2).
+  - [x] Lot gate: `make scope-check` before each commit (via `make commit`); report in
+        `.h2a/RAFT09-DESIGN-R2-REPORT.md` (ignored path, not committed). No push.
 - [ ] **Lot 2 — Final validation**
   - [ ] `make scope-check` green; report in `.h2a/RAFT09-DESIGN-REPORT.md` (ignored path, not committed).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
-  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+  - [ ] Owner sign-off (incl. OQ-1/OQ-2 in the r2 spec); remove `BRANCH.md` in the last commit before merge.
 - [x] **Owner decisions D-1..D-8 recorded** (2026-12-16, all recommended options retained; spec section 14).
