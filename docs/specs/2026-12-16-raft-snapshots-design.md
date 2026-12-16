@@ -573,12 +573,26 @@ switch (§9):
 2. **Application byte watchdog.** The store tracks retained-log bytes plus
    WAL suffix bytes since `L_s` (both already known to the store: the
    persisted document size class and `applied_wal_len - wal_unrotated`,
-   §7.1). Crossing a configured byte threshold calls
-   `raft.trigger().snapshot()` — legal even under `SnapshotPolicy::Never`,
-   which is why lots before 09f can exercise the whole pipeline while the
-   automatic policy stays off. The watchdog runs inside `apply()` after
-   publish (threshold check only; the trigger itself is a bounded send to
-   RaftCore), never inside the proposal lane.
+   §7.1). Crossing a configured byte threshold asks for a snapshot —
+   legal even under `SnapshotPolicy::Never`, which is why lots before 09f
+   can exercise the whole pipeline while the automatic policy stays off.
+   The check runs inside `apply()` after publish, never inside the
+   proposal lane, but `apply()` cannot call `raft.trigger().snapshot()`
+   itself: the store holds no `Raft` handle (the state-machine type is part
+   of the store, §6.3 B6). It therefore only records a coalesced
+   `watchdog_pending` flag under the store mutex and wakes a `Notify`; the
+   harness forwarder (§6.3 B6) clears the flag and performs the trigger.
+   The watchdog is edge-triggered with a failure cooldown, not a per-apply
+   level signal: it signals once when the byte count crosses the next
+   armed level (initially the configured threshold past `L_s`); a
+   successful selection resets the count and re-arms at one threshold past
+   the new `L_s`; after a background build failure (e.g. `ENOSPC`) it
+   re-arms one full threshold past the failure-point count, so a doomed
+   encode is retried as the log keeps growing (and by the
+   `LogsSinceLast` window when the policy is on) instead of being
+   respawned by every subsequent `apply()`. If writes stop right after a
+   failure, the alarm on `/status` (F-1) is the retry prompt until the
+   next write, policy window, or manual trigger.
 3. **Manual.** `raft.trigger().snapshot()` (tests, the byte watchdog, an
    operator path later). openraft forwards it to the same
    `try_create_snapshot_builder(false)` call as the policy trigger
@@ -649,8 +663,10 @@ blocks the state-machine worker and implements this state machine under the
 store's build slot:
 
 1. **Completed slot populated** — a finished background build left
-   `(meta, generation_index)` there. Take it, open the generation file under
-   the store mutex with its loan incremented (§5.3), and return
+   `(meta, generation_index)` there. Take it (firing the
+   `completed_drained` signal the B6 forwarder waits on), open the
+   generation file under the store mutex with its loan incremented (§5.3),
+   and return
    `Some(PrebuiltBuilder { meta, file: SnapshotFile })`.
    `PrebuiltBuilder::build_snapshot()` performs no I/O at all: it moves the
    pre-opened handle (fresh, at offset 0) into `Snapshot { meta, snapshot }`
@@ -719,23 +735,49 @@ selection:
      `>= 0` because rotation never passes the selected boundary), store
      `(meta, generation_index)` in the completed slot.
 - B6. Retire the previously selected generation per §5.3 (unlink-eligible once
-  its loans drain), clear the build slot, and nudge openraft: the store
-  exposes a completion `Notify`, and the harness owns a small forwarder task
-  that awaits it and calls `raft.trigger().snapshot()`. (The store cannot
-  hold the `Raft` handle — the state machine type is part of it — so the
-  nudge crosses this one `Notify`; the harness spawns the forwarder right
-  after `Raft::new`.) openraft then pulls the `PrebuiltBuilder` (case 1
-  above), records `BuildSnapshotDone(Some(meta))` and schedules purge (§7).
-  Purge and WAL rotation are **not** part of building; rotation is attempted
-  after B5 as its own step (§7.3) and its failure never fails the build.
+  its loans drain), clear the build slot, and nudge openraft until it
+  takes the result. The store cannot hold the `Raft` handle (the state
+  machine type is part of it), so the harness owns one forwarder task,
+  spawned right after `Raft::new`, driven by store-level state rather than
+  by a one-shot wakeup. A single `Notify` + single
+  `raft.trigger().snapshot()` (r2) can lose the build: `RaftCore`'s
+  runtime loop (`core/raft_core.rs`) processes `RaftMsg` — which carries
+  `ExternalCommand::Snapshot` — *before* pending notifications, so a
+  trigger that arrives while the `BuildSnapshotDone(None)` for case 3's
+  deferral is still queued reaches `SnapshotHandler::trigger_snapshot`
+  (`engine/handler/snapshot_handler/mod.rs`) with the building flag still
+  set and is dropped; the queued notification then clears the flag with
+  nothing left to pull the completed slot. Under `SnapshotPolicy::Never`
+  that stalls until a manual trigger, and under `LogsSinceLast` until
+  another full threshold past `snapshot_tried_at` accrues. The forwarder
+  therefore loops on the predicate, not on the wakeup: while
+  `store.has_completed_snapshot()` it calls `raft.trigger().snapshot()`,
+  then waits for either the store's `completed_drained` signal (fired
+  under the store mutex when case 1 takes the completed slot, and when an
+  install clears it in §8.3) or a short backoff of a few milliseconds, and
+  re-issues the trigger if the slot is still populated. `trigger()`
+  returning `Ok` only proves the command was queued, never that it was
+  honored, so the slot state is the loop condition. The same forwarder
+  also drains the watchdog flag (§6.1): on wake it serves a pending
+  completed slot first, then a pending watchdog request with one trigger.
+  It exits on `Err(Fatal::Stopped)` from the trigger or on harness
+  shutdown (`RootRangeRaftHarness::shutdown()` signals it and awaits its
+  join handle, §12 09b). Once openraft takes the slot it pulls the
+  `PrebuiltBuilder` (case 1 above), records `BuildSnapshotDone(Some(meta))`
+  and schedules purge (§7). Purge and WAL rotation are **not** part of
+  building; rotation is attempted after B5 as its own step (§7.3) and its
+  failure never fails the build.
 
 Failure handling inside the background task is uniform: any B2-B4 error
 (encode error, section-cap overflow, `MAX_BYTES`, `ENOSPC`, B3 CRC mismatch,
 rename/sync failure) deletes the staging file, increments
 `snapshot_build_failures`, records `lastError`, clears the build slot and
 exits. openraft hears nothing, apply never stopped, and the next trigger —
-the next `LogsSinceLast` window or byte-watchdog crossing — starts a fresh
-build from the then-current state. There is no writability probe anymore:
+the next `LogsSinceLast` window or the watchdog's re-armed level (§6.1) —
+starts a fresh build from the then-current state. A failure also moves
+the watchdog's armed level one threshold past the failure point, so a
+full disk cannot turn every following apply into a fresh doomed encode.
+There is no writability probe anymore:
 preflight's cheap checks run before spawning, and everything else is learned
 by trying, off the fatal path. A fault-injection test that fails the encode
 *mid-stream* (not just at staging creation) and proves apply stays green is a
