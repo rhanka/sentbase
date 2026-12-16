@@ -752,16 +752,6 @@ async fn handle_sync(
 /// block, and portal teardown when a transaction ends. `origin` is the SQL
 /// text the client sent, kept so a follower can forward the unit. COPY also
 /// carries its rows and the pinned target layout.
-async fn run_statement(
-    database: &mut Session,
-    session: &mut ExtendedSession,
-    statement: Statement,
-    origin: Option<&str>,
-) -> Result<QueryResult, OpenDbError> {
-    let deadlines = database.unit_deadlines_now();
-    run_statement_with_deadlines(database, session, statement, origin, deadlines).await
-}
-
 async fn run_statement_with_deadlines(
     database: &mut Session,
     session: &mut ExtendedSession,
@@ -2193,19 +2183,16 @@ async fn execute_copy_portal(
         write_and_flush(stream, &buffer).await?;
         return Ok(Flow::Failed);
     }
-    match collect_copy_data(
-        stream,
-        database,
-        session,
-        statement,
-        copy_limits,
-        deadlines.outcome,
-    )
-    .await?
-    {
+    match collect_copy_data(stream, database, session, statement, copy_limits, deadlines).await? {
         CopyIn::Payload { statement, data } => {
-            let result =
-                run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
+            let result = run_statement_with_deadlines(
+                database,
+                session,
+                statement.with_copy_data(data),
+                Some(sql),
+                deadlines,
+            )
+            .await;
             match result {
                 Ok(QueryResult::Command { tag }) => {
                     portal.state = PortalState::Done { tag: tag.clone() };
@@ -2861,15 +2848,25 @@ async fn execute_simple_query(
         .portals
         .retain(|name, portal| !name.is_empty() && !portal.statement.is_empty());
 
+    let deadlines = database.unit_deadlines_now();
     let (result, tag) = match parse_at(sql, statement_clock(database)) {
         Ok(statement @ Statement::CopyFromStdin { .. }) => {
-            return run_copy_from_stdin(stream, database, session, sql, statement, copy_limits)
-                .await;
+            return run_copy_from_stdin(
+                stream,
+                database,
+                session,
+                sql,
+                statement,
+                copy_limits,
+                deadlines,
+            )
+            .await;
         }
         Ok(statement) => {
             let tag = TagKind::of(&statement);
             (
-                run_statement(database, session, statement, Some(sql)).await,
+                run_statement_with_deadlines(database, session, statement, Some(sql), deadlines)
+                    .await,
                 tag,
             )
         }
@@ -2938,7 +2935,7 @@ async fn collect_copy_data(
     session: &mut ExtendedSession,
     statement: Statement,
     copy_limits: CopyLimits,
-    deadline: tokio::time::Instant,
+    deadlines: crate::database::UnitDeadlines,
 ) -> anyhow::Result<CopyIn> {
     // PostgreSQL refuses the statement before announcing `CopyInResponse`, so
     // the client never sends data the server would throw away. The wire state is
@@ -2955,8 +2952,13 @@ async fn collect_copy_data(
     // Resolve and pin the target layout first: an unknown table is reported
     // like any other failing statement, before a single byte of data is
     // accepted, and a layout change before CopyDone fails the copy.
+    let sync_deadline = if database.uses_replay() {
+        deadlines.submission
+    } else {
+        deadlines.outcome
+    };
     let (statement, columns) = match database
-        .begin_copy_until(statement, copy_limits, deadline)
+        .begin_copy_until(statement, copy_limits, sync_deadline)
         .await
     {
         Ok(started) => started,
@@ -3051,12 +3053,18 @@ async fn run_copy_from_stdin(
     sql: &str,
     statement: Statement,
     copy_limits: CopyLimits,
+    deadlines: crate::database::UnitDeadlines,
 ) -> anyhow::Result<bool> {
-    let deadline = database.unit_deadlines_now().outcome;
-    match collect_copy_data(stream, database, session, statement, copy_limits, deadline).await? {
+    match collect_copy_data(stream, database, session, statement, copy_limits, deadlines).await? {
         CopyIn::Payload { statement, data } => {
-            let result =
-                run_statement(database, session, statement.with_copy_data(data), Some(sql)).await;
+            let result = run_statement_with_deadlines(
+                database,
+                session,
+                statement.with_copy_data(data),
+                Some(sql),
+                deadlines,
+            )
+            .await;
             let fatal = matches!(result, Err(OpenDbError::OutcomeUnknown(_)));
             let notices = std::mem::take(&mut session.notices);
             write_query_result(stream, result, session.txn, TagKind::Select, notices).await?;
@@ -5977,6 +5985,266 @@ mod tests {
         )
         .await;
         assert_eq!(tags(&frames), "2CZ", "{frames:?}");
+
+        cluster.shutdown().await;
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_7_extended_copy_propagates_deadline_across_sync_and_dispatch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let observed_budgets = Arc::new(std::sync::Mutex::new(Vec::<(Duration, Duration)>::new()));
+        let handler_delay = Arc::clone(&delay_ms);
+        let handler_observed = Arc::clone(&observed_budgets);
+
+        let cluster = RaftFollowerPgwireCluster::start(move |leader| {
+            Arc::new(move |envelope| {
+                let leader = Arc::clone(&leader);
+                let delay = handler_delay.load(Ordering::SeqCst);
+                let observed = Arc::clone(&handler_observed);
+                Box::pin(async move {
+                    if delay > 0 && envelope.mode == opendb_consensus::forward::UnitMode::DryRun {
+                        let now = tokio::time::Instant::now();
+                        observed.lock().unwrap().push((
+                            envelope.submission_deadline.saturating_duration_since(now),
+                            envelope.outcome_deadline.saturating_duration_since(now),
+                        ));
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    leader.execute_forward_unit(envelope).await
+                })
+            })
+        })
+        .await;
+
+        let mut leader_session = Session::open((*cluster.leader_shared).clone())
+            .await
+            .expect("leader session");
+        leader_session
+            .execute_sql("CREATE TABLE r7_ext_copy (id INT PRIMARY KEY)")
+            .await
+            .expect("create extended copy table");
+        let base_wal = cluster
+            .leader_shared
+            .root_range()
+            .wal_byte_len()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster.follower_root.wal_byte_len().await.unwrap() < base_wal {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("follower applied extended copy table");
+
+        let (mut stream, _) = connect(cluster.follower_addr).await;
+        // Prepare and bind a named COPY portal (Flush, not Sync, so the portal
+        // stays alive across the following simple query).
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&parse_msg("cp", "COPY r7_ext_copy FROM STDIN", &[]));
+        setup.extend_from_slice(&bind_msg("p_cp", "cp", &[], &[], &[]));
+        setup.extend_from_slice(&frame(b'H', &[]));
+        stream.write_all(&setup).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"12").await;
+
+        // Pause follower apply and forward a write so this session has a
+        // min_applied floor ahead of local publication.
+        let apply = cluster.follower_peer.pause_fixture_apply().await;
+        cluster.follower_shared.configure_write_deadline(500);
+        assert_eq!(
+            query(&mut stream, "INSERT INTO r7_ext_copy VALUES (1)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+
+        // Configure D = 1200ms (S = 900ms) and zero leader-retry. Release
+        // follower apply after 500ms so catalog sync consumes ~500ms, leaving
+        // ~400ms of S and ~700ms of D. A 650ms leader delay fits a fresh 900ms
+        // S budget (pre-fix bug) but exceeds the remaining 400ms S budget.
+        cluster.follower_shared.configure_write_deadline(1200);
+        cluster.follower_shared.configure_not_leader_retry(0);
+        delay_ms.store(650, Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(apply);
+        });
+
+        stream
+            .write_all(&execute_msg("p_cp", 0))
+            .await
+            .expect("send execute copy");
+        let (tag, _) = read_tagged_frame(&mut stream)
+            .await
+            .expect("read CopyInResponse")
+            .expect("connection open");
+        assert_eq!(tag, b'G', "expected CopyInResponse");
+        send_copy_data(&mut stream, "2\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        stream.write_all(&sync_msg()).await.unwrap();
+
+        let mut frames = Vec::new();
+        loop {
+            let (tag, payload) = read_tagged_frame(&mut stream)
+                .await
+                .expect("read frame")
+                .expect("connection open");
+            let done = tag == b'Z';
+            frames.push((tag, payload));
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            error_code_or_empty(&frames),
+            "57P03",
+            "Extended COPY must fail with 57P03 when sync + dispatch exceeds one budget: {frames:?}"
+        );
+        let budgets = observed_budgets.lock().unwrap().clone();
+        assert_eq!(
+            budgets.len(),
+            1,
+            "expected one forwarded COPY dispatch: {budgets:?}"
+        );
+        assert!(
+            budgets[0].0 <= Duration::from_millis(600)
+                && budgets[0].1 <= Duration::from_millis(900),
+            "forwarded COPY budgets must reflect time spent in catalog sync, got {budgets:?}"
+        );
+
+        // Recovery: once delay is cleared, a fresh Bind+Execute COPY succeeds.
+        delay_ms.store(0, Ordering::SeqCst);
+        cluster.follower_shared.configure_write_deadline(5_000);
+        let mut recovery = Vec::new();
+        recovery.extend_from_slice(&bind_msg("p_cp2", "cp", &[], &[], &[]));
+        recovery.extend_from_slice(&execute_msg("p_cp2", 0));
+        stream.write_all(&recovery).await.unwrap();
+        assert_round_4_prefix(&mut stream, b"2G").await;
+        send_copy_data(&mut stream, "2\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        stream.write_all(&sync_msg()).await.unwrap();
+        let (rows, err, cmd_tags) = read_query_results(&mut stream).await.unwrap();
+        assert_eq!((rows, err, cmd_tags), (0, None, vec!["COPY 1".to_owned()]));
+
+        cluster.shutdown().await;
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_7_simple_copy_propagates_deadline_across_sync_and_dispatch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let observed_budgets = Arc::new(std::sync::Mutex::new(Vec::<(Duration, Duration)>::new()));
+        let handler_delay = Arc::clone(&delay_ms);
+        let handler_observed = Arc::clone(&observed_budgets);
+
+        let cluster = RaftFollowerPgwireCluster::start(move |leader| {
+            Arc::new(move |envelope| {
+                let leader = Arc::clone(&leader);
+                let delay = handler_delay.load(Ordering::SeqCst);
+                let observed = Arc::clone(&handler_observed);
+                Box::pin(async move {
+                    if delay > 0 && envelope.mode == opendb_consensus::forward::UnitMode::Commit {
+                        let now = tokio::time::Instant::now();
+                        observed.lock().unwrap().push((
+                            envelope.submission_deadline.saturating_duration_since(now),
+                            envelope.outcome_deadline.saturating_duration_since(now),
+                        ));
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    leader.execute_forward_unit(envelope).await
+                })
+            })
+        })
+        .await;
+
+        let mut leader_session = Session::open((*cluster.leader_shared).clone())
+            .await
+            .expect("leader session");
+        leader_session
+            .execute_sql("CREATE TABLE r7_simple_copy (id INT PRIMARY KEY)")
+            .await
+            .expect("create simple copy table");
+        let base_wal = cluster
+            .leader_shared
+            .root_range()
+            .wal_byte_len()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster.follower_root.wal_byte_len().await.unwrap() < base_wal {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("follower applied simple copy table");
+
+        let (mut stream, _) = connect(cluster.follower_addr).await;
+
+        // Pause follower apply and forward a write so this session has a
+        // min_applied floor ahead of local publication.
+        let apply = cluster.follower_peer.pause_fixture_apply().await;
+        cluster.follower_shared.configure_write_deadline(500);
+        assert_eq!(
+            query(&mut stream, "INSERT INTO r7_simple_copy VALUES (1)")
+                .await
+                .unwrap(),
+            (0, None)
+        );
+
+        // Configure D = 2000ms (S = 1500ms) and zero leader-retry. Release
+        // follower apply after 750ms so catalog sync consumes ~750ms, leaving
+        // ~750ms of S and ~1250ms of D. A 950ms leader delay fits a fresh
+        // 1500ms S budget (pre-fix bug) while exceeding the remaining ~750ms S
+        // budget and still replying before D expires.
+        cluster.follower_shared.configure_write_deadline(2000);
+        cluster.follower_shared.configure_not_leader_retry(0);
+        delay_ms.store(950, Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            drop(apply);
+        });
+
+        start_copy(&mut stream, "COPY r7_simple_copy FROM STDIN")
+            .await
+            .expect("simple COPY started after catalog sync");
+        send_copy_data(&mut stream, "2\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        let (_, error, cmd_tags) = read_query_results(&mut stream).await.unwrap();
+        assert_eq!(
+            error.as_deref(),
+            Some("57P03"),
+            "Simple COPY must fail with 57P03 when sync + dispatch exceeds one budget (tags={cmd_tags:?})"
+        );
+        assert!(cmd_tags.is_empty(), "unexpected tags: {cmd_tags:?}");
+        let budgets = observed_budgets.lock().unwrap().clone();
+        assert_eq!(
+            budgets.len(),
+            1,
+            "expected one forwarded simple COPY dispatch: {budgets:?}"
+        );
+        assert!(
+            budgets[0].0 <= Duration::from_millis(950)
+                && budgets[0].1 <= Duration::from_millis(1450),
+            "forwarded simple COPY budgets must reflect time spent in catalog sync, got {budgets:?}"
+        );
+
+        // Recovery: once delay is cleared, simple COPY succeeds.
+        delay_ms.store(0, Ordering::SeqCst);
+        cluster.follower_shared.configure_write_deadline(5_000);
+        start_copy(&mut stream, "COPY r7_simple_copy FROM STDIN")
+            .await
+            .unwrap();
+        send_copy_data(&mut stream, "2\n").await.unwrap();
+        send_copy_done(&mut stream).await.unwrap();
+        let (rows, err, cmd_tags) = read_query_results(&mut stream).await.unwrap();
+        assert_eq!((rows, err, cmd_tags), (0, None, vec!["COPY 1".to_owned()]));
 
         cluster.shutdown().await;
     }
