@@ -1756,7 +1756,11 @@ no gate at all, which the decision never approved), both capabilities sit
 behind the same production gate forwarding already uses (§10.1,
 `validate_snapshot_gates()`): in a shipping build,
 `OPENDB_RAFT_SNAPSHOTS=on` is refused at startup until ODB-RAFT-11, and the
-test switch `OPENDB_TEST_RAFT_SNAPSHOTS=on` works only in the fixture build.
+test switch `OPENDB_TEST_RAFT_SNAPSHOTS=on` works only in the fixture build —
+where by itself it grants permission (receiver + install + startup) without
+enabling local builds, and `OPENDB_RAFT_SNAPSHOTS=on` is accepted only on top
+of it (§10.1 gives the two predicates; r3 let the test switch enable builds
+directly, which made "permitted with builds off" unconfigurable).
 "Install-capable by default" below therefore means *by default within an
 enabled (test, for now) deployment*, not "live on an unauthenticated port in
 production".
@@ -1866,8 +1870,8 @@ gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2). `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` enables policy + watchdog + sending. Refused at startup in shipping builds until ODB-RAFT-11 (`validate_snapshot_gates()`, below) |
-| `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture switch mirroring `OPENDB_TEST_FORWARD_WRITES`: permits snapshot build/install in a `test-forward-auth` fixture build and is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
+| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2). `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` enables policy + watchdog + sending where the gate already permits snapshots. Refused at startup in shipping builds until ODB-RAFT-11 and in every build while `OPENDB_TEST_RAFT_SNAPSHOTS=off`; accepted before ODB-RAFT-11 only in a fixture build with the test switch on (`validate_snapshot_gates()`, below) |
+| `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture permission switch mirroring `OPENDB_TEST_FORWARD_WRITES`: in a `test-forward-auth` fixture build it grants gate permission (receiver + install + snapshot startup) without enabling local builds by itself, and it is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
 | `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
 | `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals. Hard startup bound: `>= 1` and `<= MAX_RAFT_RPC_FRAME_LEN - 13` for binary framing (4 length + 1 kind + 8 offset) — and, if the D-2 base64 fallback is ever used, small enough that the *encoded* JSON frame stays under the same cap; values outside the bound are refused before binding, never clamped silently |
@@ -1882,17 +1886,35 @@ any socket, `0` rejected where it would mean "snapshot every entry"
 
 The D-6 gate is one function beside `validate_forwarding_gates()` in
 `config.rs`, called from `main.rs` at the same pre-bind point:
-`validate_snapshot_gates()` refuses `OPENDB_RAFT_SNAPSHOTS=on` while
-ODB-RAFT-11 is outstanding (same message shape as the forwarding refusal),
-and refuses `OPENDB_TEST_RAFT_SNAPSHOTS=on` outside the fixture build (same
-`TEST_FORWARD_AUTH_ENABLED`-style build constant; the shipping-build
-compile-time assertion in `main.rs` extends to it). Two derived predicates
-drive the rest of the node, mirroring `forward_test_enabled()`:
-`snapshots_permitted()` (gate allows receiver + install + snapshot startup
-in this process) and `snapshot_build_enabled()` (permitted *and* the master
-switch or test switch is on — drives policy, watchdog and sending; it
-drives nothing inside `purge`, which consults neither predicate, §7.2).
-When not
+`validate_snapshot_gates()` refuses `OPENDB_TEST_RAFT_SNAPSHOTS=on` outside
+the fixture build (same `TEST_FORWARD_AUTH_ENABLED`-style build constant;
+the shipping-build compile-time assertion in `main.rs` extends to it), and
+refuses `OPENDB_RAFT_SNAPSHOTS=on` whenever snapshots are not thereby
+permitted — in shipping builds, where the test switch can never take
+effect, until ODB-RAFT-11 (same message shape as the forwarding refusal),
+and in fixture builds while the test switch is off. Only a fixture build
+with the test switch on accepts `OPENDB_RAFT_SNAPSHOTS=on` before
+ODB-RAFT-11. This deliberately diverges from forwarding, whose
+`validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on`
+unconditionally: forwarding has one capability, snapshots have two (§9.2),
+so the test switch must be able to grant install permission alone and the
+master switch alone must toggle building. Two derived predicates drive the
+rest of the node, mirroring `forward_test_enabled()` in shape:
+`snapshots_permitted()` (fixture build and test switch on — gate allows
+receiver + install + snapshot startup in this process; exactly what
+`snapshot_test_mode` reports) and `snapshot_build_enabled()`
+(`snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on` — drives policy,
+watchdog and sending; it drives nothing inside `purge`, which consults
+neither predicate, §7.2). The fixture build therefore rests in one of two
+permitted states — test on + master off (permitted, builds off: Rule S-7's
+second mode, the 09e and 09g regressions) or test on + master on
+(permitted, builds on) — while test off is not-permitted whatever the
+master switch says (master on alone fails startup), so the default
+`off`/`off` environment keeps today's byte-for-byte behavior even under
+`make test-test-forward`. (Under OQ-2 option 2, still open,
+`snapshots_permitted()` would instead default to true with a warning and
+the master switch alone would toggle `snapshot_build_enabled()`; this spec
+proceeds with recommended option 1.) When not
 permitted, §9.2's gated behavior applies: no binary snapshot dispatch, the
 JSON `InstallSnapshot` refusal stays byte-identical to today, and a v3 state
 file with a selected snapshot still loads (refusing to *start* would brick a
@@ -2342,8 +2364,10 @@ correct.
   separately — intent persisted with old WAL intact, and rename committed
   without final persist), restart, assert old-or-new state and eventual
   catch-up. **Builds-off install regression (the r3 purge fix):** the
-  receiving follower runs with local building disabled (`Never` policy /
-  `snapshot_build_enabled() == false`, gate permitted); after install,
+  receiving follower runs with local building disabled
+  (`OPENDB_TEST_RAFT_SNAPSHOTS=on` + `OPENDB_RAFT_SNAPSHOTS=off`: `Never`
+  policy / `snapshot_build_enabled() == false`,
+  `snapshots_permitted() == true`, §10.1); after install,
   openraft's queued `purge(L_s)` must succeed and the node must stay alive
   and keep applying — any build-switch check in `purge` fails this test by
   stopping `RaftCore`. Install-local state regressions: a populated
@@ -2392,16 +2416,19 @@ correct.
   `crates/opendb-node/src/main.rs` / `database.rs` (threading only),
   `crates/opendb-node/src/health.rs`, `raft.rs`, `root_range.rs`.
 - **Acceptance (unit + behavior).** Config parse/validation table tests
-  (existing style in `config.rs`); **gate matrix**: shipping build refuses
-  `OPENDB_RAFT_SNAPSHOTS=on` and `OPENDB_TEST_RAFT_SNAPSHOTS=on` before
-  binding, fixture build accepts the test switch and reports
+  (existing style in `config.rs`); **gate matrix** over both switches
+  (§10.1): shipping build refuses `OPENDB_RAFT_SNAPSHOTS=on` and
+  `OPENDB_TEST_RAFT_SNAPSHOTS=on` (each alone and together) before
+  binding, fixture build refuses `OPENDB_RAFT_SNAPSHOTS=on` while the test
+  switch is off, accepts the test switch and reports
   `snapshot_test_mode: true`, gated receiver keeps the byte-identical
-  pre-lot JSON refusal and serves no binary dispatch; with `off` in the
-  not-permitted mode, byte-for-byte pre-lot behavior across the 09b-09e
-  suites, and with `off` but permitted (fixture), no local builds or
-  sends while the 09e builds-off install+purge regression stays green —
-  the matrix must not assert "purge refused" in any permitted cell; with
-  `on` and threshold 10, a single-node run produces periodic snapshots
+  pre-lot JSON refusal and serves no binary dispatch; with the test switch
+  `off` (not-permitted), byte-for-byte pre-lot behavior across the 09b-09e
+  suites, and with test `on` + master `off` (permitted, builds off), no
+  local builds or sends while the 09e builds-off install+purge regression
+  stays green — the matrix must not assert "purge refused" in any
+  permitted cell; with test `on` + master `on` and threshold 10, a
+  single-node run produces periodic snapshots
   and bounded files without manual triggers; watchdog fires once on one
   15 MiB entry when the byte threshold is below it (proves count-only
   policy was insufficient), does not refire on every following apply
@@ -2436,8 +2463,10 @@ correct.
   recovery drill additions in `tests/recovery-lab/` if the drill shape
   fits.
 - **Acceptance (in-process + k3s lab).** In-process: 3 voters with purge
-  history + empty 4th node, started with the default
-  `OPENDB_RAFT_SNAPSHOTS=off` (gate permitted), joins as learner via
+  history + empty 4th node, started with
+  `OPENDB_TEST_RAFT_SNAPSHOTS=on` and the default
+  `OPENDB_RAFT_SNAPSHOTS=off` (gate permitted, builds off, §10.1), joins
+  as learner via
   snapshot through the I4 empty-WAL shortcut, survives openraft's queued
   post-install `purge(L_s)` (the r3 regression at its sharpest: before the
   fix this exact default crashed the new learner), promotes to voter,
