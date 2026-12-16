@@ -2546,16 +2546,19 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   stays green. A future openraft upgrade that changes this contract must
   re-verify §2.5 before any of it is relaxed.
 
-## Revision r2 — review disposition
+## Revision r2 — review disposition (with part r3)
 
 r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
 5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
-09c (CHANGES), and the conductor's F-1 note. Every finding was re-verified
-against `openraft 0.10.2` sources and this repo before it changed the text.
-"Accepted" means the finding is correct and r2 adopts its fix (with the
-noted modifications where r2's mechanism differs); nothing was accepted on
-the review's word alone, and two conductor alternatives are rejected below
-with reasons.
+09c (CHANGES), and the conductor's F-1 note. Part r3 at the end of this
+section responds to the round-2 review of r2 (VERDICT: CHANGES: round-1
+P0-1, P0-3, P0-7, P1-1 only partial, plus new 2 P0 / 3 P1 / 2 P2, cited
+there as R2-P0-1 etc. to keep the reused numbers unambiguous). Every
+finding was re-verified against `openraft 0.10.2` sources and this repo
+before it changed the text. "Accepted" means the finding is correct and
+the revision adopts its fix (with the noted modifications where the
+mechanism differs); nothing was accepted on the review's word alone, and
+two conductor alternatives are rejected below with reasons.
 
 ### Design review (r1 spec)
 
@@ -2594,6 +2597,58 @@ with reasons.
 | Conductor (a): free-space precheck sized to the snapshot | Rejected as the safety mechanism; kept as preflight | §6.3: an estimate cannot close the race with concurrent WAL/metadata growth, and any residual mid-build `ENOSPC` would still be `Fatal`; preflight only avoids obviously doomed builds |
 | Conductor (b): on build failure, return the current selected generation | Rejected | §6.3: no previous generation may exist (first snapshot); it reports success for a build that did not happen, hiding F-1 from metrics and purge scheduling; on the startup `force` path it could return a snapshot that does not cover purged logs. Background build + `None` deferral gives honest retry semantics instead |
 
+### Part r3 — round-2 review of r2
+
+Verification posture for this part: each claim below was re-checked in
+the vendored `openraft-0.10.2` sources (`core/raft_core.rs` loop order,
+`trigger_snapshot` and `snapshot_tried_at`; `core/sm/worker.rs`;
+`engine/handler/following_handler/mod.rs` install-then-purge;
+`engine/handler/log_handler/mod.rs`; `engine/handler/snapshot_handler/`;
+`log_id/mod.rs` field order) and in this repo plus the built lots
+(`tmp/raft09c` `raft.rs` threading loop, persisted-state serde shape and
+`raft-state-v3.json`, `snapshot_build_gate`; built 09a
+`row_projection.rs` generation check). No round-2 finding was found wrong;
+two fixes are adopted in a strengthened or refined form, noted inline.
+Round-1 findings the round-2 review already marked closed were spot-checked
+and are listed so every ID has an r3 status.
+
+| ID (round-1 closure re-check) | Round-2 status | r3 verdict / where addressed |
+|---|---|---|
+| P0-1 build `Err` is `Fatal` | partial (forwarder race) | Now closed: §6.3 B6 looping forwarder (see R2-P1-1). The prebuilt handoff itself was already sound |
+| P0-2 rotation vs `KEEP_LOGS` | closed | Confirmed, no r3 change (§7.2 P3, §7.3) |
+| P0-3 multi-snapshot crash + B5 races | partial (R1'(b), install slot) | Now closed: §8.6 R1'(b1)/(b2) (R2-P0-2) and §8.3 I3 slot clear/retire (R2-P1-3) |
+| P0-4 dedicated install intent | closed | Confirmed; its `old_wal_len == 0` edge is pinned in §8.3 I4 / §8.6 R0'(a) (R2-P2-2) |
+| P0-5 `wal_len` watermark aliasing | closed | Confirmed; only the persisted shape needed pinning (R2-P2-1) |
+| P0-6 `legacy_json_keys` | closed | Confirmed, no format change; the §4.3 generation wording beside it is corrected (R2-P2-2) |
+| P0-7 install/purge `Fatal`; D-3 | partial (purge still switch-gated) | Now closed: purge carries no configuration gate at all (R2-P0-1) |
+| P1-1 rejections vs `L_s` | partial (B5 pruning vs R1'(b)) | Now closed: (b1) skips map lookup/count at or below `L_s`, suffix-count equality rejects stale keys (R2-P0-2) |
+| P1-2 learner join conflicts | closed | Confirmed, no r3 change (§8.4, 09g) |
+| P1-3 network `SnapshotData` | closed | Confirmed, no r3 change |
+| P1-4 serde/CRC facts | closed | Confirmed, no r3 change |
+| P1-5 D-6 gate reconciliation | closed | Confirmed; r3 only removes purge from what the switches gate (R2-P0-1) |
+| P2-1 floor validation | closed (precision note) | Precision fixed: index re-check instead of full-ID order, §8.5 (R2-P2-2) |
+| P2-2 prologue byte; EOF probe | closed | Confirmed, no r3 change |
+| P2-3 chunk bound; section cap | closed | Confirmed, no r3 change |
+| P2-4 guard order; iff; fence | closed | Confirmed, no r3 change |
+
+| ID (round-2 new findings) | Verdict | Where r3 addresses it |
+|---|---|---|
+| R2-P0-1 purge refused while builds off crashes install-capable nodes | Accepted, fix strengthened | §2.5 (install queues `purge(L_s)` unconditionally: following handler sets `purge_upto` and calls `purge_log`, whose `Err` is `Fatal` in `run_purge_log`), Rule S-7 narrowed, Rule S-8, §7.2 (purge reads **neither** predicate — stronger than gating on `snapshots_permitted()`: a gated process never installs so the call never arises, and any process that did install already persisted the covering selection in I4, so P1 alone is the admission test and no permitted mode can fatal), §9.2 (capability renamed build-and-send; purge acceptance follows the selection), §10.1 table + predicates, 09e/09f/09g regressions |
+| R2-P0-2 R1'(b) breaks on pruned rejections / unlinked `wal_base` | Accepted, split key refined | §8.6 R1'(b) rewritten as (b1)/(b2) + (c) agreement per sub-case; §7.3 strict-stream reader. Refinement: the split is keyed on *genesis-replay availability* (`wal_base` absent **and** `last_purged_log_id` absent), not `wal_base` alone, because 09d can purge before it rotates (rotation failure F-9), leaving `wal_base` absent with the span's early entries already gone — that state needs (b2) too. Verified against today's `rejections.get(...) == Some(reason)` + whole-map count and B5's pruning |
+| R2-P1-1 B6 one-shot `Notify` loses fast builds | Accepted | §6.3 B6 (loop on `has_completed_snapshot()`, `completed_drained` fired at case-1 take and install clear, backoff re-trigger, `Fatal::Stopped`/shutdown exit), §6.3 case 1, 09b rework item 1 + race acceptance. Verified in `raft_core.rs`: runtime loop drains `RaftMsg` (`ExternalCommand::Snapshot`) before notifications, `trigger_snapshot` drops while the building flag is set, `snapshot_tried_at` only advances on a queued build |
+| R2-P1-2 W4/I4.3 must set `apply_failed` on any closing-persist failure | Accepted | §7.3 W4 and §8.3 I4.3 (either side of the persist's own rename; contrasted with B5's discardable pre-rename case), Rule S-8 wording, 09d/09e injected-failure acceptance. Verified: after the WAL rename the intent + new length are only resolvable at exactly `suffix_len`/`0`, so any further append makes R0' fail permanently |
+| R2-P1-3 install omits slot clear/retire; I2 may keep mismatched residue | Accepted | §8.3 I2 (keep only selected or lent with full-ID header match, else overwrite), I3/I4.3 (clear + retire committed with the closing persist, no-op when the kept file *is* the new selection), §8.6 R0'(a) adoption includes both, 09e regressions |
+| R2-P2-1 `wal_generation`/fixture shape; `snapshot_build_gate` gating; forwarder shutdown | Accepted | §7.1 (`Option<u64>`, v3-only key, load rejects `Some(0)`; v3-only `Option` fields absent when `None`), §12 09c item 4 (fixture gains `"wal_generation": 1`, no `wal_base` key; 09c rejects `!= Some(1)`), §12 09b item 3 (gate **both** fields + adapted unwritable-directory test) and item 1 (`shutdown()` joins the forwarder). Verified against the built `PersistedRootRangeRaftStoreState` skip-if-none discipline and `raft-state-v3.json` |
+| R2-P2-2 generation wording; floor `LogId` order; `old_wal_len == 0`; watchdog signaling | Accepted (all four) | §4.3 ("below any", matching built 09a `next < max` with last-assigned semantics); §8.5 (`last_applied.index >= floor.index` gate — `LogId` derives `(leader_id, index)` order, verified); §8.3 I4 empty-WAL shortcut + §8.6 R0'(a) test-`old_wal_len`-first rule; §6.1 (watchdog signals only through the harness forwarder, edge-triggered, failure re-arm) + §6.3 failure handling + 09f acceptance |
+| OQ-1/OQ-2 safety assessment (no data loss under any option once purge is fixed; OQ-1 option 3 needs historical views; OQ-2 option 2 flips 09e/09f gates) | Accepted | Folded into "Open questions" r3 safety paragraphs below, each claim re-verified (single latest `SemanticAppendSnapshot` in `root_range.rs` cache for the option-3 cost) |
+
+Rejected round-2 findings: none. The two strengthened/refined fixes above
+(R2-P0-1, R2-P0-2) keep D-3 and D-6 exactly as decided — R2-P0-1 moves no
+purge *progress* past an incapable voter (§7.2 states why an install-driven
+purge creates none), and R2-P0-2 only chooses which sound check runs per
+restart state — so no new owner question arises from r3; OQ-1/OQ-2 remain
+the only open confirmations.
+
 ## Open questions for the owner (r2)
 
 D-1..D-8 (§14) stand as decided. Two r2 mechanisms implement a decided
@@ -2601,7 +2656,11 @@ intent differently from the text the owner approved, because the approved
 mechanism proved unimplementable or incomplete on openraft 0.10.2. The spec
 above already proceeds with the recommended option in each case (lots before
 09f do not depend on the answers); these questions ask the owner to confirm
-or override before 09f/09e bake them in.
+or override before 09f/09e bake them in. **At r3 both questions are still
+unanswered; the recommended options are retained, and each question below
+states how the spec stays safe under every option** (round-2 review safety
+assessment, re-verified in r3 after the purge-gating fix: no option below
+introduces data loss or a `Fatal` path).
 
 - **OQ-1 (D-3 mechanism) — build suppression leaves a first-purge window.**
   Decided intent: "block all purge while an incapable voter exists."
@@ -2625,6 +2684,21 @@ or override before 09f/09e bake them in.
      `Fatal` reason; it would have to become a *build-target* cap (never
      select a snapshot past the slowest voter), which couples snapshot
      progress to the slowest peer permanently, not just during upgrades.
+     It also cannot be implemented on the current pin path: B1 pins only
+     the latest published view (`RootRange` caches a single
+     `SemanticAppendSnapshot`), so building at an older slowest-voter index
+     would require retaining historical views or a rebuild-from-WAL encode
+     path — extra lot work the spec does not currently contain.
+  *Safety under every option (r3).* Option 1: breaking the phase-1 rule
+  only stalls the one un-upgraded lagging voter; quorum, durability and
+  the never-fatal purge (§7.2, now gate-free) are unaffected. Option 2
+  changes only when suppression lifts (operator assertion instead of
+  detection), so every mechanism above stands unchanged. Option 3 is
+  durability-safe but not yet buildable on the pin path; until historical
+  views exist, its only safe implementation is to suppress builds
+  entirely while the slowest voter lags — which degenerates to option 1
+  (compaction stalls, nothing unsafe happens). Choosing option 3 later
+  therefore cannot strand the lots built for option 1.
   How the references handle the analogous gap: etcd avoids it by version
   negotiation — members advertise capabilities and a leader will not compact
   past what an old member can consume because snapshot *sending* to such a
@@ -2650,6 +2724,16 @@ or override before 09f/09e bake them in.
      Operators get bounded logs before ODB-RAFT-11; the runbook must state
      the trusted-network assumption, and R-6 becomes a live production
      exposure rather than a gated one.
+  *Safety under every option (r3).* Neither option changes consensus or
+  crash safety: receiver full pre-validation (§8.2) is mandatory under
+  both, and `purge` reads neither predicate (§7.2), so the gate can never
+  become a `Fatal` path either way. What option 2 changes is exposure —
+  unauthenticated state replacement on `internal_addr` (R-6) in shipping
+  builds — plus paperwork: `validate_snapshot_gates()` warns instead of
+  refusing, §9.2's gated mode serves the receiver, and 09e's "gated builds
+  keep the pre-lot refusal" acceptance and 09f's gate matrix flip
+  accordingly. Lots 09a-09e as specified serve either answer; only 09f's
+  gate function and tests depend on it.
   Reference points: etcd and CockroachDB both authenticate peer traffic by
   default (mTLS) and treat running without it as an explicit insecure mode
   — closer to option 2 with a warning, but their "insecure" toggles are
@@ -2797,6 +2881,30 @@ Additional r2 verification (same posture — source readings, this lane):
   increment-only, probe `AlreadyExists` behavior; 09c swallowed suffix
   disposition, B5 mutate-before-persist, header-vs-base-only decode check,
   missing `deny_unknown_fields`, loose orphan parsing.
+
+Additional r3 verification (same posture — source readings, this lane):
+
+- openraft 0.10.2: `engine/handler/following_handler/mod.rs`
+  (`install_full_snapshot` sets `purge_upto` and queues `purge_log`
+  unconditionally after queueing the install), `core/raft_core.rs`
+  (`run_purge_log` propagates `purge` `Err` as fatal; runtime loop drains
+  `RaftMsg` before notifications; `ExternalCommand::Snapshot` reaches
+  `trigger_snapshot`; policy path sets `snapshot_tried_at` only when a
+  build was queued), `engine/handler/snapshot_handler/mod.rs`
+  (`trigger_snapshot` returns `false` while building),
+  `config/config.rs` (`should_snapshot` window past `snapshot_tried_at`),
+  `log_id/mod.rs` (`LogId` field order `leader_id` then `index`).
+- Built lots re-read for the r3 shape questions: `tmp/raft09c` `raft.rs`
+  (`PersistedRootRangeRaftStoreState` skip-if-none discipline, v2/v3
+  version choice in `persist()`, the R1'(b) threading loop including the
+  swallowed arm and the suffix-matched rejection count,
+  `snapshot_build_gate` as a production field) and
+  `raft/fixtures/raft-state-v3.json` (key set: `snapshot_base` present,
+  no `pending_wal_rotation`/`wal_base`/`wal_generation`); built 09a
+  `row_projection.rs` (`next_table_generation` rejected only below the
+  maximum restored generation, with last-assigned semantics); this repo
+  `root_range.rs` single-entry `semantic_append_cache` (latest view only,
+  for the OQ-1 option-3 cost).
 
 
 
