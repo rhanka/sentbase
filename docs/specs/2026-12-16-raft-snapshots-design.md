@@ -1422,7 +1422,14 @@ after 09d1, the WAL after 09d2. The owner sees that split request as a
   (future tuning knob; v1 always builds when asked, to keep behavior
   predictable).
 
-## 14. Open decisions for the owner
+## 14. Owner decisions (decided 2026-12-16)
+
+**Decided by the owner on 2026-12-16: every recommended option below is retained**
+(D-1 materialized state, D-2 binary snapshot connections, D-3 block all purge while an
+incapable voter exists, D-4 on-demand audit, D-5 learner plumbing in 09g without operator UX,
+D-6 production gate until ODB-RAFT-11, D-7 full snapshots in v1, D-8 5,000 logs / 256 MiB /
+keep 1,000 as starting defaults, adjusted with 09f bench data). The options were presented
+against etcd, CockroachDB, TiKV and PostgreSQL mechanisms.
 
 Each decision names the recommended option first. Build lots do not start
 on a decision's surface before the owner answers.

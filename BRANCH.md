@@ -61,3 +61,4 @@ implementation in this branch.
   - [ ] `make scope-check` green; report in `.h2a/RAFT09-DESIGN-REPORT.md` (ignored path, not committed).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+- [x] **Owner decisions D-1..D-8 recorded** (2026-12-16, all recommended options retained; spec section 14).
