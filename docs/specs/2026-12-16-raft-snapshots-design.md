@@ -1104,16 +1104,25 @@ which is acceptable for the same reason metadata persist stalls today.
   §8.5) and publish — all in the same critical section, so no reader can
   observe the new generation with a stale view or vice versa (Rule S-4).
 
-Recovery with `pending_wal_rotation` set decides by file length and strict
-decode, before serving (§8.6 R0'): if `commit.wal` still has length
-`from_wal_len`, rotation never renamed — discard the `.tmp`, clear the
-intent, keep the old WAL and the old `wal_base`. If it has length
-`suffix_len` and strict-decodes as the suffix after `new_wal_base.log_id`,
-rotation renamed but the final persist may be missing — adopt
-`applied_wal_len = suffix_len`, `wal_base = new_wal_base`,
-`wal_generation += 1`, clear the intent, persist. Any other length or a
-decode failure is corruption: fail startup without mutation (same posture
-as R1). A crash during W2 leaves only a `.tmp` orphan. This two-persist
+Recovery with `pending_wal_rotation` set decides by file length, before
+serving (§8.6 R0'), and resolves **in memory only**: if `commit.wal`
+still has length `from_wal_len`, rotation never renamed — keep the old
+WAL and the old `wal_base` as the in-memory candidate, clear the intent
+in memory, and leave the `.tmp` for R3' orphan reclaim. If it has length
+`suffix_len`, rotation renamed but the final persist may be missing —
+adopt `applied_wal_len = suffix_len`, `wal_base = new_wal_base`,
+`wal_generation += 1` and a cleared intent as the in-memory candidate.
+Neither arm persists in R0': R1' then strict-decodes the selected
+snapshot and the WAL against the resolved candidate (for the
+`suffix_len` arm, proving the file is the suffix after
+`new_wal_base.log_id`) before any disk mutation, and R3' performs the
+single durable persist. A crash before R3' re-resolves the same durable
+intent from the same length — R2' truncation leaves exactly
+`from_wal_len` or `suffix_len` — so deferring the write loses nothing,
+while persisting in R0' would rewrite `raft-state.json` even when R1'
+is about to refuse a bit-rotted snapshot or suffix. Any other length or
+an R1' decode failure is corruption: fail startup without mutation (same
+posture as R1). A crash during W2 leaves only a `.tmp` orphan. This two-persist
 intent protocol exists because rename-over-WAL and the metadata update
 cannot be one atomic operation; it mirrors the WAL recovery fence idea in
 `docs/roadmap/wal-commit-delay-2026.md` (a durable intent read before
@@ -1443,12 +1452,18 @@ openraft's view and the store's agree.
      intent. r2's "ambiguous post-rename failure as in B5" was too narrow:
      a provably pre-rename failure here is *not* discardable, because the
      WAL rename in step 2 already committed.
-  Recovery (§8.6 R0') with the intent set: `commit.wal` length equal to
-  `old_wal_len` means step 2 never renamed — clear the intent and recover
-  the old state; length `0` means the rename committed — adopt the intent's
-  snapshot state exactly as step 3 would have persisted it (including the
-  I3 slot clear and prior-generation retirement), persist, and recover
-  into `L_s`; any other length fails startup without mutation. An intent
+  Recovery (§8.6 R0') with the intent set resolves **in memory only**:
+  `commit.wal` length equal to `old_wal_len` means step 2 never renamed —
+  clear the intent in memory and recover the old state; length `0` means
+  the rename committed — adopt the intent's snapshot state in memory
+  exactly as step 3 would have persisted it (in a fresh process the I3
+  slot clear is the empty completed slot startup already has, and
+  prior-generation retirement is the resolved selection superseding the
+  old one, with unlink deferred to R3' orphan reclaim), let R1' decode
+  that generation before any disk mutation, and let R3' perform the
+  single durable persist before recovering into `L_s`; any other length
+  fails startup without mutation. Persisting at R0' here would commit
+  the new selection before the snapshot file it names has been decoded. An intent
   found with `old_wal_len == 0` (never written by this protocol; a
   hand-built or pre-r3 artifact) resolves by the `old_wal_len` arm —
   clear it and recover the old state — which is safe because at length 0
@@ -1631,20 +1646,34 @@ scope, per decision D-5 (recommended: include the minimal plumbing):
 truncate, persist or publish.
 
 - R0'. Resolve intents first, in this order, before any other validation
-  reads the WAL. Both intents set at once fails before mutation (§7.1).
-  (a) `pending_snapshot_install`: decide by `commit.wal` length exactly as
-  §8.3 I4 specifies, testing `old_wal_len` first so a (never-written,
-  hand-built) `old_wal_len == 0` intent resolves to the old state —
-  `old_wal_len` clears the intent and keeps the old state; `0` with
-  `old_wal_len > 0` adopts the intent's snapshot state
-  (`wal_generation += 1`, completed slot cleared, prior generation
-  retired, §8.3 I3);
-  anything else fails. (b) `pending_wal_rotation`: decide as §7.3 specifies
-  — `from_wal_len` keeps the old WAL and `wal_base`; `suffix_len` adopts
-  `new_wal_base` (`wal_generation += 1`); anything else fails. R0' decides
-  *which* `(wal_base, W)` pair is authoritative; the strict decodes that
-  prove the choice run inside R1' below, still before any mutation beyond
-  R0's own intent-resolution persist.
+  reads the WAL. **R0' resolves in memory only — it persists nothing,
+  truncates nothing, unlinks nothing.** Both intents set at once fails
+  before mutation (§7.1). (a) `pending_snapshot_install`: decide by
+  `commit.wal` length exactly as §8.3 I4 specifies, testing
+  `old_wal_len` first so a (never-written, hand-built)
+  `old_wal_len == 0` intent resolves to the old state — `old_wal_len`
+  clears the intent in memory and keeps the old state as the candidate;
+  `0` with `old_wal_len > 0` adopts the intent's snapshot state as the
+  candidate (`wal_generation += 1`, selected generation superseding the
+  prior one, §8.3 I3 — the completed slot is empty by construction in a
+  fresh process and the prior file is unlinked only at R3'); anything
+  else fails. (b) `pending_wal_rotation`: decide as §7.3 specifies —
+  `from_wal_len` keeps the old WAL and `wal_base` as the candidate (no
+  generation bump: the WAL was never replaced); `suffix_len` adopts
+  `new_wal_base` (`applied_wal_len = suffix_len`,
+  `wal_generation += 1`); anything else fails. Either way the candidate
+  is the tuple `(selection, wal_base, applied_wal_len, wal_generation,
+  pending_* = None)` held in memory. R0' decides *which* candidate
+  `(wal_base, W)` pair R1' must prove; the strict decodes that prove the
+  choice run inside R1' below, still before any persist, truncate or
+  publish, and R3' performs the single durable persist. r3 let R0'
+  persist its resolution immediately, which rewrote `raft-state.json`
+  (intent cleared, generation bumped) even when R1' was about to refuse
+  a bit-rotted snapshot or suffix — violating the fail-before-mutation
+  posture above and the byte-identical-file assertions in §12. A crash
+  before R3' simply re-resolves the same durable intent from the same
+  WAL length (R2' leaves exactly the length R0' tests), so the deferred
+  write is idempotent and nothing is lost by validating first.
 - R1'. Three validation segments, all fail-before-mutation.
   (a) *Snapshot segment* (skip when no snapshot selected): open the selected
   generation, verify header pins against `snapshot_base` and
@@ -1750,7 +1779,10 @@ truncate, persist or publish.
   P2/rotation), `W` is still the full-WAL length, `wal_unrotated` records
   the pending boundary, and segments (b)+(c) have already validated the
   whole file against the snapshot.
-- R3'. Persist v3 (migration or intent cleanup) with file + directory sync
+- R3'. Persist v3 — the **single durable persist** for both migration and
+  R0' in-memory intent resolution (the resolved selection/`wal_base`,
+  `wal_generation` bumped only on the renamed-WAL adoption arms, both
+  intents cleared) — with file + directory sync
   before publishing, `install_recovered_projection` with snapshot+suffix
   replay under the persisted watermark `(wal_generation, W)`, publish, then
   reclaim orphans (`.tmp` files, unselected generations whose loans are
