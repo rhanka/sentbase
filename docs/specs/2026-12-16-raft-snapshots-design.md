@@ -1974,23 +1974,30 @@ merge) + `make check-no-python` + `make scope-check` before each commit +
 `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; commits via
 `make commit` with selective `git add`. No new dependency in any lot
 (`crc32fast`, `serde_json`, `tokio` already in the workspace). Every lot
-keeps Rule S-7: with `OPENDB_RAFT_SNAPSHOTS=off` (and before 09f, by
-construction) the node behaves exactly as on `main`.
+keeps Rule S-7 as narrowed in r3: in the not-permitted mode (and before
+09f, by construction) the node behaves exactly as on `main`; once a
+receiver exists (09e, D-6 test gate), builds-off still installs — and
+purges after installing (§7.2) — and no lot may reintroduce a
+configuration check inside `purge`.
 
 The first lot is independently mergeable and useful on its own: it lands a
 tested, deterministic snapshot codec that nothing calls yet in production
 paths. Each later lot flips on exactly one new behavior behind the default
 that keeps the previous lot's behavior intact.
 
-**Status at r2:** 09a is built and approved; its ODS1 v1 byte format
-(including `legacy_json_keys`, §5.2) is frozen. 09b and 09c are built on r1
-and carry review findings. Their lots below are rewritten as "as built" plus
-an explicit **Rework (r2)** list — the rework lands as fix-up commits on the
-existing lot branches (or a small `09b-fix` / `09c-fix` lot stacked
-immediately on top, owner's sequencing choice), never silently folded into
-09d. Nothing in 09d may start until the 09b/09c rework items marked
-*blocking* are green, because 09d builds purge and rotation on exactly the
-selection/startup paths they correct.
+**Status at r3:** 09a is built and approved; its ODS1 v1 byte format
+(including `legacy_json_keys`, §5.2) is frozen — r3 changes no ODS1 bytes,
+so 09a needs no follow-up beyond the pre-09e decoder hardening already
+listed there. 09b and 09c are built on r1 and carry review findings. Their
+lots below are rewritten as "as built" plus explicit **Rework (r2)** lists,
+each extended in r3 where the round-2 review tightened the mechanism
+(forwarder loop, R1'(b1) rejection handling, `wal_generation` document
+shape) — the rework lands as fix-up commits on the existing lot branches
+(or a small `09b-fix` / `09c-fix` lot stacked immediately on top, owner's
+sequencing choice), never silently folded into 09d. Nothing in 09d may
+start until the 09b/09c rework items marked *blocking* are green, because
+09d builds purge and rotation on exactly the selection/startup paths they
+correct.
 
 ### 09a — Snapshot codec and projection iteration surface
 
@@ -2039,20 +2046,23 @@ selection/startup paths they correct.
 
 ### 09b — Local snapshot building and `get_current_snapshot` (no purge, no transfer)
 
-- **Change (as designed in r2).** `SnapshotData = SnapshotFile` (§5.3
-  wrapper) on **all three** sites — state machine, builder and
-  `TcpRaftNetwork` (r1 named two; 0.10 requires the network type to match,
-  and the `full_snapshot_returns_unreachable_not_storage_error` fixture must
-  build its dummy snapshot over the new type while `full_snapshot` still
-  returns `StreamingError::Unreachable` in this lot). Builds run as §6.3's
+- **Change (as designed in r2, forwarder tightened in r3).**
+  `SnapshotData = SnapshotFile` (§5.3 wrapper) on **all three** sites —
+  state machine, builder and `TcpRaftNetwork` (r1 named two; 0.10 requires
+  the network type to match, and the
+  `full_snapshot_returns_unreachable_not_storage_error` fixture must build
+  its dummy snapshot over the new type while `full_snapshot` still returns
+  `StreamingError::Unreachable` in this lot). Builds run as §6.3's
   background task with prebuilt handoff: `try_create_snapshot_builder(false)`
-  implements completed-slot / running / idle-spawn; `force = true` implements
-  §6.4. Store gains generation bookkeeping in memory only
-  (`current_snapshot` still persisted as `null`, purge still refused) plus
-  `get_current_snapshot()` returning the in-process generation, opened under
-  the lock with its loan held. `SnapshotPolicy` stays `Never`; builds happen
-  only via `raft.trigger().snapshot()` from tests (plus the completion
-  forwarder, §6.3 B6). Staging cleanup on open for `.odsn.tmp` orphans.
+  implements completed-slot / running / idle-spawn; `force = true`
+  implements §6.4. Store gains generation bookkeeping in memory only
+  (`current_snapshot` still persisted as `null`; `purge` still reaches only
+  §7.2 P1's no-selection branch in this lot — it gains no switch check)
+  plus `get_current_snapshot()` returning the in-process generation, opened
+  under the lock with its loan held. `SnapshotPolicy` stays `Never`;
+  builds happen only via `raft.trigger().snapshot()` from tests (plus the
+  retrying completion forwarder, §6.3 B6). Staging cleanup on open for
+  `.odsn.tmp` orphans.
 - **Files.** `raft.rs`, `raft/snapshot.rs`, `root_range.rs` (test helper to
   trigger a snapshot, mirroring `elect_fixture` gating style).
 - **As built on r1** (for the rework diff): synchronous B1-B6 inside
@@ -2063,24 +2073,39 @@ selection/startup paths they correct.
   writable and runs synchronously on the async worker. Mid-encode disk-full
   therefore still stops `RaftCore` (F-1 violated), and the one failure test
   covers only an unwritable directory caught by the probe.
-- **Rework (r2) — all blocking for 09d:**
-  1. Replace the synchronous builder with §6.3 wholesale: build slot,
-     background B2-B5 task, completed slot, `PrebuiltBuilder` whose
-     `build_snapshot()` does no I/O, completion `Notify` + harness
-     forwarder, §6.4 `force` path. Delete
-     `probe_snapshot_staging_writable` (preflight is §6.3 case 3; nothing
-     probes by creating files on the worker thread).
+- **Rework (r2, extended in r3) — all blocking for 09d:**
+  1. Replace the synchronous builder with §6.3 wholesale: a non-blocking
+     build flag + completed slot under the store mutex (so
+     `try_create_snapshot_builder(false)` never awaits any build mutex),
+     background B2-B5 task, `PrebuiltBuilder` whose `build_snapshot()` does
+     no I/O, the harness forwarder that **loops while
+     `has_completed_snapshot()`** (trigger, wait for `completed_drained`
+     or a short backoff, re-trigger; exit on `Fatal::Stopped` or harness
+     shutdown — a one-shot `Notify` trigger loses fast builds to the
+     still-queued `BuildSnapshotDone(None)`, §6.3 B6), §6.4 `force` path.
+     Delete `probe_snapshot_staging_writable` (preflight is §6.3 case 3;
+     nothing probes by creating files on the worker thread).
+     `RootRangeRaftHarness::shutdown()` signals the forwarder and awaits
+     its join handle so no task outlives the harness.
   2. `SnapshotData` becomes the §5.3 `SnapshotFile` wrapper with RAII
      `SnapshotLoan` (atomic counter, decrement on drop, unlink only under
      the mutex once retired and drained). Every lend path opens the file
      *before* dropping the mutex; open failure rolls the loan back. No path
      unlinks a generation with `loans > 0`.
-  3. Hygiene from the same root cause: gate the test-only
-     `snapshot_build_parked` field and its stores behind
-     `#[cfg(any(test, feature = "test-forward-auth"))]` like `apply_gate`;
-     route every build-path error through the failure counter (`fail()`),
-     including the final lend — in the new design that lend cannot fail,
-     and a test asserts it.
+  3. Hygiene from the same root cause: gate **both** test-only fields —
+     `snapshot_build_gate` and `snapshot_build_parked`, with their stores
+     and the harness parking helpers — behind
+     `#[cfg(any(test, feature = "test-forward-auth"))]` like `apply_gate`.
+     (In the built code the gate was the production build slot held across
+     the encode; once item 1 lands it is purely a test parking gate the
+     background task may hold in test builds, and production builds must
+     not compile either field.) Route every build-path error through the
+     failure counter (`fail()`), including the final lend — in the new
+     design that lend cannot fail, and a test asserts it. Retain and adapt
+     `build_failure_unwritable_directory_leaves_apply_green`: without the
+     probe, the unwritable directory now fails the background B2 staging
+     create; assert the failure is counted, apply stays green, and the
+     store hears nothing through openraft.
 - **Acceptance (unit + in-process cluster).** Single-node harness
   (`new_single_node`): write records, trigger snapshot, assert generation
   file decodes to the applied state, apply continues during build
@@ -2096,22 +2121,31 @@ selection/startup paths they correct.
   the old `.odsn` still exists, drop the handle, assert it is unlinked at
   the next selection sweep; (c) a build racing `get_current_snapshot()` in
   a loop never yields `ENOENT`; (d) double trigger while building returns
-  deferral, and completion still reaches openraft via the forwarder
-  (assert `RaftMetrics::snapshot` advances without a second manual trigger).
+  deferral, and completion still reaches openraft via the looping
+  forwarder (assert `RaftMetrics::snapshot` advances without a second
+  manual trigger), including the fast-build race: many (50x) immediate
+  trigger/complete cycles under `SnapshotPolicy::Never` — where a
+  swallowed trigger can never re-arm — all reach metrics, and shutdown
+  with a populated-but-undrained slot terminates the forwarder without
+  hanging.
 - **Gates.** `make lint`, `make test`, `make scope-check`.
 
 ### 09c — Durable selection and snapshot-aware startup (still no purge)
 
-- **Change (as designed in r2).** Store format v3 (§7.1) with **lazy** v3
-  writing: documents stay v2 until the first snapshot selection, preserving
-  binary rollback (§9.2 hard requirement). B5 selection with candidate-first
+- **Change (as designed in r2, R1'(b1) and document shape pinned in r3).**
+  Store format v3 (§7.1) with **lazy** v3 writing: documents stay
+  byte-identical v2 until the first snapshot selection, preserving binary
+  rollback (§9.2 hard requirement). B5 selection with candidate-first
   persist and the supersede check (§6.3), inside the 09b background build;
   `load`/`from_persisted` learn R1'(a) snapshot decode (header vs selection
-  *and* vs configured bootstrap set), segment (b) validation of the still-
-  full WAL up to the snapshot boundary (in 09c `wal_base` is genesis, so
-  (b) is the transitional `(A, tail)` rebuild cross-check plus the
-  verifier-offset equality at `L_s`), and segment (c) suffix threading with
-  mandatory disposition agreement; `validate_persisted_state_matches_wal`
+  *and* vs configured bootstrap set), segment (b1) validation of the
+  still-full WAL up to the snapshot boundary (in 09c nothing is purged or
+  rotated, so only the transitional genesis-replay sub-case exists: the
+  `(A, tail)` rebuild cross-check plus verifier-offset equality at `L_s`,
+  with **no rejection-map lookup or counting for entries at or below
+  `L_s`** because B5 pruned those keys, §8.6), and segment (c) suffix
+  threading with mandatory disposition agreement;
+  `validate_persisted_state_matches_wal`
   accepts a selected snapshot instead of rejecting it, still rejects purge
   markers and non-null intents. `install_recovered_projection` path reuses
   snapshot+suffix replay. Orphan reclamation after validation (R3'), with
@@ -2134,12 +2168,18 @@ selection/startup paths they correct.
   so suffix threading after `L_s` has never run in a test. It also persists
   r1's file-relative `snapshot_wal_len` where r2 needs the absolute
   `wal_abs_offset` (§7.1).
-- **Rework (r2) — all blocking for 09d:**
-  1. *Suffix agreement (P0 in code review).* Propagate every suffix
-     disposition disagreement as a startup error before mutation (§8.6
-     R1'(c)): applied-vs-rejected flips and differing rejection reasons
-     both fail, with the index in the message. No swallowed arm anywhere in
-     the threading loop.
+- **Rework (r2, extended in r3) — all blocking for 09d:**
+  1. *Suffix agreement (P0 in code review) + pruned-prefix rejections.*
+     Propagate every suffix disposition disagreement as a startup error
+     before mutation (§8.6 R1'(c)): applied-vs-rejected flips and differing
+     rejection reasons both fail, with the index in the message. No
+     swallowed arm anywhere in the threading loop. In (b1), entries at or
+     below `L_s` recompute dispositions for the rebuild oracle but skip
+     `rejections.get(...)` and `matched_rejections` entirely (B5 pruned
+     those keys — requiring them refuses every restart that ever rejected
+     an entry in the prefix); the final equality is
+     `rejections.len() == suffix_matched` over suffix keys only, which
+     also rejects any stale unpruned key (§8.6).
   2. *Persist before publishing.* Restructure B5 onto the §6.3 background
      build (09b rework item 1 lands first): build the candidate persisted
      document, write it via `write_state_file_atomic` extended to report
@@ -2152,16 +2192,26 @@ selection/startup paths they correct.
      hand-built states.
   3. *Missing startup checks.* `decode_selected_snapshot` (or its caller)
      compares `header.bootstrap_replica_node_ids` against
-     `root_range.bootstrap_replica_node_ids`; R1'(b) asserts the verifier
+     `root_range.bootstrap_replica_node_ids`; R1'(b1) asserts the verifier
      `offset()` at `L_s` equals the derived boundary (§8.6). Thread the
      expected bootstrap set through the load path explicitly.
-  4. *Format hygiene inside unshipped v3.* Rename
+  4. *Format hygiene inside unshipped v3 (shape pinned in r3).* Rename
      `snapshot_base.snapshot_wal_len` to the absolute `wal_abs_offset`
-     (§7.1) — in 09c, with no rotation yet, the values coincide, so the
-     golden v3 fixture changes field name only; add `wal_base` (always
-     `null` in 09c output, rejected non-null) and `wal_generation`
-     (persisted, constant `1` until 09d) so 09d does not change the document
-     shape again. Add `#[serde(deny_unknown_fields)]` to `SnapshotBase`,
+     (§7.1) — in 09c, with no rotation yet, the values coincide. The
+     golden `raft-state-v3.json` fixture therefore changes in exactly two
+     ways: that field rename **and** a new `"wal_generation": 1` key (r2's
+     "field name only" was inconsistent with adding the field). Add
+     `wal_base` as `Option<WalBase>` with `skip_serializing_if =
+     "Option::is_none"` (always `None` in 09c output, hence *absent* from
+     the fixture; rejected if present at load) and `wal_generation` as
+     `Option<u64>` with the same skip, written only when `version == 3`
+     so v2 documents stay byte-identical (`persist()` projects the
+     in-memory `u64` to `None` while the document is v2). Load rejects
+     `Some(0)` in any version and, in 09c, any v3 value other than
+     `Some(1)`; add a golden test asserting a v2 document still has no
+     `wal_generation`/`wal_base` key after normal persists, and the v3
+     fixture carries `"wal_generation": 1` with no `wal_base` key. Add
+     `#[serde(deny_unknown_fields)]` to `SnapshotBase`,
      `PendingWalRotation`, `WalBase` and `PendingSnapshotInstall` (define
      the last two types now, refuse non-null values until their lots).
      Strict 20-digit orphan filename parsing. B5 rejection pruning +
@@ -2172,10 +2222,15 @@ selection/startup paths they correct.
   and header/selection mismatch -> fail before mutation (assert files
   byte-identical afterwards, the `round7_*` test style). Lazy-v3 proof:
   open a v2 store with snapshots never triggered, assert the file on disk
-  is still v2 after normal persists. **New (rework):** snapshot at `L_s`
-  followed by applied *and* rejected suffix entries before restart,
-  asserting `applied_semantic_snapshot()` (not a WAL replay) equals
-  pre-restart state; snapshot `(A, tail)` or boundary-offset mismatch vs
+  is still v2 after normal persists (and carries no v3-only key, item 4).
+  **New (rework):** a rejected entry *inside* the snapshotted prefix
+  (its key pruned at B5) restarts cleanly, while a hand-restored unpruned
+  key at or below `L_s` fails the suffix count — the R1'(b1) regression
+  pair; snapshot at `L_s` followed by applied *and* rejected suffix
+  entries before restart, asserting `applied_semantic_snapshot()` (not a
+  WAL replay) equals pre-restart state; `wal_generation` `Some(0)` and
+  (09c) `Some(2)` documents fail before mutation; snapshot `(A, tail)` or
+  boundary-offset mismatch vs
   the WAL at `L_s` fails before mutation; a snapshot whose suffix
   disposition diverges (crafted missing-table case) fails startup instead
   of passing; wrong-cluster header (bootstrap set differs from config)
@@ -2191,17 +2246,24 @@ selection/startup paths they correct.
 ### 09d — Purge, WAL rotation, floor semantics (single-node completeness)
 
 - **Change.** `RaftLogStorage::purge` for real (P1-P3 as rewritten in
-  §7.2: candidate-first persist, exact-key rejection pruning, rotation
-  attempted *after* P2 and never returned from `purge`) with `RetainedLog`
-  prefix-drop; WAL rotation W1-W4 decoupled from the purge argument and due
-  on `wal_unrotated > 0` (§7.3), with `wal_base` adoption and
-  `wal_generation` increments; R0' resolution of `pending_wal_rotation`
+  §7.2: candidate-first persist, exact-key rejection pruning, **no
+  configuration gate** — purge reads neither predicate and executes
+  whenever a selection covers its argument — rotation attempted *after*
+  P2 and never returned from `purge`) with `RetainedLog` prefix-drop; WAL
+  rotation W1-W4 decoupled from the purge argument and due on
+  `wal_unrotated > 0` (§7.3), with `wal_base` adoption,
+  `wal_generation` increments, and W4's any-failure `apply_failed` rule;
+  R1'(b2) strict-stream middle validation (§8.6: purged-but-unrotated and
+  post-rotation restarts — no disposition recomputation, no verifier
+  offset — plus (b1)'s two-prefix agreement degrading to persisted-map
+  agreement); R0' resolution of `pending_wal_rotation`
   (`pending_snapshot_install` still refused — install is 09e);
   `PublishedPrefix` watermark/base fields and `SemanticAppendSnapshot`
   watermark; every base/watermark consumer listed in §7.3 and §8.5
   including `database.rs` session watermarks, `begin_proposal_until`
   looping, `cached_applied_projection` rekeying, start-at-offset
-  `RetainedWalVerifier`, the `replay()`/`wal_byte_len()` caller audit
+  `RetainedWalVerifier` plus the bounded strict-stream WAL reader for
+  R1'(b2) (§7.3), the `replay()`/`wal_byte_len()` caller audit
   (UNVERIFIED-3, retired by doing it, `pgwire.rs` test helpers included)
   and the `append_guarded_sequenced` guard reorder; `wait_for_applied`
   four-branch floor semantics (§8.5); S1 redelivery behavior across the
@@ -2212,7 +2274,8 @@ selection/startup paths they correct.
   completion forwarder.
 - **Files.** `raft.rs`, `raft/retained_log.rs`, `raft/snapshot.rs`,
   `root_range.rs`, `crates/opendb-storage/src/wal.rs` (suffix copy/verify
-  helpers, start-at-offset verifier), `crates/opendb-node/src/database.rs`
+  helpers, start-at-offset verifier, strict-stream reader),
+  `crates/opendb-node/src/database.rs`
   (watermark pair + `append_guarded_sequenced` reorder only), plus any
   `replay()` caller fix the audit finds (declare paths in the lot's
   `BRANCH.md` before touching them).
@@ -2221,14 +2284,24 @@ selection/startup paths they correct.
   `fail_next_tail_truncation`, `fail_next_recovery_fence` patterns) plus
   process-restart tests at each persisted intermediate: after P2, after
   W3 intent with old WAL, after W4 rename without final persist, double
-  crash during recovery, **and the successive-snapshot cell**: rotate at
-  `L_1`, select `L_2`, unlink `L_1`'s file, crash before `L_2`'s rotation
-  (recovers via segment (b) count+tail), then rotate to `L_2`. Rotation
-  must demonstrably happen with `KEEP_LOGS = 1000` while the purge point
-  stays at `L_s - 1000` (regression test for r1's `log_id == L_s` bug), and
-  a forced rotation failure (W2 mismatch, fenced WAL) leaves `purge`
-  returning `Ok`, apply green, alarm set (F-9). Floor tests: all four §8.5
-  branches. Watermark tests: rotate, regrow the WAL through a live
+  crash during recovery, **the purged-but-unrotated cell** (purge
+  advanced, rotation forced to fail, restart recovers through R1'(b2)
+  strict-stream with `wal_base` still absent — including a rejected entry
+  whose key B5/P2 pruned and retained `KEEP_LOGS`-window entries below
+  `L_s` that must not be disposition-recomputed), **and the
+  successive-snapshot cell**: rotate at `L_1`, select `L_2`, unlink
+  `L_1`'s file, crash before `L_2`'s rotation (recovers via R1'(b2)
+  count+tail+CRCs), then rotate to `L_2`. Rotation must demonstrably
+  happen with `KEEP_LOGS = 1000` while the purge point stays at
+  `L_s - 1000` (regression test for r1's `log_id == L_s` bug), and a
+  forced rotation failure *before* the WAL rename (W2 mismatch, fenced
+  WAL) leaves `purge` returning `Ok`, apply green, alarm set (F-9), while
+  an injected W4 closing-`persist()` failure on **either** side of its
+  own rename sets `apply_failed`, blocks further appends, and restarts
+  into exactly `suffix_len` via R0'(b). Floor tests: all four §8.5
+  branches, plus a leader change that makes `last_applied > floor` in
+  full-ID order while its index is still short — `wait_for_applied` must
+  keep waiting, not report a hole. Watermark tests: rotate, regrow the WAL through a live
   session's pre-rotation length and prove `refresh_engine_from_wal` still
   rebuilds; `begin_proposal_until` across an injected rotation loops
   instead of erroring. Fence tests from forwarding §4 re-run with
@@ -2248,9 +2321,12 @@ selection/startup paths they correct.
   machine in `handle_peer_rpc` with **full pre-validation before
   `install_full_snapshot`** (§8.2: strict decode, bootstrap/meta agreement,
   both panic preconditions via `with_raft_state`), `install_snapshot`
-  I1-I5 with the dedicated `pending_snapshot_install` intent (§8.3) and R0'
-  resolution of it, `SnapshotData = SnapshotFile` on the network (wrapper
-  lands with the 09b rework; this lot wires its `loan: None` receiver form).
+  I1-I5 with the dedicated `pending_snapshot_install` intent (§8.3: I2
+  keep/overwrite rule, I3 completed-slot clear + prior-generation
+  retirement committed with I4, I4 empty-WAL shortcut and any-failure
+  `apply_failed`) and R0' resolution of it, `SnapshotData = SnapshotFile`
+  on the network (wrapper lands with the 09b rework; this lot wires its
+  `loan: None` receiver form).
   Old refusal tests updated: unknown/stale snapshots still back off
   (`install_snapshot_surfaces_vote_and_backs_off` adapted, not deleted), and
   gated-off builds keep the exact pre-lot JSON refusal (§9.2). UNVERIFIED-4
@@ -2265,7 +2341,22 @@ selection/startup paths they correct.
   receiver mid-transfer and mid-install (crash points I2, I4 steps 1 and 2
   separately — intent persisted with old WAL intact, and rename committed
   without final persist), restart, assert old-or-new state and eventual
-  catch-up. Hostile-input suite against the receiver: wrong-cluster header,
+  catch-up. **Builds-off install regression (the r3 purge fix):** the
+  receiving follower runs with local building disabled (`Never` policy /
+  `snapshot_build_enabled() == false`, gate permitted); after install,
+  openraft's queued `purge(L_s)` must succeed and the node must stay alive
+  and keep applying — any build-switch check in `purge` fails this test by
+  stopping `RaftCore`. Install-local state regressions: a populated
+  completed slot from a local build is cleared by the install (the
+  forwarder drains, no stale meta is ever handed out afterwards), the
+  prior generation is retired but stays readable through a held loan
+  until dropped, a same-index different-term residue file is overwritten
+  by the verified staging file while the selected/lent same-ID file is
+  kept, an install onto an empty/absent `commit.wal` takes the I4
+  shortcut with no intent ever persisted, and an injected I4.3
+  closing-persist failure on either side of its rename sets
+  `apply_failed` and restarts old-or-new with no appended bytes in
+  between. Hostile-input suite against the receiver: wrong-cluster header,
   header/meta disagreement, each `install_full_snapshot` panic precondition
   crafted, corrupt section passing outer CRC framing but failing decode —
   all refused with the node alive, apply green, and `RaftCore` never
@@ -2286,8 +2377,11 @@ selection/startup paths they correct.
   the chunk-size startup bound), the D-6 gate (`validate_snapshot_gates()` +
   `OPENDB_TEST_RAFT_SNAPSHOTS` + `/status` `snapshot_test_mode`, §10.1 —
   nothing snapshot-related reaches a shipping binary before this lands),
-  `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog with manual
-  trigger, D-3 incapable-peer **build suppression** (§9.2: flag only on the
+  `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog as specified in
+  §6.1 (store-side coalesced flag drained by the harness forwarder —
+  `apply()` never holds a `Raft` handle — edge-triggered with the
+  build-failure re-arm one threshold past the failure point), D-3
+  incapable-peer **build suppression** (§9.2: flag only on the
   explicit JSON refusal; `try_create_snapshot_builder` deferral + watchdog
   pause; UNVERIFIED-5 retired, no metrics plumbing), background-build
   observability (`snapshot_build_failures`, `lastError`, build/rotation
@@ -2302,12 +2396,18 @@ selection/startup paths they correct.
   `OPENDB_RAFT_SNAPSHOTS=on` and `OPENDB_TEST_RAFT_SNAPSHOTS=on` before
   binding, fixture build accepts the test switch and reports
   `snapshot_test_mode: true`, gated receiver keeps the byte-identical
-  pre-lot JSON refusal and serves no binary dispatch; with `off`,
-  byte-for-byte pre-lot behavior across the 09b-09e suites; with `on` and
-  threshold 10, a single-node run produces periodic snapshots and bounded
-  files without manual triggers; watchdog fires on one 15 MiB entry when
-  the byte threshold is below it (proves count-only policy was
-  insufficient); an incapable-flagged voter (explicit refusal injected)
+  pre-lot JSON refusal and serves no binary dispatch; with `off` in the
+  not-permitted mode, byte-for-byte pre-lot behavior across the 09b-09e
+  suites, and with `off` but permitted (fixture), no local builds or
+  sends while the 09e builds-off install+purge regression stays green —
+  the matrix must not assert "purge refused" in any permitted cell; with
+  `on` and threshold 10, a single-node run produces periodic snapshots
+  and bounded files without manual triggers; watchdog fires once on one
+  15 MiB entry when the byte threshold is below it (proves count-only
+  policy was insufficient), does not refire on every following apply
+  while the build runs, and after an injected build failure refires only
+  after another threshold of growth; an incapable-flagged voter
+  (explicit refusal injected)
   stops new snapshot selections and purge progress *without* any purge
   error and with the leader alive, while an EOF-flapping peer never sets
   the flag; `/status` golden JSON includes the snapshot block; startup
@@ -2336,8 +2436,12 @@ selection/startup paths they correct.
   recovery drill additions in `tests/recovery-lab/` if the drill shape
   fits.
 - **Acceptance (in-process + k3s lab).** In-process: 3 voters with purge
-  history + empty 4th node joins as learner via snapshot, promotes to
-  voter, serves linearizable reads after promotion only; wrong
+  history + empty 4th node, started with the default
+  `OPENDB_RAFT_SNAPSHOTS=off` (gate permitted), joins as learner via
+  snapshot through the I4 empty-WAL shortcut, survives openraft's queued
+  post-install `purge(L_s)` (the r3 regression at its sharpest: before the
+  fix this exact default crashed the new learner), promotes to voter,
+  serves linearizable reads after promotion only; wrong
   `--initial-peers` learner rejected at install. Rolling upgrade drill:
   pre-lot binary cluster -> phase 1 -> enable -> purge -> old-binary node
   cannot start on the new data dir (asserted failure, documented door).
