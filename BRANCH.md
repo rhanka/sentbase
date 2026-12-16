@@ -67,6 +67,19 @@ implementation in this branch.
         disposition section and "Open questions for the owner (r2)" (OQ-1, OQ-2).
   - [x] Lot gate: `make scope-check` before each commit (via `make commit`); report in
         `.h2a/RAFT09-DESIGN-R2-REPORT.md` (ignored path, not committed). No push.
+- [x] **Lot 1c — Revision r3 after round-2 review of r2**
+  - [x] Re-verify every round-2 finding (round-1 P0-1/P0-3/P0-7/P1-1 partial, new
+        2 P0 / 3 P1 / 2 P2, OQ safety assessment) plus the 09a-09c code review and
+        conductor notes against openraft 0.10.2 and repo sources; none rejected.
+  - [x] Revise the spec: `purge` carries no configuration gate (install-driven
+        `purge(L_s)` on builds-off nodes), R1'(b1)/(b2) split for pruned rejections
+        and unlinked/purged bases, looping B6 forwarder + watchdog forwarder/cooldown,
+        W4/I4 any-failure `apply_failed`, install slot clear/retire + I2 keep rule +
+        empty-WAL shortcut, `wal_generation` Option document shape, floor index check,
+        09b-09g r3 rework/acceptance, disposition part r3, OQ safety under every option.
+        D-1..D-8 unchanged; ODS1 frozen (no 09a format change).
+  - [x] Lot gate: `make scope-check` before each commit (via `make commit`); report in
+        `.h2a/RAFT09-DESIGN-R3-REPORT.md` (ignored path, not committed). No push.
 - [ ] **Lot 2 — Final validation**
   - [ ] `make scope-check` green; report in `.h2a/RAFT09-DESIGN-REPORT.md` (ignored path, not committed).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
