@@ -11,13 +11,14 @@
 //! The encoder streams one table at a time with one row-section buffer
 //! (at most `MAX_SECTION_LEN` bytes); the decoder streams one section at
 //! a time and checks every length and count against the caps and the
-//! remaining file length before allocating (Rule S-6). Nothing here is
-//! reachable from production paths yet: no policy, building, purge, or
-//! transfer wiring (later ODB-RAFT-09 lots).
+//! remaining file length before allocating (Rule S-6). Lot 09b wires the
+//! encoder and the cheap header/trailer verifier into the local snapshot
+//! builder (design section 6.3, B2-B3); purge, durable selection and
+//! transfer stay unwired (later ODB-RAFT-09 lots).
 
-// The codec is intentionally unreachable until lot 09b wires the
-// builder; dead-code lint would otherwise reject the landed tests'
-// subject in the library target.
+// Full `decode` is reachable from tests in this lot and from the
+// install/startup paths of later lots; this allowance covers that gap
+// in the library target.
 #![allow(dead_code)]
 
 use super::{RAFT_STORE_VERSION, RootRangeLogId};
@@ -135,6 +136,17 @@ impl std::error::Error for SnapshotError {
 impl From<io::Error> for SnapshotError {
     fn from(error: io::Error) -> Self {
         SnapshotError::Io(error)
+    }
+}
+
+impl From<SnapshotError> for io::Error {
+    fn from(error: SnapshotError) -> Self {
+        match error {
+            SnapshotError::Io(error) => error,
+            SnapshotError::Invalid(message) => {
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            }
+        }
     }
 }
 
@@ -475,6 +487,87 @@ struct CurrentTable {
     name: String,
     parts: TableSnapshotParts,
     rows_section_seen: bool,
+}
+
+/// Cheap structural self-verify (design section 6.3, B3): re-reads the
+/// header and trailer, checks the header CRC, the header pins and the
+/// whole-file CRC streamed in fixed chunks, and returns the verified
+/// header. Section payloads are not decoded; callers cross-check the
+/// header counts and meta against the state they encoded. Bounded
+/// scratch regardless of snapshot size (Rule S-6).
+pub(crate) fn verify<R: Read + Seek>(mut reader: R) -> SnapshotResult<SnapshotHeader> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    if file_len < HEADER_PREFIX_LEN + TRAILER_LEN {
+        return Err(invalid(format!(
+            "snapshot of {file_len} bytes is shorter than the header and trailer"
+        )));
+    }
+    let sections_end = file_len - TRAILER_LEN;
+    let mut crc = Crc32::new();
+    let mut offset: u64 = 0;
+
+    let mut prefix = [0u8; 16];
+    read_counted(&mut reader, &mut prefix, &mut crc, &mut offset)?;
+    if &prefix[..4] != MAGIC {
+        return Err(invalid("snapshot magic mismatch"));
+    }
+    let format_version = u16::from_le_bytes([prefix[4], prefix[5]]);
+    if format_version != SNAPSHOT_FORMAT_VERSION {
+        return Err(invalid(format!(
+            "unsupported snapshot format version {format_version}"
+        )));
+    }
+    if u16::from_le_bytes([prefix[6], prefix[7]]) != 0 {
+        return Err(invalid("snapshot reserved header field must be zero in v1"));
+    }
+    let header_len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]);
+    if header_len > MAX_HEADER_LEN {
+        return Err(invalid(format!(
+            "snapshot header of {header_len} bytes exceeds the {MAX_HEADER_LEN} byte cap"
+        )));
+    }
+    if HEADER_PREFIX_LEN + u64::from(header_len) > sections_end {
+        return Err(invalid(
+            "snapshot header length exceeds the remaining snapshot bytes",
+        ));
+    }
+    let mut header_json = vec![0u8; header_len as usize];
+    read_counted(&mut reader, &mut header_json, &mut crc, &mut offset)?;
+    let mut header_crc = Crc32::new();
+    header_crc.update(&prefix[..12]);
+    header_crc.update(&header_json);
+    let stored_header_crc = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]);
+    if header_crc.finalize() != stored_header_crc {
+        return Err(invalid("snapshot header checksum mismatch"));
+    }
+    let header: SnapshotHeader = deserialize_payload(&header_json, "snapshot header")?;
+    validate_header(&header, format_version)?;
+
+    let mut chunk = [0u8; 8192];
+    while offset < sections_end {
+        let wanted = (sections_end - offset).min(chunk.len() as u64) as usize;
+        read_counted(&mut reader, &mut chunk[..wanted], &mut crc, &mut offset)?;
+    }
+    let mut trailer = [0u8; 8];
+    read_counted(&mut reader, &mut trailer, &mut crc, &mut offset)?;
+    let total_len = u64::from_le_bytes(trailer);
+    if total_len != file_len {
+        return Err(invalid(format!(
+            "snapshot total length {total_len} does not equal the file length {file_len}"
+        )));
+    }
+    let mut file_crc_bytes = [0u8; 4];
+    reader.read_exact(&mut file_crc_bytes)?;
+    offset += file_crc_bytes.len() as u64;
+    if offset != file_len {
+        return Err(invalid("snapshot trailer does not end the file"));
+    }
+    let stored_file_crc = u32::from_le_bytes(file_crc_bytes);
+    if crc.finalize() != stored_file_crc {
+        return Err(invalid("snapshot file checksum mismatch"));
+    }
+    Ok(header)
 }
 
 /// Streaming decode (format v1) to a `SemanticReplay`. The reader is
