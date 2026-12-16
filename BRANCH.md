@@ -122,7 +122,7 @@ building in the Raft loop, no purge, no transfer (later lots).
   - [x] Property round-trip: random record streams -> rebuild -> encode -> decode -> encode, byte equality and `PartialEq`.
   - [x] Corruption suite: every CRC flipped, truncation at each section boundary, oversized lengths/counts, duplicate sections, trailing bytes; peak allocation bounded by input length (wal.rs helper pattern).
   - [x] Legacy `Value` edge cases: exact decimals, `JsonKey`.
-- [ ] **Lot 4 — Final validation**
-  - [ ] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/docs/raft-snapshots-design..HEAD` — one at a time.
-  - [ ] Small atomic commits via `make commit`; report at `.h2a/RAFT09A-REPORT.md`; `make clean-target`.
+- [x] **Lot 4 — Final validation**
+  - [x] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/docs/raft-snapshots-design..HEAD` — one at a time.
+  - [x] Small atomic commits via `make commit`; report at `.h2a/RAFT09A-REPORT.md`; `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
