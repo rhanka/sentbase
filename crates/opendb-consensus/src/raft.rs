@@ -2,6 +2,7 @@ use crate::root_range::{
     OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
 };
 mod retained_log;
+mod snapshot;
 use futures::{Stream, StreamExt};
 use opendb_common::{OpenDbError, OpenDbResult};
 use openraft::error::{

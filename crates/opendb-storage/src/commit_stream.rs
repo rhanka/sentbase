@@ -377,7 +377,7 @@ impl Value {
 /// charges against it, strings stop accumulating once the remaining
 /// length is spent, and each node therefore costs at most its encoded
 /// bytes, so any dense value the historical encoding held still decodes.
-pub(crate) struct LegacyDeserializer<R: std::io::BufRead> {
+pub struct LegacyDeserializer<R: std::io::BufRead> {
     reader: R,
     remaining: usize,
 }
@@ -385,14 +385,14 @@ pub(crate) struct LegacyDeserializer<R: std::io::BufRead> {
 const MAX_LEGACY_NUMBER_TOKEN_LEN: usize = 262144;
 
 impl<R: std::io::BufRead> LegacyDeserializer<R> {
-    pub(crate) fn new(reader: R, byte_len: usize) -> Self {
+    pub fn new(reader: R, byte_len: usize) -> Self {
         Self {
             reader,
             remaining: byte_len,
         }
     }
 
-    pub(crate) fn end(&mut self) -> Result<(), serde_json::Error> {
+    pub fn end(&mut self) -> Result<(), serde_json::Error> {
         self.skip_ws()?;
         match self.peek()? {
             None => Ok(()),
