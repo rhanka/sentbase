@@ -3,7 +3,7 @@ use crate::raft::{
     RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
 };
 use opendb_common::perf_timing::PerfCounter;
-use opendb_common::{OpenDbError, OpenDbResult, RangeId};
+use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, RangeId, TransactionId};
 
 static RR_APPLY_COMMITTED: PerfCounter = PerfCounter::new("root_range.apply_committed");
 static RR_SEMANTIC_APPEND_LOCK_ACQUIRE: PerfCounter =
@@ -1023,7 +1023,59 @@ impl RootRange {
     }
 }
 
+// Snapshot-parts accessors below are used by the 09a codec, which is
+// itself unreachable until lot 09b; keep them from tripping dead-code.
+#[allow(dead_code)]
 impl SemanticReplay {
+    /// Assemble a replay from decoded snapshot parts (ODB-RAFT-09a,
+    /// exception BR09a-EX1): the snapshot decoder produces exactly these
+    /// fields and nothing publishes until validation has passed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot_parts(
+        projection: RowProjection,
+        range_catalog: Arc<RangeCatalog>,
+        archive_manifest: Arc<ArchiveManifest>,
+        count: usize,
+        tail: Option<(TransactionId, LogicalTimestamp)>,
+        last_split: Option<u64>,
+        last_merge: Option<u64>,
+    ) -> Self {
+        Self {
+            projection,
+            range_catalog,
+            archive_manifest,
+            count,
+            tail,
+            last_split,
+            last_merge,
+        }
+    }
+
+    /// Decoded-state read accessors for the snapshot codec (BR09a-EX1).
+    pub(crate) fn projection(&self) -> &RowProjection {
+        &self.projection
+    }
+
+    pub(crate) fn range_catalog_arc(&self) -> &Arc<RangeCatalog> {
+        &self.range_catalog
+    }
+
+    pub(crate) fn archive_manifest_arc(&self) -> &Arc<ArchiveManifest> {
+        &self.archive_manifest
+    }
+
+    pub(crate) fn tail(&self) -> Option<(TransactionId, LogicalTimestamp)> {
+        self.tail
+    }
+
+    pub(crate) fn last_split(&self) -> Option<u64> {
+        self.last_split
+    }
+
+    pub(crate) fn last_merge(&self) -> Option<u64> {
+        self.last_merge
+    }
+
     fn record_range_change(&mut self, record: &CommitRecord) {
         for mutation in &record.mutations {
             match mutation {

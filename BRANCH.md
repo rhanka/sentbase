@@ -114,14 +114,14 @@ building in the Raft loop, no purge, no transfer (later lots).
   - [x] Read-only table iterator and from-parts constructor on `RowProjection` with key/generation/type validation.
   - [x] Accessors/constructors under BR09a-EX1 (catalog, manifest, `SemanticReplay` parts).
   - [x] Copy-on-write pin test: inserts/updates/deletes/DDL against a clone leave the pinned projection unchanged.
-- [ ] **Lot 2 — ODS1 format-v1 codec**
-  - [ ] `raft/snapshot.rs`: encode from `SemanticReplay` parts to a writer; streaming decode to a `SemanticReplay`; header/section/file CRCs; versioned header; caps checked before allocation (Rule S-6).
-  - [ ] Module declaration only in `raft.rs`.
-- [ ] **Lot 3 — Tests**
-  - [ ] Golden-file test: fixed small state encodes to pinned bytes; golden decodes and re-encodes identically.
-  - [ ] Property round-trip: random record streams -> rebuild -> encode -> decode -> encode, byte equality and `PartialEq`.
-  - [ ] Corruption suite: every CRC flipped, truncation at each section boundary, oversized lengths/counts, duplicate sections, trailing bytes; peak allocation bounded by input length (wal.rs helper pattern).
-  - [ ] Legacy `Value` edge cases: exact decimals, `JsonKey`.
+- [x] **Lot 2 — ODS1 format-v1 codec**
+  - [x] `raft/snapshot.rs`: encode from `SemanticReplay` parts to a writer; streaming decode to a `SemanticReplay`; header/section/file CRCs; versioned header; caps checked before allocation (Rule S-6).
+  - [x] Module declaration only in `raft.rs`.
+- [x] **Lot 3 — Tests**
+  - [x] Golden-file test: fixed small state encodes to pinned bytes; golden decodes and re-encodes identically.
+  - [x] Property round-trip: random record streams -> rebuild -> encode -> decode -> encode, byte equality and `PartialEq`.
+  - [x] Corruption suite: every CRC flipped, truncation at each section boundary, oversized lengths/counts, duplicate sections, trailing bytes; peak allocation bounded by input length (wal.rs helper pattern).
+  - [x] Legacy `Value` edge cases: exact decimals, `JsonKey`.
 - [ ] **Lot 4 — Final validation**
   - [ ] `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/docs/raft-snapshots-design..HEAD` — one at a time.
   - [ ] Small atomic commits via `make commit`; report at `.h2a/RAFT09A-REPORT.md`; `make clean-target`.
