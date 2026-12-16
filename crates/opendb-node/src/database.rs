@@ -35,6 +35,12 @@ pub(crate) struct UnitDeadlines {
     retry: std::time::Duration,
 }
 
+impl UnitDeadlines {
+    fn discovery(&self) -> Instant {
+        self.started + self.retry
+    }
+}
+
 #[derive(Clone, Debug)]
 enum UnitStatement {
     // Constructed by the fixture forward entry and by `execute_sql`.
@@ -1531,7 +1537,8 @@ impl Database {
                     opendb_consensus::not_leader_retry::NotLeaderRetryPolicy::from_deadline_ms(
                         self.shared.not_leader_retry_ms(),
                     );
-                let started = std::time::Instant::now();
+                let started = Instant::now();
+                let discovery_deadline = started + policy.deadline();
                 let mut attempt: u32 = 0;
                 loop {
                     match peer_server.ensure_leader().await {
@@ -1546,16 +1553,25 @@ impl Database {
                             });
                         }
                         Err(error @ OpenDbError::NotLeader { .. }) => {
-                            let elapsed = started.elapsed();
-                            if !policy.should_retry(elapsed) {
+                            let now = Instant::now();
+                            if now >= discovery_deadline {
                                 return Err(error);
                             }
+                            let elapsed = now.saturating_duration_since(started);
                             let delay = policy.delay_for_attempt(attempt, elapsed);
-                            attempt = attempt.saturating_add(1);
-                            if delay.is_zero() {
+                            if !policy.should_retry(elapsed)
+                                || delay.is_zero()
+                                || now
+                                    .checked_add(delay)
+                                    .is_none_or(|wake| wake >= discovery_deadline)
+                            {
                                 return Err(error);
                             }
                             tokio::time::sleep(delay).await;
+                            if Instant::now() >= discovery_deadline {
+                                return Err(error);
+                            }
+                            attempt = attempt.saturating_add(1);
                         }
                         Err(error) => return Err(error),
                     }
@@ -2290,7 +2306,8 @@ impl Session {
     ) -> OpenDbResult<ForwardOutcome> {
         use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
         unit.validate()?;
-        let policy = NotLeaderRetryPolicy::from_deadline_ms(deadlines.retry.as_millis() as u64);
+        let policy = NotLeaderRetryPolicy::new(deadlines.retry);
+        let discovery_deadline = deadlines.discovery();
         let mut attempt = 0;
         loop {
             let shared = &self.database.shared;
@@ -2361,12 +2378,24 @@ impl Session {
                 Err(error) => Err(error),
             };
 
-            let elapsed = deadlines.started.elapsed();
+            let now = Instant::now();
+            if now >= discovery_deadline {
+                return definite;
+            }
+            let elapsed = now.saturating_duration_since(deadlines.started);
             let delay = policy.delay_for_attempt(attempt, elapsed);
-            if !policy.should_retry(elapsed) || delay.is_zero() {
+            if !policy.should_retry(elapsed)
+                || delay.is_zero()
+                || now
+                    .checked_add(delay)
+                    .is_none_or(|wake| wake >= discovery_deadline)
+            {
                 return definite;
             }
             tokio::time::sleep(delay).await;
+            if Instant::now() >= discovery_deadline {
+                return definite;
+            }
             attempt = attempt.saturating_add(1);
         }
     }
@@ -4247,6 +4276,200 @@ mod session_txn {
         session.database.shared.configure_not_leader_retry(0);
         assert!(session.execute_sql("COMMIT").await.is_err());
         assert_eq!(session.transaction_status(), b'I');
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_7_retry_does_not_start_attempt_after_discovery_deadline() {
+        use super::{LeaderUnit, UnitStatement};
+        use opendb_consensus::forward::{ForwardHandler, ForwardOutcome, ForwardServer};
+        use opendb_consensus::root_range::RootRangeAuthority;
+        use std::collections::{BTreeMap as StdBTreeMap, HashSet};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration as StdDuration;
+
+        let leader_dir = tempfile::tempdir().unwrap();
+        let follower_dir = tempfile::tempdir().unwrap();
+        let leader_root = RootRange::new(leader_dir.path());
+        let leader_shared = Arc::new(
+            SharedDatabase::open_with_root_range(Arc::clone(&leader_root))
+                .await
+                .expect("open leader shared"),
+        );
+        {
+            let mut leader_db = crate::database::Database::attach((*leader_shared).clone())
+                .await
+                .expect("attach leader database");
+            leader_db
+                .execute(parse("CREATE TABLE r7_retry (id INT PRIMARY KEY)").expect("parse"))
+                .await
+                .expect("create table on leader");
+        }
+
+        let reject_until = Arc::new(std::sync::Mutex::new(None::<super::Instant>));
+        let attempts_total = Arc::new(AtomicUsize::new(0));
+        let attempts_after_cutoff = Arc::new(AtomicUsize::new(0));
+
+        let handler_shared = Arc::clone(&leader_shared);
+        let handler_cutoff = Arc::clone(&reject_until);
+        let handler_total = Arc::clone(&attempts_total);
+        let handler_after = Arc::clone(&attempts_after_cutoff);
+        let handler: ForwardHandler = Arc::new(move |envelope| {
+            let shared = Arc::clone(&handler_shared);
+            let cutoff = *handler_cutoff.lock().unwrap();
+            let total = Arc::clone(&handler_total);
+            let after = Arc::clone(&handler_after);
+            Box::pin(async move {
+                total.fetch_add(1, Ordering::SeqCst);
+                if let Some(cutoff) = cutoff {
+                    if super::Instant::now() < cutoff {
+                        return ForwardOutcome::Rejected {
+                            sqlstate: "57P03".to_owned(),
+                            message: "leader busy before discovery cutoff".to_owned(),
+                            hint: Some("127.0.0.1:7000".to_owned()),
+                            statement_index: None,
+                        };
+                    }
+                    after.fetch_add(1, Ordering::SeqCst);
+                }
+                shared.execute_forward_unit(envelope).await
+            })
+        });
+
+        let forward_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forward listener");
+        let forward_addr = forward_listener.local_addr().expect("forward addr");
+        let forward_server = Arc::new(ForwardServer::new(
+            0,
+            HashSet::from([0_u64, 1_u64]),
+            handler,
+            StdDuration::from_secs(10),
+        ));
+        let forward_task = tokio::spawn(async move {
+            let _ = forward_server.serve_on(forward_listener).await;
+        });
+
+        let follower_root = RootRange::new_with_authority(
+            follower_dir.path(),
+            RootRangeAuthority::follower(0, Some("127.0.0.1:7000".to_string())),
+        );
+        let follower_shared = SharedDatabase::open_with_root_range(Arc::clone(&follower_root))
+            .await
+            .expect("open follower shared");
+        follower_shared
+            .configure_test_forwarding(1, StdBTreeMap::from([(0_u64, forward_addr.to_string())]));
+        follower_shared.configure_write_deadline(5_000);
+        follower_shared.configure_not_leader_retry(200);
+
+        let mut session = Session::open(follower_shared.clone())
+            .await
+            .expect("follower session");
+
+        // Part 1: Every attempt before R receives definite 57P03. When the
+        // backoff crosses R, dispatch_unit must return the last definite
+        // outcome without entering another attempt at or after R.
+        let deadlines = session.unit_deadlines_now();
+        let discovery_deadline = deadlines.started + deadlines.retry;
+        *reject_until.lock().unwrap() = Some(discovery_deadline);
+        let unit = LeaderUnit::autocommit(
+            UnitStatement::Sql("INSERT INTO r7_retry VALUES (1)".to_owned()),
+            1_700_000_000_000_000,
+            false,
+        );
+        let outcome = session
+            .dispatch_unit(&unit, deadlines)
+            .await
+            .expect("definite outcome expected");
+        assert!(
+            attempts_total.load(Ordering::SeqCst) >= 1,
+            "initial attempt must execute"
+        );
+        assert_eq!(
+            attempts_after_cutoff.load(Ordering::SeqCst),
+            0,
+            "no retry attempt may reach the leader at or after discovery deadline R"
+        );
+        assert!(
+            matches!(
+                outcome,
+                ForwardOutcome::Rejected {
+                    ref sqlstate,
+                    ref message,
+                    ..
+                } if sqlstate == "57P03" && message.contains("leader busy before discovery cutoff")
+            ),
+            "expected last definite 57P03 outcome on discovery expiry, got {outcome:?}"
+        );
+        assert_eq!(
+            leader_root.replay().await.unwrap().len(),
+            2,
+            "leader WAL must contain only bootstrap + CREATE TABLE (no post-R write)"
+        );
+
+        // Part 2: Zero retry (R = 0) preserves the initial-attempt exception.
+        follower_shared.configure_not_leader_retry(0);
+        *reject_until.lock().unwrap() = None;
+        attempts_total.store(0, Ordering::SeqCst);
+        session
+            .execute_sql("INSERT INTO r7_retry VALUES (2)")
+            .await
+            .expect("zero retry must allow initial attempt to known leader");
+        assert_eq!(attempts_total.load(Ordering::SeqCst), 1);
+
+        // With R = 0 and a busy leader, only the initial attempt runs (no retry).
+        *reject_until.lock().unwrap() = Some(super::Instant::now() + StdDuration::from_secs(10));
+        attempts_total.store(0, Ordering::SeqCst);
+        let err = session
+            .execute_sql("INSERT INTO r7_retry VALUES (3)")
+            .await
+            .expect_err("busy leader with zero retry must fail");
+        assert!(
+            matches!(&err, OpenDbError::Sql(message) if message.starts_with("57P03:")),
+            "got {err:?}"
+        );
+        assert_eq!(attempts_total.load(Ordering::SeqCst), 1);
+
+        // With R = 0 and an unknown leader, return NotLeader immediately.
+        let unknown_dir = tempfile::tempdir().unwrap();
+        let unknown_root = RootRange::new_with_authority(
+            unknown_dir.path(),
+            RootRangeAuthority::Follower {
+                leader_id: None,
+                leader_addr: None,
+            },
+        );
+        let unknown_shared = SharedDatabase::open_with_root_range(unknown_root)
+            .await
+            .expect("open unknown-leader follower");
+        unknown_shared.configure_write_deadline(5_000);
+        unknown_shared.configure_not_leader_retry(0);
+        let mut unknown_session = Session::open(unknown_shared)
+            .await
+            .expect("unknown-leader session");
+        let unknown_deadlines = unknown_session.unit_deadlines_now();
+        let unknown_started = super::Instant::now();
+        let unknown_err = unknown_session
+            .dispatch_unit(&unit, unknown_deadlines)
+            .await
+            .expect_err("unknown leader with zero retry must fail immediately");
+        assert!(
+            matches!(
+                unknown_err,
+                OpenDbError::NotLeader {
+                    leader_id: None,
+                    ..
+                }
+            ),
+            "got {unknown_err:?}"
+        );
+        assert!(
+            unknown_started.elapsed() < StdDuration::from_millis(200),
+            "zero retry with unknown leader must not wait"
+        );
+
+        forward_task.abort();
+        let _ = forward_task.await;
     }
 
     #[cfg(feature = "test-forward-auth")]
