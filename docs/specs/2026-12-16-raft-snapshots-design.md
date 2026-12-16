@@ -1,10 +1,15 @@
 # Raft snapshots and log compaction (ODB-RAFT-09)
 
-Date: 2026-12-16
+Date: 2026-12-16 (revision r2, same date; see "Revision r2 — review disposition")
 Status: design for owner review. No implementation in this branch.
 Base: `origin/main` (`e13d4f1`), worktree `tmp/raft09`, branch `docs/raft-snapshots-design`.
 Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
 (`Cargo.toml` requires `0.10`; `Cargo.lock` resolves both crates to `0.10.2`).
+Revision r2 folds in a cross-family design review (7 P0 / 5 P1 / 4 P2) and a code
+review of lots 09a–09c built on r1 (09a approved; 09b/09c changes requested).
+Every finding was re-verified against the sources before it changed this text;
+the disposition section near the end lists each finding, its verdict, and where
+r2 addresses it. Owner decisions D-1..D-8 (section 14) are unchanged.
 
 ## 1. Problem and goal
 
@@ -140,14 +145,43 @@ Verified against the vendored crate sources for `openraft 0.10.2` and
 
 - `RaftStateMachine::SnapshotData` lives on the state machine (moved from the
   type config in 0.10). Required methods: `applied_state()`, `apply()`,
-  `get_snapshot_builder()` (or the newer `try_create_snapshot_builder(force)`,
-  which defaults to it), `install_snapshot(meta, snapshot)` and
-  `get_current_snapshot()`. `RaftSnapshotBuilder::build_snapshot()` returns
-  `Snapshot { meta, snapshot }`. `SnapshotMeta` now carries only
+  `try_create_snapshot_builder(force)` (the 0.10 entry point; the deprecated
+  `get_snapshot_builder()` only backs its default impl), `install_snapshot(meta,
+  snapshot)` and `get_current_snapshot()`. `RaftSnapshotBuilder::build_snapshot()`
+  returns `Snapshot { meta, snapshot }`. `SnapshotMeta` now carries only
   `last_log_id` and `last_membership` (the 0.9 `snapshot_id` slot serializes
   empty and is ignored on read).
+- **Every storage `Err` below stops `RaftCore`; none is retried by openraft**
+  (re-verified in r2 — this is the single most load-bearing fact in this design).
+  The state-machine worker always calls `try_create_snapshot_builder(false)` at
+  runtime (`core/sm/worker.rs`); returning `None` yields `BuildSnapshotDone(None)`,
+  which just clears the building flag (`engine/engine_impl.rs`), while any
+  `Err(io::Error)` from `build_snapshot()`, `install_snapshot()` or
+  `get_current_snapshot()` becomes a `StorageError` that
+  `RaftCore::handle_state_machine_result` (`core/raft_core.rs`) turns into
+  `Fatal::StorageError`, terminating the core. `RaftLogStorage::purge()` errors
+  take the same `Fatal` path (`run_purge_log`). Section 3 Rule S-8 and sections
+  6–8 exist to keep peer-caused and transient snapshot failures off these paths;
+  only genuine local storage failure (the node can no longer persist anything,
+  today's `apply_failed` posture) may reach them.
+- `try_create_snapshot_builder(true)` — "must return `Some`" — is called in
+  exactly one production place: `StorageHelper::get_initial_state()`
+  (`storage/helper.rs`), at startup, when purged logs exist but
+  `get_current_snapshot()` did not return a snapshot covering them; it `unwrap`s
+  the `Option`, so `None` there panics. Runtime replication never force-builds:
+  a leader that must send a snapshot reads `get_current_snapshot()` through the
+  snapshot transmitter (`replication/snapshot_transmitter.rs`). r1's claim that
+  replication requests `force = true` builds was wrong; section 6.1 is corrected.
 - `RaftLogStorage::purge(log_id)` purges up to and including `log_id` and must
-  not leave a hole. `get_log_state()` reports `last_purged_log_id`.
+  not leave a hole. `get_log_state()` reports `last_purged_log_id`. The engine
+  advances its in-memory purged cursor (`accept_purge`) *before* the storage
+  call runs (`engine/handler/log_handler/mod.rs`), so a `purge` impl must never
+  return `Ok(())` without actually purging, and policy refusals must never be
+  expressed as purge errors (section 7.2). Policy purge computes its target as
+  `snapshot.last_log_id.next_index() - max_in_snapshot_log_to_keep`
+  (`calc_purge_upto`), so with the default keep of 1000 the argument is
+  `L_s.index - 1000`, never `L_s` itself; only snapshot install and manual
+  `trigger().purge_log()` purge through `L_s`.
 - `Config` carries `snapshot_policy` (`LogsSinceLast(u64)` or `Never`; 0 is
   rejected), `snapshot_max_chunk_size` (default 3 MiB),
   `max_in_snapshot_log_to_keep` and `purge_batch_size`. Defaults on `main` are
@@ -228,6 +262,27 @@ tests name them directly.
   configuration (§9), behavior is byte-for-byte today's: `Never` policy, no
   snapshot files, purge refused, same startup validation. Each build lot keeps
   this mode working, so every lot is independently mergeable and revertible.
+- **Rule S-8 (snapshot failure is never fatal).** No snapshot build, purge, or
+  install error caused by a peer, by transient disk pressure (`ENOSPC` while
+  staging one snapshot), or by policy (D-3) may reach openraft as an `Err` on
+  `build_snapshot()`, `install_snapshot()`, `get_current_snapshot()`, or
+  `purge()` — in 0.10.2 each of those stops `RaftCore` (§2.5). Builds run in a
+  store-owned background task and reach openraft only as an already-durable
+  file (§6.3); received snapshots are fully validated before
+  `install_full_snapshot` is called (§8.2); D-3 suppresses builds instead of
+  failing purge (§7.2, §9.2); WAL rotation failures degrade to "log bounded,
+  WAL not yet rotated", never to a purge or apply error (§7.3). The only
+  snapshot-path failures allowed to stop the node are local persistence
+  failures of already-validated state — the node can no longer persist
+  anything, which is today's `apply_failed` posture, not a new failure class.
+  This matches how etcd and TiKV treat snapshots: in etcd a failed snapshot
+  send is reported back to raft as a snapshot status and retried while the
+  member keeps serving, and in TiKV snapshot generation runs in a worker pool
+  whose generation/send errors are logged and retried without stopping the
+  raftstore. In both systems a snapshot is a catch-up aid; only corruption of
+  the primary store is fatal. openraft 0.10.2 gives us no status-report
+  channel for build failure, so §6.3's background-build-plus-handoff is how
+  the same posture is obtained here.
 
 ## 4. Snapshot contents
 
