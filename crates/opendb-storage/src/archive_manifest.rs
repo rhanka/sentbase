@@ -184,6 +184,25 @@ impl ArchiveManifest {
         Ok(manifest)
     }
 
+    /// Build a manifest from decoded snapshot parts, re-running the
+    /// per-pointer shape invariants `apply` maintains for object and
+    /// recovery-artifact pointers.
+    pub fn from_snapshot_parts(
+        object_pointers: Vec<ArchiveObjectPointer>,
+        recovery_artifacts: Vec<RecoveryArtifactPointer>,
+    ) -> OpenDbResult<Self> {
+        for pointer in &object_pointers {
+            validate_object_pointer(pointer)?;
+        }
+        for artifact in &recovery_artifacts {
+            validate_recovery_artifact(artifact)?;
+        }
+        Ok(Self {
+            object_pointers,
+            recovery_artifacts,
+        })
+    }
+
     pub fn object_pointers(&self) -> &[ArchiveObjectPointer] {
         &self.object_pointers
     }
