@@ -1,0 +1,1519 @@
+# Raft snapshots and log compaction (ODB-RAFT-09)
+
+Date: 2026-12-16
+Status: design for owner review. No implementation in this branch.
+Base: `origin/main` (`e13d4f1`), worktree `tmp/raft09`, branch `docs/raft-snapshots-design`.
+Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
+(`Cargo.toml` requires `0.10`; `Cargo.lock` resolves both crates to `0.10.2`).
+
+## 1. Problem and goal
+
+The root-range Raft group disables snapshots today, so two files grow without
+bound and every restart replays all history:
+
+| # | Fact on `main` | Evidence |
+|---|---|---|
+| 1 | Snapshot building never triggers | `root_range_raft_config()` sets `snapshot_policy: SnapshotPolicy::Never` in `crates/opendb-consensus/src/raft.rs` |
+| 2 | `SnapshotData` is `()` on the state machine, the builder and the network; build, install and send all return "root range raft snapshots are disabled in milestone 1" | `RaftStateMachine` / `RaftSnapshotBuilder` / `RaftNetworkV2::full_snapshot` impls and `snapshots_disabled_error()` in `raft.rs` |
+| 3 | Prefix purge is refused in storage | `RaftLogStorage::purge()` returns the same error in `raft.rs` |
+| 4 | Startup requires the unpurged retained log from index 0 through the exact `last_applied`, and rejects any purge marker or installed snapshot before mutating anything | `validate_persisted_state_matches_wal()` in `raft.rs` (§3.4 R1 of `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`) |
+| 5 | Every metadata persist rewrites the whole retained log, so each vote, commit advance, append and apply costs O(total log bytes) | `RootRangeRaftStoreState::persist()` -> `write_state_file_atomic()` -> `RetainedLog::write_state()` in `raft.rs` / `raft/retained_log.rs` (on-disk spans are copied, not re-encoded, but still copied) |
+| 6 | The WAL is one append-only file with tail truncation only; no prefix reclamation exists | `Wal::truncate_and_sync(len)` in `crates/opendb-storage/src/wal.rs`; path fixed to `<data_dir>/root-range/commit.wal` in `root_range.rs` |
+| 7 | A peer that asks for a snapshot gets a vote observation plus a `Fatal` refusal, so the leader backs off instead of resetting a chunk offset forever | `handle_peer_rpc()` `InstallSnapshot` arm in `raft.rs` |
+
+Goal: bound the Raft log (`raft-state.json`), the WAL (`commit.wal`) and restart
+time for the single root-range Raft group, and let a lagging follower or a new
+learner catch up from a snapshot instead of the full history. The design keeps
+the invariants of the forwarding design (§3.4 of the note above): Rule P
+(fenced proposals), Rule N (ReadIndex barriers) and Rule D (WAL sync, metadata
+sync, publish, then answer) do not change. Only the retention rule changes:
+"require the unpurged log" becomes "require a verified snapshot plus the
+retained suffix after it".
+
+Non-goals for ODB-RAFT-09:
+
+- No per-range Raft groups, no physical sharding, no second WAL per range.
+  Sprint 4/5 ranges stay logical metadata inside the root stream
+  (`docs/specs/2026-05-11-opendb-milestone-2-sprint-4-design.md`,
+  `docs/specs/2026-05-12-opendb-milestone-2-sprint-5-design.md`).
+- No object-storage snapshot upload/download. Archive pointers stay metadata
+  (`ArchiveManifest`); peer-to-peer transfer is the only snapshot transport.
+- No WAL payload codec change. The `ODW1` v1/v2 JSON framing stays as-is
+  (`docs/roadmap/wal-framing-2026.md` decides a future binary codec separately;
+  the snapshot format below does not depend on it).
+- No production peer authentication. That stays ODB-RAFT-11. Snapshot transfer
+  uses the existing Raft peer RPC ingress, with the same trust boundary as
+  AppendEntries today (see §9, risk R-6).
+- No change to standalone (non-Raft) mode. A `RootRange` on the `Local`
+  proposal path keeps full WAL replay and never writes snapshot files.
+
+## 2. Current state the design builds on
+
+### 2.1 Files on disk (Raft mode)
+
+Both files live in `<data_dir>/root-range/`:
+
+- `commit.wal` — the canonical commit stream. Frames carry magic `ODW1`, a
+  frame version (v1: one record per frame; v2: one Raft command group per
+  frame with a `u32` record count), payload length and CRC-32
+  (`crates/opendb-storage/src/wal.rs`). Full v2 frames cap at 16 MiB
+  (`MAX_WAL_FRAME_LEN`). `CommitRecord::VERSION` is 2
+  (`crates/opendb-storage/src/commit_stream.rs`).
+- `raft-state.json` — one JSON document, format version 2
+  (`RAFT_STORE_VERSION`), holding the retained log (`logs`), `vote`,
+  `committed`, `last_applied`, `last_membership`, `current_snapshot`,
+  `last_purged_log_id`, `applied_normal_count` (`A`), `applied_wal_len` (`W`)
+  and the `rejections` map keyed by full log ID
+  (`PersistedRootRangeRaftStoreState` in `raft.rs`). Replacement is atomic:
+  write `<file>.tmp`, `sync_all`, rename, sync the parent directory
+  (`write_state_file_atomic()`, `sync_directory()`).
+
+### 2.2 In-memory applied state
+
+Apply produces a `SemanticAppendSnapshot { wal_len, replay }` where
+`SemanticReplay` holds the full SQL-visible state of the root range
+(`root_range.rs`):
+
+- `projection: RowProjection` — every table definition and live row
+  (`crates/opendb-storage/src/row_projection.rs`);
+- `range_catalog: Arc<RangeCatalog>` — range descriptors and routing
+  (`range_catalog.rs`);
+- `archive_manifest: Arc<ArchiveManifest>` — archive/recovery pointers
+  (`archive_manifest.rs`);
+- `count` (`A`), `tail: Option<(tx_id, ts)>`, `last_split`, `last_merge`.
+
+`sql_state()` exposes `(projection, range_catalog, tail tx_id, wal_len)` to the
+SQL layer. The Raft store publishes `(last_applied, A, W)` as one tuple on a
+watch channel (`PublishedPrefix`, `publish()` in `raft.rs`), and
+`RootRange::pin_semantic_snapshot()` returns the `Arc<SemanticAppendSnapshot>`
+for exactly the published `W` via `cached_applied_projection(wal_len)`.
+Readers, `replay*`, `wal_byte_len` and apply waiters all consume that tuple.
+
+Two properties matter for snapshots:
+
+- The pinned snapshot is already a consistent applied view. Cloning it is
+  cheap at the top level (`RowProjection` wraps `Arc<ProjectedTables>` with
+  one `Arc<Table>` per table; catalog and manifest are `Arc`s updated through
+  `Arc::make_mut` in `apply_record_to_projection()`). Whether every
+  `RowProjection::apply` path is copy-on-write per table was not fully verified
+  in this lane; lot 09a must pin it with a test before the builder reads a
+  pinned view concurrently with apply (see §5.1, UNVERIFIED-1).
+- State can be rebuilt deterministically from records:
+  `RowProjection::rebuild`, `RangeCatalog::rebuild` and
+  `ArchiveManifest::rebuild` over the WAL prefix
+  (`load_semantic_snapshot_from_wal()`). The snapshot codec gets an independent
+  oracle for free: decode-and-compare against rebuild in tests.
+
+### 2.3 Apply, publish and recovery contract (§3.4 S1-S5, R1-R3)
+
+`apply_normal_entry()` runs S2 (pure disposition against the prefix at `A`,
+`group_disposition()`), S3 (append the WAL group at `W` and sync), S4 (persist
+`last_applied`, new `A,W` and any rejection in one metadata replacement) and
+S5 (publish, then answer). S1 rebuilds the answer for a redelivered entry from
+the retained entry plus the persisted rejection map. Startup runs R1 (stream
+retained entries, recompute dispositions, strict-decode the WAL inside `W`),
+R2 (`wal.truncate_and_sync(W)` discards the suffix unread) and R3 (make
+metadata durable, `install_recovered_projection()`, publish). Snapshots must
+slot into this contract without weakening it (§6, §8).
+
+### 2.4 Consumers that assume unpurged history
+
+- `RootRangeRaftHarness::wait_for_applied(floor, deadline)` waits for the
+  published `last_applied` index, then requires
+  `state.logs.id(floor.index) == floor`. After a purge that entry is gone, so
+  every session floor at or below the purge point would fail with
+  "session floor differs from retained Raft log". This backs
+  `Session::wait_for_min_applied()` / `min_applied` in
+  `crates/opendb-node/src/database.rs` (§3.9 of the forwarding note).
+- S1 redelivery checks the retained entry bytes (`state.logs.read(index)`)
+  before rebuilding a response.
+- `validate_replay_sequence()` requires the first WAL record to equal the
+  expected root bootstrap record for the configured replicas. A suffix-only
+  WAL after rotation has no bootstrap record.
+- `cached_applied_projection(wal_len)` keys the cache on exact `W` equality.
+  WAL rotation changes what `W` means (§7.3).
+
+### 2.5 openraft 0.10.2 snapshot surface (as pinned)
+
+Verified against the vendored crate sources for `openraft 0.10.2` and
+`openraft-legacy 0.10.2`:
+
+- `RaftStateMachine::SnapshotData` lives on the state machine (moved from the
+  type config in 0.10). Required methods: `applied_state()`, `apply()`,
+  `get_snapshot_builder()` (or the newer `try_create_snapshot_builder(force)`,
+  which defaults to it), `install_snapshot(meta, snapshot)` and
+  `get_current_snapshot()`. `RaftSnapshotBuilder::build_snapshot()` returns
+  `Snapshot { meta, snapshot }`. `SnapshotMeta` now carries only
+  `last_log_id` and `last_membership` (the 0.9 `snapshot_id` slot serializes
+  empty and is ignored on read).
+- `RaftLogStorage::purge(log_id)` purges up to and including `log_id` and must
+  not leave a hole. `get_log_state()` reports `last_purged_log_id`.
+- `Config` carries `snapshot_policy` (`LogsSinceLast(u64)` or `Never`; 0 is
+  rejected), `snapshot_max_chunk_size` (default 3 MiB),
+  `max_in_snapshot_log_to_keep` and `purge_batch_size`. Defaults on `main` are
+  openraft's, except `snapshot_policy` which is overridden to `Never`.
+- `Raft::trigger().snapshot()` requests a manual snapshot and
+  `trigger().purge_log(upto_index)` a manual purge. `SnapshotPolicy::Never`
+  still allows manual triggers, which the byte-size watchdog in §6.1 uses.
+- The network contract is `RaftNetworkV2::full_snapshot(vote, snapshot, cancel,
+  option)`. The implementation owns fragmentation. It must return `Ok` only
+  with the `SnapshotResponse` that `Raft::install_full_snapshot(vote,
+  snapshot)` returned on the target; the leader records
+  `snapshot.meta.last_log_id` as the target's match index from that response.
+  Returning `Ok` for a merely staged snapshot corrupts replication state. A
+  cancelled call may be dropped at any await and retried on the same `self`,
+  possibly with a newer snapshot; a half-written connection must be discarded,
+  never reused.
+- `install_full_snapshot` panics on a snapshot inconsistent with the vote or
+  with locally committed logs (forged/corrupt input). The receiver must
+  therefore validate ordering before calling it, or isolate the call so a bad
+  peer cannot take the process down (§8.2, risk R-5).
+- The legacy chunk protocol stays available: `InstallSnapshotRequest { vote,
+  meta, offset, data, done }` with the 0.9 wire layout (`meta` keeps
+  `snapshot_id`), a `ChunkedSnapshotReceiver` extension trait that assembles
+  chunks into a `SnapshotReceiverFactory` handle
+  (`AsyncWrite + AsyncSeek`) and then calls `install_full_snapshot`. The root
+  range already frames this exact request type
+  (`RootRangeRaftRpcRequest::InstallSnapshot`), which is why §8 reuses its
+  shape instead of inventing a third protocol.
+- `RaftMetrics` exposes `snapshot` (last log ID in the latest snapshot) and
+  `purged`, which §10 surfaces without new plumbing.
+
+Membership note: nothing on `main` calls `change_membership` or `add_learner`.
+The harness only exposes `initialize_cluster()` with the fixed initial member
+set. A brand-new node therefore cannot join a running cluster today, snapshot
+or not. §8.4 and decision D-5 scope what ODB-RAFT-09 does about that.
+
+## 3. Design invariants
+
+These extend Rules P/N/D. Every lot in §12 must preserve them; acceptance
+tests name them directly.
+
+- **Rule S-1 (exact prefix).** A snapshot describes exactly one applied
+  prefix: full `last_applied` log ID `L_s`, membership at `L_s`, applied
+  record count `A_s`, ID tail `(tx_id, ts)` and the materialized state after
+  applying every normal entry up to `L_s` with its S2 disposition. No snapshot
+  ever covers an uncommitted or unapplied entry. This keeps the Sprint 2
+  boundary: recoverable only if it references an exact prefix of the canonical
+  commit stream.
+- **Rule S-2 (snapshot before purge).** No log entry or WAL byte is discarded
+  until a snapshot covering it is durable (file synced, directory synced) and
+  selected (the selecting metadata replacement is durable). Purge and WAL
+  rotation are separate, later, idempotent steps; a crash between them leaves
+  redundant bytes, never missing state.
+- **Rule S-3 (one selection record).** `raft-state.json` stays the only
+  selection record. Its v3 form (§7.1) names the current snapshot generation.
+  Directory listing order, timestamps and peer-supplied IDs never select a
+  snapshot. Orphan snapshot files are reclaimed only after the selected
+  generation validates at startup, under exclusive ownership of the data dir.
+- **Rule S-4 (publish atomically).** Building or installing a snapshot never
+  mutates the published tuple in place. The new `SemanticAppendSnapshot`,
+  `A/W` bases and `PublishedPrefix` swap in one step under the store mutex,
+  after durability. Readers keep seeing either the old complete prefix or the
+  new one. Rule D ordering (durable, publish, answer) is unchanged.
+- **Rule S-5 (floors survive compaction).** A session floor (`min_applied`)
+  at or below `L_s` is satisfied by the snapshot itself: once the snapshot is
+  installed locally, `wait_for_applied(floor)` succeeds without the retained
+  entry. A floor above `L_s` keeps today's retained-entry equality check on
+  the suffix. A floor that names a different full log ID at an index still in
+  the suffix keeps failing; a floor inside the purged prefix can no longer be
+  byte-compared, and §8.5 defines why index comparison is sufficient there.
+- **Rule S-6 (bounded everything).** Snapshot build, transfer, decode and
+  install stream with fixed scratch bounds independent of database size
+  (one chunk buffer, one table at a time on encode; one section at a time on
+  decode). No length or count from disk or wire is trusted for allocation
+  before it is checked against a cap and against the remaining file/frame
+  length, matching the R1 decoder discipline.
+- **Rule S-7 (disabled stays a valid mode).** With snapshots disabled by
+  configuration (§9), behavior is byte-for-byte today's: `Never` policy, no
+  snapshot files, purge refused, same startup validation. Each build lot keeps
+  this mode working, so every lot is independently mergeable and revertible.
+
+## 4. Snapshot contents
+
+### 4.1 What must be captured
+
+The snapshot is the materialized state machine state at `L_s`, i.e. everything
+needed so that a node with an empty (or older) data directory can, after
+install, (a) answer `applied_state()` with `(L_s, membership)`, (b) publish
+the same `SemanticAppendSnapshot` the builder saw, and (c) apply the next
+entry `L_s + 1` through the unchanged S2-S5 path. Concretely:
+
+| Field | Source on `main` | Why it is required |
+|---|---|---|
+| `last_log_id = L_s` (full: term, leader node, index) | `RootRangeRaftStoreState::last_applied` | openraft `SnapshotMeta`; defines the purge point and the replication resume point |
+| `last_membership` at `L_s` | `RootRangeRaftStoreState::last_membership` | openraft `SnapshotMeta`; a learner restored from snapshot must know the voter set without the membership entries |
+| `applied_normal_count = A_s` | `applied_normal_count` | `base_records` checks and `apply_normal_entry` prefix-length checks continue from `A_s` |
+| ID tail `(tx_id, ts)`, `last_split`, `last_merge` | `SemanticReplay::{tail, last_split, last_merge}` | ID stamping (`stamp_group_ids`) and strictly-increasing validation continue without the prefix records |
+| Bootstrap replica node IDs | `RootRange::bootstrap_replica_node_ids` | `expected_bootstrap_record()` validation for any later full replay; also detects installing a snapshot from a different cluster incarnation |
+| Materialized tables: per table, column definitions, constraints/indexes as held by `RowProjection`, table generation, and every live row (physical key plus column values) | `SemanticReplay::projection` | The SQL-visible data. Dead history (updated/deleted row versions, dropped tables) is exactly what compaction drops |
+| `next_table_generation` | `RowProjection::next_table_generation` (`last_table_generation()`) | COPY guards and forward catalog generations must not reuse a generation after restore |
+| Range catalog state | `SemanticReplay::range_catalog` | Routing and descriptor validation; already `Serialize`/`Deserialize` |
+| Archive manifest state | `SemanticReplay::archive_manifest` | Archive/recovery pointers; already `Serialize`/`Deserialize` |
+| Format pins: snapshot format version, `CommitRecord::VERSION` the state was built under, raft store version | constants in `raft.rs` / `commit_stream.rs` | Refuse, rather than misread, a snapshot from an incompatible binary (§9) |
+
+What is deliberately **not** in the snapshot:
+
+- The WAL prefix bytes. Storing them would move bytes instead of reclaiming
+  them; see the rejected alternative in §4.2.
+- The rejection map entries at or below `L_s`. After install, openraft never
+  redelivers entries at or below `last_applied` for apply, so S1 never needs
+  their reasons. Entries above `L_s` cannot exist at build time by definition.
+  Lot 09d must still prove this with a redelivery test across the purge point
+  (§12), because restart replays the committed-but-unapplied suffix through
+  `apply()`.
+- Vote and committed index. Those are log-storage state, not state-machine
+  state; openraft keeps them in `raft-state.json` across install. A fresh
+  learner starts with no vote, which is correct.
+- Session state, prepared statements, transaction buffers. Sessions do not
+  survive restart today either (`Session` in `database.rs` is per-connection).
+- Derived caches. The SQL layer rebuilds from `sql_state()` on the published
+  snapshot, same as after startup recovery today.
+
+### 4.2 Why materialized state, not a WAL copy
+
+Two candidate payloads were considered:
+
+| Criterion | WAL-prefix copy (bytes `WAL[0, W)`) | Materialized state (this design) |
+|---|---|---|
+| Disk reclaimed by purge + rotation | Raft log only; WAL bytes move into the snapshot file, total unchanged | Both logs; dead row versions and dropped objects disappear |
+| Restart / install cost | O(prefix) replay through `rebuild`, same as today | O(live state) decode; no per-record semantic validation of history |
+| New code | File copy plus header; reuses strict WAL decode | New versioned codec over `RowProjection` internals |
+| Correctness oracle | Existing R1 verification unchanged | Must prove decode(build(state)) equals `rebuild(prefix)`; the rebuild path serves as the test oracle |
+| Bounds restart time (task goal) | No | Yes |
+
+The task requires bounding restart replay as well as disk, so the WAL copy
+fails the goal even though it is cheaper to build. The design therefore
+specifies the materialized payload as the ODB-RAFT-09 target. As a sequencing
+device only, lot 09b may first ship the transfer/purge machinery with the
+payload produced by the same section writer fed from a rebuild (identical
+bytes contract, different producer), so no lot has to change the wire or disk
+format twice. Decision D-1 records this for the owner.
+
+### 4.3 Encoding the projection without a second source of truth
+
+`RowProjection` has no `Serialize` derive on `main` (verified: only
+`RangeCatalog` and `ArchiveManifest` derive serde traits). The codec therefore
+needs a read-only iteration surface on the projection: tables in name order
+(the backing store is a `BTreeMap`, so iteration is already deterministic),
+and per table its columns, constraints, generation and rows in physical-key
+order. Lot 09a adds that surface as `pub(crate)` iterators plus a constructor
+that builds a projection from decoded parts and re-running the same internal
+invariants `apply` maintains (key encoding, generation assignment is *not*
+re-run: generations are restored verbatim). The decoder must reject, before
+publishing anything: duplicate tables/keys, a row key that does not re-encode
+to its stored physical key under the table's key columns, unknown column
+types, and a `next_table_generation` not greater than every restored
+generation. These mirror the strictness of `validate_entry_envelope()` in
+`retained_log.rs`: validate the envelope while streaming, with bounded
+scratch, and fail before mutation.
+
+UNVERIFIED-2: the full set of per-table internal state (reservations in
+`ProjectionReservations`, secondary structures) was not enumerated
+field-by-field in this lane. Reservations are runtime-only (they belong to
+open transactions) and must decode as empty; lot 09a starts by listing every
+field of `Table`/`ProjectedTables` and classifying it as persisted or
+runtime-only, with a round-trip equality test as the gate. If a field cannot
+be classified safely, that is a stop-and-report for the lot, not a guess.
+
+## 5. On-disk snapshot format
+
+### 5.1 File layout
+
+One generation is one file plus its selection in `raft-state.json`:
+
+```text
+<data_dir>/root-range/
+  commit.wal                  (active suffix after rotation; full WAL before first snapshot)
+  raft-state.json             (v3 selection + retained suffix log; see §7.1)
+  snapshot-00000000000000000123.odsn        (generation: covered index, zero-padded)
+  snapshot-00000000000000000123.odsn.tmp    (build/receive staging, same directory)
+```
+
+The file name carries the covered log index for operator visibility only;
+Rule S-3 forbids selecting by name. Staging files always use the `.tmp`
+suffix in the same directory, so rename stays on one filesystem, matching
+`temp_state_path()` today. Directories per generation were rejected: a single
+file keeps the `SnapshotData` handle trivial (`tokio::fs::File`), keeps the
+fsync checklist short, and matches the openraft guidance that the transport
+prepares a private receive target and the state machine owns durable
+publication.
+
+### 5.2 Byte format (format version 1)
+
+Little-endian integers, CRC-32 (`crc32fast`, already a workspace dependency
+and the WAL frame checksum) over explicitly named byte ranges. No new
+dependency. Payloads reuse the existing serde JSON types
+(`StoredMembership`, `RangeCatalog`, `ArchiveManifest`, `ColumnDefinition`,
+`Value`), so 0.9/0.10 `SnapshotMeta` wire compatibility and strict
+`deny_unknown_fields` behavior carry over; only the framing (magic,
+lengths, CRCs, section kinds) is binary.
+
+```text
+offset  size  field
+0       4     magic "ODS1"
+4       2     format_version (u16, = 1)
+6       2     reserved (u16, = 0; nonzero is an error in v1)
+8       4     header_len (u32, bytes of header JSON; cap 1 MiB, see §10)
+12      4     header_crc32 (over bytes 0..12 || header JSON)
+16      H     header JSON (SnapshotHeader, below)
+16+H    ..    sections until EOF-12, each:
+                1   section_kind (1=catalog, 2=manifest, 3=table_schema, 4=table_rows, 5=end)
+                4   section_len (u32, payload bytes; cap 16 MiB per section)
+                4   section_crc32 (over kind || len || payload)
+                N   payload
+EOF-12  8     total_len (u64, whole file length; must equal file size)
+EOF-4   4     file_crc32 (over all preceding bytes)
+```
+
+`SnapshotHeader` (JSON, `deny_unknown_fields`):
+
+- `format_version`, `commit_record_version`, `raft_store_version`
+- `last_log_id` (full log ID, same serde shape as in `raft-state.json`)
+- `last_membership` (`StoredMembership`)
+- `applied_normal_count` (`A_s`), `tail_tx_id`, `tail_ts`,
+  `last_split`, `last_merge`, `next_table_generation`
+- `bootstrap_replica_node_ids`
+- `table_count`, `row_count` (totals; decoder cross-checks while streaming)
+- `builder_node_id`, `built_at_log_index` (diagnostics only; never trusted)
+
+Sections: exactly one catalog (serialized `RangeCatalog`), exactly one
+manifest (serialized `ArchiveManifest`), then per table one `table_schema`
+(name, columns, constraints/index metadata, generation) followed by one or
+more `table_rows` sections (each a JSON array of `{key, values}` entries in
+physical-key order, split so one section stays under the 16 MiB cap — the
+same cap discipline as v2 WAL group frames), then one `end` section with
+final table/row counts. Unknown section kinds, out-of-order sections,
+duplicate catalog/manifest, count mismatches and any trailing byte are
+errors. The decoder validates every length against the remaining file length
+before allocating (Rule S-6), streams section by section, and builds the
+replacement `SemanticReplay` off to the side; nothing publishes until the
+`end` section and the file CRC verify.
+
+Two format consequences to state plainly:
+
+- Row payloads reuse the `Value` JSON encoding, so a snapshot is larger than
+  a future binary encoding would be. That is accepted for v1: correctness
+  reuses one codec (`Value`, exact-decimal `JsonKey` handling included)
+  instead of forking a second one. A format v2 can switch the row section
+  payload codec behind the same section framing (see the `WalCodec`
+  direction in `docs/roadmap/wal-framing-2026.md`). No compression in v1.
+- The file has no internal index; install is a single sequential pass. Point
+  lookups into a snapshot file are never needed: it is either streamed to a
+  peer or decoded whole at install/startup.
+
+### 5.3 `SnapshotData` handle
+
+`SnapshotData = tokio::fs::File` for the state machine, the builder and the
+network (`RaftStateMachine::SnapshotData` and `RaftNetworkV2::SnapshotData`
+must denote the same handle type in 0.10). The builder returns a read handle
+positioned at offset 0 over the durable generation file. The receiver
+creates the staging file in `begin`-style fashion (§8.2), writes chunks at
+their offsets, flushes and rewinds before `install_full_snapshot`. Keeping
+the handle a plain file also keeps the door open to the legacy
+`SnapshotReceiverFactory` shape, whose receiver requires
+`AsyncWrite + AsyncSeek` — but §8.1 keeps the existing custom network
+instead of adopting the legacy `Adapter`, because the root range already
+hand-rolls `RaftNetworkV2` with its own frame budget logic
+(`TcpRaftNetwork::append_entries` prefix splitting) that the adapter would
+replace wholesale.
+
+Generation lifetime: a generation file is deleted only when (a) a newer
+generation is selected and durable, and (b) no builder result, outgoing
+transfer or `get_current_snapshot` handle still references it. In practice
+the store keeps at most the selected generation plus one staging file;
+lot 09b must track open handles by generation under the store mutex and
+unlink on last release, never while a `File` handle is lent out. On POSIX,
+unlinking an open file is safe for existing handles, but the design still
+forbids deleting the selected generation: selection changes first, then the
+retired file goes.
+
+## 6. Building a snapshot without stopping writes
+
+### 6.1 Trigger policy
+
+Three triggers, checked in this order; all are subject to the master enable
+switch (§9):
+
+1. **openraft entry-count policy.** `SnapshotPolicy::LogsSinceLast(N)` with
+   `N` from configuration (default in §10). openraft asks the state machine
+   for a builder once the committed index passes `last snapshot + N`. This
+   alone is not sufficient: one entry can carry a 15 MiB command
+   (`MAX_RAFT_COMMAND_LEN`), so entry count does not bound bytes.
+2. **Application byte watchdog.** The store tracks retained-log bytes plus
+   WAL suffix bytes since `L_s` (both already known to the store: the
+   persisted document size class and `applied_wal_len` minus its snapshot
+   base). Crossing a configured byte threshold calls
+   `raft.trigger().snapshot()` — legal even under `SnapshotPolicy::Never`,
+   which is why lots before 09f can exercise the whole pipeline while the
+   automatic policy stays off. The watchdog runs inside `apply()` after
+   publish (threshold check only; the trigger itself is a bounded send to
+   RaftCore), never inside the proposal lane.
+3. **Manual/forced.** When replication needs a snapshot for a follower whose
+   next index is below the purged point, openraft requests a builder with
+   `force = true` via `try_create_snapshot_builder`. The implementation must
+   return a builder then; returning `None` is reserved for policy-triggered
+   builds under load shedding (§10).
+
+Only one build runs at a time per node (a store-owned build slot). A trigger
+that fires during a build records the newest applied index seen and is
+re-evaluated when the build finishes, instead of queueing a second encode of
+nearly the same state.
+
+### 6.2 Consistent view
+
+`get_snapshot_builder()` takes the store mutex only long enough to read
+`(last_applied, last_membership, A)` and pin the matching applied view
+`Arc<SemanticAppendSnapshot>` through the same path readers use
+(`cached_applied_projection(published.wal_len)`). It then releases the mutex
+and returns a builder owning `{ meta, Arc<SemanticAppendSnapshot>, paths,
+config }`. `build_snapshot()` streams sections from the pinned view on a
+blocking task (`spawn_blocking`, as `RetainedLog::load` and
+`write_state_file_atomic` already do for file work). Apply proceeds
+concurrently: it clones-and-mutates its own working snapshot
+(`semantic_snapshot_for_append()` clones the pinned value;
+`apply_record_to_projection` uses `Arc::make_mut` for catalog/manifest), so
+the builder's view stays at `L_s`.
+
+UNVERIFIED-1 (from §2.2): `RowProjection::apply` must be copy-on-write at
+table granularity for the pinned view to stay immutable while apply runs.
+The structure (`Arc<ProjectedTables>`, `Arc<Table>` entries) points that
+way, but this lane did not read every mutation path in
+`row_projection.rs` (2,884 lines). Lot 09a therefore starts with a test that
+pins a snapshot, applies inserts/updates/deletes/DDL against a clone, and
+asserts the pinned projection is byte-identical under the new encoder. If
+any path mutates shared state in place, 09a fixes that path to `Arc::make_mut`
+semantics before any builder ships — that fix is in-scope for 09a and is the
+kind of same-root-cause place that must not be left as a finding.
+
+### 6.3 Build and persistence steps (crash points B1-B6)
+
+All steps run without the store mutex except B5's selection:
+
+- B1. Pin `(L_s, membership, A_s, Arc<SemanticAppendSnapshot>)` under the
+  store mutex; release it. If `L_s` equals the already-selected snapshot's
+  `last_log_id`, return the existing generation (idempotent rebuild).
+- B2. Encode to `snapshot-<index>.odsn.tmp`: header, catalog, manifest, per
+  table schema+rows in deterministic order, end section, trailer. Chunked
+  writes with one reused buffer (Rule S-6). Encoding reads only the pinned
+  view.
+- B3. `sync_all` the staging file. Then self-verify cheaply: re-read header
+  and trailer, check CRCs and counts. (Full decode-compare against rebuild is
+  a test oracle, not a runtime step.)
+- B4. Rename staging to `snapshot-<index>.odsn`; sync the parent directory
+  (`sync_directory()`, existing helper). The generation is now durable but
+  not yet selected.
+- B5. Take the store mutex; re-check that `last_applied` still covers `L_s`
+  (it can only have advanced; a snapshot is never selected for a rolled-back
+  prefix because `L_s` was applied, and applied entries are committed by
+  definition). Persist `raft-state.json` v3 with `current_snapshot` set to
+  the openraft `SnapshotMeta` and the generation reference (§7.1) — one
+  atomic replacement via the existing `persist()` path. Selection is durable
+  when that persist returns (file sync + rename + directory sync inside
+  `write_state_file_atomic`).
+- B6. Return `Snapshot { meta, snapshot: File }` to openraft. Unlink the
+  previously selected generation (§5.3) after B5. Purge is **not** part of
+  building; openraft drives it separately (§7).
+
+Crash matrix: before B4, only a `.tmp` orphan exists (reclaimed at startup).
+Between B4 and B5, a durable-but-unselected generation exists; startup keeps
+the previously selected snapshot (or none) and treats the new file as an
+orphan. After B5, the new generation is selected; the old file may or may not
+be unlinked yet — both states validate. At no point is the live WAL or the
+retained log touched by building, so a failed build costs disk scratch only.
+Build failure (encode error, ENOSPC, CRC mismatch at B3) deletes the staging
+file, records the failure in metrics (§10) and returns an `io::Error` to
+openraft, which retries per its own snapshot scheduling; apply is unaffected.
+
+## 7. Log purge and WAL rotation
+
+### 7.1 Raft store format v3
+
+`RAFT_STORE_VERSION` goes 2 -> 3. v3 keeps every v2 field with the same name
+and serde shape (the golden-fixture discipline in `raft.rs` tests pins the
+document keys), changes two meanings and adds one field:
+
+- `current_snapshot` (already present, always `null` today) now carries the
+  selected openraft `SnapshotMeta { last_log_id, last_membership }`.
+- `last_purged_log_id` (already present, always `null` today) now records the
+  durable purge point. It never exceeds `current_snapshot.last_log_id`.
+- New `snapshot_base` (absent in v1/v2 documents; `#[serde(default)]` on
+  read, required non-null in v3 exactly as v2 requires `applied_wal_len`):
+  `{ generation_index, applied_normal_count: A_s, snapshot_wal_len: W_s,
+  tail: (tx_id, ts), last_split, last_merge, next_table_generation,
+  bootstrap_replica_node_ids }`. This duplicates the snapshot header on
+  purpose: startup can cross-check header against selection before decoding
+  sections, and a header/selection mismatch fails before mutation.
+- New `pending_wal_rotation` (`null` except between rotation steps W3-W4,
+  §7.3): `{ from_wal_len, suffix_len }`. Startup resolves it before any other
+  validation.
+- `applied_wal_len` (`W`) keeps meaning "durable byte length of the active
+  `commit.wal` file" — after rotation that file holds only the suffix, so
+  `W` becomes suffix-relative and the absolute applied position is
+  `A = A_s + suffix record count`, `W_abs = W_s + W`. §7.3 lists every
+  consumer that must learn the base. `W_s` is the `W` value at `L_s` (the
+  pre-rotation boundary), kept for diagnostics and for the transition check
+  in §8.6; it is not needed to decode the suffix.
+
+Migration v2 -> v3 with no snapshot is a pure metadata rewrite at startup,
+exactly like the v1 -> v2 migration in R3 (`snapshot_base: null`,
+`current_snapshot: null`). A v3 document with `current_snapshot` set but
+`snapshot_base` missing, or the reverse, fails startup before mutation.
+
+### 7.2 Purge steps (crash points P1-P3)
+
+openraft calls `RaftLogStorage::purge(log_id)` after a snapshot is built or
+installed, bounded by `max_in_snapshot_log_to_keep` and `purge_batch_size`,
+or when `trigger().purge_log()` is used. The store implements it as:
+
+- P1. Under the store mutex, refuse unless `log_id <= current_snapshot.
+  last_log_id` (Rule S-2; a purge beyond the selected snapshot is a
+  programming error, returned as `io::Error`, never partially applied).
+  Also refuse to purge entries that are not yet applied
+  (`log_id <= last_applied` must hold; openraft guarantees this, the check
+  is defense in depth).
+- P2. Drop retained entries with `index <= log_id.index` from `RetainedLog`
+  (new prefix-drop operation beside today's `retain()` suffix truncation),
+  set `last_purged_log_id = max(existing, log_id)`, and drop rejection-map
+  entries at or below the purge point. Persist once. Because `persist()`
+  rewrites the whole document, the file actively shrinks at P2 — this is
+  the step that bounds `raft-state.json` and every later persist cost.
+- P3. WAL rotation (§7.3) runs as a separate step after P2 is durable, only
+  when the purge point reaches the selected snapshot (`log_id == L_s`).
+  Partial purges (keeping `max_in_snapshot_log_to_keep` entries) shrink the
+  Raft log without rotating the WAL yet.
+
+Purge is idempotent: replaying `purge(x)` after a crash either finds
+`last_purged_log_id >= x` (no-op) or redoes P2. A crash inside P2's persist
+recovers either the old document (entries still present, snapshot already
+selected — valid, purge retried by openraft) or the new one (entries gone,
+snapshot covers them). `get_log_state()` already reports
+`last_purged_log_id` and falls back to it in `last_log_id()`, so openraft
+sees a consistent log state in both cases.
+
+`try_get_log_entries()` for a range starting below the purge point returns
+only the retained suffix (openraft treats a short read at the start as
+"send a snapshot instead" on the leader). The `RaftLogReader` impls must
+not fabricate purged entries; lot 09d adds explicit boundary tests for
+ranges straddling the purge point.
+
+### 7.3 WAL rotation (crash points W1-W4)
+
+Rotation replaces the prefix of `commit.wal` covered by the snapshot with
+nothing: the active WAL becomes suffix-only. It is the only step that
+touches the live WAL outside append, so it runs under both the store mutex
+and the WAL writer exclusion that `truncate_and_sync` already uses (the
+`durable_len` mutex inside `Wal` excludes appends for the whole operation).
+Leader proposals stall for the rotation duration because apply holds the
+store mutex; rotation copies at most the suffix since the last snapshot,
+which §10 bounds by policy. Follower apply stalls identically, which is
+acceptable for the same reason metadata persist stalls today.
+
+- W1. Preconditions under the mutex: snapshot at `L_s` selected and durable,
+  `last_purged_log_id == L_s`, current `W` and `A` known. Compute the suffix
+  byte range: the WAL frames after snapshot boundary `W_s` up to `W`. The
+  store already knows `W_s` from `snapshot_base`; the suffix start must be a
+  frame boundary because `W_s` was itself a published `W`.
+- W2. Copy `WAL[W_s, W)` to `commit.wal.rotate.tmp` (streamed, fixed
+  buffer), `sync_all` it. Verify by strict-decoding the copy against the
+  retained suffix entries (`RetainedWalVerifier` discipline: group frames
+  must match the suffix commands' records). Any mismatch aborts rotation
+  before anything is replaced; the old WAL stays authoritative.
+- W3. Persist `raft-state.json` with the rotation intent record
+  `pending_wal_rotation: { from_wal_len: W, suffix_len: W - W_s }` (a new
+  v3 field beside `snapshot_base`; `null` outside an in-flight rotation).
+  Sync order: metadata file, then directory (inside `persist()` as today).
+- W4. Rename `commit.wal.rotate.tmp` over `commit.wal`, sync the WAL file,
+  sync the directory, update the `Wal` durable-length cache to the suffix
+  length, then persist the final state (`applied_wal_len = suffix_len`,
+  `pending_wal_rotation` cleared) and publish the new tuple
+  (`PublishedPrefix` gains the base fields below).
+
+Recovery with `pending_wal_rotation` set decides by file length and strict
+decode, before serving: if `commit.wal` still has length `from_wal_len`,
+rotation never renamed — discard the `.tmp`, clear the intent, keep the old
+WAL. If it has length `suffix_len` and strict-decodes as the suffix,
+rotation renamed but the final persist may be missing — adopt the suffix
+length as `W`, clear the intent, persist. Any other length or a decode
+failure is corruption: fail startup without mutation (same posture as R1).
+A crash during W2 leaves only a `.tmp` orphan. This two-persist intent
+protocol exists because rename-over-WAL and the metadata update cannot be
+one atomic operation; it mirrors the WAL recovery fence idea in
+`docs/roadmap/wal-commit-delay-2026.md` (a durable intent read before
+mutation) but scoped to rotation only, so the append hot path pays nothing.
+
+Consumers that must become base-aware in the same lot (09d), each named so
+the lot cannot silently miss one:
+
+- `PublishedPrefix` gains `base_log_id: Option<LogId>`, `base_records: u64`
+  (`A_s`) and keeps `records` as the absolute `A` (callers compare counts,
+  e.g. `ensure_bootstrapped()` checks `records != 0`; absolute counts keep
+  those checks valid). `wal_len` stays the active-file length; any caller
+  that needs an absolute byte position must add `W_s` explicitly. Grep
+  target for the lot: every use of `PublishedPrefix` and `wal_byte_len()`.
+- `RootRange::load_semantic_snapshot_from_wal()` becomes: start from the
+  snapshot `SemanticReplay` (or empty when no snapshot), then apply suffix
+  records through `apply_record_to_projection`, which already validates
+  strictly increasing `(tx_id, ts)` from `replay.tail` — the snapshot tail
+  replaces the bootstrap-first check for suffixes. `validate_replay_sequence`
+  keeps its bootstrap check only for the no-snapshot full-WAL path.
+- `replay()` / `replay_with_wal_len()` return suffix records only after
+  rotation. Callers that assume "replay returns full history" (today: tests,
+  startup validation, diagnostics) must be audited in 09d; UNVERIFIED-3:
+  this lane did not enumerate every `replay()` caller in `opendb-node` and
+  `opendb-sql`. The recovery-lab drill (`tests/recovery-lab/`) is the
+  external check.
+- `cached_applied_projection(wal_len)` keeps working because the cache key
+  stays "active WAL length at a published prefix"; after rotation the store
+  republishes with the new length and installs the equivalent snapshot, so
+  no stale key can match. The lot adds a test that a pre-rotation `Arc`
+  remains valid for in-flight readers (it does: publication swaps the
+  `Arc`, pinned readers keep theirs).
+- `Wal::truncate_and_sync` (R2 suffix discard) keeps its meaning on the
+  active file: `len` is now suffix-relative `W`. R1/R2 callers pass the
+  verified suffix `W` (§8.6).
+
+Standalone mode never rotates: no snapshot, no `snapshot_base`, full WAL,
+existing code path untouched (Rule S-7).
+
+## 8. InstallSnapshot: transfer, install, resume
+
+### 8.1 Sender (`RaftNetworkV2::full_snapshot`)
+
+`TcpRaftNetwork::full_snapshot(vote, snapshot, cancel, option)` replaces
+today's immediate `StreamingError::Unreachable`. It streams the generation
+file over a fresh peer-RPC connection in chunks of the snapshot chunk size
+(§10), reusing the legacy chunk message shape
+`InstallSnapshotRequest { vote, meta, offset, data, done }` with a fresh
+transfer ID per call (`snapshot_id` identifies the transfer, not the
+snapshot; two sends of the same generation use different IDs, so a retry is
+never mistaken for a continuation). Logically each chunk is one
+`{offset, data, done}` unit that waits for its vote ack before the next is
+sent (stop-and-wait, exactly as the legacy sender does; pipelining is not
+needed to meet the goal and complicates cancellation). How that unit is
+framed on the wire is the decision below: the existing JSON
+`RootRangeRaftRpcRequest::InstallSnapshot` frame can carry it today, but
+should not (next paragraph).
+
+Wire-cost problem that lot 09e must solve explicitly: today's frames are
+JSON (`write_json_frame`, 4-byte big-endian length + serde_json payload,
+cap `MAX_RAFT_RPC_FRAME_LEN` = 16 MiB), and a `Vec<u8>` chunk encodes in
+JSON as an array of numbers — roughly 4x the raw size plus a full
+encode/decode of every byte. Options, in design order of preference:
+
+1. **Binary snapshot frames on a dedicated connection (recommended, D-2).**
+   `full_snapshot` opens its own TCP connection (it already does per `call`)
+   and speaks: 4-byte length + 1-byte kind (`H` header JSON with vote/meta/
+   total length/file CRC, `C` chunk with 8-byte offset + raw bytes, `A` ack
+   JSON with vote). The peer listener must distinguish this from the JSON
+   protocol: first byte `S` (0x53) magic + version `1` before the first
+   frame, versus today's frame which starts with a length whose first byte
+   is 0x00 for any legal length under 16 MiB. Lot 09e adds that one-byte
+   dispatch in `handle_peer_rpc`'s connection prologue. Old peers never see
+   these connections because §9 gates sending on the peer advertising
+   snapshot support; an old binary receiving one anyway fails JSON decode
+   and closes — a definite send failure, not corruption.
+2. Base64 chunk strings inside the existing JSON frame. No listener change,
+   4/3 size overhead, still a full JSON pass. Acceptable fallback if the
+   owner rejects a second frame kind; chunk size then accounts for encoding
+   overhead so the encoded frame stays under the cap.
+
+Whichever framing: respect `option.soft_ttl()` and the `cancel` future at
+every chunk boundary; on cancel or any I/O error, drop the connection (never
+reuse it for the retry — `TcpRaftNetwork` is stateless per call today and
+must stay so), and return `StreamingError::Unreachable` so replication backs
+off and retries with a possibly newer snapshot. A response vote greater
+than the sent vote is returned as `Ok(SnapshotResponse { vote })` so the
+leader steps down — that is openraft's contract, not an error. Only the
+final `done` ack, which the receiver sends after `install_full_snapshot`
+returns, may be reported as success (§2.5). Intermediate chunk acks are a
+receiver-local "staged" signal and must never surface as the
+`full_snapshot` result.
+
+Backpressure and isolation: chunk sending runs on the replication task
+openraft already owns, on the Raft peer ingress — not the forward ingress.
+The forward path (`forward.rs`, 16 slots, own budgets) is untouched, so a
+saturating snapshot transfer cannot consume forward slots; conversely the
+receiver caps concurrent incoming transfers at 1 (§8.2), so snapshot load
+cannot starve AppendEntries handling beyond one file writer. Election
+timers are unaffected: transfer duration does not block heartbeats, which
+use their own connections and the same listener accept loop
+(`serve_peer_rpc_with_listener` spawns per connection today).
+
+### 8.2 Receiver (peer RPC handler)
+
+The current `InstallSnapshot` arm (vote observation via an empty
+AppendEntries, then `Fatal` refusal) is replaced by a chunk receiver with
+the same vote discipline:
+
+- One active incoming transfer per node, keyed by `snapshot_id`, held in
+  the harness (not in the store mutex, so chunk staging never blocks
+  apply). State: `{ snapshot_id, meta, vote, staging File, next_offset,
+  deadline }`. A chunk for a different `snapshot_id` at offset 0 abandons
+  the previous staging file (deleted) and starts fresh; a chunk for an
+  unknown ID at offset > 0 gets `SnapshotMismatch`-style refusal — here, a
+  closed connection in binary mode, or the existing `RaftError::Fatal`
+  JSON response in fallback mode — and the sender restarts from offset 0
+  with a new transfer ID. Out-of-order or overlapping offsets for the
+  active ID are refused the same way; chunks must arrive in order
+  (`offset == next_offset`). This matches the legacy `Streaming`
+  receiver's contract without adopting its trait plumbing.
+- Before staging the first chunk, observe the vote exactly as today
+  (empty AppendEntries through `raft.append_entries`): a stale leader is
+  refused with the higher vote and no file is created. This keeps the
+  tested "surfaces vote and backs off" behavior
+  (`install_snapshot_surfaces_vote_and_backs_off` test in `raft.rs`).
+- Each chunk is written at its offset to
+  `snapshot-<index>.odsn.tmp` (staging name derived from `meta.last_log_id`
+  index, never from the peer-supplied `snapshot_id` string — peer IDs are
+  opaque and must not become paths). Written bytes are counted against the
+  declared total length and the configured snapshot size cap (§10) before
+  each write; exceeding either aborts the transfer and deletes staging.
+  The staging file is not synced per chunk (only at completion): a crash
+  mid-transfer just loses staging, which the sender retries.
+- On `done`: flush, `sync_all`, rewind, verify `total_len` and file CRC
+  from the header frame against the staged bytes, and only then call
+  `raft.install_full_snapshot(vote, Snapshot { meta: meta.into_meta(),
+  snapshot: File })`. The ordering pre-checks that keep this call from
+  panicking (§2.5) run first against locally known committed state; a
+  snapshot claiming a `last_log_id` inconsistent with the vote or with
+  locally committed logs is refused with a closed connection and a log
+  line, never passed into openraft. The response vote from
+  `install_full_snapshot` becomes the final ack. A `Fatal` from the call
+  (storage failure inside install) aborts the connection and marks the
+  store failed exactly as an apply failure does today (`apply_failed`
+  posture: stop and recover before serving).
+- Transfer idle timeout (§10) abandons staging. Concurrent second transfer
+  attempts (two leaders after a partition) serialize on the one receiver
+  slot; the vote check ensures only the current leader's transfer can
+  reach `install_full_snapshot`.
+
+Authentication gap, stated plainly: the Raft peer RPC has no peer
+authentication today (any TCP peer can send AppendEntries/Vote frames; the
+forward ingress fixture auth in `forward.rs` does not apply here).
+Snapshots raise the stakes (a forged install replaces all state), but a
+forged AppendEntries stream is already state-replacing in effect.
+ODB-RAFT-09 does not widen the trust boundary; it inherits it, and the
+production gate remains ODB-RAFT-11. Until then, §10's size caps and the
+strict decoder are the only resource guard, same as for log entries. Risk
+R-6 and decision D-6 record this.
+
+### 8.3 State-machine install (crash points I1-I5)
+
+`RaftStateMachine::install_snapshot(meta, file)` replaces the live state
+atomically. openraft calls it from `install_full_snapshot` after its own
+log/membership bookkeeping decides the snapshot should be installed, and
+also at startup for a transient state machine — the root-range store is a
+*persistent* state machine (apply syncs WAL + metadata before answering),
+so startup recovery (§8.6) decodes the selected snapshot itself during
+`open()`; `get_current_snapshot()` then returns the selected generation so
+openraft's view and the store's agree.
+
+- I1. Decode and validate the whole file off to the side (header pins,
+  section CRCs, counts, key re-encoding, §5.2) into a new `SemanticReplay`.
+  Cross-check header `last_log_id`/`last_membership` against the `meta`
+  argument and `bootstrap_replica_node_ids` against this node's configured
+  set. Any mismatch: error, live state untouched. No store mutex needed
+  for decode; take it only at I3. (openraft calls `install_snapshot` on
+  the state-machine worker, so apply is already serialized against it at
+  the openraft level; the store mutex still guards against concurrent
+  `persist()` callers such as `save_vote`.)
+- I2. Make the received generation durable as a local file: if the handle
+  is the receiver staging file, rename it to `snapshot-<index>.odsn`
+  (already synced at `done`), sync the directory. If a same-index
+  generation already exists locally (retry of the same snapshot), keep the
+  existing file after verifying its CRC equals the received one; different
+  bytes for the same `last_log_id` are legal in Raft (same state, different
+  encoding) — keep the existing durable file and drop the duplicate.
+- I3. Under the store mutex, prepare the replacement state: new
+  `SemanticReplay` from I1, `last_applied = L_s`, `last_membership` from
+  meta, `A = A_s`, rejection map cleared (all entries are at or below the
+  new `last_applied`), retained log truncated to entries strictly after
+  `L_s` that still match (in practice openraft discards conflicting suffix
+  entries through its own rules; entries at or below `L_s` are dropped and
+  `last_purged_log_id = L_s`), `current_snapshot = meta`, `snapshot_base`
+  from the header. The WAL cannot be patched incrementally to match: it is
+  replaced.
+- I4. WAL replacement: write an empty suffix WAL through the rotation
+  machinery (§7.3 with `suffix_len = 0` and `from_wal_len` = current length,
+  intent record included), so install and rotation share one crash
+  protocol. Persist the final metadata (`applied_wal_len = 0`) in the
+  rotation's closing persist. Publish the new tuple and install the
+  semantic snapshot (`commit_semantic_append_snapshot` equivalent with the
+  decoded replay at `wal_len = 0`) in the same critical section (Rule S-4).
+- I5. Return success only after I4's persist and publish. Postconditions
+  openraft requires: `applied_state()` reports `(L_s, membership)`,
+  `get_current_snapshot()` returns this generation, readers pin the new
+  state. Replication then resumes with AppendEntries after `L_s` through
+  the unchanged path.
+
+Crash matrix: before I2 completes, nothing durable changed (staging orphan
+at worst). Between I2 and I4's closing persist, the generation file is
+durable but unselected; startup keeps the old state and orphans the file —
+the leader resends. After I4, the snapshot is the state; a crash recovers
+through §8.6. An install that would move `last_applied` backwards never
+reaches I3: openraft itself discards snapshots it does not need, and I1
+additionally refuses `L_s <= last_applied` with a success-shaped no-op only
+when `L_s == last_applied` and the full log ID matches (idempotent retry),
+error otherwise. UNVERIFIED-4: exact 0.10.2 core behavior for "snapshot
+already covered by local logs" (whether `install_snapshot` is invoked at
+all in that case) must be pinned by a lot-09e integration test against the
+real `Raft` core, not assumed from this text.
+
+Node-local consequences of install: in-flight sessions keep their pinned
+`Arc<SemanticAppendSnapshot>` (Rule S-4), so a follower installing a
+snapshot does not tear reads already executing. New pins see the new
+state. Transaction buffers on the installing node hold tentative state
+against the old projection; on a follower those are replay transactions
+whose next leader round-trip re-validates anyway (§3.6 of the forwarding
+note), and on a node that was leader, losing leadership already
+invalidates them through Rule P/N fences. No session migration is needed;
+lot 09e adds a test for a read pinned across an install.
+
+### 8.4 New learners
+
+With install working, a node starting from an empty data directory still
+cannot join today, because membership never changes (§2.5). ODB-RAFT-09
+scope, per decision D-5 (recommended: include the minimal plumbing):
+
+- `RootRangeRaftHarness` gains `add_learner(node_id, addr)` and
+  `change_membership(...)` wrappers over openraft, exposed through
+  `RootRange` behind the same internal boundary as `initialize_cluster()`.
+  No pgwire or admin HTTP surface in this lot; the operator/admin wiring
+  is a follow-on Track item.
+- Join sequence: start the empty node (it creates an empty store and a
+  peer listener; `load()` already handles "no state file + empty WAL" via
+  `new_empty`), leader calls `add_learner`, replication finds no logs to
+  send below the purge point and sends the current snapshot via
+  `full_snapshot`, learner installs (§8.3), catches up on the suffix, then
+  `change_membership` promotes it to voter. Until promotion it must not
+  serve client reads (it has no linearizable view) — `check_proposal_leader`
+  and the existing follower `NotLeader` paths already refuse writes;
+  follower autocommit reads already return 57P03 (§3.6 note).
+- The bootstrap check needs care: a learner restored from snapshot never
+  writes the bootstrap `CommitRecord`. Its `bootstrap_replica_node_ids`
+  come from its own `--initial-peers` configuration for the header
+  cross-check (I1), which therefore also validates "same cluster". A
+  learner started with a wrong peer set fails install loudly instead of
+  joining the wrong cluster. Test both directions in 09g.
+
+### 8.5 Session floors, forwarding and read policies after compaction
+
+- **Session floor (`min_applied`).** `wait_for_applied` changes to: if the
+  floor index is at or below the selected snapshot index **and** the
+  published `last_applied` covers the floor, succeed (Rule S-5) — but only
+  after comparing full log IDs when the floor equals the snapshot boundary
+  exactly (`floor == L_s` must hold as a full ID; a same-index different-ID
+  floor at the boundary means the session's write was on a divergent log
+  that this node will never apply, and must fail, not hang). For floors
+  strictly inside the purged prefix, index comparison is sufficient:
+  Raft's log-matching property guarantees that once this node has applied
+  through an index beyond the floor with a snapshot whose `L_s` is an
+  ancestor of the current log, the entry at the floor index is the same
+  entry the session observed — committed entries never change. The
+  boundary full-ID check is what makes that argument sound at the one
+  index where divergence is still distinguishable. Lot 09d encodes this as
+  unit tests over hand-built store states, including the divergent-boundary
+  case, plus the existing node-level floor tests in `database.rs`
+  (`forwarded_session_keeps_its_log_floor_when_the_follower_becomes_leader`
+  and friends) re-run across a purge.
+- **Follower forwarding.** Forwarding executes on the leader against its
+  pinned applied snapshot and returns `Committed { log_id, … }`; the
+  follower then waits or records `min_applied` (§3.9). Snapshots change
+  nothing in the `WriteUnit`/`ForwardOutcome` shapes (`write_unit.rs`).
+  Two interactions to test: (a) a follower so far behind that it receives
+  a snapshot between forwarding a unit and its next local read — the floor
+  logic above must release the session once the installed snapshot covers
+  the floor; (b) a leader building a snapshot concurrently with forwarded
+  load — build must not take the proposal lane or the store mutex beyond
+  B1/B5 (§6.3), and the §3.10 saturation test (forward ingress saturated
+  while replication proceeds) gains a snapshot-build variant.
+- **Read policies.** Reads stay `ReadPolicy::ReadIndex`
+  (`ensure_linearizable_leader`, `confirm_read_index`); snapshots do not
+  introduce lease reads. The leader's ReadIndex barrier compares full log
+  IDs against a pinned base `B`; a purge between pin and barrier cannot
+  remove `B` because purge only reaches applied-and-snapshotted entries
+  and `B` is the last *log* ID, at or ahead of `last_applied`. One new
+  case: `Proposal` preparation samples `(E, A, W)` under the store mutex
+  and pins `WAL[0, W)` state via the applied view — after rotation the
+  "prefix" is snapshot+suffix, but the pinned `Arc<SemanticAppendSnapshot>`
+  is identical either way, so preparation does not change. Lot 09d re-runs
+  the §4 fence acceptance cases (step-down between prepare and enqueue,
+  foreign entry at the gate) with a purge+rotation injected at the same
+  gate.
+- **Applied semantic snapshot cache.** The cache key remains the published
+  active WAL length; install and rotation republish (I4/W4) so stale keys
+  cannot alias new state at the same length with different content —
+  except one case to rule out explicitly: rotation to a suffix whose
+  length coincidentally equals a previously published length for a
+  different prefix. Because republication and cache installation happen
+  in the same critical section, the cache holds the new `Arc` before any
+  reader can look up that length. The lot adds a generation counter to
+  `PublishedPrefix` if the audit finds any reader that caches by length
+  outside the store (UNVERIFIED-3 covers this audit).
+
+### 8.6 Startup recovery with a snapshot (R1'-R3')
+
+`RootRangeRaftStoreState::load` / `from_persisted` change as follows. The
+"fail before mutation" posture is preserved: every check runs before any
+truncate, persist or publish.
+
+- R0'. Resolve `pending_wal_rotation` first (§7.3): it decides which WAL
+  length is authoritative before any other validation reads the file.
+- R1'. Two validation segments. (a) *Snapshot segment* (skip when no
+  snapshot selected): open the selected generation, verify header pins
+  against `snapshot_base` and `current_snapshot`, stream-decode all
+  sections with CRC checks, and rebuild the base `SemanticReplay`. Verify
+  `A_s`, tail and counts against the header. No retained-entry disposition
+  recomputation is possible or needed for the purged prefix — the
+  snapshot's own integrity (CRCs + strict decode + internal cross-checks)
+  replaces it, and this is the explicit integrity trade: corruption *inside*
+  a snapshot file that still passes CRCs is undetectable at startup,
+  exactly as corruption inside `W` that passes frame CRCs is caught today
+  only by the retained-log cross-check. See risk R-3 for the mitigation
+  discussion (optional rebuild-compare audit mode). (b) *Suffix segment*:
+  today's R1, rebased — stream retained entries from the first index after
+  `L_s` (or from 0 with no snapshot) through exact `last_applied`,
+  recompute dispositions starting from the snapshot replay as the initial
+  prefix, match the (suffix-only) rejection map, strict-decode the suffix
+  WAL inside `W` with `RetainedWalVerifier`. Contiguity is required: the
+  first retained index must be exactly `L_s.index + 1` (or the log may
+  still contain pre-purge entries when purge is pending — then they are
+  validated as today and simply also covered by the snapshot; both shapes
+  must be accepted because B5-before-P2 is a legal crash state).
+- R2'. `truncate_and_sync(verified suffix W)` as today, now suffix-relative.
+  If a snapshot exists but purge/rotation never ran (crash between B5 and
+  P2/W4), `W` is still the full-WAL length and `snapshot_base` records that
+  rotation is pending; R1' validates the full WAL (records before `W_s`
+  must additionally rebuild to a state whose `(A, tail)` matches the
+  snapshot header — this is the one transitional cross-check that catches
+  a snapshot built from a different prefix than the WAL actually holds).
+- R3'. Persist v3 (migration or rotation-intent cleanup) with file + directory
+  sync before publishing, `install_recovered_projection` with
+  snapshot+suffix replay, publish, then reclaim orphans (`.tmp` files,
+  unselected generations) — only now, after the selected state validated,
+  and only files matching the snapshot/staging name patterns in the
+  root-range directory.
+
+Restart with a partial snapshot (`.tmp` only, or unselected generation)
+reduces to today's behavior plus orphan cleanup. Restart with a partial
+purge (P2 durable, W4 not) validates snapshot + retained suffix over the
+still-full WAL via the R2' transitional check. Restart with a partial
+install reduces to §8.3's matrix. Every cell is a named crash-injection
+test in §12.
+
+## 9. Compatibility and upgrade
+
+### 9.1 Version matrix
+
+| Artifact | Today | ODB-RAFT-09 | Old binary reads new? | New binary reads old? |
+|---|---|---|---|---|
+| `raft-state.json` | v2 | v3 (v1/v2 accepted, migrated at startup) | No: v2 binary rejects `current_snapshot`/purge marker at startup; with no snapshot selected, v3 still fails its version check (`version != 1 && != 2`) | Yes, via the existing migration posture |
+| `commit.wal` frames | v1 + v2, `CommitRecord` v2 | unchanged; suffix-only after rotation | Frames yes, but a suffix WAL without bootstrap fails old `validate_replay_sequence` | Yes, both full and (with snapshot) suffix |
+| Snapshot file | none | `ODS1` format v1 | Ignored (unknown file) until the v3 state file makes startup fail anyway | n/a |
+| Peer RPC frames | JSON `AppendEntries`/`Vote`; `InstallSnapshot` refused | same JSON frames; snapshot chunks on gated binary connections (§8.1) | JSON frames unchanged; binary connections never sent to old peers (§9.2) | Yes |
+
+Downgrade is therefore a one-way door once a node selects its first
+snapshot (and, strictly, once it rewrites state as v3). The upgrade runbook
+must say: back up the data directory before enabling snapshots; rolling
+back the binary after enablement requires restoring the backup or a full
+re-sync from a still-unpurged peer. This matches the existing posture for
+coordinated format upgrades (§5 of the forwarding note: "mixed-version
+clusters … are outside scope" for that lot; here they are supported only in
+the staged form below).
+
+### 9.2 Two-phase enablement (mixed clusters)
+
+Snapshot support ships behind configuration (§10) with safe defaults, in
+two independently flippable capabilities:
+
+- **Install-capable** (receiver + `install_snapshot` + snapshot startup):
+  ships enabled-by-default in the new binary. An install-capable node with
+  policy `Never` behaves exactly as today until a leader actually sends it
+  a snapshot — which a pre-lot leader never does.
+- **Build-and-purge** (`SnapshotPolicy` non-`Never`, byte watchdog on,
+  purge accepted, `full_snapshot` sending): ships **disabled** by default
+  (`OPENDB_RAFT_SNAPSHOTS=off`). The danger it gates: a new leader purges
+  entries a pre-lot follower still needs; that follower refuses
+  `InstallSnapshot` with today's `Fatal`, replication to it stalls (backs
+  off, cluster keeps quorum without it), and it can only recover by
+  upgrading. No data loss, but an availability trap during rolling upgrade.
+
+Rolling upgrade procedure (documented in the 09f lot, tested in 09g):
+
+1. Upgrade every voter to the new binary (`SNAPSHOTS=off`). Cluster runs
+   exactly as before; v3 state files appear only if 09c migrates on open —
+   lot 09c must therefore write v3 lazily (only when a snapshot is first
+   selected) so a binary rollback during phase 1 still works. This is a
+   hard requirement on 09c, called out in §12.
+2. Flip `OPENDB_RAFT_SNAPSHOTS=on` on all voters (rolling restart). The
+   first build+purge can now happen anywhere; every peer can install.
+3. Learners may be added (§8.4).
+
+Frame/version negotiation: the JSON peer RPC has no version field today
+(`RootRangeRaftRpcRequest` is `#[serde(tag = "method")]`). Adding a
+capability handshake to it is avoided on purpose: negotiation happens by
+configuration phase (above) plus one cheap runtime guard — a leader whose
+`full_snapshot` receives the exact pre-lot refusal (connection closed after
+the JSON `InstallSnapshot` probe, or the `Fatal` "disabled in milestone 1"
+response preserved in fallback framing) marks that peer snapshot-incapable
+for the process lifetime, stops retrying snapshots to it, and — critically —
+must then also stop purging below that peer's known match index. openraft
+already refuses to purge logs a voter still needs only in the sense that
+purge follows the *local* snapshot; it does not know a peer cannot install.
+So the store-level purge precondition P1 gains a cluster guard while any
+voter is marked incapable: purge only up to the minimum match index
+openraft reports for incapable voters (from `RaftMetrics` replication
+state; UNVERIFIED-5: exact 0.10.2 metrics field for per-peer match index
+must be confirmed in lot 09f — if unavailable, the guard degrades to "no
+purge while any voter is incapable", which is safe and simpler, and is the
+recommended v1 behavior per decision D-3).
+
+### 9.3 Existing data directories
+
+- No snapshot, v1 or v2 state: startup migrates as today (R1-R3), keeps
+  full history, snapshots remain off until enabled. The first enabled
+  build snapshots the current applied state, which may cover years of
+  history in one encode — duration and scratch disk for one full-size
+  snapshot must be budgeted (§10, failure mode F-2).
+- Historical WAL fixtures (0.9-era v1 frames, legacy decimal encodings —
+  see the `round6_*` / `round5_*` tests and `raft/fixtures/`) still
+  migrate through R1 before any snapshot exists, so the builder only ever
+  encodes current-version in-memory state. The snapshot codec never has to
+  understand legacy WAL encodings; that is a deliberate benefit of the
+  materialized design.
+- A data directory copied from a standalone node: unchanged behavior —
+  Raft open with non-empty WAL and no state file still fails. Snapshots do
+  not become a standalone-to-Raft conversion path in this lot.
+
+## 10. Configuration, limits and observability
+
+### 10.1 Configuration knobs
+
+All knobs follow the existing `NodeConfig` clap/env pattern
+(`crates/opendb-node/src/config.rs`) and are threaded into
+`root_range_raft_config()` and the store; consensus stays free of env
+reads. New builder API on `RootRange::new_raft_backed_with_commit_delay`
+gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-purge (§9.2). `off` = `SnapshotPolicy::Never`, purge refused, install still accepted. `on` enables policy + watchdog + purge |
+| `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
+| `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
+| `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals; the 16 MiB frame cap is the hard ceiling after envelope overhead |
+| `OPENDB_RAFT_SNAPSHOT_MAX_BYTES` | `0` (unlimited) | Hard cap on one snapshot file the receiver will stage and the builder will produce. `0` = bounded only by disk. Nonzero is the DoS guard until ODB-RAFT-11; exceeding it fails the build/transfer, never truncates state |
+| `OPENDB_RAFT_SNAPSHOT_KEEP_LOGS` | `1000` | openraft `max_in_snapshot_log_to_keep`: entries retained past the snapshot point so slightly-lagging followers still catch up by log, not snapshot |
+| `OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS` | `300` | Whole-transfer and per-chunk idle bounds on both sides; expiry abandons staging / returns `Unreachable` |
+| `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` | `1GiB` | Build/receive refuse to start when free space on the data-dir filesystem is below this (checked via file length budgeting, not `statvfs` guesswork where unavailable — UNVERIFIED-6: exact free-space API without a new dependency; `std::fs` has none, so lot 09f either uses the already-vendored libc surface transitively or downgrades this to a staging-bytes budget check. Record the choice in the lot) |
+
+Validation mirrors existing config: parse at startup, fail before binding
+any socket, `0` rejected where it would mean "snapshot every entry"
+(threshold) or "no bytes per chunk".
+
+### 10.2 Limits (enforced before allocation, Rule S-6)
+
+- Header JSON ≤ 1 MiB; one section ≤ 16 MiB; chunk payload = configured
+  chunk size; one in-flight decode buffer per section; builder scratch =
+  one row-section buffer (≤16 MiB) + one chunk buffer. Peak extra memory
+  for build is therefore ~32 MiB plus the pinned state itself (already in
+  memory), independent of database size. Install/decode peak = decoded
+  `SemanticReplay` (the state itself, unavoidable) + one section buffer.
+  The existing 64 MiB per-unit SQL execution budget is untouched; snapshot
+  work is not charged to client units.
+- Row/section counts from headers are cross-checked incrementally, never
+  pre-allocated from. String/collection growth inside JSON payloads is
+  bounded by the section length already read from a synced local file or
+  counted off the wire before write (§8.2).
+- One concurrent build and one concurrent incoming transfer per node.
+  Outgoing transfers are per-peer replication tasks (openraft-owned); each
+  holds one chunk buffer plus a file handle. With N voters the leader's
+  worst extra memory is N chunk buffers.
+
+### 10.3 Observability
+
+- Raft metrics already exposed internally (`RaftMetrics::snapshot`,
+  `purged`, `last_applied`) are surfaced on `/status` beside the existing
+  recovery block (`crates/opendb-node/src/health.rs` `RecoveryStatus`):
+  `snapshot: { lastLogId, generationIndex, bytes, builtDurationMs,
+  lastError }`, `purgedLogId`, `retainedLogEntries`, `walSuffixBytes`,
+  and per-node transfer state (`sendingTo`/`receivingFrom` with bytes
+  done/total). `/ready` semantics do not change: a node mid-install is
+  not ready until R3'/I5 publishes, because publishing is what makes its
+  state readable — same rule as startup recovery today.
+- Perf counters follow the `PerfCounter` pattern
+  (`crates/opendb-common/src/perf_timing.rs`): `raft.snapshot.build`,
+  `raft.snapshot.encode`, `raft.snapshot.install_decode`,
+  `raft.snapshot.transfer_send`, `raft.snapshot.transfer_receive`,
+  `raft.snapshot.purge`, `raft.snapshot.wal_rotate`. Sizes and durations
+  appear in the existing perf dump; no new metrics dependency.
+- Structured `tracing` events at every crash-point transition (B4/B5,
+  P2, W3/W4, I2/I4, transfer start/abort/done) with generation index,
+  `last_log_id`, byte counts and elapsed time. These log lines are the
+  field-diagnosis surface for "which step did the crash interrupt", so
+  lot acceptance includes asserting the event sequence in crash tests
+  where practical.
+
+## 11. Failure modes
+
+| ID | Failure | Behavior | Recovery |
+|---|---|---|---|
+| F-1 | Build encode/IO error, ENOSPC during B2-B4 | Staging deleted, error to openraft, apply unaffected, metric + log | Next trigger retries from the then-current applied state |
+| F-2 | First snapshot over a huge history takes minutes / needs full-size scratch | Writes continue (pinned view); disk needs ~1x snapshot size free plus `MIN_FREE` guard | Operator enables during a quiet window; progress visible on `/status` |
+| F-3 | Crash at any B/P/W/I point | Per-step matrices in §6.3, §7.2, §7.3, §8.3: always recovers to old or new complete state, never partial | Startup R0'-R3'; orphans reclaimed after validation |
+| F-4 | Corrupt snapshot file (bit rot) detected by CRC/counts at startup or install | Startup fails before mutation if it is the selected generation (no silent fallback to purged history — it no longer exists); install refuses and live state is untouched | Restore from peer (delete data dir, rejoin as learner) or backup. Risk R-3 covers the residual undetectable case |
+| F-5 | Leader purges, then crashes before any follower gets the snapshot; followers elect a node without it | Safe: snapshot covers only committed+applied entries, which a quorum already held as log entries; the new leader has them as logs or its own snapshot. Raft safety never depended on the purging node's file | Normal election; lagging nodes get logs or a snapshot from the new leader |
+| F-6 | Transfer stalls, peer dies mid-chunk, cancel fires | Sender drops connection, returns `Unreachable`, openraft backs off; receiver timeout deletes staging | Retry with fresh transfer ID, possibly newer snapshot |
+| F-7 | Snapshot from a divergent/forged source (wrong cluster, inconsistent `last_log_id`) | Refused at receiver pre-checks or I1 (bootstrap set, header/meta agreement, ordering) before any mutation; never reaches the panicking core call | Fix peer/config; until ODB-RAFT-11 this remains a trusted-network assumption (R-6) |
+| F-8 | Purge beyond selected snapshot requested (bug or bad trigger) | P1 refuses with an error; openraft surfaces `Fatal` for the purge request only | Fix the trigger source; state untouched |
+| F-9 | WAL rotation verify (W2) finds suffix copy mismatch | Rotation aborts, old WAL authoritative, error logged, purge state retained | Investigate as corruption; snapshot still bounds the Raft log even if WAL rotation keeps failing (degraded, alarmed on `/status`) |
+| F-10 | Disk full during purge persist or rotation final persist | `persist()` fails as today: apply stops (`apply_failed` posture), node requires recovery before serving | Free space, restart; R0'-R3' resolves by durable intents |
+| F-11 | Clock/timeout pathologies on transfer | Bounded by §10 timeouts; no correctness impact (timeouts only abandon staging) | Automatic retry |
+| F-12 | `get_current_snapshot` asked while a build holds the only other generation | Returns the selected generation (never the staging one); §5.3 handle tracking prevents unlink-under-reader | n/a |
+
+## 12. Build plan (ODB-RAFT-09a..09g)
+
+Conventions for every lot: one PR, target 150-400 changed lines plus tests
+(tests do not count against the ceiling when they dominate, but the lot
+must stay reviewable); `BRANCH.md` from `plan/BRANCH_TEMPLATE.md` with
+list-form scope; gates `make lint` + `make test` (narrowed only where the
+lot names a crate target such as `make test-node`, full `make test` before
+merge) + `make check-no-python` + `make scope-check` before each commit +
+`make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`; commits via
+`make commit` with selective `git add`. No new dependency in any lot
+(`crc32fast`, `serde_json`, `tokio` already in the workspace). Every lot
+keeps Rule S-7: with `OPENDB_RAFT_SNAPSHOTS=off` (and before 09f, by
+construction) the node behaves exactly as on `main`.
+
+The first lot is independently mergeable and useful on its own: it lands a
+tested, deterministic snapshot codec that nothing calls yet in production
+paths. Each later lot flips on exactly one new behavior behind the default
+that keeps the previous lot's behavior intact.
+
+### 09a — Snapshot codec and projection iteration surface
+
+- **Change.** New `crates/opendb-consensus/src/raft/snapshot.rs` (format
+  §5.2: encode from `&SemanticReplay` parts to a writer; streaming decode to
+  a `SemanticReplay`). Read-only iterators + from-parts constructor on
+  `RowProjection` (`crates/opendb-storage/src/row_projection.rs`). Field
+  classification for `Table`/`ProjectedTables` (UNVERIFIED-2) recorded in a
+  code comment table. Copy-on-write pin test (UNVERIFIED-1); fix any
+  in-place mutation path it exposes.
+- **Files.** `crates/opendb-consensus/src/raft/snapshot.rs` (new),
+  `crates/opendb-consensus/src/raft.rs` (module decl only),
+  `crates/opendb-storage/src/row_projection.rs`,
+  `crates/opendb-storage/src/range_catalog.rs` /
+  `archive_manifest.rs` only if a missing accessor forces it.
+- **Acceptance (unit).** Golden-file test: fixed small state encodes to
+  pinned bytes (guards format drift). Property round-trip: random
+  record streams -> `rebuild` -> encode -> decode -> encode again; byte
+  equality of the two encodes and `PartialEq` of projections/catalogs.
+  Corruption suite: every CRC field flipped, truncated at each section
+  boundary, oversized `header_len`/`section_len`/counts, duplicate
+  sections, trailing bytes — all rejected before any `SemanticReplay` is
+  produced, with allocation bounded by the input length (assert via the
+  existing peak-allocation test helper pattern in `wal.rs` tests). Legacy
+  `Value` edge cases (exact decimals, `JsonKey`) round-trip.
+- **Gates.** `make lint`, `make test`, `make scope-check`.
+
+### 09b — Local snapshot building and `get_current_snapshot` (no purge, no transfer)
+
+- **Change.** `SnapshotData = tokio::fs::File` on state machine + builder;
+  `RootRangeRaftSnapshotBuilder` really encodes the pinned view (B1-B4);
+  store gains generation bookkeeping in memory only (`current_snapshot`
+  still persisted as `null`, purge still refused) plus
+  `get_current_snapshot()` returning the in-process generation.
+  `SnapshotPolicy` stays `Never`; builds happen only via
+  `raft.trigger().snapshot()` from tests. Staging cleanup on open for
+  `.odsn.tmp` orphans. Handle tracking per §5.3.
+- **Files.** `raft.rs`, `raft/snapshot.rs`, `root_range.rs` (test helper to
+  trigger a snapshot, mirroring `elect_fixture` gating style).
+- **Acceptance (unit + in-process cluster).** Single-node harness
+  (`new_single_node`): write records, trigger snapshot, assert generation
+  file decodes to the applied state, apply continues during build
+  (concurrent submit while a large encode is parked on a test gate) and
+  the snapshot still describes the pinned prefix. Restart ignored on
+  purpose: generation file present but unselected must not affect R1-R3
+  (documents 09b's deliberate non-behavior). Build failure injection
+  (unwritable directory) leaves apply green (F-1).
+- **Gates.** `make lint`, `make test`, `make scope-check`.
+
+### 09c — Durable selection and snapshot-aware startup (still no purge)
+
+- **Change.** Store format v3 (§7.1) with **lazy** v3 writing: documents
+  stay v2 until the first snapshot selection, preserving binary rollback
+  (§9.2 hard requirement). B5 selection persist; `load`/`from_persisted`
+  learn R1'(a) snapshot decode and the R2' transitional cross-check
+  (snapshot `(A, tail)` vs full-WAL rebuild prefix); `validate_persisted_
+  state_matches_wal` accepts a selected snapshot instead of rejecting it,
+  still rejects purge markers. `install_recovered_projection` path reuses
+  snapshot+suffix replay. Orphan reclamation after validation (R3').
+- **Files.** `raft.rs`, `raft/retained_log.rs` (document version handling),
+  `raft/snapshot.rs`, fixtures under `raft/fixtures/` (new golden v3
+  document).
+- **Acceptance (unit + crash/restart).** Restart matrix: snapshot selected,
+  WAL still full -> recovers, state equals pre-restart; crash between B4/B5
+  (unselected generation) -> old state; v3-with-missing-`snapshot_base`
+  and header/selection mismatch -> fail before mutation (assert files
+  byte-identical afterwards, the `round7_*` test style). Lazy-v3 proof:
+  open a v2 store with snapshots never triggered, assert the file on disk
+  is still v2 after normal persists. Existing R1-R3 and `round5/6/10`
+  migration tests stay green unchanged.
+- **Gates.** `make lint`, `make test`, `make scope-check`.
+
+### 09d — Purge, WAL rotation, floor semantics (single-node completeness)
+
+- **Change.** `RaftLogStorage::purge` for real (P1-P3) with `RetainedLog`
+  prefix-drop; WAL rotation W1-W4 with the intent record; `PublishedPrefix`
+  base fields; base-aware consumers listed in §7.3 (including the
+  `replay()` caller audit, UNVERIFIED-3); `wait_for_applied` floor
+  semantics (§8.5); S1 redelivery behavior across the purge point;
+  `try_get_log_entries` boundary behavior. Policy still `Never`; tests
+  drive `trigger().snapshot()` + `trigger().purge_log()`.
+- **Files.** `raft.rs`, `raft/retained_log.rs`, `raft/snapshot.rs`,
+  `root_range.rs`, `crates/opendb-storage/src/wal.rs` (suffix copy/verify
+  helpers only), plus any `replay()` caller fix the audit finds
+  (declare paths in the lot's `BRANCH.md` before touching them).
+- **Acceptance (unit + crash/restart injection).** Power-loss fault at
+  every P/W step using the existing WAL fault hooks (`fail_sync_on`,
+  `fail_next_tail_truncation`, `fail_next_recovery_fence` patterns) plus
+  process-restart tests at each persisted intermediate: after P2, after
+  W3 intent with old WAL, after W4 rename without final persist, double
+  crash during recovery. Floor tests: inside prefix, at boundary (match
+  and divergent full ID), in suffix. Fence tests from forwarding §4
+  re-run with purge+rotation injected between prepare and enqueue.
+  Repeated snapshot/purge/rotate cycles (10x) end with identical SQL
+  state and bounded file sizes — the lot's headline proof.
+- **Gates.** `make lint`, `make test`, `make check-no-python`,
+  `make scope-check`.
+
+### 09e — Transfer and install (multi-node)
+
+- **Change.** `full_snapshot` sender + binary snapshot framing (or the
+  D-2 fallback), receiver state machine in `handle_peer_rpc`,
+  `install_snapshot` I1-I5, vote pre-checks, `SnapshotData = File` on the
+  network. Old refusal tests updated: unknown/stale snapshots still back
+  off (`install_snapshot_surfaces_vote_and_backs_off` adapted, not deleted).
+  UNVERIFIED-4 pinned against the real core.
+- **Files.** `raft.rs` (network + handler + state machine),
+  `raft/snapshot.rs`, `root_range.rs` (harness accessors for tests).
+- **Acceptance (multi-node in-process).** 3-node cluster on real peer
+  listeners (existing harness pattern): partition a follower past the
+  purge point, heal, assert it catches up by snapshot (transfer bytes
+  observed, final SQL state equal, suffix replication resumes). Kill the
+  receiver mid-transfer and mid-install (crash points I2/I4), restart,
+  assert old-or-new state and eventual catch-up. Cancel a transfer
+  (leadership change mid-send) and assert no stale ack is taken as proof
+  for the next snapshot. Follower-forwarding scenario 8.5(a) with the
+  `test-forward-auth` fixture build: `make test-test-forward` plus
+  `make test-release-forward-gates` stay green (release binary still
+  refuses fixture flags).
+- **Gates.** `make lint`, `make test`, `make test-test-forward`,
+  `make scope-check`.
+
+### 09f — Enablement: policy, watchdog, config, observability
+
+- **Change.** `SnapshotConfig` + `NodeConfig` env knobs (§10.1),
+  `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog with manual
+  trigger, incapable-peer purge guard (§9.2, UNVERIFIED-5 resolved here),
+  `/status` snapshot block + perf counters + tracing events (§10.3),
+  upgrade runbook section in this spec's companion note or
+  `docs/roadmap/` (declare the path in the lot scope).
+- **Files.** `crates/opendb-node/src/config.rs`,
+  `crates/opendb-node/src/main.rs` / `database.rs` (threading only),
+  `crates/opendb-node/src/health.rs`, `raft.rs`, `root_range.rs`.
+- **Acceptance (unit + behavior).** Config parse/validation table tests
+  (existing style in `config.rs`); with `off`, byte-for-byte pre-lot
+  behavior across the 09b-09e suites; with `on` and threshold 10, a
+  single-node run produces periodic snapshots and bounded files without
+  manual triggers; watchdog fires on one 15 MiB entry when the byte
+  threshold is below it (proves count-only policy was insufficient);
+  `/status` golden JSON includes the snapshot block; startup refusal on
+  invalid knob values happens before any bind.
+- **Gates.** `make lint`, `make test`, `make test-node`,
+  `make check-no-python`, `make scope-check`.
+
+### 09g — Learner join and cluster validation (k3s lab)
+
+- **Change.** `add_learner` / `change_membership` harness wrappers (§8.4),
+  empty-node join by snapshot, wrong-cluster refusal. No operator change;
+  the k3s manifests stay as-is unless a verification-only assertion needs
+  a knob (declare any `deploy/**` path explicitly — default scope for
+  this lot excludes manifests).
+- **Files.** `raft.rs`, `root_range.rs`,
+  `tests/cluster/restart-recovery.test.ts` or a new
+  `tests/cluster/snapshot-join.test.ts` (TypeScript, existing harness),
+  recovery drill additions in `tests/recovery-lab/` if the drill shape
+  fits.
+- **Acceptance (in-process + k3s lab).** In-process: 3 voters with purge
+  history + empty 4th node joins as learner via snapshot, promotes to
+  voter, serves linearizable reads after promotion only; wrong
+  `--initial-peers` learner rejected at install. Rolling upgrade drill:
+  pre-lot binary cluster -> phase 1 -> enable -> purge -> old-binary node
+  cannot start on the new data dir (asserted failure, documented door).
+  k3s lab via the **Kiri fleet rule** (one heavy Docker job at a time,
+  `kiri_job make smoke-k3s` with the sentbase Rust lock inside, per
+  `build-common.md`): 3-node StatefulSet, write past several snapshot
+  cycles, delete one pod's PVC data (or scale a fresh replica) and assert
+  snapshot catch-up plus bounded PVC usage growth. `make smoke-k3s`
+  non-destructive default stays the outer gate.
+- **Gates.** `make lint`, `make test`, `make check` (full pipeline for the
+  closing lot), k3s smoke under the fleet lock.
+
+Dependency order is strict: 09a -> 09b -> 09c -> 09d -> 09e -> 09f -> 09g.
+09d is the riskiest lot (base-aware `W`, floors); if it outgrows 400 lines
+it splits into 09d1 (purge + floors, rotation off) and 09d2 (rotation),
+keeping purge-only as a mergeable intermediate — the Raft log is bounded
+after 09d1, the WAL after 09d2. The owner sees that split request as a
+`BRANCH.md` feedback-loop entry, not a silent scope change.
+
+## 13. Risks
+
+- **R-1 (projection codec completeness).** `RowProjection` internals are
+  the least-specified surface (UNVERIFIED-1/2). A missed field silently
+  loses state across snapshots. Mitigation: 09a's field classification +
+  encode-twice byte equality + rebuild-oracle property tests; a snapshot
+  is never the only copy until 09d, by which point the codec has two lots
+  of test history.
+- **R-2 (base-aware `W` fallout).** `wal_len` equality keys the applied
+  cache and several readers; a missed consumer serves stale or wrong
+  state after rotation. Mitigation: §7.3 names the audit as lot work with
+  grep targets, plus `PublishedPrefix` carries explicit base fields so
+  misuse is visible in review; recovery-lab drill as external check.
+- **R-3 (undetectable snapshot corruption).** After purge, startup can
+  verify snapshot integrity (CRCs, strict decode, internal consistency)
+  but not fidelity to the log, because the log is gone. CRC-32 detects
+  random bit rot with high probability, not crafted corruption.
+  Mitigations available: keep `max_in_snapshot_log_to_keep` > 0 (default
+  1000) so recent history stays cross-checkable; optional audit mode
+  (decision D-4) that rebuild-compares a fresh snapshot before selecting
+  it, at full replay cost — sensible as a periodic job, not per build.
+  Residual risk accepted explicitly: this is the standard snapshot trade
+  in every Raft system.
+- **R-4 (persist-cost cliff remains between purges).** `persist()` still
+  rewrites the whole retained document per operation; snapshots bound its
+  size but the O(retained) factor stays. With defaults (5,000 entries /
+  256 MiB) that is a bounded tax, already paid today at unbounded size.
+  A segmented log store is a separate future lot; this design does not
+  smuggle it in.
+- **R-5 (openraft panic on inconsistent snapshot input).**
+  `install_full_snapshot` panics on forged ordering (§2.5). A bug in the
+  receiver pre-checks turns a bad peer into a process crash — availability
+  loss, not corruption (restart recovers old state). Mitigation: pre-check
+  every documented panic precondition before the call, fuzz the pre-check
+  with the corruption suite, and treat any core panic here as a P0 in
+  review.
+- **R-6 (unauthenticated peer RPC).** Snapshot install is state
+  replacement over an unauthenticated channel (inherited, not widened).
+  Until ODB-RAFT-11, clusters must run peer ports on a trusted network —
+  already true today. Snapshot enablement must not be marketed as
+  production-safe before ODB-RAFT-11 lands; decision D-6.
+- **R-7 (first-snapshot shock).** Enabling on a long-lived cluster
+  snapshots the entire live state once: CPU minutes and ~1x state size in
+  scratch disk (F-2). Mitigation: runbook scheduling, `MIN_FREE` guard,
+  progress on `/status`. Subsequent snapshots are the same size class
+  (full state each time — no incremental snapshots in v1; that is a known
+  limitation, see D-7).
+- **R-8 (transfer storms).** Aggressive thresholds on a write-heavy
+  cluster could rebuild/resend snapshots continuously, crowding
+  replication bandwidth. Mitigations: one build at a time, trigger
+  coalescing (§6.1), `KEEP_LOGS` so ordinary lag uses logs, and
+  `try_create_snapshot_builder(force = false)` may defer under load
+  (future tuning knob; v1 always builds when asked, to keep behavior
+  predictable).
+
+## 14. Open decisions for the owner
+
+Each decision names the recommended option first. Build lots do not start
+on a decision's surface before the owner answers.
+
+- **D-1 Snapshot payload: materialized state (recommended) vs WAL-prefix
+  copy first.** Recommendation: materialized as specified (§4.2); allow
+  09b to produce identical bytes from a rebuild as a sequencing step.
+  Alternative ships log-compaction sooner but never bounds restart time
+  or WAL disk, and would need a second format later.
+- **D-2 Transfer framing: binary snapshot connections (recommended) vs
+  base64-in-JSON.** Recommendation: binary (§8.1 option 1) — ~4x smaller
+  wire, no per-byte JSON pass, contained listener change. Alternative
+  keeps one frame kind at permanent transfer cost.
+- **D-3 Purge guard with an incapable voter: block all purge
+  (recommended) vs purge to the minimum incapable match index.**
+  Recommendation: block (simpler, safe, only bites during the phase-1
+  upgrade window). Alternative needs per-peer match-index plumbing
+  (UNVERIFIED-5) for a transient state.
+- **D-4 Snapshot fidelity audit mode: off by default, available as an
+  operator-triggered verify (recommended) vs verify every build before
+  selection.** Recommendation: on-demand `trigger`-style audit that
+  rebuild-compares without selecting; every-build verification reintroduces
+  O(history) cost per snapshot until the first purge, defeating F-2
+  budgeting. (09b/09c tests already prove codec fidelity offline.)
+- **D-5 Learner join in ODB-RAFT-09 scope: minimal harness plumbing in
+  09g (recommended) vs defer membership changes to a separate Track lot.**
+  Recommendation: include the consensus wrappers and tests, exclude
+  operator/admin UX. Deferring leaves "new node catch-up" unproven
+  end-to-end, which is half the task statement.
+- **D-6 Production gate: snapshots may be enabled in production only
+  after ODB-RAFT-11 peer authentication (recommended) vs enable on
+  trusted networks immediately.** Recommendation: gate like forwarding
+  (`OPENDB_RAFT_SNAPSHOTS=on` refused in release builds until ODB-RAFT-11,
+  or at minimum a loud startup warning + `forward_test_mode`-style flag
+  on `/status`). Alternative accepts R-6 as-is for private-network
+  deployments; if chosen, the runbook must state the network assumption.
+- **D-7 Incremental/differential snapshots: out of scope for v1
+  (recommended).** Full-state snapshots each cycle are O(live state) to
+  build and send (R-7/R-8). Recommendation: accept for ODB-RAFT-09;
+  revisit only with field data showing snapshot cost dominating. The
+  section framing (§5.2) leaves room for a v2 delta section kind.
+- **D-8 Default thresholds: 5,000 logs / 256 MiB / keep 1,000 logs
+  (recommended starting point).** These are guesses within an order of
+  magnitude, pending bench data from 09f (build duration vs state size on
+  the sentropic POC seed). Recommendation: ship these defaults, require
+  09f to publish the measured build/transfer rates in its PR, and adjust
+  before 09g enables anything in the lab.
+
+## 15. Verification index
+
+What this design verified by reading code (all on `origin/main` at
+`e13d4f1`, plus the vendored `openraft-0.10.2` / `openraft-legacy-0.10.2`
+sources matching `Cargo.lock`):
+
+- Disabled-snapshot surface: policy, `SnapshotData = ()` sites, refusal
+  strings, peer-RPC vote-observation behavior and tests (`raft.rs`).
+- Store/state shapes: `PersistedRootRangeRaftStoreState` v2 fields,
+  `RetainedLog` span-copy persistence, atomic replace + directory sync,
+  S1-S5 apply and R1-R3 recovery including both startup rejections.
+- Applied view: `SemanticReplay`/`SemanticAppendSnapshot` fields,
+  `PublishedPrefix`, `pin_semantic_snapshot` /
+  `cached_applied_projection`, rebuild-from-records entry points.
+- WAL: `ODW1` v1/v2 framing, 16 MiB caps, `truncate_and_sync`,
+  `RetainedWalVerifier`, test fault hooks; `CommitRecord::VERSION = 2`.
+- Consumers: `Session::min_applied` + `wait_for_min_applied`
+  (`database.rs`), harness `wait_for_applied` retained-ID check,
+  `ReadPolicy::ReadIndex` sites, forward ingress separation and caps
+  (`forward.rs`), `WriteUnit`/`ForwardOutcome` shapes (`write_unit.rs`),
+  commit-worker coalescing staying on the local path (`commit_worker.rs`).
+- openraft 0.10.2: `SnapshotPolicy`, `Config` snapshot fields and
+  defaults, `RaftStateMachine`/`RaftSnapshotBuilder` contracts,
+  `Snapshot`/`SnapshotMeta` shapes, `purge` contract,
+  `full_snapshot`/`install_full_snapshot` obligations including panic
+  preconditions, `trigger().snapshot()/purge_log()`, legacy chunk message
+  layout and receiver contract, `RaftMetrics::{snapshot, purged}`.
+- Specs/notes: forwarding v2 §3.4 (the retention rule this design amends),
+  Sprint 2 snapshot boundary, Sprint 4/5 non-goals, WAL framing and
+  commit-delay roadmaps.
+
+Marked unverified inline, with the lot that must pin each one:
+UNVERIFIED-1 (RowProjection copy-on-write completeness, 09a),
+UNVERIFIED-2 (per-table field classification, 09a),
+UNVERIFIED-3 (every `replay()`/length-keyed cache caller, 09d),
+UNVERIFIED-4 (core behavior for already-covered snapshots, 09e),
+UNVERIFIED-5 (per-peer match-index metrics field, 09f; D-3 makes it
+optional), UNVERIFIED-6 (free-space check without a new dependency, 09f).
+No cargo build or test was run for this design lane, per brief; every
+mechanism claim above is a source reading, not an execution result.
+
+
+
+
+
+
