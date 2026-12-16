@@ -28,10 +28,10 @@ const MAX_REPLAY_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLAY_STATEMENTS: usize = 128;
 
 #[derive(Clone, Copy)]
-struct UnitDeadlines {
+pub(crate) struct UnitDeadlines {
     started: Instant,
-    submission: Instant,
-    outcome: Instant,
+    pub(crate) submission: Instant,
+    pub(crate) outcome: Instant,
     retry: std::time::Duration,
 }
 
@@ -2267,7 +2267,7 @@ impl Session {
         Ok(())
     }
 
-    fn uses_replay(&self) -> bool {
+    pub(crate) fn uses_replay(&self) -> bool {
         self.database.shared.root_range.is_raft_backed()
             || cfg!(feature = "test-forward-auth")
                 && self.database.shared.test_forwarding_enabled()
@@ -2277,6 +2277,10 @@ impl Session {
                     .root_range
                     .follower_leader_hint()
                     .is_some()
+    }
+
+    pub(crate) fn unit_deadlines_now(&self) -> UnitDeadlines {
+        self.database.shared.unit_deadlines(Instant::now())
     }
 
     async fn dispatch_unit(
@@ -2377,9 +2381,12 @@ impl Session {
                 .is_none_or(|floor| floor.index < log_id.index)
         {
             self.min_applied = Some(*log_id);
-            if self.wait_for_min_applied(deadline).await.is_ok() {
-                let _ = self.database.refresh_engine_from_wal().await;
-            }
+            let _ = tokio::time::timeout_at(deadline, async {
+                if self.wait_for_min_applied(deadline).await.is_ok() {
+                    let _ = self.database.refresh_engine_from_wal().await;
+                }
+            })
+            .await;
         }
     }
 
@@ -2521,8 +2528,18 @@ impl Session {
         origin: Option<&str>,
         statement: Statement,
     ) -> OpenDbResult<QueryResult> {
+        let deadlines = self.unit_deadlines_now();
+        self.execute_with_origin_with_deadlines(origin, statement, deadlines)
+            .await
+    }
+
+    pub(crate) async fn execute_with_origin_with_deadlines(
+        &mut self,
+        origin: Option<&str>,
+        statement: Statement,
+        deadlines: UnitDeadlines,
+    ) -> OpenDbResult<QueryResult> {
         if self.uses_replay() {
-            let deadlines = self.database.shared.unit_deadlines(Instant::now());
             let clock = self
                 .txn_clock_micros
                 .unwrap_or_else(opendb_sql::executor::now_micros);
@@ -2675,7 +2692,15 @@ impl Session {
     /// No-op outside a transaction or once the view is captured. pgwire calls
     /// it at execution, including COPY, to pin the transaction view.
     pub async fn sync_transaction_view(&mut self) -> OpenDbResult<()> {
-        self.refresh_catalog_view().await?;
+        let deadline = self.unit_deadlines_now().outcome;
+        self.sync_transaction_view_until(deadline).await
+    }
+
+    pub(crate) async fn sync_transaction_view_until(
+        &mut self,
+        deadline: Instant,
+    ) -> OpenDbResult<()> {
+        self.refresh_catalog_view_until(deadline).await?;
         if let Some(buffer) = self.transaction.as_mut()
             && buffer.opener.is_none()
         {
@@ -2687,20 +2712,31 @@ impl Session {
     /// Refresh the base catalog without capturing an execution snapshot. A
     /// session that wrote through Raft must see at least its applied log floor.
     pub(crate) async fn refresh_catalog_view(&mut self) -> OpenDbResult<()> {
-        if self.min_applied.is_some() {
-            let deadline = self.database.shared.unit_deadlines(Instant::now()).outcome;
-            self.wait_for_min_applied(deadline).await?;
-        }
-        if self.min_applied.is_some()
-            || self
-                .transaction
-                .as_ref()
-                .is_some_and(|buffer| buffer.opener.is_none())
-            || self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed()
-        {
-            self.database.refresh_engine_from_wal().await?;
-        }
-        Ok(())
+        let deadline = self.unit_deadlines_now().outcome;
+        self.refresh_catalog_view_until(deadline).await
+    }
+
+    pub(crate) async fn refresh_catalog_view_until(
+        &mut self,
+        deadline: Instant,
+    ) -> OpenDbResult<()> {
+        tokio::time::timeout_at(deadline, async {
+            if self.min_applied.is_some() {
+                self.wait_for_min_applied(deadline).await?;
+            }
+            if self.min_applied.is_some()
+                || self
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|buffer| buffer.opener.is_none())
+                || self.replay_txn.is_some() && self.database.shared.root_range.is_raft_backed()
+            {
+                self.database.refresh_engine_from_wal().await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| OpenDbError::Busy("catalog refresh deadline expired".to_owned()))?
     }
 
     /// Marks the open transaction (if any) as failed. The wire layer calls this
@@ -2730,6 +2766,17 @@ impl Session {
         statement: Statement,
         copy_limits: CopyLimits,
     ) -> OpenDbResult<(Statement, usize)> {
+        let deadline = self.unit_deadlines_now().outcome;
+        self.begin_copy_until(statement, copy_limits, deadline)
+            .await
+    }
+
+    pub(crate) async fn begin_copy_until(
+        &mut self,
+        statement: Statement,
+        copy_limits: CopyLimits,
+        deadline: Instant,
+    ) -> OpenDbResult<(Statement, usize)> {
         // The abort is a session-level state: a deadlock rolled the transaction
         // back and left no buffer behind, so the check cannot ride on
         // `in_transaction`. PostgreSQL refuses the statement before announcing
@@ -2737,7 +2784,7 @@ impl Session {
         if matches!(self.transaction_status(), b'E' | b'F') {
             return Err(transaction_aborted_error());
         }
-        let binding = self.copy_binding(&statement, copy_limits).await;
+        let binding = self.copy_binding(&statement, copy_limits, deadline).await;
         if binding.is_err() {
             self.fail_transaction();
         }
@@ -2750,16 +2797,23 @@ impl Session {
         &mut self,
         statement: &Statement,
         limits: CopyLimits,
+        deadline: Instant,
     ) -> OpenDbResult<CopyBinding> {
         let Statement::CopyFromStdin { table, columns, .. } = statement else {
             return Err(OpenDbError::InvalidInput(
                 "expected COPY FROM STDIN".to_owned(),
             ));
         };
-        self.sync_transaction_view().await?;
-        if self.min_applied.is_none() && self.transaction.is_none() && self.replay_txn.is_none() {
-            self.database.refresh_engine_from_wal().await?;
-        }
+        tokio::time::timeout_at(deadline, async {
+            self.sync_transaction_view_until(deadline).await?;
+            if self.min_applied.is_none() && self.transaction.is_none() && self.replay_txn.is_none()
+            {
+                self.database.refresh_engine_from_wal().await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| OpenDbError::Busy("catalog refresh deadline expired".to_owned()))??;
         let available = self
             .table_columns(table)
             .ok_or_else(|| OpenDbError::NotFound(format!("table not found: {table}")))?;
@@ -3921,6 +3975,134 @@ mod session_txn {
             if id != leader {
                 peer.shutdown().await.unwrap();
             }
+        }
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn round_6_catalog_refresh_and_copy_bound_store_lock_contention() {
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut listeners = Vec::new();
+        for _ in 0..3 {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let peers: Vec<_> = listeners
+            .iter()
+            .enumerate()
+            .map(|(id, listener)| RootRangePeer {
+                node_id: id as u64,
+                addr: listener.local_addr().unwrap().to_string(),
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        let mut tasks = Vec::new();
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let (root, peer) = RootRange::new_raft_backed(
+                directory.path().join(id.to_string()),
+                id as u64,
+                peers.clone(),
+            )
+            .await
+            .unwrap();
+            let peer = Arc::new(peer);
+            let server = peer.clone();
+            tasks.push(tokio::spawn(async move {
+                server.serve_fixture_on(listener).await
+            }));
+            nodes.push((root, peer));
+        }
+        nodes[0].1.initialize_cluster().await.unwrap();
+        let leader = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((id, _)) = nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (root, _))| root.check_proposal_leader().is_ok())
+                {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let follower = (leader + 1) % nodes.len();
+        let leader_shared = SharedDatabase::open_with_root_range_peer_server(
+            nodes[leader].0.clone(),
+            nodes[leader].1.clone(),
+        )
+        .await
+        .unwrap();
+        let follower_shared = SharedDatabase::open_with_root_range_peer_server(
+            nodes[follower].0.clone(),
+            nodes[follower].1.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut leader_session = Session::open(leader_shared).await.unwrap();
+        let mut txn_session = Session::open(follower_shared.clone()).await.unwrap();
+        let mut copy_session = Session::open(follower_shared.clone()).await.unwrap();
+
+        leader_session
+            .execute_sql("CREATE TABLE r6_lock (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        nodes[follower]
+            .0
+            .wait_for_applied(
+                leader_session.min_applied.unwrap(),
+                super::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        // Enter BEGIN on `txn_session` with `min_applied == None` so
+        // `refresh_catalog_view` skips `wait_for_min_applied` and goes
+        // straight to `applied_semantic_snapshot()` -> Raft store mutex.
+        txn_session.execute_sql("BEGIN").await.unwrap();
+        follower_shared.configure_write_deadline(150);
+
+        let store_lock = nodes[follower].1.lock_fixture_store().await;
+        let catalog =
+            tokio::time::timeout(Duration::from_secs(2), txn_session.refresh_catalog_view())
+                .await
+                .expect("catalog refresh must expire instead of hanging on Raft store mutex");
+        let copy = tokio::time::timeout(
+            Duration::from_secs(2),
+            copy_session.begin_copy(
+                parse("COPY r6_lock FROM STDIN").unwrap(),
+                super::CopyLimits::default(),
+            ),
+        )
+        .await
+        .expect("COPY catalog refresh must expire instead of hanging on Raft store mutex");
+        assert!(
+            matches!(catalog, Err(OpenDbError::Busy(_)))
+                && matches!(copy, Err(OpenDbError::Busy(_))),
+            "store-lock contention must return Busy (57P03): catalog={catalog:?}, copy={copy:?}"
+        );
+
+        drop(store_lock);
+        follower_shared.configure_write_deadline(5_000);
+        txn_session.refresh_catalog_view().await.unwrap();
+        assert!(txn_session.table_columns("r6_lock").is_some());
+        copy_session
+            .begin_copy(
+                parse("COPY r6_lock FROM STDIN").unwrap(),
+                super::CopyLimits::default(),
+            )
+            .await
+            .unwrap();
+
+        for (_, peer) in &nodes {
+            peer.shutdown().await.unwrap();
         }
         for task in tasks {
             task.abort();

@@ -383,6 +383,11 @@ impl RootRangeRaftHarness {
     }
 
     #[cfg(feature = "test-forward-auth")]
+    pub(crate) async fn lock_store(&self) -> FixtureStoreLockGuard {
+        FixtureStoreLockGuard(self.store.state.0.clone().lock_owned().await)
+    }
+
+    #[cfg(feature = "test-forward-auth")]
     pub(crate) async fn elect_fixture(&self) -> OpenDbResult<()> {
         self.raft
             .trigger()
@@ -558,6 +563,9 @@ fn response_for_entry(entry: &RootRangeEntry) -> RootRangeResponse {
         EntryPayload::Blank | EntryPayload::Membership(_) => RootRangeResponse::Noop,
     }
 }
+
+#[cfg(feature = "test-forward-auth")]
+pub struct FixtureStoreLockGuard(#[allow(dead_code)] OwnedMutexGuard<RootRangeRaftStoreState>);
 
 #[derive(Clone, Debug)]
 struct SharedRaftLogStore(Arc<tokio::sync::Mutex<RootRangeRaftStoreState>>);

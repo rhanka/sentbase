@@ -1468,6 +1468,9 @@ fn sequence_validation_error_for_append(error: OpenDbError) -> OpenDbError {
     }
 }
 
+#[cfg(feature = "test-forward-auth")]
+pub use crate::raft::FixtureStoreLockGuard;
+
 #[derive(Clone)]
 pub struct RootRangePeerServer {
     raft: Arc<RootRangeRaftHarness>,
@@ -1496,6 +1499,11 @@ impl RootRangePeerServer {
     #[cfg(feature = "test-forward-auth")]
     pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn lock_fixture_store(&self) -> crate::raft::FixtureStoreLockGuard {
+        self.raft.lock_store().await
     }
 
     pub async fn initialize_cluster(&self) -> OpenDbResult<()> {
