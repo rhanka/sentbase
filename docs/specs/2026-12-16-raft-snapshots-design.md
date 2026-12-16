@@ -757,57 +757,129 @@ yet. It behaves as follows:
 
 `RAFT_STORE_VERSION` goes 2 -> 3. v3 keeps every v2 field with the same name
 and serde shape (the golden-fixture discipline in `raft.rs` tests pins the
-document keys), changes two meanings and adds one field:
+document keys), changes two meanings and adds the fields below. All new
+record types carry `#[serde(deny_unknown_fields)]` (the built 09c omitted it
+on its two new records; §12 lists the fix).
 
 - `current_snapshot` (already present, always `null` today) now carries the
   selected openraft `SnapshotMeta { last_log_id, last_membership }`.
 - `last_purged_log_id` (already present, always `null` today) now records the
   durable purge point. It never exceeds `current_snapshot.last_log_id`.
 - New `snapshot_base` (absent in v1/v2 documents; `#[serde(default)]` on
-  read, required non-null in v3 exactly as v2 requires `applied_wal_len`):
-  `{ generation_index, applied_normal_count: A_s, snapshot_wal_len: W_s,
+  read; in v3 it is non-null **iff** `current_snapshot` is non-null — r1 also
+  said "required non-null in v3", contradicting its own no-snapshot
+  migration; the iff is the rule):
+  `{ generation_index, applied_normal_count: A_s, wal_abs_offset,
   tail: (tx_id, ts), last_split, last_merge, next_table_generation,
   bootstrap_replica_node_ids }`. This duplicates the snapshot header on
   purpose: startup can cross-check header against selection before decoding
   sections, and a header/selection mismatch fails before mutation.
+  `wal_abs_offset` replaces r1's file-relative `snapshot_wal_len` (`W_s`): it
+  is the *absolute* WAL boundary at `L_s` (§6.2), a node-local accounting
+  value that is never transferred — an installed snapshot gets
+  `wal_abs_offset = 0` locally (§8.3), because the leader's absolute offsets
+  mean nothing on this node's fresh WAL. (The built 09c persists the
+  file-relative form; §12 states how its rework migrates the field before
+  any rotation ships, still inside the unshipped v3.)
+- New `wal_base` (absent in v1/v2; `#[serde(default)]` on read; `null` until
+  the first rotation or snapshot install): `{ log_id, applied_normal_count,
+  wal_abs_offset }` — what has *actually* been rotated out of `commit.wal`.
+  r1 tracked only the selected snapshot, so after `L_1` rotated, `L_2`
+  selected and `snapshot-<L_1>.odsn` unlinked, a crash before `L_2`'s
+  rotation left no record that the WAL starts at `L_1 + 1`: startup could
+  neither find the `L_2` boundary inside the file nor rebuild the missing
+  prefix. Keeping `wal_base` separate from `snapshot_base` fixes that whole
+  sequence: the selected boundary inside the active file is *derived* as
+  `wal_unrotated = snapshot_base.wal_abs_offset - wal_base.wal_abs_offset`
+  (`wal_base` absent means offset 0), so there is no second stored copy to
+  disagree. Invariants, checked before mutation at startup:
+  `wal_base.log_id <= snapshot_base`'s `L_s` when both are set,
+  `wal_base.applied_normal_count <= A_s`, `wal_unrotated >= 0`, and
+  `wal_unrotated <= applied_wal_len`.
+- New `wal_generation: u64` (absent in v1/v2; default `1` on migration):
+  incremented on every WAL replacement — each rotation's final persist
+  (§7.3), each snapshot install's final persist (§8.3), and each R0'
+  adoption of a renamed WAL (§8.6). Generation `0` is never published; it is
+  the reserved "invalid watermark" value. Together `(wal_generation,
+  applied_wal_len)` form the WAL *watermark* every length-keyed consumer
+  must use (§8.5): a bare length aliases across rotation (the file shrinks,
+  then regrows through the same length with different bytes) and across
+  install (length `0` collides with the SQL layer's invalidated watermark).
 - New `pending_wal_rotation` (`null` except between rotation steps W3-W4,
-  §7.3): `{ from_wal_len, suffix_len }`. Startup resolves it before any other
-  validation.
+  §7.3): `{ from_wal_len, suffix_len, new_wal_base }`. Startup resolves it
+  before any other validation.
+- New `pending_snapshot_install` (`null` except inside install step I4,
+  §8.3): `{ meta, snapshot_base, old_wal_len }`. Install gets its own intent
+  (r1 reused the rotation intent, whose two lengths describe one consistent
+  state; install's old WAL and new empty WAL belong to *different*
+  `last_applied` values, and each crash interleaving of the shared record
+  corrupted one side). At most one of the two intents may be non-null; both
+  set is corruption and fails startup before mutation.
 - `applied_wal_len` (`W`) keeps meaning "durable byte length of the active
   `commit.wal` file" — after rotation that file holds only the suffix, so
-  `W` becomes suffix-relative and the absolute applied position is
-  `A = A_s + suffix record count`, `W_abs = W_s + W`. §7.3 lists every
-  consumer that must learn the base. `W_s` is the `W` value at `L_s` (the
-  pre-rotation boundary), kept for diagnostics and for the transition check
-  in §8.6; it is not needed to decode the suffix.
+  `W` is file-relative and the absolute applied position is
+  `wal_base.wal_abs_offset + W`; `A` stays the absolute applied record count
+  (`A_s` + suffix count once rotated). §7.3 lists every consumer that must
+  learn the base and the watermark.
 
 Migration v2 -> v3 with no snapshot is a pure metadata rewrite at startup,
 exactly like the v1 -> v2 migration in R3 (`snapshot_base: null`,
-`current_snapshot: null`). A v3 document with `current_snapshot` set but
-`snapshot_base` missing, or the reverse, fails startup before mutation.
+`current_snapshot: null`, `wal_base: null`, `wal_generation: 1`, both intents
+`null`) — and, per §9.2, it is written *lazily*: documents stay v2 until the
+first snapshot selection persists v3. A v3 document with exactly one of
+`current_snapshot` / `snapshot_base` set, a `wal_base` ahead of the selected
+snapshot, or both intents set fails startup before mutation.
 
 ### 7.2 Purge steps (crash points P1-P3)
 
 openraft calls `RaftLogStorage::purge(log_id)` after a snapshot is built or
 installed, bounded by `max_in_snapshot_log_to_keep` and `purge_batch_size`,
-or when `trigger().purge_log()` is used. The store implements it as:
+or when `trigger().purge_log()` is used. Two 0.10.2 facts shape the impl
+(§2.5): a purge `Err` stops `RaftCore`, and the engine has already advanced
+its in-memory purged cursor before the call, so `Ok(())` without purging
+desyncs engine from storage. Purge therefore has exactly two honest
+outcomes — purge durably, or stop the node because persistence itself
+failed. Policy (D-3) is enforced by never creating new purgeable snapshots
+while an incapable voter is flagged (§6.1, §9.2), never inside this method;
+r1's store-level purge guard is removed.
 
-- P1. Under the store mutex, refuse unless `log_id <= current_snapshot.
-  last_log_id` (Rule S-2; a purge beyond the selected snapshot is a
-  programming error, returned as `io::Error`, never partially applied).
-  Also refuse to purge entries that are not yet applied
-  (`log_id <= last_applied` must hold; openraft guarantees this, the check
-  is defense in depth).
+- P1. Under the store mutex, treat `log_id > current_snapshot.last_log_id`
+  or `log_id > last_applied` as a programming error: log it as such and
+  return `Err` *without mutating anything*. openraft turns that into
+  `Fatal`, which is the correct outcome for a contract violation (continuing
+  would corrupt); it must be unreachable when openraft's own guarantees
+  hold, and §12 tests assert it stays unreachable through every trigger.
+  This is the only refusal left in purge.
 - P2. Drop retained entries with `index <= log_id.index` from `RetainedLog`
   (new prefix-drop operation beside today's `retain()` suffix truncation),
   set `last_purged_log_id = max(existing, log_id)`, and drop rejection-map
-  entries at or below the purge point. Persist once. Because `persist()`
-  rewrites the whole document, the file actively shrinks at P2 — this is
-  the step that bounds `raft-state.json` and every later persist cost.
-- P3. WAL rotation (§7.3) runs as a separate step after P2 is durable, only
-  when the purge point reaches the selected snapshot (`log_id == L_s`).
-  Partial purges (keeping `max_in_snapshot_log_to_keep` entries) shrink the
-  Raft log without rotating the WAL yet.
+  entries at or below the purge point. The rejection map is keyed by
+  `format!("{log_id:?}")` (`log_id_key`), which cannot be pruned by string
+  comparison: enumerate the retained IDs being dropped (`logs.id(index)`
+  before the drop) and remove those exact keys. B5 already pruned rejections
+  to `> L_s.index` at selection time (§6.3) for the same reason — startup's
+  suffix check counts only keys it can still recompute (§8.6) — so P2's
+  pruning covers the `(purge_point ..= L_s]` leftovers. Persist candidate-
+  first as in B5 (ambiguous post-rename failure sets `apply_failed`). Because
+  `persist()` rewrites the whole document, the file actively shrinks at P2 —
+  this is the step that bounds `raft-state.json` and every later persist
+  cost. A persist failure returns `Err` (Fatal): the engine already believes
+  the entries are gone, the node can no longer persist, and stopping for
+  recovery (F-10) is the existing posture for exactly that condition.
+- P3. WAL rotation (§7.3) is a separate maintenance step, *decoupled from
+  the purge argument*. r1 ran it "only when `log_id == L_s`", which with
+  `KEEP_LOGS = 1000` never happens in steady state (`calc_purge_upto` purges
+  to `L_s.index - 1000`, §2.5), leaving the WAL unbounded forever. In r2,
+  rotation is due whenever a snapshot is selected and
+  `wal_unrotated > 0` — i.e. `wal_base.log_id < L_s` — and is attempted after
+  each B5 selection and retried at each P2 and at startup. From `purge()`,
+  the attempt happens *after* P2's persist and its result is never returned:
+  `purge()` returns `Ok` once P2 is durable, and a rotation failure is
+  logged, counted and alarmed on `/status` (F-9) while the Raft log stays
+  bounded. Retained entries after `last_purged_log_id` stay in
+  `raft-state.json`, so `KEEP_LOGS` follower log catch-up keeps working
+  after the WAL rotates — purge bounds the Raft log, rotation bounds the
+  WAL, and neither waits for the other.
 
 Purge is idempotent: replaying `purge(x)` after a crash either finds
 `last_purged_log_id >= x` (no-op) or redoes P2. A crash inside P2's persist
@@ -815,7 +887,10 @@ recovers either the old document (entries still present, snapshot already
 selected — valid, purge retried by openraft) or the new one (entries gone,
 snapshot covers them). `get_log_state()` already reports
 `last_purged_log_id` and falls back to it in `last_log_id()`, so openraft
-sees a consistent log state in both cases.
+sees a consistent log state in both cases. With snapshots disabled (Rule
+S-7), `purge` keeps returning today's disabled error — reachable only if
+openraft is misconfigured to ask, since `SnapshotPolicy::Never` plus no
+snapshot means `calc_purge_upto` never yields a target.
 
 `try_get_log_entries()` for a range starting below the purge point returns
 only the retained suffix (openraft treats a short read at the start as
@@ -825,58 +900,86 @@ ranges straddling the purge point.
 
 ### 7.3 WAL rotation (crash points W1-W4)
 
-Rotation replaces the prefix of `commit.wal` covered by the snapshot with
-nothing: the active WAL becomes suffix-only. It is the only step that
-touches the live WAL outside append, so it runs under both the store mutex
-and the WAL writer exclusion that `truncate_and_sync` already uses (the
-`durable_len` mutex inside `Wal` excludes appends for the whole operation).
-Leader proposals stall for the rotation duration because apply holds the
-store mutex; rotation copies at most the suffix since the last snapshot,
-which §10 bounds by policy. Follower apply stalls identically, which is
-acceptable for the same reason metadata persist stalls today.
+Rotation replaces the prefix of `commit.wal` covered by the *selected*
+snapshot with nothing: the active WAL becomes suffix-only past `L_s`. It is
+due whenever `wal_unrotated > 0` (§7.1, §7.2 P3) — independent of how far
+purge has advanced, so it works with `KEEP_LOGS > 0`. It is the only step
+that touches the live WAL outside append, so it runs under both the store
+mutex and the WAL writer exclusion that `truncate_and_sync` already uses
+(the `durable_len` mutex inside `Wal` excludes appends for the whole
+operation). Leader proposals stall for the rotation duration because apply
+holds the store mutex; rotation copies at most the suffix since the selected
+snapshot, which §10 bounds by policy. Follower apply stalls identically,
+which is acceptable for the same reason metadata persist stalls today.
 
 - W1. Preconditions under the mutex: snapshot at `L_s` selected and durable,
-  `last_purged_log_id == L_s`, current `W` and `A` known. Compute the suffix
-  byte range: the WAL frames after snapshot boundary `W_s` up to `W`. The
-  store already knows `W_s` from `snapshot_base`; the suffix start must be a
-  frame boundary because `W_s` was itself a published `W`.
-- W2. Copy `WAL[W_s, W)` to `commit.wal.rotate.tmp` (streamed, fixed
-  buffer), `sync_all` it. Verify by strict-decoding the copy against the
-  retained suffix entries (`RetainedWalVerifier` discipline: group frames
-  must match the suffix commands' records). Any mismatch aborts rotation
-  before anything is replaced; the old WAL stays authoritative.
+  `wal_unrotated > 0`, `pending_snapshot_install` is `null`, and the WAL is
+  not fenced — `wal.failure().is_none()` and no `commit.wal.recovery-required`
+  fence present (rotation renames over `commit.wal` outside the append path,
+  so it must check the fence itself; a fenced WAL is never overwritten).
+  Compute the suffix byte range `WAL[wal_unrotated, W)`. The suffix start is
+  a frame boundary: `wal_unrotated` derives from two published absolute
+  boundaries (§7.1). If two rotations would race (a B5 selected `L_2` while
+  `L_1`'s rotation is queued), only the newest runs: `new_wal_base` is always
+  the currently selected `snapshot_base`, recomputed under the lock at W1.
+- W2. Copy `WAL[wal_unrotated, W)` to `commit.wal.rotate.tmp` (streamed,
+  fixed buffer), `sync_all` it. Verify by strict-decoding the copy against
+  the retained suffix entries after `L_s` (`RetainedWalVerifier` discipline:
+  group frames must match the suffix commands' records). Any mismatch aborts
+  rotation before anything is replaced; the old WAL stays authoritative.
 - W3. Persist `raft-state.json` with the rotation intent record
-  `pending_wal_rotation: { from_wal_len: W, suffix_len: W - W_s }` (a new
-  v3 field beside `snapshot_base`; `null` outside an in-flight rotation).
-  Sync order: metadata file, then directory (inside `persist()` as today).
+  `pending_wal_rotation: { from_wal_len: W, suffix_len: W - wal_unrotated,
+  new_wal_base: { log_id: L_s, applied_normal_count: A_s, wal_abs_offset:
+  snapshot_base.wal_abs_offset } }` — the intent carries the base to adopt so
+  recovery never has to recompute it. Sync order: metadata file, then
+  directory (inside `persist()` as today). Candidate-first persist as in B5.
 - W4. Rename `commit.wal.rotate.tmp` over `commit.wal`, sync the WAL file,
   sync the directory, update the `Wal` durable-length cache to the suffix
   length, then persist the final state (`applied_wal_len = suffix_len`,
-  `pending_wal_rotation` cleared) and publish the new tuple
-  (`PublishedPrefix` gains the base fields below).
+  `wal_base = new_wal_base`, `wal_generation += 1`,
+  `pending_wal_rotation` cleared), install the equivalent applied view under
+  the new watermark `(wal_generation, suffix_len)` (same replay content,
+  §8.5) and publish — all in the same critical section, so no reader can
+  observe the new generation with a stale view or vice versa (Rule S-4).
 
 Recovery with `pending_wal_rotation` set decides by file length and strict
-decode, before serving: if `commit.wal` still has length `from_wal_len`,
-rotation never renamed — discard the `.tmp`, clear the intent, keep the old
-WAL. If it has length `suffix_len` and strict-decodes as the suffix,
-rotation renamed but the final persist may be missing — adopt the suffix
-length as `W`, clear the intent, persist. Any other length or a decode
-failure is corruption: fail startup without mutation (same posture as R1).
-A crash during W2 leaves only a `.tmp` orphan. This two-persist intent
-protocol exists because rename-over-WAL and the metadata update cannot be
-one atomic operation; it mirrors the WAL recovery fence idea in
+decode, before serving (§8.6 R0'): if `commit.wal` still has length
+`from_wal_len`, rotation never renamed — discard the `.tmp`, clear the
+intent, keep the old WAL and the old `wal_base`. If it has length
+`suffix_len` and strict-decodes as the suffix after `new_wal_base.log_id`,
+rotation renamed but the final persist may be missing — adopt
+`applied_wal_len = suffix_len`, `wal_base = new_wal_base`,
+`wal_generation += 1`, clear the intent, persist. Any other length or a
+decode failure is corruption: fail startup without mutation (same posture
+as R1). A crash during W2 leaves only a `.tmp` orphan. This two-persist
+intent protocol exists because rename-over-WAL and the metadata update
+cannot be one atomic operation; it mirrors the WAL recovery fence idea in
 `docs/roadmap/wal-commit-delay-2026.md` (a durable intent read before
 mutation) but scoped to rotation only, so the append hot path pays nothing.
+Successive snapshots compose: `L_2` selecting while `wal_base = L_1` leaves
+`wal_unrotated = W_abs(L_2) - W_abs(L_1) > 0`, startup validates that
+*unrotated middle* explicitly (§8.6 R1'), and the next rotation jumps
+`wal_base` straight to `L_2` — no step needs `snapshot-<L_1>.odsn` to still
+exist.
 
-Consumers that must become base-aware in the same lot (09d), each named so
-the lot cannot silently miss one:
+Consumers that must become base- and watermark-aware in the same lot (09d),
+each named so the lot cannot silently miss one (§8.5 gives the full
+watermark contract):
 
-- `PublishedPrefix` gains `base_log_id: Option<LogId>`, `base_records: u64`
-  (`A_s`) and keeps `records` as the absolute `A` (callers compare counts,
-  e.g. `ensure_bootstrapped()` checks `records != 0`; absolute counts keep
-  those checks valid). `wal_len` stays the active-file length; any caller
-  that needs an absolute byte position must add `W_s` explicitly. Grep
-  target for the lot: every use of `PublishedPrefix` and `wal_byte_len()`.
+- `PublishedPrefix` gains `wal_generation: u64`, `base_log_id: Option<LogId>`
+  (the `wal_base` log ID) and `base_records: u64` (the `wal_base` count), and
+  keeps `records` as the absolute `A` (callers compare counts, e.g.
+  `ensure_bootstrapped()` checks `records != 0`; absolute counts keep those
+  checks valid). `wal_len` stays the active-file length, but it is only ever
+  compared as the watermark pair `(wal_generation, wal_len)`; any caller
+  that needs an absolute byte position adds `wal_base.wal_abs_offset`
+  explicitly. Grep targets for the lot: every use of `PublishedPrefix`,
+  `wal_byte_len()` and `SemanticAppendSnapshot::sql_state()`.
+- `SemanticAppendSnapshot` gains `wal_generation`; `sql_state()` returns the
+  watermark pair in place of the bare length. Every consumer that stored the
+  length as a replay watermark — `Database::last_replayed_wal_len` and
+  `OpenerSnapshot` in `database.rs` (§8.5) — stores the pair, with `(0, 0)`
+  as the invalid value.
 - `RootRange::load_semantic_snapshot_from_wal()` becomes: start from the
   snapshot `SemanticReplay` (or empty when no snapshot), then apply suffix
   records through `apply_record_to_projection`, which already validates
@@ -884,17 +987,32 @@ the lot cannot silently miss one:
   replaces the bootstrap-first check for suffixes. `validate_replay_sequence`
   keeps its bootstrap check only for the no-snapshot full-WAL path.
 - `replay()` / `replay_with_wal_len()` return suffix records only after
-  rotation. Callers that assume "replay returns full history" (today: tests,
-  startup validation, diagnostics) must be audited in 09d; UNVERIFIED-3:
-  this lane did not enumerate every `replay()` caller in `opendb-node` and
-  `opendb-sql`. The recovery-lab drill (`tests/recovery-lab/`) is the
-  external check.
-- `cached_applied_projection(wal_len)` keeps working because the cache key
-  stays "active WAL length at a published prefix"; after rotation the store
-  republishes with the new length and installs the equivalent snapshot, so
-  no stale key can match. The lot adds a test that a pre-rotation `Arc`
-  remains valid for in-flight readers (it does: publication swaps the
-  `Arc`, pinned readers keep theirs).
+  rotation (and the watermark pair instead of a bare length). Callers that
+  assume "replay returns full history" or that `wal_byte_len()` is monotonic
+  (today: tests — including `pgwire.rs` helpers that poll
+  `while wal_byte_len() < base` and would spin after a shrink — startup
+  validation, diagnostics) must be audited in 09d; this retires UNVERIFIED-3,
+  whose audit r2 completes for the watermark-relevant callers in §8.5. The
+  recovery-lab drill (`tests/recovery-lab/`) is the external check. The same
+  audit moves the `commit_worker.is_some()` precondition in
+  `Database::append_guarded_sequenced` (`database.rs`) above its
+  `replay_with_wal_len()` call: in Raft mode that function must refuse before
+  paying a replay, and after rotation the replay is suffix-only, so refusing
+  first is also the only order that cannot misread a suffix as history.
+  (Standalone mode never rotates, so its semantics there are unchanged.)
+- `cached_applied_projection` keys on the watermark pair, not the bare
+  length. r1 argued republication under the same lock made a bare-length key
+  safe; that holds only for readers inside the store's publish path, not for
+  the SQL layer's external watermark (§8.5), so the pair is the key
+  everywhere. A pre-rotation pinned `Arc` remains valid for in-flight
+  readers (publication swaps the `Arc`; pinned readers keep theirs) — the
+  lot tests this.
+- `RetainedWalVerifier` gains `offset()` (the current verified byte offset —
+  needed to cross-check the snapshot boundary inside an unrotated WAL, §8.6)
+  and a start-at-offset constructor so suffix verification can begin at
+  `wal_unrotated` instead of byte 0. The offset accessor alone is small
+  enough to land in the 09c rework (§12); the start-at-offset form lands in
+  09d with rotation.
 - `Wal::truncate_and_sync` (R2 suffix discard) keeps its meaning on the
   active file: `len` is now suffix-relative `W`. R1/R2 callers pass the
   verified suffix `W` (§8.6).
