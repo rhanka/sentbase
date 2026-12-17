@@ -630,6 +630,10 @@ impl SharedDatabase {
         renumber: bool,
         _sequencer: &OwnedMutexGuard<()>,
     ) -> OpenDbResult<u64> {
+        // Only standalone writes may allocate IDs by replaying the WAL.
+        let commit_worker = self.commit_worker.as_ref().ok_or_else(|| {
+            OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
+        })?;
         let batch = if renumber {
             let base = self.durable_tail_tx_id().await?;
             // Design §3.3: Proposal::commit allocates IDs from the pinned
@@ -643,13 +647,7 @@ impl SharedDatabase {
         } else {
             records
         };
-        self.commit_worker
-            .as_ref()
-            .ok_or_else(|| {
-                OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
-            })?
-            .commit(batch)
-            .await
+        commit_worker.commit(batch).await
     }
 
     /// `append` for a batch carrying COPY records. Under the same write
@@ -3848,6 +3846,43 @@ mod session_txn {
             .await
             .unwrap();
         assert_eq!(reopened.replay().await.unwrap().len(), 3);
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_append_refuses_before_replaying_the_durable_tail() {
+        use opendb_consensus::root_range::RootRangePeer;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (root, server) = RootRange::new_raft_backed(
+            directory.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        server.initialize_cluster().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !server.is_leader(0).await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let shared = SharedDatabase::open_with_root_range(root).await.unwrap();
+        // Make any premature replay observable as a different error.
+        let wal = directory.path().join("root-range/commit.wal");
+        let hidden = wal.with_extension("hidden");
+        tokio::fs::rename(&wal, &hidden).await.unwrap();
+        assert!(shared.durable_tail_tx_id().await.is_err());
+        let error = shared.append(vec![], true).await.unwrap_err();
+        assert!(
+            matches!(error, OpenDbError::Storage(msg) if msg == "Raft writes require a reserved SQL unit")
+        );
+        tokio::fs::rename(&hidden, &wal).await.unwrap();
         server.shutdown().await.unwrap();
     }
 
