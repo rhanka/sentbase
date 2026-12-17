@@ -779,12 +779,38 @@ impl RootRange {
         &self,
         raft: &RootRangeRaftHarness,
     ) -> OpenDbResult<(Vec<CommitRecord>, SemanticAppendSnapshot)> {
-        let prefix = raft.published_prefix();
-        let records = self.wal.read_strict_prefix(prefix.wal_len).await?;
+        let (prefix, records, base) = loop {
+            let prefix = raft.published_prefix();
+            #[cfg(test)]
+            tests::after_sample().await;
+            let records = self.wal.read_strict_prefix(prefix.wal_len).await;
+            // Sample the selection under the store lock even on a short
+            // read. W4 may have renamed the WAL but not yet published its
+            // generation. Discard both results if the file changed.
+            let base = raft.selected_snapshot_base_replay().await;
+            let current = raft.published_prefix();
+            if current.wal_generation != prefix.wal_generation
+                || current.base_records != prefix.base_records
+                || current.base_log_id != prefix.base_log_id
+            {
+                continue;
+            }
+            let base = base?;
+            // B5 can also advance the selection beyond this read while
+            // rotation is deferred. Ordinary appends leave the prefix valid.
+            if current.records > prefix.records
+                && base
+                    .as_ref()
+                    .is_some_and(|b| b.snapshot_count > prefix.records)
+            {
+                continue;
+            }
+            break (prefix, records?, base);
+        };
         for (index, record) in records.iter().enumerate() {
             self.validate_replayed_record(index, record)?;
         }
-        let Some(base) = raft.selected_snapshot_base_replay().await? else {
+        let Some(base) = base else {
             // No snapshot selected: the WAL is still the full history
             // (nothing can have been purged or rotated), so the
             // genesis rebuild with its bootstrap check applies.
@@ -3692,6 +3718,48 @@ mod tests {
                 columns: id_columns(),
             }],
         )
+    }
+
+    #[tokio::test]
+    async fn replay_retries_across_rotation_and_regrowth() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(directory.path()).await;
+        // A short read and a successful read with the wrong generation
+        // must both restart from a fresh prefix.
+        for regrow in [false, true] {
+            let before = peer.raft.published_prefix();
+            assert!(before.wal_len > 0);
+            let gate = peer.clone();
+            let action: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+                rotate_and_purge(&gate).await;
+                if regrow {
+                    gate.raft
+                        .submit(RootRangeCommand::single(fence_create("other", 2)))
+                        .await
+                        .unwrap();
+                }
+            });
+            let (suffix, watermark) = AFTER_SAMPLE
+                .scope(
+                    std::cell::Cell::new(Some(action)),
+                    range.replay_with_wal_len(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(watermark.0, before.wal_generation + 1);
+            if regrow {
+                assert_eq!(watermark.1, before.wal_len);
+                assert_eq!(suffix, vec![fence_create("other", 2)]);
+            } else {
+                assert_eq!(watermark.1, 0);
+                assert!(suffix.is_empty());
+                peer.raft
+                    .submit(RootRangeCommand::single(fence_create("first", 1)))
+                    .await
+                    .unwrap();
+            }
+        }
+        peer.shutdown().await.unwrap();
     }
 
     #[tokio::test]

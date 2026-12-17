@@ -54,7 +54,7 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
     start-at-offset `RetainedWalVerifier`, bounded strict-stream reader,
     fence-presence check)
   - `crates/opendb-node/src/database.rs` (watermark pair +
-    `append_guarded_sequenced` guard reorder only, plus its tests)
+    `append_guarded_sequenced` and `append_sequenced` guard reorders, plus their tests)
   - `.h2a/RAFT09D-REPORT.md` (builder report)
   - `.h2a/RAFT09D-FIX1-REPORT.md` (review fixes and validation)
 - **Audit-declared conditional paths** (grep audit completed before any
@@ -129,3 +129,4 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
 - [x] Validate R0'(b) intent version, selection, base and span before choosing either WAL length.
 - [x] Retry dropped manual snapshot requests in multi-cycle 09d tests only. Keep single-trigger forwarder coverage.
 - [x] Exercise the proposal retry with a real length alias and both failure fences after purge and rotation.
+- [x] Retry Raft replay on WAL replacement and refuse unreserved writes before durable tail replay.
