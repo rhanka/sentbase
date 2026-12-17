@@ -282,8 +282,7 @@ impl RootRangeRaftHarness {
     ) -> OpenDbResult<Option<SelectedSnapshotWalBase>> {
         let (meta, base, wal_base_count, wal_base_log_id, state_path, bootstrap) = {
             let state = self.store.state.0.lock().await;
-            let (Some(meta), Some(base)) = (&state.current_snapshot, &state.snapshot_base)
-            else {
+            let (Some(meta), Some(base)) = (&state.current_snapshot, &state.snapshot_base) else {
                 return Ok(None);
             };
             (
@@ -300,14 +299,13 @@ impl RootRangeRaftHarness {
             )
         };
         let snapshot_count = base.applied_normal_count;
-        let decoded =
-            tokio::task::spawn_blocking(move || {
-                decode_selected_snapshot(&state_path, &meta, &base, &bootstrap)
-            })
-            .await
-            .map_err(|error| {
-                OpenDbError::Storage(format!("decode selected snapshot task: {error}"))
-            })??;
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_selected_snapshot(&state_path, &meta, &base, &bootstrap)
+        })
+        .await
+        .map_err(|error| {
+            OpenDbError::Storage(format!("decode selected snapshot task: {error}"))
+        })??;
         Ok(Some(SelectedSnapshotWalBase {
             replay: decoded.replay,
             snapshot_count,
@@ -354,8 +352,7 @@ impl RootRangeRaftHarness {
                         }
                         continue;
                     }
-                    return check_session_floor(&state, floor)
-                        .map_err(OpenDbError::Storage);
+                    return check_session_floor(&state, floor).map_err(OpenDbError::Storage);
                 }
                 if published.changed().await.is_err() {
                     return Err(OpenDbError::Busy(
@@ -1761,7 +1758,7 @@ impl RootRangeRaftStoreState {
             .cached_applied_projection(wal_watermark)
             .await
             .map_err(apply_io_error)?)
-            .clone();
+        .clone();
         let prefix_len = snapshot.replay().count;
         if prefix_len != self.applied_normal_count {
             return Err(apply_io_error(OpenDbError::Storage(format!(
@@ -1875,17 +1872,17 @@ fn check_session_floor(
             if floor == purged {
                 Ok(())
             } else {
-                Err("session floor differs from the purged Raft log at the purge boundary".to_owned())
+                Err(
+                    "session floor differs from the purged Raft log at the purge boundary"
+                        .to_owned(),
+                )
             }
         }
         Some(purged) if floor.index < purged.index => {
             if floor.leader_id <= purged.leader_id {
                 Ok(())
             } else {
-                Err(
-                    "session floor is ahead of the purged Raft log in leader order"
-                        .to_owned(),
-                )
+                Err("session floor is ahead of the purged Raft log in leader order".to_owned())
             }
         }
         _ => Err("session floor falls in a hole in the retained Raft log".to_owned()),
@@ -2019,8 +2016,7 @@ fn validate_persisted_state_matches_wal(
             if persisted.version != RAFT_STORE_VERSION_V3 {
                 return Err(corrupt(format!(
                     "version {} carries a snapshot selection; selection requires format v{}",
-                    persisted.version,
-                    RAFT_STORE_VERSION_V3
+                    persisted.version, RAFT_STORE_VERSION_V3
                 )));
             }
             Some((meta, base))
@@ -2105,9 +2101,10 @@ fn validate_persisted_state_matches_wal(
                 .as_ref()
                 .map(|wal_base| wal_base.wal_abs_offset)
                 .unwrap_or(0);
-            let rotated_span = base.wal_abs_offset.checked_sub(old_abs).ok_or_else(|| {
-                corrupt("pending WAL rotation base precedes wal_base".to_owned())
-            })?;
+            let rotated_span = base
+                .wal_abs_offset
+                .checked_sub(old_abs)
+                .ok_or_else(|| corrupt("pending WAL rotation base precedes wal_base".to_owned()))?;
             if intent.suffix_len.checked_add(rotated_span) != Some(intent.from_wal_len) {
                 return Err(corrupt(format!(
                     "pending WAL rotation lengths are inconsistent: suffix {} + rotated span {rotated_span} != from_wal_len {}",
@@ -2236,7 +2233,9 @@ fn validate_persisted_state_matches_wal(
         }
     }
     let mut wal = if strict_stream_mode {
-        root_range.wal.retained_verifier_from(bound, wal_unrotated)?
+        root_range
+            .wal
+            .retained_verifier_from(bound, wal_unrotated)?
     } else {
         root_range.wal.retained_verifier(bound)?
     };
@@ -2303,9 +2302,7 @@ fn validate_persisted_state_matches_wal(
                         match group_disposition(root_range, suffix, command) {
                             Ok(projected) => {
                                 if command.records.len()
-                                    > persisted
-                                        .applied_normal_count
-                                        .saturating_sub(suffix.count)
+                                    > persisted.applied_normal_count.saturating_sub(suffix.count)
                                 {
                                     return Err(OpenDbError::Storage(
                                         "verify WAL prefix: retained group exceeds applied record count"
@@ -2325,16 +2322,13 @@ fn validate_persisted_state_matches_wal(
                                 } else {
                                     for record in &command.records {
                                         root_range.validate_apply_record(record)?;
-                                        root_range
-                                            .apply_record_to_projection(suffix, record)?;
+                                        root_range.apply_record_to_projection(suffix, record)?;
                                     }
                                 }
                             }
                             Err(reason) => {
                                 if let Some(rejections) = rejections {
-                                    if rejections.get(&log_id_key(&entry.log_id))
-                                        != Some(&reason)
-                                    {
+                                    if rejections.get(&log_id_key(&entry.log_id)) != Some(&reason) {
                                         return Err(wrong_rejections());
                                     }
                                     suffix_matched_rejections += 1;
@@ -2343,130 +2337,131 @@ fn validate_persisted_state_matches_wal(
                         }
                     }
                 } else {
-                // Entries at or below `L_s` belong to the snapshotted
-                // prefix; entries after it are the suffix R1'(c) threads
-                // through the decoded snapshot.
-                let in_snapshot_prefix = snapshot_index.is_some_and(|ls| index <= ls);
-                let in_snapshot_suffix = snapshot_index.is_some_and(|ls| index > ls);
-                let suffix_mismatch = |detail: String| {
-                    OpenDbError::Storage(format!(
-                        "root range raft state {} snapshot suffix disposition mismatch at index {index}: {detail}",
-                        state_path.display()
-                    ))
-                };
-                match group_disposition(root_range, &prefix, command) {
-                    Ok(projected) => {
-                        if command.records.len()
-                            > persisted.applied_normal_count.saturating_sub(prefix.count)
-                        {
-                            return Err(OpenDbError::Storage(
+                    // Entries at or below `L_s` belong to the snapshotted
+                    // prefix; entries after it are the suffix R1'(c) threads
+                    // through the decoded snapshot.
+                    let in_snapshot_prefix = snapshot_index.is_some_and(|ls| index <= ls);
+                    let in_snapshot_suffix = snapshot_index.is_some_and(|ls| index > ls);
+                    let suffix_mismatch = |detail: String| {
+                        OpenDbError::Storage(format!(
+                            "root range raft state {} snapshot suffix disposition mismatch at index {index}: {detail}",
+                            state_path.display()
+                        ))
+                    };
+                    match group_disposition(root_range, &prefix, command) {
+                        Ok(projected) => {
+                            if command.records.len()
+                                > persisted.applied_normal_count.saturating_sub(prefix.count)
+                            {
+                                return Err(OpenDbError::Storage(
                                 "verify WAL prefix: retained group exceeds applied record count"
                                     .into(),
                             ));
-                        }
-                        let mut legacy_records = None;
-                        wal.verify_group(&command.records, || {
-                            if legacy_records.is_none() {
-                                legacy_records = Some(persisted.logs.legacy_records(index)?);
                             }
-                            legacy_records.as_mut().unwrap().next_record()
-                        })?;
-                        if in_snapshot_suffix {
-                            // R1'(c), prefix-`Ok` arm: the snapshot+suffix
-                            // prefix must accept the entry the same way.
-                            // A suffix `Err` (or a divergent `Ok` shape)
-                            // is a startup failure, never swallowed.
-                            let suffix = suffix_prefix
-                                .as_mut()
-                                .expect("suffix prefix exists with a snapshot");
-                            match group_disposition(root_range, suffix, command) {
-                                Ok(Some(suffix_projected)) if projected.is_some() => {
-                                    prefix = projected.expect("prefix arm checked Some");
-                                    *suffix = suffix_projected;
+                            let mut legacy_records = None;
+                            wal.verify_group(&command.records, || {
+                                if legacy_records.is_none() {
+                                    legacy_records = Some(persisted.logs.legacy_records(index)?);
                                 }
-                                Ok(None) if projected.is_none() => {
-                                    for record in &command.records {
-                                        root_range.validate_apply_record(record)?;
-                                        root_range
-                                            .apply_record_to_projection(&mut prefix, record)?;
+                                legacy_records.as_mut().unwrap().next_record()
+                            })?;
+                            if in_snapshot_suffix {
+                                // R1'(c), prefix-`Ok` arm: the snapshot+suffix
+                                // prefix must accept the entry the same way.
+                                // A suffix `Err` (or a divergent `Ok` shape)
+                                // is a startup failure, never swallowed.
+                                let suffix = suffix_prefix
+                                    .as_mut()
+                                    .expect("suffix prefix exists with a snapshot");
+                                match group_disposition(root_range, suffix, command) {
+                                    Ok(Some(suffix_projected)) if projected.is_some() => {
+                                        prefix = projected.expect("prefix arm checked Some");
+                                        *suffix = suffix_projected;
                                     }
-                                    for record in &command.records {
-                                        root_range.validate_apply_record(record)?;
-                                        root_range.apply_record_to_projection(suffix, record)?;
-                                    }
-                                }
-                                Ok(_) => {
-                                    return Err(suffix_mismatch(
-                                        "retained-prefix and snapshot-prefix dispositions \
-                                         differ in shape"
-                                            .into(),
-                                    ));
-                                }
-                                Err(reason) => {
-                                    return Err(suffix_mismatch(format!(
-                                        "retained prefix applies the entry but the selected \
-                                         snapshot rejects it: {reason}"
-                                    )));
-                                }
-                            }
-                        } else if let Some(projected) = projected {
-                            prefix = projected;
-                        } else {
-                            for record in &command.records {
-                                root_range.validate_apply_record(record)?;
-                                root_range.apply_record_to_projection(&mut prefix, record)?;
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        if in_snapshot_suffix {
-                            // R1'(c), prefix-`Err` arm: the suffix must
-                            // reject with the identical reason; that
-                            // rejection is what the persisted-map match
-                            // counts. Suffix `Ok` or a different reason
-                            // fails startup.
-                            let suffix = suffix_prefix
-                                .as_mut()
-                                .expect("suffix prefix exists with a snapshot");
-                            match group_disposition(root_range, suffix, command) {
-                                Err(suffix_reason) if suffix_reason == reason => {
-                                    if let Some(rejections) = rejections {
-                                        if rejections.get(&log_id_key(&entry.log_id))
-                                            != Some(&reason)
-                                        {
-                                            return Err(wrong_rejections());
+                                    Ok(None) if projected.is_none() => {
+                                        for record in &command.records {
+                                            root_range.validate_apply_record(record)?;
+                                            root_range
+                                                .apply_record_to_projection(&mut prefix, record)?;
                                         }
-                                        suffix_matched_rejections += 1;
+                                        for record in &command.records {
+                                            root_range.validate_apply_record(record)?;
+                                            root_range
+                                                .apply_record_to_projection(suffix, record)?;
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        return Err(suffix_mismatch(
+                                            "retained-prefix and snapshot-prefix dispositions \
+                                         differ in shape"
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(reason) => {
+                                        return Err(suffix_mismatch(format!(
+                                            "retained prefix applies the entry but the selected \
+                                         snapshot rejects it: {reason}"
+                                        )));
                                     }
                                 }
-                                Err(suffix_reason) => {
-                                    return Err(suffix_mismatch(format!(
-                                        "retained prefix rejects the entry with {reason:?} \
+                            } else if let Some(projected) = projected {
+                                prefix = projected;
+                            } else {
+                                for record in &command.records {
+                                    root_range.validate_apply_record(record)?;
+                                    root_range.apply_record_to_projection(&mut prefix, record)?;
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            if in_snapshot_suffix {
+                                // R1'(c), prefix-`Err` arm: the suffix must
+                                // reject with the identical reason; that
+                                // rejection is what the persisted-map match
+                                // counts. Suffix `Ok` or a different reason
+                                // fails startup.
+                                let suffix = suffix_prefix
+                                    .as_mut()
+                                    .expect("suffix prefix exists with a snapshot");
+                                match group_disposition(root_range, suffix, command) {
+                                    Err(suffix_reason) if suffix_reason == reason => {
+                                        if let Some(rejections) = rejections {
+                                            if rejections.get(&log_id_key(&entry.log_id))
+                                                != Some(&reason)
+                                            {
+                                                return Err(wrong_rejections());
+                                            }
+                                            suffix_matched_rejections += 1;
+                                        }
+                                    }
+                                    Err(suffix_reason) => {
+                                        return Err(suffix_mismatch(format!(
+                                            "retained prefix rejects the entry with {reason:?} \
                                          but the selected snapshot rejects it with \
                                          {suffix_reason:?}"
-                                    )));
-                                }
-                                Ok(_) => {
-                                    return Err(suffix_mismatch(format!(
-                                        "retained prefix rejects the entry ({reason}) but \
+                                        )));
+                                    }
+                                    Ok(_) => {
+                                        return Err(suffix_mismatch(format!(
+                                            "retained prefix rejects the entry ({reason}) but \
                                          the selected snapshot accepts it"
-                                    )));
+                                        )));
+                                    }
                                 }
+                            } else if in_snapshot_prefix {
+                                // R1'(b1): B5 pruned every rejection key at or
+                                // below `L_s` in the same persist that selected
+                                // the snapshot, so neither look the map up nor
+                                // count here. The final suffix-only equality
+                                // rejects any stale unpruned key (§8.6).
+                            } else if let Some(rejections) = rejections {
+                                if rejections.get(&log_id_key(&entry.log_id)) != Some(&reason) {
+                                    return Err(wrong_rejections());
+                                }
+                                suffix_matched_rejections += 1;
                             }
-                        } else if in_snapshot_prefix {
-                            // R1'(b1): B5 pruned every rejection key at or
-                            // below `L_s` in the same persist that selected
-                            // the snapshot, so neither look the map up nor
-                            // count here. The final suffix-only equality
-                            // rejects any stale unpruned key (§8.6).
-                        } else if let Some(rejections) = rejections {
-                            if rejections.get(&log_id_key(&entry.log_id)) != Some(&reason) {
-                                return Err(wrong_rejections());
-                            }
-                            suffix_matched_rejections += 1;
                         }
                     }
-                }
                 }
             }
             // R1'(b1) transitional cross-check: at `L_s` the full-WAL
@@ -2716,7 +2711,11 @@ async fn attempt_wal_rotation(
     let Some(snapshot_base) = state.snapshot_base.clone() else {
         return RotationOutcome::NotDue;
     };
-    let Some(selected) = state.current_snapshot.as_ref().and_then(|meta| meta.last_log_id) else {
+    let Some(selected) = state
+        .current_snapshot
+        .as_ref()
+        .and_then(|meta| meta.last_log_id)
+    else {
         return RotationOutcome::NotDue;
     };
     if state.apply_failed {
@@ -2748,11 +2747,7 @@ async fn attempt_wal_rotation(
     }
     // W1: a fenced WAL is never overwritten by rotation.
     let wal = state.root_range.wal.clone();
-    let fenced = wal.failure().is_some()
-        || wal
-            .recovery_fence_present()
-            .await
-            .unwrap_or(true);
+    let fenced = wal.failure().is_some() || wal.recovery_fence_present().await.unwrap_or(true);
     if fenced {
         state.record_rotation_failure(
             "WAL is fenced (failure recorded or recovery fence present); rotation deferred"
@@ -2772,7 +2767,10 @@ async fn attempt_wal_rotation(
     // W2: copy the suffix to staging and verify it against the
     // retained suffix entries after `L_s` before anything is
     // replaced. Any mismatch aborts with the old WAL authoritative.
-    if let Err(error) = wal.copy_suffix_to(wal_unrotated, suffix_len, &tmp_path).await {
+    if let Err(error) = wal
+        .copy_suffix_to(wal_unrotated, suffix_len, &tmp_path)
+        .await
+    {
         state.record_rotation_failure(format!("W2 suffix copy failed: {error}"));
         let _ = fs::remove_file(&tmp_path).await;
         return RotationOutcome::FailedBeforeRename;
@@ -2826,7 +2824,10 @@ async fn attempt_wal_rotation(
                 if legacy_records.is_none() {
                     legacy_records = Some(verify_logs.legacy_records(*index)?);
                 }
-                let (len, reader) = legacy_records.as_mut().expect("legacy cursor just set").next_record()?;
+                let (len, reader) = legacy_records
+                    .as_mut()
+                    .expect("legacy cursor just set")
+                    .next_record()?;
                 Ok((len, reader))
             })?;
         }
@@ -2836,9 +2837,7 @@ async fn attempt_wal_rotation(
     let verify_ok = match verified {
         Ok(Ok(len)) => len == suffix_len,
         Ok(Err(error)) => {
-            state.record_rotation_failure(format!(
-                "W2 staging verification failed: {error}"
-            ));
+            state.record_rotation_failure(format!("W2 staging verification failed: {error}"));
             false
         }
         Err(error) => {
@@ -2920,10 +2919,9 @@ async fn attempt_wal_rotation(
             renamed: false,
         })
     } else {
-        let written = write_state_file_atomic_classified(
-            &state.state_path.clone(),
-            move |file| RetainedLog::write_state(file, final_candidate),
-        )
+        let written = write_state_file_atomic_classified(&state.state_path.clone(), move |file| {
+            RetainedLog::write_state(file, final_candidate)
+        })
         .await;
         inject_persist_failure_mode(written, fail_mode, "rotation closing persist")
     };
@@ -3146,13 +3144,12 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
                     "injected pre-rename purge persist failure",
                 ));
             }
-            let written = write_state_file_atomic_classified(
-                &state.state_path.clone(),
-                move |file| RetainedLog::write_state(file, candidate),
-            )
-            .await;
             let written =
-                inject_persist_failure_mode(written, fail_mode, "purge persist");
+                write_state_file_atomic_classified(&state.state_path.clone(), move |file| {
+                    RetainedLog::write_state(file, candidate)
+                })
+                .await;
+            let written = inject_persist_failure_mode(written, fail_mode, "purge persist");
             match written {
                 Ok(new_logs) => {
                     state.logs = new_logs;
@@ -4198,11 +4195,7 @@ async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> Op
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(storage_file_error(
-                        &path,
-                        "remove snapshot orphan",
-                        error,
-                    ));
+                    return Err(storage_file_error(&path, "remove snapshot orphan", error));
                 }
             }
         }
@@ -6040,7 +6033,9 @@ mod tests {
     /// exercise R1'(b1) rebuild-agreement checks that only exist in
     /// that shape (design section 8.6); post-rotation (b2) relies
     /// on the snapshot file's own CRCs by design.
-    async fn selected_snapshot_store_unrotated(dir: &Path) -> (PathBuf, PathBuf, PathBuf, RootRangeLogId) {
+    async fn selected_snapshot_store_unrotated(
+        dir: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, RootRangeLogId) {
         let harness = start_single_node_snapshot_harness(dir).await;
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
@@ -6055,7 +6050,10 @@ mod tests {
             .await
             .expect("trigger snapshot build");
         let (_, generation_path) = wait_for_snapshot_generation(&harness, applied).await;
-        harness.shutdown().await.expect("shutdown unrotated selected store");
+        harness
+            .shutdown()
+            .await
+            .expect("shutdown unrotated selected store");
         let root = dir.join("root-range");
         (
             root.join(RAFT_STORE_FILE),
@@ -7063,8 +7061,7 @@ mod tests {
         assert_eq!(wal_base["applied_normal_count"], serde_json::json!(3));
         assert_eq!(wal_base["wal_abs_offset"], serde_json::json!(wal_len));
         assert_eq!(
-            wal_base["log_id"],
-            document["current_snapshot"]["last_log_id"],
+            wal_base["log_id"], document["current_snapshot"]["last_log_id"],
             "rotation adopted exactly the selected snapshot base"
         );
         let object = document.as_object().expect("state object");
@@ -7872,7 +7869,10 @@ mod tests {
             {
                 return;
             }
-            assert!(Instant::now() < deadline, "purge to {index} was not reached");
+            assert!(
+                Instant::now() < deadline,
+                "purge to {index} was not reached"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
@@ -7889,7 +7889,10 @@ mod tests {
         wait_for_snapshot_generation(&harness, applied).await;
         wait_for_snapshot_metric(&harness, applied).await;
         poll_store_state(&harness, "post-selection rotation", |state| {
-            state.wal_base.as_ref().is_some_and(|wal_base| wal_base.log_id == applied)
+            state
+                .wal_base
+                .as_ref()
+                .is_some_and(|wal_base| wal_base.log_id == applied)
                 && state.wal_generation == 2
         })
         .await;
@@ -7922,7 +7925,10 @@ mod tests {
             .await
             .expect("state metadata")
             .len();
-        assert!(state_len < 16_384, "purged state stays bounded: {state_len}");
+        assert!(
+            state_len < 16_384,
+            "purged state stays bounded: {state_len}"
+        );
 
         harness
             .raft
@@ -7938,7 +7944,10 @@ mod tests {
             .await
             .expect("recovered applied snapshot");
         assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
-        assert_eq!(reopened.published_prefix().last_applied, Some(suffix_applied));
+        assert_eq!(
+            reopened.published_prefix().last_applied,
+            Some(suffix_applied)
+        );
         assert_eq!(reopened.published_prefix().records, 4);
         assert_eq!(
             persisted_wal_base(dir.path()).map(|wal_base| wal_base.log_id),
@@ -7966,10 +7975,15 @@ mod tests {
             .await
             .expect_err("purge without a covering selection must refuse");
         assert!(
-            error.to_string().contains("exceeds the durable snapshot selection"),
+            error
+                .to_string()
+                .contains("exceeds the durable snapshot selection"),
             "{error}"
         );
-        assert_eq!(fs::read(&state_path).await.expect("read state"), state_before);
+        assert_eq!(
+            fs::read(&state_path).await.expect("read state"),
+            state_before
+        );
         assert_eq!(fs::read(&wal_path).await.expect("read wal"), wal_before);
         {
             let state = harness.store.state.0.lock().await;
@@ -8060,7 +8074,10 @@ mod tests {
         harness.trigger_snapshot().await.expect("trigger snapshot");
         let (_, first_generation) = wait_for_snapshot_generation(&harness, first).await;
         poll_store_state(&harness, "rotation at first snapshot", |state| {
-            state.wal_base.as_ref().is_some_and(|base| base.log_id == first)
+            state
+                .wal_base
+                .as_ref()
+                .is_some_and(|base| base.log_id == first)
         })
         .await;
         submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
@@ -8115,7 +8132,10 @@ mod tests {
             .await
             .expect("replayed purge rotates to second snapshot");
         poll_store_state(&reopened, "rotation to second snapshot", |state| {
-            state.wal_base.as_ref().is_some_and(|base| base.log_id == applied)
+            state
+                .wal_base
+                .as_ref()
+                .is_some_and(|base| base.log_id == applied)
                 && state.wal_generation == 3
         })
         .await;
@@ -8203,7 +8223,8 @@ mod tests {
             // The WAL was already replaced; the durable document is
             // either still the intent (mode 1) or already final
             // (mode 2) — both restart into exactly `suffix_len`.
-            let document = read_state_document(&dir.path().join("root-range/raft-state.json")).await;
+            let document =
+                read_state_document(&dir.path().join("root-range/raft-state.json")).await;
             if mode == 1 {
                 assert!(
                     document["pending_wal_rotation"].is_object(),
@@ -8230,10 +8251,16 @@ mod tests {
             let reopened = start_single_node_snapshot_harness(dir.path()).await;
             {
                 let state = reopened.store.state.0.lock().await;
-                assert!(!state.apply_failed, "mode {mode}: restart clears the freeze");
+                assert!(
+                    !state.apply_failed,
+                    "mode {mode}: restart clears the freeze"
+                );
                 assert_eq!(state.applied_wal_len, Some(0));
                 assert_eq!(state.wal_generation, 2);
-                assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+                assert_eq!(
+                    state.wal_base.as_ref().map(|base| base.log_id),
+                    Some(applied)
+                );
             }
             let recovered = reopened
                 .applied_semantic_snapshot()
@@ -8310,14 +8337,19 @@ mod tests {
                 },
             });
             write_state_document(&state_path, &document).await;
-            fs::write(&wal_path, b"").await.expect("replace wal with suffix");
+            fs::write(&wal_path, b"")
+                .await
+                .expect("replace wal with suffix");
             let root = RootRange::new(dir.path());
             let store = RootRangeRaftStore::open(root, dir.path())
                 .await
                 .expect("W4 crash cell recovers into the suffix");
             {
                 let state = store.state.0.lock().await;
-                assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+                assert_eq!(
+                    state.wal_base.as_ref().map(|base| base.log_id),
+                    Some(applied)
+                );
                 assert_eq!(state.wal_generation, 2);
                 assert_eq!(state.applied_wal_len, Some(0));
                 assert_eq!(state.applied_normal_count, 3);
@@ -8346,7 +8378,9 @@ mod tests {
                 },
             });
             write_state_document(&state_path, &document).await;
-            fs::write(&wal_path, b"neither length").await.expect("corrupt wal length");
+            fs::write(&wal_path, b"neither length")
+                .await
+                .expect("corrupt wal length");
             for _ in 0..2 {
                 assert_open_fails_before_mutation(
                     dir.path(),
@@ -8363,7 +8397,10 @@ mod tests {
                 .await
                 .expect("corrected suffix resolves");
             let state = store.state.0.lock().await;
-            assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+            assert_eq!(
+                state.wal_base.as_ref().map(|base| base.log_id),
+                Some(applied)
+            );
             assert_eq!(state.wal_generation, 2);
         }
     }
@@ -8418,7 +8455,8 @@ mod tests {
                 let state = harness.store.state.0.lock().await;
                 assert!(state.apply_failed, "ambiguous purge freezes the store");
             }
-            let document = read_state_document(&dir.path().join("root-range/raft-state.json")).await;
+            let document =
+                read_state_document(&dir.path().join("root-range/raft-state.json")).await;
             assert_eq!(
                 document["last_purged_log_id"],
                 serde_json::to_value(applied).expect("serialize log id"),
@@ -8442,10 +8480,8 @@ mod tests {
         purged: Option<RootRangeLogId>,
     ) -> RootRangeRaftStoreState {
         let root = RootRange::new(dir);
-        let mut state = RootRangeRaftStoreState::new_empty(
-            root,
-            dir.join("root-range").join(RAFT_STORE_FILE),
-        );
+        let mut state =
+            RootRangeRaftStoreState::new_empty(root, dir.join("root-range").join(RAFT_STORE_FILE));
         for log_id in retained {
             state.logs.insert(
                 log_id.index,
@@ -8477,39 +8513,47 @@ mod tests {
         );
         // Branch 2: exactly at the purge boundary.
         assert!(check_session_floor(&state, purged).is_ok());
-        assert!(check_session_floor(&state, crafted_log_id(2, 0, 10))
-            .unwrap_err()
-            .contains("purge boundary"));
+        assert!(
+            check_session_floor(&state, crafted_log_id(2, 0, 10))
+                .unwrap_err()
+                .contains("purge boundary")
+        );
         // Branch 3: inside the purged prefix, committed-leader order.
         assert!(check_session_floor(&state, crafted_log_id(1, 0, 4)).is_ok());
         assert!(check_session_floor(&state, crafted_log_id(0, 7, 4)).is_ok());
-        assert!(check_session_floor(&state, crafted_log_id(2, 0, 4))
-            .unwrap_err()
-            .contains("leader order"));
+        assert!(
+            check_session_floor(&state, crafted_log_id(2, 0, 4))
+                .unwrap_err()
+                .contains("leader order")
+        );
         // Branch 4: holes — beyond the purge point with nothing
         // retained, and with no purge marker at all.
-        assert!(check_session_floor(&state, crafted_log_id(1, 0, 13))
-            .unwrap_err()
-            .contains("hole"));
+        assert!(
+            check_session_floor(&state, crafted_log_id(1, 0, 13))
+                .unwrap_err()
+                .contains("hole")
+        );
         let unpurged = floor_state(dir, &[crafted_log_id(1, 0, 0)], None);
-        assert!(check_session_floor(&unpurged, crafted_log_id(1, 0, 5))
-            .unwrap_err()
-            .contains("hole"));
+        assert!(
+            check_session_floor(&unpurged, crafted_log_id(1, 0, 5))
+                .unwrap_err()
+                .contains("hole")
+        );
         // Leader-change reach: full-ID order says the new leader's
         // index-9 entry is past the old leader's index-10 floor, but
         // the floor gate compares indexes only and must not enter
         // the branches yet (design section 8.5).
         let last_applied = crafted_log_id(3, 0, 9);
         let floor = crafted_log_id(2, 0, 10);
-        assert!(last_applied >= floor, "full-ID order reaches across leaders");
+        assert!(
+            last_applied >= floor,
+            "full-ID order reaches across leaders"
+        );
         assert!(
             !floor_index_reached(Some(last_applied), floor),
             "index order does not reach the floor"
         );
-        assert!(floor_index_reached(
-            Some(crafted_log_id(3, 0, 10)),
-            floor
-        ));
+        assert!(floor_index_reached(Some(crafted_log_id(3, 0, 10)), floor));
         assert!(!floor_index_reached(None, floor));
     }
 
@@ -8518,7 +8562,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let harness = start_single_node_snapshot_harness(dir.path()).await;
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
-        let bootstrap_id = harness.published_prefix().last_applied.expect("bootstrap applied");
+        let bootstrap_id = harness
+            .published_prefix()
+            .last_applied
+            .expect("bootstrap applied");
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
         submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
         let boundary = harness.published_prefix().last_applied.expect("applied");
@@ -8532,13 +8579,19 @@ mod tests {
             .expect("purge to snapshot");
         let deadline = || Instant::now() + std::time::Duration::from_secs(5);
         // Branch 2 (boundary) and branch 3 (inside purged prefix).
-        harness.wait_for_applied(boundary, deadline()).await.expect("boundary floor");
+        harness
+            .wait_for_applied(boundary, deadline())
+            .await
+            .expect("boundary floor");
         harness
             .wait_for_applied(bootstrap_id, deadline())
             .await
             .expect("purged-prefix floor");
         // Branch 1 (retained suffix).
-        harness.wait_for_applied(suffix_id, deadline()).await.expect("retained floor");
+        harness
+            .wait_for_applied(suffix_id, deadline())
+            .await
+            .expect("retained floor");
         // Divergent floors at reached indexes fail loudly.
         let error = harness
             .wait_for_applied(crafted_log_id(99, 9, suffix_id.index), deadline())
@@ -8549,14 +8602,14 @@ mod tests {
             .wait_for_applied(crafted_log_id(9, 9, boundary.index), deadline())
             .await
             .expect_err("divergent boundary floor");
-        assert!(
-            error.to_string().contains("purge boundary"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("purge boundary"), "{error}");
         // A future floor waits and times out Busy, never a hole error.
         let future = RootRangeLogId::new(boundary.leader_id, suffix_id.index + 5);
         let error = harness
-            .wait_for_applied(future, Instant::now() + std::time::Duration::from_millis(300))
+            .wait_for_applied(
+                future,
+                Instant::now() + std::time::Duration::from_millis(300),
+            )
             .await
             .expect_err("future floor times out");
         assert!(matches!(error, OpenDbError::Busy(_)), "{error}");
@@ -8582,7 +8635,9 @@ mod tests {
         {
             let state = harness.store.state.0.lock().await;
             assert!(
-                !state.rejections.contains_key(&log_id_key(&pruned_rejection)),
+                !state
+                    .rejections
+                    .contains_key(&log_id_key(&pruned_rejection)),
                 "B5 pruned the covered rejection"
             );
             assert!(covered.index > pruned_rejection.index);
@@ -8620,14 +8675,16 @@ mod tests {
         let wal_before = harness.published_prefix();
         let mut store = harness.store.clone();
         for entry in [applied_entry, rejected_entry] {
-            let stream =
-                futures::stream::iter(vec![Ok::<_, std::io::Error>((entry, None))]);
+            let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>((entry, None))]);
             store
                 .apply(stream)
                 .await
                 .expect("S1 redelivery rebuilds the response across the purge point");
         }
-        assert_eq!(harness.published_prefix().last_applied, wal_before.last_applied);
+        assert_eq!(
+            harness.published_prefix().last_applied,
+            wal_before.last_applied
+        );
         assert_eq!(harness.published_prefix().wal_len, wal_before.wal_len);
         harness.shutdown().await.expect("shutdown");
     }
@@ -8651,7 +8708,10 @@ mod tests {
             .expect("purge to snapshot");
         let mut reader = harness.store.state.clone();
         let ids_of = |entries: Vec<RootRangeEntry>| {
-            entries.into_iter().map(|entry| entry.log_id).collect::<Vec<_>>()
+            entries
+                .into_iter()
+                .map(|entry| entry.log_id)
+                .collect::<Vec<_>>()
         };
         // Straddling the purge point: only the retained suffix, no
         // fabricated prefix entries.
@@ -8723,7 +8783,10 @@ mod tests {
             .await
             .expect("applied snapshot after cycles");
         assert_eq!(pinned_before.replay().count, 12);
-        assert_eq!(pinned_before.replay().tail(), Some((TransactionId(109), LogicalTimestamp(209))));
+        assert_eq!(
+            pinned_before.replay().tail(),
+            Some((TransactionId(109), LogicalTimestamp(209)))
+        );
         harness.shutdown().await.expect("shutdown");
         let reopened = start_single_node_snapshot_harness(dir.path()).await;
         let recovered = reopened

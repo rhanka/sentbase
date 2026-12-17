@@ -839,19 +839,13 @@ impl RootRange {
             .snapshot_count
             .checked_sub(base.wal_base_count)
             .ok_or_else(|| {
-                OpenDbError::Storage(
-                    "selected snapshot count precedes wal_base count".to_owned(),
-                )
+                OpenDbError::Storage("selected snapshot count precedes wal_base count".to_owned())
             })? as usize;
-        if prefix.base_records != base.wal_base_count
-            || prefix.base_log_id != base.wal_base_log_id
+        if prefix.base_records != base.wal_base_count || prefix.base_log_id != base.wal_base_log_id
         {
             return Err(OpenDbError::Storage(format!(
                 "published wal_base ({:?}, {}) differs from the store wal_base ({:?}, {})",
-                prefix.base_log_id,
-                prefix.base_records,
-                base.wal_base_log_id,
-                base.wal_base_count
+                prefix.base_log_id, prefix.base_records, base.wal_base_log_id, base.wal_base_count
             )));
         }
         if records.len() < in_file_to_snapshot
@@ -1003,9 +997,7 @@ impl RootRange {
     ) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
         let cache = self.semantic_append_cache.lock().await;
         match &cache.snapshot {
-            Some(snapshot) if snapshot.wal_watermark() == wal_watermark => {
-                Ok(Arc::clone(snapshot))
-            }
+            Some(snapshot) if snapshot.wal_watermark() == wal_watermark => Ok(Arc::clone(snapshot)),
             // No view cached yet and nothing applied: the empty
             // prefix at the requested generation (a real published
             // `(generation, 0)` boundary of a fresh store).
@@ -3693,9 +3685,7 @@ mod tests {
             .published_prefix()
             .last_applied
             .expect("applied before purge");
-        peer.raft.trigger_purge_log(covered.index)
-            .await
-            .unwrap();
+        peer.raft.trigger_purge_log(covered.index).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             if peer.raft.purged_log_id_fixture().await == Some(covered) {
@@ -3705,9 +3695,7 @@ mod tests {
                 tokio::time::Instant::now() < deadline,
                 "manual purge was not reached"
             );
-            peer.raft.trigger_purge_log(covered.index)
-                .await
-                .unwrap();
+            peer.raft.trigger_purge_log(covered.index).await.unwrap();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -3748,7 +3736,11 @@ mod tests {
         let outcome = proposal.commit(vec![insert]).await.unwrap();
         assert!(matches!(outcome, LeaderCommitOutcome { applied: true, .. }));
         let snapshot = range.pin_semantic_snapshot().await.unwrap();
-        assert_eq!(snapshot.replay().count, 4, "bootstrap + create + two inserts");
+        assert_eq!(
+            snapshot.replay().count,
+            4,
+            "bootstrap + create + two inserts"
+        );
         peer.shutdown().await.unwrap();
     }
 }

@@ -568,11 +568,7 @@ impl Wal {
     /// decode, record count and strictly increasing `(tx_id, ts)` —
     /// with no retained-group matching, for spans whose base entries
     /// or base snapshot no longer exist.
-    pub fn strict_stream_summary(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> OpenDbResult<StrictStreamSummary> {
+    pub fn strict_stream_summary(&self, start: u64, end: u64) -> OpenDbResult<StrictStreamSummary> {
         strict_stream_summary_at(&self.path, start, end)
     }
 
@@ -624,11 +620,7 @@ impl Wal {
             .await
             .map_err(|error| storage_error(dest, "sync rotation staging file", error))?;
         if copied != len {
-            return Err(storage_error(
-                dest,
-                "copy wal suffix",
-                "short suffix copy",
-            ));
+            return Err(storage_error(dest, "copy wal suffix", "short suffix copy"));
         }
         Ok(copied)
     }
@@ -667,7 +659,9 @@ impl Wal {
             return Err(storage_error(
                 &self.path,
                 "install rotated wal",
-                format!("rotated wal length {physical} differs from expected suffix length {suffix_len}"),
+                format!(
+                    "rotated wal length {physical} differs from expected suffix length {suffix_len}"
+                ),
             ));
         }
         Ok(physical)
@@ -1043,7 +1037,10 @@ impl<'de> serde::de::Visitor<'de> for StrictTailVisitor {
         write!(formatter, "WAL group records with strictly increasing ids")
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut values: A,
+    ) -> Result<Self::Value, A::Error> {
         use serde::de::Error;
         let mut tail = self;
         while let Some(record) = values.next_element::<CommitRecord>()? {
@@ -3154,10 +3151,9 @@ mod tests {
             .unwrap();
         assert_eq!(verifier.offset(), suffix_start);
         let unused_legacy = || {
-            Err::<(
-                u64,
-                std::io::Cursor<Vec<u8>>,
-            ), std::io::Error>(std::io::Error::other("v2 frames need no legacy bytes"))
+            Err::<(u64, std::io::Cursor<Vec<u8>>), std::io::Error>(std::io::Error::other(
+                "v2 frames need no legacy bytes",
+            ))
         };
         verifier
             .verify_group(std::slice::from_ref(&second), unused_legacy)
@@ -3208,10 +3204,7 @@ mod tests {
             .await
             .unwrap();
         let error = wal.strict_stream_summary(0, total).unwrap_err();
-        assert!(
-            error.to_string().contains("strictly increasing"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("strictly increasing"), "{error}");
     }
 
     #[tokio::test]
@@ -3227,7 +3220,10 @@ mod tests {
 
         assert!(!wal.recovery_fence_present().await.unwrap());
         let tmp = directory.path().join("commit.wal.rotate.tmp");
-        let copied = wal.copy_suffix_to(first_len, total - first_len, &tmp).await.unwrap();
+        let copied = wal
+            .copy_suffix_to(first_len, total - first_len, &tmp)
+            .await
+            .unwrap();
         assert_eq!(copied, total - first_len);
         assert_eq!(fs::read(&tmp).await.unwrap(), full[first_len as usize..]);
         assert!(wal.copy_suffix_to(total, 1, &tmp).await.is_err());
