@@ -2167,7 +2167,8 @@ fn validate_persisted_state_matches_wal(
         && wal_unrotated > bound_value
     {
         return Err(corrupt(format!(
-            "wal_unrotated {wal_unrotated} exceeds candidate applied_wal_len {bound_value}"
+            "wal_unrotated {wal_unrotated} from snapshot wal_abs_offset {:?} exceeds candidate applied_wal_len {bound_value}",
+            selected_base.map(|base| base.wal_abs_offset)
         )));
     }
 
@@ -6013,6 +6014,38 @@ mod tests {
         )
     }
 
+    /// Like `selected_snapshot_store`, but the post-selection
+    /// rotation is forced to fail verification (F-9 cell), leaving
+    /// the transitional (b1) shape: selected snapshot, full WAL, no
+    /// `wal_base`, generation 1. The boundary/divergence tests
+    /// exercise R1'(b1) rebuild-agreement checks that only exist in
+    /// that shape (design section 8.6); post-rotation (b2) relies
+    /// on the snapshot file's own CRCs by design.
+    async fn selected_snapshot_store_unrotated(dir: &Path) -> (PathBuf, PathBuf, PathBuf, RootRangeLogId) {
+        let harness = start_single_node_snapshot_harness(dir).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let applied = harness
+            .published_prefix()
+            .last_applied
+            .expect("applied before snapshot");
+        harness.set_rotation_test_fail_verify();
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        let (_, generation_path) = wait_for_snapshot_generation(&harness, applied).await;
+        harness.shutdown().await.expect("shutdown unrotated selected store");
+        let root = dir.join("root-range");
+        (
+            root.join(RAFT_STORE_FILE),
+            root.join("commit.wal"),
+            generation_path,
+            applied,
+        )
+    }
+
     /// Append bytes past the verified WAL boundary `W`, the residue a
     /// failed startup must never truncate away (round7 style).
     async fn append_unpublished_suffix(wal_path: &Path) {
@@ -6237,12 +6270,16 @@ mod tests {
             .await
             .expect("recovered applied snapshot");
         assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+        // The post-selection rotation (lot 09d) already replaced the
+        // WAL with the suffix after `L_s` — empty here, the snapshot
+        // sits at the tail — so a standalone replay of the file can
+        // only return that suffix, never the full history.
         assert_eq!(
             RootRange::new(dir.path())
                 .replay()
                 .await
                 .expect("replay after restart"),
-            expected_replay
+            expected_replay[3..]
         );
         submit_snapshot_record(&reopened, snapshot_insert_record(16, 20, 2)).await;
 
@@ -6991,7 +7028,9 @@ mod tests {
             .expect("trigger snapshot build");
         wait_for_snapshot_generation(&harness, applied).await;
 
-        // B5 is the first v3 write, generation 1 included.
+        // B5 is the first v3 write; the post-selection rotation
+        // attempt (lot 09d) then adopts the base and bumps the
+        // generation to 2 in its closing persist.
         assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION_V3);
         let base = persisted_snapshot_base(dir.path()).expect("selection base after B5");
         assert_eq!(base.generation_index, applied.index);
@@ -7000,9 +7039,16 @@ mod tests {
         assert_eq!(base.tail_tx_id, Some(15));
         assert_eq!(base.tail_ts, Some(19));
         let document = read_state_document(&state_path).await;
-        assert_eq!(document["wal_generation"], serde_json::json!(1));
+        assert_eq!(document["wal_generation"], serde_json::json!(2));
+        let wal_base = document["wal_base"].clone();
+        assert_eq!(wal_base["applied_normal_count"], serde_json::json!(3));
+        assert_eq!(wal_base["wal_abs_offset"], serde_json::json!(wal_len));
+        assert_eq!(
+            wal_base["log_id"],
+            document["current_snapshot"]["last_log_id"],
+            "rotation adopted exactly the selected snapshot base"
+        );
         let object = document.as_object().expect("state object");
-        assert!(object.get("wal_base").is_none(), "no rotation in lot 09c");
         assert!(
             object.get("pending_snapshot_install").is_none(),
             "no install in lot 09c"
@@ -7134,8 +7180,11 @@ mod tests {
     #[tokio::test]
     async fn snapshot_boundary_mismatch_fails_before_mutation() {
         let dir = tempfile::tempdir().expect("create temp dir");
+        // The (b1) boundary checks under test only exist while the
+        // WAL is still full; force the post-selection rotation to
+        // fail so the store stays in the transitional shape.
         let (state_path, wal_path, generation_path, applied) =
-            selected_snapshot_store(dir.path()).await;
+            selected_snapshot_store_unrotated(dir.path()).await;
         let pristine = read_state_document(&state_path).await;
         let original_generation = fs::read(&generation_path)
             .await
@@ -7199,8 +7248,11 @@ mod tests {
         let mut document = pristine.clone();
         document["wal_generation"] = serde_json::json!(0);
         cases.push(("wal_generation", document));
+        // Generation 2 in a v3 document is legitimate after a
+        // rotation (the pristine document itself carries it); a
+        // v2 document carrying it is not: rotation writes v3 only.
         let mut document = pristine.clone();
-        document["wal_generation"] = serde_json::json!(2);
+        document["version"] = serde_json::json!(RAFT_STORE_VERSION);
         cases.push(("wal_generation", document));
         let mut document = pristine.clone();
         document
@@ -7210,6 +7262,7 @@ mod tests {
         cases.push(("wal_generation", document));
         let mut document = pristine.clone();
         document["version"] = serde_json::json!(RAFT_STORE_VERSION);
+        document["wal_generation"] = serde_json::json!(1);
         cases.push(("snapshot selection", document));
         // `wal_generation: 0` in a v2 document: generation 0 is the
         // reserved invalid watermark in any version, checked before
@@ -7258,15 +7311,25 @@ mod tests {
             "old_wal_len": 1,
         });
         cases.push(("both a pending WAL rotation", document));
+        // A wal_base ahead of the selected snapshot (count beyond
+        // `A_s`) is the still-invalid shape; a consistent wal_base
+        // is the normal post-rotation document and opens cleanly.
         let mut document = pristine.clone();
         document["wal_base"] = serde_json::json!({
             "log_id": pristine["current_snapshot"]["last_log_id"],
-            "applied_normal_count": 0,
+            "applied_normal_count": 99,
             "wal_abs_offset": 0,
         });
         cases.push(("wal_base", document));
+        // A purge marker exactly at `L_s` is legitimate after a
+        // purge (lot 09d); ahead of the selection it is corruption.
         let mut document = pristine.clone();
-        document["last_purged_log_id"] = pristine["current_snapshot"]["last_log_id"].clone();
+        let mut ahead = pristine["current_snapshot"]["last_log_id"].clone();
+        let covered_index = pristine["snapshot_base"]["generation_index"]
+            .as_u64()
+            .expect("generation index");
+        ahead["index"] = serde_json::json!(covered_index + 1);
+        document["last_purged_log_id"] = ahead;
         cases.push(("purge marker", document));
 
         append_unpublished_suffix(&wal_path).await;
@@ -7442,6 +7505,11 @@ mod tests {
             .published_prefix()
             .last_applied
             .expect("applied log id before snapshot");
+        // Keep the transitional (b1) shape: the rebuild-vs-snapshot
+        // agreement checks under test only exist while a genesis
+        // replay survives (design section 8.6); post-rotation (b2)
+        // treats the snapshot as authoritative by design.
+        harness.set_rotation_test_fail_verify();
         harness
             .trigger_snapshot()
             .await
