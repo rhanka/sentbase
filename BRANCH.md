@@ -3,7 +3,7 @@
 ## Objective
 Build lot ODB-RAFT-09d of `docs/specs/2026-12-16-raft-snapshots-design.md`
 (r4, section 12 lot 09d; sections 2.5/S-8, 7.1-7.3, 8.5, 8.6 R0'(b)/R1'(b2))
-stacked on lot 09c (`feat/raft-snapshot-select-v3`, PR #116): real
+based on `origin/main` after lots 09a–09c: real
 `RaftLogStorage::purge` (P1-P3, candidate-first persist, exact-key rejection
 pruning, no configuration gate — Rule S-8: no peer/policy/transient `Err`
 reaches openraft from purge), WAL rotation W1-W4 decoupled from the purge
@@ -18,9 +18,8 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
 
 ## Scope / Guardrails
 - Scope limited to the paths below. Make-only workflow; worktree
-  `tmp/raft09d` on branch `feat/raft-snapshot-purge`, stacked on
-  `feat/raft-snapshot-select-v3`. Never push, never rebase.
-- Commits via `make commit SCOPE_RANGE=origin/feat/raft-snapshot-select-v3..HEAD`
+  `tmp/raft09d` on branch `feat/raft-snapshot-purge-v2` (PR #117). Never push, never rebase.
+- Commits via `make commit SCOPE_RANGE=origin/main...HEAD`
   with selective `git add` by name; no AI attribution.
 - ZERO PYTHON (no python, python3, or any Python script, in any form).
   Node or shell only.
@@ -57,6 +56,7 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
   - `crates/opendb-node/src/database.rs` (watermark pair +
     `append_guarded_sequenced` guard reorder only, plus its tests)
   - `.h2a/RAFT09D-REPORT.md` (builder report)
+  - `.h2a/RAFT09D-FIX1-REPORT.md` (review fixes and validation)
 - **Audit-declared conditional paths** (grep audit completed before any
   edit; touch only a compile-forced one-line fix, and only in the shape
   the audit names):
@@ -120,3 +120,7 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
   `append_guarded_sequenced` reorder; `begin_proposal_until` pair loop.
 - [ ] **Tests + gates** — every 09d acceptance item; gates one at a time
   inside the locks; report; `make clean-target`.
+
+## Hydrogen review follow-up
+- [x] R1'(b2) checks every retained snapshot boundary ID. Exercise a blank
+  boundary, a retained rejection with its key pruned and both purge points.

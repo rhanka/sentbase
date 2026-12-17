@@ -1895,6 +1895,12 @@ fn log_id_key(log_id: &RootRangeLogId) -> String {
     format!("{log_id:?}")
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count only the synchronous validation pass on this test's thread.
+    static DISPOSITION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Design §3.4 S2 disposition of one normal command against the applied
 /// prefix `prefix` (whose length is `A`): wrong `base_records` or invalid
 /// records deterministically reject. Legacy entries (`base_records`
@@ -1904,6 +1910,8 @@ fn group_disposition(
     prefix: &SemanticReplay,
     command: &RootRangeCommand,
 ) -> Result<Option<SemanticReplay>, String> {
+    #[cfg(test)]
+    DISPOSITION_CALLS.set(DISPOSITION_CALLS.get() + 1);
     if let Some(base) = command.base_records
         && base != prefix.count as u64
     {
@@ -2282,28 +2290,22 @@ fn validate_persisted_state_matches_wal(
                 )));
             }
             last = Some(entry.log_id);
+            // Both (b1) and (b2) require the full boundary ID even for
+            // blank and membership entries, which have no disposition.
+            if let Some(snapshot) = &decoded
+                && index == snapshot.header.last_log_id.index
+                && entry.log_id != snapshot.header.last_log_id
+            {
+                return Err(corrupt(format!(
+                    "retained entry {index} has log id {} but the selected snapshot covers {}",
+                    entry.log_id, snapshot.header.last_log_id
+                )));
+            }
             if let EntryPayload::Normal(command) = &entry.payload {
                 if strict_stream_mode {
-                    // R1'(b2)/(c): entries at or below `L_s` get only
-                    // envelope (already validated at load), contiguity
-                    // (the counter above) and full-ID equality at
-                    // `L_s` when present; suffix entries are threaded
-                    // through the snapshot replay and checked against
-                    // the persisted rejection map directly.
-                    let ls_index = snapshot_index.expect("(b2) has a selected snapshot");
-                    if index <= ls_index {
-                        if index == ls_index
-                            && entry.log_id
-                                != decoded.as_ref().expect("(b2) decoded").header.last_log_id
-                        {
-                            return Err(OpenDbError::Storage(format!(
-                                "root range raft state {} retained entry {index} has log id {} but the selected snapshot covers {}",
-                                state_path.display(),
-                                entry.log_id,
-                                decoded.as_ref().expect("(b2) decoded").header.last_log_id
-                            )));
-                        }
-                    } else {
+                    // B5 pruned covered rejection keys. Only the suffix
+                    // can be replayed against the selected snapshot.
+                    if index > snapshot_index.expect("(b2) has a selected snapshot") {
                         let suffix = suffix_prefix
                             .as_mut()
                             .expect("suffix prefix exists with a snapshot");
@@ -2482,14 +2484,6 @@ fn validate_persisted_state_matches_wal(
                 && let Some(decoded_snapshot) = &decoded
                 && index == decoded_snapshot.header.last_log_id.index
             {
-                if entry.log_id != decoded_snapshot.header.last_log_id {
-                    return Err(OpenDbError::Storage(format!(
-                        "root range raft state {} retained entry {index} has log id {} but the selected snapshot covers {}",
-                        state_path.display(),
-                        entry.log_id,
-                        decoded_snapshot.header.last_log_id
-                    )));
-                }
                 let snapshot_tail = match (
                     decoded_snapshot.header.tail_tx_id,
                     decoded_snapshot.header.tail_ts,
@@ -8009,26 +8003,55 @@ mod tests {
 
     #[tokio::test]
     async fn purged_but_unrotated_restart_recovers_through_strict_stream() {
+        for retain_rejection in [true, false] {
+            check_unrotated_restart(retain_rejection).await;
+        }
+    }
+
+    async fn check_unrotated_restart(retain_rejection: bool) {
         let dir = tempfile::tempdir().expect("create temp dir");
         let harness = start_single_node_snapshot_harness(dir.path()).await;
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
         submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let insert = harness.published_prefix().last_applied.unwrap();
+        let (rejected, _) =
+            submit_snapshot_rejected(&harness, snapshot_insert_record(16, 20, 2)).await;
+        // A new leader's initial blank becomes L_s. Purge to L_s - 1
+        // or one earlier so the rejected command itself survives B5.
+        harness.shutdown().await.unwrap();
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        poll_store_state(&harness, "leader blank", |state| {
+            state.last_applied.is_some_and(|id| id.index > rejected.index)
+        })
+        .await;
+        let purge_to = if retain_rejection { insert } else { rejected };
         let applied = harness.published_prefix().last_applied.expect("applied");
+        assert_eq!(applied.index, rejected.index + 1);
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.rejections.contains_key(&log_id_key(&rejected)));
+            assert!(matches!(
+                state.logs.read(applied.index).unwrap().unwrap().payload,
+                EntryPayload::Blank
+            ));
+        }
         // Force both the post-B5 rotation and the post-purge rotation
         // to fail before the rename: purge succeeds, wal_base stays
         // absent (the F-9 cell).
         harness.set_rotation_test_fail_verify();
         harness.trigger_snapshot().await.expect("trigger snapshot");
-        wait_for_snapshot_generation(&harness, applied).await;
+        let (_, generation) = wait_for_snapshot_generation(&harness, applied).await;
         harness.set_rotation_test_fail_verify();
         direct_log_store(&harness)
-            .purge(applied)
+            .purge(purge_to)
             .await
             .expect("purge succeeds although rotation fails");
         {
             let state = harness.store.state.0.lock().await;
-            assert_eq!(state.last_purged_log_id, Some(applied));
+            assert_eq!(state.last_purged_log_id, Some(purge_to));
+            assert_eq!(state.logs.id(rejected.index).is_some(), retain_rejection);
+            assert!(!state.rejections.contains_key(&log_id_key(&rejected)));
             assert!(state.wal_base.is_none(), "rotation never renamed");
             assert_eq!(state.wal_generation, 1);
             assert!(
@@ -8048,6 +8071,30 @@ mod tests {
         harness.shutdown().await.expect("shutdown");
         assert!(persisted_wal_base(dir.path()).is_none());
 
+        // Keep a real suffix so the exact last_applied check cannot
+        // mask a skipped full-ID check on the retained blank.
+        let state_path = dir.path().join("root-range").join(RAFT_STORE_FILE);
+        let wal_path = dir.path().join("root-range/commit.wal");
+        let pristine = read_state_document(&state_path).await;
+        let mut wrong = pristine.clone();
+        wrong["logs"][applied.index.to_string()]["log_id"] =
+            serde_json::json!(crafted_log_id(99, 9, applied.index));
+        write_state_document(&state_path, &wrong).await;
+        assert_open_fails_before_mutation(
+            dir.path(),
+            &state_path,
+            &wal_path,
+            &generation,
+            "but the selected snapshot covers",
+        )
+        .await;
+        write_state_document(&state_path, &pristine).await;
+        let persisted = RetainedLog::load(std::fs::File::open(&state_path).unwrap()).unwrap();
+        DISPOSITION_CALLS.set(0);
+        validate_persisted_state_matches_wal(&RootRange::new(dir.path()), &state_path, &persisted)
+            .expect("strict stream with pruned rejection");
+        assert_eq!(DISPOSITION_CALLS.get(), 1, "only the applied suffix");
+
         // Fence the WAL so the startup rotation attempt also defers;
         // recovery itself must succeed through R1'(b2) with wal_base
         // still absent.
@@ -8065,7 +8112,7 @@ mod tests {
 
         // A replayed purge retries rotation (P3) and now succeeds.
         direct_log_store(&reopened)
-            .purge(applied)
+            .purge(purge_to)
             .await
             .expect("replayed purge rotates");
         assert_eq!(
