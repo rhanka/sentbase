@@ -126,3 +126,4 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
   boundary, a retained rejection with its key pruned and both purge points.
 - [x] Verify W4 rejects apply in both closing failure modes and preserves
   the nonempty WAL suffix byte for byte through restart.
+- [x] Validate R0'(b) intent version, selection, base and span before choosing either WAL length.

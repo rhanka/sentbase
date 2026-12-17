@@ -2076,6 +2076,38 @@ fn validate_persisted_state_matches_wal(
     let mut intent_resolved = false;
     if let Some(intent) = &persisted.pending_wal_rotation {
         intent_resolved = true;
+        let (RAFT_STORE_VERSION_V3, Some(ls), Some(base)) =
+            (persisted.version, selected_log_id, selected_base)
+        else {
+            return Err(corrupt(
+                "pending WAL rotation requires a selected snapshot in format v3".to_owned(),
+            ));
+        };
+        if intent.new_wal_base.log_id != ls
+            || intent.new_wal_base.applied_normal_count != base.applied_normal_count
+            || intent.new_wal_base.wal_abs_offset != base.wal_abs_offset
+        {
+            return Err(corrupt(
+                "pending WAL rotation new_wal_base disagrees with the selected snapshot base"
+                    .to_owned(),
+            ));
+        }
+        let old_abs = persisted
+            .wal_base
+            .as_ref()
+            .map(|wal_base| wal_base.wal_abs_offset)
+            .unwrap_or(0);
+        let rotated_span = base
+            .wal_abs_offset
+            .checked_sub(old_abs)
+            .ok_or_else(|| corrupt("pending WAL rotation base precedes wal_base".to_owned()))?;
+        if intent.suffix_len.checked_add(rotated_span) != Some(intent.from_wal_len) {
+            return Err(corrupt(format!(
+                "pending WAL rotation lengths are inconsistent: suffix {} + rotated span {rotated_span} != from_wal_len {}",
+                intent.suffix_len, intent.from_wal_len
+            )));
+        }
+
         if persisted.applied_wal_len != Some(intent.from_wal_len) {
             return Err(corrupt(format!(
                 "pending WAL rotation from_wal_len {} disagrees with persisted applied_wal_len {:?}",
@@ -2089,36 +2121,6 @@ fn validate_persisted_state_matches_wal(
         } else if physical == intent.suffix_len {
             // Renamed but the final persist is missing (or was
             // reported failed): adopt the intent's base exactly.
-            let (Some(ls), Some(base)) = (selected_log_id, selected_base) else {
-                return Err(corrupt(
-                    "pending WAL rotation adopts a suffix WAL without a selected snapshot"
-                        .to_owned(),
-                ));
-            };
-            if intent.new_wal_base.log_id != ls
-                || intent.new_wal_base.applied_normal_count != base.applied_normal_count
-                || intent.new_wal_base.wal_abs_offset != base.wal_abs_offset
-            {
-                return Err(corrupt(
-                    "pending WAL rotation new_wal_base disagrees with the selected snapshot base"
-                        .to_owned(),
-                ));
-            }
-            let old_abs = persisted
-                .wal_base
-                .as_ref()
-                .map(|wal_base| wal_base.wal_abs_offset)
-                .unwrap_or(0);
-            let rotated_span = base
-                .wal_abs_offset
-                .checked_sub(old_abs)
-                .ok_or_else(|| corrupt("pending WAL rotation base precedes wal_base".to_owned()))?;
-            if intent.suffix_len.checked_add(rotated_span) != Some(intent.from_wal_len) {
-                return Err(corrupt(format!(
-                    "pending WAL rotation lengths are inconsistent: suffix {} + rotated span {rotated_span} != from_wal_len {}",
-                    intent.suffix_len, intent.from_wal_len
-                )));
-            }
             resolved_generation = persisted_generation.checked_add(1).ok_or_else(|| {
                 corrupt("wal_generation overflow adopting a rotated WAL".to_owned())
             })?;
@@ -7266,6 +7268,72 @@ mod tests {
             selected_snapshot_store(dir.path()).await;
         let pristine = read_state_document(&state_path).await;
         let ls_json = pristine["current_snapshot"]["last_log_id"].clone();
+
+        // The old WAL length matches exactly. Without the v3 selection
+        // check R0' would clear this intent and R3' would rewrite the file.
+        let other = tempfile::tempdir().unwrap();
+        let (path, wal, generation, _) = selected_snapshot_store_unrotated(other.path()).await;
+        let mut intent = read_state_document(&path).await;
+        let len = fs::metadata(&wal).await.unwrap().len();
+        assert_eq!(intent["applied_wal_len"], len);
+        intent["pending_wal_rotation"] = serde_json::json!({
+            "from_wal_len": len,
+            "suffix_len": 0,
+            "new_wal_base": {
+                "log_id": intent["current_snapshot"]["last_log_id"],
+                "applied_normal_count": intent["snapshot_base"]["applied_normal_count"],
+                "wal_abs_offset": len,
+            },
+        });
+        let mut missing = intent.clone();
+        missing["current_snapshot"] = serde_json::Value::Null;
+        missing.as_object_mut().unwrap().remove("snapshot_base");
+        for version in [RAFT_STORE_VERSION_V3, RAFT_STORE_VERSION] {
+            missing["version"] = serde_json::json!(version);
+            if version == RAFT_STORE_VERSION {
+                missing.as_object_mut().unwrap().remove("wal_generation");
+            }
+            write_state_document(&path, &missing).await;
+            assert_open_fails_before_mutation(
+                other.path(),
+                &path,
+                &wal,
+                &generation,
+                "pending WAL rotation requires a selected snapshot",
+            )
+            .await;
+        }
+        for renamed in [false, true] {
+            if renamed {
+                fs::write(&wal, []).await.unwrap();
+            }
+            let mut wrong = intent.clone();
+            wrong["pending_wal_rotation"]["new_wal_base"]["applied_normal_count"] =
+                serde_json::json!(99);
+            write_state_document(&path, &wrong).await;
+            assert_open_fails_before_mutation(
+                other.path(),
+                &path,
+                &wal,
+                &generation,
+                "new_wal_base disagrees",
+            )
+            .await;
+            let mut wrong = intent.clone();
+            wrong["pending_wal_rotation"]["suffix_len"] = serde_json::json!(1);
+            if renamed {
+                fs::write(&wal, [0]).await.unwrap();
+            }
+            write_state_document(&path, &wrong).await;
+            assert_open_fails_before_mutation(
+                other.path(),
+                &path,
+                &wal,
+                &generation,
+                "rotation lengths are inconsistent",
+            )
+            .await;
+        }
 
         let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
         let mut document = pristine.clone();
