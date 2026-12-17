@@ -1769,6 +1769,13 @@ impl RootRangePeerServer {
         self.raft.trigger_purge_log(upto).await
     }
 
+    /// The persisted purge point (lot 09d test surface), for polling
+    /// completion of a queued manual purge.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn purged_log_id_fixture(&self) -> Option<crate::raft::RootRangeLogId> {
+        self.raft.purged_log_id_fixture().await
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await
@@ -3625,5 +3632,123 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Lot 09d fence re-run (design section 8.5): a proposal prepared
+    /// before a purge + WAL rotation must still commit afterwards —
+    /// its pinned snapshot Arc keeps the base valid and no stale
+    /// bare-length comparison may fire. A proposal begun after the
+    /// rotation samples the new watermark pair.
+    #[tokio::test]
+    async fn proposal_commits_across_purge_and_rotation_between_prepare_and_enqueue() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = RootRange::new_raft_backed(
+            directory.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        peer.initialize_cluster().await.unwrap();
+        peer.wait_for_leader(0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        bootstrap(&range).await;
+        let create = CommitRecord::new(
+            TransactionId(1),
+            LogicalTimestamp(1),
+            vec![Mutation::CreateTable {
+                table: "rotation_fence".to_owned(),
+                columns: id_columns(),
+            }],
+        );
+        range
+            .begin_proposal(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .commit(vec![create])
+            .await
+            .unwrap();
+
+        // Prepare a proposal, then inject snapshot + purge +
+        // rotation between prepare and enqueue.
+        let proposal = range.begin_proposal(Duration::from_secs(3)).await.unwrap();
+        peer.raft.trigger_snapshot().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if peer.raft.published_prefix().wal_generation >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post-selection rotation was not published"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let covered = peer
+            .raft
+            .published_prefix()
+            .last_applied
+            .expect("applied before purge");
+        peer.raft.trigger_purge_log(covered.index)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if peer.raft.purged_log_id_fixture().await == Some(covered) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "manual purge was not reached"
+            );
+            peer.raft.trigger_purge_log(covered.index)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let insert = CommitRecord::new(
+            TransactionId(0),
+            LogicalTimestamp(0),
+            vec![Mutation::InsertRow {
+                table: "rotation_fence".to_owned(),
+                key: "1".to_owned(),
+                values: vec![ColumnValue {
+                    column: "id".to_owned(),
+                    value: Value::Int64(1),
+                }],
+            }],
+        );
+        let outcome = proposal.commit(vec![insert]).await.unwrap();
+        assert!(
+            matches!(outcome, LeaderCommitOutcome { applied: true, .. }),
+            "proposal held across rotation commits: {outcome:?}"
+        );
+
+        // A fresh proposal samples the rotated watermark pair and
+        // commits against the suffix WAL.
+        let proposal = range.begin_proposal(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(proposal.snapshot.wal_watermark().0, 2);
+        let insert = CommitRecord::new(
+            TransactionId(0),
+            LogicalTimestamp(0),
+            vec![Mutation::InsertRow {
+                table: "rotation_fence".to_owned(),
+                key: "2".to_owned(),
+                values: vec![ColumnValue {
+                    column: "id".to_owned(),
+                    value: Value::Int64(2),
+                }],
+            }],
+        );
+        let outcome = proposal.commit(vec![insert]).await.unwrap();
+        assert!(matches!(outcome, LeaderCommitOutcome { applied: true, .. }));
+        let snapshot = range.pin_semantic_snapshot().await.unwrap();
+        assert_eq!(snapshot.replay().count, 4, "bootstrap + create + two inserts");
+        peer.shutdown().await.unwrap();
     }
 }
