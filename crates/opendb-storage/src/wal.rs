@@ -815,6 +815,14 @@ impl RetainedWalVerifier<'_> {
         Ok(())
     }
 
+    /// Byte offset consumed so far: the end of the last verified frame
+    /// group. Snapshot-aware startup (design section 8.6, R1'(b1))
+    /// compares it against the persisted absolute WAL boundary at the
+    /// snapshot point.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
     pub fn finish(self) -> OpenDbResult<u64> {
         if self.exact && self.offset != self.bound {
             return Err(storage_error(
