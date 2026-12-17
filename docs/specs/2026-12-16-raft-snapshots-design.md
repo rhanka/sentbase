@@ -1,7 +1,7 @@
 # Raft snapshots and log compaction (ODB-RAFT-09)
 
-Date: 2026-12-16 (revision r3, same date; see "Revision r2 — review disposition",
-part r3)
+Date: 2026-12-16 (revision r4, same date; see "Revision r2 — review disposition",
+parts r3 and r4)
 Status: design for owner review. No implementation in this branch.
 Base: `origin/main` (`e13d4f1`), worktree `tmp/raft09`, branch `docs/raft-snapshots-design`.
 Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
@@ -9,9 +9,12 @@ Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
 Revision r2 folds in a cross-family design review (7 P0 / 5 P1 / 4 P2) and a code
 review of lots 09a-09c built on r1 (09a approved; 09b/09c changes requested).
 Revision r3 folds in the round-2 review of r2 (four round-1 findings only
-partial, plus new 2 P0 / 3 P1 / 2 P2). Every finding was re-verified against
+partial, plus new 2 P0 / 3 P1 / 2 P2). Revision r4 folds in the round-3
+review of r3 (VERDICT: CHANGES with no P0 left: all round-1 and round-2
+findings closed, one new P1 in the §10.1 gate predicates and two P2
+precision items). Every finding was re-verified against
 the sources before it changed this text; the disposition section near the end
-lists each finding, its verdict, and where r2/r3 address it. Owner decisions
+lists each finding, its verdict, and where r2/r3/r4 address it. Owner decisions
 D-1..D-8 (section 14) are unchanged.
 
 ## 1. Problem and goal
@@ -2702,14 +2705,17 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   stays green. A future openraft upgrade that changes this contract must
   re-verify §2.5 before any of it is relaxed.
 
-## Revision r2 — review disposition (with part r3)
+## Revision r2 — review disposition (with parts r3 and r4)
 
 r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
 5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
 09c (CHANGES), and the conductor's F-1 note. Part r3 at the end of this
 section responds to the round-2 review of r2 (VERDICT: CHANGES: round-1
 P0-1, P0-3, P0-7, P1-1 only partial, plus new 2 P0 / 3 P1 / 2 P2, cited
-there as R2-P0-1 etc. to keep the reused numbers unambiguous). Every
+there as R2-P0-1 etc. to keep the reused numbers unambiguous). Part r4
+after it responds to the round-3 review of r3 (VERDICT: CHANGES with no P0
+left: all 16 round-1 and all 7 round-2 findings closed, plus new 1 P1 /
+2 P2, cited there as R3-P1-1 etc.). Every
 finding was re-verified against `openraft 0.10.2` sources and this repo
 before it changed the text. "Accepted" means the finding is correct and
 the revision adopts its fix (with the noted modifications where the
@@ -2805,6 +2811,36 @@ purge creates none), and R2-P0-2 only chooses which sound check runs per
 restart state — so no new owner question arises from r3; OQ-1/OQ-2 remain
 the only open confirmations.
 
+### Part r4 — round-3 review of r3
+
+Verification posture for this part: the round-3 review marked every
+round-1 (16) and round-2 (7) finding closed and confirmed the OQ-1/OQ-2
+safety paragraphs unchanged; r4 spot-checked those closures (gate-free
+`purge`, R1'(b1)/(b2) split, looping forwarder, W4/I4 any-failure
+`apply_failed`, install slot clear/retire, `wal_generation` document
+shape) and re-verified each new finding against the vendored
+`openraft-0.10.2` sources, `crates/opendb-node/src/config.rs`,
+`crates/opendb-consensus` on this branch, and built lot 09c in
+`tmp/raft09c` before it changed the text. No round-3 finding was found
+wrong; two fixes refine the review's concrete fix where the literal form
+would still lose a case, noted inline.
+
+| ID | Verdict | Where r4 addresses it |
+|---|---|---|
+| All round-1 (16) and round-2 (7) findings | Confirmed closed; no r4 text change | Accepted as verified by the round-3 disposition check after the spot-checks above. The r4 edits below touch only the three new findings; D-1..D-8 unchanged and the ODS1 format stays frozen (no 09a follow-up beyond the pre-09e hardening already listed) |
+| R3-P1-1 §10.1 predicates make "permitted + builds off" unreachable | Accepted | §9.2 (gate sentence), §10.1 (both table rows + `validate_snapshot_gates()`/predicate paragraph: test switch on in a fixture build grants permission alone, `OPENDB_RAFT_SNAPSHOTS=on` refused in shipping builds and whenever the test switch is off, `snapshot_build_enabled() == snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on`), §12 09e/09f/09g (regression cells now name the `TEST=on` + `RAFT_SNAPSHOTS=off/on` combinations). Verified against `config.rs`: `validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on` unconditionally (one forwarding capability), `forward_test_enabled()` is test-switch-plus-`TEST_FORWARD_AUTH_ENABLED`; r3's "master *or* test switch" forced `snapshots_permitted() ⇒ snapshot_build_enabled()`, contradicting Rule S-7's second mode and the 09e/09f/09g cells. OQ-2 is not decided by this fix: §10.1 states option 2's predicate default and the spec still proceeds with recommended option 1 |
+| R3-P2-1 single-shot `watchdog_pending` drain can drop a trigger | Accepted; both review alternatives combined | §6.1 (forwarder never clears the flag), §6.3 cases 1-3 (flag survives handoff/deferral; cleared at case-3 spawn, consumed with failure re-arm at preflight), §6.3 B5 step 3 (conditional stale-clear *iff* below the new armed level), §6.3 B6 (loop on `has_completed_snapshot() \|\| has_watchdog_pending()`, actionable-pending definition), §12 09b item 1 + 09f change/acceptance (drain-window regression + both B5 races). Verified in `core/sm/worker.rs` (`try_create_snapshot_builder(false)` awaited, builder spawned, `BuildSnapshotDone(Some)` sent only after `build_snapshot()` returns), `engine/engine_impl.rs` (`on_building_snapshot_done` clears the flag), `engine/handler/snapshot_handler/mod.rs` (`trigger_snapshot` returns `false` while building) and `core/raft_core.rs` (`RaftMsg` drained before notifications). Neither alternative alone suffices — consume-on-spawn without the predicate retry still drops the single shot, retry without a store-side consume point spins — and the review's unconditional B5 clear would lose a full threshold accrued during the encode, hence the conditional form |
+| R3-P2-2(1) 09c rework omits `PendingWalRotation.new_wal_base` and `pending_snapshot_install` fields | Accepted | §12 09c "As built" + rework item 4 (defines `WalBase`/`PendingSnapshotInstall` *and* adds `new_wal_base: WalBase`, `wal_base: Option<WalBase>`, `pending_snapshot_install: Option<PendingSnapshotInstall>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`, non-null rejected until 09d/09e; golden-test key sets updated). Verified in `tmp/raft09c` `raft.rs`: `PendingWalRotation` holds only `from_wal_len`/`suffix_len` and `PersistedRootRangeRaftStoreState` holds neither `wal_base`/`wal_generation` nor `pending_snapshot_install` — without the field the item's own `Some` acceptance document would deserialize by ignoring the key |
+| R3-P2-2(2) 09c rework omits the suffix check in the prefix `Err` arm | Accepted | §12 09c rework item 1 (suffix `group_disposition(root_range, suffix, command)` for every `index > L_s.index` in both arms; `Err(_) => {}` removed; identical-reason threading) + acceptance (both-arms divergence). Verified in the built threading loop: the suffix call sits only under prefix `Ok`, the `Err(reason)` arm matches the rejection map and never consults `suffix`; `group_disposition` returns `Result<Option<SemanticReplay>, String>`, so agreement is an `Ok`/`Err(reason)` equality check per §8.6 R1'(c) |
+| R3-P2-2(3) R0' persists before R1' validates (vs R3' intent cleanup) | Accepted; precision tightened | §7.3 (rotation recovery), §8.3 I4 (install recovery), §8.6 R0' (in-memory candidate tuple; persists/truncates/unlinks nothing) + R3' (single durable persist). Verified: r3's three texts contradicted §8.6's own fail-before-persist header, so bit-rot found by R1' would still have rewritten `raft-state.json`. Tightenings beyond the review's one-liner: `wal_generation` bumps only on the renamed-WAL adoption arms (never-replaced arms keep the watermark), the rotation `.tmp` is left for R3' reclaim instead of discarded in R0', and the startup slot-clear/retire wording now matches a fresh process (empty slot; unlink at R3'). Idempotence holds because R2' leaves exactly the WAL length R0' tests |
+| OQ-1/OQ-2 safety check (no option introduces data loss or a `Fatal` crash once `purge` is gate-free) | Accepted; no change to the questions | Safety paragraphs under "Open questions" stand as written; r4 only advances "at r3" to "at r4" there and states OQ-2 option 2's predicate consequence in §10.1 so the still-open choice stays implementable either way. Recommended options retained |
+
+Rejected round-3 findings: none. R3-P1-1 restores a mode D-6/Rule S-7
+already decided (it does not pick an OQ-2 option), and the two P2s change
+no safety trade — one is trigger liveness, the other rework/startup
+precision — so no new owner question arises from r4; OQ-1/OQ-2 remain the
+only open confirmations.
+
 ## Open questions for the owner (r2)
 
 D-1..D-8 (§14) stand as decided. Two r2 mechanisms implement a decided
@@ -2812,11 +2848,12 @@ intent differently from the text the owner approved, because the approved
 mechanism proved unimplementable or incomplete on openraft 0.10.2. The spec
 above already proceeds with the recommended option in each case (lots before
 09f do not depend on the answers); these questions ask the owner to confirm
-or override before 09f/09e bake them in. **At r3 both questions are still
+or override before 09f/09e bake them in. **At r4 both questions are still
 unanswered; the recommended options are retained, and each question below
 states how the spec stays safe under every option** (round-2 review safety
-assessment, re-verified in r3 after the purge-gating fix: no option below
-introduces data loss or a `Fatal` path).
+assessment, re-verified in r3 after the purge-gating fix and confirmed
+unchanged by the round-3 review and the r4 §10.1 predicate fix: no option
+below introduces data loss or a `Fatal` path).
 
 - **OQ-1 (D-3 mechanism) — build suppression leaves a first-purge window.**
   Decided intent: "block all purge while an incapable voter exists."
@@ -3061,6 +3098,36 @@ Additional r3 verification (same posture — source readings, this lane):
   maximum restored generation, with last-assigned semantics); this repo
   `root_range.rs` single-entry `semantic_append_cache` (latest view only,
   for the OQ-1 option-3 cost).
+
+Additional r4 verification (same posture — source readings, this lane):
+
+- This repo: `crates/opendb-node/src/config.rs`
+  (`validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on`
+  unconditionally, including in fixture builds; `forward_test_enabled()`
+  is test-switch plus the build constant;
+  `TEST_FORWARD_AUTH_ENABLED = cfg!(feature = "test-forward-auth")` in
+  `crates/opendb-consensus/src/lib.rs`) against every
+  `snapshots_permitted()`/`snapshot_build_enabled()` consumer in this
+  spec (Rule S-7, §7.2, §9.2, §10.1, 09e/09f/09g).
+- openraft 0.10.2: `core/sm/worker.rs` (`build_snapshot` awaits
+  `try_create_snapshot_builder(false)`, sends `BuildSnapshotDone(None)`
+  on deferral, otherwise spawns `builder.build_snapshot()` and sends
+  `BuildSnapshotDone(Some(meta))` from the spawned task),
+  `engine/engine_impl.rs` (`on_building_snapshot_done` clears
+  `building_snapshot`), `engine/handler/snapshot_handler/mod.rs`
+  (`trigger_snapshot` returns `false` while building),
+  `raft/trigger.rs` (manual snapshot queues `ExternalCommand::Snapshot`),
+  `core/raft_core.rs` (loop drains `RaftMsg` before notifications;
+  `handle_state_machine_result` applies `BuildSnapshotDone`).
+- Built lot 09c re-read for the r4 precision questions: `tmp/raft09c`
+  `raft.rs` (`SnapshotBase`/`PendingWalRotation` shapes —
+  `new_wal_base` absent; `PersistedRootRangeRaftStoreState` field set —
+  no `wal_base`/`wal_generation`/`pending_snapshot_install`; the
+  R1'(b) threading loop — suffix `group_disposition` only under prefix
+  `Ok` with `Err(_) => {}`, prefix `Err(reason)` arm map-only;
+  `group_disposition` signature and `Ok(Some)`/`Ok(None)`/`Err(reason)`
+  meanings; startup rejects a present `pending_wal_rotation` but has no
+  install-intent field to reject).
 
 
 

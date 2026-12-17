@@ -80,6 +80,21 @@ implementation in this branch.
         D-1..D-8 unchanged; ODS1 frozen (no 09a format change).
   - [x] Lot gate: `make scope-check` before each commit (via `make commit`); report in
         `.h2a/RAFT09-DESIGN-R3-REPORT.md` (ignored path, not committed). No push.
+- [x] **Lot 1d — Revision r4 after round-3 review of r3**
+  - [x] Re-verify every round-3 finding (all round-1/round-2 closed, no P0 left; new
+        1 P1 / 2 P2, OQ safety check) against openraft 0.10.2, `crates/opendb-node`
+        `config.rs`, `crates/opendb-consensus` and built lot 09c in `tmp/raft09c`;
+        none rejected.
+  - [x] Revise the spec: §10.1 predicates make "permitted + builds off" reachable
+        (test switch grants permission alone; build switch alone toggles building),
+        watchdog drained through the forwarder predicate loop (consume-on-spawn,
+        conditional B5 stale-clear), 09c rework names `new_wal_base` /
+        `pending_snapshot_install` fields and the both-arms suffix check, R0'
+        resolves intents in memory with R3' as the single durable persist,
+        disposition part r4. D-1..D-8 unchanged; ODS1 frozen; OQ-1/OQ-2 still open
+        with the recommended options.
+  - [x] Lot gate: `make scope-check` before each commit (via `make commit`); report in
+        `.h2a/RAFT09-DESIGN-R4-REPORT.md` (ignored path, not committed). No push.
 - [ ] **Lot 2 — Final validation**
   - [ ] `make scope-check` green; report in `.h2a/RAFT09-DESIGN-REPORT.md` (ignored path, not committed).
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
