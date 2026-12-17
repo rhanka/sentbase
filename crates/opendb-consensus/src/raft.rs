@@ -2520,6 +2520,16 @@ fn validate_persisted_state_matches_wal(
                 snapshot_boundary_checked = true;
             }
         }
+        // A fully purged retained range (purge point == last_applied)
+        // legitimately streams zero entries in (b2): the applied
+        // prefix is covered by the snapshot + strict stream, and
+        // contiguity has nothing left to contradict.
+        if last.is_none()
+            && strict_stream_mode
+            && persisted.last_purged_log_id == Some(last_applied)
+        {
+            last = Some(last_applied);
+        }
         if last != Some(last_applied) {
             return Err(OpenDbError::Storage(format!(
                 "root range raft state {} retained log does not reach exact last_applied {last_applied}",
@@ -7794,5 +7804,924 @@ mod tests {
         );
 
         harness.shutdown().await.expect("shutdown");
+    }
+
+    // ---- Lot 09d: purge, WAL rotation, floor semantics ----
+
+    fn crafted_log_id(term: u64, node: u64, index: u64) -> RootRangeLogId {
+        RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(term, node),
+            index,
+        )
+    }
+
+    async fn poll_store_state(
+        harness: &RootRangeRaftHarness,
+        what: &str,
+        mut check: impl FnMut(&RootRangeRaftStoreState) -> bool,
+    ) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if check(&harness.store.state.0.lock().await as &RootRangeRaftStoreState) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what} was not reached");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn persisted_wal_base(dir: &Path) -> Option<WalBase> {
+        let file = std::fs::File::open(dir.join("root-range").join(RAFT_STORE_FILE))
+            .expect("open persisted raft state");
+        RetainedLog::load(file)
+            .expect("decode persisted raft state")
+            .wal_base
+    }
+
+    fn direct_log_store(harness: &RootRangeRaftHarness) -> RootRangeRaftLogStore {
+        RootRangeRaftLogStore::new(harness.store.clone())
+    }
+
+    /// Trigger the manual purge until the store's purge point reaches
+    /// `index` (the engine may need its snapshot meta first, so the
+    /// trigger is re-queued while polling).
+    async fn trigger_purge_until(harness: &RootRangeRaftHarness, index: u64) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            harness
+                .trigger_purge_log(index)
+                .await
+                .expect("trigger purge");
+            if harness
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .last_purged_log_id
+                .is_some_and(|purged| purged.index == index)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "purge to {index} was not reached");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_and_rotation_restart_recovers_and_bounds_retained_log() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let applied = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, applied).await;
+        wait_for_snapshot_metric(&harness, applied).await;
+        poll_store_state(&harness, "post-selection rotation", |state| {
+            state.wal_base.as_ref().is_some_and(|wal_base| wal_base.log_id == applied)
+                && state.wal_generation == 2
+        })
+        .await;
+        // Rotation at the tail leaves an empty suffix file.
+        assert_eq!(
+            fs::metadata(dir.path().join("root-range/commit.wal"))
+                .await
+                .expect("wal metadata")
+                .len(),
+            0
+        );
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        let suffix_applied = harness.published_prefix().last_applied.expect("applied");
+        let pinned_before = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("applied snapshot before restart");
+
+        trigger_purge_until(&harness, applied.index).await;
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(state.last_purged_log_id, Some(applied));
+            assert_eq!(
+                state.logs.first_index(),
+                Some(applied.index + 1),
+                "purge dropped exactly the covered prefix"
+            );
+        }
+        let state_len = fs::metadata(dir.path().join("root-range/raft-state.json"))
+            .await
+            .expect("state metadata")
+            .len();
+        assert!(state_len < 16_384, "purged state stays bounded: {state_len}");
+
+        harness
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(|metrics| metrics.purged == Some(applied), "purged metric")
+            .await
+            .expect("openraft observes the purge");
+        harness.shutdown().await.expect("shutdown");
+
+        let reopened = start_single_node_snapshot_harness(dir.path()).await;
+        let recovered = reopened
+            .applied_semantic_snapshot()
+            .await
+            .expect("recovered applied snapshot");
+        assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+        assert_eq!(reopened.published_prefix().last_applied, Some(suffix_applied));
+        assert_eq!(reopened.published_prefix().records, 4);
+        assert_eq!(
+            persisted_wal_base(dir.path()).map(|wal_base| wal_base.log_id),
+            Some(applied)
+        );
+        submit_snapshot_record(&reopened, snapshot_insert_record(17, 21, 3)).await;
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn purge_beyond_selection_is_refused_without_mutation() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        let applied = harness.published_prefix().last_applied.expect("applied");
+        let state_path = dir.path().join("root-range/raft-state.json");
+        let wal_path = dir.path().join("root-range/commit.wal");
+        let state_before = fs::read(&state_path).await.expect("read state");
+        let wal_before = fs::read(&wal_path).await.expect("read wal");
+
+        // No snapshot selection covers this purge argument (P1).
+        let error = direct_log_store(&harness)
+            .purge(applied)
+            .await
+            .expect_err("purge without a covering selection must refuse");
+        assert!(
+            error.to_string().contains("exceeds the durable snapshot selection"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&state_path).await.expect("read state"), state_before);
+        assert_eq!(fs::read(&wal_path).await.expect("read wal"), wal_before);
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(state.last_purged_log_id, None);
+            assert!(state.logs.id(applied.index).is_some());
+            assert!(!state.apply_failed);
+        }
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn purged_but_unrotated_restart_recovers_through_strict_stream() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let applied = harness.published_prefix().last_applied.expect("applied");
+        // Force both the post-B5 rotation and the post-purge rotation
+        // to fail before the rename: purge succeeds, wal_base stays
+        // absent (the F-9 cell).
+        harness.set_rotation_test_fail_verify();
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, applied).await;
+        harness.set_rotation_test_fail_verify();
+        direct_log_store(&harness)
+            .purge(applied)
+            .await
+            .expect("purge succeeds although rotation fails");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(state.last_purged_log_id, Some(applied));
+            assert!(state.wal_base.is_none(), "rotation never renamed");
+            assert_eq!(state.wal_generation, 1);
+            assert!(
+                state.rotation_failures >= 2,
+                "both rotation attempts alarmed: {:?}",
+                state.rotation_last_error
+            );
+            assert!(!state.apply_failed);
+        }
+        // Apply stays green after the failed rotation (F-9): the
+        // full WAL is still authoritative and appends continue.
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        let pinned_before = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("applied snapshot before restart");
+        harness.shutdown().await.expect("shutdown");
+        assert!(persisted_wal_base(dir.path()).is_none());
+
+        // Fence the WAL so the startup rotation attempt also defers;
+        // recovery itself must succeed through R1'(b2) with wal_base
+        // still absent.
+        let fence = dir.path().join("root-range/commit.wal.recovery-required");
+        fs::write(&fence, b"1").await.expect("write fence");
+        let reopened = start_single_node_snapshot_harness(dir.path()).await;
+        assert!(persisted_wal_base(dir.path()).is_none());
+        let recovered = reopened
+            .applied_semantic_snapshot()
+            .await
+            .expect("recovered applied snapshot");
+        assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+        assert_eq!(recovered.replay().count, 4);
+        fs::remove_file(&fence).await.expect("remove fence");
+
+        // A replayed purge retries rotation (P3) and now succeeds.
+        direct_log_store(&reopened)
+            .purge(applied)
+            .await
+            .expect("replayed purge rotates");
+        assert_eq!(
+            persisted_wal_base(dir.path()).map(|wal_base| wal_base.log_id),
+            Some(applied)
+        );
+        submit_snapshot_record(&reopened, snapshot_insert_record(17, 21, 3)).await;
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn successive_snapshot_recovers_without_retired_generation_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let first = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        let (_, first_generation) = wait_for_snapshot_generation(&harness, first).await;
+        poll_store_state(&harness, "rotation at first snapshot", |state| {
+            state.wal_base.as_ref().is_some_and(|base| base.log_id == first)
+        })
+        .await;
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        // Second selection with rotation forced to fail afterwards:
+        // wal_base stays at L1 while the selection moves to L2.
+        harness.set_rotation_test_fail_verify();
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        let applied = harness.published_prefix().last_applied.expect("applied");
+        let (_, second_generation) = wait_for_snapshot_generation(&harness, applied).await;
+        harness.set_rotation_test_fail_verify();
+        direct_log_store(&harness)
+            .purge(applied)
+            .await
+            .expect("purge to second snapshot");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(first));
+            assert_eq!(state.last_purged_log_id, Some(applied));
+        }
+        let pinned_before = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("applied snapshot before restart");
+        harness.shutdown().await.expect("shutdown");
+        // The retired generation file is gone before the crash: the
+        // strict-stream middle is counted against wal_base (L1), so
+        // recovery must not need L1's file (design section 8.6).
+        if first_generation.exists() {
+            fs::remove_file(&first_generation)
+                .await
+                .expect("remove retired generation");
+        }
+        assert!(!first_generation.exists());
+        assert!(second_generation.exists());
+
+        let fence = dir.path().join("root-range/commit.wal.recovery-required");
+        fs::write(&fence, b"1").await.expect("write fence");
+        let reopened = start_single_node_snapshot_harness(dir.path()).await;
+        let recovered = reopened
+            .applied_semantic_snapshot()
+            .await
+            .expect("recovered applied snapshot");
+        assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+        assert_eq!(
+            persisted_wal_base(dir.path()).map(|base| base.log_id),
+            Some(first),
+            "startup rotation deferred by the fence"
+        );
+        fs::remove_file(&fence).await.expect("remove fence");
+        direct_log_store(&reopened)
+            .purge(applied)
+            .await
+            .expect("replayed purge rotates to second snapshot");
+        poll_store_state(&reopened, "rotation to second snapshot", |state| {
+            state.wal_base.as_ref().is_some_and(|base| base.log_id == applied)
+                && state.wal_generation == 3
+        })
+        .await;
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn rotation_is_decoupled_from_the_purge_argument_keep_logs_window() {
+        // Regression cell for the r1 bug: rotation used to be gated
+        // on `purge_log_id == L_s`, so with the default
+        // `max_in_snapshot_log_to_keep = 1000` openraft's purge point
+        // (`L_s - 1000`) never equalled `L_s` and rotation never ran.
+        assert_eq!(
+            root_range_raft_config()
+                .expect("root range raft config")
+                .max_in_snapshot_log_to_keep,
+            1000,
+            "the default KEEP_LOGS window stays 1000"
+        );
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let applied = harness.published_prefix().last_applied.expect("applied");
+        harness.set_rotation_test_fail_verify();
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, applied).await;
+        // Purge well below `L_s` (the KEEP_LOGS-shaped argument):
+        // rotation must still adopt the full snapshot base.
+        let purge_arg = harness
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .logs
+            .id(applied.index - 1)
+            .expect("retained entry below the snapshot");
+        direct_log_store(&harness)
+            .purge(purge_arg)
+            .await
+            .expect("purge below the snapshot");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(state.last_purged_log_id, Some(purge_arg));
+            assert_eq!(
+                state.wal_base.as_ref().map(|base| base.log_id),
+                Some(applied),
+                "rotation adopted L_s although purge stopped below it"
+            );
+            assert_eq!(state.wal_generation, 2);
+        }
+        assert_eq!(
+            fs::metadata(dir.path().join("root-range/commit.wal"))
+                .await
+                .expect("wal metadata")
+                .len(),
+            0,
+            "the whole snapshot prefix rotated out despite the short purge"
+        );
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn w4_closing_persist_failure_freezes_and_restarts_into_suffix() {
+        for mode in [1_u8, 2_u8] {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let harness = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+            submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+            let applied = harness.published_prefix().last_applied.expect("applied");
+            let pinned_before = harness
+                .applied_semantic_snapshot()
+                .await
+                .expect("applied snapshot before snapshot");
+            harness.set_rotation_test_persist_fail_mode(mode);
+            harness.trigger_snapshot().await.expect("trigger snapshot");
+            wait_for_snapshot_generation(&harness, applied).await;
+            poll_store_state(&harness, "apply_failed after W4 failure", |state| {
+                state.apply_failed
+            })
+            .await;
+            // The WAL was already replaced; the durable document is
+            // either still the intent (mode 1) or already final
+            // (mode 2) — both restart into exactly `suffix_len`.
+            let document = read_state_document(&dir.path().join("root-range/raft-state.json")).await;
+            if mode == 1 {
+                assert!(
+                    document["pending_wal_rotation"].is_object(),
+                    "mode 1: intent still durable"
+                );
+                assert!(document.get("wal_base").is_none(), "mode 1: no base yet");
+            } else {
+                assert!(
+                    document.get("pending_wal_rotation").is_none(),
+                    "mode 2: final document landed"
+                );
+                assert!(document["wal_base"].is_object(), "mode 2: base adopted");
+            }
+            assert_eq!(
+                fs::metadata(dir.path().join("root-range/commit.wal"))
+                    .await
+                    .expect("wal metadata")
+                    .len(),
+                0,
+                "mode {mode}: suffix WAL at the tail is empty"
+            );
+            harness.shutdown().await.expect("shutdown frozen harness");
+
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            {
+                let state = reopened.store.state.0.lock().await;
+                assert!(!state.apply_failed, "mode {mode}: restart clears the freeze");
+                assert_eq!(state.applied_wal_len, Some(0));
+                assert_eq!(state.wal_generation, 2);
+                assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+            }
+            let recovered = reopened
+                .applied_semantic_snapshot()
+                .await
+                .expect("recovered applied snapshot");
+            assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+            submit_snapshot_record(&reopened, snapshot_insert_record(16, 20, 2)).await;
+            reopened.shutdown().await.expect("shutdown reopened");
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_intent_crash_cells_resolve_by_wal_length() {
+        // W3 crash (intent durable, WAL never renamed): the old
+        // wal_base candidate wins and the intent clears at R3'.
+        {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let (state_path, wal_path, _generation, applied) =
+                selected_snapshot_store_unrotated(dir.path()).await;
+            let wal_len = fs::metadata(&wal_path).await.expect("wal metadata").len();
+            assert!(wal_len > 0);
+            let mut document = read_state_document(&state_path).await;
+            document["pending_wal_rotation"] = serde_json::json!({
+                "from_wal_len": wal_len,
+                "suffix_len": 0,
+                "new_wal_base": {
+                    "log_id": document["current_snapshot"]["last_log_id"],
+                    "applied_normal_count": 3,
+                    "wal_abs_offset": wal_len,
+                },
+            });
+            write_state_document(&state_path, &document).await;
+            let tmp = dir.path().join("root-range/commit.wal.rotate.tmp");
+            fs::write(&tmp, b"stale staging").await.expect("plant tmp");
+            let fence = dir.path().join("root-range/commit.wal.recovery-required");
+            fs::write(&fence, b"1").await.expect("write fence");
+            let root = RootRange::new(dir.path());
+            let store = RootRangeRaftStore::open(root, dir.path())
+                .await
+                .expect("W3 crash cell recovers on the old WAL");
+            {
+                let state = store.state.0.lock().await;
+                assert!(state.wal_base.is_none(), "old candidate kept");
+                assert_eq!(state.wal_generation, 1);
+                assert_eq!(state.applied_wal_len, Some(wal_len));
+                assert_eq!(state.applied_normal_count, 3);
+            }
+            assert!(!tmp.exists(), "staging orphan reclaimed after R3'");
+            let document = read_state_document(&state_path).await;
+            assert!(
+                document.get("pending_wal_rotation").is_none(),
+                "R3' cleared the intent durably"
+            );
+            assert_eq!(document["applied_normal_count"], serde_json::json!(3));
+            let _ = applied;
+            drop(store);
+            fs::remove_file(&fence).await.expect("remove fence");
+        }
+        // W4 crash (intent durable, WAL already renamed): adopt the
+        // intent's base at the bumped generation, into suffix_len.
+        {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let (state_path, wal_path, _generation, applied) =
+                selected_snapshot_store_unrotated(dir.path()).await;
+            let wal_len = fs::metadata(&wal_path).await.expect("wal metadata").len();
+            let mut document = read_state_document(&state_path).await;
+            document["pending_wal_rotation"] = serde_json::json!({
+                "from_wal_len": wal_len,
+                "suffix_len": 0,
+                "new_wal_base": {
+                    "log_id": document["current_snapshot"]["last_log_id"],
+                    "applied_normal_count": 3,
+                    "wal_abs_offset": wal_len,
+                },
+            });
+            write_state_document(&state_path, &document).await;
+            fs::write(&wal_path, b"").await.expect("replace wal with suffix");
+            let root = RootRange::new(dir.path());
+            let store = RootRangeRaftStore::open(root, dir.path())
+                .await
+                .expect("W4 crash cell recovers into the suffix");
+            {
+                let state = store.state.0.lock().await;
+                assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+                assert_eq!(state.wal_generation, 2);
+                assert_eq!(state.applied_wal_len, Some(0));
+                assert_eq!(state.applied_normal_count, 3);
+            }
+            let document = read_state_document(&state_path).await;
+            assert!(document.get("pending_wal_rotation").is_none());
+            assert_eq!(document["wal_generation"], serde_json::json!(2));
+            assert_eq!(document["applied_wal_len"], serde_json::json!(0));
+        }
+        // Double crash during recovery: an unresolvable WAL length
+        // fails before mutation twice (in-memory-only R0'), then the
+        // corrected suffix resolves cleanly.
+        {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let (state_path, wal_path, _generation, applied) =
+                selected_snapshot_store_unrotated(dir.path()).await;
+            let wal_len = fs::metadata(&wal_path).await.expect("wal metadata").len();
+            let mut document = read_state_document(&state_path).await;
+            document["pending_wal_rotation"] = serde_json::json!({
+                "from_wal_len": wal_len,
+                "suffix_len": 0,
+                "new_wal_base": {
+                    "log_id": document["current_snapshot"]["last_log_id"],
+                    "applied_normal_count": 3,
+                    "wal_abs_offset": wal_len,
+                },
+            });
+            write_state_document(&state_path, &document).await;
+            fs::write(&wal_path, b"neither length").await.expect("corrupt wal length");
+            for _ in 0..2 {
+                assert_open_fails_before_mutation(
+                    dir.path(),
+                    &state_path,
+                    &wal_path,
+                    &_generation,
+                    "pending WAL rotation",
+                )
+                .await;
+            }
+            fs::write(&wal_path, b"").await.expect("restore suffix wal");
+            let root = RootRange::new(dir.path());
+            let store = RootRangeRaftStore::open(root, dir.path())
+                .await
+                .expect("corrected suffix resolves");
+            let state = store.state.0.lock().await;
+            assert_eq!(state.wal_base.as_ref().map(|base| base.log_id), Some(applied));
+            assert_eq!(state.wal_generation, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_persist_failure_modes_freeze_only_when_ambiguous() {
+        // Mode 1 (pre-rename): Err, nothing durable changed, no freeze.
+        {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let harness = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+            submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+            let applied = harness.published_prefix().last_applied.expect("applied");
+            harness.trigger_snapshot().await.expect("trigger snapshot");
+            wait_for_snapshot_generation(&harness, applied).await;
+            let state_path = dir.path().join("root-range/raft-state.json");
+            let before = fs::read(&state_path).await.expect("read state");
+            harness.set_purge_test_persist_fail_mode(1);
+            let error = direct_log_store(&harness)
+                .purge(applied)
+                .await
+                .expect_err("pre-rename purge failure returns Err");
+            assert!(error.to_string().contains("pre-rename"), "{error}");
+            assert_eq!(fs::read(&state_path).await.expect("read state"), before);
+            {
+                let state = harness.store.state.0.lock().await;
+                assert_eq!(state.last_purged_log_id, None);
+                assert!(state.logs.id(applied.index).is_some());
+                assert!(!state.apply_failed);
+            }
+            submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+            harness.shutdown().await.expect("shutdown");
+        }
+        // Mode 2 (post-rename ambiguity): Err + freeze, and the
+        // purged document is what restart recovery must accept.
+        {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let harness = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+            submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+            let applied = harness.published_prefix().last_applied.expect("applied");
+            harness.trigger_snapshot().await.expect("trigger snapshot");
+            wait_for_snapshot_generation(&harness, applied).await;
+            harness.set_purge_test_persist_fail_mode(2);
+            direct_log_store(&harness)
+                .purge(applied)
+                .await
+                .expect_err("ambiguous purge failure returns Err");
+            {
+                let state = harness.store.state.0.lock().await;
+                assert!(state.apply_failed, "ambiguous purge freezes the store");
+            }
+            let document = read_state_document(&dir.path().join("root-range/raft-state.json")).await;
+            assert_eq!(
+                document["last_purged_log_id"],
+                serde_json::to_value(applied).expect("serialize log id"),
+                "the purged document landed despite the reported failure"
+            );
+            harness.shutdown().await.expect("shutdown frozen harness");
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let state = reopened.store.state.0.lock().await;
+            assert!(!state.apply_failed);
+            assert_eq!(state.last_purged_log_id, Some(applied));
+            assert_eq!(state.applied_normal_count, 3);
+            drop(state);
+            submit_snapshot_record(&reopened, snapshot_insert_record(16, 20, 2)).await;
+            reopened.shutdown().await.expect("shutdown reopened");
+        }
+    }
+
+    fn floor_state(
+        dir: &Path,
+        retained: &[RootRangeLogId],
+        purged: Option<RootRangeLogId>,
+    ) -> RootRangeRaftStoreState {
+        let root = RootRange::new(dir);
+        let mut state = RootRangeRaftStoreState::new_empty(
+            root,
+            dir.join("root-range").join(RAFT_STORE_FILE),
+        );
+        for log_id in retained {
+            state.logs.insert(
+                log_id.index,
+                RootRangeEntry {
+                    log_id: *log_id,
+                    payload: EntryPayload::Blank,
+                },
+            );
+        }
+        state.last_purged_log_id = purged;
+        state
+    }
+
+    #[tokio::test]
+    async fn session_floor_four_branches_and_leader_change_reach() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let dir = dir.path();
+        let purged = crafted_log_id(1, 0, 10);
+        let state = floor_state(
+            dir,
+            &[crafted_log_id(1, 0, 11), crafted_log_id(1, 0, 12)],
+            Some(purged),
+        );
+        // Branch 1: retained, exact match / divergent full ID.
+        assert!(check_session_floor(&state, crafted_log_id(1, 0, 11)).is_ok());
+        assert_eq!(
+            check_session_floor(&state, crafted_log_id(1, 9, 11)).unwrap_err(),
+            "session floor differs from retained Raft log"
+        );
+        // Branch 2: exactly at the purge boundary.
+        assert!(check_session_floor(&state, purged).is_ok());
+        assert!(check_session_floor(&state, crafted_log_id(2, 0, 10))
+            .unwrap_err()
+            .contains("purge boundary"));
+        // Branch 3: inside the purged prefix, committed-leader order.
+        assert!(check_session_floor(&state, crafted_log_id(1, 0, 4)).is_ok());
+        assert!(check_session_floor(&state, crafted_log_id(0, 7, 4)).is_ok());
+        assert!(check_session_floor(&state, crafted_log_id(2, 0, 4))
+            .unwrap_err()
+            .contains("leader order"));
+        // Branch 4: holes — beyond the purge point with nothing
+        // retained, and with no purge marker at all.
+        assert!(check_session_floor(&state, crafted_log_id(1, 0, 13))
+            .unwrap_err()
+            .contains("hole"));
+        let unpurged = floor_state(dir, &[crafted_log_id(1, 0, 0)], None);
+        assert!(check_session_floor(&unpurged, crafted_log_id(1, 0, 5))
+            .unwrap_err()
+            .contains("hole"));
+        // Leader-change reach: full-ID order says the new leader's
+        // index-9 entry is past the old leader's index-10 floor, but
+        // the floor gate compares indexes only and must not enter
+        // the branches yet (design section 8.5).
+        let last_applied = crafted_log_id(3, 0, 9);
+        let floor = crafted_log_id(2, 0, 10);
+        assert!(last_applied >= floor, "full-ID order reaches across leaders");
+        assert!(
+            !floor_index_reached(Some(last_applied), floor),
+            "index order does not reach the floor"
+        );
+        assert!(floor_index_reached(
+            Some(crafted_log_id(3, 0, 10)),
+            floor
+        ));
+        assert!(!floor_index_reached(None, floor));
+    }
+
+    #[tokio::test]
+    async fn session_floors_resolve_across_purge_point() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        let bootstrap_id = harness.published_prefix().last_applied.expect("bootstrap applied");
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let boundary = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, boundary).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        let suffix_id = harness.published_prefix().last_applied.expect("applied");
+        direct_log_store(&harness)
+            .purge(boundary)
+            .await
+            .expect("purge to snapshot");
+        let deadline = || Instant::now() + std::time::Duration::from_secs(5);
+        // Branch 2 (boundary) and branch 3 (inside purged prefix).
+        harness.wait_for_applied(boundary, deadline()).await.expect("boundary floor");
+        harness
+            .wait_for_applied(bootstrap_id, deadline())
+            .await
+            .expect("purged-prefix floor");
+        // Branch 1 (retained suffix).
+        harness.wait_for_applied(suffix_id, deadline()).await.expect("retained floor");
+        // Divergent floors at reached indexes fail loudly.
+        let error = harness
+            .wait_for_applied(crafted_log_id(99, 9, suffix_id.index), deadline())
+            .await
+            .expect_err("divergent retained floor");
+        assert!(matches!(error, OpenDbError::Storage(_)), "{error}");
+        let error = harness
+            .wait_for_applied(crafted_log_id(9, 9, boundary.index), deadline())
+            .await
+            .expect_err("divergent boundary floor");
+        assert!(
+            error.to_string().contains("purge boundary"),
+            "{error}"
+        );
+        // A future floor waits and times out Busy, never a hole error.
+        let future = RootRangeLogId::new(boundary.leader_id, suffix_id.index + 5);
+        let error = harness
+            .wait_for_applied(future, Instant::now() + std::time::Duration::from_millis(300))
+            .await
+            .expect_err("future floor times out");
+        assert!(matches!(error, OpenDbError::Busy(_)), "{error}");
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn s1_redelivery_rebuilds_responses_across_purge_point() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        // A rejection below the coming snapshot: B5 (then P2) prunes
+        // its key, which is safe only because openraft never
+        // redelivers entries at or below last_applied (section 4.1).
+        let (pruned_rejection, _) =
+            submit_snapshot_rejected(&harness, snapshot_insert_record(16, 20, 1)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(17, 21, 2)).await;
+        let covered = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, covered).await;
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(
+                !state.rejections.contains_key(&log_id_key(&pruned_rejection)),
+                "B5 pruned the covered rejection"
+            );
+            assert!(covered.index > pruned_rejection.index);
+        }
+        // A rejection and an applied entry in the retained suffix.
+        let (suffix_rejection, reason) =
+            submit_snapshot_rejected(&harness, snapshot_insert_record(18, 22, 2)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(19, 23, 3)).await;
+        let suffix_applied = harness.published_prefix().last_applied.expect("applied");
+        direct_log_store(&harness)
+            .purge(covered)
+            .await
+            .expect("purge to snapshot");
+        let (rejected_entry, applied_entry) = {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(
+                state.rejections.get(&log_id_key(&suffix_rejection)),
+                Some(&reason),
+                "suffix rejection survives purge pruning"
+            );
+            assert!(state.logs.id(pruned_rejection.index).is_none());
+            (
+                state
+                    .logs
+                    .read(suffix_rejection.index)
+                    .expect("read rejected entry")
+                    .expect("rejected entry retained"),
+                state
+                    .logs
+                    .read(suffix_applied.index)
+                    .expect("read applied entry")
+                    .expect("applied entry retained"),
+            )
+        };
+        let wal_before = harness.published_prefix();
+        let mut store = harness.store.clone();
+        for entry in [applied_entry, rejected_entry] {
+            let stream =
+                futures::stream::iter(vec![Ok::<_, std::io::Error>((entry, None))]);
+            store
+                .apply(stream)
+                .await
+                .expect("S1 redelivery rebuilds the response across the purge point");
+        }
+        assert_eq!(harness.published_prefix().last_applied, wal_before.last_applied);
+        assert_eq!(harness.published_prefix().wal_len, wal_before.wal_len);
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn try_get_log_entries_returns_only_the_retained_suffix() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        let first_id = harness.published_prefix().last_applied.expect("applied");
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let covered = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&harness, covered).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        let last_id = harness.published_prefix().last_applied.expect("applied");
+        direct_log_store(&harness)
+            .purge(covered)
+            .await
+            .expect("purge to snapshot");
+        let mut reader = harness.store.state.clone();
+        let ids_of = |entries: Vec<RootRangeEntry>| {
+            entries.into_iter().map(|entry| entry.log_id).collect::<Vec<_>>()
+        };
+        // Straddling the purge point: only the retained suffix, no
+        // fabricated prefix entries.
+        let straddling = reader
+            .try_get_log_entries((
+                std::ops::Bound::Included(first_id.index),
+                std::ops::Bound::Included(last_id.index),
+            ))
+            .await
+            .expect("read across purge point");
+        assert_eq!(ids_of(straddling), vec![last_id]);
+        // Entirely inside the purged prefix: empty, still no fabrication.
+        let purged_only = reader
+            .try_get_log_entries((
+                std::ops::Bound::Included(first_id.index),
+                std::ops::Bound::Included(covered.index),
+            ))
+            .await
+            .expect("read purged range");
+        assert!(purged_only.is_empty());
+        // The retained suffix reads back exactly.
+        let suffix = reader
+            .try_get_log_entries((
+                std::ops::Bound::Included(last_id.index),
+                std::ops::Bound::Unbounded,
+            ))
+            .await
+            .expect("read retained suffix");
+        assert_eq!(ids_of(suffix), vec![last_id]);
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn repeated_snapshot_purge_rotate_cycles_stay_bounded() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        for cycle in 0..10_u64 {
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(100 + cycle, 200 + cycle, (cycle + 1) as i64),
+            )
+            .await;
+            let applied = harness.published_prefix().last_applied.expect("applied");
+            harness.trigger_snapshot().await.expect("trigger snapshot");
+            wait_for_snapshot_generation(&harness, applied).await;
+            direct_log_store(&harness)
+                .purge(applied)
+                .await
+                .expect("purge cycle");
+            let wal_len = fs::metadata(dir.path().join("root-range/commit.wal"))
+                .await
+                .expect("wal metadata")
+                .len();
+            let state_len = fs::metadata(dir.path().join("root-range/raft-state.json"))
+                .await
+                .expect("state metadata")
+                .len();
+            assert!(wal_len < 8192, "cycle {cycle}: wal bounded at {wal_len}");
+            assert!(
+                state_len < 65_536,
+                "cycle {cycle}: raft state bounded at {state_len}"
+            );
+            assert_eq!(harness.published_prefix().records, 3 + cycle);
+        }
+        let pinned_before = harness
+            .applied_semantic_snapshot()
+            .await
+            .expect("applied snapshot after cycles");
+        assert_eq!(pinned_before.replay().count, 12);
+        assert_eq!(pinned_before.replay().tail(), Some((TransactionId(109), LogicalTimestamp(209))));
+        harness.shutdown().await.expect("shutdown");
+        let reopened = start_single_node_snapshot_harness(dir.path()).await;
+        let recovered = reopened
+            .applied_semantic_snapshot()
+            .await
+            .expect("recovered applied snapshot");
+        assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
+        reopened.shutdown().await.expect("shutdown reopened");
     }
 }
