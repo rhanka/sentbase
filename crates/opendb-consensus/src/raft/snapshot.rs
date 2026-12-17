@@ -270,6 +270,58 @@ impl<W: Write> Encoder<W> {
     }
 }
 
+/// Counting writer enforcing a staged-size budget (design section 6.3
+/// B2, section 10 `OPENDB_RAFT_SNAPSHOT_MAX_BYTES`): a write that would
+/// cross `limit` fails before any of its bytes land, so an encode over
+/// the cap stops mid-stream instead of truncating state. `limit == 0`
+/// means unlimited (bounded only by disk). The builder wraps its
+/// staging file in this writer; in lot 09b the only nonzero limit comes
+/// from the test hook that injects a mid-encode failure.
+pub(crate) struct CappedWriter<W> {
+    inner: W,
+    limit: u64,
+    written: u64,
+}
+
+impl<W> CappedWriter<W> {
+    pub(crate) fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            written: 0,
+        }
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
+    pub(crate) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CappedWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.limit > 0 && self.written + buffer.len() as u64 > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "snapshot staging exceeds the {} byte cap after {} bytes",
+                    self.limit, self.written
+                ),
+            ));
+        }
+        let written = self.inner.write(buffer)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn serialize_payload<T: Serialize>(payload: &T, what: &str) -> SnapshotResult<Vec<u8>> {
     serde_json::to_vec(payload).map_err(|error| invalid(format!("encode {what}: {error}")))
 }
@@ -1167,6 +1219,46 @@ mod tests {
         hasher.update(b"1234");
         hasher.update(b"56789");
         assert_eq!(hasher.finalize(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn capped_writer_fails_mid_encode_after_partial_output() {
+        // The 09b rework seam (design section 12, failure test (a)): a
+        // cap below the encoded size must stop the encode after staging
+        // creation with some bytes already written, never silently
+        // truncate into a decodable stream.
+        let replay = replay_from_records(&golden_records());
+        let source = source_for(&replay, 5, &[0, 1]);
+        let full_len = encode_vec(&source).len() as u64;
+        assert!(full_len > 128, "golden state should exceed the test cap");
+
+        let mut capped = CappedWriter::new(Vec::new(), 128);
+        let error = encode(&source, &mut capped).expect_err("capped encode must fail");
+        assert!(
+            matches!(error, SnapshotError::Io(_)),
+            "cap failure is an io error surfaced mid-stream: {error:?}"
+        );
+        let partial = capped.into_inner();
+        assert!(
+            !partial.is_empty() && (partial.len() as u64) <= 128,
+            "some staging bytes landed before the cap fired: {}",
+            partial.len()
+        );
+
+        // Unlimited (limit 0) and a cap at the exact size both pass and
+        // produce the identical bytes.
+        let mut unlimited = CappedWriter::new(Vec::new(), 0);
+        assert_eq!(
+            encode(&source, &mut unlimited).expect("unlimited encode"),
+            full_len
+        );
+        assert_eq!(unlimited.written(), full_len);
+        let mut exact = CappedWriter::new(Vec::new(), full_len);
+        assert_eq!(
+            encode(&source, &mut exact).expect("exact-cap encode"),
+            full_len
+        );
+        assert_eq!(exact.into_inner().len() as u64, full_len);
     }
 
     #[test]
