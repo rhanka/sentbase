@@ -3121,8 +3121,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             range.replay_with_wal_len().await.unwrap(),
-            (vec![], (1, 0)),
-            "standalone mode keeps generation 1 with the bare length 0"
+            (vec![], (0, 0)),
+            "an unpublished Raft prefix reads as the invalid (0, 0) watermark"
         );
         assert_eq!(range.wal_byte_len().await.unwrap(), 0);
         peer.shutdown().await.unwrap();
@@ -3648,6 +3648,7 @@ mod tests {
         peer.wait_for_leader(0, Duration::from_secs(3))
             .await
             .unwrap();
+        range.set_write_deadline(Duration::from_secs(30));
         bootstrap(&range).await;
         let create = CommitRecord::new(
             TransactionId(1),

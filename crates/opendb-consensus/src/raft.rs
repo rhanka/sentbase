@@ -6973,6 +6973,11 @@ mod tests {
             .published_prefix()
             .last_applied
             .expect("applied log id before snapshot");
+        // A real crash between B4 and B5 precedes any rotation
+        // (rotation runs after the B5 selection, lot 09d): force
+        // the post-selection rotation to fail so the WAL and the
+        // document keep their pre-selection shape for the rewind.
+        harness.set_rotation_test_fail_verify();
         harness
             .trigger_snapshot()
             .await
