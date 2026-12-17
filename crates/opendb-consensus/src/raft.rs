@@ -8272,13 +8272,21 @@ mod tests {
             submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
             submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
             let applied = harness.published_prefix().last_applied.expect("applied");
+            // Defer rotation to P3 so W4 must preserve a nonempty suffix.
+            let boundary = harness.published_prefix().wal_len;
+            harness.set_rotation_test_fail_verify();
+            harness.trigger_snapshot().await.expect("trigger snapshot");
+            wait_for_snapshot_generation(&harness, applied).await;
+            submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+            let prefix = harness.published_prefix();
+            let suffix_len = prefix.wal_len - boundary;
+            assert!(suffix_len > 0);
             let pinned_before = harness
                 .applied_semantic_snapshot()
                 .await
-                .expect("applied snapshot before snapshot");
+                .expect("applied snapshot before purge");
             harness.set_rotation_test_persist_fail_mode(mode);
-            harness.trigger_snapshot().await.expect("trigger snapshot");
-            wait_for_snapshot_generation(&harness, applied).await;
+            direct_log_store(&harness).purge(applied).await.unwrap();
             poll_store_state(&harness, "apply_failed after W4 failure", |state| {
                 state.apply_failed
             })
@@ -8301,14 +8309,21 @@ mod tests {
                 );
                 assert!(document["wal_base"].is_object(), "mode 2: base adopted");
             }
-            assert_eq!(
-                fs::metadata(dir.path().join("root-range/commit.wal"))
-                    .await
-                    .expect("wal metadata")
-                    .len(),
-                0,
-                "mode {mode}: suffix WAL at the tail is empty"
-            );
+            let wal_path = dir.path().join("root-range/commit.wal");
+            let suffix = fs::read(&wal_path).await.unwrap();
+            assert_eq!(suffix.len() as u64, suffix_len);
+            let last = prefix.last_applied.unwrap();
+            let entry = RootRangeEntry {
+                log_id: RootRangeLogId::new(last.leader_id, last.index + 1),
+                payload: EntryPayload::Normal(RootRangeCommand {
+                    records: vec![snapshot_insert_record(17, 21, 3)],
+                    base_records: Some(prefix.records),
+                }),
+            };
+            let stream = futures::stream::iter([Ok::<_, std::io::Error>((entry, None))]);
+            let error = harness.store.clone().apply(stream).await.unwrap_err();
+            assert!(error.to_string().contains("requires recovery"), "{error}");
+            assert_eq!(fs::read(&wal_path).await.unwrap(), suffix, "mode {mode}");
             harness.shutdown().await.expect("shutdown frozen harness");
 
             let reopened = start_single_node_snapshot_harness(dir.path()).await;
@@ -8318,7 +8333,8 @@ mod tests {
                     !state.apply_failed,
                     "mode {mode}: restart clears the freeze"
                 );
-                assert_eq!(state.applied_wal_len, Some(0));
+                assert_eq!(state.applied_wal_len, Some(suffix_len));
+                assert_eq!(fs::read(&wal_path).await.unwrap(), suffix);
                 assert_eq!(state.wal_generation, 2);
                 assert_eq!(
                     state.wal_base.as_ref().map(|base| base.log_id),
@@ -8330,7 +8346,7 @@ mod tests {
                 .await
                 .expect("recovered applied snapshot");
             assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
-            submit_snapshot_record(&reopened, snapshot_insert_record(16, 20, 2)).await;
+            submit_snapshot_record(&reopened, snapshot_insert_record(17, 21, 3)).await;
             reopened.shutdown().await.expect("shutdown reopened");
         }
     }
