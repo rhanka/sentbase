@@ -1,30 +1,39 @@
-# feat(raft): local snapshot building and get_current_snapshot (ODB-RAFT-09b, rework)
+# feat(raft): durable snapshot selection and snapshot-aware startup (ODB-RAFT-09c, rework)
 
 ## Objective
-Rework lot ODB-RAFT-09b of the Raft snapshots design
+Rework lot ODB-RAFT-09c of the Raft snapshots design
 (`docs/specs/2026-12-16-raft-snapshots-design.md`, merged on `main` at
-revision r4, section 12 lot 09b "Rework (r2, extended in r3) — all
-blocking for 09d" items 1-3) on top of the r1 build already in this
-branch. The synchronous builder is replaced wholesale by the section
-6.3 design: all fallible B2-B5 work runs in a store-owned background
-task, `try_create_snapshot_builder(false)` implements completed-slot /
-running / idle-spawn and never returns an `Err` to openraft (Rule S-8,
-section 2.5: any build `Err` stops `RaftCore` with `Fatal`),
-`PrebuiltBuilder::build_snapshot()` does no I/O, and a harness
-forwarder loops on the store predicates until openraft takes the
-completed slot. `SnapshotData` becomes the section 5.3 `SnapshotFile`
-wrapper with RAII loans opened under the store mutex. Selection stays
-in memory only (`current_snapshot` still persisted as null): durable
-selection is lot 09c, purge is lot 09d, transfer is lot 09e.
-`SnapshotPolicy` stays `Never`; builds happen only via
-`raft.trigger().snapshot()` from tests. Production behaviour does not
-change.
+revision r4, section 12 lot 09c rework items 1-4) on top of the reworked
+lot 09b (PR #113, `feat/raft-snapshot-build-v2`). The r1 09c build (on
+spec r1) is ported and fixed per the cross-family review
+(`.h2a/REVIEW-raft09abc-hydrogen.md`, 09c section): store format v3
+(section 7.1: `SnapshotBase` with absolute `wal_abs_offset`, `WalBase`,
+`PendingWalRotation` with `new_wal_base`, `PendingSnapshotInstall`,
+`wal_generation`, all new records `#[serde(deny_unknown_fields)]`, lazy
+v3 writing so documents stay byte-identical v2 until the first
+selection); B5 durable selection inside the 09b background build
+(section 6.3: supersede check, candidate-first persist through a
+rename-classified atomic write, publish only on success,
+`apply_failed` on an ambiguous post-rename failure, rejection pruning
+to indices `> L_s.index`, watchdog assignment under the same lock
+hold); snapshot-aware startup (section 8.6: R0' resolves intents in
+memory only — in 09c every non-null intent, `wal_base`, or purge
+marker fails before mutation; R1'(a) header/selection *and* configured
+bootstrap-set cross-checks plus full decode; R1'(b1) transitional
+genesis-replay check with no rejection-map lookup at or below `L_s`
+and `(A, tail)` + verifier-offset equality at `L_s`; R1'(c) suffix
+threading with mandatory disposition agreement in both arms, never
+swallowed; R3' single durable persist then orphan reclamation with
+exact 20-digit filename parsing). Still no purge, no WAL rotation, no
+transfer: `SnapshotPolicy` stays `Never`, purge and install stay
+refused, and the WAL stays full. Production behaviour does not change
+until a snapshot build is manually triggered in tests.
 
 ## Scope / Guardrails
 - Scope limited to the paths below. Make-only workflow; branch work in
-  worktree `tmp/raft09b` on branch `feat/raft-snapshot-build-v2`, stacked
-  on `feat/raft-snapshot-codec-v2` (PR #112, lot 09a). Never push, never
-  rebase.
+  worktree `tmp/raft09c` on branch `feat/raft-snapshot-select-v2`, stacked
+  on `feat/raft-snapshot-build-v2` (PR #113, lot 09b reworked). Never
+  push, never rebase.
 - Commits via `make commit` with selective `git add` by name; no AI/agent
   attribution (hook + CI).
 - Zero Python (no python, python3, or any Python script, in any form).
@@ -33,15 +42,19 @@ change.
 - Lock order for Rust builds: kiri fleet lock outside, sentbase Rust
   build lock inside, `DOCKER_CONTEXT=kiri` without `BUILDX_BUILDER`;
   one cargo build at a time; gates run one at a time inside the locks.
-- No new dependency (`tokio::fs::File`, `tokio::sync::Notify` and the
-  09a codec are already in the workspace).
+- No new dependency (the 09a codec is already in the workspace).
 
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
   - `crates/opendb-consensus/src/raft.rs`
+  - `crates/opendb-consensus/src/raft/retained_log.rs`
   - `crates/opendb-consensus/src/raft/snapshot.rs`
-  - `crates/opendb-consensus/src/root_range.rs`
+  - `crates/opendb-consensus/src/raft/fixtures/**` (new golden v3 document)
+  - `crates/opendb-storage/src/wal.rs` (only under exception BR09c-EX1 below)
+  - `crates/opendb-consensus/src/root_range.rs` (only if needed for a
+    same-root-cause accessor; none planned)
+  - `.h2a/RAFT09C-R2-REPORT.md` (builder report, local only)
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `Cargo.toml`
@@ -63,54 +76,61 @@ change.
   - `crates/opendb-sql/**`
   - `crates/opendb-node/**`
   - `crates/opendb-operator/**`
-  - `crates/opendb-storage/**`
+  - `crates/opendb-storage/**` except the single BR09c-EX1 accessor in
+    `crates/opendb-storage/src/wal.rs`
   - `crates/opendb-consensus/src/lib.rs`
   - `crates/opendb-consensus/src/commit_worker.rs`
   - `crates/opendb-consensus/src/forward.rs`
   - `crates/opendb-consensus/src/write_unit.rs`
   - `crates/opendb-consensus/src/not_leader_retry.rs`
-  - `crates/opendb-consensus/src/raft/retained_log.rs`
   - `crates/opendb-consensus/src/fixtures/**`
-  - `crates/opendb-consensus/src/raft/fixtures/**`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
-  - none beyond the Allowed Paths above
+  - none beyond the Allowed Paths and BR09c-EX1 above
 - **Exception process**:
-  - Declare exception ID `BR09b-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Declare exception ID `BR09c-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
   - Include reason, impact, and rollback strategy.
 
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
-- No exceptions declared for this lot.
+- **BR09c-EX1** — `crates/opendb-storage/src/wal.rs`: add a read-only
+  `RetainedWalVerifier::offset()` accessor returning the verifier's
+  current byte offset. Reason: spec section 12 lot 09c names exactly
+  this accessor (R1'(b1) must assert the verifier offset at `L_s`
+  equals the persisted absolute boundary `wal_abs_offset`); the
+  verifier's `offset` field is private to `opendb-storage`. Impact:
+  one additive getter, no behaviour change. Rollback: delete the
+  method (callers in `raft.rs` would stop compiling, failing the
+  build rather than silently changing behaviour).
+- No other exceptions declared for this lot.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
-  - [x] Confirm worktree `tmp/raft09b` on `feat/raft-snapshot-build-v2`, stacked on `feat/raft-snapshot-codec-v2` (PR #112).
-  - [x] Read the merged spec r4 whole (sections 2.5, 3 Rule S-8, 5.3, 6.1, 6.2, 6.3, 6.4, 12 lot 09b) and the cross-family review `.h2a/REVIEW-raft09abc-hydrogen.md` (09b section).
-  - [x] Declare scope boundaries above (allowed paths trimmed to the four rework paths); no exceptions.
-- [x] **Lot 1 — Rework item 2: SnapshotFile wrapper and RAII loans (section 5.3)**
-  - [x] `SnapshotData = SnapshotFile` on all three sites (state machine, builder, network); forwards `AsyncRead + AsyncWrite + AsyncSeek + Unpin`.
-  - [x] `SnapshotLoan` holds the generation's `Arc<AtomicUsize>` counter; drop decrements. Every lend opens `std::fs::File` under the store mutex with the loan already incremented and rolls the increment back on open failure; no open-by-path after unlocking.
-  - [x] Retired generations are unlinked only under the mutex at a selection sweep once drained (`loans == 0`); never from `Drop`, never while lent, never the selected generation.
-- [x] **Lot 2 — Rework item 1: background build with prebuilt handoff (sections 6.3, 6.4)**
-  - [x] Build flag + completed slot under the store mutex; `try_create_snapshot_builder(false)`: case 1 hands out the completed slot as `PrebuiltBuilder` (no I/O in `build_snapshot()`), case 2 returns `None` while running, case 3 preflights, pins (B1), clears `watchdog_pending`, spawns B2-B5 and returns `None`.
-  - [x] Background B2-B5: encode to staging (counted writer), sync + self-verify, rename + directory sync, in-memory selection with the supersede check; every B2-B5 failure deletes staging, counts `snapshot_build_failures`, records `lastError`, clears the slot and never reaches openraft.
-  - [x] `force = true` implements section 6.4 (completed/selected covering the purge point lends a `PrebuiltBuilder`; otherwise a synchronous builder whose error may abort startup).
-  - [x] Delete `probe_snapshot_staging_writable`; nothing probes by creating files on the worker thread.
-  - [x] Harness forwarder loops while `has_completed_snapshot() || has_watchdog_pending()` (trigger, wait on `completed_drained`/watchdog `Notify` or a short backoff, re-trigger; exits on `Fatal::Stopped` or shutdown); `RootRangeRaftHarness::shutdown()` signals it and awaits its join handle. The byte watchdog itself (flag setting in `apply()`, config, armed levels) joins in lot 09f per section 12; in 09b the threshold is disabled so the predicate is always false and B5 assigns the flag under the same lock hold.
-- [x] **Lot 3 — Rework item 3: hygiene**
-  - [x] Gate both test-only fields (`snapshot_build_gate`, `snapshot_build_parked`, their stores and the harness parking helpers) behind `#[cfg(any(test, feature = "test-forward-auth"))]` like `apply_gate`; production builds compile neither field.
-  - [x] Route every build-path error through the failure counter, including the final lend; no error-path loan leaks.
-  - [x] Adapt `build_failure_unwritable_directory_leaves_apply_green` to the background failure (no probe).
-- [x] **Lot 4 — Tests (section 12 acceptance + failure tests)**
-  - [x] Single-node build decodes to the applied state; `get_current_snapshot()` lends at offset 0; persisted selection stays null.
-  - [x] Apply continues during a parked build; snapshot describes the pinned prefix.
-  - [x] Restart with an unselected generation file present does not affect R1-R3.
-  - [x] (a) Mid-encode failure after staging creation (size-cap test hook) leaves apply green, increments `snapshot_build_failures`, `RaftMetrics::snapshot` untouched, next trigger succeeds.
-  - [x] (b) Loan test: a held `get_current_snapshot()` handle keeps the old `.odsn` on disk after a newer build; after dropping it, the next selection sweep unlinks it.
-  - [x] (c) Builds racing `get_current_snapshot()` in a loop never yield `ENOENT`; the final lend never fails.
-  - [x] (d) Double trigger while building defers and completion still reaches openraft via the looping forwarder without a second manual trigger; 50 fast trigger/complete cycles under `SnapshotPolicy::Never` all reach `RaftMetrics::snapshot`; shutdown with a populated-but-undrained completed slot terminates the forwarder without hanging.
-- [x] **Lot 5 — Final validation**
-  - [x] `make lint`, `make test`, `make check`, `make scope-check SCOPE_RANGE=origin/feat/raft-snapshot-codec-v2..HEAD`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-codec-v2..HEAD` — one at a time, inside the locks. Known load flakes (`install_snapshot_*` timing, root_range replicate tests) rerun once and noted, not edited.
-  - [x] Small atomic commits via `make commit` (stage by name); report at `.h2a/RAFT09B-R2-REPORT.md`; `make clean-target`.
+  - [x] Confirm worktree `tmp/raft09c` on `feat/raft-snapshot-select-v2`, stacked on `feat/raft-snapshot-build-v2` (PR #113); the branch starts at the 09b rework tip with a clean tree.
+  - [x] Read the merged spec r4 whole (sections 6.3 B5/B6, 7.1, 8.6 R0'/R1'(a)(b1)(b2)/R2'/R3', 9.2, 12 lot 09c "As built" + rework items 1-4 + acceptance), the cross-family review 09c section, and the r1 09c build (`49b9977`) as porting source material.
+  - [x] Declare scope boundaries above (plus BR09c-EX1); no other exceptions.
+- [ ] **Lot 1 — Store format v3 types and lazy versioned persist (section 7.1, rework item 4)**
+  - [ ] `SnapshotBase` (absolute `wal_abs_offset`, no file-relative `snapshot_wal_len`), `WalBase`, `PendingWalRotation { from_wal_len, suffix_len, new_wal_base }`, `PendingSnapshotInstall { meta, snapshot_base, old_wal_len }` — all `#[serde(deny_unknown_fields)]`.
+  - [ ] Persisted document gains `snapshot_base`, `wal_base`, `wal_generation`, `pending_wal_rotation`, `pending_snapshot_install` (all `#[serde(default, skip_serializing_if = "Option::is_none")]`); `persist()` writes v3 only once a snapshot is selected (`wal_generation` projected to `None` while v2, `Some(1)` in v3); in-memory `wal_generation: u64` defaults to 1.
+  - [ ] `write_state_file_atomic` extended to report whether the rename already committed (new classified variant; existing callers keep their signature/behaviour).
+  - [ ] `RetainedWalVerifier::offset()` accessor (BR09c-EX1).
+- [ ] **Lot 2 — Snapshot-aware startup (R0'/R1'/R2'/R3', rework items 1+3)**
+  - [ ] R0' in memory: both intents set, any non-null intent, any `wal_base`, `wal_generation` `Some(0)` (any version) / v3 absent or `!= Some(1)`, `last_purged_log_id` set, half-set `(current_snapshot, snapshot_base)`, or a selection in a v1/v2 document all fail before mutation.
+  - [ ] R1'(a): verify header/trailer, cross-check header against selection *and* against the configured `bootstrap_replica_node_ids`, then full decode.
+  - [ ] R1'(b1): genesis replay with disposition recomputation but no rejection-map lookup/counting at or below `L_s`; at `L_s` require rebuilt `(A, tail)` == header and verifier `offset()` == `wal_abs_offset`; R1'(c) suffix threading evaluating `group_disposition` against the snapshot replay for every `index > L_s.index` in both prefix arms (`Ok`/`Err`), failing startup on any disagreement (applied-vs-rejected flip or differing reason, index in the message); final rejection equality over the suffix key set only.
+  - [ ] R2' truncate to the verified length; R3' publish, then orphan reclamation (staging + unselected generations) with strict `snapshot-` + 20 ASCII digits + `.odsn[.tmp]` parsing; selected generation never reclaimed; registry restored from the persisted selection.
+- [ ] **Lot 3 — B5 durable selection in the background build (rework item 2)**
+  - [ ] Supersede check against the persisted selection (`current_snapshot.last_log_id < L_s`, `last_purged_log_id < L_s`, `last_applied >= L_s` full-ID); loser unlinked unless it is the selected generation's path, no completed slot, no error.
+  - [ ] Candidate-first persist: build the v3 candidate document (selection + pruned rejections to indices `> L_s.index` by exact `log_id_key` removal) and write it classified *before* mutating memory; on `Ok` swap into memory under the same lock hold (registration, completed slot, watchdog assignment); on a provably pre-rename failure discard (memory untouched, build counted failed); on an ambiguous post-rename failure set `apply_failed = true`.
+  - [ ] The synchronous section 6.4 fallback shares the same B5.
+- [ ] **Lot 4 — Golden fixture and tests (section 12 acceptance)**
+  - [ ] `raft-state-v3.json` golden: `wal_abs_offset` rename + `"wal_generation": 1`, no `wal_base`/`pending_snapshot_install` key; decode test pins the selection fields; v2 documents carry no v3-only key after normal persists.
+  - [ ] Update the 09b assertions that pinned memory-only selection to durable selection.
+  - [ ] Restart matrix: selected + full WAL recovers pre-restart state (asserting `applied_semantic_snapshot()`); crash between B4/B5 (unselected generation) recovers old state and reclaims the orphan.
+  - [ ] Fail-before-mutation (byte-identical files): v3 missing `snapshot_base`, header/selection mismatch, missing generation, wrong-cluster header, `(A, tail)`/boundary-offset mismatch at `L_s`, suffix disposition divergence in both prefix arms, v2-with-selection, `(None, Some(base))`, non-null intents, `wal_base`, `last_purged_log_id`, `wal_generation` `Some(0)`/`Some(2)`.
+  - [ ] Rejected entry inside the snapshotted prefix (pruned at B5) restarts cleanly; hand-restored unpruned key at or below `L_s` fails the suffix count; snapshot followed by applied *and* rejected suffix entries recovers `applied_semantic_snapshot()`.
+  - [ ] Injected pre-rename persist failure leaves memory+disk on the old selection with apply green; injected post-rename failure sets `apply_failed`. Existing R1-R3 and round5/6/7/10 migration tests unchanged.
+- [ ] **Lot 5 — Final validation**
+  - [ ] `make lint`, `make test`, `make check`, `make scope-check SCOPE_RANGE=origin/feat/raft-snapshot-build-v2..HEAD`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-build-v2..HEAD` — one at a time, inside the locks. Known load flakes (`install_snapshot_*` timing, root_range replicate tests) rerun once and noted, not edited.
+  - [ ] Small atomic commits via `make commit` (stage by name); report at `.h2a/RAFT09C-R2-REPORT.md`; `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
