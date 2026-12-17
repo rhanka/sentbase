@@ -1045,7 +1045,7 @@ impl<'de> serde::de::Visitor<'de> for StrictTailVisitor {
         let mut tail = self;
         while let Some(record) = values.next_element::<CommitRecord>()? {
             tail.observe(&record)
-                .map_err(|message| Error::custom(message))?;
+                .map_err(Error::custom)?;
         }
         Ok(tail)
     }
