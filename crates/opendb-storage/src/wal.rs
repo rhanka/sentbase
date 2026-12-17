@@ -526,30 +526,139 @@ impl Wal {
     }
 
     pub fn retained_verifier(&self, len: Option<u64>) -> OpenDbResult<RetainedWalVerifier<'_>> {
-        let file = match std::fs::File::open(&self.path) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(storage_error(&self.path, "verify WAL prefix", error)),
-        };
-        let physical = file
-            .as_ref()
-            .map_or(Ok(0), |file| file.metadata().map(|meta| meta.len()))
-            .map_err(|error| storage_error(&self.path, "verify WAL prefix", error))?;
-        let bound = len.unwrap_or(physical);
-        if bound > physical {
+        self.retained_verifier_from(len, 0)
+    }
+
+    /// Start-at-offset verifier (design section 7.3): verification
+    /// begins at byte `start` of the active WAL instead of byte 0, so
+    /// suffix verification after rotation (or across the unrotated
+    /// middle at startup, section 8.6 R1'(b2)) never re-reads the
+    /// rotated-out prefix. `offset()` reports absolute file offsets.
+    pub fn retained_verifier_from(
+        &self,
+        len: Option<u64>,
+        start: u64,
+    ) -> OpenDbResult<RetainedWalVerifier<'_>> {
+        RetainedWalVerifier::at_path(&self.path, len, start)
+    }
+
+    /// Whether the on-disk recovery fence is present (design section
+    /// 7.3 W1): rotation renames over `commit.wal` outside the append
+    /// path, so it must refuse to touch a fenced WAL itself.
+    pub async fn recovery_fence_present(&self) -> OpenDbResult<bool> {
+        fs::try_exists(self.recovery_fence_path())
+            .await
+            .map_err(|error| storage_error(&self.path, "check WAL recovery fence", error))
+    }
+
+    /// Strict-stream summary of the byte range `[start, end)` (design
+    /// section 8.6 R1'(b2)): frame headers and CRCs, strict record
+    /// decode, record count and strictly increasing `(tx_id, ts)` —
+    /// with no retained-group matching, for spans whose base entries
+    /// or base snapshot no longer exist.
+    pub fn strict_stream_summary(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> OpenDbResult<StrictStreamSummary> {
+        strict_stream_summary_at(&self.path, start, end)
+    }
+
+    /// Copy `self.path[start, start + len)` to `dest` (design section
+    /// 7.3 W2), streamed with a fixed buffer and synced before
+    /// returning. The durable-length lock is held for the whole copy,
+    /// excluding appends exactly as `truncate_and_sync` does.
+    pub async fn copy_suffix_to(
+        &self,
+        start: u64,
+        len: u64,
+        dest: &std::path::Path,
+    ) -> OpenDbResult<u64> {
+        let _cached = self.state.durable_len.lock().await;
+        if let Some(error) = self.failure() {
+            return Err(error.clone());
+        }
+        let mut source = fs::File::open(&self.path)
+            .await
+            .map_err(|error| storage_error(&self.path, "open wal for suffix copy", error))?;
+        let physical = source
+            .metadata()
+            .await
+            .map_err(|error| storage_error(&self.path, "stat wal for suffix copy", error))?
+            .len();
+        if start.checked_add(len).is_none_or(|end| end > physical) {
             return Err(storage_error(
                 &self.path,
-                "verify WAL prefix",
-                "prefix boundary exceeds physical WAL length",
+                "copy wal suffix",
+                "suffix range exceeds physical WAL length",
             ));
         }
-        Ok(RetainedWalVerifier {
-            path: &self.path,
-            file,
-            bound,
-            exact: len.is_some(),
-            offset: 0,
-        })
+        source
+            .seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|error| storage_error(&self.path, "seek wal for suffix copy", error))?;
+        let mut target = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(dest)
+            .await
+            .map_err(|error| storage_error(dest, "create rotation staging file", error))?;
+        let copied = tokio::io::copy(&mut source.take(len), &mut target)
+            .await
+            .map_err(|error| storage_error(dest, "copy wal suffix", error))?;
+        target
+            .sync_all()
+            .await
+            .map_err(|error| storage_error(dest, "sync rotation staging file", error))?;
+        if copied != len {
+            return Err(storage_error(
+                dest,
+                "copy wal suffix",
+                "short suffix copy",
+            ));
+        }
+        Ok(copied)
+    }
+
+    /// Rename a verified rotation staging file over the active WAL
+    /// (design section 7.3 W4): rename, sync the WAL file, sync the
+    /// directory, then update the durable-length cache to the actual
+    /// post-rename length. Returns that length; a length other than
+    /// `suffix_len` is reported as an error after the cache update, so
+    /// no append can ever target a stale offset.
+    pub async fn install_rotated_tmp(
+        &self,
+        tmp: &std::path::Path,
+        suffix_len: u64,
+    ) -> OpenDbResult<u64> {
+        let mut cached = self.state.durable_len.lock().await;
+        fs::rename(tmp, &self.path)
+            .await
+            .map_err(|error| storage_error(&self.path, "rename rotated wal", error))?;
+        let parent = containing_dir(&self.path);
+        let file = fs::File::open(&self.path)
+            .await
+            .map_err(|error| storage_error(&self.path, "open rotated wal", error))?;
+        let physical = file
+            .metadata()
+            .await
+            .map_err(|error| storage_error(&self.path, "stat rotated wal", error))?
+            .len();
+        *cached = Some(physical);
+        file.sync_all()
+            .await
+            .map_err(|error| storage_error(&self.path, "sync rotated wal", error))?;
+        drop(file);
+        sync_directory(&self.path, parent).await?;
+        if physical != suffix_len {
+            return Err(storage_error(
+                &self.path,
+                "install rotated wal",
+                format!("rotated wal length {physical} differs from expected suffix length {suffix_len}"),
+            ));
+        }
+        Ok(physical)
     }
 
     async fn scan_prefix(
@@ -696,7 +805,56 @@ pub struct RetainedWalVerifier<'a> {
     offset: u64,
 }
 
-impl RetainedWalVerifier<'_> {
+impl<'a> RetainedWalVerifier<'a> {
+    /// Open a verifier over an arbitrary WAL-shaped file (the active
+    /// `commit.wal`, or a rotation staging copy at W2) starting at
+    /// absolute byte `start`. `offset()` reports absolute offsets
+    /// from that start, and `finish()` requires exactly `bound` when
+    /// `len` was given.
+    pub fn at_path(
+        path: &'a std::path::Path,
+        len: Option<u64>,
+        start: u64,
+    ) -> OpenDbResult<RetainedWalVerifier<'a>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(storage_error(path, "verify WAL prefix", error)),
+        };
+        let physical = file
+            .as_ref()
+            .map_or(Ok(0), |file| file.metadata().map(|meta| meta.len()))
+            .map_err(|error| storage_error(path, "verify WAL prefix", error))?;
+        let bound = len.unwrap_or(physical);
+        if bound > physical || start > bound {
+            return Err(storage_error(
+                path,
+                "verify WAL prefix",
+                "prefix boundary exceeds physical WAL length",
+            ));
+        }
+        if let Some(file) = file.as_mut() {
+            if start != 0 {
+                file.seek(SeekFrom::Start(start))
+                    .map_err(|error| storage_error(path, "verify WAL prefix", error))?;
+            }
+        } else if start != 0 {
+            return Err(storage_error(
+                path,
+                "verify WAL prefix",
+                "nonzero verifier start on a missing WAL file",
+            ));
+        }
+        Ok(RetainedWalVerifier {
+            path,
+            file,
+            bound,
+            exact: len.is_some(),
+            offset: start,
+        })
+    }
+
     /// Supply the original retained encoding for the legacy byte-match fast path.
     pub fn verify_group<R: std::io::Read>(
         &mut self,
@@ -833,6 +991,185 @@ impl RetainedWalVerifier<'_> {
         }
         Ok(self.offset)
     }
+}
+
+/// Result of a strict-stream scan (design section 8.6 R1'(b2)): the
+/// record count in the scanned span and its final `(tx_id, ts)` tail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrictStreamSummary {
+    pub records: u64,
+    pub last: Option<(u64, u64)>,
+}
+
+struct StrictTailVisitor {
+    previous: Option<(u64, u64)>,
+    count: u64,
+    last: Option<(u64, u64)>,
+}
+
+impl StrictTailVisitor {
+    fn observe(&mut self, record: &CommitRecord) -> Result<(), String> {
+        let tail = (record.tx_id.0, record.ts.0);
+        if let Some(previous) = self.previous
+            && (tail.0 <= previous.0 || tail.1 <= previous.1)
+        {
+            return Err(format!(
+                "strict WAL stream is not strictly increasing: {tail:?} after {previous:?}"
+            ));
+        }
+        self.previous = Some(tail);
+        self.last = Some(tail);
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictTailVisitor {
+    type Value = StrictTailVisitor;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "WAL group records with strictly increasing ids")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let mut tail = self;
+        while let Some(record) = values.next_element::<CommitRecord>()? {
+            tail.observe(&record)
+                .map_err(|message| Error::custom(message))?;
+        }
+        Ok(tail)
+    }
+}
+
+/// Strict-stream scan of `path[start, end)` with bounded scratch: one
+/// frame at a time, records decoded and discarded after the
+/// monotonicity check (design sections 7.3, 8.6 R1'(b2)). No retained
+/// groups are consulted — this is the reader for spans whose base
+/// entries no longer exist.
+pub fn strict_stream_summary_at(
+    path: &std::path::Path,
+    start: u64,
+    end: u64,
+) -> OpenDbResult<StrictStreamSummary> {
+    use std::io::{Read, Seek, SeekFrom};
+    let invalid = |message: &str| storage_error(path, "strict WAL stream", message);
+    let io_error = |error: std::io::Error| storage_error(path, "strict WAL stream", error);
+    if end < start {
+        return Err(invalid("stream end precedes stream start"));
+    }
+    let mut summary = StrictStreamSummary::default();
+    if start == end {
+        // Still prove the file reaches the empty span's end.
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let physical = file.metadata().map_err(io_error)?.len();
+                if end > physical {
+                    return Err(invalid("stream end exceeds physical WAL length"));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && end == 0 => {}
+            Err(error) => return Err(io_error(error)),
+        }
+        return Ok(summary);
+    }
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let physical = file.metadata().map_err(io_error)?.len();
+    if end > physical {
+        return Err(invalid("stream end exceeds physical WAL length"));
+    }
+    file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+    let mut tail_state = StrictTailVisitor {
+        previous: None,
+        count: 0,
+        last: None,
+    };
+    let mut offset = start;
+    while offset < end {
+        let available = end - offset;
+        if available < FRAME_HEADER_LEN as u64 {
+            return Err(invalid("incomplete frame header"));
+        }
+        let mut header = [0; FRAME_HEADER_LEN];
+        file.read_exact(&mut header).map_err(io_error)?;
+        let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+        let reserved = u16::from_le_bytes(header[6..8].try_into().unwrap());
+        if &header[..4] != WAL_MAGIC
+            || reserved != FRAME_RESERVED
+            || !matches!(version, WAL_FRAME_VERSION | WAL_FRAME_VERSION_V2)
+        {
+            return Err(invalid("invalid frame header"));
+        }
+        let payload_len = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+        let frame_len = FRAME_HEADER_LEN as u64 + payload_len;
+        if frame_len > available {
+            return Err(invalid("frame crosses stream end"));
+        }
+        let expected_crc = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let mut checksum = crc32fast::Hasher::new();
+        checksum.update(&header[4..12]);
+        if version == WAL_FRAME_VERSION_V2 {
+            if frame_len > MAX_WAL_FRAME_LEN as u64 || payload_len < GROUP_COUNT_LEN as u64 {
+                return Err(invalid("invalid v2 frame size"));
+            }
+            let mut count_bytes = [0; GROUP_COUNT_LEN];
+            file.read_exact(&mut count_bytes).map_err(io_error)?;
+            let json_len = payload_len - GROUP_COUNT_LEN as u64;
+            let count = u32::from_le_bytes(count_bytes) as usize;
+            if count == 0 || count as u64 > json_len {
+                return Err(invalid("invalid v2 frame count"));
+            }
+            checksum.update(&count_bytes);
+            let mut checked = ChecksummedRead {
+                reader: file.by_ref().take(json_len),
+                checksum,
+            };
+            let mut decoder =
+                serde_json::Deserializer::from_reader(std::io::BufReader::new(&mut checked));
+            let frame_tail = serde::de::Deserializer::deserialize_seq(
+                &mut decoder,
+                StrictTailVisitor {
+                    previous: tail_state.previous,
+                    count: 0,
+                    last: tail_state.last,
+                },
+            )
+            .map_err(|error| storage_error(path, "strict WAL stream", error.to_string()))?;
+            decoder
+                .end()
+                .map_err(|error| storage_error(path, "strict WAL stream", error.to_string()))?;
+            if checked.reader.limit() != 0 {
+                return Err(invalid("truncated frame"));
+            }
+            if frame_tail.count != count as u64 {
+                return Err(invalid("v2 frame count differs from decoded records"));
+            }
+            tail_state.previous = frame_tail.previous;
+            tail_state.last = frame_tail.last;
+            tail_state.count += frame_tail.count;
+            checksum = checked.checksum;
+        } else {
+            let mut checked = ChecksummedRead {
+                reader: file.by_ref().take(payload_len),
+                checksum,
+            };
+            let record = decode_legacy_commit_record(&mut checked, payload_len)?;
+            if checked.reader.limit() != 0 {
+                return Err(invalid("truncated frame"));
+            }
+            tail_state
+                .observe(&record)
+                .map_err(|message| invalid(&message))?;
+            checksum = checked.checksum;
+        }
+        if checksum.finalize() != expected_crc {
+            return Err(invalid("frame checksum mismatch"));
+        }
+        offset += frame_len;
+    }
+    summary.records = tail_state.count;
+    summary.last = tail_state.last;
+    Ok(summary)
 }
 
 struct ChecksummedRead<R> {
@@ -2784,6 +3121,117 @@ mod tests {
             FRAME_HEADER_LEN as u64
         );
         assert_eq!(std::fs::read(&path).unwrap(), frame);
+    }
+
+    #[tokio::test]
+    async fn start_at_offset_verifier_and_strict_stream_scan_suffixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        let second = insert_record(2, 11, "2", "Bo");
+        let third = insert_record(3, 12, "3", "Cy");
+        let first_len = wal.append_with_len(&first).await.unwrap();
+        wal.append_with_len(&second).await.unwrap();
+        let total = wal.append_with_len(&third).await.unwrap();
+        let suffix_start = first_len;
+
+        // Start-at-offset: only the suffix groups verify, offsets stay absolute.
+        let mut verifier = wal
+            .retained_verifier_from(Some(total), suffix_start)
+            .unwrap();
+        assert_eq!(verifier.offset(), suffix_start);
+        let unused_legacy = || {
+            Err::<(
+                u64,
+                std::io::Cursor<Vec<u8>>,
+            ), std::io::Error>(std::io::Error::other("v2 frames need no legacy bytes"))
+        };
+        verifier
+            .verify_group(std::slice::from_ref(&second), unused_legacy)
+            .unwrap();
+        verifier
+            .verify_group(std::slice::from_ref(&third), unused_legacy)
+            .unwrap();
+        assert_eq!(verifier.offset(), total);
+        assert_eq!(verifier.finish().unwrap(), total);
+        assert!(wal.retained_verifier_from(Some(total), total + 1).is_err());
+
+        // Strict stream: whole span, suffix span, empty span, and rejection.
+        let whole = wal.strict_stream_summary(0, total).unwrap();
+        assert_eq!(whole.records, 3);
+        assert_eq!(whole.last, Some((3, 12)));
+        let suffix = wal.strict_stream_summary(suffix_start, total).unwrap();
+        assert_eq!(suffix.records, 2);
+        assert_eq!(suffix.last, Some((3, 12)));
+        assert_eq!(
+            wal.strict_stream_summary(total, total).unwrap(),
+            StrictStreamSummary::default()
+        );
+        assert!(wal.strict_stream_summary(0, total - 1).is_err());
+        assert!(wal.strict_stream_summary(total, 0).is_err());
+
+        let mut corrupt = fs::read(&path).await.unwrap();
+        let at = (suffix_start + 20) as usize;
+        corrupt[at] ^= 0xff;
+        fs::write(&path, &corrupt).await.unwrap();
+        let error = wal.strict_stream_summary(0, total).unwrap_err();
+        assert!(
+            error.to_string().contains("checksum mismatch")
+                || error.to_string().contains("strict WAL stream"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_stream_rejects_non_increasing_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        wal.append_with_len(&insert_record(5, 50, "5", "Ada"))
+            .await
+            .unwrap();
+        let total = wal
+            .append_with_len(&insert_record(4, 40, "4", "Bo"))
+            .await
+            .unwrap();
+        let error = wal.strict_stream_summary(0, total).unwrap_err();
+        assert!(
+            error.to_string().contains("strictly increasing"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn suffix_copy_and_rotate_install_exclude_prefix_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("commit.wal");
+        let wal = Wal::new(&path);
+        let first = insert_record(1, 10, "1", "Ada");
+        let second = insert_record(2, 11, "2", "Bo");
+        let first_len = wal.append_with_len(&first).await.unwrap();
+        let total = wal.append_with_len(&second).await.unwrap();
+        let full = fs::read(&path).await.unwrap();
+
+        assert!(!wal.recovery_fence_present().await.unwrap());
+        let tmp = directory.path().join("commit.wal.rotate.tmp");
+        let copied = wal.copy_suffix_to(first_len, total - first_len, &tmp).await.unwrap();
+        assert_eq!(copied, total - first_len);
+        assert_eq!(fs::read(&tmp).await.unwrap(), full[first_len as usize..]);
+        assert!(wal.copy_suffix_to(total, 1, &tmp).await.is_err());
+
+        let installed = wal
+            .install_rotated_tmp(&tmp, total - first_len)
+            .await
+            .unwrap();
+        assert_eq!(installed, total - first_len);
+        assert_eq!(wal.byte_len().await.unwrap(), total - first_len);
+        assert_eq!(wal.read_all().await.unwrap(), vec![second]);
+
+        let mut fence = path.clone().into_os_string();
+        fence.push(".recovery-required");
+        fs::write(PathBuf::from(fence), b"1").await.unwrap();
+        assert!(wal.recovery_fence_present().await.unwrap());
     }
 
     #[tokio::test]
