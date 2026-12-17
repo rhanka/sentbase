@@ -1561,6 +1561,26 @@ impl RootRangePeerServer {
         self.raft.pause_apply().await
     }
 
+    /// Hold the test build gate so the next background snapshot build
+    /// parks before encoding (lot 09b rework fixture surface, gated
+    /// like `pause_fixture_apply`): apply keeps flowing against the
+    /// pinned prefix while a build is parked.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn pause_snapshot_build_fixture(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.raft.pause_snapshot_build().await
+    }
+
+    /// Wait until a background build has parked on the test build
+    /// gate, so fixture tests can submit concurrently with certainty
+    /// about which applied prefix the build pinned.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn wait_snapshot_build_parked_fixture(
+        &self,
+        timeout: std::time::Duration,
+    ) -> OpenDbResult<()> {
+        self.raft.wait_snapshot_build_parked(timeout).await
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn lock_fixture_store(&self) -> crate::raft::FixtureStoreLockGuard {
         self.raft.lock_store().await
