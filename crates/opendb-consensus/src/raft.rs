@@ -526,6 +526,48 @@ impl RootRangeRaftHarness {
     /// the encode mid-stream, after the staging file was created, the
     /// way `ENOSPC` would. `0` restores the unlimited production budget.
     #[cfg(any(test, feature = "test-forward-auth"))]
+    /// Arm the test-only purge persist failure (design section 12
+    /// lot 09d): the next P2 persist fails before its rename (mode
+    /// 1) or reports a post-rename directory-sync failure (mode 2).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_purge_test_persist_fail_mode(&self, mode: u8) {
+        self.store
+            .purge_test_persist_fail_mode
+            .store(mode, Ordering::SeqCst);
+    }
+
+    /// Arm the test-only W4 closing-persist failure: mode 1 fails
+    /// before the rename, mode 2 after it. Either side must set
+    /// `apply_failed` (design section 7.3 W4).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_rotation_test_persist_fail_mode(&self, mode: u8) {
+        self.store
+            .rotation_test_persist_fail_mode
+            .store(mode, Ordering::SeqCst);
+    }
+
+    /// Arm the test-only W2 verify mismatch: the next rotation
+    /// fails verification of its staging copy before the rename.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_rotation_test_fail_verify(&self) {
+        self.store
+            .rotation_test_fail_verify
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Queue a manual purge through openraft (design section 7.2):
+    /// `upto` is the log index to purge through. Completion is
+    /// observed through the store purge point / metrics.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn trigger_purge_log(&self, upto: u64) -> OpenDbResult<()> {
+        self.raft
+            .trigger()
+            .purge_log(upto)
+            .await
+            .map_err(|error| OpenDbError::Storage(format!("request root range purge: {error}")))
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_build_max_bytes(&self, limit: u64) {
         self.store
             .snapshot_test_max_bytes
@@ -933,6 +975,23 @@ struct RootRangeRaftStore {
     /// persist that observes it.
     #[cfg(any(test, feature = "test-forward-auth"))]
     snapshot_test_persist_fail_mode: Arc<AtomicU8>,
+    /// Test-only purge persist failure injection (design section 12
+    /// lot 09d): `0` disables, `1` fails the P2 persist before the
+    /// rename, `2` reports a directory-sync failure after the rename
+    /// committed. Consumed by the first purge persist that sees it.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    purge_test_persist_fail_mode: Arc<AtomicU8>,
+    /// Test-only rotation persist failure injection: `1` fails the
+    /// W4 closing persist before its rename, `2` reports a
+    /// directory-sync failure after it. Either side must set
+    /// `apply_failed` (design section 7.3 W4).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    rotation_test_persist_fail_mode: Arc<AtomicU8>,
+    /// Test-only W2 verify-mismatch injection: the next rotation
+    /// treats its staging-copy verification as failed before the
+    /// WAL rename (the F-9 forced pre-rename failure cell).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    rotation_test_fail_verify: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -994,6 +1053,12 @@ struct RootRangeRaftStoreState {
     current_snapshot_index: Option<u64>,
     snapshot_build_failures: u64,
     snapshot_last_error: Option<String>,
+    /// WAL rotation alarm (design section 7.2 P3 / F-9): pre-rename
+    /// rotation failures are counted here and never returned from
+    /// `purge()`; the `/status` surfacing lands with lot 09f
+    /// observability, the store fields are the alarm state meanwhile.
+    rotation_failures: u64,
+    rotation_last_error: Option<String>,
     /// Store-owned single build slot (design sections 6.1, 6.3): true
     /// from the case-3 spawn until the background task completes,
     /// fails, or loses the supersede race. Guarded by this mutex so
@@ -1169,6 +1234,12 @@ impl RootRangeRaftStore {
             #[cfg(any(test, feature = "test-forward-auth"))]
             snapshot_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
+            purge_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            rotation_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            rotation_test_fail_verify: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -1209,6 +1280,44 @@ impl RootRangeRaftStore {
         #[cfg(not(any(test, feature = "test-forward-auth")))]
         {
             0
+        }
+    }
+
+    /// Consume the test-only purge persist failure injection (see
+    /// the `purge_test_persist_fail_mode` field).
+    fn purge_test_persist_failure_mode_take(&self) -> u8 {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            self.purge_test_persist_fail_mode.swap(0, Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            0
+        }
+    }
+
+    /// Consume the test-only rotation persist failure injection.
+    fn rotation_test_persist_failure_mode_take(&self) -> u8 {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            self.rotation_test_persist_fail_mode
+                .swap(0, Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            0
+        }
+    }
+
+    /// Consume the test-only W2 verify-mismatch injection.
+    fn rotation_test_fail_verify_take(&self) -> bool {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            self.rotation_test_fail_verify.swap(false, Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            false
         }
     }
 
@@ -1365,6 +1474,8 @@ impl RootRangeRaftStoreState {
             current_snapshot_index: None,
             snapshot_build_failures: 0,
             snapshot_last_error: None,
+            rotation_failures: 0,
+            rotation_last_error: None,
             snapshot_build_running: false,
             completed_snapshot: None,
             watchdog_pending: false,
@@ -1433,6 +1544,8 @@ impl RootRangeRaftStoreState {
             current_snapshot_index: None,
             snapshot_build_failures: 0,
             snapshot_last_error: None,
+            rotation_failures: 0,
+            rotation_last_error: None,
             snapshot_build_running: false,
             completed_snapshot: None,
             watchdog_pending: false,
@@ -1562,6 +1675,15 @@ impl RootRangeRaftStoreState {
     /// section 6.1 watchdog byte count also includes retained-log
     /// bytes since `L_s`; that accounting lands with the lot 09f
     /// config, and with the threshold disabled the count is unused).
+    /// Record one rotation alarm (design section 7.2 P3 / F-9):
+    /// pre-rename failures count here and never reach `purge()`'s
+    /// caller; post-intent failures additionally freeze the store
+    /// at the call site.
+    fn record_rotation_failure(&mut self, message: String) {
+        self.rotation_failures += 1;
+        self.rotation_last_error = Some(message);
+    }
+
     fn snapshot_bytes_since(&self, wal_len_at_snapshot: u64) -> u64 {
         self.applied_wal_len
             .unwrap_or(0)
@@ -2186,6 +2308,287 @@ fn decode_selected_snapshot(
     })
 }
 
+/// Outcome of one WAL rotation attempt (design sections 7.2 P3,
+/// 7.3): pre-rename failures only alarm (the purge that triggered
+/// the attempt has already succeeded), while a failure at or after
+/// the W3 intent is durable freezes the store for recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotationOutcome {
+    Rotated,
+    NotDue,
+    FailedBeforeRename,
+    FailedAfterIntent,
+}
+
+/// One WAL rotation attempt W1-W4 (design section 7.3), run under
+/// the store mutex the caller holds. Due whenever a snapshot is
+/// selected and `wal_unrotated > 0`, independent of how far purge
+/// has advanced — never gated on the purge argument (section 7.2
+/// P3). The result is never returned from `purge()`; callers ignore
+/// it beyond the alarm / `apply_failed` state recorded here.
+async fn attempt_wal_rotation(
+    store: &RootRangeRaftStore,
+    state: &mut RootRangeRaftStoreState,
+) -> RotationOutcome {
+    let Some(snapshot_base) = state.snapshot_base.clone() else {
+        return RotationOutcome::NotDue;
+    };
+    let Some(selected) = state.current_snapshot.as_ref().and_then(|meta| meta.last_log_id) else {
+        return RotationOutcome::NotDue;
+    };
+    if state.apply_failed {
+        return RotationOutcome::FailedBeforeRename;
+    }
+    let wal_unrotated = match snapshot_base
+        .wal_abs_offset
+        .checked_sub(state.wal_base_abs_offset())
+    {
+        Some(unrotated) => unrotated,
+        None => {
+            state.record_rotation_failure(
+                "wal_base is ahead of the selected snapshot; rotation refused".to_owned(),
+            );
+            return RotationOutcome::FailedBeforeRename;
+        }
+    };
+    if wal_unrotated == 0 {
+        return RotationOutcome::NotDue;
+    }
+    let applied_wal_len = state
+        .applied_wal_len
+        .expect("verified WAL boundary exists once a snapshot is selected");
+    if wal_unrotated > applied_wal_len {
+        state.record_rotation_failure(format!(
+            "wal_unrotated {wal_unrotated} exceeds applied WAL length {applied_wal_len}; rotation refused"
+        ));
+        return RotationOutcome::FailedBeforeRename;
+    }
+    // W1: a fenced WAL is never overwritten by rotation.
+    let wal = state.root_range.wal.clone();
+    let fenced = wal.failure().is_some()
+        || wal
+            .recovery_fence_present()
+            .await
+            .unwrap_or(true);
+    if fenced {
+        state.record_rotation_failure(
+            "WAL is fenced (failure recorded or recovery fence present); rotation deferred"
+                .to_owned(),
+        );
+        return RotationOutcome::FailedBeforeRename;
+    }
+    let new_wal_base = WalBase {
+        log_id: selected,
+        applied_normal_count: snapshot_base.applied_normal_count,
+        wal_abs_offset: snapshot_base.wal_abs_offset,
+    };
+    let suffix_len = applied_wal_len - wal_unrotated;
+    let dir = containing_dir(&state.state_path);
+    let tmp_path = dir.join("commit.wal.rotate.tmp");
+
+    // W2: copy the suffix to staging and verify it against the
+    // retained suffix entries after `L_s` before anything is
+    // replaced. Any mismatch aborts with the old WAL authoritative.
+    if let Err(error) = wal.copy_suffix_to(wal_unrotated, suffix_len, &tmp_path).await {
+        state.record_rotation_failure(format!("W2 suffix copy failed: {error}"));
+        let _ = fs::remove_file(&tmp_path).await;
+        return RotationOutcome::FailedBeforeRename;
+    }
+    if store.rotation_test_fail_verify_take() {
+        state.record_rotation_failure(
+            "W2 staging verification mismatch (injected); rotation aborted before rename"
+                .to_owned(),
+        );
+        let _ = fs::remove_file(&tmp_path).await;
+        return RotationOutcome::FailedBeforeRename;
+    }
+    let suffix_groups: Vec<(u64, Vec<opendb_storage::commit_stream::CommitRecord>)> = {
+        let mut groups = Vec::new();
+        if let Some(last_applied) = state.last_applied
+            && last_applied.index > selected.index
+        {
+            let retained_suffix: Vec<(u64, Result<RootRangeEntry, std::io::Error>)> = state
+                .logs
+                .read_range((
+                    std::ops::Bound::Excluded(selected.index),
+                    std::ops::Bound::Included(last_applied.index),
+                ))
+                .collect();
+            for (index, entry) in retained_suffix {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        state.record_rotation_failure(format!(
+                            "W2 decode retained entry {index} failed: {error}"
+                        ));
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return RotationOutcome::FailedBeforeRename;
+                    }
+                };
+                if let EntryPayload::Normal(command) = &entry.payload {
+                    groups.push((index, command.records.clone()));
+                }
+            }
+        }
+        groups
+    };
+    let verify_logs = state.logs.clone();
+    let verify_tmp = tmp_path.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut verifier =
+            opendb_storage::wal::RetainedWalVerifier::at_path(&verify_tmp, Some(suffix_len), 0)?;
+        for (index, records) in &suffix_groups {
+            let mut legacy_records = None;
+            verifier.verify_group(records, || {
+                if legacy_records.is_none() {
+                    legacy_records = Some(verify_logs.legacy_records(*index)?);
+                }
+                let (len, reader) = legacy_records.as_mut().expect("legacy cursor just set").next_record()?;
+                Ok((len, reader))
+            })?;
+        }
+        verifier.finish()
+    })
+    .await;
+    let verify_ok = match verified {
+        Ok(Ok(len)) => len == suffix_len,
+        Ok(Err(error)) => {
+            state.record_rotation_failure(format!(
+                "W2 staging verification failed: {error}"
+            ));
+            false
+        }
+        Err(error) => {
+            state.record_rotation_failure(format!("W2 verification task failed: {error}"));
+            false
+        }
+    };
+    if !verify_ok {
+        let _ = fs::remove_file(&tmp_path).await;
+        return RotationOutcome::FailedBeforeRename;
+    }
+
+    // W3: persist the rotation intent (candidate-first, as in B5).
+    // The intent carries the base to adopt so recovery never has to
+    // recompute it. A provably pre-rename failure leaves the old WAL
+    // authoritative and only alarms; an ambiguous post-rename
+    // failure freezes the store, exactly as B5 does, because the
+    // durable intent plus later appends would strand R0' between
+    // the two lengths it can resolve.
+    let mut intent_candidate = state.persisted_document();
+    intent_candidate.pending_wal_rotation = Some(PendingWalRotation {
+        from_wal_len: applied_wal_len,
+        suffix_len,
+        new_wal_base: new_wal_base.clone(),
+    });
+    let written = write_state_file_atomic_classified(&state.state_path.clone(), move |file| {
+        RetainedLog::write_state(file, intent_candidate)
+    })
+    .await;
+    match written {
+        Ok(new_logs) => {
+            state.logs = new_logs;
+        }
+        Err(failure) if failure.renamed => {
+            state.apply_failed = true;
+            state.record_rotation_failure(format!(
+                "W3 intent persist failed after its rename; store frozen for recovery: {}",
+                failure.error
+            ));
+            let _ = fs::remove_file(&tmp_path).await;
+            return RotationOutcome::FailedAfterIntent;
+        }
+        Err(failure) => {
+            state.record_rotation_failure(format!(
+                "W3 intent persist failed before rename; rotation deferred: {}",
+                failure.error
+            ));
+            let _ = fs::remove_file(&tmp_path).await;
+            return RotationOutcome::FailedBeforeRename;
+        }
+    }
+
+    // W4: rename the verified staging copy over the active WAL,
+    // then persist the final state. Any failure of the closing
+    // persist — before or after its own rename — sets
+    // `apply_failed` immediately (design section 7.3): the WAL has
+    // already been replaced and the durable document still carries
+    // the intent, so letting apply continue would append past
+    // `suffix_len` and leave R0' a length it cannot resolve.
+    if let Err(error) = wal.install_rotated_tmp(&tmp_path, suffix_len).await {
+        state.apply_failed = true;
+        state.record_rotation_failure(format!(
+            "W4 WAL rename/install failed; store frozen for recovery: {error}"
+        ));
+        return RotationOutcome::FailedAfterIntent;
+    }
+    let new_generation = state.wal_generation + 1;
+    let mut final_candidate = state.persisted_document();
+    final_candidate.applied_wal_len = Some(suffix_len);
+    final_candidate.wal_base = Some(new_wal_base.clone());
+    final_candidate.wal_generation = Some(new_generation);
+    final_candidate.pending_wal_rotation = None;
+    let fail_mode = store.rotation_test_persist_failure_mode_take();
+    let written = if fail_mode == 1 {
+        Err(AtomicWriteError {
+            error: OpenDbError::Storage(
+                "injected pre-rename rotation closing persist failure".to_owned(),
+            ),
+            renamed: false,
+        })
+    } else {
+        let written = write_state_file_atomic_classified(
+            &state.state_path.clone(),
+            move |file| RetainedLog::write_state(file, final_candidate),
+        )
+        .await;
+        inject_persist_failure_mode(written, fail_mode, "rotation closing persist")
+    };
+    let new_logs = match written {
+        Ok(new_logs) => new_logs,
+        Err(failure) => {
+            state.apply_failed = true;
+            state.record_rotation_failure(format!(
+                "W4 closing persist failed (renamed={}); store frozen for recovery: {}",
+                failure.renamed, failure.error
+            ));
+            return RotationOutcome::FailedAfterIntent;
+        }
+    };
+
+    // Publish the adopted base under the new watermark in the same
+    // critical section (Rule S-4): memory, cache and the published
+    // tuple move together, after durability.
+    state.logs = new_logs;
+    state.wal_base = Some(new_wal_base);
+    state.wal_generation = new_generation;
+    state.applied_wal_len = Some(suffix_len);
+    match state
+        .root_range
+        .cached_applied_projection((new_generation - 1, applied_wal_len))
+        .await
+    {
+        Ok(cached) => {
+            let mut snapshot = (*cached).clone();
+            snapshot.set_wal_generation(new_generation);
+            state
+                .root_range
+                .commit_semantic_append_snapshot(snapshot, suffix_len)
+                .await;
+        }
+        Err(error) => {
+            state.apply_failed = true;
+            state.record_rotation_failure(format!(
+                "W4 applied view missing under the old watermark; store frozen for recovery: {error}"
+            ));
+            return RotationOutcome::FailedAfterIntent;
+        }
+    }
+    state.publish();
+    RotationOutcome::Rotated
+}
+
 impl RaftLogReader<RootRangeTypeConfig> for SharedRaftLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + openraft::OptionalSend>(
         &mut self,
@@ -2297,12 +2700,107 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         state.persist().await
     }
 
-    // Design §3.4/section 7: prefix purge stays refused in lot 09c even
-    // though a selection is durable. Purge itself is lot 09d; until then
-    // the retained log from the initial index is required at startup
-    // (the R1'(b1) transitional check).
-    async fn purge(&mut self, _log_id: RootRangeLogId) -> Result<(), std::io::Error> {
-        Err(snapshots_disabled_error())
+    /// Prefix purge P1-P3 (design section 7.2): the only refusal
+    /// left is P1's coverage invariant against the durable
+    /// selection; there is deliberately no configuration gate of
+    /// any kind here (Rule S-8) — purge executes whenever a
+    /// selection covers its argument, including the purge openraft
+    /// queues immediately after an install on a builds-off node.
+    /// WAL rotation is attempted after P2 and its result is never
+    /// returned from here (P3).
+    async fn purge(&mut self, log_id: RootRangeLogId) -> Result<(), std::io::Error> {
+        let mut state = self.store.state.0.lock().await;
+        if state.apply_failed {
+            return Err(storage_io_error(
+                "Raft apply failed and the store requires recovery",
+            ));
+        }
+        // P1: the durable selection (and the applied prefix) must
+        // cover the argument, or this is a contract violation.
+        // `Err` without mutating anything; unreachable when
+        // openraft's own guarantees hold.
+        let selected = state
+            .current_snapshot
+            .as_ref()
+            .and_then(|meta| meta.last_log_id);
+        let covered = selected.is_some_and(|ls| log_id <= ls)
+            && state
+                .last_applied
+                .is_some_and(|last_applied| log_id <= last_applied);
+        if !covered {
+            let message = format!(
+                "purge {log_id} exceeds the durable snapshot selection {selected:?} or the applied prefix {:?}; refusing without mutation",
+                state.last_applied
+            );
+            state.snapshot_last_error = Some(message.clone());
+            return Err(storage_io_error(message));
+        }
+
+        // P2: candidate-first persist of the prefix drop. Replaying
+        // an already-covered purge is a no-op here (rotation below
+        // still retries, which is the point of the retry).
+        let already_purged = state
+            .last_purged_log_id
+            .is_some_and(|purged| purged >= log_id);
+        if !already_purged {
+            let mut candidate_logs = state.logs.clone();
+            let dropped = candidate_logs.drop_prefix(log_id.index);
+            let mut candidate_rejections = state.rejections.clone();
+            for dropped_id in &dropped {
+                candidate_rejections.remove(&log_id_key(dropped_id));
+            }
+            let new_purged = Some(match state.last_purged_log_id {
+                Some(purged) if purged >= log_id => purged,
+                _ => log_id,
+            });
+            let candidate = state.persisted_document_with(
+                candidate_logs,
+                candidate_rejections.clone(),
+                new_purged,
+            );
+            let fail_mode = self.store.purge_test_persist_failure_mode_take();
+            if fail_mode == 1 {
+                return Err(storage_io_error(
+                    "injected pre-rename purge persist failure",
+                ));
+            }
+            let written = write_state_file_atomic_classified(
+                &state.state_path.clone(),
+                move |file| RetainedLog::write_state(file, candidate),
+            )
+            .await;
+            let written =
+                inject_persist_failure_mode(written, fail_mode, "purge persist");
+            match written {
+                Ok(new_logs) => {
+                    state.logs = new_logs;
+                    state.rejections = candidate_rejections;
+                    state.last_purged_log_id = new_purged;
+                }
+                Err(failure) if failure.renamed => {
+                    // Ambiguous: disk may already hold the purged
+                    // document. Freeze for recovery (F-10) rather
+                    // than guess, as in B5.
+                    state.apply_failed = true;
+                    return Err(storage_io_error(format!(
+                        "persist purge through {log_id}: {}",
+                        failure.error
+                    )));
+                }
+                Err(failure) => {
+                    return Err(storage_io_error(format!(
+                        "persist purge through {log_id}: {}",
+                        failure.error
+                    )));
+                }
+            }
+        }
+
+        // P3: rotation is a separate, decoupled maintenance step,
+        // attempted after P2 (and retried here on a replayed purge)
+        // and never returned from `purge()`.
+        let _ = attempt_wal_rotation(&self.store, &mut state).await;
+        Ok(())
     }
 }
 
@@ -3677,6 +4175,29 @@ where
 struct AtomicWriteError {
     error: OpenDbError,
     renamed: bool,
+}
+
+/// Test-only classified-persist failure injection (design section
+/// 12 lot 09d): mode 2 rewrites a successful write as a post-rename
+/// directory-sync failure, the ambiguity both purge (P2) and
+/// rotation (W4) must survive by freezing the store. Mode 1 is
+/// handled by callers before the write (provably pre-rename).
+fn inject_persist_failure_mode<T>(
+    written: Result<T, AtomicWriteError>,
+    mode: u8,
+    label: &str,
+) -> Result<T, AtomicWriteError> {
+    if mode == 2
+        && let Ok(_value) = written
+    {
+        return Err(AtomicWriteError {
+            error: OpenDbError::Storage(format!(
+                "injected directory-sync failure after {label} rename"
+            )),
+            renamed: true,
+        });
+    }
+    written
 }
 
 async fn write_state_file_atomic<T: Send + 'static>(
