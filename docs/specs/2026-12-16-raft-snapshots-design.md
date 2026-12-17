@@ -597,10 +597,11 @@ switch (§9):
    level signal: it signals once when the byte count crosses the next
    armed level (initially the configured threshold past `L_s`); a
    successful selection resets the count and re-arms at one threshold past
-   the new `L_s` (§6.3 B5 clears a still-pending flag only when the
-   post-selection count sits below that new level — a full threshold
-   accrued during the encode keeps the flag set for an immediate next
-   build); after a background build failure (e.g. `ENOSPC`) it
+   the new `L_s` (§6.3 B5 *assigns* `watchdog_pending = (post-selection
+   bytes >= byte_threshold)` and records the arm as already fired iff that
+   holds — a full threshold accrued during the encode, including one that
+   accrued after Case 3 cleared the flag for a watchdog-triggered build,
+   sets the flag for an immediate next build); after a background build failure (e.g. `ENOSPC`) it
    re-arms one full threshold past the failure-point count, so a doomed
    encode is retried as the log keeps growing (and by the
    `LogsSinceLast` window when the policy is on) instead of being
@@ -762,14 +763,17 @@ selection:
      `>= 0` because rotation never passes the selected boundary), store
      `(meta, generation_index)` in the completed slot, and settle the
      watchdog under the same lock hold: re-arm one threshold past the new
-     `L_s` (§6.1) and clear `watchdog_pending` *iff* the retained-log +
-     WAL-suffix bytes since the new `L_s` sit below that level (this
-     selection already covers the crossing that set the flag). A full
-     threshold accrued during the encode leaves the flag set, so the next
-     build starts as soon as this one is handed out instead of waiting for
-     another threshold. An unconditional clear here would lose exactly
-     that case; never clearing would spawn a redundant immediate rebuild
-     whenever a crossing raced the encode.
+     `L_s` (§6.1) and *assign* `watchdog_pending = (the retained-log +
+     WAL-suffix bytes since the new L_s >= byte_threshold)`, recording the
+     new arm as already fired iff that holds and waking the watchdog
+     `Notify` when it is `true` (this selection already covers the crossing
+     that set the flag). A full threshold accrued during the encode sets
+     the flag even when Case 3 already cleared it for a watchdog-triggered
+     build, so the next build starts as soon as this one is handed out
+     instead of waiting for another threshold. A conditional clear of an
+     already-set flag would lose the watchdog-triggered case; never
+     clearing would spawn a redundant immediate rebuild whenever a
+     crossing raced the encode. (r4 review P2-1, applied by the conductor.)
 - B6. Retire the previously selected generation per §5.3 (unlink-eligible once
   its loans drain), clear the build slot, and nudge openraft until it
   takes the result. The store cannot hold the `Raft` handle (the state
