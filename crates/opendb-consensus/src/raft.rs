@@ -96,11 +96,31 @@ pub(crate) enum RootRangeResponse {
     Noop,
 }
 
+/// The published applied prefix (design sections 3.4, 7.1, 7.3):
+/// `records` stays the absolute applied count `A`, `wal_len` stays
+/// the active-file length, and `(wal_generation, wal_len)` is the
+/// watermark pair every equality-comparing consumer must use — a
+/// bare length aliases across rotation. `base_log_id` /
+/// `base_records` name the rotated-out `wal_base`; generation `0`
+/// is the never-published invalid sentinel of a fresh store.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PublishedPrefix {
     pub last_applied: Option<RootRangeLogId>,
     pub records: u64,
     pub wal_len: u64,
+    pub wal_generation: u64,
+    pub base_log_id: Option<RootRangeLogId>,
+    pub base_records: u64,
+}
+
+/// The selected snapshot as a WAL-load base (design section 7.3):
+/// its decoded replay, its absolute applied count `A_s`, and the
+/// record count already rotated out of the active WAL.
+pub(crate) struct SelectedSnapshotWalBase {
+    pub replay: SemanticReplay,
+    pub snapshot_count: u64,
+    pub wal_base_count: u64,
+    pub wal_base_log_id: Option<RootRangeLogId>,
 }
 
 pub(crate) struct RaftWriteFence {
@@ -245,10 +265,55 @@ impl RootRangeRaftHarness {
         &self,
     ) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
         let state = self.store.state.0.lock().await;
+        let prefix = self.published_prefix();
         state
             .root_range
-            .cached_applied_projection(self.published_prefix().wal_len)
+            .cached_applied_projection((prefix.wal_generation, prefix.wal_len))
             .await
+    }
+
+    /// The selected snapshot's replay plus the watermark bookkeeping
+    /// `RootRange`'s WAL load needs (design section 7.3): decode the
+    /// selected generation (header cross-checked against the
+    /// selection and the configured bootstrap set, as at startup)
+    /// without holding the store mutex across the decode.
+    pub(crate) async fn selected_snapshot_base_replay(
+        &self,
+    ) -> OpenDbResult<Option<SelectedSnapshotWalBase>> {
+        let (meta, base, wal_base_count, wal_base_log_id, state_path, bootstrap) = {
+            let state = self.store.state.0.lock().await;
+            let (Some(meta), Some(base)) = (&state.current_snapshot, &state.snapshot_base)
+            else {
+                return Ok(None);
+            };
+            (
+                meta.clone(),
+                base.clone(),
+                state
+                    .wal_base
+                    .as_ref()
+                    .map(|wal_base| wal_base.applied_normal_count)
+                    .unwrap_or(0),
+                state.wal_base.as_ref().map(|wal_base| wal_base.log_id),
+                state.state_path.clone(),
+                state.root_range.bootstrap_replica_node_ids.clone(),
+            )
+        };
+        let snapshot_count = base.applied_normal_count;
+        let decoded =
+            tokio::task::spawn_blocking(move || {
+                decode_selected_snapshot(&state_path, &meta, &base, &bootstrap)
+            })
+            .await
+            .map_err(|error| {
+                OpenDbError::Storage(format!("decode selected snapshot task: {error}"))
+            })??;
+        Ok(Some(SelectedSnapshotWalBase {
+            replay: decoded.replay,
+            snapshot_count,
+            wal_base_count,
+            wal_base_log_id,
+        }))
     }
 
     pub(crate) async fn wait_for_store_change(&self) {
@@ -907,6 +972,13 @@ struct RootRangeRaftStoreState {
     /// v3 selection base duplicating the snapshot header (design §7.1).
     /// `Some` exactly when `current_snapshot` is `Some`.
     snapshot_base: Option<SnapshotBase>,
+    /// What has actually been rotated out of `commit.wal` (design
+    /// section 7.1): `Some` only after the first successful WAL
+    /// rotation (lot 09d) or snapshot install (lot 09e). Kept
+    /// separate from `snapshot_base` so successive snapshots compose:
+    /// after rotating at `L_1` and selecting `L_2`, the unrotated
+    /// middle is `snapshot_base.wal_abs_offset - wal_base.wal_abs_offset`.
+    wal_base: Option<WalBase>,
     /// Document version `persist()` writes: 2 until a snapshot is first
     /// selected (lazy v3, design §9.2), then 3. A store loaded from a v3
     /// document keeps writing v3.
@@ -1282,6 +1354,7 @@ impl RootRangeRaftStoreState {
             last_membership: persisted.last_membership,
             current_snapshot: persisted.current_snapshot,
             snapshot_base: persisted.snapshot_base,
+            wal_base: persisted.wal_base,
             store_version: if persisted_version == RAFT_STORE_VERSION_V3 {
                 RAFT_STORE_VERSION_V3
             } else {
@@ -1333,9 +1406,10 @@ impl RootRangeRaftStoreState {
                 .map_err(|err| storage_file_error(&state.state_path, "sync retained state", err))?;
             sync_directory(&state.state_path, containing_dir(&state.state_path)).await?;
         }
+        let wal_generation = state.wal_generation;
         state
             .root_range
-            .install_recovered_projection(replay, verified_wal_len)
+            .install_recovered_projection(replay, wal_generation, verified_wal_len)
             .await;
         state.publish();
         Ok(state)
@@ -1352,6 +1426,7 @@ impl RootRangeRaftStoreState {
             last_membership: StoredMembership::default(),
             current_snapshot: None,
             snapshot_base: None,
+            wal_base: None,
             store_version: RAFT_STORE_VERSION,
             wal_generation: 1,
             snapshot_generations: BTreeMap::new(),
@@ -1376,7 +1451,25 @@ impl RootRangeRaftStoreState {
             last_applied: self.last_applied,
             records: self.applied_normal_count as u64,
             wal_len: self.applied_wal_len.expect("verified WAL boundary"),
+            wal_generation: self.wal_generation,
+            base_log_id: self.wal_base.as_ref().map(|wal_base| wal_base.log_id),
+            base_records: self
+                .wal_base
+                .as_ref()
+                .map(|wal_base| wal_base.applied_normal_count)
+                .unwrap_or(0),
         });
+    }
+
+    /// Absolute WAL offset where the active file starts (design
+    /// section 7.1): `wal_base.wal_abs_offset`, or 0 before the
+    /// first rotation. The absolute applied position is this plus
+    /// the file-relative `applied_wal_len`.
+    fn wal_base_abs_offset(&self) -> u64 {
+        self.wal_base
+            .as_ref()
+            .map(|wal_base| wal_base.wal_abs_offset)
+            .unwrap_or(0)
     }
 
     /// The document `persist()` would write for the current in-memory
@@ -1388,6 +1481,23 @@ impl RootRangeRaftStoreState {
     /// projected to `None` while the document is v2 so its key set stays
     /// byte-identical to a pre-snapshot binary's.
     fn persisted_document(&self) -> PersistedRootRangeRaftStoreState<RetainedLog> {
+        self.persisted_document_with(
+            self.logs.clone(),
+            self.rejections.clone(),
+            self.last_purged_log_id,
+        )
+    }
+
+    /// Candidate-document builder for purge (design section 7.2 P2):
+    /// the current document with the retained log, rejection map and
+    /// purge point overridden, so a candidate-first persist never
+    /// mutates in-memory state before the write succeeds.
+    fn persisted_document_with(
+        &self,
+        logs: RetainedLog,
+        rejections: BTreeMap<String, String>,
+        last_purged_log_id: Option<RootRangeLogId>,
+    ) -> PersistedRootRangeRaftStoreState<RetainedLog> {
         let version = if self.snapshot_base.is_some() {
             RAFT_STORE_VERSION_V3
         } else {
@@ -1395,18 +1505,18 @@ impl RootRangeRaftStoreState {
         };
         PersistedRootRangeRaftStoreState {
             version,
-            logs: self.logs.clone(),
+            logs,
             vote: self.vote,
             committed: self.committed,
             last_applied: self.last_applied,
             last_membership: self.last_membership.clone(),
             current_snapshot: self.current_snapshot.clone(),
-            last_purged_log_id: self.last_purged_log_id,
+            last_purged_log_id,
             applied_normal_count: self.applied_normal_count,
             applied_wal_len: self.applied_wal_len,
-            rejections: Some(self.rejections.clone()),
+            rejections: Some(rejections),
             snapshot_base: self.snapshot_base.clone(),
-            wal_base: None,
+            wal_base: self.wal_base.clone(),
             wal_generation: if version == RAFT_STORE_VERSION_V3 {
                 Some(self.wal_generation)
             } else {
@@ -2496,7 +2606,7 @@ async fn pin_applied_snapshot(
     let wal_len = state.applied_wal_len.unwrap_or(0);
     let snapshot = state
         .root_range
-        .cached_applied_projection(wal_len)
+        .cached_applied_projection((state.wal_generation, wal_len))
         .await
         .map_err(apply_io_error)?;
     if snapshot.replay().count != state.applied_normal_count {
@@ -2513,7 +2623,9 @@ async fn pin_applied_snapshot(
         },
         snapshot,
         bootstrap_replica_node_ids: state.root_range.bootstrap_replica_node_ids.clone(),
-        wal_abs_offset: wal_len,
+        // Absolute boundary (design section 6.2): the file-relative
+        // applied length plus whatever rotation already removed.
+        wal_abs_offset: state.wal_base_abs_offset() + wal_len,
         snapshot_dir: containing_dir(&state.state_path),
     })
 }

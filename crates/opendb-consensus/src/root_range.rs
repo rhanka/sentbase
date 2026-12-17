@@ -246,6 +246,14 @@ pub(crate) struct SemanticAppendCache {
 #[derive(Clone, Debug, Default)]
 pub struct SemanticAppendSnapshot {
     wal_len: u64,
+    /// WAL generation half of the watermark pair (design section 7.1):
+    /// `(wal_generation, wal_len)` is the only safe equality key for a
+    /// WAL boundary, because a bare length aliases across rotation
+    /// (the file shrinks, then regrows through the same length with
+    /// different bytes) and across install. Generation `0` is the
+    /// reserved invalid value and is never published; standalone mode
+    /// never rotates, so its generation stays `1`.
+    wal_generation: u64,
     replay: SemanticReplay,
 }
 
@@ -264,13 +272,25 @@ pub(crate) struct SemanticReplay {
 }
 
 impl SemanticAppendSnapshot {
-    pub fn sql_state(&self) -> (&RowProjection, Arc<RangeCatalog>, u64, u64) {
+    /// The SQL-visible applied view plus its WAL watermark pair
+    /// `(wal_generation, wal_len)` in place of the bare length
+    /// (design sections 7.3, 8.5): equality-comparing consumers must
+    /// key on the pair, byte-accounting consumers take `.1`.
+    pub fn sql_state(&self) -> (&RowProjection, Arc<RangeCatalog>, u64, (u64, u64)) {
         (
             &self.replay.projection,
             Arc::clone(&self.replay.range_catalog),
             self.replay.tail.map_or(0, |(tx_id, _)| tx_id.0),
-            self.wal_len,
+            self.wal_watermark(),
         )
+    }
+
+    pub(crate) fn wal_watermark(&self) -> (u64, u64) {
+        (self.wal_generation, self.wal_len)
+    }
+
+    pub(crate) fn set_wal_generation(&mut self, wal_generation: u64) {
+        self.wal_generation = wal_generation;
     }
 
     pub(crate) fn replay(&self) -> &SemanticReplay {
@@ -661,24 +681,38 @@ impl RootRange {
         Ok(self.replay_with_wal_len().await?.0)
     }
 
-    pub async fn replay_with_wal_len(&self) -> OpenDbResult<(Vec<CommitRecord>, u64)> {
+    /// Records in the active WAL file within the published boundary
+    /// — the full history in standalone mode and before the first
+    /// rotation, the suffix after `wal_base` afterwards (design
+    /// section 7.3) — plus the watermark pair `(wal_generation,
+    /// wal_len)` instead of a bare length. Callers that need the
+    /// applied state must use `pin_semantic_snapshot`, not rebuild
+    /// from these records alone once a snapshot is selected.
+    pub async fn replay_with_wal_len(&self) -> OpenDbResult<(Vec<CommitRecord>, (u64, u64))> {
         let (records, snapshot) = self.load_semantic_snapshot_from_wal().await?;
-        Ok((records, snapshot.wal_len))
+        Ok((records, snapshot.wal_watermark()))
+    }
+
+    /// The published WAL watermark pair beside `wal_byte_len`
+    /// (design section 8.5): every equality-comparing caller takes
+    /// this pair; byte-accounting callers keep the bare length.
+    pub async fn wal_watermark(&self) -> OpenDbResult<(u64, u64)> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => {
+                let prefix = raft.published_prefix();
+                Ok((prefix.wal_generation, prefix.wal_len))
+            }
+            RootRangeProposalPath::Local(_) => Ok((1, self.wal.byte_len().await?)),
+        }
     }
 
     async fn load_semantic_snapshot_from_wal(
         &self,
     ) -> OpenDbResult<(Vec<CommitRecord>, SemanticAppendSnapshot)> {
-        let (records, wal_len) = match &self.proposal_path {
-            RootRangeProposalPath::OpenRaft(raft) => {
-                let prefix = raft.published_prefix();
-                (
-                    self.wal.read_strict_prefix(prefix.wal_len).await?,
-                    prefix.wal_len,
-                )
-            }
-            RootRangeProposalPath::Local(_) => self.wal.read_all_with_len().await?,
-        };
+        if let RootRangeProposalPath::OpenRaft(raft) = &self.proposal_path {
+            return self.load_semantic_snapshot_from_raft_wal(raft).await;
+        }
+        let (records, wal_len) = self.wal.read_all_with_len().await?;
         for (index, record) in records.iter().enumerate() {
             self.validate_replayed_record(index, record)?;
         }
@@ -711,7 +745,139 @@ impl RootRange {
         for record in &records {
             replay.record_range_change(record);
         }
-        Ok((records, SemanticAppendSnapshot { wal_len, replay }))
+        Ok((
+            records,
+            SemanticAppendSnapshot {
+                wal_len,
+                // Standalone mode never rotates or installs (design
+                // section 8.5), so its generation stays 1.
+                wal_generation: 1,
+                replay,
+            },
+        ))
+    }
+
+    /// Raft-mode WAL load (design section 7.3): start from the
+    /// selected snapshot's replay (or empty when no snapshot is
+    /// selected) and apply the post-snapshot suffix records through
+    /// `apply_record_to_projection`, whose strictly-increasing tail
+    /// check replaces the bootstrap-first check for suffixes. The
+    /// returned records are exactly the active file's records within
+    /// the published boundary — the suffix after `wal_base` once
+    /// rotation has run, the full history before it.
+    async fn load_semantic_snapshot_from_raft_wal(
+        &self,
+        raft: &RootRangeRaftHarness,
+    ) -> OpenDbResult<(Vec<CommitRecord>, SemanticAppendSnapshot)> {
+        let prefix = raft.published_prefix();
+        let records = self.wal.read_strict_prefix(prefix.wal_len).await?;
+        for (index, record) in records.iter().enumerate() {
+            self.validate_replayed_record(index, record)?;
+        }
+        let Some(base) = raft.selected_snapshot_base_replay().await? else {
+            // No snapshot selected: the WAL is still the full history
+            // (nothing can have been purged or rotated), so the
+            // genesis rebuild with its bootstrap check applies.
+            self.validate_replay_sequence(&records)?;
+            let projection = RowProjection::rebuild(&records).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed semantic replay validation: {error}"
+                ))
+            })?;
+            let range_catalog = RangeCatalog::rebuild(&records).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed range catalog replay validation: {error}"
+                ))
+            })?;
+            let archive_manifest = ArchiveManifest::rebuild(&records).map_err(|error| {
+                OpenDbError::Storage(format!(
+                    "root range WAL failed archive manifest replay validation: {error}"
+                ))
+            })?;
+            validate_record_routes(&records)?;
+            let mut replay = SemanticReplay {
+                count: records.len(),
+                tail: records.last().map(|record| (record.tx_id, record.ts)),
+                projection,
+                range_catalog: Arc::new(range_catalog),
+                archive_manifest: Arc::new(archive_manifest),
+                last_split: None,
+                last_merge: None,
+            };
+            for record in &records {
+                replay.record_range_change(record);
+            }
+            if replay.count as u64 != prefix.records {
+                return Err(OpenDbError::Storage(format!(
+                    "root range WAL holds {} records but the published prefix is {}",
+                    replay.count, prefix.records
+                )));
+            }
+            return Ok((
+                records,
+                SemanticAppendSnapshot {
+                    wal_len: prefix.wal_len,
+                    wal_generation: prefix.wal_generation,
+                    replay,
+                },
+            ));
+        };
+        // Records in the active file up to and including `L_s`: the
+        // file starts at `wal_base`, so the snapshot boundary sits
+        // `A_s - wal_base_count` records into it.
+        let in_file_to_snapshot = base
+            .snapshot_count
+            .checked_sub(base.wal_base_count)
+            .ok_or_else(|| {
+                OpenDbError::Storage(
+                    "selected snapshot count precedes wal_base count".to_owned(),
+                )
+            })? as usize;
+        if prefix.base_records != base.wal_base_count
+            || prefix.base_log_id != base.wal_base_log_id
+        {
+            return Err(OpenDbError::Storage(format!(
+                "published wal_base ({:?}, {}) differs from the store wal_base ({:?}, {})",
+                prefix.base_log_id,
+                prefix.base_records,
+                base.wal_base_log_id,
+                base.wal_base_count
+            )));
+        }
+        if records.len() < in_file_to_snapshot
+            || base.wal_base_count + records.len() as u64 != prefix.records
+        {
+            return Err(OpenDbError::Storage(format!(
+                "root range WAL holds {} records from wal_base {} but the published prefix is {} records with snapshot at {}",
+                records.len(),
+                base.wal_base_count,
+                prefix.records,
+                base.snapshot_count
+            )));
+        }
+        let mut replay = base.replay;
+        for record in &records[in_file_to_snapshot..] {
+            self.apply_record_to_projection(&mut replay, record)
+                .map_err(|error| {
+                    OpenDbError::Storage(format!(
+                        "root range WAL suffix failed semantic replay validation: {error}"
+                    ))
+                })?;
+        }
+        if replay.count as u64 != prefix.records {
+            return Err(OpenDbError::Storage(format!(
+                "snapshot plus WAL suffix holds {} records but the published prefix is {}",
+                replay.count, prefix.records
+            )));
+        }
+        Ok((
+            records,
+            SemanticAppendSnapshot {
+                wal_len: prefix.wal_len,
+                wal_generation: prefix.wal_generation,
+                replay,
+            },
+        ))
     }
 
     pub async fn wal_byte_len(&self) -> OpenDbResult<u64> {
@@ -767,7 +933,7 @@ impl RootRange {
         {
             let cache = self.semantic_append_cache.lock().await;
             if let Some(snapshot) = &cache.snapshot
-                && snapshot.wal_len == wal_len
+                && snapshot.wal_watermark() == (1, wal_len)
             {
                 return Ok(snapshot.clone());
             }
@@ -782,7 +948,7 @@ impl RootRange {
         if cache
             .snapshot
             .as_ref()
-            .is_none_or(|current| current.wal_len <= snapshot.wal_len)
+            .is_none_or(|current| current.wal_watermark() <= snapshot.wal_watermark())
         {
             cache.snapshot = Some(Arc::clone(&snapshot));
         }
@@ -799,19 +965,38 @@ impl RootRange {
         cache.snapshot = Some(Arc::new(snapshot));
     }
 
-    pub(crate) async fn install_recovered_projection(&self, replay: SemanticReplay, wal_len: u64) {
-        self.commit_semantic_append_snapshot(SemanticAppendSnapshot { wal_len, replay }, wal_len)
-            .await;
+    pub(crate) async fn install_recovered_projection(
+        &self,
+        replay: SemanticReplay,
+        wal_generation: u64,
+        wal_len: u64,
+    ) {
+        self.commit_semantic_append_snapshot(
+            SemanticAppendSnapshot {
+                wal_len,
+                wal_generation,
+                replay,
+            },
+            wal_len,
+        )
+        .await;
     }
 
+    /// The cached applied projection for exactly this watermark pair
+    /// (design sections 7.3, 8.5): the pair, never the bare length,
+    /// is the cache key, so a regrown file at an old length under a
+    /// new generation can never alias a stale view. The invalid pair
+    /// `(0, 0)` yields the empty default snapshot.
     pub(crate) async fn cached_applied_projection(
         &self,
-        wal_len: u64,
+        wal_watermark: (u64, u64),
     ) -> OpenDbResult<Arc<SemanticAppendSnapshot>> {
         let cache = self.semantic_append_cache.lock().await;
         match &cache.snapshot {
-            Some(snapshot) if snapshot.wal_len == wal_len => Ok(Arc::clone(snapshot)),
-            None if wal_len == 0 => Ok(Arc::new(SemanticAppendSnapshot::default())),
+            Some(snapshot) if snapshot.wal_watermark() == wal_watermark => {
+                Ok(Arc::clone(snapshot))
+            }
+            None if wal_watermark == (0, 0) => Ok(Arc::new(SemanticAppendSnapshot::default())),
             _ => Err(OpenDbError::Storage(
                 "published WAL boundary differs from semantic projection".into(),
             )),
@@ -1275,7 +1460,12 @@ impl RootRange {
                         && raft.as_leader_id()? == leader
                     {
                         let snapshot = self.pin_semantic_snapshot().await?;
-                        if snapshot.wal_len != prefix.wal_len {
+                        if snapshot.wal_watermark() != (prefix.wal_generation, prefix.wal_len) {
+                            // A rotation (plus appends) landed between
+                            // the sample and the pin: loop instead of
+                            // erroring (design section 8.5). The hard
+                            // record-count error below fires only for
+                            // equal pairs, which is real corruption.
                             continue;
                         }
                         if snapshot.replay.count as u64 != prefix.records {
@@ -2907,7 +3097,11 @@ mod tests {
             .append(&range.expected_bootstrap_record())
             .await
             .unwrap();
-        assert_eq!(range.replay_with_wal_len().await.unwrap(), (vec![], 0));
+        assert_eq!(
+            range.replay_with_wal_len().await.unwrap(),
+            (vec![], (1, 0)),
+            "standalone mode keeps generation 1 with the bare length 0"
+        );
         assert_eq!(range.wal_byte_len().await.unwrap(), 0);
         peer.shutdown().await.unwrap();
     }

@@ -282,7 +282,12 @@ pub struct Database {
     shared: SharedDatabase,
     engine: SqlEngine,
     range_catalog: Arc<RangeCatalog>,
-    last_replayed_wal_len: u64,
+    /// Watermark pair (wal_generation, wal_len) of the stream
+    /// engine describes (design sections 7.1, 8.5): the pair, never
+    /// the bare length, decides whether a refresh can be skipped, so
+    /// a WAL regrown through an old length after rotation still
+    /// rebuilds. (0, 0) is the invalid value.
+    last_replayed_wal: (u64, u64),
     /// Guard of the COPY the last write belonged to, taken by the caller that
     /// owns the commit (autocommit here, `Session` for a transaction).
     last_copy_guard: Option<CopyCommitGuard>,
@@ -296,7 +301,7 @@ pub struct Database {
 struct OpenerSnapshot {
     engine: SqlEngine,
     range_catalog: Arc<RangeCatalog>,
-    wal_len: u64,
+    wal: (u64, u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -672,6 +677,14 @@ impl SharedDatabase {
         guards: Vec<(usize, CopyCommitGuard)>,
         _sequencer: &OwnedMutexGuard<()>,
     ) -> OpenDbResult<u64> {
+        // The commit-worker precondition comes first (design
+        // section 7.3): in Raft mode this path must refuse before
+        // paying a replay, and after rotation that replay is
+        // suffix-only, so refusing first is also the only order
+        // that cannot misread a suffix as history.
+        let commit_worker = self.commit_worker.as_ref().ok_or_else(|| {
+            OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
+        })?;
         let (durable, _) = self.root_range.replay_with_wal_len().await?;
         let base = durable
             .last()
@@ -684,13 +697,7 @@ impl SharedDatabase {
         }
         let mut canonical = SqlEngine::from_commits(durable)?;
         canonical.validate_copy_commits(&batch, &guards)?;
-        self.commit_worker
-            .as_ref()
-            .ok_or_else(|| {
-                OpenDbError::Storage("Raft writes require a reserved SQL unit".to_owned())
-            })?
-            .commit(batch)
-            .await
+        commit_worker.commit(batch).await
     }
 
     async fn submit_admin<T>(
@@ -831,12 +838,12 @@ impl Database {
         clock_micros: i64,
         budget: ExecutionBudget,
     ) -> Self {
-        let (projection, range_catalog, next_tx, wal_len) = snapshot.sql_state();
+        let (projection, range_catalog, next_tx, wal_watermark) = snapshot.sql_state();
         Self {
             shared,
             engine: SqlEngine::checkpoint(projection, next_tx, clock_micros, budget),
             range_catalog,
-            last_replayed_wal_len: wal_len,
+            last_replayed_wal: wal_watermark,
             last_copy_guard: None,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
@@ -849,18 +856,18 @@ impl Database {
     pub async fn attach(shared: SharedDatabase) -> OpenDbResult<Self> {
         if shared.root_range.is_raft_backed() {
             let snapshot = shared.root_range.pin_semantic_snapshot().await?;
-            let (projection, range_catalog, next_tx, last_replayed_wal_len) = snapshot.sql_state();
+            let (projection, range_catalog, next_tx, last_replayed_wal) = snapshot.sql_state();
             return Ok(Self {
                 shared,
                 engine: SqlEngine::from_projection(projection, next_tx),
                 range_catalog,
-                last_replayed_wal_len,
+                last_replayed_wal,
                 last_copy_guard: None,
                 #[cfg(test)]
                 refresh_engine_from_wal_replay_count: 0,
             });
         }
-        let (records, last_replayed_wal_len) = shared.root_range.replay_with_wal_len().await?;
+        let (records, last_replayed_wal) = shared.root_range.replay_with_wal_len().await?;
         let range_catalog = RangeCatalog::rebuild(&records)?;
         let engine = SqlEngine::from_commits(records)?;
 
@@ -868,7 +875,7 @@ impl Database {
             shared,
             engine,
             range_catalog: Arc::new(range_catalog),
-            last_replayed_wal_len,
+            last_replayed_wal,
             last_copy_guard: None,
             #[cfg(test)]
             refresh_engine_from_wal_replay_count: 0,
@@ -949,8 +956,8 @@ impl Database {
             if let Some(buffer) = transaction.as_deref_mut() {
                 if refresh
                     && (buffer.opener.is_none()
-                        || self.shared.root_range.wal_byte_len().await?
-                            != self.last_replayed_wal_len)
+                        || self.shared.root_range.wal_watermark().await?
+                            != self.last_replayed_wal)
                 {
                     buffer.opener = Some(
                         self.refresh_transaction_for_conflict(&buffer.pending_records)
@@ -1372,8 +1379,7 @@ impl Database {
     /// Used before every `execute` so that records committed via OpenRaft
     /// replication (which bypass `Database::execute`) are observed on reads.
     async fn refresh_engine_from_wal(&mut self) -> OpenDbResult<()> {
-        let wal_len = self.shared.root_range.wal_byte_len().await?;
-        if wal_len == self.last_replayed_wal_len {
+        if self.shared.root_range.wal_watermark().await? == self.last_replayed_wal {
             return Ok(());
         }
         self.rebuild_engine_from_wal().await
@@ -1386,15 +1392,15 @@ impl Database {
         }
         if self.shared.root_range.is_raft_backed() {
             let snapshot = self.shared.root_range.pin_semantic_snapshot().await?;
-            let (projection, range_catalog, next_tx, wal_len) = snapshot.sql_state();
+            let (projection, range_catalog, next_tx, wal_watermark) = snapshot.sql_state();
             let clock = self.engine.clock_micros();
             self.engine = SqlEngine::from_projection(projection, next_tx);
             self.engine.set_clock_micros(clock);
             self.range_catalog = range_catalog;
-            self.last_replayed_wal_len = wal_len;
+            self.last_replayed_wal = wal_watermark;
             return Ok(());
         }
-        let (records, wal_len) = self.shared.root_range.replay_with_wal_len().await?;
+        let (records, wal_watermark) = self.shared.root_range.replay_with_wal_len().await?;
         #[cfg(test)]
         let records = {
             // Fault injection: the record stays durable, but the projection sees
@@ -1412,7 +1418,7 @@ impl Database {
         let clock = self.engine.clock_micros();
         self.engine = SqlEngine::from_commits(records)?;
         self.engine.set_clock_micros(clock);
-        self.last_replayed_wal_len = wal_len;
+        self.last_replayed_wal = wal_watermark;
         Ok(())
     }
 
@@ -1420,7 +1426,10 @@ impl Database {
     /// Used when a projection update failed partway: the watermark can no
     /// longer be trusted to describe what `engine` holds.
     fn invalidate_replay_watermark(&mut self) {
-        self.last_replayed_wal_len = 0;
+        // Generation 0 is never published (design section 7.1), so
+        // the invalid pair cannot alias a real post-rotation or
+        // post-install boundary the way bare length 0 could.
+        self.last_replayed_wal = (0, 0);
     }
 
     /// Engine state captured when the transaction's first statement opened, so
@@ -1430,14 +1439,14 @@ impl Database {
         OpenerSnapshot {
             engine: self.engine.clone(),
             range_catalog: self.range_catalog.clone(),
-            wal_len: self.last_replayed_wal_len,
+            wal: self.last_replayed_wal,
         }
     }
 
     /// Restores the three replay fields together. They are one invariant: the
     /// projection in `engine`/`range_catalog` always describes the WAL prefix
-    /// `last_replayed_wal_len` bytes long. Restoring only the projection left
-    /// `last_replayed_wal_len` ahead of it, so `refresh_engine_from_wal` skipped
+    /// `last_replayed_wal` bytes long. Restoring only the projection left
+    /// `last_replayed_wal` ahead of it, so `refresh_engine_from_wal` skipped
     /// every later replay and everything committed in between disappeared from
     /// the session.
     fn restore_opener(&mut self, mut opener: OpenerSnapshot) {
@@ -1447,7 +1456,7 @@ impl Database {
     fn swap_opener(&mut self, opener: &mut OpenerSnapshot) {
         std::mem::swap(&mut self.engine, &mut opener.engine);
         std::mem::swap(&mut self.range_catalog, &mut opener.range_catalog);
-        std::mem::swap(&mut self.last_replayed_wal_len, &mut opener.wal_len);
+        std::mem::swap(&mut self.last_replayed_wal, &mut opener.wal);
     }
 
     /// Flushes records accumulated by an open transaction as ONE commit-worker
