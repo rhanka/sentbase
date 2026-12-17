@@ -519,6 +519,28 @@ impl RootRangeRaftHarness {
             .map_err(|error| OpenDbError::Storage(format!("request root range snapshot: {error}")))
     }
 
+    /// Multi-cycle tests need a new selection even if a redundant
+    /// forwarder trigger from the last cycle is still in flight. RaftCore
+    /// can silently drop a manual request while its build flag is set.
+    /// Keep the single-shot fixture for tests of the forwarder itself.
+    #[cfg(test)]
+    pub(crate) async fn trigger_snapshot_until(&self, expected: RootRangeLogId) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            self.trigger_snapshot().await.expect("trigger snapshot");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let state = self.store.state.0.lock().await;
+            if state
+                .current_snapshot
+                .as_ref()
+                .is_some_and(|meta| meta.last_log_id == Some(expected))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "snapshot {expected} not selected");
+        }
+    }
+
     /// Hold the single snapshot-build slot so the next builder parks
     /// before encoding, mirroring `pause_apply` for the apply lane.
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -8215,8 +8237,8 @@ mod tests {
         // Second selection with rotation forced to fail afterwards:
         // wal_base stays at L1 while the selection moves to L2.
         harness.set_rotation_test_fail_verify();
-        harness.trigger_snapshot().await.expect("trigger snapshot");
         let applied = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot_until(applied).await;
         let (_, second_generation) = wait_for_snapshot_generation(&harness, applied).await;
         harness.set_rotation_test_fail_verify();
         direct_log_store(&harness)
@@ -8904,8 +8926,7 @@ mod tests {
             )
             .await;
             let applied = harness.published_prefix().last_applied.expect("applied");
-            harness.trigger_snapshot().await.expect("trigger snapshot");
-            wait_for_snapshot_generation(&harness, applied).await;
+            harness.trigger_snapshot_until(applied).await;
             // Let openraft take the handed-off generation before the next
             // trigger: a trigger while its build flag is set is dropped.
             wait_for_snapshot_metric(&harness, applied).await;
