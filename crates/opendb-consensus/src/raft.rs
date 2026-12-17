@@ -337,14 +337,25 @@ impl RootRangeRaftHarness {
         tokio::time::timeout_at(deadline, async {
             loop {
                 let applied = published.borrow_and_update().last_applied;
-                if applied.is_some_and(|id| id.index >= floor.index) {
+                if floor_index_reached(applied, floor) {
                     let state = self.store.state.0.lock().await;
-                    return match state.logs.id(floor.index) {
-                        Some(id) if id == floor => Ok(()),
-                        _ => Err(OpenDbError::Storage(
-                            "session floor differs from retained Raft log".to_owned(),
-                        )),
-                    };
+                    // Re-check under the lock, on the index only:
+                    // publication and the log can have moved between
+                    // the wait and the lock, and full-ID order must
+                    // never substitute for the index (design section
+                    // 8.5 — after a leader change `last_applied >=
+                    // floor` can hold while the index is still short).
+                    if !floor_index_reached(state.last_applied, floor) {
+                        drop(state);
+                        if published.changed().await.is_err() {
+                            return Err(OpenDbError::Busy(
+                                "Raft publication is unavailable".to_owned(),
+                            ));
+                        }
+                        continue;
+                    }
+                    return check_session_floor(&state, floor)
+                        .map_err(OpenDbError::Storage);
                 }
                 if published.changed().await.is_err() {
                     return Err(OpenDbError::Busy(
@@ -1817,6 +1828,61 @@ fn apply_io_error(err: OpenDbError) -> std::io::Error {
     storage_io_error(err)
 }
 
+/// Whether the published applied prefix has reached a session
+/// floor's index (design section 8.5): the comparison is on the
+/// index, never on full-ID order — `LogId` derives `(leader_id,
+/// index)` lexicographic order, so `last_applied >= floor` can
+/// hold after a leader change while `last_applied.index` is still
+/// below the floor, and entering the floor branches then would
+/// report a hole instead of waiting.
+fn floor_index_reached(last_applied: Option<RootRangeLogId>, floor: RootRangeLogId) -> bool {
+    last_applied.is_some_and(|applied| applied.index >= floor.index)
+}
+
+/// The four-branch session-floor check (design section 8.5, Rule
+/// S-5), run under one hold of the store mutex after the published
+/// wait and the index re-check:
+/// 1. the entry is retained — full-ID equality, exactly as before;
+/// 2. the floor is exactly at the purge boundary — full-ID equality
+///    with `last_purged_log_id`;
+/// 3. the floor is inside the purged prefix — committed-leader
+///    order (`floor.leader_id <= last_purged.leader_id`), justified
+///    by Raft log matching for floors observed on an ancestor log;
+/// 4. otherwise the suffix has a hole where the floor should be —
+///    a store bug, reported loudly.
+fn check_session_floor(
+    state: &RootRangeRaftStoreState,
+    floor: RootRangeLogId,
+) -> Result<(), String> {
+    if let Some(retained) = state.logs.id(floor.index) {
+        return if retained == floor {
+            Ok(())
+        } else {
+            Err("session floor differs from retained Raft log".to_owned())
+        };
+    }
+    match state.last_purged_log_id {
+        Some(purged) if floor.index == purged.index => {
+            if floor == purged {
+                Ok(())
+            } else {
+                Err("session floor differs from the purged Raft log at the purge boundary".to_owned())
+            }
+        }
+        Some(purged) if floor.index < purged.index => {
+            if floor.leader_id <= purged.leader_id {
+                Ok(())
+            } else {
+                Err(
+                    "session floor is ahead of the purged Raft log in leader order"
+                        .to_owned(),
+                )
+            }
+        }
+        _ => Err("session floor falls in a hole in the retained Raft log".to_owned()),
+    }
+}
+
 /// Rejection-map key for a full log ID (design §3.4 S4). The rendered
 /// full log ID (term, leader node, index) is stable for a given binary.
 fn log_id_key(log_id: &RootRangeLogId) -> String {
@@ -2732,7 +2798,6 @@ async fn attempt_wal_rotation(
     let verify_logs = state.logs.clone();
     let verify_tmp = tmp_path.clone();
     let verified = tokio::task::spawn_blocking(move || {
-        use std::io::Read as _;
         let mut verifier =
             opendb_storage::wal::RetainedWalVerifier::at_path(&verify_tmp, Some(suffix_len), 0)?;
         for (index, records) in &suffix_groups {

@@ -1761,6 +1761,14 @@ impl RootRangePeerServer {
         self.raft.trigger_snapshot().await
     }
 
+    /// Queue a manual purge through openraft (lot 09d test surface):
+    /// `upto` is the log index to purge through; completion is
+    /// observed through the published watermark / purge point.
+    #[cfg(feature = "test-forward-auth")]
+    pub async fn trigger_purge_log_fixture(&self, upto: u64) -> OpenDbResult<()> {
+        self.raft.trigger_purge_log(upto).await
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await
