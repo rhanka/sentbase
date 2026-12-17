@@ -8086,6 +8086,9 @@ mod tests {
         let first = harness.published_prefix().last_applied.expect("applied");
         harness.trigger_snapshot().await.expect("trigger snapshot");
         let (_, first_generation) = wait_for_snapshot_generation(&harness, first).await;
+        // Let openraft take the handed-off generation before the next
+        // trigger: a trigger while its build flag is set is dropped.
+        wait_for_snapshot_metric(&harness, first).await;
         poll_store_state(&harness, "rotation at first snapshot", |state| {
             state
                 .wal_base
@@ -8772,6 +8775,9 @@ mod tests {
             let applied = harness.published_prefix().last_applied.expect("applied");
             harness.trigger_snapshot().await.expect("trigger snapshot");
             wait_for_snapshot_generation(&harness, applied).await;
+            // Let openraft take the handed-off generation before the next
+            // trigger: a trigger while its build flag is set is dropped.
+            wait_for_snapshot_metric(&harness, applied).await;
             direct_log_store(&harness)
                 .purge(applied)
                 .await
