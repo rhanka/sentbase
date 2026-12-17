@@ -149,6 +149,34 @@ impl RetainedLog {
         Arc::make_mut(&mut self.entries).retain(|&index, _| retain(index));
     }
 
+    /// Prefix-drop for purge (design section 7.2 P2): remove every
+    /// entry at or below `upto_index` and return the dropped full log
+    /// IDs in index order, so the caller can prune rejection-map keys
+    /// by exact key (the rendered-key map cannot be pruned by string
+    /// comparison). The surviving suffix stays contiguous from its
+    /// first retained index.
+    pub(super) fn drop_prefix(&mut self, upto_index: u64) -> Vec<RootRangeLogId> {
+        let entries = Arc::make_mut(&mut self.entries);
+        let dropped: Vec<u64> = entries
+            .keys()
+            .copied()
+            .take_while(|index| *index <= upto_index)
+            .collect();
+        dropped
+            .into_iter()
+            .map(|index| {
+                entries
+                    .remove(&index)
+                    .expect("dropped index was just enumerated")
+                    .id()
+            })
+            .collect()
+    }
+
+    pub(super) fn first_index(&self) -> Option<u64> {
+        self.entries.keys().next().copied()
+    }
+
     fn decode(&self, entry: &RetainedEntry) -> io::Result<RootRangeEntry> {
         match entry {
             RetainedEntry::OnDisk { offset, len, .. } => {
