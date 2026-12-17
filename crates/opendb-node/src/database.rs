@@ -956,8 +956,7 @@ impl Database {
             if let Some(buffer) = transaction.as_deref_mut() {
                 if refresh
                     && (buffer.opener.is_none()
-                        || self.shared.root_range.wal_watermark().await?
-                            != self.last_replayed_wal)
+                        || self.shared.root_range.wal_watermark().await? != self.last_replayed_wal)
                 {
                     buffer.opener = Some(
                         self.refresh_transaction_for_conflict(&buffer.pending_records)
