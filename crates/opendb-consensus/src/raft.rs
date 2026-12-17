@@ -519,6 +519,25 @@ impl RootRangeRaftHarness {
             .map_err(|error| OpenDbError::Storage(format!("request root range snapshot: {error}")))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn step_down_fixture(&self) {
+        self.raft.runtime_config().elect(false);
+        let base = self.published_prefix().last_applied.unwrap();
+        self.raft
+            .append_entries(AppendEntriesRequest {
+                vote: RootRangeVote::new_committed(99, 1),
+                prev_log_id: Some(base),
+                entries: Vec::new(),
+                leader_commit: Some(base),
+            })
+            .await
+            .expect("deliver higher-term heartbeat")
+            .expect("accept higher-term heartbeat");
+        self.wait_for_leader(1, std::time::Duration::from_secs(10))
+            .await
+            .expect("old leader steps down");
+    }
+
     /// Multi-cycle tests need a new selection even if a redundant
     /// forwarder trigger from the last cycle is still in flight. RaftCore
     /// can silently drop a manual request while its build flag is set.
@@ -537,7 +556,10 @@ impl RootRangeRaftHarness {
             {
                 return;
             }
-            assert!(Instant::now() < deadline, "snapshot {expected} not selected");
+            assert!(
+                Instant::now() < deadline,
+                "snapshot {expected} not selected"
+            );
         }
     }
 
@@ -8112,7 +8134,9 @@ mod tests {
         harness.shutdown().await.unwrap();
         let harness = start_single_node_snapshot_harness(dir.path()).await;
         poll_store_state(&harness, "leader blank", |state| {
-            state.last_applied.is_some_and(|id| id.index > rejected.index)
+            state
+                .last_applied
+                .is_some_and(|id| id.index > rejected.index)
         })
         .await;
         let purge_to = if retain_rejection { insert } else { rejected };

@@ -128,3 +128,4 @@ selection, after each P2, and after R3' at startup, per section 7.2 P3.
   the nonempty WAL suffix byte for byte through restart.
 - [x] Validate R0'(b) intent version, selection, base and span before choosing either WAL length.
 - [x] Retry dropped manual snapshot requests in multi-cycle 09d tests only. Keep single-trigger forwarder coverage.
+- [x] Exercise the proposal retry with a real length alias and both failure fences after purge and rotation.

@@ -1466,6 +1466,8 @@ impl RootRange {
                         && base.leader_id == leader
                         && raft.as_leader_id()? == leader
                     {
+                        #[cfg(test)]
+                        tests::after_sample().await;
                         let snapshot = self.pin_semantic_snapshot().await?;
                         if snapshot.wal_watermark() != (prefix.wal_generation, prefix.wal_len) {
                             // A rotation (plus appends) landed between
@@ -3626,16 +3628,21 @@ mod tests {
         }
     }
 
-    /// Lot 09d fence re-run (design section 8.5): a proposal prepared
-    /// before a purge + WAL rotation must still commit afterwards —
-    /// its pinned snapshot Arc keeps the base valid and no stale
-    /// bare-length comparison may fire. A proposal begun after the
-    /// rotation samples the new watermark pair.
-    #[tokio::test]
-    async fn proposal_commits_across_purge_and_rotation_between_prepare_and_enqueue() {
-        let directory = tempfile::tempdir().unwrap();
+    // Inject a single interleaving in the calling task. A retry sees
+    // an empty slot and other tests cannot consume this task's hook.
+    tokio::task_local! {
+        static AFTER_SAMPLE: std::cell::Cell<Option<futures::future::BoxFuture<'static, ()>>>;
+    }
+
+    pub(super) async fn after_sample() {
+        if let Ok(Some(action)) = AFTER_SAMPLE.try_with(std::cell::Cell::take) {
+            action.await;
+        }
+    }
+
+    async fn rotation_node(directory: &Path) -> (Arc<RootRange>, RootRangePeerServer) {
         let (range, peer) = RootRange::new_raft_backed(
-            directory.path(),
+            directory,
             0,
             vec![RootRangePeer {
                 node_id: 0,
@@ -3645,47 +3652,22 @@ mod tests {
         .await
         .unwrap();
         peer.initialize_cluster().await.unwrap();
-        peer.wait_for_leader(0, Duration::from_secs(3))
+        peer.wait_for_leader(0, Duration::from_secs(10))
             .await
             .unwrap();
         range.set_write_deadline(Duration::from_secs(30));
         bootstrap(&range).await;
-        let create = CommitRecord::new(
-            TransactionId(1),
-            LogicalTimestamp(1),
-            vec![Mutation::CreateTable {
-                table: "rotation_fence".to_owned(),
-                columns: id_columns(),
-            }],
-        );
-        range
-            .begin_proposal(Duration::from_secs(3))
-            .await
-            .unwrap()
-            .commit(vec![create])
-            .await
-            .unwrap();
+        (range, peer)
+    }
 
-        // Prepare a proposal, then inject snapshot + purge +
-        // rotation between prepare and enqueue.
-        let proposal = range.begin_proposal(Duration::from_secs(3)).await.unwrap();
-        peer.raft.trigger_snapshot().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if peer.raft.published_prefix().wal_generation >= 2 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "post-selection rotation was not published"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let covered = peer
-            .raft
-            .published_prefix()
-            .last_applied
-            .expect("applied before purge");
+    async fn rotate_and_purge(peer: &RootRangePeerServer) {
+        let prefix = peer.raft.published_prefix();
+        let covered = prefix.last_applied.unwrap();
+        peer.raft.trigger_snapshot_until(covered).await;
+        assert_eq!(
+            peer.raft.published_prefix().wal_generation,
+            prefix.wal_generation + 1
+        );
         peer.raft.trigger_purge_log(covered.index).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -3699,6 +3681,111 @@ mod tests {
             peer.raft.trigger_purge_log(covered.index).await.unwrap();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    fn fence_create(table: &str, id: u64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(id),
+            LogicalTimestamp(id),
+            vec![Mutation::CreateTable {
+                table: table.to_owned(),
+                columns: id_columns(),
+            }],
+        )
+    }
+
+    #[tokio::test]
+    async fn proposal_retries_across_rotation_with_aliased_wal_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(directory.path()).await;
+        rotate_and_purge(&peer).await;
+        let write = |name: &str, id| RootRangeCommand::single(fence_create(name, id));
+        peer.raft.submit(write("first", 1)).await.unwrap();
+        let old = peer.raft.published_prefix();
+        let gate = peer.clone();
+        let action: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            rotate_and_purge(&gate).await;
+            gate.raft.submit(write("other", 2)).await.unwrap();
+        });
+        let proposal = AFTER_SAMPLE
+            .scope(
+                std::cell::Cell::new(Some(action)),
+                range.begin_proposal(Duration::from_secs(30)),
+            )
+            .await
+            .expect("the new generation must be sampled before comparing counts");
+        let new = peer.raft.published_prefix();
+        assert_eq!(old.wal_len, new.wal_len);
+        assert_eq!(new.wal_generation, old.wal_generation + 1);
+        assert_eq!(proposal.base_records(), old.records + 1);
+        assert_eq!(proposal.expected_last_log_id, new.last_applied);
+        assert_eq!(
+            proposal.snapshot.wal_watermark(),
+            (new.wal_generation, new.wal_len)
+        );
+        drop(proposal);
+        peer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_foreign_entry_after_purge_and_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(directory.path()).await;
+        let proposal = range.begin_proposal(Duration::from_secs(30)).await.unwrap();
+        rotate_and_purge(&peer).await;
+        let foreign = fence_create("foreign", 1);
+        peer.raft
+            .submit(RootRangeCommand::single(foreign.clone()))
+            .await
+            .unwrap();
+        let before = peer.raft.sample_store_fence().await.0;
+        let result = proposal.commit(vec![fence_create("shadow", 2)]).await;
+        assert!(matches!(result, Err(OpenDbError::Busy(ref msg)) if msg.contains("stale")));
+        assert_eq!(peer.raft.sample_store_fence().await.0, before);
+        assert_eq!(range.replay().await.unwrap(), vec![foreign]);
+        peer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_step_down_after_purge_and_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(directory.path()).await;
+        let proposal = range.begin_proposal(Duration::from_secs(30)).await.unwrap();
+        rotate_and_purge(&peer).await;
+        let before = peer.raft.sample_store_fence().await.0;
+        peer.raft.step_down_fixture().await;
+        let result = proposal.commit(vec![fence_create("shadow", 1)]).await;
+        assert!(
+            matches!(result, Err(OpenDbError::NotLeader { .. })),
+            "{result:?}"
+        );
+        assert_eq!(peer.raft.sample_store_fence().await.0, before);
+        assert!(range.replay().await.unwrap().is_empty());
+        peer.shutdown().await.unwrap();
+    }
+
+    /// Lot 09d fence re-run (design section 8.5): a proposal prepared
+    /// before a purge + WAL rotation must still commit afterwards —
+    /// its pinned snapshot Arc keeps the base valid and no stale
+    /// bare-length comparison may fire. A proposal begun after the
+    /// rotation samples the new watermark pair.
+    #[tokio::test]
+    async fn proposal_commits_across_purge_and_rotation_between_prepare_and_enqueue() {
+        let directory = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(directory.path()).await;
+        let create = fence_create("rotation_fence", 1);
+        range
+            .begin_proposal(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .commit(vec![create])
+            .await
+            .unwrap();
+
+        // Prepare a proposal, then inject snapshot + purge +
+        // rotation between prepare and enqueue.
+        let proposal = range.begin_proposal(Duration::from_secs(30)).await.unwrap();
+        rotate_and_purge(&peer).await;
 
         let insert = CommitRecord::new(
             TransactionId(0),
