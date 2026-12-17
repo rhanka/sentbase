@@ -579,6 +579,15 @@ impl RootRangeRaftHarness {
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
+    /// The persisted purge point, for test polling of manual purges
+    /// (lot 09d): completion of a queued `purge_log` trigger is
+    /// otherwise unobservable through the published prefix.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn purged_log_id_fixture(&self) -> Option<RootRangeLogId> {
+        self.store.state.0.lock().await.last_purged_log_id
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_build_max_bytes(&self, limit: u64) {
         self.store
             .snapshot_test_max_bytes

@@ -3852,6 +3852,113 @@ mod session_txn {
         server.shutdown().await.unwrap();
     }
 
+    /// Lot 09d watermark regrow (design section 8.5): a live session
+    /// whose recorded watermark predates a WAL rotation must still
+    /// rebuild after the file regrows through its old length,
+    /// because refresh compares the `(generation, length)` pair —
+    /// never the bare length, which aliases across rotation.
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn session_refresh_rebuilds_after_wal_regrows_through_pre_rotation_length() {
+        use opendb_consensus::root_range::RootRangePeer;
+        use std::time::Duration;
+
+        async fn insert_row(session: &mut Session, id: i64) {
+            session
+                .execute_sql(&format!("INSERT INTO regrow_t VALUES ({id})"))
+                .await
+                .unwrap();
+        }
+        async fn row_count(session: &mut Session) -> usize {
+            let selected = session
+                .execute_sql("SELECT * FROM regrow_t ORDER BY id")
+                .await
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = selected else {
+                panic!("expected rows, got {selected:?}");
+            };
+            rows.len()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let peers = vec![RootRangePeer {
+            node_id: 0,
+            addr: "127.0.0.1:0".to_owned(),
+        }];
+        let (root, server) = RootRange::new_raft_backed(directory.path(), 0, peers)
+            .await
+            .unwrap();
+        server.initialize_cluster().await.unwrap();
+        server.elect_fixture().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !server.is_leader(0).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let shared = SharedDatabase::open_with_root_range_peer_server(root.clone(), server.clone())
+            .await
+            .unwrap();
+        let mut idle = Session::open(shared.clone()).await.unwrap();
+        idle.execute_sql("CREATE TABLE regrow_t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        insert_row(&mut idle, 1).await;
+        assert_eq!(row_count(&mut idle).await, 1);
+        let pre_rotation_len = root.wal_byte_len().await.unwrap();
+        assert!(pre_rotation_len > 0);
+        assert_eq!(idle.database.last_replayed_wal, (1, pre_rotation_len));
+
+        // Snapshot + post-selection rotation shrink the WAL to its
+        // empty suffix under generation 2.
+        server.trigger_snapshot_fixture().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (generation, len) = root.wal_watermark().await.unwrap();
+                if generation >= 2 && len == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rotation publishes generation 2 with an empty suffix");
+
+        // A second session regrows the WAL by two rows; the idle
+        // session does not observe any of it yet.
+        let mut writer = Session::open(shared).await.unwrap();
+        insert_row(&mut writer, 2).await;
+        insert_row(&mut writer, 3).await;
+        assert!(root.wal_byte_len().await.unwrap() > 0);
+        drop(writer);
+
+        // The idle session rebuilds on its next read: its pair
+        // `(1, pre_rotation_len)` differs from `(2, suffix_len)`.
+        assert_eq!(row_count(&mut idle).await, 3);
+        assert_eq!(idle.database.last_replayed_wal.0, 2);
+
+        // The aliasing cell in its sharpest form: pretend the idle
+        // session had recorded today's bare length under generation
+        // 1 (exactly what a pre-rotation length comparison would
+        // have kept). The pair still differs, so the refresh must
+        // rebuild rather than skip — proven by a row written behind
+        // its back while its engine is stale.
+        let mut writer = Session::open(idle.database.shared.clone()).await.unwrap();
+        insert_row(&mut writer, 4).await;
+        drop(writer);
+        idle.database.last_replayed_wal = (1, root.wal_byte_len().await.unwrap());
+        assert_eq!(
+            row_count(&mut idle).await,
+            4,
+            "pair comparison rebuilds even at an aliased bare length"
+        );
+        assert_eq!(idle.database.last_replayed_wal.0, 2);
+        drop(idle);
+        server.shutdown().await.unwrap();
+    }
+
     #[cfg(feature = "test-forward-auth")]
     #[tokio::test]
     async fn forwarded_session_keeps_its_log_floor_when_the_follower_becomes_leader() {
