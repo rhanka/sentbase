@@ -2262,6 +2262,14 @@ fn validate_persisted_state_matches_wal(
             .last_purged_log_id
             .map(|purged| purged.index + 1)
             .unwrap_or(0);
+        if let Some(first_retained) = persisted.logs.first_index()
+            && first_retained != expected_start
+        {
+            return Err(OpenDbError::Storage(format!(
+                "root range raft state {} retained log starts at missing index {first_retained}; expected first retained index {expected_start}",
+                state_path.display()
+            )));
+        }
         for (expected_index, (index, entry)) in
             (expected_start..).zip(persisted.logs.read_range(..=last_applied.index))
         {
@@ -6222,7 +6230,7 @@ mod tests {
         let bootstrap = CommitRecord::root_bootstrap(vec![0]);
         let create = snapshot_create_record(14, 18);
         let insert = snapshot_insert_record(15, 19, 1);
-        let expected_replay = vec![bootstrap.clone(), create.clone(), insert.clone()];
+        let expected_replay = [bootstrap.clone(), create.clone(), insert.clone()];
 
         let harness = start_single_node_snapshot_harness(dir.path()).await;
         submit_snapshot_record(&harness, bootstrap).await;
@@ -6955,7 +6963,7 @@ mod tests {
         let bootstrap = CommitRecord::root_bootstrap(vec![0]);
         let create = snapshot_create_record(14, 18);
         let insert = snapshot_insert_record(15, 19, 1);
-        let expected_replay = vec![bootstrap.clone(), create.clone(), insert.clone()];
+        let expected_replay = [bootstrap.clone(), create.clone(), insert.clone()];
 
         let harness = start_single_node_snapshot_harness(dir.path()).await;
         submit_snapshot_record(&harness, bootstrap).await;
