@@ -293,6 +293,16 @@ impl SemanticAppendSnapshot {
         self.wal_generation = wal_generation;
     }
 
+    /// The empty applied view at a watermark with zero WAL bytes:
+    /// the brand-new store's pin before anything is applied.
+    pub(crate) fn empty(wal_generation: u64) -> Self {
+        Self {
+            wal_len: 0,
+            wal_generation,
+            replay: SemanticReplay::default(),
+        }
+    }
+
     pub(crate) fn replay(&self) -> &SemanticReplay {
         &self.replay
     }
@@ -996,7 +1006,12 @@ impl RootRange {
             Some(snapshot) if snapshot.wal_watermark() == wal_watermark => {
                 Ok(Arc::clone(snapshot))
             }
-            None if wal_watermark == (0, 0) => Ok(Arc::new(SemanticAppendSnapshot::default())),
+            // No view cached yet and nothing applied: the empty
+            // prefix at the requested generation (a real published
+            // `(generation, 0)` boundary of a fresh store).
+            None if wal_watermark.1 == 0 => {
+                Ok(Arc::new(SemanticAppendSnapshot::empty(wal_watermark.0)))
+            }
             _ => Err(OpenDbError::Storage(
                 "published WAL boundary differs from semantic projection".into(),
             )),

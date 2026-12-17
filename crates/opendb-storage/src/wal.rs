@@ -542,6 +542,18 @@ impl Wal {
         RetainedWalVerifier::at_path(&self.path, len, start)
     }
 
+    /// Physical on-disk WAL length, ignoring the durable-length
+    /// cache (design section 8.6 R0'): recovery decides a pending
+    /// rotation intent by the file length it finds, which is this
+    /// value — a missing file reads as 0.
+    pub fn physical_len(&self) -> OpenDbResult<u64> {
+        match std::fs::metadata(&self.path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(storage_error(&self.path, "stat wal file", error)),
+        }
+    }
+
     /// Whether the on-disk recovery fence is present (design section
     /// 7.3 W1): rotation renames over `commit.wal` outside the append
     /// path, so it must refuse to touch a fenced WAL itself.

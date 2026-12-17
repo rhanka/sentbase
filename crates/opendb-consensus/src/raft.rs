@@ -1042,10 +1042,11 @@ struct RootRangeRaftStoreState {
     /// selected (lazy v3, design §9.2), then 3. A store loaded from a v3
     /// document keeps writing v3.
     store_version: u16,
-    /// WAL generation watermark (design §7.1): loads as 1 and is written
-    /// as `"wal_generation": 1` in every v3 document. Lot 09c never
-    /// replaces the WAL, so nothing increments it yet (rotation and
-    /// install, lots 09d/09e, do).
+    /// WAL generation watermark (design §7.1): loads as 1 before any
+    /// rotation and is written in every v3 document. Incremented on
+    /// every WAL replacement (rotation's final persist here, install
+    /// in lot 09e, R0' adoption at startup); generation 0 is never
+    /// published.
     wal_generation: u64,
     /// In-memory generation registry (lot 09b only): generations by
     /// covered log index, the current pointer, and build failures.
@@ -1113,9 +1114,8 @@ struct SnapshotBase {
 }
 
 /// v3 rotated-out WAL base (design §7.1): what has actually been rotated
-/// out of `commit.wal`. Lot 09c never writes one and startup refuses one
-/// (rotation is lot 09d), so the type is format-complete without
-/// implementing rotation.
+/// out of `commit.wal`, written by rotation's final persist (W4) and
+/// validated against the selection at startup before any mutation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalBase {
@@ -1124,10 +1124,10 @@ struct WalBase {
     wal_abs_offset: u64,
 }
 
-/// v3 rotation intent record (design §7.1, steps W3-W4; lot 09d). Lot 09c
-/// never writes a non-null value and startup refuses one, so the field is
-/// format-complete without implementing rotation. `new_wal_base` is
-/// required: W3 always writes the base to adopt on the renamed-WAL arm.
+/// v3 rotation intent record (design §7.1, steps W3-W4): persisted
+/// before the WAL rename and resolved in memory at startup (R0').
+/// `new_wal_base` is required: W3 always writes the base to adopt on
+/// the renamed-WAL arm.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingWalRotation {
@@ -1169,8 +1169,8 @@ struct PersistedRootRangeRaftStoreState<Logs = BTreeMap<u64, RootRangeEntry>> {
     /// v2 document's key set byte-identical (lazy v3 writing, §9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_base: Option<SnapshotBase>,
-    /// v3 only; absent until the first WAL rotation (lot 09d). Lot 09c
-    /// always writes `None` (absent) and startup refuses a present value.
+    /// v3 only; absent until the first WAL rotation (lot 09d), then
+    /// always present in v3 documents thereafter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wal_base: Option<WalBase>,
     /// v3 only; written only when `version == 3` so v2 documents stay
@@ -1220,7 +1220,7 @@ impl RootRangeRaftStore {
         // validation returns before this point and leaves files untouched.
         let selected_snapshot_index = state.current_snapshot_index;
         reclaim_snapshot_orphans(&snapshot_dir, selected_snapshot_index).await?;
-        Ok(Self {
+        let store = Self {
             state: SharedRaftLogStore::new(state),
             builder_node_id: 0,
             completed_drained: Arc::new(Notify::new()),
@@ -1241,7 +1241,16 @@ impl RootRangeRaftStore {
             rotation_test_fail_verify: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
-        })
+        };
+        // R3' (design section 8.6): after the single durable persist,
+        // attempt any due rotation as normal maintenance. The
+        // outcome never fails startup: a pre-rename failure only
+        // alarms, leaving the validated state exactly as recovered.
+        {
+            let mut state = store.state.0.lock().await;
+            let _ = attempt_wal_rotation(&store, &mut state).await;
+        }
+        Ok(store)
     }
 }
 
@@ -1442,7 +1451,7 @@ impl RootRangeRaftStoreState {
         // the suffix, then R3 publish/migrate — all before serving.
         let recovery_root = Arc::clone(&root_range);
         let recovery_path = state_path.clone();
-        let ((verified_wal_len, replay), persisted) = tokio::task::spawn_blocking(move || {
+        let (recovery, persisted) = tokio::task::spawn_blocking(move || {
             let verified =
                 validate_persisted_state_matches_wal(&recovery_root, &recovery_path, &persisted)?;
             Ok::<_, OpenDbError>((verified, persisted))
@@ -1451,7 +1460,21 @@ impl RootRangeRaftStoreState {
         .map_err(|error| {
             storage_file_error(&state_path, "validate retained state task", error)
         })??;
-        root_range.wal.truncate_and_sync(verified_wal_len).await?;
+        // R2': discard exactly the unverified suffix past the
+        // verified candidate length (suffix-relative, design
+        // section 8.6); intent/prefix bytes inside it are never
+        // truncated away — only rotation removes them.
+        root_range
+            .wal
+            .truncate_and_sync(recovery.verified_wal_len)
+            .await?;
+        let RecoveryOutcome {
+            verified_wal_len,
+            replay,
+            wal_base: resolved_wal_base,
+            wal_generation: resolved_generation,
+            intent_resolved,
+        } = recovery;
 
         let mut state = Self {
             root_range,
@@ -1463,13 +1486,13 @@ impl RootRangeRaftStoreState {
             last_membership: persisted.last_membership,
             current_snapshot: persisted.current_snapshot,
             snapshot_base: persisted.snapshot_base,
-            wal_base: persisted.wal_base,
+            wal_base: resolved_wal_base,
             store_version: if persisted_version == RAFT_STORE_VERSION_V3 {
                 RAFT_STORE_VERSION_V3
             } else {
                 RAFT_STORE_VERSION
             },
-            wal_generation: 1,
+            wal_generation: resolved_generation,
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
             snapshot_build_failures: 0,
@@ -1503,8 +1526,11 @@ impl RootRangeRaftStoreState {
             );
             state.current_snapshot_index = Some(index);
         }
-        if persisted_version == RAFT_STORE_VERSION_V1 {
-            // R3: persist the migrated metadata as v2 before publishing.
+        if persisted_version == RAFT_STORE_VERSION_V1 || intent_resolved {
+            // R3': the single durable persist for v1 migration and
+            // for R0' intent resolution (resolved selection/wal_base,
+            // bumped generation only on the renamed-WAL arm, intent
+            // cleared), before publishing.
             state.persist().await.map_err(|err| {
                 OpenDbError::Storage(format!("persist migrated root range raft state: {err}"))
             })?;
@@ -1706,11 +1732,16 @@ impl RootRangeRaftStoreState {
         entry: &RootRangeEntry,
         command: &RootRangeCommand,
     ) -> Result<RootRangeResponse, std::io::Error> {
-        let mut snapshot = self
+        // Pin by the store's own watermark pair, never by a local
+        // WAL-length reload: after rotation the active file is a
+        // suffix, and only the cached applied view describes `A`.
+        let wal_watermark = (self.wal_generation, self.applied_wal_len.unwrap_or(0));
+        let mut snapshot = (*self
             .root_range
-            .semantic_snapshot_for_append()
+            .cached_applied_projection(wal_watermark)
             .await
-            .map_err(apply_io_error)?;
+            .map_err(apply_io_error)?)
+            .clone();
         let prefix_len = snapshot.replay().count;
         if prefix_len != self.applied_normal_count {
             return Err(apply_io_error(OpenDbError::Storage(format!(
@@ -1820,89 +1851,89 @@ fn group_disposition(
         .map_err(|error| error.to_string())
 }
 
-/// Design §3.4 R1, extended by R1'/R2' (design §8.6): stream the retained
-/// entries through the exact `last_applied`, recompute dispositions against
-/// the accumulated prefix, match the persisted rejection map, and strictly
-/// decode the WAL within `W` (derived for v1). With a selected snapshot
-/// (v3 only), first decode the generation and cross-check its header
-/// against the selection and this node's configured bootstrap set
-/// (R1'(a)); the rebuild prefix at `L_s` must then match the snapshot
-/// `(A, tail)` and the persisted absolute WAL boundary (R1'(b1), the
-/// transitional check while the WAL is still full), dispositions after
-/// `L_s` must agree between the rebuild prefix and the snapshot+suffix
-/// replay in both arms (R1'(c)), and the recovered replay is
-/// snapshot + suffix. Returns the verified `W` and the recovered replay;
-/// any mismatch fails before the caller mutates storage (R2/R3).
+/// The resolved startup candidate (design section 8.6 R0'-R3'): the
+/// verified file-relative WAL length, the recovered replay, and the
+/// `wal_base` / generation R0' resolved in memory. The caller
+/// performs the single R3' persist when an intent was resolved (or
+/// the document migrates from v1); nothing here mutates storage.
+struct RecoveryOutcome {
+    verified_wal_len: u64,
+    replay: SemanticReplay,
+    wal_base: Option<WalBase>,
+    wal_generation: u64,
+    intent_resolved: bool,
+}
+
+/// Design §3.4 R1, extended by R1'/R2' (design §8.6): R0' resolves a
+/// pending WAL rotation in memory by physical WAL length; R1'(a)
+/// decodes the selected snapshot; segment (b) validates the
+/// unrotated middle — (b1) genesis disposition recomputation while
+/// a genesis replay still exists (`wal_base` absent and no purge
+/// marker), otherwise (b2) strict-stream count/tail/CRC checks with
+/// no disposition recomputation — and segment (c) streams the
+/// retained suffix through exact `last_applied` against the
+/// snapshot replay (with the (b1) rebuild-agreement checks), matching
+/// the persisted rejection map over the suffix only. Any mismatch
+/// fails before the caller mutates storage (R2'/R3').
 fn validate_persisted_state_matches_wal(
     root_range: &RootRange,
     state_path: &Path,
     persisted: &PersistedRootRangeRaftStoreState<RetainedLog>,
-) -> OpenDbResult<(u64, SemanticReplay)> {
-    if persisted.last_purged_log_id.is_some() {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} has a purge marker; startup requires the unpurged retained log",
+) -> OpenDbResult<RecoveryOutcome> {
+    let corrupt = |detail: String| {
+        OpenDbError::Storage(format!(
+            "root range raft state {} {detail}",
             state_path.display()
+        ))
+    };
+    // `wal_generation` (design §7.1): generation 0 is the reserved
+    // invalid watermark in any version; a v3 document must carry
+    // Some(generation >= 1); rotation only ever writes v3, so a
+    // v1/v2 document carrying any generation other than 1 (which
+    // the lazy-v3 discipline never produces) is rejected as in 09c.
+    if persisted.wal_generation == Some(0) {
+        return Err(corrupt(
+            "has wal_generation 0; generation 0 is never published".to_owned(),
+        ));
+    }
+    if persisted.version == RAFT_STORE_VERSION_V3 && persisted.wal_generation.is_none() {
+        return Err(corrupt(
+            "format v3 is missing wal_generation; every v3 document carries Some(generation >= 1)"
+                .to_owned(),
+        ));
+    }
+    if persisted.version != RAFT_STORE_VERSION_V3
+        && matches!(persisted.wal_generation, Some(generation) if generation != 1)
+    {
+        return Err(corrupt(format!(
+            "format v{} has wal_generation {:?}; only generation 1 is written without rotation",
+            persisted.version, persisted.wal_generation
         )));
     }
-    // R0' (design §8.6): resolve intents first, in memory only — nothing
-    // is persisted, truncated or unlinked here. Lot 09c implements
-    // neither rotation nor install, so any non-null intent (or both at
-    // once) fails before mutation, as does a present `wal_base`.
+    let persisted_generation = persisted.wal_generation.unwrap_or(1);
+
+    // R0' (design §8.6): intents resolve in memory only — nothing is
+    // persisted, truncated or unlinked here, so a crash before R3'
+    // re-resolves the same durable intent from the same WAL length.
+    // A pending snapshot install is lot 09e and still refused; both
+    // intents set at once is corruption.
     match (
         persisted.pending_wal_rotation.is_some(),
         persisted.pending_snapshot_install.is_some(),
     ) {
         (true, true) => {
-            return Err(OpenDbError::Storage(format!(
-                "root range raft state {} has both a pending WAL rotation and a pending snapshot install; at most one intent may be set",
-                state_path.display()
-            )));
+            return Err(corrupt(
+                "has both a pending WAL rotation and a pending snapshot install; at most one intent may be set"
+                    .to_owned(),
+            ));
         }
-        (true, false) => {
-            return Err(OpenDbError::Storage(format!(
-                "root range raft state {} has a pending WAL rotation; lot 09c startup requires the unrotated WAL",
-                state_path.display()
-            )));
+        (_, true) => {
+            return Err(corrupt(
+                "has a pending snapshot install; lot 09d startup requires no pending install (install is lot 09e)"
+                    .to_owned(),
+            ));
         }
-        (false, true) => {
-            return Err(OpenDbError::Storage(format!(
-                "root range raft state {} has a pending snapshot install; lot 09c startup requires no pending install",
-                state_path.display()
-            )));
-        }
-        (false, false) => {}
-    }
-    if persisted.wal_base.is_some() {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} has a wal_base; lot 09c startup requires the full WAL (rotation is lot 09d)",
-            state_path.display()
-        )));
-    }
-    // `wal_generation` (design §7.1): generation 0 is the reserved
-    // invalid watermark in any version; lot 09c additionally accepts
-    // only generation 1, which every v3 document must carry.
-    if persisted.wal_generation == Some(0) {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} has wal_generation 0; generation 0 is never published",
-            state_path.display()
-        )));
-    }
-    if persisted.version == RAFT_STORE_VERSION_V3 && persisted.wal_generation != Some(1) {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} format v3 has wal_generation {:?}; lot 09c supports only generation 1",
-            state_path.display(),
-            persisted.wal_generation
-        )));
-    }
-    if persisted.version != RAFT_STORE_VERSION_V3
-        && matches!(persisted.wal_generation, Some(generation) if generation != 1)
-    {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft state {} format v{} has wal_generation {:?}; lot 09c supports only generation 1",
-            state_path.display(),
-            persisted.version,
-            persisted.wal_generation
-        )));
+        _ => {}
     }
 
     // Selection shape (design §7.1): `current_snapshot` and `snapshot_base`
@@ -1911,9 +1942,8 @@ fn validate_persisted_state_matches_wal(
     let selected = match (&persisted.current_snapshot, &persisted.snapshot_base) {
         (Some(meta), Some(base)) => {
             if persisted.version != RAFT_STORE_VERSION_V3 {
-                return Err(OpenDbError::Storage(format!(
-                    "root range raft state {} version {} carries a snapshot selection; selection requires format v{}",
-                    state_path.display(),
+                return Err(corrupt(format!(
+                    "version {} carries a snapshot selection; selection requires format v{}",
                     persisted.version,
                     RAFT_STORE_VERSION_V3
                 )));
@@ -1922,14 +1952,126 @@ fn validate_persisted_state_matches_wal(
         }
         (None, None) => None,
         _ => {
-            return Err(OpenDbError::Storage(format!(
-                "root range raft state {} format v{} has a mismatched snapshot selection (current_snapshot and snapshot_base must be set together)",
-                state_path.display(),
+            return Err(corrupt(format!(
+                "format v{} has a mismatched snapshot selection (current_snapshot and snapshot_base must be set together)",
                 persisted.version
             )));
         }
     };
     let selected_base = selected.map(|(_, base)| base);
+    let selected_log_id = selected.and_then(|(meta, _)| meta.last_log_id);
+
+    // Purge/selection and wal_base/selection invariants (design
+    // section 7.1), checked before mutation. Field-level agreement
+    // of a selection whose meta carries no log ID is left to the
+    // R1'(a) header cross-check below, which fails before mutation.
+    if let Some(purged) = persisted.last_purged_log_id {
+        match selected_log_id {
+            Some(ls) if purged <= ls => {}
+            _ => {
+                return Err(corrupt(format!(
+                    "has purge marker {purged:?} ahead of its snapshot selection {selected_log_id:?}"
+                )));
+            }
+        }
+    }
+    if let Some(wal_base) = &persisted.wal_base {
+        match (selected_log_id, selected_base) {
+            (Some(ls), Some(base))
+                if wal_base.log_id <= ls
+                    && wal_base.applied_normal_count <= base.applied_normal_count
+                    && wal_base.wal_abs_offset <= base.wal_abs_offset => {}
+            _ => {
+                return Err(corrupt(format!(
+                    "has wal_base {:?} ahead of its snapshot selection {selected_log_id:?}",
+                    wal_base.log_id
+                )));
+            }
+        }
+    }
+
+    // R0'(b): decide the pending rotation by physical WAL length.
+    let mut resolved_wal_base = persisted.wal_base.clone();
+    let mut resolved_generation = persisted_generation;
+    let mut candidate_bound: Option<u64> = None;
+    let mut intent_resolved = false;
+    if let Some(intent) = &persisted.pending_wal_rotation {
+        intent_resolved = true;
+        if persisted.applied_wal_len != Some(intent.from_wal_len) {
+            return Err(corrupt(format!(
+                "pending WAL rotation from_wal_len {} disagrees with persisted applied_wal_len {:?}",
+                intent.from_wal_len, persisted.applied_wal_len
+            )));
+        }
+        let physical = root_range.wal.physical_len()?;
+        if physical == intent.from_wal_len {
+            // Never renamed: keep the old WAL and wal_base candidate.
+            candidate_bound = Some(intent.from_wal_len);
+        } else if physical == intent.suffix_len {
+            // Renamed but the final persist is missing (or was
+            // reported failed): adopt the intent's base exactly.
+            let (Some(ls), Some(base)) = (selected_log_id, selected_base) else {
+                return Err(corrupt(
+                    "pending WAL rotation adopts a suffix WAL without a selected snapshot"
+                        .to_owned(),
+                ));
+            };
+            if intent.new_wal_base.log_id != ls
+                || intent.new_wal_base.applied_normal_count != base.applied_normal_count
+                || intent.new_wal_base.wal_abs_offset != base.wal_abs_offset
+            {
+                return Err(corrupt(
+                    "pending WAL rotation new_wal_base disagrees with the selected snapshot base"
+                        .to_owned(),
+                ));
+            }
+            let old_abs = persisted
+                .wal_base
+                .as_ref()
+                .map(|wal_base| wal_base.wal_abs_offset)
+                .unwrap_or(0);
+            let rotated_span = base.wal_abs_offset.checked_sub(old_abs).ok_or_else(|| {
+                corrupt("pending WAL rotation base precedes wal_base".to_owned())
+            })?;
+            if intent.suffix_len.checked_add(rotated_span) != Some(intent.from_wal_len) {
+                return Err(corrupt(format!(
+                    "pending WAL rotation lengths are inconsistent: suffix {} + rotated span {rotated_span} != from_wal_len {}",
+                    intent.suffix_len, intent.from_wal_len
+                )));
+            }
+            resolved_generation = persisted_generation.checked_add(1).ok_or_else(|| {
+                corrupt("wal_generation overflow adopting a rotated WAL".to_owned())
+            })?;
+            resolved_wal_base = Some(intent.new_wal_base.clone());
+            candidate_bound = Some(intent.suffix_len);
+        } else {
+            return Err(corrupt(format!(
+                "pending WAL rotation cannot resolve: WAL length {physical} is neither from_wal_len {} nor suffix_len {}",
+                intent.from_wal_len, intent.suffix_len
+            )));
+        }
+    }
+    let wal_unrotated = match (selected_base, &resolved_wal_base) {
+        (Some(base), Some(wal_base)) => base
+            .wal_abs_offset
+            .checked_sub(wal_base.wal_abs_offset)
+            .ok_or_else(|| corrupt("wal_base is ahead of the selected snapshot".to_owned()))?,
+        (Some(base), None) => base.wal_abs_offset,
+        (None, Some(_)) => {
+            return Err(corrupt(
+                "has wal_base without a selected snapshot".to_owned(),
+            ));
+        }
+        (None, None) => 0,
+    };
+    let wal_base_count = resolved_wal_base
+        .as_ref()
+        .map(|wal_base| wal_base.applied_normal_count)
+        .unwrap_or(0);
+    // (b1) is only available while the retained log still covers
+    // genesis through `L_s`; every other selected shape is (b2).
+    let strict_stream_mode = selected.is_some()
+        && (resolved_wal_base.is_some() || persisted.last_purged_log_id.is_some());
 
     let (bound, rejections) = if persisted.version == RAFT_STORE_VERSION_V1 {
         (None, None)
@@ -1951,6 +2093,18 @@ fn validate_persisted_state_matches_wal(
         (Some(bound), Some(rejections))
     };
 
+    // The R0' candidate bound supersedes the persisted one only on
+    // the renamed-WAL arm (where it equals `suffix_len`); invariant:
+    // the unrotated middle fits inside the candidate file length.
+    let bound = candidate_bound.or(bound);
+    if let Some(bound_value) = bound
+        && wal_unrotated > bound_value
+    {
+        return Err(corrupt(format!(
+            "wal_unrotated {wal_unrotated} exceeds candidate applied_wal_len {bound_value}"
+        )));
+    }
+
     // R1'(a): verify + cross-check + decode the selected generation.
     let decoded = match selected {
         Some((meta, base)) => Some(decode_selected_snapshot(
@@ -1964,13 +2118,58 @@ fn validate_persisted_state_matches_wal(
     let snapshot_index = decoded
         .as_ref()
         .map(|decoded| decoded.header.last_log_id.index);
-    let mut wal = root_range.wal.retained_verifier(bound)?;
+
+    // R1'(b2): strict-stream the unrotated middle — frame headers
+    // and CRCs, strict record decode, strictly increasing ids, the
+    // exact record count to `L_s`, and the snapshot tail as the
+    // final record. No disposition recomputation and no verifier
+    // offset cross-check run over this span (design section 8.6).
+    if strict_stream_mode {
+        let base = selected_base.expect("(b2) only with a selected snapshot");
+        let decoded_snapshot = decoded.as_ref().expect("(b2) decoded the selection");
+        let expected_records = base
+            .applied_normal_count
+            .checked_sub(wal_base_count)
+            .ok_or_else(|| corrupt("wal_base count exceeds snapshot count".to_owned()))?;
+        let summary = root_range.wal.strict_stream_summary(0, wal_unrotated)?;
+        if summary.records != expected_records {
+            return Err(corrupt(format!(
+                "unrotated WAL middle holds {} records but the selected snapshot expects {expected_records} between wal_base and its log id",
+                summary.records
+            )));
+        }
+        if wal_unrotated > 0 {
+            let snapshot_tail = match (
+                decoded_snapshot.header.tail_tx_id,
+                decoded_snapshot.header.tail_ts,
+            ) {
+                (Some(tx_id), Some(ts)) => Some((tx_id, ts)),
+                (None, None) => None,
+                _ => {
+                    return Err(corrupt(
+                        "selected snapshot has inconsistent tail fields".to_owned(),
+                    ));
+                }
+            };
+            if summary.last != snapshot_tail {
+                return Err(corrupt(format!(
+                    "unrotated WAL middle ends at {:?} but the selected snapshot tail is {snapshot_tail:?}",
+                    summary.last
+                )));
+            }
+        }
+    }
+    let mut wal = if strict_stream_mode {
+        root_range.wal.retained_verifier_from(bound, wal_unrotated)?
+    } else {
+        root_range.wal.retained_verifier(bound)?
+    };
     let mut prefix = SemanticReplay::default();
     // R1'(b1)/(c): the rebuild prefix stays the transitional ground truth;
     // the recovered replay additionally threads the decoded snapshot
     // through the suffix after `L_s`.
     let mut suffix_prefix = decoded.as_ref().map(|decoded| decoded.replay.clone());
-    let mut snapshot_boundary_checked = decoded.is_none();
+    let mut snapshot_boundary_checked = decoded.is_none() || strict_stream_mode;
     let mut suffix_matched_rejections = 0usize;
     let wrong_rejections = || {
         OpenDbError::Storage(format!(
@@ -1980,8 +2179,16 @@ fn validate_persisted_state_matches_wal(
     };
     if let Some(last_applied) = persisted.last_applied {
         let mut last = None;
+        // Contiguity runs from the first retained index (design
+        // section 8.6 (c)): after the purge point when purged, from
+        // genesis otherwise — never from `L_s.index + 1`, which
+        // would refuse every KEEP_LOGS restart.
+        let expected_start = persisted
+            .last_purged_log_id
+            .map(|purged| purged.index + 1)
+            .unwrap_or(0);
         for (expected_index, (index, entry)) in
-            (0..).zip(persisted.logs.read_range(..=last_applied.index))
+            (expected_start..).zip(persisted.logs.read_range(..=last_applied.index))
         {
             let entry = entry
                 .map_err(|error| storage_file_error(state_path, "decode retained entry", error))?;
@@ -1993,6 +2200,73 @@ fn validate_persisted_state_matches_wal(
             }
             last = Some(entry.log_id);
             if let EntryPayload::Normal(command) = &entry.payload {
+                if strict_stream_mode {
+                    // R1'(b2)/(c): entries at or below `L_s` get only
+                    // envelope (already validated at load), contiguity
+                    // (the counter above) and full-ID equality at
+                    // `L_s` when present; suffix entries are threaded
+                    // through the snapshot replay and checked against
+                    // the persisted rejection map directly.
+                    let ls_index = snapshot_index.expect("(b2) has a selected snapshot");
+                    if index <= ls_index {
+                        if index == ls_index
+                            && entry.log_id
+                                != decoded.as_ref().expect("(b2) decoded").header.last_log_id
+                        {
+                            return Err(OpenDbError::Storage(format!(
+                                "root range raft state {} retained entry {index} has log id {} but the selected snapshot covers {}",
+                                state_path.display(),
+                                entry.log_id,
+                                decoded.as_ref().expect("(b2) decoded").header.last_log_id
+                            )));
+                        }
+                    } else {
+                        let suffix = suffix_prefix
+                            .as_mut()
+                            .expect("suffix prefix exists with a snapshot");
+                        match group_disposition(root_range, suffix, command) {
+                            Ok(projected) => {
+                                if command.records.len()
+                                    > persisted
+                                        .applied_normal_count
+                                        .saturating_sub(suffix.count)
+                                {
+                                    return Err(OpenDbError::Storage(
+                                        "verify WAL prefix: retained group exceeds applied record count"
+                                            .into(),
+                                    ));
+                                }
+                                let mut legacy_records = None;
+                                wal.verify_group(&command.records, || {
+                                    if legacy_records.is_none() {
+                                        legacy_records =
+                                            Some(persisted.logs.legacy_records(index)?);
+                                    }
+                                    legacy_records.as_mut().unwrap().next_record()
+                                })?;
+                                if let Some(projected) = projected {
+                                    *suffix = projected;
+                                } else {
+                                    for record in &command.records {
+                                        root_range.validate_apply_record(record)?;
+                                        root_range
+                                            .apply_record_to_projection(suffix, record)?;
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                if let Some(rejections) = rejections {
+                                    if rejections.get(&log_id_key(&entry.log_id))
+                                        != Some(&reason)
+                                    {
+                                        return Err(wrong_rejections());
+                                    }
+                                    suffix_matched_rejections += 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
                 // Entries at or below `L_s` belong to the snapshotted
                 // prefix; entries after it are the suffix R1'(c) threads
                 // through the decoded snapshot.
@@ -2117,6 +2391,7 @@ fn validate_persisted_state_matches_wal(
                         }
                     }
                 }
+                }
             }
             // R1'(b1) transitional cross-check: at `L_s` the full-WAL
             // rebuild prefix must match the snapshot `(A, tail)`, and the
@@ -2124,7 +2399,8 @@ fn validate_persisted_state_matches_wal(
             // boundary. A snapshot built from a different prefix than the
             // retained log and WAL actually hold fails here, before any
             // mutation.
-            if let Some(decoded_snapshot) = &decoded
+            if !strict_stream_mode
+                && let Some(decoded_snapshot) = &decoded
                 && index == decoded_snapshot.header.last_log_id.index
             {
                 if entry.log_id != decoded_snapshot.header.last_log_id {
@@ -2184,6 +2460,21 @@ fn validate_persisted_state_matches_wal(
             )));
         }
     }
+    if strict_stream_mode {
+        // (b2) reach check: the applied prefix must cover `L_s`
+        // (the strict-stream middle already proved the WAL side;
+        // the retained suffix proved the log side through
+        // `last_applied` above).
+        let ls_index = snapshot_index.expect("(b2) has a selected snapshot");
+        match persisted.last_applied {
+            Some(last_applied) if last_applied.index >= ls_index => {}
+            other => {
+                return Err(corrupt(format!(
+                    "retained log does not reach selected snapshot index {ls_index} (last_applied {other:?})"
+                )));
+            }
+        }
+    }
     if !snapshot_boundary_checked {
         // The retained log never reached the selected snapshot's `L_s`
         // (or nothing is applied yet): the selection is ahead of the log.
@@ -2225,7 +2516,13 @@ fn validate_persisted_state_matches_wal(
     if rejections.is_some_and(|rejections| rejections.len() != suffix_matched_rejections) {
         return Err(wrong_rejections());
     }
-    Ok((wal.finish()?, recovered))
+    Ok(RecoveryOutcome {
+        verified_wal_len: wal.finish()?,
+        replay: recovered,
+        wal_base: resolved_wal_base,
+        wal_generation: resolved_generation,
+        intent_resolved,
+    })
 }
 
 /// R1'(a) (design §8.6): open the selected generation, verify its header
@@ -3485,6 +3782,16 @@ async fn build_snapshot_generation(
                 .expect("generation was just registered");
             Some(generation.lend())
         };
+        // P3 (design section 7.2): attempt any due WAL rotation
+        // right after the B5 selection, still under this lock hold
+        // (rotation runs under the store mutex by design, section
+        // 7.3) so no observer can see the new selection with the
+        // rotation still in flight from this build. The outcome is
+        // maintenance state (alarm / apply_failed), never a build
+        // result — a pre-rename failure leaves the selection and
+        // the full WAL authoritative and the next purge or startup
+        // retries.
+        let _ = attempt_wal_rotation(store, &mut state).await;
     }
     unlink_retired_generations(retired).await;
     if watchdog_fired {
@@ -3785,7 +4092,12 @@ async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> Op
     {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let orphan = if snapshot_filename_index(&name, ".odsn.tmp").is_some() {
+        let orphan = if name == "commit.wal.rotate.tmp" {
+            // Rotation staging residue (design sections 7.3, 8.6
+            // R0'): a crash in W2, or the never-renamed arm of a
+            // resolved intent, leaves only this file behind.
+            true
+        } else if snapshot_filename_index(&name, ".odsn.tmp").is_some() {
             true
         } else if let Some(index) = snapshot_filename_index(&name, ".odsn") {
             Some(index) != selected_index
@@ -3794,9 +4106,20 @@ async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> Op
         };
         if orphan {
             let path = entry.path();
-            fs::remove_file(&path)
-                .await
-                .map_err(|error| storage_file_error(&path, "remove snapshot orphan", error))?;
+            // A file that vanished between listing and removal has
+            // already reached the reclaimed state; only genuine
+            // removal failures fail the reclaim.
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(storage_file_error(
+                        &path,
+                        "remove snapshot orphan",
+                        error,
+                    ));
+                }
+            }
         }
     }
     Ok(())
