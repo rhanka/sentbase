@@ -133,4 +133,9 @@ until a snapshot build is manually triggered in tests.
 - [x] **Lot 5 — Final validation**
   - [x] `make lint`, `make test`, `make check`, `make scope-check SCOPE_RANGE=origin/feat/raft-snapshot-build-v2..HEAD`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/feat/raft-snapshot-build-v2..HEAD` — one at a time, inside the locks. Known load flakes (`install_snapshot_*` timing, root_range replicate tests) rerun once and noted, not edited.
   - [x] Small atomic commits via `make commit` (stage by name); report at `.h2a/RAFT09C-R2-REPORT.md`; `make clean-target`.
+- [x] **Lot 6 — Cross-family review r2 fixes**
+  - [x] P1: B5 refuses under the store lock before building its candidate when `apply_failed` is set (build slot cleared for background builds, `snapshot_last_error` recorded); `try_create_snapshot_builder(false)` refuses before spawning in case 3 (watchdog request consumed, `snapshot_last_error` recorded, no build failure counted), so neither a later trigger nor an in-flight build can write `raft-state.json` on a frozen store.
+  - [x] P2: `SnapshotBuildOutcome::Selected(Option<SnapshotFile>)` — background B5 no longer lends a generation it would drop at once; only the synchronous section 6.4 caller lends under the B5 lock hold.
+  - [x] P2: `malformed_selection_documents_fail_before_mutation` gains the both-intents-set case and the v2 `wal_generation: 0` case; new `trigger_after_apply_failure_leaves_state_file_byte_identical` pins the P1 lockout in both phases (in-flight B5 refusal, then pre-spawn refusal) by byte-identical `raft-state.json`.
+  - [x] Final validation rerun inside the locks (see the r2 fixes section of `.h2a/RAFT09C-R2-REPORT.md`); known load flakes rerun once and noted, not edited.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.

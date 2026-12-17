@@ -2376,6 +2376,21 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         // `lastError` and consume the watchdog flag with its re-arm
         // (here: clear, threshold disabled) so the forwarder cannot
         // spin; they return `None` without counting a build failure.
+        if state.apply_failed {
+            // F-10 lockout: `persist()` refuses every write once the
+            // store is frozen for recovery, and a spawned build would
+            // reach B5's direct candidate write of `raft-state.json`
+            // on a later trigger. Refuse before spawning, consume the
+            // watchdog request so the forwarder cannot spin, and
+            // leave any completed slot (case 1, above) untouched —
+            // handing it out writes nothing.
+            state.snapshot_last_error =
+                Some("Raft apply failed and the store requires recovery".to_owned());
+            state.watchdog_pending = false;
+            drop(state);
+            self.watchdog_notify.notify_waiters();
+            return None;
+        }
         let Some(last_applied) = state.last_applied else {
             state.snapshot_last_error = Some("no applied log entry to snapshot".to_owned());
             state.watchdog_pending = false;
@@ -2542,7 +2557,11 @@ impl SnapshotBuildJob {
 }
 
 enum SnapshotBuildOutcome {
-    Selected(SnapshotFile),
+    /// `Some` only for the synchronous section 6.4 caller, which
+    /// needs a lent handle to hand to openraft; background builds
+    /// (`register_completed`) publish the completed slot instead and
+    /// lend again at handoff (case 1), so they carry `None`.
+    Selected(Option<SnapshotFile>),
     Superseded,
 }
 
@@ -2680,6 +2699,28 @@ async fn build_snapshot_generation(
     let watchdog_fired;
     {
         let mut state = store.state.0.lock().await;
+        // F-10 lockout before anything else under the lock: `persist()`
+        // refuses every write once `apply_failed` froze the store for
+        // recovery, but B5 writes its candidate through
+        // `write_state_file_atomic_classified` directly, bypassing that
+        // refusal. An in-flight build racing an `apply()` persist
+        // failure (or a build after an ambiguous post-rename B5
+        // failure) must therefore stop here, before the candidate is
+        // built, leaving `raft-state.json` untouched; the generation
+        // file renamed at B4 stays an unselected orphan for the next
+        // startup to reclaim. The background runner records the
+        // failure and clears the slot again; an explicit clear here
+        // keeps the slot release valid for every caller.
+        if state.apply_failed {
+            if register_completed {
+                state.snapshot_build_running = false;
+            }
+            state.snapshot_last_error =
+                Some("Raft apply failed and the store requires recovery".to_owned());
+            return Err(storage_io_error(
+                "Raft apply failed and the store requires recovery",
+            ));
+        }
         // B5 step 1, supersede check: the persisted selection must still
         // be strictly behind `L_s` (and nothing covering `L_s` purged),
         // or this slow encode lost the race to a newer selection.
@@ -2819,15 +2860,20 @@ async fn build_snapshot_generation(
             && state.snapshot_bytes_since(job.wal_abs_offset) >= watchdog_threshold;
         watchdog_fired = state.watchdog_pending;
         retired = reap_retired_generations(&mut state);
-        // Lend for the synchronous caller under the same lock hold;
-        // the background caller drops the handle at once (the
-        // completed slot lends again at handoff).
-        lent = {
+        // Lend for the synchronous caller only, under the same lock
+        // hold. A background build has already published the
+        // completed slot above, which lends again at handoff
+        // (case 1); opening a handle here too would be dropped at
+        // once, and a failure of that redundant open would be
+        // miscounted as a build failure after a durable selection.
+        lent = if register_completed {
+            None
+        } else {
             let generation = state
                 .snapshot_generations
                 .get(&index)
                 .expect("generation was just registered");
-            generation.lend()
+            Some(generation.lend())
         };
     }
     unlink_retired_generations(retired).await;
@@ -2835,8 +2881,9 @@ async fn build_snapshot_generation(
         store.watchdog_notify.notify_waiters();
     }
     match lent {
-        Ok(file) => Ok(SnapshotBuildOutcome::Selected(file)),
-        Err(error) => Err(error),
+        None => Ok(SnapshotBuildOutcome::Selected(None)),
+        Some(Ok(file)) => Ok(SnapshotBuildOutcome::Selected(Some(file))),
+        Some(Err(error)) => Err(error),
     }
 }
 
@@ -2963,10 +3010,20 @@ impl SynchronousSnapshotBuilder {
             return Err(storage_io_error(message));
         };
         match build_snapshot_generation(&self.store, &job, false).await {
-            Ok(SnapshotBuildOutcome::Selected(file)) => Ok(openraft::storage::Snapshot {
+            Ok(SnapshotBuildOutcome::Selected(Some(file))) => Ok(openraft::storage::Snapshot {
                 meta: job.meta.clone(),
                 snapshot: file,
             }),
+            Ok(SnapshotBuildOutcome::Selected(None)) => {
+                // Unreachable for this caller (`register_completed`
+                // is false, so B5 always lends), but a missing handle
+                // must surface as an error, never a fabricated snapshot.
+                let message = "synchronous snapshot build selected no generation file".to_owned();
+                self.store
+                    .record_snapshot_build_failure(message.clone())
+                    .await;
+                Err(storage_io_error(message))
+            }
             Ok(SnapshotBuildOutcome::Superseded) => {
                 match self.store.lend_current_snapshot().await {
                     Ok(Some((meta, file))) => Ok(openraft::storage::Snapshot {
@@ -6133,6 +6190,13 @@ mod tests {
         let mut document = pristine.clone();
         document["version"] = serde_json::json!(RAFT_STORE_VERSION);
         cases.push(("snapshot selection", document));
+        // `wal_generation: 0` in a v2 document: generation 0 is the
+        // reserved invalid watermark in any version, checked before
+        // the selection-shape rules a v2 document would also trip.
+        let mut document = pristine.clone();
+        document["version"] = serde_json::json!(RAFT_STORE_VERSION);
+        document["wal_generation"] = serde_json::json!(0);
+        cases.push(("wal_generation 0", document));
         let mut document = pristine.clone();
         document["current_snapshot"] = serde_json::Value::Null;
         cases.push(("mismatched snapshot selection", document));
@@ -6154,6 +6218,25 @@ mod tests {
             "old_wal_len": 1,
         });
         cases.push(("pending snapshot install", document));
+        // Both intents at once: a distinct refusal from either intent
+        // alone, and the shape a torn rotation/install sequence must
+        // never be mistaken for.
+        let mut document = pristine.clone();
+        document["pending_wal_rotation"] = serde_json::json!({
+            "from_wal_len": 1,
+            "suffix_len": 1,
+            "new_wal_base": {
+                "log_id": ls_json.clone(),
+                "applied_normal_count": 0,
+                "wal_abs_offset": 0,
+            },
+        });
+        document["pending_snapshot_install"] = serde_json::json!({
+            "meta": pristine["current_snapshot"],
+            "snapshot_base": pristine["snapshot_base"],
+            "old_wal_len": 1,
+        });
+        cases.push(("both a pending WAL rotation", document));
         let mut document = pristine.clone();
         document["wal_base"] = serde_json::json!({
             "log_id": pristine["current_snapshot"]["last_log_id"],
@@ -6531,6 +6614,95 @@ mod tests {
         // The rename committed: disk already holds the v3 selection.
         assert_eq!(persisted_store_version(dir.path()), RAFT_STORE_VERSION_V3);
         assert!(persisted_snapshot_selection(dir.path()).0.is_some());
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn trigger_after_apply_failure_leaves_state_file_byte_identical() {
+        // F-10 lockout (review r2 P1): once `apply_failed` froze the
+        // store, neither an in-flight build reaching B5 nor a later
+        // trigger may write `raft-state.json` — B5's candidate write
+        // bypasses `persist()`'s own refusal, so both gates check the
+        // flag explicitly. Phase 1 parks a build, trips the failure
+        // while it is in flight, and lets B5 refuse it; phase 2 trips
+        // a fresh trigger, which `try_create_snapshot_builder(false)`
+        // must refuse before spawning (consuming the watchdog flag so
+        // the forwarder cannot spin on it).
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let state_path = dir.path().join("root-range").join(RAFT_STORE_FILE);
+        let before = fs::read(&state_path).await.expect("read raft state");
+
+        // Phase 1: an in-flight build races the apply failure.
+        let build_guard = harness.pause_snapshot_build().await;
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("background build parks on the test gate");
+        harness.store.state.0.lock().await.apply_failed = true;
+        drop(build_guard);
+        wait_for_snapshot_build_failures(&harness, 1).await;
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.apply_failed);
+            assert!(!state.snapshot_build_running, "build slot cleared");
+            assert!(state.current_snapshot.is_none());
+            assert!(state.snapshot_base.is_none());
+            assert!(
+                state
+                    .snapshot_last_error
+                    .as_deref()
+                    .expect("B5 refusal recorded")
+                    .contains("requires recovery")
+            );
+        }
+        assert_eq!(
+            fs::read(&state_path).await.expect("re-read raft state"),
+            before,
+            "in-flight B5 refusal left raft-state.json byte-identical"
+        );
+
+        // Phase 2: a later trigger is refused before spawning.
+        harness.store.state.0.lock().await.watchdog_pending = true;
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger after apply failure");
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            {
+                let state = harness.store.state.0.lock().await;
+                if state.snapshot_last_error.as_deref()
+                    == Some("Raft apply failed and the store requires recovery")
+                {
+                    assert!(!state.watchdog_pending, "watchdog request consumed");
+                    assert!(!state.snapshot_build_running, "no build spawned");
+                    assert_eq!(
+                        state.snapshot_build_failures, 1,
+                        "pre-spawn refusal is not a counted build failure"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "trigger after apply failure was not refused before spawning"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fs::read(&state_path).await.expect("re-read raft state"),
+            before,
+            "post-failure trigger left raft-state.json byte-identical"
+        );
 
         harness.shutdown().await.expect("shutdown");
     }
