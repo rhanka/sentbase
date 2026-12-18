@@ -97,10 +97,10 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
   - [x] `ArchiveManifest::from_snapshot_parts` cross-pointer checks + tests.
   - [x] `RowProjection::from_snapshot_parts` UNIQUE / non-PK NOT NULL / FK / legacy-PK-collision checks + tests.
   - [x] `raft/snapshot.rs` refusal of redundant trailing empty `KIND_TABLE_ROWS` sections + tests (golden unchanged).
-- [ ] **Lot 2 — 09b P2 fixes**
-  - [ ] Confirm no unused `lend()` on background builds.
-  - [ ] Case 3 `already_covered` preflight clears `watchdog_pending` and wakes `watchdog_notify`.
-  - [ ] `snapshot_forwarder_loop` backs off on non-`Stopped` `Fatal` and polls less while idle.
+- [x] **Lot 2 — 09b P2 fixes**
+  - [x] Confirm no unused `lend()` on background builds.
+  - [x] Case 3 `already_covered` preflight clears `watchdog_pending` and wakes `watchdog_notify`.
+  - [x] `snapshot_forwarder_loop` backs off on non-`Stopped` `Fatal` and polls less while idle.
 - [ ] **Lot 3 — Gates, binary framing, sender, and pre-validated receiver**
   - [ ] `SnapshotGates` (`snapshots_permitted` vs `snapshot_build_enabled`); gated-off builds keep exact pre-lot JSON refusal and serve no binary dispatch.
   - [ ] Binary snapshot framing (`first_byte == b'S'`) in `TcpRaftNetwork::full_snapshot` and `handle_peer_rpc`.
