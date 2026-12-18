@@ -72,6 +72,24 @@ pub const DEFAULT_SNAPSHOT_KEEP_LOGS: u64 = 1_000;
 pub const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_SNAPSHOT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_SNAPSHOT_CHUNK_BYTES: usize = MAX_BINARY_SNAPSHOT_CHUNK_LEN;
+
+/// §10.3 perf counters (09f-2): env-gated (`OPENDB_PERF_TIMING=1`)
+/// span timers following the `PerfCounter` pattern, dumped through the
+/// existing perf dump. No new metrics dependency.
+static PERF_SNAPSHOT_BUILD: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.build");
+static PERF_SNAPSHOT_ENCODE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.encode");
+static PERF_SNAPSHOT_INSTALL_DECODE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.install_decode");
+static PERF_SNAPSHOT_TRANSFER_SEND: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.transfer_send");
+static PERF_SNAPSHOT_TRANSFER_RECEIVE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.transfer_receive");
+static PERF_SNAPSHOT_PURGE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.purge");
+static PERF_SNAPSHOT_WAL_ROTATE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.snapshot.wal_rotate");
 #[cfg(test)]
 const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS: u64 = DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS * 1_000;
 /// Maximum concurrent `AppendEntries` RPC tasks permitted to wait on
@@ -352,11 +370,14 @@ struct PeerProbeRecord {
 }
 
 /// Structured §10.3 `snapshotCluster.peers[]` entry exposed for status
-/// verification and tests in 09f-1 (wired to `/status` HTTP in 09f-2).
-#[cfg(any(test, feature = "test-forward-auth"))]
-#[allow(dead_code)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SnapshotClusterPeerStatus {
+/// One peer entry in the §10.3 `snapshotCluster.peers` list: the last
+/// observed capability reply versions and age, plus the derived state
+/// (`confirmed` / `not-capable` / `unknown` / `incapable-flagged`).
+/// `receive_version`, `binary_version` and `observed_age_ms` are `None`
+/// only when this process has never received a valid reply from the peer.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotClusterPeerStatus {
     pub node_id: OpenDbRaftNodeId,
     pub receive_version: Option<u16>,
     pub binary_version: Option<String>,
@@ -364,12 +385,15 @@ pub(crate) struct SnapshotClusterPeerStatus {
     pub observed_age_ms: Option<u64>,
 }
 
-/// Structured §10.3 `snapshotCluster` view exposed via test/status accessors
-/// in 09f-1 (ODB-RAFT-17 R-3; wired to `/status` HTTP in 09f-2).
-#[cfg(any(test, feature = "test-forward-auth"))]
-#[allow(dead_code)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SnapshotClusterStatus {
+/// Structured §10.3 `snapshotCluster` view: the D-9 finalization and
+/// §10.1 build-admission state for `/status` and test accessors.
+/// `build_inactive_reason` is `null` when active; otherwise the first
+/// applicable reason in §10.3 order. `latch_error` holds the latest
+/// latch write error string until the next durable rewrite, independently
+/// of `snapshot.lastError`.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotClusterStatus {
     pub receive_version: u16,
     pub binary_version: String,
     pub finalized: bool,
@@ -379,6 +403,29 @@ pub(crate) struct SnapshotClusterStatus {
     pub build_inactive_reason: Option<&'static str>,
     pub latch_error: Option<String>,
     pub peers: Vec<SnapshotClusterPeerStatus>,
+}
+
+/// §10.3 `/status` `snapshot` block (09f-2): the local build, rotation
+/// and transfer state for one node. Emitted beside the separate
+/// `snapshotCluster` block (`SnapshotClusterStatus`). `last_log_id` and
+/// `purged_log_id` are formatted `"<term>:<node>:<index>"` strings;
+/// `bytes` is the selected generation file size.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotStatus {
+    pub last_log_id: Option<String>,
+    pub generation_index: Option<u64>,
+    pub bytes: u64,
+    pub built_duration_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub build_failures: u64,
+    pub purged_log_id: Option<String>,
+    pub retained_log_entries: u64,
+    pub wal_suffix_bytes: u64,
+    pub rotation_failures: u64,
+    pub rotation_last_error: Option<String>,
+    pub transfer_bytes_sent: u64,
+    pub transfer_bytes_received: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -424,11 +471,29 @@ impl SnapshotClusterPolicyState {
     }
 
     fn recompute_build_eligible(&mut self, permitted: bool, build_configured: bool) {
+        let previous = self.build_eligible;
         self.build_eligible = permitted
             && build_configured
             && self.snapshot_finalized()
             && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
+        // §10.3 tracing (09f-2): structured events on the
+        // finalize/suppress/resume transitions of the §10.1 predicate,
+        // the field-diagnosis surface for "why did builds stop/start".
+        if self.build_eligible != previous {
+            if self.build_eligible {
+                tracing::info!(
+                    confirmed_voters = ?self.latch.as_ref().map(|l| l.confirmed_voters.clone()),
+                    "raft.snapshot cluster build eligible (finalize/resume)"
+                );
+            } else {
+                tracing::info!(
+                    reason = ?self.build_inactive_reason(permitted, build_configured, self.applied_membership_id),
+                    latch_error = ?self.latch_error,
+                    "raft.snapshot cluster build ineligible (suppress/pause)"
+                );
+            }
+        }
     }
 
     fn prune_removed_peer_probes(&mut self) {
@@ -724,8 +789,10 @@ impl SnapshotRuntimePolicy {
         st.recompute_build_eligible(permitted, configured);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
-    #[allow(dead_code)]
+    /// §10.3 `snapshotCluster` status view. `now` and `freshness_window`
+    /// come from the prober clock so tests can inject a manual clock;
+    /// production callers pass the system monotonic clock and the
+    /// configured freshness window.
     fn snapshot_cluster_status(
         &self,
         self_id: OpenDbRaftNodeId,
@@ -1107,11 +1174,9 @@ pub(crate) struct RootRangeRaftHarness {
     snapshot_prober_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     snapshot_prober_shutdown: Arc<AtomicBool>,
     snapshot_prober_notify: Arc<Notify>,
-    #[cfg(any(test, feature = "test-forward-auth"))]
-    #[allow(dead_code)]
+    /// Prober clock and config, available in all builds for the §10.3
+    /// `/status` `snapshotCluster` peer age computation (09f-2).
     prober_clock: Arc<dyn ProberClock>,
-    #[cfg(any(test, feature = "test-forward-auth"))]
-    #[allow(dead_code)]
     prober_config: SnapshotProberConfig,
     #[cfg(test)]
     #[allow(dead_code)]
@@ -1310,9 +1375,7 @@ impl RootRangeRaftHarness {
             snapshot_prober_handle: std::sync::Mutex::new(Some(snapshot_prober_handle)),
             snapshot_prober_shutdown,
             snapshot_prober_notify,
-            #[cfg(any(test, feature = "test-forward-auth"))]
             prober_clock,
-            #[cfg(any(test, feature = "test-forward-auth"))]
             prober_config,
             #[cfg(test)]
             snapshot_latch_write_lock,
@@ -1794,6 +1857,68 @@ impl RootRangeRaftHarness {
         )
     }
 
+    /// §10.3 `/status` snapshot blocks (09f-2): the local build/rotation
+    /// state (`snapshot`) and the D-9 cluster view (`snapshotCluster`).
+    /// §10.3 `/status` snapshot blocks (09f-2): returns the local
+    /// build/rotation state (`snapshot`) and the D-9 cluster view
+    /// (`snapshotCluster`) as a pair. Public so `opendb-node` can wire
+    /// them into the HTTP `/status` response; the prober clock and
+    /// freshness window come from the harness configuration.
+    pub async fn snapshot_status(&self) -> (SnapshotStatus, SnapshotClusterStatus) {
+        let cluster = self.policy.snapshot_cluster_status(
+            self.node_id,
+            self.prober_clock.now(),
+            self.prober_config.freshness_window,
+        );
+        let state = self.store.state.0.lock().await;
+        let selected = state.current_snapshot.as_ref();
+        let selected_index = state.current_snapshot_index;
+        let generation_bytes = selected_index
+            .and_then(|index| state.snapshot_generations.get(&index))
+            .map(|generation| generation.bytes)
+            .unwrap_or(0);
+        let selected_wal_abs = state
+            .snapshot_base
+            .as_ref()
+            .map(|b| b.wal_abs_offset)
+            .unwrap_or(0);
+        let wal_suffix_bytes = state
+            .applied_wal_len
+            .unwrap_or(0)
+            .saturating_sub(selected_wal_abs);
+        let retained_log_entries = state.logs.len() as u64;
+        let last_log_id = selected
+            .and_then(|m| m.last_log_id)
+            .map(|id| format!("{}:{}", id.leader_id, id.index));
+        let purged_log_id = state
+            .last_purged_log_id
+            .map(|id| format!("{}:{}", id.leader_id, id.index));
+        let snapshot_last_error = state.snapshot_last_error.clone();
+        let snapshot_build_failures = state.snapshot_build_failures;
+        let rotation_failures = state.rotation_failures;
+        let rotation_last_error = state.rotation_last_error.clone();
+        drop(state);
+        let status = SnapshotStatus {
+            last_log_id,
+            generation_index: selected_index,
+            bytes: generation_bytes,
+            built_duration_ms: None,
+            last_error: snapshot_last_error,
+            build_failures: snapshot_build_failures,
+            purged_log_id,
+            retained_log_entries,
+            wal_suffix_bytes,
+            rotation_failures,
+            rotation_last_error,
+            transfer_bytes_sent: self.policy.transfer_bytes_sent.load(Ordering::SeqCst),
+            transfer_bytes_received: self
+                .policy
+                .transfer_bytes_received
+                .load(Ordering::SeqCst),
+        };
+        (status, cluster)
+    }
+
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn snapshot_gates(&self) -> SnapshotGates {
         self.policy.gates()
@@ -2170,6 +2295,8 @@ impl RootRangeRaftHarness {
     /// staging and closes the connection with the node alive and
     /// `RaftCore` untouched.
     async fn handle_binary_snapshot_stream(&self, stream: &mut TcpStream) -> OpenDbResult<()> {
+        let _receive_span =
+            opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_TRANSFER_RECEIVE);
         let transfer_timeout = self.policy.transfer_timeout();
         let deadline = Instant::now() + transfer_timeout;
         let max_bytes = self.policy.max_bytes();
@@ -3173,6 +3300,9 @@ struct SnapshotGeneration {
     meta: RootRangeSnapshotMeta,
     path: PathBuf,
     loans: Arc<AtomicUsize>,
+    /// Encoded file size in bytes, captured at registration (B5 or
+    /// install I2) for the §10.3 `/status` `snapshot.bytes` field.
+    bytes: u64,
 }
 
 impl SnapshotGeneration {
@@ -4119,12 +4249,19 @@ impl RootRangeRaftStoreState {
         // §5.3, Rule S-3: the state file selected it, never the filename).
         if let (Some(meta), Some(base)) = (&state.current_snapshot, &state.snapshot_base) {
             let index = base.generation_index;
+            let generation_path =
+                snapshot_generation_path(&containing_dir(&state.state_path), index);
+            let generation_bytes = fs::metadata(&generation_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
             state.snapshot_generations.insert(
                 index,
                 SnapshotGeneration {
                     meta: meta.clone(),
-                    path: snapshot_generation_path(&containing_dir(&state.state_path), index),
+                    path: generation_path,
                     loans: Arc::new(AtomicUsize::new(0)),
+                    bytes: generation_bytes,
                 },
             );
             state.current_snapshot_index = Some(index);
@@ -5426,6 +5563,7 @@ async fn attempt_wal_rotation(
     store: &RootRangeRaftStore,
     state: &mut RootRangeRaftStoreState,
 ) -> RotationOutcome {
+    let _rotate_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_WAL_ROTATE);
     let Some(snapshot_base) = state.snapshot_base.clone() else {
         return RotationOutcome::NotDue;
     };
@@ -5807,6 +5945,7 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
     /// WAL rotation is attempted after P2 and its result is never
     /// returned from here (P3).
     async fn purge(&mut self, log_id: RootRangeLogId) -> Result<(), std::io::Error> {
+        let _purge_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_PURGE);
         let mut state = self.store.state.0.lock().await;
         if state.apply_failed {
             return Err(storage_io_error(
@@ -6335,6 +6474,8 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         let generation_path = snapshot_generation_path(&dir, index);
 
         // I1: decode off to the side without holding the store mutex.
+        let _decode_span =
+            opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_INSTALL_DECODE);
         let SnapshotFile {
             file,
             loan: _loan,
@@ -6679,12 +6820,17 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             {
                 existing.meta = meta.clone();
             } else {
+                let generation_bytes = fs::metadata(&generation_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 state.snapshot_generations.insert(
                     index,
                     SnapshotGeneration {
                         meta: meta.clone(),
                         path: generation_path,
                         loans: Arc::new(AtomicUsize::new(0)),
+                        bytes: generation_bytes,
                     },
                 );
             }
@@ -6844,6 +6990,7 @@ async fn build_snapshot_generation(
     job: &SnapshotBuildJob,
     register_completed: bool,
 ) -> Result<SnapshotBuildOutcome, std::io::Error> {
+    let _encode_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_ENCODE);
     let last_log_id = job
         .meta
         .last_log_id
@@ -7098,13 +7245,18 @@ async fn build_snapshot_generation(
         state.current_snapshot = Some(job.meta.clone());
         state.snapshot_base = Some(base);
         state.store_version = RAFT_STORE_VERSION_V3;
-        state.rejections = pruned_rejections;
+                state.rejections = pruned_rejections;
+        let generation_bytes = fs::metadata(&job.generation_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         state.snapshot_generations.insert(
             index,
             SnapshotGeneration {
                 meta: job.meta.clone(),
                 path: job.generation_path.clone(),
                 loans: Arc::new(AtomicUsize::new(0)),
+                bytes: generation_bytes,
             },
         );
         state.current_snapshot_index = Some(index);
@@ -7183,6 +7335,18 @@ async fn build_snapshot_generation(
 /// Openraft hears nothing either way — success reaches it only when
 /// the forwarder's trigger takes the completed slot (case 1).
 async fn run_background_snapshot_build(store: RootRangeRaftStore, job: SnapshotBuildJob) {
+    let _build_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_BUILD);
+    let build_started = std::time::Instant::now();
+    let generation_index = job
+        .meta
+        .last_log_id
+        .map(|id| id.index)
+        .unwrap_or(0);
+    tracing::debug!(
+        generation_index,
+        last_log_id = %job.meta.last_log_id.map(|id| format!("{}:{}", id.leader_id, id.index)).unwrap_or_default(),
+        "raft.snapshot build start (B2-B5)"
+    );
     #[cfg(any(test, feature = "test-forward-auth"))]
     {
         store.snapshot_build_parked.store(true, Ordering::SeqCst);
@@ -7191,12 +7355,24 @@ async fn run_background_snapshot_build(store: RootRangeRaftStore, job: SnapshotB
     }
     if let Err(error) = build_snapshot_generation(&store, &job, true).await {
         let _ = fs::remove_file(&job.staging_path).await;
+        tracing::warn!(
+            generation_index,
+            elapsed_ms = build_started.elapsed().as_millis() as u64,
+            %error,
+            "raft.snapshot build failed (F-1)"
+        );
         store
             .record_snapshot_build_failure(format!(
                 "background snapshot build for {} failed: {error}",
                 job.generation_path.display()
             ))
             .await;
+    } else {
+        tracing::debug!(
+            generation_index,
+            elapsed_ms = build_started.elapsed().as_millis() as u64,
+            "raft.snapshot build done (B5 selected)"
+        );
     }
 }
 
@@ -7748,6 +7924,8 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
+        let _send_span =
+            opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_TRANSFER_SEND);
         // Gate check (design §§9.2, 10.1): when local build-and-send is
         // off (or snapshots are not permitted), refuse locally with
         // `StreamingError::Unreachable` so replication backs off
@@ -15031,6 +15209,7 @@ mod tests {
                     meta: term2_meta.clone(),
                     path: gen_path.clone(),
                     loans: Arc::new(AtomicUsize::new(0)),
+                    bytes: term2_bytes_builder_777.len() as u64,
                 };
                 let loan = generation.lend().expect("lend existing same-ID file");
                 state.snapshot_generations.insert(ls.index, generation);
@@ -15104,6 +15283,7 @@ mod tests {
                     meta: term2_meta.clone(),
                     path: gen_path.clone(),
                     loans: Arc::new(AtomicUsize::new(0)),
+                    bytes: term2_mismatched_bytes.len() as u64,
                 };
                 let loan = generation
                     .lend()

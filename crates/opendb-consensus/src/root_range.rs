@@ -2,7 +2,7 @@ pub use crate::raft::{
     DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
     DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
     DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, RootRangeLogId,
-    SnapshotConfig,
+    SnapshotClusterStatus, SnapshotConfig, SnapshotStatus,
 };
 use crate::raft::{
     RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
@@ -460,6 +460,21 @@ impl RootRange {
 
     pub fn is_raft_backed(&self) -> bool {
         matches!(self.proposal_path, RootRangeProposalPath::OpenRaft(_))
+    }
+
+    /// §10.3 `/status` snapshot blocks (09f-2): the local build/rotation
+    /// state and the D-9 cluster view. Returns `None` when not
+    /// raft-backed (standalone mode has no raft snapshot state).
+    pub async fn snapshot_status(
+        &self,
+    ) -> Option<(
+        crate::raft::SnapshotStatus,
+        crate::raft::SnapshotClusterStatus,
+    )> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Some(raft.snapshot_status().await),
+            RootRangeProposalPath::Local(_) => None,
+        }
     }
 
     pub fn check_proposal_leader(&self) -> OpenDbResult<()> {

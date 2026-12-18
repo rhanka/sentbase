@@ -1,5 +1,7 @@
 use anyhow::Context;
-use opendb_consensus::root_range::RootRange;
+use opendb_consensus::root_range::{
+    RootRange, SnapshotClusterStatus, SnapshotStatus,
+};
 use std::{
     net::SocketAddr,
     sync::{
@@ -18,6 +20,10 @@ pub struct HealthState {
     recovery_status: Arc<RwLock<RecoveryStatus>>,
     forward_test_mode: Arc<AtomicBool>,
     snapshot_test_mode: Arc<AtomicBool>,
+    /// §10.3 `/status` snapshot blocks (09f-2): the local build/rotation
+    /// state and the D-9 cluster view, refreshed by the same maintenance
+    /// loop as `recovery_status`. `None` when not raft-backed.
+    snapshot_status: Arc<RwLock<Option<(SnapshotStatus, SnapshotClusterStatus)>>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -56,6 +62,7 @@ impl HealthState {
             recovery_status: Arc::new(RwLock::new(RecoveryStatus::default())),
             forward_test_mode: Arc::new(AtomicBool::new(false)),
             snapshot_test_mode: Arc::new(AtomicBool::new(false)),
+            snapshot_status: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -96,6 +103,24 @@ impl HealthState {
         self.recovery_status
             .read()
             .expect("health recovery status lock poisoned")
+            .clone()
+    }
+
+    /// §10.3 `/status` snapshot blocks (09f-2).
+    pub fn set_snapshot_status(
+        &self,
+        status: Option<(SnapshotStatus, SnapshotClusterStatus)>,
+    ) {
+        *self
+            .snapshot_status
+            .write()
+            .expect("health snapshot status lock poisoned") = status;
+    }
+
+    pub fn snapshot_status(&self) -> Option<(SnapshotStatus, SnapshotClusterStatus)> {
+        self.snapshot_status
+            .read()
+            .expect("health snapshot status lock poisoned")
             .clone()
     }
 }
@@ -176,16 +201,30 @@ fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> Heal
                 wal_healthy: bool,
                 #[serde(flatten)]
                 recovery: RecoveryStatus,
+                /// §10.3 `/status` snapshot block (09f-2). Absent when
+                /// not raft-backed.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                snapshot: Option<SnapshotStatus>,
+                /// §10.3 `/status` snapshotCluster block (09f-2). Absent
+                /// when not raft-backed.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                snapshot_cluster: Option<SnapshotClusterStatus>,
             }
             let mut recovery = state.recovery_status();
             recovery.forward_test_mode = state.forward_test_mode();
             recovery.snapshot_test_mode = state.snapshot_test_mode();
+            let (snapshot, snapshot_cluster) = match state.snapshot_status() {
+                Some((snap, cluster)) => (Some(snap), Some(cluster)),
+                None => (None, None),
+            };
             HealthResponse {
                 status_code: 200,
                 reason: "OK",
                 body: serde_json::to_string(&Status {
                     wal_healthy,
                     recovery,
+                    snapshot,
+                    snapshot_cluster,
                 })
                 .expect("serialize recovery status")
                     + "\n",

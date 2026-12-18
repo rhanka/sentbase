@@ -64,11 +64,11 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Arm the byte watchdog: set `snapshot_byte_threshold` from config, edge-triggered flag setting in `apply()`, B5 re-arm, failure re-arm one threshold past the failure point, Case 3 preservation while inactive, activation pending-request reconstruction.
   - [x] Enforce `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` in Case 3 preflight (UNVERIFIED-6 decision recorded).
   - [x] Lot gate: `make lint` + `make test`. (`make test`: 189 consensus + 338 node + all others green; `make test-test-forward`: 196 consensus green)
-- [ ] **Lot 3 — Observability**
-  - [ ] `snapshot_build_failures`, `snapshot.lastError`, build/rotation state accessors on the harness/`RootRange`.
-  - [ ] `/status` `snapshot` and `snapshotCluster` blocks (distinct `latchError`) in `health.rs`, wired from `main.rs`.
-  - [ ] Perf counters (`raft.snapshot.*`) and tracing events for finalize, suppress, resume, B4/B5, P2, W3/W4, I2/I4.
-  - [ ] Lot gate: `make lint` + `make test` + `make test-node`.
+- [x] **Lot 3 — Observability**
+  - [x] `snapshot_build_failures`, `snapshot.lastError`, build/rotation state accessors on the harness/`RootRange`.
+  - [x] `/status` `snapshot` and `snapshotCluster` blocks (distinct `latchError`) in `health.rs`, wired from `main.rs`.
+  - [x] Perf counters (`raft.snapshot.*`) and tracing events for finalize, suppress, resume, B4/B5, P2, W3/W4, I2/I4.
+  - [x] Lot gate: `make lint` + `make test` + `make test-node`. (`make test`: 189 consensus + 338 node + all others green)
 - [ ] **Lot 4 — Acceptance tests**
   - [ ] Full gate matrix over both switches (shipping refuses before bind; fixture cells).
   - [ ] Single-node self-finalizing run producing periodic snapshots and bounded files without manual triggers.
