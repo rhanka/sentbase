@@ -283,6 +283,7 @@ impl ProberClock for ManualProberClock {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SnapshotProberConfig {
     probe_interval: std::time::Duration,
+    confirmed_probe_interval: std::time::Duration,
     freshness_window: std::time::Duration,
     probe_timeout: std::time::Duration,
     unknown_backoff_base: std::time::Duration,
@@ -291,13 +292,37 @@ struct SnapshotProberConfig {
 
 impl Default for SnapshotProberConfig {
     fn default() -> Self {
+        let freshness_window = std::time::Duration::from_secs(30);
         Self {
             probe_interval: std::time::Duration::from_millis(250),
-            freshness_window: std::time::Duration::from_secs(30),
+            confirmed_probe_interval: freshness_window / 4,
+            freshness_window,
             probe_timeout: std::time::Duration::from_secs(2),
             unknown_backoff_base: std::time::Duration::from_millis(250),
             unknown_backoff_max: std::time::Duration::from_secs(5),
         }
+    }
+}
+
+impl SnapshotProberConfig {
+    fn effective_confirmed_interval(&self) -> std::time::Duration {
+        let quarter_fresh = self.freshness_window / 4;
+        let target = if quarter_fresh.is_zero() {
+            self.confirmed_probe_interval
+        } else {
+            self.confirmed_probe_interval.min(quarter_fresh)
+        };
+        let floor = self
+            .probe_interval
+            .min(quarter_fresh.max(std::time::Duration::from_millis(1)));
+        target.max(floor)
+    }
+
+    fn backoff_for_streak(&self, streak: u32) -> std::time::Duration {
+        let shift = streak.saturating_sub(1).min(10);
+        self.unknown_backoff_base
+            .saturating_mul(1_u32 << shift)
+            .min(self.unknown_backoff_max)
     }
 }
 
@@ -320,6 +345,7 @@ struct PeerProbeRecord {
     last_reply: Option<PeerLastReply>,
     current_membership_reply: Option<PeerMembershipReply>,
     consecutive_unknowns: u32,
+    consecutive_zeros: u32,
     next_probe_at: std::time::Duration,
 }
 
@@ -396,6 +422,19 @@ impl SnapshotClusterPolicyState {
             && self.snapshot_finalized()
             && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
+    }
+
+    fn prune_removed_peer_probes(&mut self) {
+        if self.effective_voters.is_empty() {
+            return;
+        }
+        self.peer_probes.retain(|id, _| {
+            self.effective_voters.contains(id)
+                || self
+                    .latch
+                    .as_ref()
+                    .is_some_and(|l| l.confirmed_voters.contains(id))
+        });
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -8028,11 +8067,13 @@ fn observe_effective_membership(
             }
             for rec in st.peer_probes.values_mut() {
                 rec.current_membership_reply = None;
+                rec.consecutive_zeros = 0;
                 rec.next_probe_at = now;
             }
         } else {
             for rec in st.peer_probes.values_mut() {
                 rec.current_membership_reply = None;
+                rec.consecutive_zeros = 0;
             }
         }
         st.effective_membership_log_id = eff_log_id;
@@ -8042,6 +8083,7 @@ fn observe_effective_membership(
             st.update_pending =
                 !eff_voters.is_empty() && Some(latch.membership_log_id) != eff_log_id;
         }
+        st.prune_removed_peer_probes();
     }
     st.recompute_build_eligible(permitted, configured);
     (eff_log_id, eff_voters, eff_addrs)
@@ -8065,6 +8107,15 @@ fn record_peer_capability_probe_outcome(
         Ok(resp) => {
             let matching_membership = st.effective_membership_log_id == Some(probed_membership_id)
                 && st.effective_voters.contains(&peer_id);
+            let tracked_peer = st.effective_voters.contains(&peer_id)
+                || st
+                    .latch
+                    .as_ref()
+                    .is_some_and(|l| l.confirmed_voters.contains(&peer_id));
+            if !tracked_peer {
+                st.recompute_build_eligible(permitted, configured);
+                return;
+            }
             let revoke_now = matching_membership
                 && resp.snapshot_receive_version == 0
                 && st.latch.as_ref().is_some_and(|l| {
@@ -8074,7 +8125,19 @@ fn record_peer_capability_probe_outcome(
                 });
             let rec = st.peer_probes.entry(peer_id).or_default();
             rec.consecutive_unknowns = 0;
-            rec.next_probe_at = now.saturating_add(config.probe_interval);
+            let next_interval = if matching_membership
+                && resp.snapshot_receive_version == SNAPSHOT_CAPABILITY_RECEIVE_VERSION
+            {
+                rec.consecutive_zeros = 0;
+                config.effective_confirmed_interval()
+            } else if resp.snapshot_receive_version == 0 {
+                rec.consecutive_zeros = rec.consecutive_zeros.saturating_add(1);
+                config.backoff_for_streak(rec.consecutive_zeros)
+            } else {
+                rec.consecutive_zeros = 0;
+                config.probe_interval
+            };
+            rec.next_probe_at = now.saturating_add(next_interval);
             rec.last_reply = Some(PeerLastReply {
                 receive_version: resp.snapshot_receive_version,
                 binary_version: resp.binary_version,
@@ -8099,13 +8162,19 @@ fn record_peer_capability_probe_outcome(
             }
         }
         Err(()) => {
+            let tracked_peer = st.effective_voters.contains(&peer_id)
+                || st
+                    .latch
+                    .as_ref()
+                    .is_some_and(|l| l.confirmed_voters.contains(&peer_id));
+            if !tracked_peer {
+                st.recompute_build_eligible(permitted, configured);
+                return;
+            }
             let rec = st.peer_probes.entry(peer_id).or_default();
+            rec.consecutive_zeros = 0;
             rec.consecutive_unknowns = rec.consecutive_unknowns.saturating_add(1);
-            let shift = rec.consecutive_unknowns.saturating_sub(1).min(10);
-            let backoff = config
-                .unknown_backoff_base
-                .saturating_mul(1_u32 << shift)
-                .min(config.unknown_backoff_max);
+            let backoff = config.backoff_for_streak(rec.consecutive_unknowns);
             rec.next_probe_at = now.saturating_add(backoff);
         }
     }
@@ -8339,6 +8408,7 @@ async fn commit_snapshot_cluster_latch_update(
             st.pending_revocations.clear();
             st.update_pending = !still_matching
                 || st.effective_membership_log_id != st.latch.as_ref().map(|l| l.membership_log_id);
+            st.prune_removed_peer_probes();
             st.recompute_build_eligible(permitted, configured);
         }
         Err(failure) => {
@@ -8417,15 +8487,29 @@ async fn reconcile_snapshot_cluster_pass(
         }
     }
 
-    // Read `(applied_id, applied_pair)` under the store mutex first, then
-    // release the store mutex BEFORE taking the policy lock or doing latch I/O
+    // Read `(applied_id, applied_pair)` under the store mutex ONLY when a
+    // membership transition needs R-1 pair continuity (latch log ID differs
+    // from `curr_id` and `prev_observed_membership` matches the latch).
+    // Steady-state passes never contend with `apply()` on the store mutex
     // (design §10.1 locking order, ODB-RAFT-17 R-1).
-    let (applied_id, applied_pair) = {
+    let needs_store_membership_pair = {
+        let st = policy.lock_cluster();
+        st.latch.as_ref().is_some_and(|cur| {
+            cur.membership_log_id != curr_id
+                && st
+                    .prev_observed_membership
+                    .as_ref()
+                    .is_some_and(|(prev_id, _)| *prev_id == cur.membership_log_id)
+        })
+    };
+    let (applied_id, applied_pair) = if needs_store_membership_pair {
         let state = store.state.0.lock().await;
         (
             *state.last_membership.log_id(),
             state.last_applied_membership_transition,
         )
+    } else {
+        (None, None)
     };
     let now_plan = clock.now();
     if let Some(candidate) = plan_snapshot_cluster_latch_update(
@@ -8446,6 +8530,48 @@ async fn reconcile_snapshot_cluster_pass(
             crash_point,
         )
         .await;
+    }
+}
+
+/// Compute how long `snapshot_capability_prober_loop` should wait before the
+/// next scheduled reconciliation pass (sleeping until the earliest due remote
+/// probe in steady state, or `probe_interval` when an update/retry is pending).
+fn next_prober_sleep_duration(
+    self_id: OpenDbRaftNodeId,
+    policy: &SnapshotRuntimePolicy,
+    now: std::time::Duration,
+    config: &SnapshotProberConfig,
+) -> std::time::Duration {
+    if !policy.snapshots_permitted() {
+        return std::time::Duration::from_secs(1);
+    }
+    let st = policy.lock_cluster();
+    if st.effective_voters.is_empty() || st.effective_membership_log_id.is_none() {
+        return config.probe_interval;
+    }
+    if st.update_pending || st.latch_error.is_some() {
+        return config.probe_interval;
+    }
+    let min_floor = config
+        .probe_interval
+        .min(std::time::Duration::from_millis(10))
+        .max(std::time::Duration::from_millis(1));
+    let mut earliest: Option<std::time::Duration> = None;
+    for &voter in &st.effective_voters {
+        if voter == self_id {
+            continue;
+        }
+        let remaining = st
+            .peer_probes
+            .get(&voter)
+            .map_or(std::time::Duration::ZERO, |rec| {
+                rec.next_probe_at.saturating_sub(now)
+            });
+        earliest = Some(earliest.map_or(remaining, |cur| cur.min(remaining)));
+    }
+    match earliest {
+        Some(wait) => wait.max(min_floor),
+        None => config.effective_confirmed_interval().max(min_floor),
     }
 }
 
@@ -8500,22 +8626,31 @@ async fn snapshot_capability_prober_loop(args: SnapshotProberTaskArgs) {
         if args.shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
-        let sleep_dur = if args.policy.snapshots_permitted() {
-            args.config
-                .probe_interval
-                .min(std::time::Duration::from_millis(250))
-        } else {
-            std::time::Duration::from_secs(1)
-        };
-        tokio::select! {
-            _ = notify => {},
-            _ = applied => {},
-            res = metrics_rx.changed() => {
-                if res.is_err() {
-                    return;
-                }
+        let sleep_dur =
+            next_prober_sleep_duration(args.self_id, &args.policy, args.clock.now(), &args.config);
+        let deadline = tokio::time::Instant::now() + sleep_dur;
+        loop {
+            if args.shutdown_flag.load(Ordering::SeqCst) {
+                return;
             }
-            _ = tokio::time::sleep(sleep_dur) => {},
+            tokio::select! {
+                _ = &mut notify => break,
+                _ = &mut applied => break,
+                res = metrics_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let current = metrics_rx.borrow_watched().membership_config.clone();
+                    if !Arc::ptr_eq(&current, &effective_membership)
+                        && current != effective_membership
+                    {
+                        break;
+                    }
+                    // Unchanged membership (heartbeats, log/commit index ticks):
+                    // remain asleep until the next scheduled probe or real change.
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
         }
     }
 }
@@ -17378,6 +17513,7 @@ mod tests {
             probe_timeout: std::time::Duration::from_millis(120),
             unknown_backoff_base: std::time::Duration::from_millis(250),
             unknown_backoff_max: std::time::Duration::from_secs(2),
+            ..SnapshotProberConfig::default()
         };
         let m1 = test_log_id(1, 0, 1);
         let membership = test_stored_membership(
@@ -18023,6 +18159,10 @@ mod tests {
         )
         .await;
         assert!(policy.build_eligible());
+        assert!(
+            !policy.lock_cluster().peer_probes.contains_key(&2),
+            "removed voter 2 must be pruned from peer_probes once absent from membership and latch"
+        );
 
         // Re-add ID 2 at m3 = {0, 1, 2} STILL within the 30s freshness window!
         clock.advance(std::time::Duration::from_secs(1));
@@ -18516,6 +18656,173 @@ mod tests {
         .await;
         assert_eq!(policy.latch_error(), None);
         assert!(policy.build_eligible());
+    }
+
+    #[tokio::test]
+    async fn prober_steady_state_and_zero_backoff_skips_store_lock_and_prunes_removed_peers() {
+        let dir = tempfile::tempdir().expect("prober backoff tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0, 1, 2],
+        );
+        let store =
+            RootRangeRaftStore::open_with_policy(root_range, dir.path(), Arc::clone(&policy))
+                .await
+                .unwrap();
+        let clock = ManualProberClock::new(10_000);
+        let prober_cfg = SnapshotProberConfig::default();
+        let write_lock = tokio::sync::Mutex::new(());
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1, 2], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+
+        // Confirmed fresh `1` replies schedule the next probe at
+        // `confirmed_probe_interval` (`freshness_window / 4` = 7.5s), not 250ms.
+        for peer in [1_u64, 2] {
+            record_peer_capability_probe_outcome(
+                &policy,
+                peer,
+                m1,
+                Ok(SnapshotCapabilityResponse {
+                    snapshot_receive_version: 1,
+                    binary_version: "0.1.0".to_owned(),
+                    finalized: false,
+                    build_active: false,
+                }),
+                clock.now(),
+                &prober_cfg,
+            );
+        }
+        let latch1 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch1,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+        let expected_next = clock
+            .now()
+            .saturating_add(prober_cfg.effective_confirmed_interval());
+        assert_eq!(
+            prober_cfg.effective_confirmed_interval(),
+            std::time::Duration::from_millis(7_500)
+        );
+        {
+            let st = policy.lock_cluster();
+            assert_eq!(st.peer_probes.get(&1).unwrap().next_probe_at, expected_next);
+            assert_eq!(st.peer_probes.get(&2).unwrap().next_probe_at, expected_next);
+        }
+        assert_eq!(
+            next_prober_sleep_duration(0, &policy, clock.now(), &prober_cfg),
+            std::time::Duration::from_millis(7_500)
+        );
+
+        // Steady-state `reconcile_snapshot_cluster_pass` MUST NOT acquire
+        // `store.state.0.lock()` (holding the store mutex proves it does not
+        // contend with `apply()` when membership matches the latch).
+        {
+            let _held_store_mutex = store.state.0.lock().await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                reconcile_snapshot_cluster_pass(
+                    0,
+                    &store,
+                    &policy,
+                    &snap_dir,
+                    &write_lock,
+                    &clock,
+                    &prober_cfg,
+                    &mem1,
+                    || Some(m1),
+                    LATCH_CRASH_NONE,
+                ),
+            )
+            .await
+            .expect("steady-state pass must not acquire store mutex");
+        }
+
+        // Repeated capability `0` replies back off exponentially up to
+        // `unknown_backoff_max` instead of hammering every 250ms forever.
+        let mut expected_backoffs = [250_u64, 500, 1_000, 2_000, 4_000, 5_000, 5_000];
+        for ms in &mut expected_backoffs {
+            let t = clock.now();
+            record_peer_capability_probe_outcome(
+                &policy,
+                2,
+                m1,
+                Ok(SnapshotCapabilityResponse {
+                    snapshot_receive_version: 0,
+                    binary_version: "0.1.0".to_owned(),
+                    finalized: false,
+                    build_active: false,
+                }),
+                t,
+                &prober_cfg,
+            );
+            assert_eq!(
+                policy
+                    .lock_cluster()
+                    .peer_probes
+                    .get(&2)
+                    .unwrap()
+                    .next_probe_at,
+                t.saturating_add(std::time::Duration::from_millis(*ms)),
+                "capability 0 reply must back off by {ms}ms"
+            );
+            clock.advance(std::time::Duration::from_millis(*ms));
+        }
+
+        // Removing peer 2 from membership and updating the latch prunes peer 2
+        // from `peer_probes` while retaining active voter 1.
+        let m2 = test_log_id(1, 0, 2);
+        let mem2 = test_stored_membership(Some(m2), &[0, 1], &[], &[]);
+        observe_effective_membership(&policy, &mem2, clock.now());
+        policy.set_applied_membership_id(Some(m2));
+        let latch2 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m2,
+            Some(m2),
+            Some((Some(m1), m2)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch2,
+            || Some(m2),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        {
+            let st = policy.lock_cluster();
+            assert!(!st.peer_probes.contains_key(&2));
+            assert!(st.peer_probes.contains_key(&1));
+        }
     }
 
     #[tokio::test]
