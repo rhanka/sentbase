@@ -44,11 +44,11 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
 - [x] **Lot 0 — Baseline, scope & spec residuals (ODB-RAFT-17)**
   - [x] Create `BRANCH.md` declaring Allowed / Forbidden / Conditional paths.
   - [x] Add ODB-RAFT-17 (R-1..R-6) precisions and 09f-1/09f-2 acceptance tags to `docs/specs/2026-12-16-raft-snapshots-design.md`.
-- [ ] **Lot 1 — ODB-RAFT-16 install gate test hardening**
-  - [ ] Start `InstallElectionPause` at `append_entries_install_gate` acquisition and add deterministic regression tests.
-  - [ ] Fix P2-2 phase A test so timeout drops cannot be counted as overflow drops.
-  - [ ] Fix P2-1 test to arm install pauses before spawning the follower peer server.
-  - [ ] Preserve the one-shot fixture permit across Case-3 preflight refusals and add regression test.
+- [x] **Lot 1 — ODB-RAFT-16 install gate test hardening**
+  - [x] Start `InstallElectionPause` at `append_entries_install_gate` acquisition and add deterministic regression tests.
+  - [x] Fix P2-2 phase A test so timeout drops cannot be counted as overflow drops.
+  - [x] Fix P2-1 test to arm install pauses before spawning the follower peer server.
+  - [x] Preserve the one-shot fixture permit across Case-3 preflight refusals and add regression test.
 - [ ] **Lot 2 — 09f-1 configuration knobs, gate validation and threading**
   - [ ] Add `SnapshotConfig` (defaults, validation) and thread through `RootRange::new_raft_backed_with_commit_delay` while preserving 3-arg `new_raft_backed` with `SnapshotConfig::default_for_build()`.
   - [ ] Add `NodeConfig` snapshot knobs, `validate_snapshot_gates()` (D-6/D-10), pre-bind validation in `main.rs`, and `snapshotTestMode` in `health.rs`.
