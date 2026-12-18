@@ -115,7 +115,7 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
   - [x] Report in `.h2a/RAFT09E-REPORT.md` and `make clean-target`.
 - [ ] **Lot 7 — Cross-family review r1 fixes**
   - [x] P2-2: replace quadratic loops in `ArchiveManifest::from_snapshot_parts` with hash/sort-adjacent checks + large-manifest test.
-  - [ ] P1-1: serialize peer `AppendEntries` against snapshot pre-validation + `install_full_snapshot` window + flood regression test.
+  - [x] P1-1: serialize peer `AppendEntries` against snapshot pre-validation + `install_full_snapshot` window + flood regression test.
   - [ ] P2-3: compare all `SnapshotBase` / selection-pinned header fields before keeping an existing I2 file + regression test.
   - [ ] P2-4: re-check `snapshots_permitted()` right before `install_full_snapshot` + mid-transfer gate-flip regression test.
   - [ ] P2-5: set `apply_failed = true` on empty-WAL shortcut `truncate_and_sync(0)` failure + regression test.

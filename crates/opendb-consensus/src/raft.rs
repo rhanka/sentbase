@@ -309,6 +309,15 @@ pub(crate) struct RootRangeRaftHarness {
     /// Single active incoming transfer slot (design §8.2): lives on the
     /// harness outside the store mutex so chunk staging never blocks apply.
     snapshot_receiver: Arc<tokio::sync::Mutex<Option<ActiveSnapshotTransfer>>>,
+    /// Serializes peer `AppendEntries` forwarding against the snapshot
+    /// receiver's `with_raft_state` + `install_full_snapshot` window so
+    /// concurrent `AppendEntries` cannot advance `local_committed()`
+    /// between precondition-2 validation and openraft core execution.
+    append_entries_install_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    install_pre_core_pause: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    install_pre_core_entered: Arc<Notify>,
     published: watch::Receiver<PublishedPrefix>,
     /// Section 6.3 B6 completion forwarder: owned by the harness, signalled
     /// and joined by `shutdown()` so no task outlives the harness.
@@ -386,6 +395,11 @@ impl RootRangeRaftHarness {
             store: harness_store,
             policy,
             snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
+            append_entries_install_gate: Arc::new(tokio::sync::RwLock::new(())),
+            #[cfg(test)]
+            install_pre_core_pause: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            install_pre_core_entered: Arc::new(Notify::new()),
             published,
             snapshot_forwarder_handle: std::sync::Mutex::new(Some(snapshot_forwarder_handle)),
             snapshot_forwarder_shutdown,
@@ -962,6 +976,13 @@ impl RootRangeRaftHarness {
         self.serve_peer_rpc_with_listener(listener).await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pause_before_install_full_snapshot(
+        &self,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.install_pre_core_pause).lock_owned().await
+    }
+
     pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1011,6 +1032,13 @@ impl RootRangeRaftHarness {
             .await?
         {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
+                // Hold a shared read guard across `raft.append_entries` so no
+                // peer AppendEntries can enter `tx_api` and advance
+                // `local_committed()` while the binary snapshot receiver is
+                // validating precondition 2 and submitting
+                // `install_full_snapshot`. Delayed RPCs wait rather than
+                // returning a synthetic Conflict.
+                let _append_gate = self.append_entries_install_gate.read().await;
                 // 0.10 answers with an `AppendResult` that carries the accepted log id and a
                 // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
                 // `openraft-legacy` preserves, so convert here and convert back on the leader.
@@ -1019,6 +1047,7 @@ impl RootRangeRaftHarness {
                     .append_entries(*rpc)
                     .await
                     .map(AppendEntriesResponse::from);
+                drop(_append_gate);
                 write_json_frame(
                     &mut stream,
                     &RootRangeRaftRpcResponse::AppendEntries(response),
@@ -1371,12 +1400,14 @@ impl RootRangeRaftHarness {
                 staging_path,
                 completed_file,
                 configured_bootstrap,
+                deadline,
             )
             .await;
         self.clear_receiver_transfer(&header.transfer_id).await;
         install_result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn validate_and_install_staged_snapshot(
         &self,
         stream: &mut TcpStream,
@@ -1385,6 +1416,7 @@ impl RootRangeRaftHarness {
         staging_path: PathBuf,
         mut file: fs::File,
         configured_bootstrap: Vec<OpenDbRaftNodeId>,
+        deadline: Instant,
     ) -> OpenDbResult<()> {
         let cleanup_staging = |path: PathBuf| async move {
             let _ = fs::remove_file(path).await;
@@ -1484,6 +1516,34 @@ impl RootRangeRaftHarness {
             }
         }
 
+        // Acquire the exclusive gate against peer `AppendEntries`
+        // forwarding BEFORE reading `local_committed()` via
+        // `with_raft_state`, and hold it until `install_full_snapshot`
+        // returns. Any `AppendEntries` started earlier has already
+        // completed inside `RaftCore` (so its commit update is visible
+        // to `with_raft_state`), and any arriving later waits until
+        // after `install_full_snapshot` returns. Combined with the
+        // pre-staging vote observation (which stepped this node down
+        // from any older leadership) and the single receiver slot,
+        // `local_committed()` cannot advance across the check-to-install
+        // window.
+        let _install_gate = match tokio::time::timeout_at(
+            deadline,
+            self.append_entries_install_gate.write(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(
+                    "timed out waiting to serialize snapshot install against AppendEntries"
+                        .to_owned(),
+                ));
+            }
+        };
+
         // Check both `install_full_snapshot` panic preconditions via
         // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
         // divergent peer can never panic or stop `RaftCore`.
@@ -1520,11 +1580,11 @@ impl RootRangeRaftHarness {
             .await;
             return Ok(());
         }
-        if is_leading && local_vote == header.vote {
+        if is_leading {
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(
-                "refusing snapshot install for this node's own active leader vote".to_owned(),
+                "refusing snapshot install while this node is actively leading".to_owned(),
             ));
         }
         // Panic precondition 1 (`following_handler/mod.rs:306`):
@@ -1561,6 +1621,12 @@ impl RootRangeRaftHarness {
             ));
         }
 
+        #[cfg(test)]
+        {
+            self.install_pre_core_entered.notify_waiters();
+            let _pause = self.install_pre_core_pause.lock().await;
+        }
+
         let staging_cleanup = staging_path.clone();
         let install_res = self
             .raft
@@ -1576,6 +1642,7 @@ impl RootRangeRaftHarness {
                 },
             )
             .await;
+        drop(_install_gate);
         // Remove staging if `install_full_snapshot` skipped calling
         // `install_snapshot` (e.g. UNVERIFIED-4 `L_s <= local_committed`)
         // or returned before I2 renamed it; `NotFound` is expected after
@@ -13051,6 +13118,167 @@ mod tests {
             other => panic!("expected pre-lot Fatal refusal after gate disable, got {other:?}"),
         }
 
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_receiver_serializes_append_entries_flood_during_install_without_panicking_core()
+    {
+        let dir = tempfile::tempdir().expect("p1-1 race tempdir");
+        let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+        let committed_now = follower.published_prefix().last_applied.unwrap();
+        let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+        let valid_replay = follower
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        follower.raft.runtime_config().elect(false);
+
+        let vote_term10_peer1 = RootRangeVote::new_committed(10, 1);
+        let snap_index = committed_now.index + 2;
+        let snap_log_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            snap_index,
+        );
+        let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+            snap_log_id,
+            valid_membership.clone(),
+            &[0],
+            1,
+            &valid_replay,
+        );
+
+        // Hold the exact TOCTOU window between `with_raft_state`
+        // precondition-2 validation and `raft.install_full_snapshot`.
+        let pre_core_pause = follower.pause_before_install_full_snapshot().await;
+        let entered = follower.install_pre_core_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let snap_header = BinarySnapshotHeader {
+            transfer_id: "p1-1-race-install".to_owned(),
+            vote: vote_term10_peer1,
+            meta: RootRangeSnapshotMeta {
+                last_log_id: Some(snap_log_id),
+                last_membership: valid_membership,
+            },
+            total_len: snap_bytes.len() as u64,
+            file_crc32: snap_crc,
+        };
+        let install_task = tokio::spawn(async move {
+            send_raw_binary_snapshot(addr, snap_header, &snap_bytes, 256).await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("receiver reached post-with_raft_state / pre-install_full_snapshot window");
+
+        // Flood concurrent crafted AppendEntries carrying the installing vote,
+        // matching `prev_log_id`, entries under an older leader (term 5 < 10)
+        // past `snap_index`, and `leader_commit` at `snap_index + 1`. Without
+        // serialization against the installing window, any one of these would
+        // advance `local_committed()` to `(5, 1, snap_index + 1)` and cause
+        // openraft's precondition-2 assert to panic `RaftCore`.
+        let older_leader = LeaderIdOf::<RootRangeTypeConfig>::new_committed(5, 1);
+        let crafted_commit = RootRangeLogId::new(older_leader, snap_index + 1);
+        let crafted_entries = vec![
+            RootRangeEntry {
+                log_id: RootRangeLogId::new(older_leader, committed_now.index + 1),
+                payload: EntryPayload::Blank,
+            },
+            RootRangeEntry {
+                log_id: RootRangeLogId::new(older_leader, committed_now.index + 2),
+                payload: EntryPayload::Blank,
+            },
+            RootRangeEntry {
+                log_id: crafted_commit,
+                payload: EntryPayload::Blank,
+            },
+        ];
+        let mut flood_tasks = Vec::new();
+        for _ in 0..16 {
+            let rpc = AppendEntriesRequest {
+                vote: vote_term10_peer1,
+                prev_log_id: Some(committed_now),
+                entries: crafted_entries.clone(),
+                leader_commit: Some(crafted_commit),
+            };
+            flood_tasks.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.expect("connect append");
+                write_json_frame(
+                    &mut stream,
+                    &RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc)),
+                )
+                .await
+                .expect("write append");
+                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream)
+                    .await
+                    .expect("read append response")
+            }));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            flood_tasks.iter().all(|task| !task.is_finished()),
+            "AppendEntries flood must wait behind the installing window (never forward early or return synthetic Conflict)"
+        );
+        let committed_during_flood = follower
+            .raft
+            .with_raft_state(|st| st.local_committed().cloned())
+            .await
+            .expect("core alive while holding install window");
+        assert_eq!(
+            committed_during_flood,
+            Some(committed_now),
+            "flooded AppendEntries must not advance local_committed during the installing window"
+        );
+
+        // Release the install window: `install_full_snapshot` must succeed
+        // cleanly and `RaftCore` must stay alive after the flood drains.
+        drop(pre_core_pause);
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(10), install_task)
+            .await
+            .expect("install completes")
+            .expect("install task joined")
+            .expect("binary snapshot install succeeds");
+        assert!(ack.installed, "final ack must report installed=true");
+        assert_eq!(
+            follower.published_prefix().last_applied,
+            Some(snap_log_id),
+            "snapshot must be installed at snap_log_id"
+        );
+
+        for task in flood_tasks {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("delayed AppendEntries unblocks after install")
+                .expect("append task joined");
+        }
+        assert!(
+            !follower.store.state.0.lock().await.apply_failed,
+            "core must remain healthy with apply_failed == false"
+        );
+
+        // Prove `RaftCore` is still alive and serves fresh writes.
+        follower.raft.runtime_config().elect(true);
+        follower
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("follower re-elects after surviving AppendEntries flood during install");
+        submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
+        assert!(
+            follower
+                .published_prefix()
+                .last_applied
+                .is_some_and(|id| id.index > snap_log_id.index),
+            "fresh write must apply cleanly after install"
+        );
         follower.shutdown().await.unwrap();
     }
 }
