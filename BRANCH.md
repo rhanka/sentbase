@@ -68,9 +68,9 @@ Close the four minor findings from the round-2 cross-family review of ODB-RAFT-0
   - [x] Confirm worktree `tmp/raft15` on `fix/raft-install-review-followups` from `origin/main`.
   - [x] Verify all four findings against `raft.rs`, `root_range.rs`, and `openraft 0.10.2` sources.
   - [x] Declare scope boundaries in `BRANCH.md`.
-- [ ] **Lot 1 — Finding 3 (P2-3): Capture gate decision once per install (Rule S-8)**
-  - [ ] Stamp `install_permitted` once on `SnapshotFile` in receiver admission; honor it in `RaftStateMachine::install_snapshot`.
-  - [ ] Add regression test: gate flip between re-check and SM execution never returns `Err` to openraft.
+- [x] **Lot 1 — Finding 3 (P2-3): Capture gate decision once per install (Rule S-8)**
+  - [x] Stamp `install_permitted` once on `SnapshotFile` in receiver admission; honor it in `RaftStateMachine::install_snapshot`.
+  - [x] Add regression test: gate flip between re-check and SM execution never returns `Err` to openraft.
 - [ ] **Lot 2 — Finding 1 (P2-1): Release install gate at SM entry and keep elections stable**
   - [ ] Move write guard + epoch bump into `InstallGateRelease` on `SnapshotFile` released on `install_snapshot` entry (or `Drop`).
   - [ ] Pause follower self-election during `install_full_snapshot` (restoring prior setting after post-install lease refresh) and document the trade-off vs etcd.
