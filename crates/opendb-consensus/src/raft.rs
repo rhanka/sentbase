@@ -1012,6 +1012,9 @@ struct RootRangeRaftStore {
     /// Fired under the store mutex when the completed slot is taken
     /// (design section 6.3 B6); the harness forwarder waits on it.
     completed_drained: Arc<Notify>,
+    /// Fired when a background build populates the completed slot (B5),
+    /// so the idle forwarder wakes immediately instead of polling rapidly.
+    completed_ready: Arc<Notify>,
     /// Fired when the byte-watchdog flag is set or cleared (section
     /// 6.3 B6); the forwarder waits on it alongside the predicate loop.
     watchdog_notify: Arc<Notify>,
@@ -1285,6 +1288,7 @@ impl RootRangeRaftStore {
             state: SharedRaftLogStore::new(state),
             builder_node_id: 0,
             completed_drained: Arc::new(Notify::new()),
+            completed_ready: Arc::new(Notify::new()),
             watchdog_notify: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-forward-auth"))]
             snapshot_build_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -3440,7 +3444,12 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             .is_some_and(|covered| covered >= last_applied);
         if already_covered {
             // B1 skip: the selected generation already answers
-            // `get_current_snapshot()` for this exact prefix.
+            // `get_current_snapshot()` for this exact prefix. Consume
+            // any stale watchdog request and wake waiters so the
+            // forwarder cannot spin on an already-covered prefix.
+            state.watchdog_pending = false;
+            drop(state);
+            self.watchdog_notify.notify_waiters();
             return None;
         }
 
@@ -3924,6 +3933,9 @@ async fn build_snapshot_generation(
         let _ = attempt_wal_rotation(store, &mut state).await;
     }
     unlink_retired_generations(retired).await;
+    if register_completed {
+        store.completed_ready.notify_waiters();
+    }
     if watchdog_fired {
         store.watchdog_notify.notify_waiters();
     }
@@ -4130,6 +4142,18 @@ impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
     }
 }
 
+fn snapshot_forwarder_backoff(pending: bool, consecutive_fatal_errors: u32) -> std::time::Duration {
+    if consecutive_fatal_errors > 0 {
+        let shift = (consecutive_fatal_errors - 1).min(4);
+        let ms = 50u64.saturating_mul(1u64 << shift).min(1000);
+        std::time::Duration::from_millis(ms)
+    } else if pending {
+        std::time::Duration::from_millis(2)
+    } else {
+        std::time::Duration::from_millis(250)
+    }
+}
+
 /// The section 6.3 B6 completion forwarder: loops on the store
 /// predicates, not on one-shot wakeups, because a single trigger can
 /// be dropped by the engine while its building flag is still set
@@ -4137,42 +4161,68 @@ impl RaftSnapshotBuilder<RootRangeTypeConfig> for RootRangeRaftSnapshotBuilder {
 /// until a manual trigger). Each pass re-issues
 /// `raft.trigger().snapshot()` while either predicate holds — the
 /// completed slot first on every pass — then waits for the
-/// `completed_drained` signal, the watchdog `Notify`, shutdown, or a
-/// short backoff. The forwarder never clears either predicate
+/// `completed_ready` / `completed_drained` signals, the watchdog
+/// `Notify`, shutdown, or a backoff (short while actively draining a
+/// trigger, exponential on non-`Stopped` `Fatal` so it never spins,
+/// longer while idle). The forwarder never clears either predicate
 /// itself; the store consumes them (case 1 take, case 3 spawn /
-/// preflight, B5 assign). Exits on `Fatal::Stopped` or harness
-/// shutdown.
+/// preflight, B5 assign, install clear). Exits on `Fatal::Stopped` or
+/// harness shutdown.
 async fn snapshot_forwarder_loop(
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     store: RootRangeRaftStore,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
+    let mut consecutive_fatal_errors: u32 = 0;
     loop {
         if shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
+        // Register wakeups before checking predicates so no transition
+        // between the check and the select can be missed while idle.
+        let ready = store.completed_ready.notified();
+        let drained = store.completed_drained.notified();
+        let watchdog = store.watchdog_notify.notified();
+        let shutdown = shutdown_notify.notified();
+        tokio::pin!(ready, drained, watchdog, shutdown);
+        ready.as_mut().enable();
+        drained.as_mut().enable();
+        watchdog.as_mut().enable();
+        shutdown.as_mut().enable();
+
         let pending = store.has_completed_snapshot().await || store.has_watchdog_pending().await;
         if pending && !shutdown_flag.load(Ordering::SeqCst) {
             match raft.trigger().snapshot().await {
-                Ok(()) => {}
+                Ok(()) => consecutive_fatal_errors = 0,
                 Err(Fatal::Stopped) => return,
-                Err(_) => {}
+                Err(_) => {
+                    consecutive_fatal_errors = consecutive_fatal_errors.saturating_add(1);
+                }
             }
+        } else {
+            consecutive_fatal_errors = 0;
         }
         if shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
-        let backoff = if pending {
-            std::time::Duration::from_millis(2)
+        let backoff = snapshot_forwarder_backoff(pending, consecutive_fatal_errors);
+        if consecutive_fatal_errors > 0 {
+            // On a non-Stopped Fatal, always honor the full backoff
+            // (interruptible only by shutdown) so notifications cannot
+            // collapse it back into a tight spin.
+            tokio::select! {
+                _ = shutdown => return,
+                _ = tokio::time::sleep(backoff) => {},
+            }
         } else {
-            std::time::Duration::from_millis(25)
-        };
-        tokio::select! {
-            _ = store.completed_drained.notified() => {},
-            _ = store.watchdog_notify.notified() => {},
-            _ = shutdown_notify.notified() => {},
-            _ = tokio::time::sleep(backoff) => {},
+            tokio::select! {
+                _ = ready => {},
+                _ = drained => {},
+                _ = watchdog => {},
+                _ = shutdown => return,
+                _ = tokio::time::sleep(backoff) => {},
+            }
         }
     }
 }
