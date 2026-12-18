@@ -11826,10 +11826,10 @@ mod tests {
             let follower = start_single_node_snapshot_harness(dir.path()).await;
             // Fresh initialized node has only membership/blank entries (no normal records, W == 0).
             wait_for_applied_index(&follower, 0).await;
-            let pre_last = follower.published_prefix().last_applied.unwrap();
-            assert_eq!(follower.published_prefix().wal_len, 0);
             let state_file = dir.path().join("root-range").join(RAFT_STORE_FILE);
             follower.shutdown().await.unwrap();
+            let pre_last = follower.published_prefix().last_applied.unwrap();
+            assert_eq!(follower.published_prefix().wal_len, 0);
 
             let mut doc: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
