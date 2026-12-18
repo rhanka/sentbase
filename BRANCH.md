@@ -58,10 +58,10 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Add `snapshot-cluster-version.json` monotonic latch validated at the top of `open_with_policy` before `RootRangeRaftStoreState::load`, with atomic temp write and L1-L3 crash injection hooks.
   - [x] Preserve `lastError` on inactive Case-3 deferral (R-5) and update the fixture deferral test (`raft.rs ~14581-14603`).
   - [x] Add capability round-trip, corrupt-latch refusal (byte-identical files), and L1-L3 crash matrix tests.
-- [ ] **Lot 4 — 09f-1 prober, membership continuity (R-1/R-2), D-3 classifier & effective predicate (R-3)**
-  - [ ] Record `apply()` membership transition pair under the store mutex (cleared on restart/install) and mirror `applied_membership_id` at load/apply/install.
-  - [ ] Implement capability prober with injectable monotonic clock, unknown/backoff handling, R-1 pair evaluation, R-2 one-time stray temp unlink, removal pruning, ID reuse, explicit `0` revocation, learner/empty-voter handling, and clean shutdown.
-  - [ ] Implement §10.1 effective predicate, `buildInactiveReason`, D-3 JSON-Fatal-only classifier, and test accessors (`build_eligible`, `latch_error`, cluster status) while keeping `snapshot_build_enabled()` on the 09e gate formula (R-3).
+- [x] **Lot 4 — 09f-1 prober, membership continuity (R-1/R-2), D-3 classifier & effective predicate (R-3)**
+  - [x] Record `apply()` membership transition pair under the store mutex (cleared on restart/install) and mirror `applied_membership_id` at load/apply/install.
+  - [x] Implement capability prober with injectable monotonic clock, unknown/backoff handling, R-1 pair evaluation, R-2 one-time stray temp unlink, removal pruning, ID reuse, explicit `0` revocation, learner/empty-voter handling, and clean shutdown.
+  - [x] Implement §10.1 effective predicate, `buildInactiveReason`, D-3 JSON-Fatal-only classifier, and test accessors (`build_eligible`, `latch_error`, cluster status) while keeping `snapshot_build_enabled()` on the 09e gate formula (R-3).
 - [ ] **Lot 5 — 09f-1 acceptance test suite**
   - [ ] Add prober unknown/backoff, injectable clock, R-1/R-2, empty voter set, learner-self, removal pruning/ID reuse, explicit `0` vs stale/unknown, D-3 positive & negative tests, 3-node mixed cluster, predicate unit matrix, and grep-proven negative space test.
 - [ ] **Lot 6 — Final validation & report**
