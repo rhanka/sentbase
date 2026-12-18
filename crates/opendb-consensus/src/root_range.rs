@@ -1815,6 +1815,20 @@ impl RootRangePeerServer {
         (gates.snapshots_permitted, gates.snapshot_build_enabled)
     }
 
+    /// Inspect `build_eligible` from the D-9 effective predicate (09f-1
+    /// ODB-RAFT-17 R-3 test accessor).
+    #[cfg(feature = "test-forward-auth")]
+    pub fn snapshot_build_eligible_fixture(&self) -> bool {
+        self.raft.snapshot_build_eligible()
+    }
+
+    /// Inspect `snapshotCluster.latchError` (09f-1 ODB-RAFT-17 R-3 test
+    /// accessor).
+    #[cfg(feature = "test-forward-auth")]
+    pub fn snapshot_latch_error_fixture(&self) -> Option<String> {
+        self.raft.snapshot_latch_error()
+    }
+
     /// Queue a manual purge through openraft (lot 09d test surface):
     /// `upto` is the log index to purge through; completion is
     /// observed through the published watermark / purge point.
@@ -2095,7 +2109,10 @@ mod tests {
         )
         .await
         .expect("three-arg constructor succeeds");
-        assert_eq!(server.raft.snapshot_gates(), crate::raft::SnapshotGates::install_only());
+        assert_eq!(
+            server.raft.snapshot_gates(),
+            crate::raft::SnapshotGates::install_only()
+        );
         server.raft.shutdown().await.unwrap();
 
         // Explicit armed SnapshotConfig still keeps ordinary builds disabled in 09f-1.
@@ -2115,7 +2132,10 @@ mod tests {
         )
         .await
         .expect("armed constructor succeeds");
-        assert_eq!(server2.raft.snapshot_gates(), crate::raft::SnapshotGates::install_only());
+        assert_eq!(
+            server2.raft.snapshot_gates(),
+            crate::raft::SnapshotGates::install_only()
+        );
         server2.raft.shutdown().await.unwrap();
     }
 
