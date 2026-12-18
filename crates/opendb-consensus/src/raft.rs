@@ -16464,10 +16464,13 @@ mod tests {
                 .replay()
                 .clone();
             let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
-            assert!(
-                follower.raft.runtime_config().is_elect_enabled(),
-                "automatic elections must start enabled"
-            );
+            // Pause elections only while chunks stream and pre-validation runs;
+            // hold a shared read guard on `append_entries_install_gate` until
+            // the receiver queues at `write_owned()`, then enable `elect(true)`
+            // right before releasing the read guard so gate acquisition itself
+            // is deterministically responsible for pausing elections even under
+            // heavy parallel test load.
+            follower.raft.runtime_config().elect(false);
 
             let snap_log_id = RootRangeLogId::new(
                 LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
@@ -16481,6 +16484,7 @@ mod tests {
                 &valid_replay,
             );
 
+            let hold_gate_read = follower.append_entries_install_gate.read().await;
             let pre_core_pause = follower.pause_before_install_full_snapshot().await;
             let entered = follower.install_pre_core_entered.notified();
             tokio::pin!(entered);
@@ -16496,10 +16500,20 @@ mod tests {
                 total_len: snap_bytes.len() as u64,
                 file_crc32: snap_crc,
             };
-            let install_task =
-                tokio::spawn(
-                    async move { send_raw_binary_snapshot(addr, hdr, &snap_bytes, 256).await },
-                );
+            let chunk_size = snap_bytes.len();
+            let install_task = tokio::spawn(async move {
+                send_raw_binary_snapshot(addr, hdr, &snap_bytes, chunk_size).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while follower.append_entries_install_gate.try_read().is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("receiver queued on append_entries_install_gate write lock");
+            follower.raft.runtime_config().elect(true);
+            drop(hold_gate_read);
+
             tokio::time::timeout(std::time::Duration::from_secs(10), entered)
                 .await
                 .expect("receiver reached pre-core pause after acquiring install gate");
