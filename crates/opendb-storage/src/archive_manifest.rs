@@ -886,7 +886,10 @@ mod tests {
         )
         .expect("matching cross-list object hash is valid");
         assert_eq!(manifest.object_pointers(), &[first_ptr]);
-        assert_eq!(manifest.recovery_artifacts(), &[matching_artifact.clone()]);
+        assert_eq!(
+            manifest.recovery_artifacts(),
+            std::slice::from_ref(&matching_artifact)
+        );
 
         // Duplicate recovery artifact location (exact duplicate or different coverage).
         let same_loc_diff_cov = RecoveryArtifactPointer {

@@ -105,9 +105,9 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
   - [x] `SnapshotGates` (`snapshots_permitted` vs `snapshot_build_enabled`); gated-off builds keep exact pre-lot JSON refusal and serve no binary dispatch.
   - [x] Binary snapshot framing (`first_byte == b'S'`) in `TcpRaftNetwork::full_snapshot` and `handle_peer_rpc`.
   - [x] Receiver state machine with vote observation, staging caps, and full pre-validation before `install_full_snapshot` (strict decode, bootstrap/meta agreement, both panic preconditions via `with_raft_state`).
-- [ ] **Lot 4 — State-machine install (I1-I5) and startup R0'(a)**
-  - [ ] `install_snapshot` I1-I5 with `pending_snapshot_install`, I2 keep/overwrite rule, I3 completed-slot clear + prior-generation retirement, I4 empty-WAL shortcut and any-failure `apply_failed`.
-  - [ ] Startup R0'(a) in-memory resolution of `pending_snapshot_install` (test `old_wal_len` first; adopt on length 0; validate before mutation; R3' single persist).
+- [x] **Lot 4 — State-machine install (I1-I5) and startup R0'(a)**
+  - [x] `install_snapshot` I1-I5 with `pending_snapshot_install`, I2 keep/overwrite rule, I3 completed-slot clear + prior-generation retirement, I4 empty-WAL shortcut and any-failure `apply_failed`.
+  - [x] Startup R0'(a) in-memory resolution of `pending_snapshot_install` (test `old_wal_len` first; adopt on length 0; validate before mutation; R3' single persist).
 - [ ] **Lot 5 — Acceptance & regression tests**
   - [ ] Every 09e acceptance item + ODB-RAFT-14 tests + 09b P2 tests + UNVERIFIED-4 + adapted `install_snapshot_surfaces_vote_and_backs_off`.
 - [ ] **Lot 6 — Final validation**
