@@ -108,10 +108,18 @@ impl SnapshotGates {
         }
     }
 
+    /// Build-time default until lot 09f threads `SnapshotConfig` from
+    /// `NodeConfig` + `validate_snapshot_gates()` (design §10.1):
+    /// - Shipping builds stay `disabled()` (no binary dispatch, verbatim
+    ///   pre-lot JSON refusal).
+    /// - Fixture/test builds rest in `install_only()` (permitted, builds
+    ///   off) rather than enabling build-and-send without opt-in; suites
+    ///   that need local builds opt into `SnapshotGates::enabled()`
+    ///   explicitly.
     const fn default_for_build() -> Self {
         #[cfg(any(test, feature = "test-forward-auth"))]
         {
-            Self::enabled()
+            Self::install_only()
         }
         #[cfg(not(any(test, feature = "test-forward-auth")))]
         {
@@ -843,6 +851,11 @@ impl RootRangeRaftHarness {
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_gates(&self, gates: SnapshotGates) {
         self.policy.set_gates(gates);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn snapshot_build_enabled(&self) -> bool {
+        self.policy.snapshot_build_enabled()
     }
 
     #[cfg(test)]
@@ -8049,6 +8062,7 @@ mod tests {
         let harness = RootRangeRaftHarness::new_single_node(0, dir)
             .await
             .expect("start single-node snapshot harness");
+        harness.set_snapshot_gates(SnapshotGates::enabled());
         harness
             .initialize_single_node()
             .await
@@ -13576,5 +13590,21 @@ mod tests {
             .expect("core stays alive after mid-transfer gate disable");
         submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
         follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixture_default_snapshot_gates_rest_in_install_only() {
+        assert_eq!(
+            SnapshotGates::default_for_build(),
+            SnapshotGates::install_only(),
+            "fixture/test builds must default to install_only (builds off) until 09f wires NodeConfig"
+        );
+        let dir = tempfile::tempdir().expect("default gates tempdir");
+        let harness = RootRangeRaftHarness::new_single_node(0, dir.path())
+            .await
+            .expect("default single-node harness");
+        assert!(harness.policy.snapshots_permitted());
+        assert!(!harness.snapshot_build_enabled());
+        harness.shutdown().await.unwrap();
     }
 }

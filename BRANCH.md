@@ -88,6 +88,7 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 - No exceptions declared for this lot.
+- 09f blocker (P2-1): `SnapshotGates::default_for_build()` defaults `cfg(any(test, feature = "test-forward-auth"))` to `install_only()` (and `RootRangePeerServer::trigger_snapshot_fixture` opts its caller into `enabled()` for the pre-09e `database.rs` WAL-rotation test); shipping builds stay `disabled()`. Lot 09f must delete `default_for_build()` and the `trigger_snapshot_fixture` opt-in, thread `SnapshotConfig` from `NodeConfig`, and enforce `validate_snapshot_gates()` (`OPENDB_TEST_RAFT_SNAPSHOTS` + `OPENDB_RAFT_SNAPSHOTS`, default `off`/`off`) per §10.1.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & scope**
@@ -119,5 +120,5 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
   - [x] P2-3: compare all `SnapshotBase` / selection-pinned header fields before keeping an existing I2 file + regression test.
   - [x] P2-4: re-check `snapshots_permitted()` right before `install_full_snapshot` + mid-transfer gate-flip regression test.
   - [x] P2-5: set `apply_failed = true` on empty-WAL shortcut `truncate_and_sync(0)` failure + regression test.
-  - [ ] P2-1: default fixture build gate to `install_only()` (explicit `enabled()` in local-build suites) + record 09f `SnapshotConfig`/`NodeConfig` replacement blocker.
+  - [x] P2-1: default fixture build gate to `install_only()` (explicit `enabled()` in local-build suites) + record 09f `SnapshotConfig`/`NodeConfig` replacement blocker.
   - [ ] Re-run all gates sequentially inside locks, append "Review r1 fixes" to `.h2a/RAFT09E-REPORT.md`, and `make clean-target`.

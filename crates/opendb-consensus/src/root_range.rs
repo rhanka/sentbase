@@ -1776,8 +1776,17 @@ impl RootRangePeerServer {
     /// Queue a manual snapshot build (lot 09b test surface, gated like
     /// `elect_fixture`). Submission only queues the request; the build
     /// runs under `SnapshotPolicy::Never` exactly like a manual trigger.
+    /// Temporarily opts into `SnapshotGates::enabled()` when builds are
+    /// off so pre-09e callers outside `opendb-consensus` still exercise
+    /// manual builds while `test-forward-auth` binaries rest in
+    /// `install_only()` by default (removed in lot 09f once `NodeConfig`
+    /// threads `SnapshotConfig`).
     #[cfg(feature = "test-forward-auth")]
     pub async fn trigger_snapshot_fixture(&self) -> OpenDbResult<()> {
+        if !self.raft.snapshot_build_enabled() {
+            self.raft
+                .set_snapshot_gates(crate::raft::SnapshotGates::enabled());
+        }
         self.raft.trigger_snapshot().await
     }
 
@@ -3708,6 +3717,8 @@ mod tests {
     }
 
     async fn rotate_and_purge(peer: &RootRangePeerServer) {
+        peer.raft
+            .set_snapshot_gates(crate::raft::SnapshotGates::enabled());
         let prefix = peer.raft.published_prefix();
         let covered = prefix.last_applied.unwrap();
         peer.raft.trigger_snapshot_until(covered).await;
