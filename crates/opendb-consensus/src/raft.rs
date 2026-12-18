@@ -11391,8 +11391,7 @@ mod tests {
         let floor_inside_snapshot = floor_inside_snapshot.expect("recorded floor inside snapshot");
         let ls = leader.published_prefix().last_applied.expect("L_s");
         leader.trigger_snapshot_until(ls).await;
-        leader.trigger_purge_log(ls.index).await.expect("purge L_s");
-        wait_for_purge_point(&leader, ls).await;
+        trigger_purge_until(&leader, ls.index).await;
 
         // Write suffix entries after L_s so both snapshot + suffix resume are proven.
         cluster
@@ -11526,8 +11525,7 @@ mod tests {
         }
         let ls = leader.published_prefix().last_applied.expect("L_s");
         leader.trigger_snapshot_until(ls).await;
-        leader.trigger_purge_log(ls.index).await.expect("purge L_s");
-        wait_for_purge_point(&leader, ls).await;
+        trigger_purge_until(&leader, ls.index).await;
 
         // Heal node 2 STILL in `install_only()` (builds off) mode.
         cluster
@@ -11614,6 +11612,7 @@ mod tests {
         // reclaims staging orphan and preserves old state cleanly.
         {
             let (dir, follower, pre_replay, pre_last, _) = setup_follower().await;
+            follower.raft.runtime_config().elect(false);
             let follower = Arc::new(follower);
             let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
             let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -12930,6 +12929,7 @@ mod tests {
             1,
             &earlier_replay,
         );
+        node.raft.runtime_config().elect(false);
         let addr = serve_follower_on_free_port(Arc::clone(&node)).await;
         let leader_vote = RootRangeVote::new_committed(earlier_id.leader_id.term + 1, 1);
         let ack = send_raw_binary_snapshot(
