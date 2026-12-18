@@ -591,16 +591,16 @@ unlink the target first and turn `get_current_snapshot` into a fatal `ENOENT`
 
 ### 6.1 Trigger policy
 
-Three triggers, checked in this order; all are subject to the master enable
-switch (§9):
+The master switch arms the first two triggers. All three use the same
+build admission check (§9.2).
 
 1. **openraft entry-count policy.** `SnapshotPolicy::LogsSinceLast(N)` with
    `N` from configuration (§10). From 09f the operator arm configures
    this policy and byte accounting even while builds await confirmation.
-   Openraft compares the committed next index with `N` plus the greater
-   of the last snapshot and last queued policy attempt (next indices).
-   A deferral still spends that window (§6.3). One entry can carry a
-   15 MiB command (`MAX_RAFT_COMMAND_LEN`), so entry count alone cannot
+   Openraft measures committed entries since the later of the selected
+   snapshot and the last queued policy attempt (`snapshot_tried_at`).
+   Even a deferred attempt advances that cursor (§6.3). One entry can
+   carry a 15 MiB command (`MAX_RAFT_COMMAND_LEN`), so entry count cannot
    bound bytes.
 2. **Application byte watchdog.** The store tracks retained-log bytes plus
    WAL suffix bytes since `L_s` (both already known to the store: the
@@ -614,27 +614,23 @@ switch (§9):
    of the store, §6.3 B6). It therefore only records a coalesced
    `watchdog_pending` flag under the store mutex and wakes a `Notify`; the
    harness forwarder (§6.3 B6) performs the trigger but never clears the
-   flag itself — the store clears it under the same mutex only when a
-   trigger actually spawns a build, when a selection makes it stale (§6.3
-   B5 or install), or on a preflight failure while builds are active.
-   A disabled Case 3 preserves the flag for activation (§9.2).
-   The watchdog is edge-triggered with a failure cooldown, not a per-apply
-   level signal: it signals once when the byte count crosses the next
-   armed level (initially the configured threshold past `L_s`); a
-   successful selection resets the count and re-arms at one threshold past
-   the new `L_s` (§6.3 B5 *assigns* `watchdog_pending = (post-selection
-   bytes >= byte_threshold)` and records the arm as already fired iff that
-   holds — a full threshold accrued during the encode, including one that
-   accrued after Case 3 cleared the flag for a watchdog-triggered build,
-   sets the flag for an immediate next build); after a background build failure (e.g. `ENOSPC`) it
-   re-arms one full threshold past the failure-point count, so a doomed
+   flag. The store clears it on spawn, on an active preflight failure
+   or when selection covers the request (§6.3 B5, §8.3 install). Case 3
+   preserves the flag while builds are inactive (§9.2).
+   A positive byte threshold signals once on crossing the armed level,
+   initially one threshold past `L_s`. Zero disables byte requests only.
+   B5 re-arms relative to the new `L_s` and sets `watchdog_pending` iff
+   the enabled threshold has already been reached since that selection.
+   When set, mark that arm fired and request another build even if the
+   crossing happened during encoding. After a background failure (e.g.
+   `ENOSPC`) re-arm one threshold past the failure-point count, so a doomed
    encode is retried as the log keeps growing (and by the
    `LogsSinceLast` window when the policy is on) instead of being
    respawned by every subsequent `apply()`. If writes stop right after a
    failure, the alarm on `/status` (F-1) is the retry prompt until the
    next write, policy window, or manual trigger.
-3. **Manual.** `raft.trigger().snapshot()` (tests, the byte watchdog, an
-   operator path later). openraft forwards it to the same
+3. **Manual.** `raft.trigger().snapshot()` (tests, the byte watchdog,
+   §9.2 activation and a future operator path). Openraft forwards it to the same
    `try_create_snapshot_builder(false)` call as the policy trigger
    (`raft/trigger.rs`), so manual requests get exactly the §6.3 treatment —
    including a `None` deferral while a background build runs. Replication is
@@ -731,11 +727,12 @@ store's build slot:
    apply is untouched. The running build's completion (step B6 below)
    re-triggers openraft, so the deferral costs no extra `LogsSinceLast`
    window. Both pending requests (§9.2) survive cases 1 and 2.
-3. **Idle** — check `snapshot_build_enabled()` first. If false, record
-   the reason and return `None` without clearing `watchdog_pending` or
-   `activation_pending`, moving the failure re-arm or consuming a fixture
-   permit. B6 ignores pending work while inactive. In 09e this branch
-   clears the byte flag. That must change before 09f arms it.
+3. **Idle** — check `snapshot_build_enabled()` first for ordinary
+   triggers. When inactive record the reason in `lastError` and return
+   `None`. Preserve `watchdog_pending`, `activation_pending` and the
+   existing byte threshold. B6 ignores these requests while inactive.
+   The 09e disabled branch clears the byte flag. Remove that clear in
+   09f. The one-shot test permit is separate from ordinary admission.
    When active, require a healthy store, `last_applied` ahead of the
    selection, the §10 free-space floor and staged-size budget. On failure
    record `lastError`, consume both requests with the §6.1 failure re-arm
@@ -1980,190 +1977,76 @@ five parts, all in 09f:
   peer. Probes use one fresh connection per attempt (as `full_snapshot`
   does), a short timeout, and backoff toward unknown peers so a mixed
   cluster does not spam old binaries.
-- *Confirmation.* Every permitted node runs a harness-owned prober beside
-  the §6.3 B6 forwarder (the store still holds no `Raft` handle and no
-  sockets). It probes every other voter in the *effective* membership
-  (read through `raft.with_raft_state` / metrics, never the genesis
-  `initial_peers` list, so membership changes are honoured) and keeps
-  `{receive_version, binary_version, observed_at}` per voter in the
-  runtime policy. Self-confirmation is local (`snapshots_permitted()`),
-  so a single-node cluster (effective voter set `{self}`, non-empty)
-  finalizes with no probe at all. A peer counts as confirmed only on a
-  fresh explicit `1` (observed within the prober's freshness window);
-  `0`, stale, and unknown all count as unconfirmed. An **empty**
-  effective voter set counts as unconfirmed as a whole, never as
-  vacuously all-confirmed (r5b): before `initialize_cluster()` has run
-  (the harness spawns its background tasks right after `Raft::new`, and
-  the node entrypoint calls `initialize_cluster()` only after the
-  harness returns), on a follower that has not yet received the genesis
-  membership, and in 09g join mode before the join snapshot arrives,
-  there are 0 effective voters, the prober confirms nobody, and no latch
-  is written — "self plus every effective voter" below is only ever
-  evaluated over a non-empty set.
-- *Finalization latch.* A node finalizes locally when the operator arm
-  (`OPENDB_RAFT_SNAPSHOTS=on`, §10.1) **and** full confirmation (self plus
-  every voter of a **non-empty** effective voter set,
-  `!effective_voters.is_empty()` — r5b) hold at the same time. There is no separate
-  finalize switch and no force/override in 09f: an unreachable or
-  un-upgraded voter blocks finalization until it is upgraded or removed
-  from membership, which is exactly the window D-9 exists to close.
-  Finalizing persists a monotonic latch —
-  `{finalized: true, confirmed_voters, receive_version}` — to
-  `snapshot-cluster-version.json` beside `raft-state.json`
-  (tmp + `sync_all` + rename + directory sync, the
-  `write_state_file_atomic` discipline; `#[serde(deny_unknown_fields)]`).
-  A separate file, not a `raft-state.json` field, so latching before the
-  first selection does not force a v3 document and phase-1 binary
-  rollback stays possible (an old binary ignores the unknown file, as it
-  ignores snapshot generation files); a replicated Raft-log record was
-  rejected for 09f because no control-record type exists — it would need
-  a new WAL disposition, `A`-count and snapshot-header semantics for a
-  fact each node can re-derive by probing (D-9). The latch is loaded and
-  validated **at the top of `open_with_policy`, before
-  `RootRangeRaftStoreState::load`** (r5b — "in `open()` before
-  `Raft::new`" was too weak: in the merged store, `open_with_policy`
-  runs `RootRangeRaftStoreState::load` — which executes R2'
-  `wal.truncate_and_sync` whenever a state file exists, plus R3'
-  `state.persist()` on its migration/intent arms — then
-  `reclaim_snapshot_orphans` and `attempt_wal_rotation`, all before
-  `Raft::new`, so a latch loaded anywhere later than the top of
-  `open_with_policy` would still let a corrupt latch fail startup only
-  *after* WAL, state and snapshot files had already been mutated). The
-  test-only `open()` delegates to `open_with_policy`, so this one point
-  covers both entry points. Validation is exact: absent means
-  unfinalized; a present latch must decode under
-  `#[serde(deny_unknown_fields)]` with `finalized == true`,
-  `receive_version == 1` **and `confirmed_voters` non-empty** (r5b: an
-  empty set is exactly the vacuous latch the empty-voter-set guard
-  forbids) — anything else, unreadable, undecodable, `finalized: false`,
-  or a `receive_version` other than `1`, is corrupt and fails startup
-  before any mutation or serving (the R1 posture — the operator repairs
-  or explicitly deletes it; it is never guessed away). No code path writes `finalized: false` over `true`, and
-  no timeout, probe failure or restart clears it: finalization is a
-  historical fact about the cluster, distinct from whether builds are
-  *currently* active (next bullet). A restarted node honours its latch; a
-  new leader honours its own latch or, if it never latched (it was down
-  while peers finalized), re-derives finalization by probing before its
-  first build — either way it cannot build on a stale assumption, and it
-  never needs another node's word for the latch.
-- *What the latch gates.* Only build activation, through the §10.1
-  effective predicate: `snapshot_build_enabled()` (effective) =
-  configured-on (§10.1) **and** `snapshot_finalized()` (§10.1 gives the
-  exact formula: latch `finalized`, current voter set non-empty, and
-  every current voter in the effective confirmed set — latched or
-  freshly confirmed, minus any voter freshly advertising `0`) **and**
-  not D-3-suppressed. Its existing call sites are the whole enforcement
-  surface — §6.3 case-3 spawn (returns `None`),
-  `full_snapshot` sending (returns `Unreachable`),
-  `has_watchdog_pending()` (reports non-actionable) — plus the 09f
-  policy/watchdog arming that reads the same predicate. *Activation
-  nudge (r5b).* Thresholds crossed while builds were inactive do not by
-  themselves start a build when the predicate activates: pre-activation
-  `LogsSinceLast` attempts advanced openraft's `snapshot_tried_at`
-  (§6.3 case 3), so the entry-count policy will not refire until another
-  threshold accrues, and a byte-watchdog crossing survives only as the
-  preserved `watchdog_pending` flag (§6.1, §6.3). Whenever the prober /
-  harness observes `snapshot_build_enabled()` transition
-  `false -> true` — the latch write that finalizes, or the fresh
-  confirmation (or fresh `1` replacing a fresh `0`) that clears a
-  `membership-unconfirmed` pause — it therefore wakes the store's
-  watchdog `Notify` and issues a one-shot `raft.trigger().snapshot()`
-  iff `watchdog_pending` is set **or**
-  `last_applied.index - current_snapshot_index >= log_threshold`
-  (taking the current snapshot's covered index as `0` when there is no
-  selected snapshot). The one-shot is a manual trigger, so it reaches
-  `try_create_snapshot_builder(false)` directly instead of through
-  `should_snapshot()` and is not suppressed by the advanced
-  `snapshot_tried_at`; it still passes through §6.3 case 3, so a
-  predicate that has flipped back refuses harmlessly (and preserves
-  `watchdog_pending`, case 3). This nudge is what makes §12 09f's
-  "builds start without further operator action" true when the
-  threshold entries accrued *before* finalization and writes then stop;
-  it is harness behavior, not an operator action and not a fourth
-  enforcement call site. Sending an
-  already-selected snapshot is deliberately *not* split out in v1: before
-  finalization there is normally no selection to send except an installed
-  one, and one predicate keeps the Rule S-8 audit to three call sites.
-  The latch and the capability map are never read by `purge`,
-  `install_snapshot`, `get_current_snapshot`, the §6.4 startup force
-  path, or startup recovery of an already-selected snapshot — a node that
-  restarts unfinalized (or gated off) with a selected v3 snapshot still
-  loads it, still installs when permitted, and still executes the purge
-  openraft queues after that install (§7.2).
-- *Later membership changes (09g interplay).* Finalized does not mean
-  builds can never pause again. The effective predicate re-checks the
-  *current* voter set on every build decision (§10.1 exact formula).
-  Three rules together define it (r5b; r5 stated only the first and, for
-  removals, contradicted the third). **(a) Growth.** If membership grows
-  to include a voter outside `confirmed_voters` with no fresh `1`
-  advertisement, builds pause (reason `membership-unconfirmed`, §10.3)
-  until the prober confirms it, at which point the latch file is
-  re-persisted with the enlarged set (still monotonic `true`).
-  **(b) Removal prunes (r5b).** On observing an effective membership
-  that no longer contains a voter listed in `confirmed_voters`, the
-  prober drops that ID from its runtime confirmed set at once and
-  re-persists the latch (same tmp + `sync_all` + rename + directory-sync
-  discipline, `finalized` stays `true`) with `confirmed_voters` set to
-  the confirmed *current* voters — the surviving latched IDs plus any
-  freshly confirmed current voter. If that set would be empty, the
-  rewrite is deferred instead of writing the invalid empty set the
-  load validation above rejects: builds are already paused by the
-  subset check (or the empty-current-voters guard), and the next
-  re-persist, once some current voter is confirmed, writes the pruned
-  set. A pruned ID has lost its historical confirmation persistently:
-  **re-adding the same node ID later — on any binary — needs a fresh
-  `1`**, so a re-added non-capable binary pauses builds on detection
-  exactly like a newly introduced voter ID. (r5's "removals need no
-  rewrite because the check is current ⊆ confirmed-or-fresh" is
-  withdrawn: with no prune, a removed-then-re-added ID `V` stayed in
-  `confirmed_voters`, the subset check stayed `true`, and the
-  builds-pause-on-detection claim below was false for re-added IDs.)
-  **(c) Fresh `0` subtracts, stale/unknown does not (r5b, strengthened
-  beyond the review's prune alone — pruning handles re-added IDs but
-  not a voter that never left).** A *fresh* explicit `0`
-  (`not-capable`) from a current voter removes that voter from the
-  effective confirmed set while the observation is fresh, even when the
-  voter's ID is in the latched `confirmed_voters`: builds pause (reason
-  `membership-unconfirmed`, §10.3; the per-peer `state: "not-capable"`
-  distinguishes this sub-case from a merely unconfirmed voter) until a
-  fresh `1` restores it — no latch rewrite is needed for a voter
-  already in the set, and the latch file is never rewritten `false`.
-  This is confirmation accounting, not the D-3 flag (which an explicit
-  `0` still never sets, below). Conversely, a latched voter that is
-  merely stale or `unknown` (no fresh response, no fresh `0`) keeps its
-  historical confirmation: no timeout, probe failure or restart makes a
-  finalized cluster's builds wait for fresh probes of already-confirmed
-  voters (previous bullet). Fresh probes therefore only ever *add*
-  voters outside the latch, *restore* a voter subtracted under this
-  rule on a fresh `1`, or *subtract* a voter on a fresh `0` — they are
-  never a blanket re-confirmation requirement. Learners do not block
-  finalization or builds — they hold no vote and a pre-09 binary cannot
-  join at all (no join mode, §8.4) — but 09g's promotion path must
-  require a fresh capability confirmation for the candidate *before*
-  `change_membership` promotes it, and a leader never sends a snapshot
-  to a learner that has not advertised `1` (its catch-up stalls; voters
-  are unaffected). Re-adding a non-capable binary as a voter after
-  finalization is an operator error the runbook forbids: builds pause
-  on detection — by rule (b) when the ID was pruned and returns without
-  a fresh `1`, by rule (c) when it advertises `0`, and for a binary so
-  old it gives no advertisement at all by rules (a)/(b) (pruned or
-  never-confirmed IDs are `unknown`, hence unconfirmed) — while
-  already-purged progress stands, and that voter stalls until upgraded
-  — the same availability trap as below, reachable now only by an
-  explicit post-finalization membership action. Two cases still rely
-  on D-3 as the late damage limiter rather than on detection, because
-  no advertisement evidence distinguishes them before the first send:
-  a voter that *lies* (freshly advertises `1` but refuses the actual
-  install), and a voter downgraded *in place* — same ID, still a
-  member, never removed — to a binary with no `SnapshotCapability`
-  method at all, which presents only as stale/`unknown` and is
-  therefore indistinguishable from a voter that is merely down or
-  restarting (treating `unknown` as blocking would revoke the latch
-  rule above and pause builds whenever any confirmed voter stopped
-  answering probes). A binary that answers `SnapshotCapability` at all
-  answers `0` when gated off, so rule (c) covers every downgrade to a
-  09f-or-later build; only pre-09f binaries fall in this
-  detection-blind case.
+- *Confirmation.* A harness task beside the B6 forwarder probes each
+  other voter while permitted. Use `RaftMetrics.membership_config` and
+  `voter_ids()` (union of effective joint configurations, excluding
+  learners). A fresh reply is the latest probe result for this membership
+  within the prober's freshness window. Self confirms locally via
+  `snapshots_permitted()` only when self is a voter.
+  **An empty voter set cannot finalize or activate builds**, even on a
+  node with a latch. The harness starts before `initialize_cluster()`.
+  Wait for actual membership on bootstrap, before genesis replication or
+  during 09g join. Never substitute `initial_peers` or insert self.
+  A real `{self}` membership needs no network probe.
+- *Finalization latch.* Require the local operator arm, local permission
+  and a fresh explicit `1` from every voter in the same non-empty
+  effective membership with a known log ID, using local confirmation
+  for self. A stale reply, `0` or silence cannot establish confirmation.
+  Recheck membership and freshness before writing. There is no override.
+  Persist `snapshot-cluster-version.json` beside `raft-state.json` via
+  temporary file, `sync_all`, rename and directory sync. Record
+  `{finalized: true, receive_version: 1, membership_log_id, confirmed_voters, revoked_voters}`
+  with the full membership log ID, all current voters and initially no
+  revocations. This separate file preserves lazy v3 and phase-1 rollback
+  without a new Raft log record. A restart or leader change uses the
+  node's own latch. If absent, derive it by probing before the first
+  build. Validate it at the top of `open_with_policy`, **before**
+  `RootRangeRaftStoreState::load` (§8.6). Require strict decoding
+  (`#[serde(deny_unknown_fields)]`), `finalized == true`, `receive_version == 1`,
+  a valid membership log ID, non-empty `confirmed_voters` and
+  `revoked_voters ⊆ confirmed_voters`. Any unreadable or invalid file
+  aborts startup before WAL truncation, state writes, publication, orphan
+  cleanup, rotation or serving. Only absence means unfinalized (§9.3).
+- *Activation.* The arm configures `LogsSinceLast(N)` and the byte
+  watchdog (§6.1). The §10.1 effective predicate gates Case 3 (`None`),
+  `full_snapshot` (`Unreachable`) and `has_watchdog_pending()` (inactive).
+  Recovery, the §6.4 force path, `get_current_snapshot`, install and
+  purge remain independent. Install still queues purge (§7.2).
+  On each `false → true` transition of `snapshot_build_enabled()`,
+  including initial activation on restart and resumption after a
+  membership pause, the harness checks pending work under the store
+  mutex. Reconstruct the byte flag from retained bytes on startup.
+  Set `activation_pending` if
+  `next(last_applied) >= next(selected.last_log_id).saturating_add(N)`.
+  Use `next(None) = 0` and `next(Some(id)) = id.index + 1`, so the first
+  `N` entries end at index `N-1`. If only the committed prefix qualifies,
+  recheck on publish until apply reaches that threshold. Wake
+  `watchdog_notify` for either pending request. B6 retries the manual
+  `raft.trigger().snapshot()` until the store consumes the request.
+  This bypasses `snapshot_tried_at` and survives a dropped trigger
+  while `BuildSnapshotDone(None)` is queued. At B5 keep a pending log
+  request only if the new selection still leaves `N` entries. Install
+  clears both requests when it publishes a new selection.
+- *Membership changes (09g).* Recheck effective membership at every
+  decision. Prune removed IDs from `confirmed_voters` and `revoked_voters`
+  and discard cached replies on removal. Bind probes to the membership
+  log ID and ignore late replies. Carry confirmation forward only if
+  the intervening membership entries prove uninterrupted participation.
+  A gap (e.g. compaction or a missed removal across restart) requires
+  fresh evidence. A different membership log ID makes the old record
+  ineligible even when the voter IDs match. If no confirmed IDs survive,
+  keep the old record inactive until a non-empty replacement is possible.
+  A fresh `1` adds a new or returning voter to `confirmed_voters` or
+  restores a revoked voter by clearing its revocation. An explicit `0`
+  from a confirmed voter blocks builds and sends immediately and adds
+  the ID to `revoked_voters`.
+  Silence and expiry change neither set. Serialize rewrites, keeping
+  `finalized` true. Retry failures in the prober. Publish eligibility only
+  after directory sync and a membership recheck (§10.1). A crash before
+  sync can recover the prior record. Learners do not count toward the
+  gate. Require a fresh `1` before sending them snapshots or promoting
+  them. A silent downgrade in place looks like an outage. The runbook
+  forbids it and D-3 can limit damage only on the explicit refusal below.
 
 Frame/version negotiation (r5): r1-r4 avoided a capability handshake and
 relied on configuration phase plus the runtime guard below. D-9 reverses
@@ -2181,15 +2064,14 @@ or any other send failure is *not* evidence (it is just as likely a restart
 or a TCP reset) and must never set the flag; r1 counted it, which would have
 let one flapping peer suppress snapshots cluster-wide until restart.
 
-D-3 enforcement then works by **suppressing builds, never by failing
-purge**: while any voter is flagged incapable, `try_create_snapshot_builder(false)`
-returns `None`, the byte watchdog is paused, and no background build starts
-(§6.1) — so no new snapshot is selected and `calc_purge_upto` cannot advance
-past the snapshot that already existed when the flag was set. r1's mechanism
+D-3 suppresses new builds and sends while any voter is flagged. Case 3
+returns `None` and B6 stops forwarding threshold requests. Already
+admitted work can finish, including the handoff of a completed slot.
+Purge continues to follow the durable selection (§7.2). r1's mechanism
 (a store-level guard inside P1, optionally purging to a per-peer minimum
 match index) is removed: in 0.10.2 a purge error stops the leader and an
 `Ok`-without-purging desyncs the engine (§2.5, §7.2), so neither form of it
-can be implemented. Two honest limits follow. First, runtime detection is
+can be implemented. Two limits follow. First, runtime detection is
 inherently *late*: `full_snapshot` only runs after a purge has already
 deleted logs the peer needs, so the flag limits further damage but cannot
 prevent the first purge. At r4 the phase discipline above was therefore
@@ -2203,13 +2085,9 @@ around: the merged sender's *local* gate-off refusal in `full_snapshot`
 also contains the substring "disabled in milestone 1", inside a
 `StreamingError::Unreachable` the leader creates itself without contacting
 the peer. Only the receiver's JSON `Fatal` response carrying that string
-may set the flag; a locally generated `Unreachable`, a capability-probe
-non-response, and an explicit capability `0` (which means "confirmed not
-capable" for finalization, and — while fresh, r5b rule (c) above —
-subtracts the voter from the effective confirmed set so builds pause,
-but is still a different fact from the D-3 flag: it is cleared by a
-fresh `1`, where the D-3 flag lasts the process lifetime) must never
-set it.
+may set the flag. A local `Unreachable`, a probe non-response and an
+explicit capability `0` never set it. A fresh `1` can reverse a capability
+revocation, while the D-3 flag lasts for the process lifetime.
 Second, a purge already scheduled from the pre-flag snapshot still executes;
 the stuck peer then stalls until it upgrades, exactly the availability trap
 described above, with no data loss. D-3's decided intent — block purge
@@ -2230,18 +2108,12 @@ inside `run_command`, whose `?` surfaces as `Fatal` and stops the core;
 `handle_state_machine_result` does the same for state-machine results.
 So a policy `Err` from `purge()` still stops the leader and an
 `Ok`-without-purging still desyncs the engine — unchanged from §2.5.
-D-9 adds no path onto any of those: the capability handler returns only
-connection errors outside `RaftCore`; the prober task holds no store lock
-across the network and reports only through atomics/metrics; latch I/O
-runs at the top of `open_with_policy` (before
-`RootRangeRaftStoreState::load` and therefore before `Raft::new`, where
-failure is a startup failure, not a core `Fatal`) and at finalize /
-latch-rewrite time in the prober/harness (where
-failure records `lastError` and leaves builds inactive — it is never
-returned from `build_snapshot()`, `install_snapshot()`,
-`get_current_snapshot()` or `purge()`); and the effective predicate is
-consulted only where `None`/`Unreachable`/non-actionable are already the
-non-fatal answers. Lot 09f acceptance must grep-prove the negative space
+D-9 introduces no new core error path. The handler reports connection
+errors outside `RaftCore`. The prober holds no store lock across network
+or latch I/O. Validation at the start of `open_with_policy` can fail
+startup. Runtime write failures record `lastError` and keep builds
+inactive. No latch error reaches `build_snapshot()`, `install_snapshot()`,
+`get_current_snapshot()` or `purge()`. Lot 09f must grep-prove the negative space
 (no finalized/capability read inside `purge` or `install_snapshot`) in
 addition to the behavioral tests (§12).
 
@@ -2279,45 +2151,27 @@ addition to the behavioral tests (§12).
 
 ### 10.1 Configuration knobs
 
-All knobs follow the existing `NodeConfig` clap/env pattern
-(`crates/opendb-node/src/config.rs`) and are threaded into
-`root_range_raft_config()` and the store; consensus stays free of env
-reads. New builder API on `RootRange::new_raft_backed_with_commit_delay`
-gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f),
-carrying the knobs below plus `binary_version` (the node's crate version,
-threaded from `opendb-node`; consensus tests use a fixed test string) for
-the §9.2 capability advertisement. The default boundary is exact (r5b):
-`RootRange::new_raft_backed` **keeps its current three-argument
-signature** and delegates with `WalCommitDelay::default()` plus
-`SnapshotConfig::default_for_build()`; only
-`new_raft_backed_with_commit_delay` gains the parameter.
-`SnapshotConfig::default_for_build()` is the resting/test default —
-gates from `SnapshotGates::default_for_build()` (shipping `disabled()`,
-fixture/test `install_only()`), the table's default knob values below,
-and the fixed test `binary_version` string — so every existing
-`new_raft_backed` caller keeps today's resting behavior with no
-call-site change: the `root_range.rs` suites and the test-only callers
-in `crates/opendb-node/src/database.rs` and
-`crates/opendb-node/src/pgwire.rs` (all under their `mod tests`, as
-built) compile unchanged, and `pgwire.rs` therefore stays out of 09f's
-file list (§12). The only production caller,
-`crates/opendb-node/src/main.rs` (`open_root_range`, already on
-`new_raft_backed_with_commit_delay` as built), passes the
-`NodeConfig`-derived `SnapshotConfig` instead. As built at 09e none of
-the `SnapshotConfig` threading exists
-yet: `NodeConfig` has no snapshot fields, there is no
-`validate_snapshot_gates()` or `SnapshotConfig`, and the gates rest at
-`SnapshotGates::default_for_build()` (shipping `disabled()`, fixture/test
-`install_only()`) with chunk/timeout constants in `raft.rs` — 09f replaces
-that build-time default with the threaded config without changing the
-resting behavior in any cell (§12).
+In 09f, `main.rs::open_root_range` passes a validated `NodeConfig`-derived
+`SnapshotConfig` (knobs below and the node's crate version as `binary_version`)
+to `RootRange::new_raft_backed_with_commit_delay`. Only that constructor
+gains a parameter. Consensus threads it into `root_range_raft_config()`
+and `SnapshotRuntimePolicy` without reading the environment.
+
+`RootRange::new_raft_backed(data_dir, node_id, peers)` still delegates with
+`WalCommitDelay::default()` and now supplies `SnapshotConfig::default_for_build()`.
+This uses the knob defaults, the crate version (a fixed value in tests)
+and `SnapshotGates::default_for_build()` (shipping `disabled()`, test or
+`test-forward-auth` fixture `install_only()`). The three-argument tests
+in `root_range.rs`, `database.rs` and `pgwire.rs` need no edits. This
+library default is separate from the node's explicit switch validation.
+As of 09e the node has no snapshot knobs or `validate_snapshot_gates()`.
 
 | Env var | Default | Meaning |
 |---|---|---|
 | `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2) and the D-9 operator arm. `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` *arms* policy + watchdog + sending where the gate already permits snapshots; builds/sends activate only once the cluster is finalized (§9.2, effective predicate below). Refused at startup in shipping builds until ODB-RAFT-11 and in every build while `OPENDB_TEST_RAFT_SNAPSHOTS=off`; accepted before ODB-RAFT-11 only in a fixture build with the test switch on (`validate_snapshot_gates()`, below). No separate finalize env var in 09f (D-9): this switch on every voter plus positive capability advertisements is the whole operator action |
-| `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture permission switch mirroring `OPENDB_TEST_FORWARD_WRITES`: in a `test-forward-auth` fixture build it grants gate permission (receiver + install + snapshot startup) without enabling local builds by itself, and it is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
+| `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | In a `test-forward-auth` fixture build, `on` permits receiving and installing snapshots. Shipping builds refuse it. The Rust flag `snapshot_test_mode` serializes as `snapshotTestMode` on `/status`, just like `forwardTestMode` |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
-| `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
+| `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Request a snapshot when retained-log and WAL-suffix bytes since `L_s` reach this threshold. `0` disables byte requests only |
 | `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals. Hard startup bound: `>= 1` and `<= MAX_RAFT_RPC_FRAME_LEN - 13` for binary framing (4 length + 1 kind + 8 offset) — and, if the D-2 base64 fallback is ever used, small enough that the *encoded* JSON frame stays under the same cap; values outside the bound are refused before binding, never clamped silently |
 | `OPENDB_RAFT_SNAPSHOT_MAX_BYTES` | `0` (unlimited) | Hard cap on one snapshot file the receiver will stage and the builder will produce. `0` = bounded only by disk. Nonzero is the DoS guard until ODB-RAFT-11; exceeding it fails the build/transfer, never truncates state |
 | `OPENDB_RAFT_SNAPSHOT_KEEP_LOGS` | `1000` | openraft `max_in_snapshot_log_to_keep`: entries retained past the snapshot point so slightly-lagging followers still catch up by log, not snapshot |
@@ -2341,57 +2195,37 @@ with the test switch on accepts `OPENDB_RAFT_SNAPSHOTS=on` before
 ODB-RAFT-11. This deliberately diverges from forwarding, whose
 `validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on`
 unconditionally: forwarding has one capability, snapshots have two (§9.2),
-so the test switch must be able to grant install permission alone and the
-master switch alone must arm building. Two derived predicates drive the
-rest of the node, mirroring `forward_test_enabled()` in shape:
-`snapshots_permitted()` (fixture build and test switch on — gate allows
-receiver + install + snapshot startup in this process; exactly what
-`snapshot_test_mode` reports) and `snapshot_build_enabled()`. At r4 the
-second was `snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on`, and the
-merged 09e code implements exactly that as
-`SnapshotRuntimePolicy::snapshot_build_enabled()` over the two gate
-bools. From 09f (D-9) the *name* keeps its call sites but becomes the
-effective predicate
-`snapshot_build_configured() && snapshot_finalized() && !snapshot_build_suppressed()`,
-where `snapshot_build_configured()` is the r4 formula,
-`snapshot_build_suppressed()` is the D-3 incapable-voter flag, and
-`snapshot_finalized()` is exactly (r5b — r5's "reads the §9.2 latch
-plus current-voter confirmation" was ambiguous and is replaced by this
-formula; all terms are over the *effective* membership read at the
-decision point, §9.2 rules (a)-(c)):
+so the test switch can grant install permission alone. In 09e
+`SnapshotRuntimePolicy::snapshot_build_enabled()` combines two gate
+booleans. In 09f use one coherent view of the effective membership,
+durable latch and pending updates at all three §9.2 call sites.
 
 ```
-freshly_confirmed_voters = { current voters with a fresh explicit 1 }
-fresh_not_capable_voters = { current voters with a fresh explicit 0 }
-effective_confirmed      = (latch.confirmed_voters ∪ freshly_confirmed_voters)
-                           \ fresh_not_capable_voters
-snapshot_finalized()     = latch.finalized
-                           && !current_voters.is_empty()
-                           && current_voters ⊆ effective_confirmed
+snapshots_permitted() = fixture_build && OPENDB_TEST_RAFT_SNAPSHOTS == on
+snapshot_build_configured() = snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on
+V = set(effective_membership.voter_ids())
+C = latch.confirmed_voters ∖ latch.revoked_voters
+snapshot_finalized() = latch.finalized && !V.is_empty()
+                       && latch.membership_log_id == effective_membership.log_id()
+                       && !update_pending && V ⊆ C
+snapshot_build_enabled() = snapshot_build_configured() && snapshot_finalized()
+                           && !snapshot_build_suppressed()
 ```
 
-Read literally, this does **not** require fresh probes for all voters
-after latching: a current voter in `latch.confirmed_voters` with no
-fresh response at all (stale or `unknown`) satisfies its term — no
-timeout, probe failure or restart clears a latch (§9.2). Fresh results
-matter only at the margins: a fresh `1` admits a voter outside the
-latched set (growth, or a re-added ID after its removal pruned it from
-`latch.confirmed_voters`, §9.2 rule (b)), and a fresh `0` subtracts a
-voter even inside the latched set for as long as that observation is
-fresh (§9.2 rule (c), the r5b strengthening). With no latch file,
-`latch.finalized` is `false` and `latch.confirmed_voters` is empty, so
-`snapshot_finalized()` is `false` for every non-empty voter set (and
-the `!current_voters.is_empty()` guard keeps the pre-initialization /
-pre-genesis / join-mode empty set `false` even vacuously, r5b). It drives policy, watchdog and sending; it drives
-nothing inside `purge` or `install_snapshot`, which consult none of the
-three (§7.2, §9.2). The fixture build therefore rests in one of three
-permitted states — test on + master off (permitted, builds off: Rule S-7's
-second mode, the 09e and 09g regressions), test on + master on +
-unfinalized/suppressed (permitted, armed, builds inactive), or test on +
-master on + finalized (permitted, builds on) — while test off is
-not-permitted whatever the master switch says (master on alone fails
-startup), so the default `off`/`off` environment keeps today's
-byte-for-byte behavior even under `make test-test-forward`. D-10
+An absent latch gives `finalized = false` and empty sets. Set
+`update_pending` whenever the membership or either persisted set must
+change and keep it set through retries until durable publication.
+Refreshing an unchanged response requires no rewrite. The next usable
+set is `(continuously_confirmed ∪ freshly_confirmed_voters) ∖ explicit_zeros`
+within `V` (§9.2). A restart or timeout alone requires no new probe of
+a confirmed voter. `snapshot_build_suppressed()` means a current voter
+has the D-3 flag. Configuration arms policy and byte accounting. Build
+admission governs spawning, forwarding and sending. Purge and install
+are independent of build admission.
+
+The fixture node with the test switch on can receive with the master
+switch off. With both switches on it can build and send once finalized
+and unsuppressed. With the test switch off, master on fails startup. D-10
 (2026-12-18) settles the D-6 sub-option as refused-in-shipping (OQ-2
 option 1, the 09e behavior): there is no warn-and-flag predicate variant
 in this spec from r5 on. When not
@@ -2399,8 +2233,8 @@ permitted, §9.2's gated behavior applies: no binary snapshot dispatch, the
 JSON `InstallSnapshot` refusal stays byte-identical to today, and a v3 state
 file with a selected snapshot still loads (refusing to *start* would brick a
 node that once ran with snapshots; the gate governs new builds and peer
-installs, not recovery of durable state). `/status` exposes
-`snapshot_test_mode` beside `forward_test_mode`.
+installs, not recovery of durable state). The JSON field `snapshotTestMode`
+reports `snapshots_permitted()` beside `forwardTestMode`.
 
 ### 10.2 Limits (enforced before allocation, Rule S-6)
 
@@ -2432,53 +2266,27 @@ installs, not recovery of durable state). `/status` exposes
   done/total). From 09f (D-9) `/status` also carries
   `snapshotCluster: { receiveVersion, binaryVersion, finalized,
   confirmedVoters, buildActive, buildInactiveReason, peers: [{ nodeId,
-  receiveVersion, binaryVersion, state, observedAgeMs }] }`. The field
-  contract is exact (r5b; r5 left both questions open). Top-level
-  `receiveVersion` / `binaryVersion` describe *this* node;
-  `confirmedVoters` is the latched `confirmed_voters` set (§9.2,
-  including its removal pruning) and is `[]` while unfinalized;
-  **`peers` excludes self** — it lists every *other* effective voter
-  (effective voters minus this node; learners are not listed, matching
-  the §9.2 probe set), sorted by `nodeId` so the shape is stable for
-  golden JSON. Per-peer `state` is `confirmed` (fresh explicit `1`) /
-  `not-capable` (fresh explicit `0`) / `unknown` (no fresh response:
-  never observed, or the last response is older than the freshness
-  window) / `incapable-flagged` (D-3, which overrides the other three
-  for display while the flag lasts). Per-peer `receiveVersion`,
-  `binaryVersion` and `observedAgeMs` follow one rule in every state:
-  they carry the last successful `SnapshotCapability` response from
-  that peer, with `observedAgeMs` the age of that response in
-  milliseconds — **all three `null` iff that peer has never been
-  successfully observed** (in particular, a never-observed `unknown`
-  peer is exactly `{ receiveVersion: null, binaryVersion: null,
-  observedAgeMs: null }`). A peer that was observed and went stale
-  therefore reads `state: "unknown"` with its last `receiveVersion` /
-  `binaryVersion` retained and `observedAgeMs` past the freshness
-  window: the values are history for diagnosis, never confirmation
-  input — the §10.1 formula still only counts *fresh* `1`/`0`. (The
-  rejected alternative, `null` whenever `state == "unknown"`, would
-  blank exactly the staleness duration and last-seen version an
-  operator opens `/status` to find.) `buildInactiveReason` is `null`
-  when active, else one of `gate-not-permitted`, `build-switch-off`,
-  `awaiting-voter-confirmation`, `membership-unconfirmed`,
-  `incapable-voter-detected` (checked in that precedence, so the
-  operator always sees the outermost reason builds are off), where
-  `awaiting-voter-confirmation` means no latch has been written yet
-  (including the empty-effective-voter-set window, r5b §9.2) and
-  `membership-unconfirmed` means a latch exists but
-  `snapshot_finalized()` is currently `false` for a current-voter
-  reason — an empty (not yet known) current voter set, a current voter
-  outside the effective confirmed set, or a current voter freshly
-  advertising `0` (the per-peer `state` distinguishes these).
-  `finalized` reports the durable latch, `buildActive` the §10.1
-  effective predicate — the two differ exactly while a current voter
-  is unconfirmed, freshly not-capable, or flagged, which is the
-  field-diagnosis pair for "why did builds pause". As built
-  at 09e `/status` carries none of this (`RecoveryStatus` has only
-  `forwardTestMode` beside the recovery fields); the whole snapshot block
-  including `snapshotTestMode` lands in 09f. `/ready` semantics do not change: a node mid-install is
-  not ready until R3'/I5 publishes, because publishing is what makes its
-  state readable — same rule as startup recovery today.
+  receiveVersion, binaryVersion, state, observedAgeMs }] }`.
+  Top-level versions describe self. `peers` lists other effective voters
+  sorted by `nodeId`, excluding self and learners (`[]` for an empty or
+  self-only set). A fresh `1` gives `confirmed`, a fresh `0` gives
+  `not-capable`, and an absent, failed or stale observation gives
+  `unknown`. With no fresh response all three keys `receiveVersion`,
+  `binaryVersion` and `observedAgeMs` are present and `null`. Otherwise
+  report the response values and its age in milliseconds. D-3 overrides
+  the displayed state with `incapable-flagged` under the same field rules.
+  `confirmedVoters` lists `V ∩ C` in ID order for a matching durable
+  record, excluding pending revocations. Otherwise it is `[]`. Thus a
+  voter can remain confirmed and show `unknown` after a timeout.
+  `finalized` reports the durable latch and
+  `buildActive` the §10.1 effective predicate. `buildInactiveReason` is
+  `null` when active. Otherwise report the first applicable reason in order
+  — `gate-not-permitted`, `build-switch-off`, `awaiting-voter-confirmation`
+  (no latch), `membership-unconfirmed` (latched but `snapshot_finalized()`
+  false, including an empty set or pending rewrite), `incapable-voter-detected`
+  (D-3). As of 09e `RecoveryStatus` carries only `forwardTestMode` beside
+  recovery fields. These additions leave `/ready` unchanged. Readiness
+  still waits for R3'/I5 publication.
 - Perf counters follow the `PerfCounter` pattern
   (`crates/opendb-common/src/perf_timing.rs`): `raft.snapshot.build`,
   `raft.snapshot.encode`, `raft.snapshot.install_decode`,
@@ -2511,7 +2319,7 @@ installs, not recovery of durable state). `/status` exposes
 | F-13 | Slow background build superseded by a newer leader snapshot install before B5 | B5 supersede check aborts the build silently (new file unlinked unless it is the selected path), selection never moves backwards (§6.3) | Next trigger builds from the installed state |
 | F-14 | Second snapshot selects before the first one's WAL rotation ran; first generation already unlinked | `wal_base` still names the first boundary; startup validates the unrotated middle by count + tail + CRCs (§8.6 R1'(b)); next rotation jumps `wal_base` to the newest selection | Automatic; rotation retried at startup/B5/P2 |
 | F-15 | Peer marked snapshot-incapable (explicit pre-lot refusal only) | Builds suppressed + watchdog paused on this node (D-3 damage limiter behind D-9 finalization, §9.2); purge never errors for policy; already-scheduled purge from the pre-flag snapshot still runs and the peer stalls until upgraded. Before finalization this state is unreachable as damage (no build has run); it matters only post-finalization | Upgrade the peer; restart clears the per-process flag (the D-9 latch itself is durable and unaffected) |
-| F-16 | Cluster armed but unfinalized, latch corrupt, or current voter unconfirmed (09f, D-9) | No builds/sends; receiver/install/purge-after-install unaffected; `/status` `snapshotCluster.buildInactiveReason` names the blocker per voter. A corrupt `snapshot-cluster-version.json` (present but unreadable/invalid) fails startup before mutation — never silently treated as unfinalized | Upgrade/confirm the blocking voter (prober finalizes automatically); repair or explicitly delete a corrupt latch file and let re-finalization re-derive it |
+| F-16 | Empty membership, missing confirmation or latch failure (09f, D-9) | Builds and sends pause. See `snapshotCluster.buildInactiveReason`, `peers` and `lastError`. Install and purge remain independent. An invalid latch aborts startup before recovery (§8.6) | Confirm the voter or fix the write failure. Repair or explicitly delete a corrupt latch while stopped so the prober can finalize again |
 
 ## 12. Build plan (ODB-RAFT-09a..09g)
 
@@ -3056,56 +2864,41 @@ to the as-built shape:
   build-gate fixtures is not consumed by §6.3 case-3 preflight refusals
   (a refused spawn must leave the permit for the build the test meant to
   park). Each item lands with the test that fails without it.
-- **Change.** `SnapshotConfig` (including `binary_version`, §10.1) +
-  `NodeConfig` env knobs (§10.1, including the chunk-size startup bound)
-  threaded through `RootRange::new_raft_backed_with_commit_delay` into
-  `root_range_raft_config()` and `SnapshotRuntimePolicy`, replacing
-  `SnapshotGates::default_for_build()` as the production source (fixture
-  setters stay test-only; DEV-5 auto-enable removed), the D-6/D-10 gate
-  (`validate_snapshot_gates()` + `OPENDB_TEST_RAFT_SNAPSHOTS` + `/status`
-  `snapshot_test_mode`, §10.1, refused-in-shipping with no warn variant —
-  nothing snapshot-related reaches a shipping binary before this lands),
-  `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog as specified in
-  §6.1 (retained-log + WAL-suffix byte accounting that arms
-  `snapshot_byte_threshold` from config; store-side coalesced flag drained
-  by the harness forwarder's predicate loop, never a single-shot trigger —
-  the forwarder never clears the flag; case-3 spawn/preflight and the B5
-  stale-clear consume it, §6.3 — `apply()` never holds a `Raft` handle —
-  edge-triggered with the build-failure re-arm one threshold past the
-  failure point), the **D-9 finalized-cluster mechanism** (§9.2:
-  `SnapshotCapability` JSON peer-RPC advertisement answered in every
-  build; harness prober task with per-voter freshness over the effective
-  membership; monotonic `snapshot-cluster-version.json` latch loaded and
-  validated at the top of `open_with_policy`, before
-  `RootRangeRaftStoreState::load` (r5b); §10.1 effective
-  `snapshot_build_enabled()` = configured && finalized && !suppressed at
-  its three existing call sites), D-3 incapable-peer **build suppression**
-  as the post-finalization damage limiter (§9.2: flag only on the
-  receiver's explicit JSON `Fatal` refusal — never on probe non-response,
-  explicit capability `0`, EOF, or the sender's local `Unreachable`;
-  `try_create_snapshot_builder` deferral + watchdog pause;
-  UNVERIFIED-5 stays retired), background-build observability
-  (`snapshot_build_failures`, `lastError`, build/rotation state),
-  `/status` snapshot + `snapshotCluster` blocks + perf counters + tracing
-  events (§10.3, including finalize/suppress/resume transitions), upgrade
-  runbook section in this spec's companion note or `docs/roadmap/`
-  (declare the path in the lot scope) covering phase 1/2, finalization
-  observation on `/status`, the no-force rule for unreachable voters, and
-  latch-file backup/reset handling.
+- **Change.** Thread `SnapshotConfig` from `NodeConfig` via
+  `new_raft_backed_with_commit_delay`. Preserve `new_raft_backed` with
+  `SnapshotConfig::default_for_build()` (§10.1). Validate gates and chunk
+  bounds before binding (D-6/D-10). Arm `LogsSinceLast` and the §6.1
+  byte watchdog from configuration. Preserve requests on disabled Case 3
+  and wake the B6 retry loop for due work on activation (§9.2).
+  Answer `SnapshotCapability` in every build. Probe the non-empty
+  effective voter set and reconcile the durable latch on membership
+  and capability changes (§9.2). Validate `snapshot-cluster-version.json`
+  at the top of `open_with_policy` before `RootRangeRaftStoreState::load`.
+  Apply §10.1 at the three existing call sites. Set D-3 suppression
+  only on the receiver's explicit JSON `Fatal` refusal (§9.2).
+  Expose `snapshot_build_failures`, `lastError`, build/rotation state,
+  both `/status` blocks, perf counters and tracing events, including
+  finalization, suppression and resumption (§10.3). Document both
+  upgrade phases, status checks, the no-force rule for unreachable
+  voters and latch backup/reset in the companion note or `docs/roadmap/`
+  (declare the path in the lot scope).
 - **Files.** `crates/opendb-node/src/config.rs`,
-  `crates/opendb-node/src/main.rs` / `database.rs` (threading + pre-bind
-  gate call only), `crates/opendb-node/src/health.rs`,
+  `crates/opendb-node/src/main.rs` (threading + pre-bind validation),
+  `crates/opendb-node/src/health.rs`. The `database.rs` and `pgwire.rs`
+  constructor tests stay unchanged. Consensus changes cover
   `crates/opendb-consensus/src/lib.rs` (build-constant/assertion surface
   only, if the gate needs it — declare before touching), `raft.rs`
   (capability RPC, prober, latch, predicates, policy/watchdog),
-  `root_range.rs` (config threading + status/fixture accessors).
-- **Acceptance (unit + behavior).** Config parse/validation table tests
-  (existing style in `config.rs`); **gate matrix** over both switches
+  `root_range.rs` (config threading, status/fixture accessors and the
+  direct commit-delay constructor test).
+- **Acceptance (unit + behavior).** Check both constructor paths, default
+  gates and nonzero commit-delay rejection. Test config parsing and the
+  **gate matrix** over both switches
   (§10.1, D-10 — no warn-variant cell exists): shipping build refuses
   `OPENDB_RAFT_SNAPSHOTS=on` and `OPENDB_TEST_RAFT_SNAPSHOTS=on` (each
   alone and together) before binding, fixture build refuses
   `OPENDB_RAFT_SNAPSHOTS=on` while the test switch is off, accepts the
-  test switch and reports `snapshot_test_mode: true`, gated receiver
+  test switch and reports `snapshotTestMode: true`, gated receiver
   keeps the byte-identical pre-lot JSON refusal and serves no binary
   dispatch (but *does* answer `SnapshotCapability` with `0`); with the
   test switch `off` (not-permitted), byte-for-byte pre-lot behavior
@@ -3126,60 +2919,67 @@ to the as-built shape:
   manual trigger (the r4 single-shot-drain regression), a crossing
   already covered by an in-flight build's B5 selection spawns no
   redundant immediate rebuild, and a full threshold accrued during that
-  encode does. **D-9 acceptance:** capability frame round-trip (permitted
-  `1`, unpermitted `0`, unknown fields rejected, oversized frames refused
-  before allocation); prober treats old-binary decode-close, EOF and
-  timeout as `unknown` (never confirmed, never D-3-flagged) with backoff;
-  latch persists atomically, is loaded at the top of
-  `open_with_policy` before `RootRangeRaftStoreState::load`, and a corrupt
-  latch fails startup with WAL, `raft-state.json`, snapshot files and
-  orphans byte-identical to before the attempt (r5b), and no path rewrites `true` to
-  `false` (restart, probe loss and latch-repersist tests); predicate unit
-  matrix over configured × latch × current-voter confirmation × D-3 flag
+  encode does.
+- **D-9 acceptance.** Round-trip capability frames (`1` permitted, `0`
+  gated). Reject unknown fields and refuse oversized frames before
+  allocation. Treat decode-close, EOF and timeout as `unknown` with
+  backoff. Verify atomic persistence and strict latch validation at the
+  top of `open_with_policy` before `RootRangeRaftStoreState::load`. Reject
+  unreadable or malformed latches, unknown fields, false finalization,
+  wrong version, empty `confirmed_voters` and invalid membership or
+  revocation data even with the gate off. Seed a truncatable WAL tail,
+  a migration or pending intent and reclaimable orphans. Require
+  byte-identical `raft-state.json`, `commit.wal`, snapshot and orphan
+  files, no publication and no serving. Test absence separately.
+  Exercise configured × latch × current-voter confirmation × D-3 flag
   at all three call sites (case-3 `None`, `full_snapshot` `Unreachable`,
-  watchdog non-actionable) plus a grep-proven negative space (no
-  finalized/capability read inside `purge()` or `install_snapshot`, §9.2);
-  3-node mixed cluster on real peer listeners: two voters capable + armed,
-  one voter answering capability `0` (gated-off fixture) — no snapshot is
-  ever selected, purge never advances, apply/replication stay green and
-  `/status` reports `awaiting-voter-confirmation` naming the blocker;
-  flip the last voter capable at runtime (gate setters) and, separately,
-  by rolling restart with the switch on — every voter latches, builds
-  start without further operator action, files bound; kill the leader
-  after latching and assert the new leader builds from its own latch,
-  and a voter restarted *without* its latch file (deleted while stopped)
-  re-derives finalization by probing before its first build and never
-  builds in between; an unconfirmed-voter predicate test over a
-  hand-built effective membership larger than `confirmed_voters` pauses
-  builds with `membership-unconfirmed` and resumes (with latch
-  re-persist) once confirmed (full join/promotion flow is 09g, DEV-8).
-  **r5b acceptance:** an uninitialized node (empty effective voter set,
-  before `initialize_cluster()` or a join snapshot) with both switches on
-  never finalizes and never writes a latch, and a latch decoding with an
-  empty `confirmed_voters` is refused at startup; a voter removed from the
-  effective membership is pruned from `confirmed_voters` (latch
-  re-persisted, `finalized` stays `true`), and re-adding that node ID
-  pauses builds with `membership-unconfirmed` until it re-confirms; a
-  fresh capability `0` from a latched voter pauses builds while a stale or
-  unknown probe does not; thresholds crossed while builds were inactive
-  (pre-finalization `LogsSinceLast` attempts that advanced openraft's
-  `snapshot_tried_at`, and predicate-only case-3 refusals) do not strand
-  the first post-finalization build — finalization (or resumption) nudges
-  one build without another threshold of growth or a manual trigger;
-  `/status` `snapshotCluster` edge cases (uninitialized, single-node
-  self-confirmed, removed voter) match the golden JSON.
-  **Suppression acceptance:** an incapable-flagged voter (explicit JSON
-  refusal injected post-finalization) stops new snapshot selections and
-  purge progress *without* any purge error and with the leader alive,
-  while an EOF-flapping peer, a capability-`0` peer, a probe-unknown peer
-  and the sender's own local `Unreachable` never set the flag (four
-  separate negative tests, §9.2/DEV-4). `trigger_snapshot_fixture` no
-  longer flips gates (builds-off stays builds-off unless the test sets
-  gates). `/status` golden JSON includes the snapshot and
-  `snapshotCluster` blocks (including `finalized: true` with
-  `buildActive: false` + reason while a voter is unconfirmed); startup
-  refusal on invalid knob values (including out-of-bound chunk sizes)
-  happens before any bind.
+  watchdog non-actionable). Check by grep that `purge()` and
+  `install_snapshot` read no finalization or capability state (§9.2).
+  Run a three-node mixed cluster with real peer listeners. Arm two
+  capable voters and have one gated fixture advertise `0`. Require no
+  selection or purge, healthy apply and replication, and
+  `awaiting-voter-confirmation` with the blocker visible in `peers`.
+  Make the last voter capable and armed via fixture setters and,
+  separately, by rolling restart. Require every voter to latch, due builds
+  to start automatically and files to stay bounded under further writes.
+  Kill the leader and check that its successor uses its own latch. Delete
+  one stopped voter's file and require re-finalization before it builds.
+  Add an unknown voter to synthetic membership. Require
+  `membership-unconfirmed` until its confirmation is durable.
+- **r5b acceptance.** Before initialization, genesis receipt or a join
+  snapshot, run the armed prober with no voters. Assert no latch, build
+  or send and `awaiting-voter-confirmation`. With an existing latch,
+  assert `membership-unconfirmed` and preserve the file. Recheck after
+  membership arrives, including the self-only case.
+  Prune a removed ID and re-add it within the freshness window. Test
+  late replies and a missed removal across restart. Require a new `1`
+  before resuming. An explicit `0` on a continuing voter must pause
+  builds and sends through expiry and, once persisted, across restart.
+  Inject a rewrite failure and check that the node remains paused until
+  the retry succeeds and all voters qualify. Probe loss alone on a
+  confirmed voter leaves builds active. No rewrite clears `finalized`.
+  Repeat the mixed-cluster test with **writes stopped before activation**.
+  Check exactly `N` applied entries with no selection (index `N-1`) and
+  byte threshold zero, a byte-only crossing and simultaneous crossings.
+  In the count cases defer Case 3 after `snapshot_tried_at` advances.
+  For a pending byte request verify that inactive Case 3 preserves it
+  without spinning. Race activation with a queued `BuildSnapshotDone(None)`.
+  Require one due build without new writes or a manual trigger. Repeat on
+  resumption, with apply lag and with a prior selection. Below both
+  thresholds expect no extra build.
+- **Suppression acceptance.** Inject an explicit JSON refusal after
+  finalization. Require no new spawns or sends. Scheduled purge succeeds
+  and the leader stays alive. Test four negatives separately (§9.2/DEV-4).
+  EOF, capability `0`, missing probe replies and the sender's local
+  `Unreachable` must never set D-3. `trigger_snapshot_fixture` preserves
+  the gates.
+- **Status acceptance.** Check golden `/status` JSON for both snapshot
+  blocks, reason precedence, `finalized: true` with `buildActive: false`,
+  sorted peers excluding self, learners and removed IDs, and three
+  explicit nulls for never-seen and stale replies. With no voters both
+  arrays are empty. A finalized single voter reports `peers: []` and
+  `confirmedVoters: [self]`. Invalid knobs, including chunk sizes outside
+  the allowed range, fail before bind.
 - **Gates.** `make lint`, `make test`, `make test-node`,
   `make check-no-python`, `make scope-check`.
 
@@ -3193,9 +2993,9 @@ to the as-built shape:
   snapshot, wrong-cluster refusal. D-9 interplay (§9.2): promotion
   requires a fresh `SnapshotCapability` confirmation for the candidate
   before `change_membership`; the leader never sends a snapshot to a
-  learner that has not advertised `1`; a newly promoted voter outside
-  `confirmed_voters` pauses builds (`membership-unconfirmed`) until
-  confirmed and the latch re-persists. No operator change; the k3s manifests
+  learner without a fresh `1`. Prune removals and require confirmation
+  for new and returning voters before resuming on each node (§9.2).
+  No operator change. The k3s manifests
   stay as-is unless a verification-only assertion needs a knob (declare
   any `deploy/**` path explicitly — default scope for this lot excludes
   manifests).
@@ -3218,10 +3018,11 @@ to the as-built shape:
   (promotion refused/blocked until the learner advertises capability `1`;
   a capability-`0` learner fixture is never sent a snapshot and never
   promoted, voters unaffected), serves linearizable reads after promotion
-  only, and — with the cluster armed — builds pause with
-  `membership-unconfirmed` from promotion until the new voter's
-  confirmation lands in every voter's latch; wrong
-  `--initial-peers` learner rejected at install. Rolling upgrade drill:
+  only. Each armed node reports `membership-unconfirmed` until it
+  persists the promoted voter's confirmation. Repeat after removal
+  and re-addition of the same ID. An armed joiner with no effective
+  voters cannot latch before receiving membership. Reject a learner
+  with wrong `--initial-peers` at install. Rolling upgrade drill:
   pre-lot binary cluster -> phase 1 -> arm -> finalize (assert no build or
   purge before the last voter's advertisement, D-9) -> purge -> old-binary
   node cannot start on the new data dir (asserted failure, documented door).
@@ -3338,7 +3139,7 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   stays green. A future openraft upgrade that changes this contract must
   re-verify §2.5 before any of it is relaxed.
 
-## Revision r2 — review disposition (with parts r3, r4 and r5)
+## Revision r2 — review disposition (with parts r3, r4, r5 and r5b)
 
 r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
 5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
@@ -3499,26 +3300,26 @@ first-purge window by operator assertion error; dead voters are removed
 via membership instead — §12 deferred list). No new owner question arises
 from r5.
 
+### r5b disposition
 
-### Part r5b — cross-family review of r5 (Hydrogen)
+The Hydrogen findings below follow the review packet's order for r5
+(`586d7c0`). Repository line references use its `41cfd3c` base. The
+openraft references use the Cargo registry sources pinned at 0.10.2.
+Verification was by source inspection. The §12 regressions are planned
+for 09f/09g.
 
-Hydrogen reviewed r5 (commit 586d7c0) against the merged code and the
-vendored `openraft-0.10.2` sources and returned CHANGES with three P1 and
-two P2 findings; it confirmed the as-built deviations DEV-1..DEV-8, D-10
-consistency across §9.2/§10.1/§12/§14 and compatibility with D-1..D-8.
-All five findings are accepted. Docs-only; no cargo build was run.
+| Finding | Disposition | Sections changed | Verification |
+|---|---|---|---|
+| R5-P1-1 — Thresholds crossed before activation | Accepted. Preserve pending work and retry on activation. | §§6.1, 6.3, 9.2, 10.1, 12 (09f) | `raft.rs:4592-4599` clears the pending flag. Openraft `core/raft_core.rs:1102-1115` advances `snapshot_tried_at` before `core/sm/worker.rs:235-240` can defer. `config/config.rs:134-141` counts next indices. `engine/handler/snapshot_handler/mod.rs:43-54` can drop a single trigger, which the B6 loop retries (`raft.rs:5777`). |
+| R5-P1-2 — Empty effective membership | Accepted. Require a non-empty voter set. | §§9.2, 10.1, 10.3, 11 F-16, 12 (09f/09g) | `raft.rs:380-403` starts the harness before `main.rs:281-292` calls initialization. Openraft `membership/membership.rs:67-72,244-246` yields no voters by default. A configured peer list cannot prove membership. |
+| R5-P1-3 — Corrupt latch detected too late | Accepted. Validate before store load in every gate mode. | §§3 S-7, 8.6, 9.2, 11 F-16, 12 (09f) | `raft.rs:2261-2315` calls load, orphan reclaim and rotation before `Raft::new`. Load can truncate the WAL (`2559`) and persist state (`2659`). |
+| R5-P2-1 — Reused voter IDs and ambiguous predicate | Accepted. Prune removals, scope evidence to membership and revoke on an explicit `0`. | §§9.2, 10.1, 10.3, 12 (09f/09g) | Openraft `core/raft_core.rs:935` exports effective membership. `membership/stored_membership.rs:74,106` exposes its log ID and voter IDs. A set of IDs alone cannot distinguish re-entry. `raft/snapshot.rs:158-163,991` carries membership, with no capability evidence. |
+| R5-P2-2 — Constructor defaults and status fields | Accepted. Retain the short constructor and define peer filtering and nulls. | §§10.1, 10.3, 12 (09f) | `root_range.rs:385-398` delegates with default delay. `main.rs:281`, `database.rs:3814` and `pgwire.rs:4557` use the two signatures. `raft.rs:111-128` defines build defaults. `config.rs:163` and `health.rs:154-174` show the existing gate and camelCase status conventions. |
 
-| Finding | Disposition | Where r5b addresses it |
-|---|---|---|
-| R5-P1-1 Empty effective voter set before `initialize_cluster()` / join snapshot allows vacuous finalization | Accepted | §9.2 finalization requires a non-empty effective voter set; latch with empty `confirmed_voters` refused at startup; §12 09f r5b acceptance |
-| R5-P1-2 Latch load "before `Raft::new`" still permits WAL/state/orphan mutation before corrupt-latch rejection | Accepted | §9.2 latch loaded and validated at the top of `open_with_policy`, before `RootRangeRaftStoreState::load` (R2'/R3', orphan reclaim, WAL rotation all follow); §12 09f Change and Acceptance (byte-identical files after a refused start) |
-| R5-P1-3 Pre-finalization `LogsSinceLast` advances `snapshot_tried_at` and Case 3 clears `watchdog_pending`, stalling builds after finalization | Accepted | §6.3 case 3 keeps `watchdog_pending` on a predicate-only refusal; §9.2 finalization/resumption nudge; §12 09f r5b acceptance |
-| R5-P2-1 `confirmed_voters` not pruned on removal; ambiguous §10.1 predicate phrasing | Accepted | §9.2 rules (a)-(c): current-voter subset, removal prunes, fresh `0` subtracts while stale/unknown does not; §10.1 predicate restated; §12 09f r5b acceptance |
-| R5-P2-2 `RootRange::new_raft_backed` default boundary and `/status` `snapshotCluster` edge cases | Accepted | §10.1 exact default boundary; §10.3 `snapshotCluster` edge cases; §12 09f golden JSON cases |
-
-No new owner question arises from r5b: every fix narrows behavior inside
-D-9 as decided and adds no `Fatal` path (purge and install still never
-read the latch or capability state).
+The ODB-RAFT-15 changes on `fe4281a` add a one-shot fixture permit.
+Without a permit, Case 3 still clears the flag (`raft.rs:4935-4957`).
+Store open still calls load first (`2606-2620`). Neither change resolves
+the corresponding P1.
 
 ## Open questions for the owner (r2) — closed in r5 (2026-12-18)
 
@@ -3712,7 +3513,8 @@ on a decision's surface before the owner answers.
   `OPENDB_RAFT_SNAPSHOTS=on` and serve no snapshot receiver (binary
   dispatch unserved, JSON refusal byte-identical to pre-lot); the
   fixture build grants permission only through
-  `OPENDB_TEST_RAFT_SNAPSHOTS` with `snapshot_test_mode` on `/status`.
+  `OPENDB_TEST_RAFT_SNAPSHOTS` with `snapshot_test_mode` serialized as
+  `snapshotTestMode` on `/status`.
   This is the merged 09e behavior and the forwarding gate's posture (one
   mental model, no unauthenticated state-replacement endpoint in
   production binaries). Rejected: option 2 (warn + `/status` flag with
