@@ -1645,10 +1645,14 @@ impl RootRangeRaftHarness {
                 "refusing snapshot install while store requires recovery".to_owned(),
             ));
         }
-        // Re-check the policy gate immediately before calling openraft so a
-        // mid-transfer gate flip refuses connection-side instead of hitting
-        // the defense-in-depth `Err` inside `install_snapshot` (Rule S-8).
-        if !self.policy.snapshots_permitted() {
+        // Capture the policy gate decision ONCE immediately before calling
+        // openraft: a mid-transfer gate flip refuses connection-side here,
+        // and once admitted (`install_permitted == true`), the handle carries
+        // that decision into `RaftStateMachine::install_snapshot` so a gate
+        // flip between this check and SM execution can never surface an `Err`
+        // (Fatal::StorageError) to openraft (Rule S-8).
+        let install_permitted = self.policy.snapshots_permitted();
+        if !install_permitted {
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(
@@ -1674,6 +1678,7 @@ impl RootRangeRaftHarness {
                         file,
                         loan: None,
                         staging_path: Some(staging_path),
+                        install_permitted,
                     },
                 },
             )
@@ -1851,6 +1856,32 @@ struct SnapshotFile {
     /// `install_full_snapshot` (design §§5.3, 8.2/8.3 I2); `None` for
     /// lent local generations.
     staging_path: Option<PathBuf>,
+    /// Gate admission captured once by the receiver right before calling
+    /// `raft.install_full_snapshot`: once admitted, `install_snapshot`
+    /// never returns `Err` for a later runtime gate flip (Rule S-8).
+    install_permitted: bool,
+}
+
+impl SnapshotFile {
+    #[cfg(test)]
+    fn from_file(file: fs::File) -> Self {
+        Self {
+            file,
+            loan: None,
+            staging_path: None,
+            install_permitted: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_staging(file: fs::File, staging_path: PathBuf) -> Self {
+        Self {
+            file,
+            loan: None,
+            staging_path: Some(staging_path),
+            install_permitted: false,
+        }
+    }
 }
 
 impl Debug for SnapshotFile {
@@ -1860,6 +1891,7 @@ impl Debug for SnapshotFile {
             .field("file", &self.file)
             .field("loaned", &self.loan.is_some())
             .field("staged", &self.staging_path.is_some())
+            .field("install_permitted", &self.install_permitted)
             .finish()
     }
 }
@@ -1945,6 +1977,7 @@ impl SnapshotGeneration {
                 counter: Arc::clone(&self.loans),
             }),
             staging_path: None,
+            install_permitted: false,
         })
     }
 }
@@ -4687,7 +4720,12 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         meta: &RootRangeSnapshotMeta,
         snapshot: Self::SnapshotData,
     ) -> Result<(), std::io::Error> {
-        if !self.policy.snapshots_permitted() {
+        // Receiver-admitted installs carry `install_permitted = true` captured
+        // once before `install_full_snapshot` so a concurrent runtime gate flip
+        // between admission and SM execution never returns `Err` to openraft
+        // (Rule S-8). Direct callers without that admission token still honor
+        // the live gate as defense-in-depth.
+        if !snapshot.install_permitted && !self.policy.snapshots_permitted() {
             return Err(snapshots_disabled_error());
         }
         #[cfg(any(test, feature = "test-forward-auth"))]
@@ -4713,6 +4751,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             file,
             loan: _loan,
             staging_path,
+            install_permitted: _,
         } = snapshot;
         let expected_meta = meta.clone();
         let dir_for_i1 = dir.clone();
@@ -7714,13 +7753,11 @@ mod tests {
                 last_log_id: None,
                 last_membership: StoredMembership::default(),
             },
-            snapshot: SnapshotFile {
-                file: fs::File::open("/dev/null")
+            snapshot: SnapshotFile::from_file(
+                fs::File::open("/dev/null")
                     .await
                     .expect("open dummy snapshot"),
-                loan: None,
-                staging_path: None,
-            },
+            ),
         };
         let err = client
             .full_snapshot(
@@ -7861,11 +7898,9 @@ mod tests {
                         )),
                         last_membership: StoredMembership::default(),
                     },
-                    snapshot: SnapshotFile {
-                        file: fs::File::open(&corrupt_path).await.expect("open corrupt"),
-                        loan: None,
-                        staging_path: None,
-                    },
+                    snapshot: SnapshotFile::from_file(
+                        fs::File::open(&corrupt_path).await.expect("open corrupt"),
+                    ),
                 };
                 let err = client
                     .full_snapshot(
@@ -7901,11 +7936,9 @@ mod tests {
                         )),
                         last_membership: StoredMembership::default(),
                     },
-                    snapshot: SnapshotFile {
-                        file: fs::File::open(&corrupt_path).await.expect("open corrupt"),
-                        loan: None,
-                        staging_path: None,
-                    },
+                    snapshot: SnapshotFile::from_file(
+                        fs::File::open(&corrupt_path).await.expect("open corrupt"),
+                    ),
                 };
                 let resp = client
                     .full_snapshot(
@@ -11802,11 +11835,7 @@ mod tests {
             let err = sm
                 .install_snapshot(
                     &snap_meta,
-                    SnapshotFile {
-                        file: fs::File::open(&staging).await.unwrap(),
-                        loan: None,
-                        staging_path: Some(staging),
-                    },
+                    SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
                 )
                 .await
                 .expect_err("injected crash after I2");
@@ -11839,11 +11868,7 @@ mod tests {
             let err = sm
                 .install_snapshot(
                     &snap_meta,
-                    SnapshotFile {
-                        file: fs::File::open(&staging).await.unwrap(),
-                        loan: None,
-                        staging_path: Some(staging),
-                    },
+                    SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
                 )
                 .await
                 .expect_err("injected crash after I4.1");
@@ -11893,11 +11918,7 @@ mod tests {
             let err = sm
                 .install_snapshot(
                     &snap_meta,
-                    SnapshotFile {
-                        file: fs::File::open(&staging).await.unwrap(),
-                        loan: None,
-                        staging_path: Some(staging),
-                    },
+                    SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
                 )
                 .await
                 .expect_err("injected crash after I4.2");
@@ -12063,11 +12084,7 @@ mod tests {
         std::fs::write(&staging, &l2_bytes).unwrap();
         sm.install_snapshot(
             &l2_meta,
-            SnapshotFile {
-                file: fs::File::open(&staging).await.unwrap(),
-                loan: None,
-                staging_path: Some(staging),
-            },
+            SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
         )
         .await
         .expect("install L_2");
@@ -12171,11 +12188,7 @@ mod tests {
             let mut sm = follower.store.clone();
             sm.install_snapshot(
                 &term2_meta,
-                SnapshotFile {
-                    file: fs::File::open(&staging).await.unwrap(),
-                    loan: None,
-                    staging_path: Some(staging),
-                },
+                SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
             )
             .await
             .expect("install overwrites different-term residue");
@@ -12224,11 +12237,10 @@ mod tests {
             let mut sm = follower.store.clone();
             sm.install_snapshot(
                 &term2_meta,
-                SnapshotFile {
-                    file: fs::File::open(&staging).await.unwrap(),
-                    loan: None,
-                    staging_path: Some(staging.clone()),
-                },
+                SnapshotFile::from_staging(
+                    fs::File::open(&staging).await.unwrap(),
+                    staging.clone(),
+                ),
             )
             .await
             .expect("install keeps lent same-ID file");
@@ -12300,11 +12312,7 @@ mod tests {
             let mut sm = follower.store.clone();
             sm.install_snapshot(
                 &term2_meta,
-                SnapshotFile {
-                    file: fs::File::open(&staging).await.unwrap(),
-                    loan: None,
-                    staging_path: Some(staging),
-                },
+                SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
             )
             .await
             .expect("install overwrites lent file whose selection fields disagree");
@@ -12363,11 +12371,7 @@ mod tests {
         let mut sm = follower.store.clone();
         sm.install_snapshot(
             &snap_meta,
-            SnapshotFile {
-                file: fs::File::open(&staging).await.unwrap(),
-                loan: None,
-                staging_path: Some(staging),
-            },
+            SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
         )
         .await
         .expect("empty-WAL install must take I4 shortcut without entering I4.1");
@@ -12431,11 +12435,7 @@ mod tests {
         let err = sm
             .install_snapshot(
                 &snap_meta,
-                SnapshotFile {
-                    file: fs::File::open(&staging).await.unwrap(),
-                    loan: None,
-                    staging_path: Some(staging),
-                },
+                SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
             )
             .await
             .expect_err("empty-WAL truncate failure must return Err");
@@ -12490,11 +12490,7 @@ mod tests {
             let err = sm
                 .install_snapshot(
                     &snap_meta,
-                    SnapshotFile {
-                        file: fs::File::open(&staging).await.unwrap(),
-                        loan: None,
-                        staging_path: Some(staging),
-                    },
+                    SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
                 )
                 .await
                 .expect_err("injected I4.3 persist failure");
@@ -12591,11 +12587,7 @@ mod tests {
         let mut sm = follower.store.clone();
         sm.install_snapshot(
             &l2_meta,
-            SnapshotFile {
-                file: fs::File::open(&staging).await.unwrap(),
-                loan: None,
-                staging_path: Some(staging),
-            },
+            SnapshotFile::from_staging(fs::File::open(&staging).await.unwrap(), staging),
         )
         .await
         .expect("install L_2 while L_1 build is parked");
@@ -13119,11 +13111,7 @@ mod tests {
             vote,
             openraft::storage::Snapshot {
                 meta: meta.clone(),
-                snapshot: SnapshotFile {
-                    file: fs::File::open(&snap_path).await.unwrap(),
-                    loan: None,
-                    staging_path: None,
-                },
+                snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
             },
             async move {
                 let _ = cancel_rx.await;
@@ -13147,11 +13135,7 @@ mod tests {
                 vote,
                 openraft::storage::Snapshot {
                     meta: meta.clone(),
-                    snapshot: SnapshotFile {
-                        file: fs::File::open(&snap_path).await.unwrap(),
-                        loan: None,
-                        staging_path: None,
-                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
                 },
                 futures::future::pending(),
                 RPCOption::new(std::time::Duration::from_secs(5)),
@@ -13171,11 +13155,7 @@ mod tests {
                 vote,
                 openraft::storage::Snapshot {
                     meta,
-                    snapshot: SnapshotFile {
-                        file: fs::File::open(&snap_path).await.unwrap(),
-                        loan: None,
-                        staging_path: None,
-                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
                 },
                 futures::future::pending(),
                 RPCOption::new(std::time::Duration::from_secs(5)),
@@ -13604,6 +13584,118 @@ mod tests {
             .await
             .expect("core stays alive after mid-transfer gate disable");
         submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_receiver_gate_flip_after_recheck_before_sm_install_never_stops_core() {
+        let dir = tempfile::tempdir().expect("p2-3 residual gate flip tempdir");
+        let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+        let committed_now = follower.published_prefix().last_applied.unwrap();
+        let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+        let valid_replay = follower
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        follower.raft.runtime_config().elect(false);
+
+        let snap_index = committed_now.index + 3;
+        let snap_log_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            snap_index,
+        );
+        let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+            snap_log_id,
+            valid_membership.clone(),
+            &[0],
+            1,
+            &valid_replay,
+        );
+
+        // Hold the exact window AFTER the receiver's `snapshots_permitted()`
+        // admission check and BEFORE `raft.install_full_snapshot` / SM
+        // `install_snapshot` runs.
+        let pre_core_pause = follower.pause_before_install_full_snapshot().await;
+        let entered = follower.install_pre_core_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let snap_header = BinarySnapshotHeader {
+            transfer_id: "p2-3-post-recheck-gate-flip".to_owned(),
+            vote: RootRangeVote::new_committed(10, 1),
+            meta: RootRangeSnapshotMeta {
+                last_log_id: Some(snap_log_id),
+                last_membership: valid_membership,
+            },
+            total_len: snap_bytes.len() as u64,
+            file_crc32: snap_crc,
+        };
+        let install_task = tokio::spawn(async move {
+            send_raw_binary_snapshot(addr, snap_header, &snap_bytes, 256).await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("receiver reached post-recheck / pre-SM window");
+
+        // Flip `snapshots_permitted` off AFTER admission and BEFORE SM
+        // `install_snapshot` executes: Rule S-8 forbids returning Err to
+        // openraft for this gate flip.
+        follower.set_snapshot_gates(SnapshotGates::disabled());
+        drop(pre_core_pause);
+
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(10), install_task)
+            .await
+            .expect("admitted install finishes")
+            .expect("install task joined")
+            .expect("admitted install succeeds despite post-recheck gate flip");
+        assert!(ack.installed, "final ack must report installed=true");
+        assert_eq!(follower.install_snapshot_call_count(), 1);
+        assert_eq!(follower.published_prefix().last_applied, Some(snap_log_id));
+        assert!(
+            !follower.store.state.0.lock().await.apply_failed,
+            "post-recheck gate flip must never mark apply_failed or stop RaftCore"
+        );
+
+        // A subsequent binary transfer now sees the disabled gate at prologue.
+        let mut rejected_stream = TcpStream::connect(addr).await.unwrap();
+        rejected_stream
+            .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rejected_stream.read(&mut buf),
+        )
+        .await
+        .expect("disabled binary prologue closes promptly")
+        .unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "subsequent binary snapshot connection must close when gate is disabled"
+        );
+
+        // Core must stay alive and apply fresh writes.
+        follower.raft.runtime_config().elect(true);
+        follower
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("core stays alive after post-recheck gate flip");
+        submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
+        assert!(
+            follower
+                .published_prefix()
+                .last_applied
+                .is_some_and(|id| id.index > snap_log_id.index),
+            "fresh write must apply cleanly after post-recheck gate flip"
+        );
         follower.shutdown().await.unwrap();
     }
 
