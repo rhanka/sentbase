@@ -11176,6 +11176,35 @@ mod tests {
             .expect("3-node cluster elects a leader")
         }
 
+        async fn submit_record(&self, record: CommitRecord) {
+            // Under parallel test CPU load, OpenRaft 0.10.2 can momentarily
+            // reject `client_write` with `ForwardReason::LeaseExpired`
+            // (`NotLeader { leader_id: None, .. }`) before appending anything
+            // if a heartbeat was briefly delayed. Retry until the leader lease
+            // refreshes.
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let leader_id = self.wait_for_leader().await;
+                let leader = self.node(leader_id);
+                match leader
+                    .submit(RootRangeCommand {
+                        records: vec![record.clone()],
+                        base_records: None,
+                    })
+                    .await
+                {
+                    Ok(response) => {
+                        assert_eq!(response, RootRangeResponse::Applied);
+                        return;
+                    }
+                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("submit cluster snapshot test record: {err}"),
+                }
+            }
+        }
+
         async fn stop_node(&mut self, id: usize) {
             if let Some(handle) = self.servers[id].take() {
                 handle.abort();
@@ -11333,9 +11362,13 @@ mod tests {
         let leader = cluster.node(leader_id);
 
         // Initial schema + row replicated to all 3 nodes.
-        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
-        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
-        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        cluster
+            .submit_record(CommitRecord::root_bootstrap(vec![0, 1, 2]))
+            .await;
+        cluster.submit_record(snapshot_create_record(1, 10)).await;
+        cluster
+            .submit_record(snapshot_insert_record(2, 11, 1))
+            .await;
         let synced_index = leader.published_prefix().last_applied.unwrap().index;
         wait_for_applied_index(&cluster.node(follower_id), synced_index).await;
 
@@ -11344,11 +11377,13 @@ mod tests {
         cluster.stop_node(follower_id).await;
         let mut floor_inside_snapshot = None;
         for row_id in 2..=6i64 {
-            submit_snapshot_record(
-                &leader,
-                snapshot_insert_record(1 + row_id as u64, 10 + row_id as u64, row_id),
-            )
-            .await;
+            cluster
+                .submit_record(snapshot_insert_record(
+                    1 + row_id as u64,
+                    10 + row_id as u64,
+                    row_id,
+                ))
+                .await;
             if row_id == 4 {
                 floor_inside_snapshot = leader.published_prefix().last_applied;
             }
@@ -11360,8 +11395,12 @@ mod tests {
         wait_for_purge_point(&leader, ls).await;
 
         // Write suffix entries after L_s so both snapshot + suffix resume are proven.
-        submit_snapshot_record(&leader, snapshot_insert_record(20, 30, 7)).await;
-        submit_snapshot_record(&leader, snapshot_insert_record(21, 31, 8)).await;
+        cluster
+            .submit_record(snapshot_insert_record(20, 30, 7))
+            .await;
+        cluster
+            .submit_record(snapshot_insert_record(21, 31, 8))
+            .await;
         let post_suffix_index = leader.published_prefix().last_applied.unwrap().index;
 
         // Restart follower (heal partition); pin an old read BEFORE install
@@ -11402,10 +11441,11 @@ mod tests {
         let follower_view = follower.applied_semantic_snapshot().await.unwrap();
         assert_snapshot_replay_eq(follower_view.replay(), leader_view.replay());
 
-        // Suffix replication resumes seamlessly after install (submit to
-        // whoever leads in case the healed follower triggered an election).
+        // Suffix replication resumes seamlessly after install.
+        cluster
+            .submit_record(snapshot_insert_record(22, 32, 9))
+            .await;
         let current_leader = cluster.node(cluster.wait_for_leader().await);
-        submit_snapshot_record(&current_leader, snapshot_insert_record(22, 32, 9)).await;
         let final_index = current_leader
             .published_prefix()
             .last_applied
@@ -11445,9 +11485,13 @@ mod tests {
         let leader = cluster.node(leader_id);
         let follower = cluster.node(2);
 
-        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
-        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
-        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        cluster
+            .submit_record(CommitRecord::root_bootstrap(vec![0, 1, 2]))
+            .await;
+        cluster.submit_record(snapshot_create_record(1, 10)).await;
+        cluster
+            .submit_record(snapshot_insert_record(2, 11, 1))
+            .await;
         wait_for_applied_index(
             &follower,
             leader.published_prefix().last_applied.unwrap().index,
@@ -11472,11 +11516,13 @@ mod tests {
         // Partition node 2 past leader's snapshot + purge point.
         cluster.stop_node(2).await;
         for row_id in 2..=5i64 {
-            submit_snapshot_record(
-                &leader,
-                snapshot_insert_record(1 + row_id as u64, 10 + row_id as u64, row_id),
-            )
-            .await;
+            cluster
+                .submit_record(snapshot_insert_record(
+                    1 + row_id as u64,
+                    10 + row_id as u64,
+                    row_id,
+                ))
+                .await;
         }
         let ls = leader.published_prefix().last_applied.expect("L_s");
         leader.trigger_snapshot_until(ls).await;
@@ -11488,7 +11534,6 @@ mod tests {
             .restart_node(2, SnapshotGates::install_only(), 256)
             .await;
         let follower = cluster.node(2);
-        follower.raft.runtime_config().elect(false);
         wait_for_applied_index(&follower, ls.index).await;
         // Openraft's queued `purge(L_s)` must succeed on the builds-off node!
         wait_for_purge_point(&follower, ls).await;
@@ -11498,7 +11543,9 @@ mod tests {
         );
 
         // Node 2 continues applying new suffix writes cleanly.
-        submit_snapshot_record(&leader, snapshot_insert_record(30, 40, 10)).await;
+        cluster
+            .submit_record(snapshot_insert_record(30, 40, 10))
+            .await;
         let after_install = leader.published_prefix().last_applied.unwrap().index;
         wait_for_applied_index(&follower, after_install).await;
         assert_snapshot_replay_eq(
