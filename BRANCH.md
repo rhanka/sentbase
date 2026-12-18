@@ -73,5 +73,5 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Wire D-3 classifier unconditionally into `TcpRaftNetwork` JSON `InstallSnapshot` response path and add real-listener positive + negative tests (P1-1).
   - [x] Keep `latchError` and pending revocations paused across reply expiry with regression tests (P2-1).
   - [x] Add prober steady-state / zero-reply backoff, skip store mutex on unchanged membership, and prune removed `peer_probes` (P2-2, P2-3).
-  - [ ] Add real-Raft `apply()` pair recorder + install-clear test, pending-intent corrupt-latch seed, injected-clock prober-loop test, and strengthened negative-space check (P2-4, P2-5, P2-7).
+  - [x] Add real-Raft `apply()` pair recorder + install-clear test, pending-intent corrupt-latch seed, injected-clock prober-loop test, and strengthened negative-space check (P2-4, P2-5, P2-7).
   - [ ] Re-run all serialized locked gates, update `.h2a/RAFT09F1-REPORT.md` (fixing inaccuracies and appending Review r1 fixes), copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F1-REPORT.md`, and run `make clean-target` (P2-6).
