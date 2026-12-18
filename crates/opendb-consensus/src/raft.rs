@@ -1087,6 +1087,50 @@ impl RootRangeRaftHarness {
         policy: Arc<SnapshotRuntimePolicy>,
         snapshot_config: &SnapshotConfig,
     ) -> OpenDbResult<Self> {
+        Self::new_with_policy_config_and_prober(
+            node_id,
+            data_dir,
+            members,
+            policy,
+            snapshot_config,
+            Arc::new(SystemMonotonicClock::new()),
+            SnapshotProberConfig::default(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn new_with_snapshot_config_and_prober(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+        prober_clock: Arc<dyn ProberClock>,
+        prober_config: SnapshotProberConfig,
+    ) -> OpenDbResult<Self> {
+        snapshot_config.validate()?;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        Self::new_with_policy_config_and_prober(
+            node_id,
+            data_dir,
+            members,
+            policy,
+            &snapshot_config,
+            prober_clock,
+            prober_config,
+        )
+        .await
+    }
+
+    async fn new_with_policy_config_and_prober(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        policy: Arc<SnapshotRuntimePolicy>,
+        snapshot_config: &SnapshotConfig,
+        prober_clock: Arc<dyn ProberClock>,
+        prober_config: SnapshotProberConfig,
+    ) -> OpenDbResult<Self> {
         let data_dir = data_dir.as_ref();
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
@@ -1134,8 +1178,6 @@ impl RootRangeRaftHarness {
         let snapshot_dir = data_dir.join("root-range");
         let snapshot_prober_shutdown = Arc::new(AtomicBool::new(false));
         let snapshot_prober_notify = Arc::new(Notify::new());
-        let prober_clock: Arc<dyn ProberClock> = Arc::new(SystemMonotonicClock::new());
-        let prober_config = SnapshotProberConfig::default();
         let snapshot_latch_write_lock = Arc::new(tokio::sync::Mutex::new(()));
         #[cfg(test)]
         let latch_test_crash_point = Arc::new(AtomicU8::new(LATCH_CRASH_NONE));
@@ -8598,7 +8640,7 @@ async fn snapshot_capability_prober_loop(args: SnapshotProberTaskArgs) {
 
         let effective_membership = metrics_rx.borrow_watched().membership_config.clone();
         #[cfg(test)]
-        let crash_point = args.crash_point.swap(LATCH_CRASH_NONE, Ordering::SeqCst);
+        let crash_point = args.crash_point.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let crash_point = LATCH_CRASH_NONE;
 
@@ -17103,6 +17145,7 @@ mod tests {
             submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
             submit_snapshot_record(&harness, snapshot_create_record(1, 10)).await;
             let applied = harness.published_prefix().last_applied.unwrap();
+            harness.set_rotation_test_fail_verify();
             harness.trigger_snapshot_until(applied).await;
             harness.shutdown().await.unwrap();
         }
@@ -17294,6 +17337,93 @@ mod tests {
             "snapshot orphan reclaimed after load"
         );
         assert!(!rotate_tmp_path.exists(), "rotate tmp reclaimed after load");
+
+        // Also seed a real `pending_wal_rotation` intent in `raft-state.json`
+        // (spec §12 D-9 acceptance: "Seed a truncatable WAL tail, a migration
+        // or pending intent and reclaimable orphans") and assert a corrupt
+        // latch aborts BEFORE `load` resolves the intent, leaving
+        // `raft-state.json` and `commit.wal` byte-identical.
+        let intent_dir = tempfile::tempdir().expect("corrupt latch intent tempdir");
+        {
+            let harness = start_single_node_snapshot_harness(intent_dir.path()).await;
+            submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&harness, snapshot_create_record(1, 10)).await;
+            let applied = harness.published_prefix().last_applied.unwrap();
+            harness.set_rotation_test_fail_verify();
+            harness.trigger_snapshot_until(applied).await;
+            harness.shutdown().await.unwrap();
+        }
+        let intent_snap_dir = intent_dir.path().join("root-range");
+        let intent_state_path = intent_snap_dir.join(RAFT_STORE_FILE);
+        let intent_wal_path = intent_snap_dir.join("commit.wal");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&intent_state_path).unwrap()).unwrap();
+        let applied_wal_len = doc["applied_wal_len"].as_u64().unwrap();
+        let snap_log_id = doc["current_snapshot"]["last_log_id"].clone();
+        let snap_count = doc["snapshot_base"]["applied_normal_count"]
+            .as_u64()
+            .unwrap();
+        let snap_abs = doc["snapshot_base"]["wal_abs_offset"].as_u64().unwrap();
+        doc["pending_wal_rotation"] = serde_json::json!({
+            "from_wal_len": applied_wal_len,
+            "suffix_len": applied_wal_len - snap_abs,
+            "new_wal_base": {
+                "log_id": snap_log_id,
+                "applied_normal_count": snap_count,
+                "wal_abs_offset": snap_abs,
+            }
+        });
+        std::fs::write(&intent_state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let intent_state_before = std::fs::read(&intent_state_path).unwrap();
+        let intent_wal_before = std::fs::read(&intent_wal_path).unwrap();
+
+        let intent_latch_path = snapshot_cluster_latch_path(&intent_snap_dir);
+        std::fs::write(&intent_latch_path, "{corrupt-intent-latch").unwrap();
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            intent_dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        assert!(
+            RootRangeRaftStore::open_with_policy(
+                root_range,
+                intent_dir.path(),
+                Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
+            )
+            .await
+            .is_err(),
+            "corrupt latch must abort startup before pending_wal_rotation resolution"
+        );
+        assert_eq!(
+            std::fs::read(&intent_state_path).unwrap(),
+            intent_state_before,
+            "pending_wal_rotation intent in raft-state.json must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&intent_wal_path).unwrap(),
+            intent_wal_before,
+            "commit.wal must stay byte-identical when corrupt latch aborts before intent resolution"
+        );
+        // Removing the corrupt latch lets `open_with_policy` resolve the intent cleanly.
+        std::fs::remove_file(&intent_latch_path).unwrap();
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            intent_dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        let _resolved = RootRangeRaftStore::open_with_policy(
+            root_range,
+            intent_dir.path(),
+            Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
+        )
+        .await
+        .expect("removing corrupt latch resolves seeded pending_wal_rotation cleanly");
+        let after_doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&intent_state_path).unwrap()).unwrap();
+        assert!(
+            after_doc.get("pending_wal_rotation").is_none(),
+            "startup load actually resolved and persisted the cleared pending_wal_rotation intent"
+        );
     }
 
     #[tokio::test]
@@ -19731,7 +19861,9 @@ mod tests {
             "peer_probes",
             "update_pending",
             "lock_cluster",
+            ".cluster",
             "latch_error",
+            "record_peer_install_snapshot_response",
         ];
         for needle in forbidden_in_both {
             assert!(
@@ -19748,5 +19880,367 @@ mod tests {
             !purge_body.contains(".policy"),
             "purge() must never consult SnapshotRuntimePolicy"
         );
+        // Every `.policy` method call in `install_snapshot()` must be on the
+        // explicit allowlist (DEV-3 non-admitted `snapshots_permitted` guard
+        // and §10.1 write-only `set_applied_membership_id` mirror publish) so
+        // no helper indirection can read latch or capability state.
+        let allowed_install_policy_methods = ["snapshots_permitted", "set_applied_membership_id"];
+        let mut cursor = install_body;
+        let mut seen_install_policy_calls = Vec::new();
+        while let Some(idx) = cursor.find(".policy") {
+            let after_policy = &cursor[idx + ".policy".len()..];
+            let trimmed = after_policy.trim_start();
+            assert!(
+                trimmed.starts_with('.'),
+                "unexpected `.policy` usage in install_snapshot(): {trimmed:.40}"
+            );
+            let method_part = trimmed[1..].trim_start();
+            let method: String = method_part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(
+                allowed_install_policy_methods.contains(&method.as_str()),
+                "install_snapshot() called disallowed policy method `{method}`; allowed: {allowed_install_policy_methods:?}"
+            );
+            seen_install_policy_calls.push(method);
+            cursor = after_policy;
+        }
+        assert!(
+            seen_install_policy_calls
+                .iter()
+                .any(|m| m == "set_applied_membership_id"),
+            "install_snapshot() must publish applied_membership_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_raft_apply_records_membership_transition_pair_and_load_and_install_clear_it() {
+        // Part 1: drive two REAL membership entries through openraft `apply()`
+        // (genesis initialization + `add_learner`), asserting the recorded pair
+        // and `applied_membership_id` mirror under the store mutex.
+        let dir = tempfile::tempdir().expect("real raft pair recorder tempdir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        let m0 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = *harness.store.state.0.lock().await.last_membership.log_id() {
+                    return id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("genesis membership applied");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(
+                state.last_applied_membership_transition,
+                Some((None, m0)),
+                "genesis apply() must record (None, m0)"
+            );
+        }
+        assert_eq!(
+            harness.policy.lock_cluster().applied_membership_id,
+            Some(m0)
+        );
+
+        // Commit and apply a real second membership entry via openraft.
+        harness
+            .raft
+            .add_learner(1, BasicNode::new("127.0.0.1:1"), false)
+            .await
+            .expect("add_learner commits a real membership entry on single-node quorum");
+        let m1 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let id = *harness.store.state.0.lock().await.last_membership.log_id();
+                if let Some(id) = id
+                    && id != m0
+                {
+                    return id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second real membership entry applied");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert_eq!(
+                state.last_applied_membership_transition,
+                Some((Some(m0), m1)),
+                "second apply() must record (Some(m0), m1)"
+            );
+        }
+        assert_eq!(
+            harness.policy.lock_cluster().applied_membership_id,
+            Some(m1)
+        );
+        harness.shutdown().await.unwrap();
+
+        // Part 2: restart (`RootRangeRaftStore::open_with_policy` / `load`)
+        // MUST clear `last_applied_membership_transition` to `None` while
+        // mirroring `applied_membership_id = Some(m1)`.
+        let reopened_policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::install_only()));
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        let reopened = RootRangeRaftStore::open_with_policy(
+            root_range,
+            dir.path(),
+            Arc::clone(&reopened_policy),
+        )
+        .await
+        .expect("reopen store");
+        {
+            let state = reopened.state.0.lock().await;
+            assert_eq!(*state.last_membership.log_id(), Some(m1));
+            assert_eq!(
+                state.last_applied_membership_transition, None,
+                "restart load() must clear last_applied_membership_transition"
+            );
+        }
+        assert_eq!(
+            reopened_policy.lock_cluster().applied_membership_id,
+            Some(m1)
+        );
+        drop(reopened);
+
+        // Part 3: real `install_full_snapshot` -> `RaftStateMachine::install_snapshot`
+        // MUST clear a populated `last_applied_membership_transition` to `None`
+        // and mirror the installed snapshot's membership log ID.
+        let follower_dir = tempfile::tempdir().expect("install clear pair tempdir");
+        let follower = start_single_node_snapshot_harness(follower_dir.path()).await;
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        let fm0 = follower
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .last_membership
+            .log_id()
+            .unwrap();
+        follower
+            .raft
+            .add_learner(1, BasicNode::new("127.0.0.1:1"), false)
+            .await
+            .unwrap();
+        let fm1 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let id = *follower.store.state.0.lock().await.last_membership.log_id();
+                if let Some(id) = id
+                    && id != fm0
+                {
+                    return id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("follower applied second membership entry");
+        assert_eq!(
+            follower
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .last_applied_membership_transition,
+            Some((Some(fm0), fm1)),
+            "precondition: real apply() populated transition pair before install"
+        );
+
+        let replay = follower
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let current_applied = follower.published_prefix().last_applied.unwrap();
+        let snap_log_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            current_applied.index + 5,
+        );
+        let snap_membership = test_stored_membership(
+            Some(snap_log_id),
+            &[0],
+            &[],
+            &[(0, "in-process-root-range-0")],
+        );
+        let (snap_bytes, _) =
+            encode_test_snapshot_bytes(snap_log_id, snap_membership.clone(), &[0], 0, &replay);
+        let snap_path = follower_dir.path().join("install-clear-pair.odsn");
+        std::fs::write(&snap_path, &snap_bytes).unwrap();
+        follower.raft.runtime_config().elect(false);
+        follower
+            .raft
+            .install_full_snapshot(
+                RootRangeVote::new_committed(10, 1),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(snap_log_id),
+                        last_membership: snap_membership,
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+            )
+            .await
+            .expect("real install_full_snapshot succeeds");
+        {
+            let state = follower.store.state.0.lock().await;
+            assert_eq!(
+                state.last_applied_membership_transition, None,
+                "install_snapshot() must clear last_applied_membership_transition"
+            );
+            assert_eq!(*state.last_membership.log_id(), Some(snap_log_id));
+        }
+        assert_eq!(
+            follower.policy.lock_cluster().applied_membership_id,
+            Some(snap_log_id)
+        );
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prober_loop_expiry_and_latch_retry_with_injected_clock() {
+        // Wire `ManualProberClock` and a fast `SnapshotProberConfig` directly
+        // into `RootRangeRaftHarness` so latch write retry and freshness expiry
+        // are exercised inside the real spawned `snapshot_capability_prober_loop`
+        // with zero wall-clock expiry sleeps.
+        let dir = tempfile::tempdir().expect("injected prober loop tempdir");
+        let listener0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr0 = listener0.local_addr().unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let members = BTreeMap::from([
+            (0_u64, BasicNode::new(addr0.to_string())),
+            (1_u64, BasicNode::new(addr1.to_string())),
+        ]);
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+
+        let clock = Arc::new(ManualProberClock::new(10_000));
+        let prober_cfg = SnapshotProberConfig {
+            probe_interval: std::time::Duration::from_millis(20),
+            confirmed_probe_interval: std::time::Duration::from_secs(7),
+            freshness_window: std::time::Duration::from_secs(30),
+            probe_timeout: std::time::Duration::from_secs(2),
+            unknown_backoff_base: std::time::Duration::from_millis(20),
+            unknown_backoff_max: std::time::Duration::from_millis(100),
+        };
+
+        let node0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_prober(
+                0,
+                dir.path().join("n0"),
+                members.clone(),
+                cfg.clone(),
+                Arc::clone(&clock) as Arc<dyn ProberClock>,
+                prober_cfg,
+            )
+            .await
+            .expect("start node0 with injected clock"),
+        );
+        let node1 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(1, dir.path().join("n1"), members, cfg)
+                .await
+                .expect("start node1"),
+        );
+        node1.raft.runtime_config().elect(false);
+        // Arm persistent L1 latch failure on node0 BEFORE initializing so the
+        // real background prober loop hits the failure path and sets `latchError`.
+        node0
+            .latch_test_crash_point
+            .store(LATCH_CRASH_L1_BEFORE_SYNC, Ordering::SeqCst);
+
+        let srv0 = {
+            let n = Arc::clone(&node0);
+            tokio::spawn(async move {
+                let _ = n.serve_peer_rpc_with_listener(listener0).await;
+            })
+        };
+        let srv1 = {
+            let n = Arc::clone(&node1);
+            tokio::spawn(async move {
+                let _ = n.serve_peer_rpc_with_listener(listener1).await;
+            })
+        };
+
+        node0.initialize_cluster().await.unwrap();
+        node0
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        // Real prober loop probes node1, attempts initial latch write, hits
+        // injected L1 failure, sets `latchError`, and stays ineligible.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if node0.snapshot_latch_error().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("real prober loop records latchError on failed latch write");
+        assert!(!node0.snapshot_build_eligible());
+
+        // Clear the injected failure: the real prober loop retries on its
+        // own timer, persists the latch, clears `latchError`, and becomes eligible.
+        node0
+            .latch_test_crash_point
+            .store(LATCH_CRASH_NONE, Ordering::SeqCst);
+        node0.snapshot_prober_notify.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if node0.snapshot_build_eligible() && node0.snapshot_latch_error().is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("real prober loop retries latch write and becomes eligible");
+
+        // Stop node1's peer server so subsequent probes fail, then advance the
+        // injected monotonic clock past the 30s freshness window with NO sleep.
+        srv1.abort();
+        let _ = srv1.await;
+        clock.advance(std::time::Duration::from_secs(35));
+        node0.snapshot_prober_notify.notify_waiters();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = node0.snapshot_cluster_status();
+                if st
+                    .peers
+                    .iter()
+                    .find(|p| p.node_id == 1)
+                    .is_some_and(|p| p.state == "unknown")
+                {
+                    assert!(
+                        st.build_eligible,
+                        "probe expiry alone must keep confirmed latch eligible"
+                    );
+                    let peer1 = st.peers.iter().find(|p| p.node_id == 1).unwrap();
+                    assert_eq!(peer1.receive_version, Some(1));
+                    assert_eq!(peer1.observed_age_ms, Some(35_000));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("injected clock expiry observed inside real prober loop");
+
+        srv0.abort();
+        let _ = srv0.await;
+        node0.shutdown().await.unwrap();
+        node1.shutdown().await.unwrap();
     }
 }
