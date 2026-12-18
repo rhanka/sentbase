@@ -75,10 +75,10 @@ Close the four minor findings from the round-2 cross-family review of ODB-RAFT-0
   - [x] Move write guard + epoch bump into `InstallGateRelease` on `SnapshotFile` released on `install_snapshot` entry (or `Drop`).
   - [x] Pause follower self-election during `install_full_snapshot` (restoring prior setting after post-install lease refresh) and document the trade-off vs etcd.
   - [x] Add regression test: 3-node cluster heartbeat/election stays stable across a slow SM install past election timeout.
-- [ ] **Lot 3 — Finding 2 (P2-2): Bound AppendEntries gate waiters and post-acquisition hold**
-  - [ ] Cap concurrent `AppendEntries` gate waiters and wait timeout in `handle_peer_rpc`, dropping/erring early instead of piling up.
-  - [ ] Bound post-acquisition `with_raft_state` and store lock under `append_entries_install_gate` in `validate_and_install_staged_snapshot`.
-  - [ ] Add regression test: waiter cap overflow, wait timeout, and post-acquisition hold timeout.
+- [x] **Lot 3 — Finding 2 (P2-2): Bound AppendEntries gate waiters and post-acquisition hold**
+  - [x] Cap concurrent `AppendEntries` gate waiters and wait timeout in `handle_peer_rpc`, dropping/erring early instead of piling up.
+  - [x] Bound post-acquisition `with_raft_state` and store lock under `append_entries_install_gate` in `validate_and_install_staged_snapshot`.
+  - [x] Add regression test: waiter cap overflow, wait timeout, and post-acquisition hold timeout.
 - [ ] **Lot 4 — Finding 4 (P2-4): Preserve gate state in `trigger_snapshot_fixture`**
   - [ ] Replace permanent `SnapshotGates::enabled()` mutation with a one-shot fixture build permit consumed in `try_create_snapshot_builder(false)`.
   - [ ] Update doc comment and add regression test proving gate state is preserved for both `install_only()` and `disabled()`.
