@@ -1989,7 +1989,9 @@ five parts, all in 09f:
   Recheck membership and freshness before writing. There is no override.
   Persist `snapshot-cluster-version.json` beside `raft-state.json` via
   `snapshot-cluster-version.json.tmp`, `sync_all`, rename and directory
-  sync. Startup and `reclaim_snapshot_orphans` ignore the temp file. The
+  sync. Startup and `reclaim_snapshot_orphans` ignore the temp file. Once
+  startup validation succeeds, the prober unlinks any stray
+  `snapshot-cluster-version.json.tmp` once; on subsequent writes the
   prober truncates and reuses it on retry, removing it by rename. Record
   `{finalized: true, receive_version: 1, membership_log_id, confirmed_voters, revoked_voters}`
   with the full membership log ID, all current voters and initially no
@@ -2031,10 +2033,13 @@ five parts, all in 09f:
   directly observed the latch's `membership_log_id` and its single-step successor.
   Match these consecutive distinct observations to the last
   pair of full membership log IDs (previous, new) recorded by `apply()`
-  under the store mutex for each membership entry. Restart and snapshot
-  install clear the pair. Without an exact match (coalesced watch, restart,
-  compaction gap or unknown ancestry), require a fresh `1` within the window
-  from **every current voter**. A different membership log ID makes the old record
+  under the store mutex for each membership entry. Evaluate the pair match
+  only when `applied_membership_id` equals the successor, read under the
+  store mutex; if `applied_membership_id` has not reached the successor
+  yet (no pair yet), retry rather than discarding carryover. Restart and
+  snapshot install clear the pair. Without an exact match (coalesced watch,
+  restart, compaction gap or unknown ancestry), require a fresh `1` within
+  the window from **every current voter**. A different membership log ID makes the old record
   ineligible even when the voter IDs match. If no confirmed IDs survive,
   keep the old record inactive until a non-empty replacement is possible.
   A fresh `1` adds a new or returning voter to `confirmed_voters` or
@@ -2196,11 +2201,12 @@ with the test switch on accepts `OPENDB_RAFT_SNAPSHOTS=on` before
 ODB-RAFT-11. This deliberately diverges from forwarding, whose
 `validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on`
 unconditionally: forwarding has one capability, snapshots have two (§9.2),
-so the test switch can grant install permission alone. In 09e
-`SnapshotRuntimePolicy::snapshot_build_enabled()` combines two gate
-booleans. In 09f-1 the prober publishes `build_eligible` and the latch log ID
-together, initially false with empty metrics. `snapshot_build_enabled()`
-stays false until 09f-2 activates the final line.
+so the test switch can grant install permission alone. In 09e `SnapshotRuntimePolicy::snapshot_build_enabled()` combines two gate
+booleans. In 09f-1 `snapshot_build_enabled()` keeps the 09e gate formula
+at the three existing call sites while the prober publishes the full
+predicate, `build_eligible`, the latch log ID, and `latchError` (exposed
+via test accessors), initially false with empty metrics. Activating the
+final AND on `snapshot_build_enabled()` belongs to 09f-2.
 
 ```
 snapshots_permitted() = fixture_build && OPENDB_TEST_RAFT_SNAPSHOTS == on
@@ -2859,11 +2865,22 @@ runtime gates rest at their build-time default until 09f.
   bounds before binding (D-6/D-10).
   Answer `SnapshotCapability` in every build. Probe the non-empty
   effective voter set and reconcile the durable latch on membership
-  and capability changes (§9.2). Validate `snapshot-cluster-version.json`
-  at the top of `open_with_policy` before `RootRangeRaftStoreState::load`.
-  Apply §10.1 at the three existing call sites. Set D-3 suppression
+  and capability changes (§9.2; evaluate the `apply()` pair match only
+  when `applied_membership_id` equals the successor under the store mutex,
+  and unlink a stray latch temp file once after startup validation).
+  Validate `snapshot-cluster-version.json` at the top of
+  `open_with_policy` before `RootRangeRaftStoreState::load`.
+  Keep the 09e `snapshot_build_enabled()` gate formula at the three
+  existing call sites while computing the full §10.1 effective predicate
+  and exposing test accessors for `build_eligible` and `latchError`
+  (the final AND belongs to 09f-2). Leave `lastError` unchanged on
+  inactive Case 3 deferral and update the deferral test (`raft.rs`
+  ~14581-14603); as-built Case 3 clearing `watchdog_pending` is harmless
+  in 09f-1 (threshold `0`, policy `Never`). Set D-3 suppression
   only on the receiver's explicit JSON `Fatal` refusal (§9.2).
-- **09f-2 — Arming and observability.** Arm `LogsSinceLast` and the §6.1
+- **09f-2 — Arming and observability.** Activate the final §10.1 AND on
+  `snapshot_build_enabled()` at Case 3, `full_snapshot` and
+  `has_watchdog_pending()`. Arm `LogsSinceLast` and the §6.1
   byte watchdog from configuration. Preserve requests on disabled Case 3
   and wake the B6 retry loop for due work on activation (§9.2).
   Expose `snapshot_build_failures`, `snapshot.lastError`,
@@ -2885,7 +2902,8 @@ runtime gates rest at their build-time default until 09f.
 - **Acceptance by PR.** Test config, probes, latch and predicate in 09f-1.
   Even after finalization assert `Never`, zero watchdog and no ordinary
   build or send. Run the activation, suppression and status cases in 09f-2.
-- **Acceptance (unit + behavior).** Check both constructor paths, default
+- **Acceptance (unit + behavior) [09f-1 config/gates; 09f-2 periodic/watchdog].**
+  [09f-1] Check both constructor paths, default
   gates and nonzero commit-delay rejection. Test config parsing and the
   **gate matrix** over both switches
   (§10.1, D-10 — no warn-variant cell exists): shipping build refuses
@@ -2899,8 +2917,8 @@ runtime gates rest at their build-time default until 09f.
   across the 09b-09e suites, and with test `on` + master `off`
   (permitted, builds off), no local builds or sends while the 09e
   builds-off install+purge regression stays green — the matrix must not
-  assert "purge refused" in any permitted cell, finalized or not;
-  with test `on` + master `on` and threshold 10, a single-node run
+  assert "purge refused" in any permitted cell, finalized or not.
+  [09f-2] With test `on` + master `on` and threshold 10, a single-node run
   self-finalizes (self-confirmation only, latch file written) and
   produces periodic snapshots and bounded files without manual triggers;
   watchdog fires once on one 15 MiB entry when the byte threshold is
@@ -2914,7 +2932,7 @@ runtime gates rest at their build-time default until 09f.
   already covered by an in-flight build's B5 selection spawns no
   redundant immediate rebuild, and a full threshold accrued during that
   encode does.
-- **D-9 acceptance.** Round-trip capability frames (`1` permitted, `0`
+- **D-9 acceptance [09f-1].** Round-trip capability frames (`1` permitted, `0`
   gated). Reject unknown fields and refuse oversized frames before
   allocation. Treat decode-close, EOF and timeout as `unknown` with
   backoff. Inject the monotonic clock, probe interval and freshness window
@@ -2927,7 +2945,7 @@ runtime gates rest at their build-time default until 09f.
   a migration or pending intent and reclaimable orphans. Require
   byte-identical `raft-state.json`, `commit.wal`, snapshot and orphan
   files, no publication and no serving. Test absence separately.
-- **Latch crash matrix (09f-1).** Crash on first write and replacement.
+- **Latch crash matrix [09f-1].** Crash on first write and replacement.
   Recover only complete records at the final path. Old means absent on first write.
 
   | Point | Crash after | Allowed recovery |
@@ -2937,33 +2955,41 @@ runtime gates rest at their build-time default until 09f.
   | L3 | Directory sync, before in-memory publication | New |
 
   With or without a valid latch, startup succeeds and ignores a partial or complete
-  `snapshot-cluster-version.json.tmp`. The prober's next successful rewrite removes it.
-- **Admission.** Exercise configured × latch × current-voter confirmation × D-3 flag
+  `snapshot-cluster-version.json.tmp`. Once startup validation succeeds, the
+  prober unlinks any stray temp file once; subsequent rewrites truncate, reuse
+  and remove it by rename.
+- **Admission [09f-1 predicate matrix, negative space & mixed-cluster non-finalization; 09f-2 live call-site admission & automatic builds].**
+  [09f-1] Exercise the §10.1 predicate matrix (configured × latch × current-voter
+  confirmation × applied membership × D-3 flag) and check by grep that `purge()`
+  and `install_snapshot` read no finalization or capability state (§9.2).
+  Run a three-node mixed cluster with real peer listeners: arm two capable voters
+  and have one gated fixture advertise `0`, requiring no latch/selection/purge,
+  healthy apply/replication, and `awaiting-voter-confirmation` with the blocker
+  visible in `peers`; once the third voter advertises `1`, require every voter to
+  latch while policy stays `Never`, byte threshold stays `0`, and no ordinary
+  build or send runs in 09f-1.
+  [09f-2] Exercise configured × latch × current-voter confirmation × D-3 flag
   at all three call sites (case-3 `None`, `full_snapshot` `Unreachable`,
-  watchdog non-actionable). Check by grep that `purge()` and
-  `install_snapshot` read no finalization or capability state (§9.2).
-  Run a three-node mixed cluster with real peer listeners. Arm two
-  capable voters and have one gated fixture advertise `0`. Require no
-  selection or purge, healthy apply and replication, and
-  `awaiting-voter-confirmation` with the blocker visible in `peers`.
-  Make the last voter capable and armed via fixture setters and,
-  separately, by rolling restart. Require every voter to latch, due builds
-  to start automatically and files to stay bounded under further writes.
-  Kill the leader and check that its successor uses its own latch. Delete
-  one stopped voter's file and require re-finalization before it builds.
-  Add an unknown voter to synthetic membership. Require
-  `membership-unconfirmed` until its confirmation is durable.
-  Delay the watch past apply and vice versa. On either mismatch Case 3
-  defers, B6 idles and sends back off. At most one prior build finishes.
-- **Membership and activation.** Before initialization, genesis receipt or a join
+  watchdog non-actionable). In the three-node mixed cluster, make the last voter
+  capable and armed via fixture setters and, separately, by rolling restart;
+  require every voter to latch, due builds to start automatically and files to
+  stay bounded under further writes. Kill the leader and check that its
+  successor uses its own latch. Delete one stopped voter's file and require
+  re-finalization before it builds. Add an unknown voter to synthetic
+  membership; require `membership-unconfirmed` until its confirmation is
+  durable. Delay the watch past apply and vice versa; on either mismatch Case 3
+  defers, B6 idles and sends back off, and at most one prior build finishes.
+- **Membership and activation [09f-1 membership/prober/continuity; 09f-2 activation/stopped-writes].**
+  [09f-1] Before initialization, genesis receipt or a join
   snapshot, run the armed prober with no voters. Assert no latch, build
   or send and `awaiting-voter-confirmation`. With an existing latch,
   assert `membership-unconfirmed` and preserve the file. Recheck after
   membership arrives, including the self-only case.
   Test self as a learner and again after removal. Exclude self from
   `confirmed_voters` and finalization. Block on one unconfirmed voter.
-  Carry a silent continuing voter across one verified step. Coalesce
-  `{0,1,2} → {0,1} → {0,1,2}` into one watch update. Require a fresh
+  Carry a silent continuing voter across one verified step (waiting/retrying
+  until `applied_membership_id` equals the successor under the store mutex).
+  Coalesce `{0,1,2} → {0,1} → {0,1,2}` into one watch update. Require a fresh
   `1` from every voter here and after the same gap across restart.
   Prune a removed ID and re-add it within the freshness window. Test
   late replies and a missed removal across restart. Require a new `1`
@@ -2971,8 +2997,8 @@ runtime gates rest at their build-time default until 09f.
   builds and sends through expiry and, once persisted, across restart.
   Inject a rewrite failure and check that the node remains paused until
   the retry succeeds and all voters qualify. Probe loss alone on a
-  confirmed voter leaves builds active. No rewrite clears `finalized`.
-  Repeat the mixed-cluster test with **writes stopped before activation**.
+  confirmed voter leaves builds eligible. No rewrite clears `finalized`.
+  [09f-2] Repeat the mixed-cluster test with **writes stopped before activation**.
   Check exactly `N` applied entries with no selection (index `N-1`) and
   byte threshold zero, a byte-only crossing and simultaneous crossings.
   In the count cases defer Case 3 after `snapshot_tried_at` advances.
@@ -2983,13 +3009,21 @@ runtime gates rest at their build-time default until 09f.
   node with writes stopped and membership unchanged. For count-only and
   byte-only work require exactly one build without new writes. Below both
   thresholds expect no extra build.
-- **Suppression acceptance.** Inject an explicit JSON refusal after
-  finalization. Require no new spawns or sends. Scheduled purge succeeds
-  and the leader stays alive. Test four negatives separately (§9.2/DEV-4).
+- **Suppression acceptance [09f-1 classifier, negatives & deferral check; 09f-2 live suppression].**
+  [09f-1] Test the D-3 classifier positive (receiver JSON `Fatal` carrying
+  "disabled in milestone 1") and all four negatives separately (§9.2/DEV-4):
   EOF, capability `0`, missing probe replies and the sender's local
   `Unreachable` must never set D-3. `trigger_snapshot_fixture_one_shot`
-  preserves both gates. Observe deferral directly without polling `lastError`.
-- **Status acceptance.** Check golden `/status` JSON for both snapshot
+  preserves both gates. Observe Case 3 deferral directly without polling
+  `lastError`, and leave `lastError` unchanged across inactive deferrals.
+  [09f-2] Inject an explicit JSON refusal after finalization; require no new
+  spawns or sends while scheduled purge succeeds and the leader stays alive.
+- **Status acceptance [09f-1 invalid knobs & predicate/peer status model; 09f-2 golden `/status` HTTP blocks].**
+  [09f-1] Invalid knobs, including chunk sizes outside the allowed range, fail
+  before bind. Verify `snapshotTestMode` on `/status`, reason precedence,
+  peer sorting/filtering/nulls/expiry age, and `latchError` lifecycle via
+  status/test accessors.
+  [09f-2] Check golden `/status` JSON for both snapshot
   blocks, reason precedence, `finalized: true` with `buildActive: false`,
   sorted peers excluding self, learners and removed IDs, and three
   explicit nulls only for never-seen peers. After expiry require `unknown`,
@@ -2997,8 +3031,7 @@ runtime gates rest at their build-time default until 09f.
   fail a latch rewrite and defer Case 3 repeatedly. Both errors survive
   until durable retry clears only `latchError`. With no voters both
   arrays are empty. A finalized single voter reports `peers: []` and
-  `confirmedVoters: [self]`. Invalid knobs, including chunk sizes outside
-  the allowed range, fail before bind.
+  `confirmedVoters: [self]`.
 - **Gates.** `make lint`, `make test`, `make test-node`,
   `make check-no-python`, `make scope-check`.
 
