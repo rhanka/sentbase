@@ -81,6 +81,6 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Lot gate: `make test-test-forward` (206 consensus green) + `make test-node` (338 node green).
 - [x] **Lot 5 — Runbook and final validation**
   - [x] Upgrade runbook at `docs/roadmap/raft-snapshots-upgrade-runbook.md` (both phases, status checks, no-force rule, latch backup/reset).
-  - [ ] Serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Write `.h2a/RAFT09F2-REPORT.md`, copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F2-REPORT.md`.
-  - [ ] Run `make clean-target`.
+  - [x] Serialized locked gates: `make lint` (clean), `make test` (199 consensus + 338 node + all others green), `make test-test-forward` (206 consensus + 361 node green), `make test-node` (338 node green), `make check` (all admission checks pass), `make scope-check` (OK, 10 paths), `make check-no-python` (no Python files), `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (OK, 8 commits).
+  - [x] Write `.h2a/RAFT09F2-REPORT.md`, copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F2-REPORT.md`.
+  - [x] Run `make clean-target`.
