@@ -1620,6 +1620,17 @@ impl RootRangeRaftHarness {
                 "refusing snapshot install while store requires recovery".to_owned(),
             ));
         }
+        // Re-check the policy gate immediately before calling openraft so a
+        // mid-transfer gate flip refuses connection-side instead of hitting
+        // the defense-in-depth `Err` inside `install_snapshot` (Rule S-8).
+        if !self.policy.snapshots_permitted() {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(
+                "refusing snapshot install after snapshots_permitted gate was disabled mid-transfer"
+                    .to_owned(),
+            ));
+        }
 
         #[cfg(test)]
         {
@@ -2895,6 +2906,26 @@ impl RootRangeRaftStoreState {
             }
         }
     }
+}
+
+/// Returns `true` iff every header field pinned by `SnapshotBase` and
+/// startup R1'(a) selection verification agrees between an existing
+/// on-disk generation file and the received snapshot. Diagnostic-only
+/// fields (`builder_node_id`, `built_at_log_index`) may differ across
+/// legitimate encodings of the same committed prefix.
+fn snapshot_headers_match_selection(
+    existing: &snapshot::SnapshotHeader,
+    received: &snapshot::SnapshotHeader,
+) -> bool {
+    existing.last_log_id == received.last_log_id
+        && existing.last_membership == received.last_membership
+        && existing.applied_normal_count == received.applied_normal_count
+        && existing.tail_tx_id == received.tail_tx_id
+        && existing.tail_ts == received.tail_ts
+        && existing.last_split == received.last_split
+        && existing.last_merge == received.last_merge
+        && existing.next_table_generation == received.next_table_generation
+        && existing.bootstrap_replica_node_ids == received.bootstrap_replica_node_ids
 }
 
 fn storage_io_error(message: impl ToString) -> std::io::Error {
@@ -4765,7 +4796,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 })
                 .await;
                 if let Ok(Ok(existing_header)) = verified_existing
-                    && existing_header.last_log_id == last_log_id
+                    && snapshot_headers_match_selection(&existing_header, &decoded.header)
                 {
                     kept_existing_file = true;
                 }
@@ -4839,8 +4870,12 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             // an intent with `old_wal_len == 0`.
             let old_wal_len = state.applied_wal_len.unwrap_or(0);
             let physical_wal_len = wal.physical_len().map_err(apply_io_error)?;
-            if old_wal_len == 0 && physical_wal_len > 0 {
-                wal.truncate_and_sync(0).await.map_err(apply_io_error)?;
+            if old_wal_len == 0
+                && physical_wal_len > 0
+                && let Err(err) = wal.truncate_and_sync(0).await
+            {
+                state.apply_failed = true;
+                return Err(apply_io_error(err));
             }
             if old_wal_len > 0 {
                 // I4.1: persist `pending_snapshot_install` while keeping
@@ -12181,6 +12216,84 @@ mod tests {
             );
             follower.shutdown().await.unwrap();
         }
+
+        // Subcase C (P2-3): an actively lent file whose `last_log_id`
+        // matches `term2_meta` but whose selection-pinned header fields
+        // (`applied_normal_count`, `tail_tx_id`/`tail_ts`) disagree with
+        // the received snapshot MUST be overwritten so startup R1'(a)
+        // header-vs-base pinning succeeds on restart.
+        {
+            let mismatch_dir = tempfile::tempdir().expect("mismatch replay tempdir");
+            let mismatch_leader = start_single_node_snapshot_harness(mismatch_dir.path()).await;
+            submit_snapshot_record(&mismatch_leader, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&mismatch_leader, snapshot_create_record(1, 10)).await;
+            let shorter_replay = mismatch_leader
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            mismatch_leader.shutdown().await.unwrap();
+            assert_ne!(shorter_replay.count, ls_replay.count);
+
+            let (term2_mismatched_bytes, _) = encode_test_snapshot_bytes(
+                ls_term2,
+                ls_membership.clone(),
+                &[0],
+                555,
+                &shorter_replay,
+            );
+
+            let dir = tempfile::tempdir().expect("overwrite lent mismatch tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            let gen_path = snapshot_generation_path(&dir.path().join("root-range"), ls.index);
+            std::fs::write(&gen_path, &term2_mismatched_bytes).unwrap();
+
+            let _held_loan = {
+                let mut state = follower.store.state.0.lock().await;
+                let generation = SnapshotGeneration {
+                    meta: term2_meta.clone(),
+                    path: gen_path.clone(),
+                    loans: Arc::new(AtomicUsize::new(0)),
+                };
+                let loan = generation
+                    .lend()
+                    .expect("lend existing same-ID mismatched file");
+                state.snapshot_generations.insert(ls.index, generation);
+                loan
+            };
+
+            let staging = temp_state_path(&gen_path);
+            std::fs::write(&staging, &term2_bytes_builder_1).unwrap();
+            {
+                let mut state = follower.store.state.0.lock().await;
+                state.vote = Some(RootRangeVote::new_committed(ls_term2.leader_id.term, 0));
+            }
+            let mut sm = follower.store.clone();
+            sm.install_snapshot(
+                &term2_meta,
+                SnapshotFile {
+                    file: fs::File::open(&staging).await.unwrap(),
+                    loan: None,
+                    staging_path: Some(staging),
+                },
+            )
+            .await
+            .expect("install overwrites lent file whose selection fields disagree");
+            assert_eq!(
+                std::fs::read(&gen_path).unwrap(),
+                term2_bytes_builder_1,
+                "lent file with disagreeing SnapshotBase fields must be overwritten"
+            );
+            follower.shutdown().await.unwrap();
+
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen after overwriting lent mismatch must pass R1'(a)");
+            assert_eq!(reopened.published_prefix().last_applied, Some(ls_term2));
+            reopened.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -12243,6 +12356,70 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root_dir.join(RAFT_STORE_FILE)).unwrap())
                 .unwrap();
         assert!(raw.get("pending_snapshot_install").is_none());
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_onto_empty_wal_truncate_failure_sets_apply_failed() {
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        let ls = leader.published_prefix().last_applied.unwrap();
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (snap_bytes, _) =
+            encode_test_snapshot_bytes(ls, ls_membership.clone(), &[0], 0, &ls_replay);
+        let snap_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls),
+            last_membership: ls_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        // Brand-new empty follower (`applied_wal_len == 0`): plant a directory
+        // at `commit.wal` so `physical_len() > 0` enters the empty-WAL shortcut
+        // truncate arm and `truncate_and_sync(0)` fails with EISDIR.
+        let dir = tempfile::tempdir().expect("empty wal truncate fail tempdir");
+        let follower = RootRangeRaftHarness::new_single_node(0, dir.path())
+            .await
+            .expect("empty follower");
+        let root_dir = dir.path().join("root-range");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let wal_path = root_dir.join("commit.wal");
+        if wal_path.exists() {
+            std::fs::remove_file(&wal_path).unwrap();
+        }
+        std::fs::create_dir(&wal_path).unwrap();
+        std::fs::write(wal_path.join("sentinel"), b"x").unwrap();
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+
+        let staging = temp_state_path(&snapshot_generation_path(&root_dir, ls.index));
+        std::fs::write(&staging, &snap_bytes).unwrap();
+        let mut sm = follower.store.clone();
+        let err = sm
+            .install_snapshot(
+                &snap_meta,
+                SnapshotFile {
+                    file: fs::File::open(&staging).await.unwrap(),
+                    loan: None,
+                    staging_path: Some(staging),
+                },
+            )
+            .await
+            .expect_err("empty-WAL truncate failure must return Err");
+        assert!(
+            err.to_string().contains("truncate") || err.to_string().contains("directory"),
+            "unexpected truncate error: {err}"
+        );
+        assert!(
+            follower.store.state.0.lock().await.apply_failed,
+            "empty-WAL shortcut truncate failure must set apply_failed = true"
+        );
         follower.shutdown().await.unwrap();
     }
 
@@ -13279,6 +13456,125 @@ mod tests {
                 .is_some_and(|id| id.index > snap_log_id.index),
             "fresh write must apply cleanly after install"
         );
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_receiver_mid_transfer_gate_disable_refuses_without_stopping_core() {
+        let dir = tempfile::tempdir().expect("p2-4 gate flip tempdir");
+        let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+        let committed_now = follower.published_prefix().last_applied.unwrap();
+        let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+        let valid_replay = follower
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        follower.raft.runtime_config().elect(false);
+
+        let snap_index = committed_now.index + 3;
+        let snap_log_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            snap_index,
+        );
+        let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+            snap_log_id,
+            valid_membership.clone(),
+            &[0],
+            1,
+            &valid_replay,
+        );
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+            .await
+            .unwrap();
+        let hdr = BinarySnapshotHeader {
+            transfer_id: "p2-4-mid-transfer-flip".to_owned(),
+            vote: RootRangeVote::new_committed(10, 1),
+            meta: RootRangeSnapshotMeta {
+                last_log_id: Some(snap_log_id),
+                last_membership: valid_membership,
+            },
+            total_len: snap_bytes.len() as u64,
+            file_crc32: snap_crc,
+        };
+        write_binary_snapshot_frame(
+            &mut stream,
+            BINARY_SNAPSHOT_KIND_HEADER,
+            &serde_json::to_vec(&hdr).unwrap(),
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+        let hdr_ack = read_binary_snapshot_ack(&mut stream).await.unwrap();
+        assert!(!hdr_ack.installed);
+
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            snap_index,
+        ));
+        assert!(staging.exists(), "staging file created after header ack");
+
+        // Flip `snapshots_permitted` off mid-transfer before chunks finish.
+        follower.set_snapshot_gates(SnapshotGates::disabled());
+
+        let mut offset = 0usize;
+        let mut final_ack = None;
+        while offset < snap_bytes.len() {
+            let end = (offset + 256).min(snap_bytes.len());
+            let mut payload = Vec::with_capacity(8 + (end - offset));
+            payload.extend_from_slice(&(offset as u64).to_be_bytes());
+            payload.extend_from_slice(&snap_bytes[offset..end]);
+            write_binary_snapshot_frame(&mut stream, BINARY_SNAPSHOT_KIND_CHUNK, &payload)
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            offset = end;
+            let ack = read_binary_snapshot_ack(&mut stream).await;
+            if offset == snap_bytes.len() {
+                final_ack = Some(ack);
+            } else {
+                assert!(!ack.expect("intermediate chunk ack").installed);
+            }
+        }
+        assert!(
+            final_ack.expect("final ack attempted").is_err(),
+            "mid-transfer gate disable must refuse connection-side without sending installed ack"
+        );
+        drop(stream);
+
+        // Wait briefly for receiver cleanup to finish clearing the slot.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while staging.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("staging file removed after mid-transfer gate refusal");
+        assert_eq!(
+            follower.install_snapshot_call_count(),
+            0,
+            "install_snapshot must never be called after mid-transfer gate disable"
+        );
+        assert!(
+            !follower.store.state.0.lock().await.apply_failed,
+            "mid-transfer policy refusal must not mark apply_failed"
+        );
+
+        // Core must stay alive and keep applying writes.
+        follower.raft.runtime_config().elect(true);
+        follower
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("core stays alive after mid-transfer gate disable");
+        submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
         follower.shutdown().await.unwrap();
     }
 }
