@@ -1557,6 +1557,7 @@ impl RowProjection {
                  restored generation {max_generation}"
             )));
         }
+        validate_snapshot_foreign_keys(&entries)?;
         Ok(Self {
             tables: Arc::new(ProjectedTables {
                 entries,
@@ -1669,7 +1670,21 @@ fn validate_snapshot_table_parts(name: &str, parts: &TableSnapshotParts) -> Open
         }
         let columns = match &constraint.kind {
             ConstraintKind::Unique { columns } => columns,
-            ConstraintKind::ForeignKey { columns, .. } => columns,
+            ConstraintKind::ForeignKey {
+                columns,
+                references_columns,
+                ..
+            } => {
+                if columns.len() != references_columns.len() {
+                    return Err(invalid(format!(
+                        "constraint {} column count ({}) does not match referenced column count ({})",
+                        constraint.name,
+                        columns.len(),
+                        references_columns.len()
+                    )));
+                }
+                columns
+            }
         };
         for column in columns {
             if !column_names.contains(column.as_str()) {
@@ -1697,11 +1712,77 @@ fn validate_snapshot_table_parts(name: &str, parts: &TableSnapshotParts) -> Open
     Ok(())
 }
 
+/// Comparable key component for snapshot constraint validation (ODB-RAFT-14):
+/// - `from_unique_value` matches the weakest equality `apply` ever enforced
+///   (exact `serde_json::Value` equality for legacy `Value::Json`, canonical
+///   equality for `Value::JsonKey`, IEEE `-0.0 == 0.0` for floats), so a
+///   migrated cluster carrying legacy `Json(1)` and `Json(1.0)` rows under a
+///   `UNIQUE` constraint still decodes while duplicates are rejected.
+/// - `from_fk_value` matches `values_equal` (`constraint_key` for JSON),
+///   which is a superset of `Value::eq` and accepts both legacy and modern FK
+///   parents while rejecting missing parents.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SnapshotKeyPart {
+    Int64(i64),
+    Text(String),
+    Bool(bool),
+    Float64Bits(u64),
+    Timestamp(i64),
+    JsonExact(String),
+    JsonCanonical(String),
+}
+
+impl SnapshotKeyPart {
+    fn from_unique_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Int64(v) => Some(Self::Int64(*v)),
+            Value::Text(v) => Some(Self::Text(v.clone())),
+            Value::Bool(v) => Some(Self::Bool(*v)),
+            Value::Float64(v) => {
+                if v.is_nan() {
+                    None
+                } else {
+                    let normalized = if *v == 0.0 { 0.0 } else { *v };
+                    Some(Self::Float64Bits(normalized.to_bits()))
+                }
+            }
+            Value::Timestamp(v) => Some(Self::Timestamp(*v)),
+            Value::Json(v) => serde_json::to_string(v).ok().map(Self::JsonExact),
+            Value::JsonKey { canonical, .. } => Some(Self::JsonCanonical(canonical.clone())),
+            Value::Null => None,
+        }
+    }
+
+    fn from_fk_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Int64(v) => Some(Self::Int64(*v)),
+            Value::Text(v) => Some(Self::Text(v.clone())),
+            Value::Bool(v) => Some(Self::Bool(*v)),
+            Value::Float64(v) => {
+                if v.is_nan() {
+                    None
+                } else {
+                    let normalized = if *v == 0.0 { 0.0 } else { *v };
+                    Some(Self::Float64Bits(normalized.to_bits()))
+                }
+            }
+            Value::Timestamp(v) => Some(Self::Timestamp(*v)),
+            Value::Json(_) | Value::JsonKey { .. } => {
+                Some(Self::JsonCanonical(constraint_key(value)))
+            }
+            Value::Null => None,
+        }
+    }
+}
+
 /// Row invariants `apply` maintains for inserted rows, re-checked for
-/// decoded snapshot parts (see `RowProjection::from_snapshot_parts`).
+/// decoded snapshot parts (see `RowProjection::from_snapshot_parts`),
+/// including non-PK `NOT NULL`, legacy projected-key uniqueness, and
+/// `UNIQUE` constraints (ODB-RAFT-14).
 fn validate_snapshot_table_rows(name: &str, table: &Table) -> OpenDbResult<()> {
     let invalid =
         |detail: String| OpenDbError::InvalidInput(format!("snapshot table {name}: {detail}"));
+    let mut seen_projected_keys: BTreeSet<String> = BTreeSet::new();
     for (key, row) in &table.rows {
         if row.len() != table.columns.len() {
             return Err(invalid(format!(
@@ -1715,6 +1796,12 @@ fn validate_snapshot_table_rows(name: &str, table: &Table) -> OpenDbResult<()> {
             if column.primary_key && value.is_null() {
                 return Err(invalid(format!(
                     "row {key} has NULL primary key column {}",
+                    column.name
+                )));
+            }
+            if !column.nullable && value.is_null() {
+                return Err(invalid(format!(
+                    "row {key} violates NOT NULL on column {}",
                     column.name
                 )));
             }
@@ -1735,6 +1822,111 @@ fn validate_snapshot_table_rows(name: &str, table: &Table) -> OpenDbResult<()> {
             return Err(invalid(format!(
                 "stored row key {key} does not re-encode to the primary key {projected}"
             )));
+        }
+        if table.legacy_json_keys && !seen_projected_keys.insert(projected.clone()) {
+            return Err(invalid(format!(
+                "duplicate projected primary key {projected} under legacy_json_keys"
+            )));
+        }
+    }
+    for constraint in &table.constraints {
+        let ConstraintKind::Unique { columns } = &constraint.kind else {
+            continue;
+        };
+        let mut seen: BTreeSet<Vec<SnapshotKeyPart>> = BTreeSet::new();
+        for (key, row) in &table.rows {
+            let mut tuple = Vec::with_capacity(columns.len());
+            let mut has_null_or_nan = false;
+            for column in columns {
+                let value = row.get(column).unwrap_or(&Value::Null);
+                let Some(part) = SnapshotKeyPart::from_unique_value(value) else {
+                    has_null_or_nan = true;
+                    break;
+                };
+                tuple.push(part);
+            }
+            if has_null_or_nan {
+                continue;
+            }
+            if !seen.insert(tuple) {
+                return Err(invalid(format!(
+                    "row {key} violates UNIQUE constraint {}",
+                    constraint.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cross-table `FOREIGN KEY` parent-row existence checks once all tables
+/// are decoded (ODB-RAFT-14), matching `enforce_fk_constraints`: rows
+/// carrying any NULL in the FK columns are exempt; every other row must
+/// match a parent row in `references_table` on `references_columns` under
+/// `values_equal` (including self-references).
+fn validate_snapshot_foreign_keys(entries: &BTreeMap<String, Arc<Table>>) -> OpenDbResult<()> {
+    for (table_name, table) in entries {
+        for constraint in &table.constraints {
+            let ConstraintKind::ForeignKey {
+                columns,
+                references_table,
+                references_columns,
+                ..
+            } = &constraint.kind
+            else {
+                continue;
+            };
+            let mut non_null_children: Vec<(&String, Vec<Option<SnapshotKeyPart>>)> = Vec::new();
+            for (key, row) in &table.rows {
+                let child_values: Vec<&Value> = columns
+                    .iter()
+                    .map(|column| row.get(column).unwrap_or(&Value::Null))
+                    .collect();
+                if child_values.iter().any(|value| value.is_null()) {
+                    continue;
+                }
+                let parts = child_values
+                    .iter()
+                    .map(|value| SnapshotKeyPart::from_fk_value(value))
+                    .collect();
+                non_null_children.push((key, parts));
+            }
+            if non_null_children.is_empty() {
+                continue;
+            }
+            let Some(parent_table) = entries.get(references_table) else {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "snapshot table {table_name}: FK {} references unknown table {references_table}",
+                    constraint.name
+                )));
+            };
+            let mut parent_keys: BTreeSet<Vec<SnapshotKeyPart>> = BTreeSet::new();
+            for parent_row in parent_table.rows.values() {
+                let mut tuple = Vec::with_capacity(references_columns.len());
+                let mut valid = true;
+                for column in references_columns {
+                    let Some(part) = parent_row
+                        .get(column)
+                        .and_then(SnapshotKeyPart::from_fk_value)
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    tuple.push(part);
+                }
+                if valid {
+                    parent_keys.insert(tuple);
+                }
+            }
+            for (key, child_parts) in non_null_children {
+                let child_tuple: Option<Vec<SnapshotKeyPart>> = child_parts.into_iter().collect();
+                if !child_tuple.is_some_and(|tuple| parent_keys.contains(&tuple)) {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "snapshot table {table_name}: row {key} violates FK {}: parent row missing in {references_table}",
+                        constraint.name
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -3333,5 +3525,350 @@ mod tests {
         assert_eq!(people.rows.len(), 2);
         assert!(working.table("orders").unwrap().rows.is_empty());
         assert!(working.table("temp2").is_none());
+    }
+
+    #[test]
+    fn from_snapshot_parts_enforces_not_null_unique_fk_and_legacy_key_uniqueness() {
+        use crate::commit_stream::{ConstraintKind, NamedConstraint, ReferentialAction};
+
+        let make_row = |pairs: Vec<(&str, Value)>| -> BTreeMap<String, Value> {
+            pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+        };
+
+        // 1. Non-PK NOT NULL violation is rejected.
+        let mut not_null_col = ColumnDefinition::new("name", ColumnType::Text);
+        not_null_col.nullable = false;
+        let parts = TableSnapshotParts {
+            columns: vec![
+                ColumnDefinition::primary_key("id", ColumnType::Int64),
+                not_null_col.clone(),
+            ],
+            rows: BTreeMap::from([(
+                "1".to_owned(),
+                make_row(vec![("id", Value::Int64(1)), ("name", Value::Null)]),
+            )]),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            generation: 1,
+            legacy_json_keys: false,
+        };
+        let err = RowProjection::from_snapshot_parts([("users".to_owned(), parts)], 1)
+            .expect_err("reject NULL in non-PK NOT NULL column");
+        assert!(
+            err.to_string().contains("NOT NULL"),
+            "unexpected error: {err}"
+        );
+
+        // 2. UNIQUE violation (including semantic JSONB collision) is rejected, while multiple NULLs pass.
+        let unique_parts = |rows: BTreeMap<String, BTreeMap<String, Value>>| TableSnapshotParts {
+            columns: vec![
+                ColumnDefinition::primary_key("id", ColumnType::Int64),
+                ColumnDefinition::new("email", ColumnType::Text),
+                ColumnDefinition::new("meta", ColumnType::Json),
+            ],
+            rows,
+            constraints: vec![
+                NamedConstraint {
+                    name: "users_email_key".to_owned(),
+                    kind: ConstraintKind::Unique {
+                        columns: vec!["email".to_owned()],
+                    },
+                },
+                NamedConstraint {
+                    name: "users_meta_key".to_owned(),
+                    kind: ConstraintKind::Unique {
+                        columns: vec!["meta".to_owned()],
+                    },
+                },
+            ],
+            indexes: Vec::new(),
+            generation: 1,
+            legacy_json_keys: false,
+        };
+        let err = RowProjection::from_snapshot_parts(
+            [(
+                "users".to_owned(),
+                unique_parts(BTreeMap::from([
+                    (
+                        "1".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(1)),
+                            ("email", Value::Text("a@b.c".to_owned())),
+                            ("meta", Value::Null),
+                        ]),
+                    ),
+                    (
+                        "2".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(2)),
+                            ("email", Value::Text("a@b.c".to_owned())),
+                            ("meta", Value::Null),
+                        ]),
+                    ),
+                ])),
+            )],
+            1,
+        )
+        .expect_err("reject duplicate UNIQUE text values");
+        assert!(
+            err.to_string().contains("UNIQUE"),
+            "unexpected error: {err}"
+        );
+
+        let err = RowProjection::from_snapshot_parts(
+            [(
+                "users".to_owned(),
+                unique_parts(BTreeMap::from([
+                    (
+                        "1".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(1)),
+                            ("email", Value::Null),
+                            (
+                                "meta",
+                                Value::JsonKey {
+                                    canonical: "{\"a\":1}".to_owned(),
+                                    json: Some("{\"a\": 1.0}".to_owned()),
+                                },
+                            ),
+                        ]),
+                    ),
+                    (
+                        "2".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(2)),
+                            ("email", Value::Null),
+                            (
+                                "meta",
+                                Value::JsonKey {
+                                    canonical: "{\"a\":1}".to_owned(),
+                                    json: None,
+                                },
+                            ),
+                        ]),
+                    ),
+                ])),
+            )],
+            1,
+        )
+        .expect_err("reject colliding canonical JsonKey values under UNIQUE");
+        assert!(
+            err.to_string().contains("UNIQUE"),
+            "unexpected error: {err}"
+        );
+
+        // Legacy migrated cluster with distinct JSON number tokens (1 vs 1.0) under UNIQUE passes.
+        RowProjection::from_snapshot_parts(
+            [(
+                "users".to_owned(),
+                unique_parts(BTreeMap::from([
+                    (
+                        "1".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(1)),
+                            ("email", Value::Null),
+                            ("meta", Value::Json(serde_json::json!(1))),
+                        ]),
+                    ),
+                    (
+                        "2".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(2)),
+                            ("email", Value::Null),
+                            ("meta", Value::Json(serde_json::json!(1.0))),
+                        ]),
+                    ),
+                ])),
+            )],
+            1,
+        )
+        .expect("legacy distinct Json tokens under UNIQUE remain decodable");
+
+        RowProjection::from_snapshot_parts(
+            [(
+                "users".to_owned(),
+                unique_parts(BTreeMap::from([
+                    (
+                        "1".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(1)),
+                            ("email", Value::Null),
+                            ("meta", Value::Null),
+                        ]),
+                    ),
+                    (
+                        "2".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(2)),
+                            ("email", Value::Null),
+                            ("meta", Value::Null),
+                        ]),
+                    ),
+                ])),
+            )],
+            1,
+        )
+        .expect("multiple NULLs in UNIQUE columns are distinct");
+
+        // 3. FOREIGN KEY parent existence checked once all tables are loaded
+        // (including child table sorting alphabetically before parent table).
+        let parent_parts = |rows: BTreeMap<String, BTreeMap<String, Value>>| TableSnapshotParts {
+            columns: vec![ColumnDefinition::primary_key("id", ColumnType::Int64)],
+            rows,
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            generation: 1,
+            legacy_json_keys: false,
+        };
+        let child_parts = |rows: BTreeMap<String, BTreeMap<String, Value>>| TableSnapshotParts {
+            columns: vec![
+                ColumnDefinition::primary_key("id", ColumnType::Int64),
+                ColumnDefinition::new("parent_id", ColumnType::Int64),
+            ],
+            rows,
+            constraints: vec![NamedConstraint {
+                name: "children_parent_fk".to_owned(),
+                kind: ConstraintKind::ForeignKey {
+                    columns: vec!["parent_id".to_owned()],
+                    references_table: "parents".to_owned(),
+                    references_columns: vec!["id".to_owned()],
+                    on_delete: ReferentialAction::Restrict,
+                    on_update: ReferentialAction::Restrict,
+                },
+            }],
+            indexes: Vec::new(),
+            generation: 2,
+            legacy_json_keys: false,
+        };
+        let err = RowProjection::from_snapshot_parts(
+            [
+                (
+                    "children".to_owned(),
+                    child_parts(BTreeMap::from([(
+                        "10".to_owned(),
+                        make_row(vec![
+                            ("id", Value::Int64(10)),
+                            ("parent_id", Value::Int64(99)),
+                        ]),
+                    )])),
+                ),
+                (
+                    "parents".to_owned(),
+                    parent_parts(BTreeMap::from([(
+                        "1".to_owned(),
+                        make_row(vec![("id", Value::Int64(1))]),
+                    )])),
+                ),
+            ],
+            2,
+        )
+        .expect_err("reject missing FK parent row");
+        assert!(err.to_string().contains("FK"), "unexpected error: {err}");
+
+        // Unknown parent table with non-null child row fails.
+        let err = RowProjection::from_snapshot_parts(
+            [(
+                "children".to_owned(),
+                child_parts(BTreeMap::from([(
+                    "10".to_owned(),
+                    make_row(vec![
+                        ("id", Value::Int64(10)),
+                        ("parent_id", Value::Int64(1)),
+                    ]),
+                )])),
+            )],
+            2,
+        )
+        .expect_err("reject FK referencing unknown table");
+        assert!(
+            err.to_string().contains("unknown table"),
+            "unexpected error: {err}"
+        );
+
+        // Valid FK (and NULL child value) passes even when child precedes parent in name order.
+        RowProjection::from_snapshot_parts(
+            [
+                (
+                    "children".to_owned(),
+                    child_parts(BTreeMap::from([
+                        (
+                            "10".to_owned(),
+                            make_row(vec![
+                                ("id", Value::Int64(10)),
+                                ("parent_id", Value::Int64(1)),
+                            ]),
+                        ),
+                        (
+                            "11".to_owned(),
+                            make_row(vec![("id", Value::Int64(11)), ("parent_id", Value::Null)]),
+                        ),
+                    ])),
+                ),
+                (
+                    "parents".to_owned(),
+                    parent_parts(BTreeMap::from([(
+                        "1".to_owned(),
+                        make_row(vec![("id", Value::Int64(1))]),
+                    )])),
+                ),
+            ],
+            2,
+        )
+        .expect("valid FK and NULL FK child pass");
+
+        // Self-referencing FK passes when row references itself.
+        let self_ref = TableSnapshotParts {
+            columns: vec![
+                ColumnDefinition::primary_key("id", ColumnType::Int64),
+                ColumnDefinition::new("parent_id", ColumnType::Int64),
+            ],
+            rows: BTreeMap::from([(
+                "1".to_owned(),
+                make_row(vec![
+                    ("id", Value::Int64(1)),
+                    ("parent_id", Value::Int64(1)),
+                ]),
+            )]),
+            constraints: vec![NamedConstraint {
+                name: "nodes_self_fk".to_owned(),
+                kind: ConstraintKind::ForeignKey {
+                    columns: vec!["parent_id".to_owned()],
+                    references_table: "nodes".to_owned(),
+                    references_columns: vec!["id".to_owned()],
+                    on_delete: ReferentialAction::Restrict,
+                    on_update: ReferentialAction::Restrict,
+                },
+            }],
+            indexes: Vec::new(),
+            generation: 1,
+            legacy_json_keys: false,
+        };
+        RowProjection::from_snapshot_parts([("nodes".to_owned(), self_ref)], 1)
+            .expect("self-referencing FK passes");
+
+        // 4. Legacy JSON keys colliding on projected canonical key are rejected.
+        let colliding_legacy = TableSnapshotParts {
+            columns: vec![ColumnDefinition::primary_key("id", ColumnType::Json)],
+            rows: BTreeMap::from([
+                (
+                    "1.0".to_owned(),
+                    make_row(vec![("id", Value::Json(serde_json::json!(1.0)))]),
+                ),
+                (
+                    "1.00".to_owned(),
+                    make_row(vec![("id", Value::Json(serde_json::json!(1.0)))]),
+                ),
+            ]),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            generation: 1,
+            legacy_json_keys: true,
+        };
+        let err = RowProjection::from_snapshot_parts([("jp".to_owned(), colliding_legacy)], 1)
+            .expect_err("reject colliding projected primary keys under legacy_json_keys");
+        assert!(
+            err.to_string().contains("duplicate projected primary key"),
+            "unexpected error: {err}"
+        );
     }
 }

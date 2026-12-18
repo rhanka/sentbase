@@ -184,18 +184,75 @@ impl ArchiveManifest {
         Ok(manifest)
     }
 
-    /// Build a manifest from decoded snapshot parts, re-running the
-    /// per-pointer shape invariants `apply` maintains for object and
-    /// recovery-artifact pointers.
+    /// Build a manifest from decoded snapshot parts, re-running both the
+    /// per-pointer shape invariants and the cross-pointer conflict checks
+    /// `apply` maintains for object and recovery-artifact pointers
+    /// (ODB-RAFT-14: duplicate/conflicting object locations and overlapping
+    /// recovery-artifact `tx_id` coverage).
     pub fn from_snapshot_parts(
         object_pointers: Vec<ArchiveObjectPointer>,
         recovery_artifacts: Vec<RecoveryArtifactPointer>,
     ) -> OpenDbResult<Self> {
-        for pointer in &object_pointers {
+        for (index, pointer) in object_pointers.iter().enumerate() {
             validate_object_pointer(pointer)?;
+            if let Some(existing) = object_pointers[..index]
+                .iter()
+                .find(|existing| same_object_location(existing, pointer))
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "duplicate or conflicting archive object pointer {}/{}/{} (existing {}, got {})",
+                    backend_name(&pointer.backend),
+                    pointer.bucket,
+                    pointer.key,
+                    existing.content_sha256,
+                    pointer.content_sha256
+                )));
+            }
         }
-        for artifact in &recovery_artifacts {
+        for (index, artifact) in recovery_artifacts.iter().enumerate() {
             validate_recovery_artifact(artifact)?;
+            if let Some(existing) = object_pointers
+                .iter()
+                .find(|existing| same_object_location(existing, &artifact.object))
+                && existing.content_sha256 != artifact.object.content_sha256
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "conflicting recovery artifact object {}/{}/{} has content_sha256 {}, got {}",
+                    backend_name(&artifact.object.backend),
+                    artifact.object.bucket,
+                    artifact.object.key,
+                    existing.content_sha256,
+                    artifact.object.content_sha256
+                )));
+            }
+            if let Some(existing) = recovery_artifacts[..index]
+                .iter()
+                .find(|existing| same_object_location(&existing.object, &artifact.object))
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "conflicting recovery artifact object {}/{}/{}: existing {:?}, new {:?}",
+                    backend_name(&artifact.object.backend),
+                    artifact.object.bucket,
+                    artifact.object.key,
+                    existing,
+                    artifact
+                )));
+            }
+            if let Some(existing) = recovery_artifacts[..index].iter().find(|existing| {
+                existing.range_id == artifact.range_id
+                    && existing.artifact_kind == artifact.artifact_kind
+                    && tx_ranges_overlap(
+                        existing.tx_id_start,
+                        existing.tx_id_end,
+                        artifact.tx_id_start,
+                        artifact.tx_id_end,
+                    )
+            }) {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "conflicting recovery artifact coverage for range {:?} {:?}: existing {:?}, new {:?}",
+                    artifact.range_id, artifact.artifact_kind, existing, artifact
+                )));
+            }
         }
         Ok(Self {
             object_pointers,
@@ -786,5 +843,96 @@ mod tests {
         let manifest = ArchiveManifest::rebuild(&records).expect("rebuild archive manifest");
 
         assert_eq!(manifest.object_pointers(), &[pointer]);
+    }
+
+    #[test]
+    fn from_snapshot_parts_rejects_cross_pointer_conflicts() {
+        let first_ptr = pointer();
+        let diff_hash_ptr = ArchiveObjectPointer {
+            content_sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                .to_owned(),
+            ..first_ptr.clone()
+        };
+        // Duplicate object pointer location (identical or conflicting hash).
+        for second in [first_ptr.clone(), diff_hash_ptr.clone()] {
+            let err = ArchiveManifest::from_snapshot_parts(vec![first_ptr.clone(), second], vec![])
+                .expect_err("reject duplicate object pointer location");
+            assert!(
+                err.to_string().contains("archive object pointer"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Cross-list location conflict (different content_sha256).
+        let conflicting_artifact = RecoveryArtifactPointer {
+            object: diff_hash_ptr,
+            ..recovery_artifact(first_ptr.key.clone(), 0, 10)
+        };
+        let err = ArchiveManifest::from_snapshot_parts(
+            vec![first_ptr.clone()],
+            vec![conflicting_artifact],
+        )
+        .expect_err("reject cross-list hash conflict");
+        assert!(
+            err.to_string().contains("conflicting recovery artifact"),
+            "unexpected error: {err}"
+        );
+
+        // Same location with identical hash across object_pointers and recovery_artifacts is valid.
+        let matching_artifact = recovery_artifact(first_ptr.key.clone(), 0, 10);
+        let manifest = ArchiveManifest::from_snapshot_parts(
+            vec![first_ptr.clone()],
+            vec![matching_artifact.clone()],
+        )
+        .expect("matching cross-list object hash is valid");
+        assert_eq!(manifest.object_pointers(), &[first_ptr]);
+        assert_eq!(manifest.recovery_artifacts(), &[matching_artifact.clone()]);
+
+        // Duplicate recovery artifact location (exact duplicate or different coverage).
+        let same_loc_diff_cov = RecoveryArtifactPointer {
+            tx_id_start: TransactionId(11),
+            tx_id_end: TransactionId(20),
+            ts_start: LogicalTimestamp(11),
+            ts_end: LogicalTimestamp(20),
+            ..matching_artifact.clone()
+        };
+        for second in [matching_artifact.clone(), same_loc_diff_cov] {
+            let err = ArchiveManifest::from_snapshot_parts(
+                vec![],
+                vec![matching_artifact.clone(), second],
+            )
+            .expect_err("reject duplicate recovery artifact location");
+            assert!(
+                err.to_string()
+                    .contains("conflicting recovery artifact object"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Overlapping tx_id coverage for same (range_id, artifact_kind).
+        let overlapping = recovery_artifact("root-range/00000002.wal", 10, 20);
+        let err = ArchiveManifest::from_snapshot_parts(
+            vec![],
+            vec![matching_artifact.clone(), overlapping],
+        )
+        .expect_err("reject overlapping recovery coverage");
+        assert!(
+            err.to_string()
+                .contains("conflicting recovery artifact coverage"),
+            "unexpected error: {err}"
+        );
+
+        // Adjacent tx_id coverage or distinct artifact_kind is valid.
+        let adjacent = recovery_artifact("root-range/00000002.wal", 11, 20);
+        let different_kind = RecoveryArtifactPointer {
+            artifact_kind: RecoveryArtifactKind::Snapshot,
+            ..recovery_artifact("root-range/00000003.odsn", 0, 10)
+        };
+        let manifest = ArchiveManifest::from_snapshot_parts(
+            vec![],
+            vec![matching_artifact, adjacent, different_kind],
+        )
+        .expect("adjacent and distinct-kind artifacts are valid");
+        assert_eq!(manifest.recovery_artifacts().len(), 3);
     }
 }
