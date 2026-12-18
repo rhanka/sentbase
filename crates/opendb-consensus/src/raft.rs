@@ -221,6 +221,11 @@ impl SnapshotRuntimePolicy {
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
+    fn has_fixture_one_shot_build_permit(&self) -> bool {
+        self.fixture_one_shot_build_permit.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
     fn take_fixture_one_shot_build_permit(&self) -> bool {
         self.fixture_one_shot_build_permit
             .swap(false, Ordering::SeqCst)
@@ -392,6 +397,10 @@ pub(crate) struct RootRangeRaftHarness {
     install_pre_core_pause: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     install_pre_core_entered: Arc<Notify>,
+    #[cfg(test)]
+    append_entries_gate_overflow_drops: Arc<AtomicU64>,
+    #[cfg(test)]
+    append_entries_gate_timeout_drops: Arc<AtomicU64>,
     published: watch::Receiver<PublishedPrefix>,
     /// Section 6.3 B6 completion forwarder: owned by the harness, signalled
     /// and joined by `shutdown()` so no task outlives the harness.
@@ -484,6 +493,10 @@ impl RootRangeRaftHarness {
             install_pre_core_pause: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             install_pre_core_entered: Arc::new(Notify::new()),
+            #[cfg(test)]
+            append_entries_gate_overflow_drops: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            append_entries_gate_timeout_drops: Arc::new(AtomicU64::new(0)),
             published,
             snapshot_forwarder_handle: std::sync::Mutex::new(Some(snapshot_forwarder_handle)),
             snapshot_forwarder_shutdown,
@@ -1180,6 +1193,9 @@ impl RootRangeRaftHarness {
                     Err(_) => {
                         let Ok(_wait_permit) = self.append_entries_gate_waiters.try_acquire()
                         else {
+                            #[cfg(test)]
+                            self.append_entries_gate_overflow_drops
+                                .fetch_add(1, Ordering::SeqCst);
                             return Err(OpenDbError::Storage(
                                 "too many AppendEntries RPCs waiting on snapshot install gate"
                                     .to_owned(),
@@ -1198,6 +1214,9 @@ impl RootRangeRaftHarness {
                         {
                             Ok(guard) => guard,
                             Err(_) => {
+                                #[cfg(test)]
+                                self.append_entries_gate_timeout_drops
+                                    .fetch_add(1, Ordering::SeqCst);
                                 return Err(OpenDbError::Storage(
                                     "timed out waiting on snapshot install gate".to_owned(),
                                 ));
@@ -1717,6 +1736,15 @@ impl RootRangeRaftHarness {
             }
         };
 
+        // Pause automatic follower elections as soon as the exclusive
+        // `append_entries_install_gate` is acquired (ODB-RAFT-16 item 1):
+        // heartbeats are blocked on the gate across post-acquisition
+        // pre-checks as well as during SM install, so pausing only at
+        // `install_full_snapshot` would leave pre-checks exposed to a
+        // disruptive election timeout. Every early return drops
+        // `install_gate` before `election_pause` restores `elect(true)`.
+        let election_pause = InstallElectionPause::enter(&self.raft);
+
         // Bound all post-acquisition pre-submit work under `install_gate`
         // so a stalled `RaftCore` or store mutex cannot hold the exclusive
         // gate indefinitely.
@@ -1762,6 +1790,7 @@ impl RootRangeRaftHarness {
             }
         };
         if local_vote > header.vote {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             let _ = write_binary_snapshot_ack(
@@ -1775,6 +1804,7 @@ impl RootRangeRaftHarness {
             return Ok(());
         }
         if is_leading {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(
@@ -1785,6 +1815,7 @@ impl RootRangeRaftHarness {
         // snapshot leader ID must not be beyond the installing vote's
         // committed leader ID.
         if snap_log_id.leader_id > header.vote.leader_id {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(format!(
@@ -1799,6 +1830,7 @@ impl RootRangeRaftHarness {
             && snap_log_id > committed
             && snap_log_id.index <= committed.index
         {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(format!(
@@ -1836,6 +1868,7 @@ impl RootRangeRaftHarness {
         // (Fatal::StorageError) to openraft (Rule S-8).
         let install_permitted = self.policy.snapshots_permitted();
         if !install_permitted {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(
@@ -1851,7 +1884,6 @@ impl RootRangeRaftHarness {
         }
 
         let staging_cleanup = staging_path.clone();
-        let election_pause = InstallElectionPause::enter(&self.raft);
         let install_res = self
             .raft
             .install_full_snapshot(
@@ -4935,20 +4967,21 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
 
         // Case 3 preflight (design §6.3, §§9.2/10.1): builds require
         // `snapshot_build_enabled()` (or a single one-shot fixture trigger
-        // permit in test/fixture builds). Nothing-to-build / gated outcomes
-        // record `lastError` and consume the watchdog flag so the forwarder
-        // cannot spin; they return `None` without counting a build failure.
-        let build_allowed = self.policy.snapshot_build_enabled() || {
+        // permit in test/fixture builds). Peek the one-shot permit here
+        // and spend it ONLY when committing to spawn below so Case-3
+        // preflight refusals never consume it (ODB-RAFT-16 item 4).
+        let ordinary_allowed = self.policy.snapshot_build_enabled();
+        let has_one_shot_permit = {
             #[cfg(any(test, feature = "test-forward-auth"))]
             {
-                self.policy.take_fixture_one_shot_build_permit()
+                self.policy.has_fixture_one_shot_build_permit()
             }
             #[cfg(not(any(test, feature = "test-forward-auth")))]
             {
                 false
             }
         };
-        if !build_allowed {
+        if !ordinary_allowed && !has_one_shot_permit {
             state.snapshot_last_error =
                 Some("root range raft snapshot building is disabled".to_owned());
             state.watchdog_pending = false;
@@ -5011,6 +5044,22 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 return None;
             }
         };
+
+        // Only a spawn may spend the one-shot fixture permit (design §6.3,
+        // ODB-RAFT-16 item 4). Re-check atomically in case `set_gates`
+        // cleared it concurrently.
+        if !ordinary_allowed {
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            let consumed = self.policy.take_fixture_one_shot_build_permit();
+            #[cfg(not(any(test, feature = "test-forward-auth")))]
+            let consumed = false;
+            if !consumed {
+                state.watchdog_pending = false;
+                drop(state);
+                self.watchdog_notify.notify_waiters();
+                return None;
+            }
+        }
 
         // Spawn consumed any watchdog request (section 6.3 case 3):
         // clearing lives here and at B5, never in the forwarder.
@@ -11718,7 +11767,12 @@ mod tests {
             }
         }
 
-        async fn restart_node(&mut self, id: usize, gates: SnapshotGates, chunk_bytes: usize) {
+        async fn restart_node_unserved(
+            &mut self,
+            id: usize,
+            gates: SnapshotGates,
+            chunk_bytes: usize,
+        ) -> TcpListener {
             let listener = TcpListener::bind(self.addrs[id])
                 .await
                 .expect("rebind follower peer listener");
@@ -11736,11 +11790,20 @@ mod tests {
             if id != 0 {
                 harness.raft.runtime_config().elect(false);
             }
-            let serve_node = Arc::clone(&harness);
+            self.nodes[id] = Some(harness);
+            listener
+        }
+
+        fn start_node_server(&mut self, id: usize, listener: TcpListener) {
+            let serve_node = self.node(id);
             self.servers[id] = Some(tokio::spawn(async move {
                 let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
             }));
-            self.nodes[id] = Some(harness);
+        }
+
+        async fn restart_node(&mut self, id: usize, gates: SnapshotGates, chunk_bytes: usize) {
+            let listener = self.restart_node_unserved(id, gates, chunk_bytes).await;
+            self.start_node_server(id, listener);
         }
 
         async fn shutdown_all(&mut self) {
@@ -14078,12 +14141,12 @@ mod tests {
         leader.trigger_snapshot_until(snap_log_id).await;
         trigger_purge_until(&leader, snap_log_id.index).await;
 
-        // Restart follower 2 and arm both the pre-core and SM install pauses so
-        // we can enable automatic elections across all 3 nodes right before
-        // `install_full_snapshot` runs, then hold SM install well past
-        // openraft's default `leader_lease (300ms) + election_timeout_max (300ms)`.
-        cluster
-            .restart_node(2, SnapshotGates::install_only(), 512)
+        // Restart follower 2 WITHOUT spawning its peer server yet, arm both
+        // the pre-core and SM install pauses and enable automatic elections
+        // BEFORE serving peer RPCs (ODB-RAFT-16 items 1 & 3), then spawn the
+        // peer server so no install can race ahead of the pause guards.
+        let listener2 = cluster
+            .restart_node_unserved(2, SnapshotGates::install_only(), 512)
             .await;
         let follower1 = cluster.node(1);
         let follower2 = cluster.node(2);
@@ -14095,18 +14158,25 @@ mod tests {
         pre_core_entered.as_mut().enable();
         sm_entered.as_mut().enable();
 
-        tokio::time::timeout(std::time::Duration::from_secs(15), pre_core_entered)
-            .await
-            .expect("follower 2 reached pre-core install window");
-
         // Enable automatic elections on all voters (default 50ms heartbeat /
-        // 150-300ms election timeout / 300ms lease) and capture baseline term.
+        // 150-300ms election timeout / 300ms lease) before serving so the
+        // election pause engages at install gate acquisition.
         follower1.raft.runtime_config().elect(true);
         follower2.raft.runtime_config().elect(true);
         let term_before = leader.raft.metrics().borrow_watched().current_term;
         assert_eq!(
             leader.raft.metrics().borrow_watched().current_leader,
             Some(0)
+        );
+
+        cluster.start_node_server(2, listener2);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), pre_core_entered)
+            .await
+            .expect("follower 2 reached pre-core install window");
+        assert!(
+            !follower2.raft.runtime_config().is_elect_enabled(),
+            "election pause must already be active at gate acquisition before install_full_snapshot"
         );
 
         // Release pre-core pause so `install_full_snapshot` submits to RaftCore
@@ -14207,6 +14277,10 @@ mod tests {
                 .clone();
             let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
             follower.raft.runtime_config().elect(false);
+            // Set a waiter timeout much longer than the Phase A check window so
+            // queued waiters cannot time out and be miscounted as overflow drops
+            // (ODB-RAFT-16 item 2).
+            follower.set_append_entries_gate_wait_timeout(std::time::Duration::from_secs(30));
 
             let snap_index = committed_now.index + 2;
             let snap_log_id = RootRangeLogId::new(
@@ -14266,11 +14340,15 @@ mod tests {
                 }));
             }
 
-            // Excess tasks must close/err while `pre_core_pause` is STILL held.
+            // Excess tasks must overflow and close while `pre_core_pause` is STILL
+            // held, with zero waiter timeouts (ODB-RAFT-16 item 2).
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
+                    let overflowed = follower
+                        .append_entries_gate_overflow_drops
+                        .load(Ordering::SeqCst);
                     let finished = handles.iter().filter(|h| h.is_finished()).count();
-                    if finished >= excess {
+                    if overflowed >= excess as u64 && finished >= excess {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -14278,6 +14356,25 @@ mod tests {
             })
             .await
             .expect("excess AppendEntries tasks dropped early while install gate held");
+            assert_eq!(
+                follower
+                    .append_entries_gate_overflow_drops
+                    .load(Ordering::SeqCst),
+                excess as u64,
+                "exactly the excess AppendEntries tasks must drop via overflow"
+            );
+            assert_eq!(
+                follower
+                    .append_entries_gate_timeout_drops
+                    .load(Ordering::SeqCst),
+                0,
+                "Phase A must never count timeout drops as overflow"
+            );
+            assert_eq!(
+                handles.iter().filter(|h| h.is_finished()).count(),
+                excess,
+                "the queued waiters must remain parked until install finishes"
+            );
             assert_eq!(
                 follower.append_entries_gate_waiters.available_permits(),
                 0,
@@ -14386,6 +14483,20 @@ mod tests {
             assert!(
                 reply.is_err(),
                 "timed-out AppendEntries must close connection cleanly, got {reply:?}"
+            );
+            assert_eq!(
+                follower
+                    .append_entries_gate_timeout_drops
+                    .load(Ordering::SeqCst),
+                1,
+                "Phase B drop must be counted as a waiter timeout"
+            );
+            assert_eq!(
+                follower
+                    .append_entries_gate_overflow_drops
+                    .load(Ordering::SeqCst),
+                0,
+                "Phase B single waiter must not trigger overflow"
             );
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while follower.append_entries_gate_waiters.available_permits()
@@ -14647,6 +14758,309 @@ mod tests {
             harness.snapshot_gates(),
             SnapshotGates::disabled(),
             "trigger_snapshot_fixture must preserve disabled gates without leaking snapshots_permitted"
+        );
+
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_election_pause_starts_at_gate_acquisition_and_restores_on_error() {
+        // Phase A: election pause engages right at `append_entries_install_gate`
+        // acquisition (before `install_full_snapshot`), preventing term bumps
+        // across a slow pre-core check window, and restores on completion.
+        {
+            let dir = tempfile::tempdir().expect("raft16 election pause phase A tempdir");
+            let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+            let committed_now = follower.published_prefix().last_applied.unwrap();
+            let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+            let valid_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            assert!(
+                follower.raft.runtime_config().is_elect_enabled(),
+                "automatic elections must start enabled"
+            );
+
+            let snap_log_id = RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+                committed_now.index + 2,
+            );
+            let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+                snap_log_id,
+                valid_membership.clone(),
+                &[0],
+                1,
+                &valid_replay,
+            );
+
+            let pre_core_pause = follower.pause_before_install_full_snapshot().await;
+            let entered = follower.install_pre_core_entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
+
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "raft16-election-pause-at-gate".to_owned(),
+                vote: RootRangeVote::new_committed(10, 1),
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(snap_log_id),
+                    last_membership: valid_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            let install_task = tokio::spawn(async move {
+                send_raw_binary_snapshot(addr, hdr, &snap_bytes, 256).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .expect("receiver reached pre-core pause after acquiring install gate");
+
+            assert!(
+                !follower.raft.runtime_config().is_elect_enabled(),
+                "InstallElectionPause must be active immediately after gate acquisition"
+            );
+            // Hold pre-core pause past openraft's default lease + election timeout (~600ms).
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let metrics = follower.raft.metrics().borrow_watched().clone();
+            assert_eq!(
+                metrics.current_term, 10,
+                "follower must not start a term-bumping election while holding install gate"
+            );
+            assert_eq!(metrics.state, openraft::ServerState::Follower);
+
+            drop(pre_core_pause);
+            let ack = tokio::time::timeout(std::time::Duration::from_secs(10), install_task)
+                .await
+                .expect("install completes")
+                .expect("install join")
+                .expect("install succeeds");
+            assert!(ack.installed);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !follower.raft.runtime_config().is_elect_enabled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("election pause restored after install completion");
+            follower.shutdown().await.unwrap();
+        }
+
+        // Phase B: an early refusal after gate acquisition (e.g. panic
+        // precondition 1) releases the gate and restores `elect(true)`.
+        {
+            let dir = tempfile::tempdir().expect("raft16 election pause phase B tempdir");
+            let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            let committed_now = follower.published_prefix().last_applied.unwrap();
+            let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+            let valid_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            assert!(follower.raft.runtime_config().is_elect_enabled());
+
+            // Snapshot leader term (20) > installing vote term (10): fails
+            // precondition 1 after acquiring `install_gate` and entering
+            // `InstallElectionPause`.
+            let snap_log_id = RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(20, 1),
+                committed_now.index + 2,
+            );
+            let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+                snap_log_id,
+                valid_membership.clone(),
+                &[0],
+                1,
+                &valid_replay,
+            );
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "raft16-election-pause-early-err".to_owned(),
+                vote: RootRangeVote::new_committed(10, 1),
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(snap_log_id),
+                    last_membership: valid_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            let result = send_raw_binary_snapshot(addr, hdr, &snap_bytes, 256).await;
+            assert!(
+                result.is_err(),
+                "precondition-1 violation must be refused, got {result:?}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !follower.raft.runtime_config().is_elect_enabled()
+                    || follower.append_entries_install_gate.try_read().is_err()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("gate released and election pause restored on early refusal");
+            follower.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_fixture_permit_preserved_across_case3_preflight_refusals() {
+        let dir = tempfile::tempdir().expect("raft16 one-shot permit tempdir");
+        let harness = RootRangeRaftHarness::new_single_node(0, dir.path())
+            .await
+            .expect("single-node harness in install_only");
+        assert_eq!(harness.snapshot_gates(), SnapshotGates::install_only());
+
+        // 1. Refusal: `last_applied == None` (before initialize / any entry).
+        harness
+            .trigger_snapshot_fixture_one_shot()
+            .await
+            .expect("queue one-shot trigger before any applied entry");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .snapshot_last_error
+                    .as_deref()
+                    == Some("no applied log entry to snapshot")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Case 3 hit no-applied-entry refusal");
+        assert!(
+            harness.policy.has_fixture_one_shot_build_permit(),
+            "no-applied-entry Case 3 refusal must preserve the one-shot permit"
+        );
+
+        // Now initialize and submit entries; a plain trigger spends the
+        // preserved permit and builds the snapshot.
+        harness.initialize_cluster().await.unwrap();
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(1, 10)).await;
+        let first_covered = harness.published_prefix().last_applied.unwrap();
+        harness.trigger_snapshot().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let state_ready = {
+                    let state = harness.store.state.0.lock().await;
+                    state
+                        .current_snapshot
+                        .as_ref()
+                        .and_then(|meta| meta.last_log_id)
+                        == Some(first_covered)
+                        && state.completed_snapshot.is_none()
+                };
+                let metrics_ready =
+                    harness.raft.metrics().borrow_watched().snapshot == Some(first_covered);
+                if state_ready && metrics_ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("preserved one-shot permit spawns snapshot once applied entry exists");
+        assert!(
+            !harness.policy.has_fixture_one_shot_build_permit(),
+            "successful spawn must consume the one-shot permit"
+        );
+
+        // 2. Refusal: `already_covered` (no new entries since first snapshot).
+        harness.store.state.0.lock().await.watchdog_pending = true;
+        harness
+            .trigger_snapshot_fixture_one_shot()
+            .await
+            .expect("queue one-shot trigger while already covered");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !harness.store.state.0.lock().await.watchdog_pending {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Case 3 hit already_covered refusal");
+        assert!(
+            harness.policy.has_fixture_one_shot_build_permit(),
+            "already_covered Case 3 refusal must preserve the one-shot permit"
+        );
+
+        // 3. Refusal: `apply_failed == true`.
+        submit_snapshot_record(&harness, snapshot_insert_record(2, 11, 1)).await;
+        harness.store.state.0.lock().await.apply_failed = true;
+        harness.trigger_snapshot().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .snapshot_last_error
+                    .as_deref()
+                    == Some("Raft apply failed and the store requires recovery")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Case 3 hit apply_failed refusal");
+        assert!(
+            harness.policy.has_fixture_one_shot_build_permit(),
+            "apply_failed Case 3 refusal must preserve the one-shot permit"
+        );
+
+        // Clear `apply_failed` and prove the preserved permit still works.
+        harness.store.state.0.lock().await.apply_failed = false;
+        let second_covered = harness.published_prefix().last_applied.unwrap();
+        harness.trigger_snapshot().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|meta| meta.last_log_id)
+                    == Some(second_covered)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("preserved one-shot permit spawns snapshot after apply_failed clears");
+        assert!(
+            !harness.policy.has_fixture_one_shot_build_permit(),
+            "permit consumed on actual spawn"
         );
 
         harness.shutdown().await.unwrap();
