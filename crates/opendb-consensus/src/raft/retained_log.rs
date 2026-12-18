@@ -125,6 +125,22 @@ impl RetainedLog {
         self.entries.values().next_back().map(RetainedEntry::id)
     }
 
+    /// Sum of retained-entry encoded lengths for indices strictly after
+    /// `index` (design §6.1 watchdog byte accounting: retained-log bytes
+    /// since `L_s`). On-disk entries contribute their recorded `len`;
+    /// pending entries contribute a serde_json encoded-length estimate.
+    pub(super) fn bytes_after(&self, index: u64) -> u64 {
+        self.entries
+            .range((std::ops::Bound::Excluded(index), std::ops::Bound::Unbounded))
+            .map(|(_, entry)| match entry {
+                RetainedEntry::OnDisk { len, .. } => *len,
+                RetainedEntry::Pending(entry) => serde_json::to_vec(entry.as_ref())
+                    .map(|v| v.len() as u64)
+                    .unwrap_or(0),
+            })
+            .sum()
+    }
+
     pub(super) fn read_range(
         &self,
         range: impl RangeBounds<u64>,
