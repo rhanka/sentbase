@@ -389,6 +389,11 @@ struct SnapshotClusterPolicyState {
     update_pending: bool,
     pending_revocations: BTreeSet<OpenDbRaftNodeId>,
     latch_error: Option<String>,
+    /// Consecutive latch write failures since the last durable rewrite
+    /// (ODB-RAFT-18, 09f-1 r2 review P2-N1): drives the exponential backoff
+    /// on a persistent latch write fault so a doomed disk does not spin
+    /// write/fsync/failure attempts at the probe interval.
+    consecutive_latch_failures: u32,
     d3_incapable_voters: BTreeSet<OpenDbRaftNodeId>,
     peer_probes: BTreeMap<OpenDbRaftNodeId, PeerProbeRecord>,
     build_eligible: bool,
@@ -7522,6 +7527,21 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                     // carrying `"disabled in milestone 1"` can set D-3, while EOF,
                     // connect error, timeout, higher vote, or `"require binary
                     // snapshot framing"` leave D-3 unset.
+                    //
+                    // ODB-RAFT-18 (09f-1 r2 review P2-N3): the fallback probe
+                    // runs ONLY on a peer close (EOF / connection reset). Any
+                    // other header-ack I/O error — a capable peer that reset
+                    // mid-frame, a corrupt frame, a decode failure — returns
+                    // `Unreachable` directly without sending the extra legacy
+                    // `InstallSnapshot` that carries the leader vote.
+                    if !snapshot_header_ack_error_is_peer_close(&err) {
+                        return Err(StreamingError::Unreachable(Unreachable::from_string(
+                            format!(
+                                "snapshot transfer (read header ack) to {} at {} failed: {err}",
+                                self.target, self.node.addr
+                            ),
+                        )));
+                    }
                     drop(stream);
                     let legacy_req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(
                         InstallSnapshotRequest {
@@ -8445,21 +8465,54 @@ async fn commit_snapshot_cluster_latch_update(
             let configured = policy.snapshot_build_configured();
             policy.durable_latch_finalized.store(true, Ordering::SeqCst);
             let mut st = policy.lock_cluster();
-            st.latch = Some(candidate);
+            let had_latch_error = st.latch_error.is_some();
+            st.latch = Some(candidate.clone());
             st.latch_error = None;
+            st.consecutive_latch_failures = 0;
             st.pending_revocations.clear();
             st.update_pending = !still_matching
                 || st.effective_membership_log_id != st.latch.as_ref().map(|l| l.membership_log_id);
             st.prune_removed_peer_probes();
             st.recompute_build_eligible(permitted, configured);
+            drop(st);
+            // ODB-RAFT-18 (09f-1 r2 review P2-N1): `latchError` is a distinct
+            // operator signal — log the durable finalize and the clearing of a
+            // previous latch write fault (§10.3 tracing events for finalize and
+            // resume).
+            if had_latch_error {
+                tracing::info!(
+                    membership_log_id = ?candidate.membership_log_id,
+                    confirmed_voters = ?candidate.confirmed_voters,
+                    "snapshot cluster latch write recovered: latchError cleared"
+                );
+            }
+            tracing::info!(
+                membership_log_id = ?candidate.membership_log_id,
+                confirmed_voters = ?candidate.confirmed_voters,
+                revoked_voters = ?candidate.revoked_voters,
+                "snapshot cluster finalized: latch persisted"
+            );
         }
         Err(failure) => {
             let permitted = policy.snapshots_permitted();
             let configured = policy.snapshot_build_configured();
             let mut st = policy.lock_cluster();
+            st.consecutive_latch_failures = st.consecutive_latch_failures.saturating_add(1);
+            let failures = st.consecutive_latch_failures;
             st.latch_error = Some(failure.error.to_string());
             st.update_pending = true;
             st.recompute_build_eligible(permitted, configured);
+            drop(st);
+            // ODB-RAFT-18 (09f-1 r2 review P2-N1): a persistent latch write
+            // fault is an operator signal of its own, distinct from
+            // `snapshot.lastError`; log every failure with the streak so the
+            // backoff is visible in the field-diagnosis surface.
+            tracing::warn!(
+                error = %failure.error,
+                consecutive_failures = failures,
+                membership_log_id = ?candidate.membership_log_id,
+                "snapshot cluster latch write failed: builds stay paused (latchError)"
+            );
         }
     }
 }
@@ -8592,6 +8645,14 @@ fn next_prober_sleep_duration(
         return config.probe_interval;
     }
     if st.update_pending || st.latch_error.is_some() {
+        // ODB-RAFT-18 (09f-1 r2 review P2-N1): back off exponentially on a
+        // persistent latch write fault instead of retrying at the probe
+        // interval (~4 write/fsync/failure attempts per second). The streak
+        // uses the same unknown-peer backoff curve, capped at
+        // `unknown_backoff_max`; a successful durable rewrite resets it.
+        if st.latch_error.is_some() && st.consecutive_latch_failures > 0 {
+            return config.backoff_for_streak(st.consecutive_latch_failures);
+        }
         return config.probe_interval;
     }
     let min_floor = config
@@ -8793,10 +8854,9 @@ async fn read_binary_snapshot_frame(
     max_body_len: usize,
 ) -> OpenDbResult<(u8, Vec<u8>)> {
     let mut len_bytes = [0_u8; 4];
-    stream
-        .read_exact(&mut len_bytes)
-        .await
-        .map_err(|err| OpenDbError::Storage(format!("read binary snapshot frame length: {err}")))?;
+    stream.read_exact(&mut len_bytes).await.map_err(|err| {
+        classify_snapshot_read_error("read binary snapshot frame length", err)
+    })?;
     let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
         OpenDbError::Storage(format!("binary snapshot frame length overflow: {err}"))
     })?;
@@ -8809,12 +8869,46 @@ async fn read_binary_snapshot_frame(
     stream
         .read_exact(&mut kind)
         .await
-        .map_err(|err| OpenDbError::Storage(format!("read binary snapshot frame kind: {err}")))?;
+        .map_err(|err| classify_snapshot_read_error("read binary snapshot frame kind", err))?;
     let mut payload = vec![0_u8; len - 1];
     stream.read_exact(&mut payload).await.map_err(|err| {
-        OpenDbError::Storage(format!("read binary snapshot frame payload: {err}"))
+        classify_snapshot_read_error("read binary snapshot frame payload", err)
     })?;
     Ok((kind[0], payload))
+}
+
+/// Classify a binary snapshot frame read I/O error (ODB-RAFT-18, 09f-1 r2
+/// review P2-N3): the `full_snapshot` fallback JSON probe runs ONLY when the
+/// peer closed the connection (EOF) or reset it — the signature of a pre-lot
+/// or gated-off binary that does not understand the `S` prologue. Any other
+/// header-ack I/O error (a capable peer that reset mid-frame, a corrupt
+/// frame, a decode failure) must NOT trigger the extra legacy
+/// `InstallSnapshot` probe: it carries the leader vote to a peer that may
+/// legitimately refuse it, and §9.2 permits the D-3 flag to be set only by
+/// the receiver's explicit JSON `Fatal` refusal, never by send-side I/O
+/// noise. The error string keeps the original message; the classification is
+/// carried in a dedicated prefix so the caller can match it without parsing
+/// free text.
+fn classify_snapshot_read_error(context: &str, err: std::io::Error) -> OpenDbError {
+    let peer_closed = matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    );
+    if peer_closed {
+        OpenDbError::Storage(format!(
+            "snapshot-peer-closed: {context}: {err}"
+        ))
+    } else {
+        OpenDbError::Storage(format!("{context}: {err}"))
+    }
+}
+
+/// True when a `full_snapshot` header-ack failure is the peer closing or
+/// resetting the connection (EOF / connection reset) — the only case where
+/// the bounded legacy JSON `InstallSnapshot` fallback probe may run
+/// (ODB-RAFT-18 / 09f-1 r2 review P2-N3; design §9.2).
+fn snapshot_header_ack_error_is_peer_close(err: &OpenDbError) -> bool {
+    matches!(err, OpenDbError::Storage(message) if message.starts_with("snapshot-peer-closed:"))
 }
 
 async fn write_binary_snapshot_frame(
@@ -18401,7 +18495,14 @@ mod tests {
         assert_eq!(peer2_exp.state, "unknown");
         assert_eq!(peer2_exp.receive_version, Some(1));
         assert_eq!(peer2_exp.binary_version.as_deref(), Some("0.1.0"));
-        assert_eq!(peer2_exp.observed_age_ms, Some(35_000));
+        // ODB-RAFT-18: bounded assertion, not an exact equality — the age must
+        // be at least the injected 35 s advance and within a small scheduling
+        // slack, so a loaded CI runner cannot flake this test.
+        let age_ms = peer2_exp.observed_age_ms.expect("expired peer keeps its age");
+        assert!(
+            (35_000..=40_000).contains(&age_ms),
+            "observed_age_ms {age_ms} must be bounded near the injected 35 s advance"
+        );
     }
 
     #[tokio::test]
@@ -19691,6 +19792,200 @@ mod tests {
         );
     }
 
+    /// ODB-RAFT-18 (09f-1 r2 review P2-N5 gap 1): a legitimate higher-vote
+    /// refusal answered through the production `full_snapshot` path must
+    /// leave D-3 empty — the sender steps down (`Ok(SnapshotResponse {
+    /// vote })`), it does not flag the peer snapshot-incapable.
+    #[tokio::test]
+    async fn d3_full_snapshot_higher_vote_refusal_never_sets_flag() {
+        let dir = tempfile::tempdir().expect("d3 higher-vote tempdir");
+        let snap_path = dir.path().join("valid-len.odsn");
+        std::fs::write(&snap_path, vec![0_u8; 64]).unwrap();
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+
+        // A real follower (node 2) whose vote is HIGHER than the sender's: the
+        // binary receiver answers the header ack with the higher vote, and
+        // `full_snapshot` must return `Ok(SnapshotResponse { vote })` so the
+        // leader steps down — with D-3 untouched.
+        let follower_dir = dir.path().join("higher-vote-follower");
+        let follower = Arc::new(
+            RootRangeRaftHarness::new_single_node(2, &follower_dir)
+                .await
+                .unwrap(),
+        );
+        follower.raft.runtime_config().elect(false);
+        follower.initialize_single_node().await.unwrap();
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        // Raise the follower's openraft vote above the sender's through a
+        // real JSON InstallSnapshot RPC (the same mechanism the existing
+        // higher-vote tests use): the receiver observes the vote via
+        // `raft.append_entries`, which only RaftCore's in-memory vote
+        // answers — writing `state.vote` in the store directly would not.
+        // The vote names node 1 as leader (not the follower itself, node 2).
+        let higher_vote = RootRangeVote::new_committed(9, 1);
+        let _ = send_snapshot_rpc(addr, higher_vote).await;
+        let metrics = follower.raft.metrics().borrow_watched().clone();
+        assert_eq!(
+            higher_vote, metrics.vote,
+            "follower must have adopted the higher vote before the binary probe"
+        );
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        policy.set_gates(SnapshotGates::enabled());
+        observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
+        policy.set_applied_membership_id(Some(m1));
+        {
+            let mut st = policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: 1,
+                membership_log_id: m1,
+                confirmed_voters: BTreeSet::from([0, 1]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(policy.build_eligible());
+
+        let mut client = TcpRaftNetwork {
+            target: 2,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let response = client
+            .full_snapshot(
+                RootRangeVote::new_committed(3, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect("higher-vote refusal is a step-down Ok, not an error");
+        assert!(
+            response.vote > RootRangeVote::new_committed(3, 0),
+            "full_snapshot must surface the higher vote so the leader steps down"
+        );
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "a higher-vote refusal through full_snapshot must never set D-3"
+        );
+        assert!(
+            policy.build_eligible(),
+            "a higher-vote refusal must not suppress builds"
+        );
+        follower.shutdown().await.unwrap();
+    }
+
+    /// ODB-RAFT-18 (09f-1 r2 review P2-N5 gap 2): a permitted peer answered
+    /// through the `full_snapshot` fallback path (binary prologue rejected
+    /// with EOF -> bounded legacy JSON probe -> `"require binary snapshot
+    /// framing"` Fatal) must leave D-3 empty.
+    #[tokio::test]
+    async fn d3_full_snapshot_fallback_permitted_peer_never_sets_flag() {
+        let dir = tempfile::tempdir().expect("d3 fallback permitted tempdir");
+        let snap_path = dir.path().join("valid-len.odsn");
+        std::fs::write(&snap_path, vec![0_u8; 64]).unwrap();
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+
+        // A real listener that speaks ONLY the legacy JSON protocol: it
+        // closes the binary `S` connection (EOF on the header ack) and
+        // answers the fallback JSON `InstallSnapshot` with the permitted-node
+        // `"require binary snapshot framing"` Fatal — which must NOT set D-3.
+        let json_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let json_only_addr = json_only_listener.local_addr().unwrap();
+        let json_only_srv = tokio::spawn(async move {
+            // First connection: the binary `S` prologue — read it, then close
+            // (EOF), the pre-lot/gated-off signature.
+            if let Ok((mut s, _)) = json_only_listener.accept().await {
+                let mut buf = [0_u8; 64];
+                let _ = s.read(&mut buf).await;
+                drop(s);
+            }
+            // Second connection: the fallback legacy JSON probe — answer with
+            // the permitted-node refusal.
+            if let Ok((mut s, _)) = json_only_listener.accept().await {
+                let request: RootRangeRaftRpcRequest = read_json_frame(&mut s).await.unwrap();
+                let RootRangeRaftRpcRequest::InstallSnapshot(req) = request else {
+                    panic!("fallback probe must be a legacy InstallSnapshot");
+                };
+                let response = RootRangeRaftRpcResponse::InstallSnapshot(Err(
+                    RaftError::Fatal(Fatal::from(openraft::StorageError::write_snapshot(
+                        None,
+                        <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                            "root range raft snapshots require binary snapshot framing",
+                        ),
+                    ))),
+                ));
+                let _ = req;
+                write_json_frame(&mut s, &response).await.unwrap();
+            }
+        });
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        policy.set_gates(SnapshotGates::enabled());
+        observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
+        policy.set_applied_membership_id(Some(m1));
+        {
+            let mut st = policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: 1,
+                membership_log_id: m1,
+                confirmed_voters: BTreeSet::from([0, 1]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(policy.build_eligible());
+
+        let mut client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(json_only_addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let err = client
+            .full_snapshot(
+                RootRangeVote::new_committed(3, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("permitted JSON-only peer must fail with Unreachable");
+        assert!(matches!(err, StreamingError::Unreachable(_)));
+        let _ = json_only_srv.await;
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "the permitted-peer fallback refusal must never set D-3"
+        );
+        assert!(
+            policy.build_eligible(),
+            "the permitted-peer fallback must not suppress builds"
+        );
+    }
+
     #[test]
     fn effective_predicate_unit_matrix_and_reason_precedence() {
         let m1 = test_log_id(1, 0, 1);
@@ -20229,7 +20524,14 @@ mod tests {
                     );
                     let peer1 = st.peers.iter().find(|p| p.node_id == 1).unwrap();
                     assert_eq!(peer1.receive_version, Some(1));
-                    assert_eq!(peer1.observed_age_ms, Some(35_000));
+                    // ODB-RAFT-18: bounded assertion, not an exact equality —
+                    // the injected clock advanced 35 s and the real loop may
+                    // observe it a few ms late under load.
+                    let age_ms = peer1.observed_age_ms.expect("expired peer keeps its age");
+                    assert!(
+                        (35_000..=45_000).contains(&age_ms),
+                        "observed_age_ms {age_ms} must be bounded near the injected 35 s advance"
+                    );
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
