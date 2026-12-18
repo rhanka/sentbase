@@ -831,7 +831,7 @@ impl RootRangeRaftHarness {
         self.policy.set_gates(gates);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn set_snapshot_chunk_bytes(&self, chunk_bytes: usize) {
         self.policy.chunk_bytes.store(
             chunk_bytes.clamp(1, MAX_BINARY_SNAPSHOT_CHUNK_LEN),
@@ -839,12 +839,12 @@ impl RootRangeRaftHarness {
         );
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn set_snapshot_max_bytes(&self, max_bytes: u64) {
         self.policy.max_bytes.store(max_bytes, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn set_snapshot_transfer_timeout(&self, timeout: std::time::Duration) {
         let ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
@@ -852,7 +852,7 @@ impl RootRangeRaftHarness {
         self.policy.transfer_timeout_ms.store(ms, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn snapshot_transfer_bytes_sent(&self) -> u64 {
         self.policy.transfer_bytes_sent.load(Ordering::SeqCst)
     }
@@ -862,21 +862,21 @@ impl RootRangeRaftHarness {
         self.policy.transfer_bytes_received.load(Ordering::SeqCst)
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn set_install_test_crash_stage(&self, stage: u8) {
         self.store
             .install_test_crash_stage
             .store(stage, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn set_install_test_persist_fail_mode(&self, mode: u8) {
         self.store
             .install_test_persist_fail_mode
             .store(mode, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
+    #[cfg(test)]
     pub(crate) fn install_snapshot_call_count(&self) -> u64 {
         self.store.install_snapshot_calls.load(Ordering::SeqCst)
     }
@@ -11649,7 +11649,9 @@ mod tests {
             let orphan_tmp = make_staging_file(dir.path());
             follower.shutdown().await.unwrap();
 
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert!(
                 !orphan_tmp.exists(),
                 "R3' must reclaim mid-transfer .odsn.tmp"
@@ -11684,7 +11686,9 @@ mod tests {
             assert!(gen_path.exists(), "I2 made the generation durable");
             follower.shutdown().await.unwrap();
 
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert!(
                 !gen_path.exists(),
                 "R3' must reclaim unselected generation from I2 crash"
@@ -11728,7 +11732,9 @@ mod tests {
             );
             follower.shutdown().await.unwrap();
 
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
             assert_eq!(
                 reopened.published_prefix().wal_generation,
@@ -11796,7 +11802,9 @@ mod tests {
 
             // Restore valid snapshot file -> R0'(a) adopts the install cleanly.
             std::fs::write(&gen_path, &saved_gen_bytes).unwrap();
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert_eq!(reopened.published_prefix().last_applied, Some(ls));
             assert_eq!(reopened.published_prefix().wal_len, 0);
             assert_eq!(reopened.published_prefix().wal_generation, 2);
@@ -11844,7 +11852,9 @@ mod tests {
             });
             std::fs::write(&state_file, serde_json::to_vec(&doc).unwrap()).unwrap();
 
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
             assert_eq!(reopened.published_prefix().wal_generation, 1);
             reopened.shutdown().await.unwrap();
@@ -12045,7 +12055,9 @@ mod tests {
             follower.shutdown().await.unwrap();
 
             // Restart must succeed against the overwritten term-2 file.
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert_eq!(reopened.published_prefix().last_applied, Some(ls_term2));
             reopened.shutdown().await.unwrap();
         }
@@ -12243,7 +12255,9 @@ mod tests {
             follower.shutdown().await.unwrap();
 
             // Restart recovers cleanly to L_s (via R0'(a) for mode 1, directly for mode 2).
-            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            let reopened = RootRangeRaftHarness::new_single_node(0, dir.path())
+                .await
+                .expect("reopen follower");
             assert_eq!(reopened.published_prefix().last_applied, Some(ls));
             assert_eq!(reopened.published_prefix().wal_len, 0);
             assert_snapshot_replay_eq(
