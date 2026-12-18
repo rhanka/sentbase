@@ -6028,7 +6028,8 @@
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/tempfile@3.27.0",
-        "pkg:cargo/tokio@1.52.2"
+        "pkg:cargo/tokio@1.52.2",
+        "pkg:cargo/tracing@0.1.44"
       ],
       "ref": "pkg:cargo/opendb-consensus@0.1.0"
     },
@@ -6770,7 +6771,7 @@
       },
       {
         "name": "sentbase:inputSha256",
-        "value": "f258837738243016566a5b31cc3fa077e66569539bb6c7d49fe50e3ef7f0a589"
+        "value": "c470fd56f4470d2dd5cd0dae36457af8497cd3ca620f102cef356687eff76bd2"
       }
     ]
   },
