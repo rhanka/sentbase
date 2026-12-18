@@ -53,11 +53,11 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Add `SnapshotConfig` (defaults, validation) and thread through `RootRange::new_raft_backed_with_commit_delay` while preserving 3-arg `new_raft_backed` with `SnapshotConfig::default_for_build()`.
   - [x] Add `NodeConfig` snapshot knobs, `validate_snapshot_gates()` (D-6/D-10), pre-bind validation in `main.rs`, and `snapshotTestMode` in `health.rs`.
   - [x] Add config parsing, chunk bound, gate matrix, constructor, and health unit tests.
-- [ ] **Lot 3 — 09f-1 SnapshotCapability RPC, monotonic latch & Case-3 lastError (R-5)**
-  - [ ] Add read-only `SnapshotCapability` JSON peer-RPC method answered in every build (`1` permitted, `0` gated), rejecting unknown fields and oversized frames before allocation.
-  - [ ] Add `snapshot-cluster-version.json` monotonic latch validated at the top of `open_with_policy` before `RootRangeRaftStoreState::load`, with atomic temp write and L1-L3 crash injection hooks.
-  - [ ] Preserve `lastError` on inactive Case-3 deferral (R-5) and update the fixture deferral test (`raft.rs ~14581-14603`).
-  - [ ] Add capability round-trip, corrupt-latch refusal (byte-identical files), and L1-L3 crash matrix tests.
+- [x] **Lot 3 — 09f-1 SnapshotCapability RPC, monotonic latch & Case-3 lastError (R-5)**
+  - [x] Add read-only `SnapshotCapability` JSON peer-RPC method answered in every build (`1` permitted, `0` gated), rejecting unknown fields and oversized frames before allocation.
+  - [x] Add `snapshot-cluster-version.json` monotonic latch validated at the top of `open_with_policy` before `RootRangeRaftStoreState::load`, with atomic temp write and L1-L3 crash injection hooks.
+  - [x] Preserve `lastError` on inactive Case-3 deferral (R-5) and update the fixture deferral test (`raft.rs ~14581-14603`).
+  - [x] Add capability round-trip, corrupt-latch refusal (byte-identical files), and L1-L3 crash matrix tests.
 - [ ] **Lot 4 — 09f-1 prober, membership continuity (R-1/R-2), D-3 classifier & effective predicate (R-3)**
   - [ ] Record `apply()` membership transition pair under the store mutex (cleared on restart/install) and mirror `applied_membership_id` at load/apply/install.
   - [ ] Implement capability prober with injectable monotonic clock, unknown/backoff handling, R-1 pair evaluation, R-2 one-time stray temp unlink, removal pruning, ID reuse, explicit `0` revocation, learner/empty-voter handling, and clean shutdown.
