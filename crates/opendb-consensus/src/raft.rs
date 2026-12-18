@@ -1911,10 +1911,7 @@ impl RootRangeRaftHarness {
             rotation_failures,
             rotation_last_error,
             transfer_bytes_sent: self.policy.transfer_bytes_sent.load(Ordering::SeqCst),
-            transfer_bytes_received: self
-                .policy
-                .transfer_bytes_received
-                .load(Ordering::SeqCst),
+            transfer_bytes_received: self.policy.transfer_bytes_received.load(Ordering::SeqCst),
         };
         (status, cluster)
     }
@@ -6474,8 +6471,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         let generation_path = snapshot_generation_path(&dir, index);
 
         // I1: decode off to the side without holding the store mutex.
-        let _decode_span =
-            opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_INSTALL_DECODE);
+        let _decode_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_INSTALL_DECODE);
         let SnapshotFile {
             file,
             loan: _loan,
@@ -7245,7 +7241,7 @@ async fn build_snapshot_generation(
         state.current_snapshot = Some(job.meta.clone());
         state.snapshot_base = Some(base);
         state.store_version = RAFT_STORE_VERSION_V3;
-                state.rejections = pruned_rejections;
+        state.rejections = pruned_rejections;
         let generation_bytes = fs::metadata(&job.generation_path)
             .await
             .map(|m| m.len())
@@ -7337,11 +7333,7 @@ async fn build_snapshot_generation(
 async fn run_background_snapshot_build(store: RootRangeRaftStore, job: SnapshotBuildJob) {
     let _build_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_BUILD);
     let build_started = std::time::Instant::now();
-    let generation_index = job
-        .meta
-        .last_log_id
-        .map(|id| id.index)
-        .unwrap_or(0);
+    let generation_index = job.meta.last_log_id.map(|id| id.index).unwrap_or(0);
     tracing::debug!(
         generation_index,
         last_log_id = %job.meta.last_log_id.map(|id| format!("{}:{}", id.leader_id, id.index)).unwrap_or_default(),
@@ -7924,8 +7916,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
-        let _send_span =
-            opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_TRANSFER_SEND);
+        let _send_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_TRANSFER_SEND);
         // Gate check (design §§9.2, 10.1): when local build-and-send is
         // off (or snapshots are not permitted), refuse locally with
         // `StreamingError::Unreachable` so replication backs off
@@ -21210,8 +21201,11 @@ mod tests {
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
         for i in 0..25u64 {
-            submit_snapshot_record(&harness, snapshot_insert_record(100 + i, 2000 + i, i as i64))
-                .await;
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(100 + i, 2000 + i, i as i64),
+            )
+            .await;
         }
 
         // At least one periodic snapshot must have been selected without
@@ -21236,8 +21230,11 @@ mod tests {
             state.snapshot_generations.len()
         };
         for i in 25..50u64 {
-            submit_snapshot_record(&harness, snapshot_insert_record(100 + i, 2000 + i, i as i64))
-                .await;
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(100 + i, 2000 + i, i as i64),
+            )
+            .await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let generations_after_more = {
@@ -21294,8 +21291,11 @@ mod tests {
         // Submit one large record (> 1 MiB encoded, but below the
         // 15 MiB MAX_RAFT_COMMAND_LEN proposal cap).
         let large_value = "x".repeat(2 * 1024 * 1024);
-        submit_snapshot_record(&harness, snapshot_insert_large_record(200, 3000, 1, &large_value))
-            .await;
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(200, 3000, 1, &large_value),
+        )
+        .await;
 
         // The watchdog edge fires on the crossing; the B6 forwarder
         // consumes the flag and spawns a build (Case 3), which parks on
@@ -21316,8 +21316,11 @@ mod tests {
         // Submit more records while the build is parked; no second build
         // spawns because the build slot is occupied (Case 2 deferral).
         for i in 0..5u64 {
-            submit_snapshot_record(&harness, snapshot_insert_record(300 + i, 4000 + i, i as i64))
-                .await;
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(300 + i, 4000 + i, i as i64),
+            )
+            .await;
         }
         let failures_before = harness.store.state.0.lock().await.snapshot_build_failures;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -21369,8 +21372,11 @@ mod tests {
 
         // Cross the byte threshold with a large record.
         let large_value = "y".repeat(2 * 1024 * 1024);
-        submit_snapshot_record(&harness, snapshot_insert_large_record(200, 3000, 1, &large_value))
-            .await;
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(200, 3000, 1, &large_value),
+        )
+        .await;
 
         // The build fails (injected), recording a failure and re-arming
         // the watchdog one threshold past the failure point.
@@ -21384,8 +21390,11 @@ mod tests {
 
         // Small appends below the re-armed level must not refire.
         for i in 0..3u64 {
-            submit_snapshot_record(&harness, snapshot_insert_record(300 + i, 4000 + i, i as i64))
-                .await;
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(300 + i, 4000 + i, i as i64),
+            )
+            .await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let failures_mid = harness.store.state.0.lock().await.snapshot_build_failures;
@@ -21429,7 +21438,10 @@ mod tests {
 
         // First build completes and populates the completed slot.
         let applied = harness.published_prefix().last_applied.unwrap();
-        harness.trigger_snapshot().await.expect("trigger first build");
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger first build");
         wait_for_snapshot_generation(&harness, applied).await;
 
         // Populate the completed slot manually to simulate the drain
@@ -21487,10 +21499,7 @@ mod tests {
         // `sync_watchdog_thresholds()` (which runs every forwarder pass)
         // propagates it into the store state instead of clobbering a
         // manually-set store value with the 256 MiB default.
-        harness
-            .policy
-            .byte_threshold
-            .store(1, Ordering::SeqCst);
+        harness.policy.byte_threshold.store(1, Ordering::SeqCst);
 
         // Park the build gate so the first build pins its applied view
         // and then waits before encoding.
@@ -21578,7 +21587,11 @@ mod tests {
         let mut nodes = Vec::with_capacity(3);
         let mut servers = Vec::with_capacity(3);
         for (id, listener) in listeners.into_iter().enumerate() {
-            let cfg = if id < 2 { armed_cfg.clone() } else { gated_cfg.clone() };
+            let cfg = if id < 2 {
+                armed_cfg.clone()
+            } else {
+                gated_cfg.clone()
+            };
             let harness = Arc::new(
                 RootRangeRaftHarness::new_with_snapshot_config(
                     id as u64,
@@ -21655,7 +21668,13 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         for node in &nodes {
             assert!(
-                node.store.state.0.lock().await.current_snapshot_index.is_none(),
+                node.store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .is_none(),
                 "no build while the third voter is gated"
             );
         }
@@ -21697,7 +21716,15 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if nodes[0].store.state.0.lock().await.current_snapshot_index.is_some() {
+                if nodes[0]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .is_some()
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -21781,8 +21808,11 @@ mod tests {
         submit_snapshot_record(&nodes[0], CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
         submit_snapshot_record(&nodes[0], snapshot_create_record(14, 18)).await;
         for i in 0..10u64 {
-            submit_snapshot_record(&nodes[0], snapshot_insert_record(100 + i, 2000 + i, i as i64))
-                .await;
+            submit_snapshot_record(
+                &nodes[0],
+                snapshot_insert_record(100 + i, 2000 + i, i as i64),
+            )
+            .await;
         }
 
         // Kill the leader (node 0); a successor must be elected and
@@ -21814,7 +21844,15 @@ mod tests {
         // The new leader builds from its own finalized state.
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if leader_node.store.state.0.lock().await.current_snapshot_index.is_some() {
+                if leader_node
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .is_some()
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -22033,7 +22071,10 @@ mod tests {
             snapshot_json.get("generationIndex").is_some(),
             "snapshot.generationIndex present"
         );
-        assert!(snapshot_json.get("bytes").is_some(), "snapshot.bytes present");
+        assert!(
+            snapshot_json.get("bytes").is_some(),
+            "snapshot.bytes present"
+        );
         assert!(
             snapshot_json.get("builtDurationMs").is_some(),
             "snapshot.builtDurationMs present"

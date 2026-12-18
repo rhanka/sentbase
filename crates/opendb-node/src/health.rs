@@ -1,7 +1,5 @@
 use anyhow::Context;
-use opendb_consensus::root_range::{
-    RootRange, SnapshotClusterStatus, SnapshotStatus,
-};
+use opendb_consensus::root_range::{RootRange, SnapshotClusterStatus, SnapshotStatus};
 use std::{
     net::SocketAddr,
     sync::{
@@ -107,10 +105,7 @@ impl HealthState {
     }
 
     /// §10.3 `/status` snapshot blocks (09f-2).
-    pub fn set_snapshot_status(
-        &self,
-        status: Option<(SnapshotStatus, SnapshotClusterStatus)>,
-    ) {
+    pub fn set_snapshot_status(&self, status: Option<(SnapshotStatus, SnapshotClusterStatus)>) {
         *self
             .snapshot_status
             .write()
