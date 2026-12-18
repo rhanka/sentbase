@@ -1250,12 +1250,9 @@ pub(crate) mod tests {
             "unexpected error: {err}"
         );
 
-        let test_only = NodeConfig::try_parse_from([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=on",
-        ])
-        .unwrap();
+        let test_only =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--test-raft-snapshots=on"])
+                .unwrap();
         let err = test_only
             .validate_snapshot_gates()
             .expect_err("shipping build refuses OPENDB_TEST_RAFT_SNAPSHOTS=on");
@@ -1283,7 +1280,9 @@ pub(crate) mod tests {
             "--raft-snapshots=off",
         ])
         .unwrap();
-        let cfg = both_off.validate_snapshot_gates().expect("both off allowed");
+        let cfg = both_off
+            .validate_snapshot_gates()
+            .expect("both off allowed");
         assert!(!cfg.snapshots_permitted);
         assert!(!cfg.build_configured);
         assert!(!both_off.snapshot_test_enabled().unwrap());
@@ -1342,7 +1341,9 @@ pub(crate) mod tests {
             "--raft-snapshots=off",
         ])
         .unwrap();
-        let cfg = disabled.validate_snapshot_gates().expect("both off allowed");
+        let cfg = disabled
+            .validate_snapshot_gates()
+            .expect("both off allowed");
         assert!(!cfg.snapshots_permitted);
         assert!(!cfg.build_configured);
         assert!(!disabled.snapshot_test_enabled().unwrap());
