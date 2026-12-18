@@ -41,9 +41,9 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline, scope & spec residuals (ODB-RAFT-17)**
+- [x] **Lot 0 — Baseline, scope & spec residuals (ODB-RAFT-17)**
   - [x] Create `BRANCH.md` declaring Allowed / Forbidden / Conditional paths.
-  - [ ] Add ODB-RAFT-17 (R-1..R-6) precisions and 09f-1/09f-2 acceptance tags to `docs/specs/2026-12-16-raft-snapshots-design.md`.
+  - [x] Add ODB-RAFT-17 (R-1..R-6) precisions and 09f-1/09f-2 acceptance tags to `docs/specs/2026-12-16-raft-snapshots-design.md`.
 - [ ] **Lot 1 — ODB-RAFT-16 install gate test hardening**
   - [ ] Start `InstallElectionPause` at `append_entries_install_gate` acquisition and add deterministic regression tests.
   - [ ] Fix P2-2 phase A test so timeout drops cannot be counted as overflow drops.
