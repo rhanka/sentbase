@@ -1,7 +1,7 @@
-# Raft snapshots design revisions r5 and r5b
+# Raft snapshots design revisions r5, r5b and r5c
 
 ## Objective
-Record D-9/D-10 and the merged 09a-09e behavior. Reconcile all five Hydrogen findings on r5 with the proposed 09f/09g design and acceptance tests. This branch changes documentation only.
+Record D-9/D-10 and merged behavior through ODB-RAFT-15. Reconcile the reviews of r5 and r5b with the proposed 09f/09g design and acceptance tests. This branch changes documentation only.
 
 ## Scope / Guardrails
 - Scope limited to the design spec and this branch file.
@@ -39,6 +39,7 @@ Record D-9/D-10 and the merged 09a-09e behavior. Reconcile all five Hydrogen fin
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 - [x] No exception declared; no conditional or forbidden path touched.
 - [x] The [r5b disposition](docs/specs/2026-12-16-raft-snapshots-design.md#r5b-disposition) records the evidence for three P1 and two P2 findings. All are accepted. D-9 and D-10 stand.
+- [x] [Part r5c](docs/specs/2026-12-16-raft-snapshots-design.md#part-r5c) accepts N-1 through N-7 from the review of `57b3ca1`. ODB-RAFT-16 remains first.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -53,7 +54,11 @@ Record D-9/D-10 and the merged 09a-09e behavior. Reconcile all five Hydrogen fin
   - [x] Check r5 against `41cfd3c`, the ODB-RAFT-15 follow-ups at `fe4281a` and openraft 0.10.2.
   - [x] Require non-empty membership and latch validation before store recovery. Preserve due work through activation and resume.
   - [x] Specify voter removal, ID reuse, capability revocation, constructor defaults and `snapshotCluster` JSON. Add the 09f/09g regression cases.
-- [ ] **Lot 3 — Final validation**
+- [x] **Lot 3 — Revision r5c**
+  - [x] Check the full review against `fe4281a` and openraft 0.10.2. Update the merged install and fixture behavior.
+  - [x] Require direct membership continuity and synchronous admission checks. Separate latch errors and retain peer history.
+  - [x] Split 09f-1 and 09f-2 in the spec. Specify crash, restart, membership, clock and status tests.
+- [ ] **Lot 4 — Final validation**
   - [x] `make scope-check`
   - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [x] Keep the lane report `.h2a/RAFT09-R5-REPORT.md` outside the commit. Record final gate results there.
