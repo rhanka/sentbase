@@ -25,7 +25,7 @@ use openraft_legacy::network_v1::{
     AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use retained_log::RetainedLog;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -85,6 +85,10 @@ const DEFAULT_APPEND_ENTRIES_GATE_WAIT_TIMEOUT_MS: u64 = 2_000;
 /// (`with_raft_state`, `store.state` lock) before submitting to openraft.
 const DEFAULT_INSTALL_GATE_HOLD_TIMEOUT_MS: u64 = 5_000;
 const MIN_SNAPSHOT_FILE_LEN: u64 = 16 + 12;
+const SNAPSHOT_CAPABILITY_RECEIVE_VERSION: u16 = 1;
+const MAX_SNAPSHOT_CAPABILITY_FRAME_LEN: usize = 64 * 1024;
+const SNAPSHOT_CLUSTER_VERSION_FILE: &str = "snapshot-cluster-version.json";
+const MAX_SNAPSHOT_CLUSTER_LATCH_BYTES: u64 = 1024 * 1024;
 
 static NEXT_SNAPSHOT_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -247,8 +251,8 @@ struct SnapshotRuntimePolicy {
     byte_threshold: AtomicU64,
     #[allow(dead_code)]
     min_free_bytes: AtomicU64,
-    #[allow(dead_code)]
     binary_version: String,
+    durable_latch_finalized: AtomicBool,
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
 }
@@ -270,6 +274,7 @@ impl SnapshotRuntimePolicy {
             byte_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_BYTE_THRESHOLD),
             min_free_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MIN_FREE_BYTES),
             binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+            durable_latch_finalized: AtomicBool::new(false),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
         }
@@ -295,9 +300,28 @@ impl SnapshotRuntimePolicy {
             byte_threshold: AtomicU64::new(config.byte_threshold),
             min_free_bytes: AtomicU64::new(config.min_free_bytes),
             binary_version: config.binary_version.clone(),
+            durable_latch_finalized: AtomicBool::new(false),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
         }
+    }
+
+    fn local_capability_response(&self) -> SnapshotCapabilityResponse {
+        SnapshotCapabilityResponse {
+            snapshot_receive_version: if self.snapshots_permitted() {
+                SNAPSHOT_CAPABILITY_RECEIVE_VERSION
+            } else {
+                0
+            },
+            binary_version: self.binary_version.clone(),
+            finalized: self.durable_latch_finalized.load(Ordering::SeqCst),
+            build_active: self.snapshot_build_enabled(),
+        }
+    }
+
+    fn set_durable_latch_finalized(&self, finalized: bool) {
+        self.durable_latch_finalized
+            .store(finalized, Ordering::SeqCst);
     }
 
     fn snapshots_permitted(&self) -> bool {
@@ -1440,6 +1464,18 @@ impl RootRangeRaftHarness {
                 let response = self.raft.vote(*rpc).await;
                 write_json_frame(&mut stream, &RootRangeRaftRpcResponse::Vote(response)).await
             }
+            RootRangeRaftRpcRequest::SnapshotCapability(_rpc) => {
+                // Read-only capability advertisement (design §9.2): no vote
+                // observation, no store lock, no RaftCore call; answered in
+                // every build including gated-off shipping builds (`0` when
+                // unpermitted, `1` when permitted).
+                let response = self.policy.local_capability_response();
+                write_json_frame(
+                    &mut stream,
+                    &RootRangeRaftRpcResponse::SnapshotCapability(response),
+                )
+                .await
+            }
         }
     }
 
@@ -2503,6 +2539,10 @@ struct RootRangeRaftStore {
     /// Fired when the byte-watchdog flag is set or cleared (section
     /// 6.3 B6); the forwarder waits on it alongside the predicate loop.
     watchdog_notify: Arc<Notify>,
+    /// Counts Case-3 deferrals caused by inactive build admission (design
+    /// §6.3 / ODB-RAFT-17 R-5), so callers and tests observe deferral
+    /// directly without polling or overwriting `snapshot_last_error`.
+    snapshot_build_inactive_deferrals: Arc<AtomicU64>,
     /// Test parking gate only (section 12 rework item 3): the
     /// background task may hold it in test builds so tests can park a
     /// build before encoding. It is not the production build slot —
@@ -2795,6 +2835,14 @@ impl RootRangeRaftStore {
         policy: Arc<SnapshotRuntimePolicy>,
     ) -> OpenDbResult<Self> {
         let snapshot_dir = data_dir.join("root-range");
+        // Design §§8.6, 9.2 (D-9): validate `snapshot-cluster-version.json`
+        // at the very top of `open_with_policy`, BEFORE
+        // `RootRangeRaftStoreState::load`, even when snapshots are gated off.
+        // Any unreadable or invalid latch aborts startup before WAL
+        // truncation, state migration/writes, intent resolution, orphan
+        // reclamation, publication, rotation or serving. Only absence means
+        // unfinalized.
+        let loaded_latch = load_and_validate_snapshot_cluster_latch(&snapshot_dir).await?;
         let state =
             RootRangeRaftStoreState::load(root_range, snapshot_dir.join(RAFT_STORE_FILE)).await?;
         // R3' (design §8.6): only after the selected state validated and
@@ -2804,6 +2852,7 @@ impl RootRangeRaftStore {
         // validation returns before this point and leaves files untouched.
         let selected_snapshot_index = state.current_snapshot_index;
         reclaim_snapshot_orphans(&snapshot_dir, selected_snapshot_index).await?;
+        policy.set_durable_latch_finalized(loaded_latch.is_some());
         let store = Self {
             state: SharedRaftLogStore::new(state),
             policy,
@@ -2811,6 +2860,7 @@ impl RootRangeRaftStore {
             completed_drained: Arc::new(Notify::new()),
             completed_ready: Arc::new(Notify::new()),
             watchdog_notify: Arc::new(Notify::new()),
+            snapshot_build_inactive_deferrals: Arc::new(AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             snapshot_build_gate: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-forward-auth"))]
@@ -5136,8 +5186,12 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             }
         };
         if !ordinary_allowed && !has_one_shot_permit {
-            state.snapshot_last_error =
-                Some("root range raft snapshot building is disabled".to_owned());
+            // Design §6.3 / ODB-RAFT-17 R-5: inactive Case 3 deferral leaves
+            // `snapshot_last_error` unchanged so prior F-1 build errors
+            // survive deferral. As-built clearing of `watchdog_pending` is
+            // harmless in 09f-1 (threshold 0, policy Never; ODB-RAFT-17 R-6).
+            self.snapshot_build_inactive_deferrals
+                .fetch_add(1, Ordering::SeqCst);
             state.watchdog_pending = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
@@ -6448,6 +6502,8 @@ async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> Op
         } else if let Some(index) = snapshot_filename_index(&name, ".odsn") {
             Some(index) != selected_index
         } else {
+            // Deliberately ignores `snapshot-cluster-version.json` and
+            // `snapshot-cluster-version.json.tmp` (design §9.2, ODB-RAFT-17 R-2).
             false
         };
         if orphan {
@@ -6928,6 +6984,19 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotCapabilityRequest {}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotCapabilityResponse {
+    snapshot_receive_version: u16,
+    binary_version: String,
+    finalized: bool,
+    build_active: bool,
+}
+
 // The RPC frames keep the 0.9 layout. `openraft-legacy` preserves the 0.9 serde encoding of its
 // moved message types, so a 0.9 peer can still exchange append-entries and chunked snapshot RPCs
 // with this node while the crate runs on 0.10.
@@ -6937,6 +7006,7 @@ enum RootRangeRaftRpcRequest {
     AppendEntries(Box<AppendEntriesRequest<RootRangeTypeConfig>>),
     InstallSnapshot(Box<InstallSnapshotRequest<RootRangeTypeConfig>>),
     Vote(Box<VoteRequest<RootRangeTypeConfig>>),
+    SnapshotCapability(SnapshotCapabilityRequest),
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -6952,6 +7022,301 @@ enum RootRangeRaftRpcResponse {
         >,
     ),
     Vote(Result<VoteResponse<RootRangeTypeConfig>, RaftError<RootRangeTypeConfig>>),
+    SnapshotCapability(SnapshotCapabilityResponse),
+}
+
+/// Durable monotonic finalization latch stored at
+/// `<data_dir>/root-range/snapshot-cluster-version.json` (design §9.2, D-9).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct SnapshotClusterVersionLatch {
+    pub finalized: bool,
+    pub receive_version: u16,
+    pub membership_log_id: RootRangeLogId,
+    pub confirmed_voters: BTreeSet<OpenDbRaftNodeId>,
+    pub revoked_voters: BTreeSet<OpenDbRaftNodeId>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSnapshotClusterVersionLatch {
+    finalized: bool,
+    receive_version: u16,
+    membership_log_id: RootRangeLogId,
+    confirmed_voters: Vec<OpenDbRaftNodeId>,
+    revoked_voters: Vec<OpenDbRaftNodeId>,
+}
+
+impl SnapshotClusterVersionLatch {
+    fn from_raw(raw: RawSnapshotClusterVersionLatch) -> OpenDbResult<Self> {
+        if !raw.finalized {
+            return Err(OpenDbError::Storage(
+                "invalid snapshot-cluster-version.json: finalized must be true".to_owned(),
+            ));
+        }
+        if raw.receive_version != SNAPSHOT_CAPABILITY_RECEIVE_VERSION {
+            return Err(OpenDbError::Storage(format!(
+                "invalid snapshot-cluster-version.json: unsupported receive_version {}",
+                raw.receive_version
+            )));
+        }
+        let mut confirmed_voters = BTreeSet::new();
+        for id in raw.confirmed_voters {
+            if !confirmed_voters.insert(id) {
+                return Err(OpenDbError::Storage(format!(
+                    "invalid snapshot-cluster-version.json: duplicate voter id {id} in confirmed_voters"
+                )));
+            }
+        }
+        if confirmed_voters.is_empty() {
+            return Err(OpenDbError::Storage(
+                "invalid snapshot-cluster-version.json: confirmed_voters must not be empty"
+                    .to_owned(),
+            ));
+        }
+        let mut revoked_voters = BTreeSet::new();
+        for id in raw.revoked_voters {
+            if !revoked_voters.insert(id) {
+                return Err(OpenDbError::Storage(format!(
+                    "invalid snapshot-cluster-version.json: duplicate voter id {id} in revoked_voters"
+                )));
+            }
+            if !confirmed_voters.contains(&id) {
+                return Err(OpenDbError::Storage(format!(
+                    "invalid snapshot-cluster-version.json: revoked voter id {id} is not in confirmed_voters"
+                )));
+            }
+        }
+        Ok(Self {
+            finalized: true,
+            receive_version: raw.receive_version,
+            membership_log_id: raw.membership_log_id,
+            confirmed_voters,
+            revoked_voters,
+        })
+    }
+}
+
+fn snapshot_cluster_latch_path(snapshot_dir: &Path) -> PathBuf {
+    snapshot_dir.join(SNAPSHOT_CLUSTER_VERSION_FILE)
+}
+
+/// Strictly load and validate `snapshot-cluster-version.json` at the top of
+/// `open_with_policy` before `RootRangeRaftStoreState::load` (design §§8.6,
+/// 9.2). Only `ErrorKind::NotFound` means unfinalized; any unreadable,
+/// oversized, malformed, or invariant-violating file aborts startup before
+/// any disk mutation.
+async fn load_and_validate_snapshot_cluster_latch(
+    snapshot_dir: &Path,
+) -> OpenDbResult<Option<SnapshotClusterVersionLatch>> {
+    let path = snapshot_cluster_latch_path(snapshot_dir);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(storage_file_error(
+                    &path,
+                    "open snapshot cluster version latch",
+                    err,
+                ));
+            }
+        };
+        let meta = file.metadata().map_err(|err| {
+            storage_file_error(&path, "stat snapshot cluster version latch", err)
+        })?;
+        if !meta.is_file() {
+            return Err(OpenDbError::Storage(format!(
+                "invalid snapshot-cluster-version.json at {}: not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_SNAPSHOT_CLUSTER_LATCH_BYTES {
+            return Err(OpenDbError::Storage(format!(
+                "invalid snapshot-cluster-version.json at {}: size {} exceeds cap {MAX_SNAPSHOT_CLUSTER_LATCH_BYTES}",
+                path.display(),
+                meta.len()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut bytes).map_err(|err| {
+            storage_file_error(&path, "read snapshot cluster version latch", err)
+        })?;
+        let raw: RawSnapshotClusterVersionLatch =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                OpenDbError::Storage(format!(
+                    "decode snapshot-cluster-version.json at {}: {err}",
+                    path.display()
+                ))
+            })?;
+        SnapshotClusterVersionLatch::from_raw(raw).map(Some)
+    })
+    .await
+    .map_err(|err| {
+        OpenDbError::Storage(format!(
+            "validate snapshot-cluster-version.json task failed: {err}"
+        ))
+    })?
+}
+
+/// Test-only crash injection points for the latch crash matrix L1-L3
+/// (design §12): `0` = normal, `1` = L1a after temp write before file sync,
+/// `2` = L1b after file sync before rename, `3` = L2 after rename before
+/// directory sync, `4` = L3 after directory sync before in-memory publication.
+#[allow(dead_code)]
+const LATCH_CRASH_NONE: u8 = 0;
+#[cfg(test)]
+const LATCH_CRASH_L1_BEFORE_SYNC: u8 = 1;
+#[cfg(test)]
+const LATCH_CRASH_L1_AFTER_SYNC: u8 = 2;
+#[cfg(test)]
+const LATCH_CRASH_L2_BEFORE_DIR_SYNC: u8 = 3;
+#[cfg(test)]
+const LATCH_CRASH_L3_BEFORE_PUBLISH: u8 = 4;
+
+#[derive(Debug)]
+#[allow(dead_code)]
+struct LatchPersistError {
+    error: OpenDbError,
+    renamed: bool,
+    dir_synced: bool,
+}
+
+/// Atomically persist `snapshot-cluster-version.json` via
+/// `snapshot-cluster-version.json.tmp`, `sync_all`, rename, and directory
+/// sync (design §9.2).
+#[allow(dead_code)]
+async fn persist_snapshot_cluster_latch(
+    snapshot_dir: &Path,
+    latch: &SnapshotClusterVersionLatch,
+    crash_point: u8,
+) -> Result<(), LatchPersistError> {
+    if !latch.finalized
+        || latch.receive_version != SNAPSHOT_CAPABILITY_RECEIVE_VERSION
+        || latch.confirmed_voters.is_empty()
+        || !latch.revoked_voters.is_subset(&latch.confirmed_voters)
+    {
+        return Err(LatchPersistError {
+            error: OpenDbError::Storage(
+                "refusing to persist invalid snapshot-cluster-version.json".to_owned(),
+            ),
+            renamed: false,
+            dir_synced: false,
+        });
+    }
+    let latch_path = snapshot_cluster_latch_path(snapshot_dir);
+    let temp_path = temp_state_path(&latch_path);
+    let parent = containing_dir(&latch_path);
+    let payload = serde_json::to_vec(latch).map_err(|err| LatchPersistError {
+        error: OpenDbError::Storage(format!("encode snapshot-cluster-version.json: {err}")),
+        renamed: false,
+        dir_synced: false,
+    })?;
+
+    fs::create_dir_all(&parent)
+        .await
+        .map_err(|err| LatchPersistError {
+            error: storage_file_error(&parent, "create latch parent directory", err),
+            renamed: false,
+            dir_synced: false,
+        })?;
+
+    let temp_for_write = temp_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_for_write)
+            .map_err(|err| storage_file_error(&temp_for_write, "open latch temp file", err))?;
+        file.write_all(&payload)
+            .map_err(|err| storage_file_error(&temp_for_write, "write latch temp file", err))?;
+        file.flush()
+            .map_err(|err| storage_file_error(&temp_for_write, "flush latch temp file", err))?;
+        if crash_point == 1 {
+            return Err(OpenDbError::Storage(
+                "injected latch crash L1 (after temp write, before file sync)".to_owned(),
+            ));
+        }
+        file.sync_all()
+            .map_err(|err| storage_file_error(&temp_for_write, "sync latch temp file", err))?;
+        if crash_point == 2 {
+            return Err(OpenDbError::Storage(
+                "injected latch crash L1 (after temp file sync, before rename)".to_owned(),
+            ));
+        }
+        Ok::<_, OpenDbError>(())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(LatchPersistError {
+                error,
+                renamed: false,
+                dir_synced: false,
+            });
+        }
+        Err(err) => {
+            return Err(LatchPersistError {
+                error: storage_file_error(&temp_path, "latch temp write task failed", err),
+                renamed: false,
+                dir_synced: false,
+            });
+        }
+    }
+
+    fs::rename(&temp_path, &latch_path)
+        .await
+        .map_err(|err| LatchPersistError {
+            error: OpenDbError::Storage(format!(
+                "rename latch temp {} -> {}: {err}",
+                temp_path.display(),
+                latch_path.display()
+            )),
+            renamed: false,
+            dir_synced: false,
+        })?;
+    if crash_point == 3 {
+        return Err(LatchPersistError {
+            error: OpenDbError::Storage(
+                "injected latch crash L2 (after rename, before directory sync)".to_owned(),
+            ),
+            renamed: true,
+            dir_synced: false,
+        });
+    }
+
+    sync_directory(&latch_path, parent)
+        .await
+        .map_err(|error| LatchPersistError {
+            error,
+            renamed: true,
+            dir_synced: false,
+        })?;
+    if crash_point == 4 {
+        return Err(LatchPersistError {
+            error: OpenDbError::Storage(
+                "injected latch crash L3 (after directory sync, before publish)".to_owned(),
+            ),
+            renamed: true,
+            dir_synced: true,
+        });
+    }
+    Ok(())
+}
+
+/// Best-effort one-time removal of a stray `snapshot-cluster-version.json.tmp`
+/// invoked by the prober after startup validation succeeds (ODB-RAFT-17 R-2).
+#[allow(dead_code)]
+async fn unlink_stray_latch_temp_file(snapshot_dir: &Path) {
+    let temp_path = temp_state_path(&snapshot_cluster_latch_path(snapshot_dir));
+    match fs::remove_file(&temp_path).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
 }
 
 pub(crate) fn validate_proposal_size(command: &RootRangeCommand) -> OpenDbResult<()> {
@@ -6990,16 +7355,34 @@ async fn read_json_frame<T>(stream: &mut TcpStream) -> OpenDbResult<T>
 where
     T: serde::de::DeserializeOwned,
 {
+    read_json_frame_bounded(stream, MAX_RAFT_RPC_FRAME_LEN).await
+}
+
+async fn read_json_frame_bounded<T>(stream: &mut TcpStream, max_len: usize) -> OpenDbResult<T>
+where
+    T: serde::de::DeserializeOwned,
+{
     let mut first = [0_u8; 1];
     stream.read_exact(&mut first).await.map_err(|err| {
         OpenDbError::Storage(format!("read root range raft RPC frame length: {err}"))
     })?;
-    read_json_frame_after_first_byte(stream, first[0]).await
+    read_json_frame_after_first_byte_bounded(stream, first[0], max_len).await
 }
 
 async fn read_json_frame_after_first_byte<T>(
     stream: &mut TcpStream,
     first_byte: u8,
+) -> OpenDbResult<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    read_json_frame_after_first_byte_bounded(stream, first_byte, MAX_RAFT_RPC_FRAME_LEN).await
+}
+
+async fn read_json_frame_after_first_byte_bounded<T>(
+    stream: &mut TcpStream,
+    first_byte: u8,
+    max_len: usize,
 ) -> OpenDbResult<T>
 where
     T: serde::de::DeserializeOwned,
@@ -7012,7 +7395,7 @@ where
     let len = usize::try_from(len).map_err(|err| {
         OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
     })?;
-    if len > MAX_RAFT_RPC_FRAME_LEN {
+    if len > max_len {
         return Err(OpenDbError::Storage(format!(
             "root range raft RPC frame too large: {len}"
         )));
@@ -14844,20 +15227,25 @@ mod tests {
         );
 
         // A subsequent plain trigger without the fixture one-shot must still
-        // be refused because `snapshot_build_enabled` remained false.
+        // be refused because `snapshot_build_enabled` remained false. Per
+        // ODB-RAFT-17 R-5 / design §6.3, inactive Case 3 deferral leaves
+        // `snapshot_last_error` unchanged and is observed directly via the
+        // deferral counter rather than polling `lastError`.
         submit_snapshot_record(&harness, snapshot_insert_record(3, 12, 2)).await;
+        harness.store.state.0.lock().await.snapshot_last_error =
+            Some("prior F-1 build error".to_owned());
+        let deferrals_before = harness
+            .store
+            .snapshot_build_inactive_deferrals
+            .load(Ordering::SeqCst);
         harness.trigger_snapshot().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if harness
                     .store
-                    .state
-                    .0
-                    .lock()
-                    .await
-                    .snapshot_last_error
-                    .as_deref()
-                    == Some("root range raft snapshot building is disabled")
+                    .snapshot_build_inactive_deferrals
+                    .load(Ordering::SeqCst)
+                    > deferrals_before
                 {
                     break;
                 }
@@ -14866,6 +15254,18 @@ mod tests {
         })
         .await
         .expect("subsequent plain trigger must remain blocked after one-shot fixture trigger");
+        assert_eq!(
+            harness
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .snapshot_last_error
+                .as_deref(),
+            Some("prior F-1 build error"),
+            "inactive Case 3 deferral must leave snapshot_last_error unchanged (R-5)"
+        );
         assert_eq!(
             harness
                 .store
@@ -15218,5 +15618,462 @@ mod tests {
         );
 
         harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_capability_rpc_round_trip_unknown_fields_and_oversized_refusal() {
+        // 1. Permitted node answers receive_version = 1; gated node answers 0
+        //    (and keeps gated JSON InstallSnapshot refusal + closed binary prologue).
+        let dir = tempfile::tempdir().expect("capability rpc tempdir");
+        let node = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("127.0.0.1:0"))]),
+                SnapshotGates::install_only(),
+            )
+            .await
+            .expect("start capability rpc node"),
+        );
+        let addr = serve_follower_on_free_port(Arc::clone(&node)).await;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_json_frame(
+            &mut stream,
+            &RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {}),
+        )
+        .await
+        .unwrap();
+        let reply: RootRangeRaftRpcResponse =
+            read_json_frame_bounded(&mut stream, MAX_SNAPSHOT_CAPABILITY_FRAME_LEN)
+                .await
+                .expect("permitted capability reply");
+        match reply {
+            RootRangeRaftRpcResponse::SnapshotCapability(cap) => {
+                assert_eq!(cap.snapshot_receive_version, 1);
+                assert_eq!(cap.binary_version, env!("CARGO_PKG_VERSION"));
+                assert!(!cap.finalized);
+                assert!(!cap.build_active);
+            }
+            other => panic!("expected SnapshotCapability response, got {other:?}"),
+        }
+
+        // Switch to gated-off (`disabled()`) — responder still answers
+        // `SnapshotCapability` with `snapshot_receive_version = 0`.
+        node.set_snapshot_gates(SnapshotGates::disabled());
+        let mut gated_stream = TcpStream::connect(addr).await.unwrap();
+        write_json_frame(
+            &mut gated_stream,
+            &RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {}),
+        )
+        .await
+        .unwrap();
+        let gated_reply: RootRangeRaftRpcResponse =
+            read_json_frame_bounded(&mut gated_stream, MAX_SNAPSHOT_CAPABILITY_FRAME_LEN)
+                .await
+                .expect("gated capability reply");
+        match gated_reply {
+            RootRangeRaftRpcResponse::SnapshotCapability(cap) => {
+                assert_eq!(cap.snapshot_receive_version, 0);
+                assert!(!cap.finalized);
+                assert!(!cap.build_active);
+            }
+            other => panic!("expected SnapshotCapability response, got {other:?}"),
+        }
+
+        // 2. Reject unknown fields in both request and response structs.
+        let bad_req = br#"{"method":"SnapshotCapability","payload":{"extra":true}}"#;
+        assert!(serde_json::from_slice::<RootRangeRaftRpcRequest>(bad_req).is_err());
+        let bad_resp = br#"{"method":"SnapshotCapability","payload":{"snapshot_receive_version":1,"binary_version":"0.1.0","finalized":false,"build_active":false,"extra":1}}"#;
+        assert!(serde_json::from_slice::<RootRangeRaftRpcResponse>(bad_resp).is_err());
+
+        // Sending an unknown-field request over TCP closes cleanly without response.
+        let mut bad_req_stream = TcpStream::connect(addr).await.unwrap();
+        let bad_len = u32::try_from(bad_req.len()).unwrap().to_be_bytes();
+        bad_req_stream.write_all(&bad_len).await.unwrap();
+        bad_req_stream.write_all(bad_req).await.unwrap();
+        assert!(
+            read_json_frame_bounded::<RootRangeRaftRpcResponse>(
+                &mut bad_req_stream,
+                MAX_SNAPSHOT_CAPABILITY_FRAME_LEN
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Refuse oversized frames BEFORE allocation (both server-side >16MiB
+        //    and client-side >64KiB capability cap).
+        let mut oversized_req = TcpStream::connect(addr).await.unwrap();
+        let huge_len = (MAX_RAFT_RPC_FRAME_LEN as u32 + 1).to_be_bytes();
+        oversized_req.write_all(&huge_len).await.unwrap();
+        let mut probe_eof = [0u8; 1];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            oversized_req.read(&mut probe_eof),
+        )
+        .await
+        .expect("server rejects oversized frame promptly")
+        .unwrap_or(0);
+        assert_eq!(n, 0, "oversized frame header must close before allocation");
+
+        // Client-side capability frame cap refuses >64KiB before reading body.
+        let cap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = cap_listener.local_addr().unwrap();
+        let fake_peer = tokio::spawn(async move {
+            let (mut sock, _) = cap_listener.accept().await.unwrap();
+            let oversized_resp_len =
+                (MAX_SNAPSHOT_CAPABILITY_FRAME_LEN as u32 + 1).to_be_bytes();
+            let _ = sock.write_all(&oversized_resp_len).await;
+        });
+        let mut client_stream = TcpStream::connect(cap_addr).await.unwrap();
+        let err = read_json_frame_bounded::<RootRangeRaftRpcResponse>(
+            &mut client_stream,
+            MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
+        )
+        .await
+        .expect_err("oversized capability response must be rejected before allocation");
+        assert!(
+            err.to_string().contains("too large"),
+            "unexpected error: {err}"
+        );
+        let _ = fake_peer.await;
+
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_latch_aborts_startup_before_store_load_with_byte_identical_files() {
+        // Seed a real store with a committed snapshot, a truncatable WAL tail,
+        // and a reclaimable orphan file, then verify EVERY corrupt/invalid latch
+        // shape fails `open_with_policy` BEFORE `RootRangeRaftStoreState::load`
+        // (even with snapshots gated off) and leaves every file byte-identical.
+        let dir = tempfile::tempdir().expect("corrupt latch matrix tempdir");
+        {
+            let harness = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&harness, snapshot_create_record(1, 10)).await;
+            let applied = harness.published_prefix().last_applied.unwrap();
+            harness.trigger_snapshot_until(applied).await;
+            harness.shutdown().await.unwrap();
+        }
+        let snapshot_dir = dir.path().join("root-range");
+        let wal_path = snapshot_dir.join("commit.wal");
+        let state_path = snapshot_dir.join(RAFT_STORE_FILE);
+        let orphan_path = snapshot_dir.join("snapshot-00000000000000000999.odsn.tmp");
+        let rotate_tmp_path = snapshot_dir.join("commit.wal.rotate.tmp");
+        // Append a truncatable WAL tail that `load` (R2') would truncate if reached.
+        {
+            use std::io::Write as _;
+            let mut wal_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .unwrap();
+            wal_file.write_all(b"UNCOMMITTED_TAIL_BYTES").unwrap();
+            wal_file.sync_all().unwrap();
+        }
+        std::fs::write(&orphan_path, b"reclaimable orphan staging").unwrap();
+        std::fs::write(&rotate_tmp_path, b"reclaimable rotate tmp").unwrap();
+
+        let state_bytes_before = std::fs::read(&state_path).unwrap();
+        let wal_bytes_before = std::fs::read(&wal_path).unwrap();
+        let orphan_bytes_before = std::fs::read(&orphan_path).unwrap();
+        let rotate_bytes_before = std::fs::read(&rotate_tmp_path).unwrap();
+        let snap_files_before: BTreeMap<String, Vec<u8>> = std::fs::read_dir(&snapshot_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".odsn"))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        assert!(!snap_files_before.is_empty());
+
+        let latch_path = snapshot_cluster_latch_path(&snapshot_dir);
+        let valid_log_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 0),
+            1,
+        );
+        let log_id_json = serde_json::to_string(&valid_log_id).unwrap();
+
+        let invalid_cases: Vec<(&str, String)> = vec![
+            ("malformed json", "{not json".to_owned()),
+            (
+                "unknown field",
+                format!(
+                    r#"{{"finalized":true,"receive_version":1,"membership_log_id":{log_id_json},"confirmed_voters":[0],"revoked_voters":[],"extra":1}}"#
+                ),
+            ),
+            (
+                "finalized false",
+                format!(
+                    r#"{{"finalized":false,"receive_version":1,"membership_log_id":{log_id_json},"confirmed_voters":[0],"revoked_voters":[]}}"#
+                ),
+            ),
+            (
+                "wrong receive_version 0",
+                format!(
+                    r#"{{"finalized":true,"receive_version":0,"membership_log_id":{log_id_json},"confirmed_voters":[0],"revoked_voters":[]}}"#
+                ),
+            ),
+            (
+                "wrong receive_version 2",
+                format!(
+                    r#"{{"finalized":true,"receive_version":2,"membership_log_id":{log_id_json},"confirmed_voters":[0],"revoked_voters":[]}}"#
+                ),
+            ),
+            (
+                "empty confirmed_voters",
+                format!(
+                    r#"{{"finalized":true,"receive_version":1,"membership_log_id":{log_id_json},"confirmed_voters":[],"revoked_voters":[]}}"#
+                ),
+            ),
+            (
+                "duplicate confirmed_voters",
+                format!(
+                    r#"{{"finalized":true,"receive_version":1,"membership_log_id":{log_id_json},"confirmed_voters":[0,0],"revoked_voters":[]}}"#
+                ),
+            ),
+            (
+                "revoked not subset of confirmed",
+                format!(
+                    r#"{{"finalized":true,"receive_version":1,"membership_log_id":{log_id_json},"confirmed_voters":[0],"revoked_voters":[1]}}"#
+                ),
+            ),
+            (
+                "missing membership_log_id",
+                r#"{"finalized":true,"receive_version":1,"confirmed_voters":[0],"revoked_voters":[]}"#
+                    .to_owned(),
+            ),
+            (
+                "null membership_log_id",
+                r#"{"finalized":true,"receive_version":1,"membership_log_id":null,"confirmed_voters":[0],"revoked_voters":[]}"#
+                    .to_owned(),
+            ),
+        ];
+
+        for (label, body) in &invalid_cases {
+            std::fs::write(&latch_path, body).unwrap();
+            let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+                dir.path(),
+                crate::root_range::RootRangeAuthority::Standalone,
+                vec![0],
+            );
+            // Validate even with snapshots gated OFF (`SnapshotGates::disabled()`).
+            let res = RootRangeRaftStore::open_with_policy(
+                root_range,
+                dir.path(),
+                Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "corrupt latch case {label:?} must abort startup"
+            );
+            assert_eq!(
+                std::fs::read(&state_path).unwrap(),
+                state_bytes_before,
+                "{label}: raft-state.json must stay byte-identical"
+            );
+            assert_eq!(
+                std::fs::read(&wal_path).unwrap(),
+                wal_bytes_before,
+                "{label}: commit.wal (including tail) must stay byte-identical"
+            );
+            assert_eq!(
+                std::fs::read(&orphan_path).unwrap(),
+                orphan_bytes_before,
+                "{label}: snapshot orphan must not be reclaimed"
+            );
+            assert_eq!(
+                std::fs::read(&rotate_tmp_path).unwrap(),
+                rotate_bytes_before,
+                "{label}: rotate tmp must not be reclaimed"
+            );
+            for (name, bytes) in &snap_files_before {
+                assert_eq!(
+                    std::fs::read(snapshot_dir.join(name)).unwrap(),
+                    *bytes,
+                    "{label}: snapshot file {name} must stay byte-identical"
+                );
+            }
+        }
+
+        // Unreadable / non-file latch (directory in place of latch file) also aborts before load.
+        std::fs::remove_file(&latch_path).unwrap();
+        std::fs::create_dir(&latch_path).unwrap();
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        assert!(
+            RootRangeRaftStore::open_with_policy(
+                root_range,
+                dir.path(),
+                Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
+            )
+            .await
+            .is_err(),
+            "directory at latch path must abort startup"
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_bytes_before);
+        std::fs::remove_dir(&latch_path).unwrap();
+
+        // Absence means unfinalized: startup now succeeds and ignores a stray
+        // `snapshot-cluster-version.json.tmp` file (reclaiming only snapshot/rotate orphans).
+        let stray_temp = temp_state_path(&latch_path);
+        std::fs::write(&stray_temp, b"partial-corrupt-temp").unwrap();
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        let policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled()));
+        let _store = RootRangeRaftStore::open_with_policy(
+            root_range,
+            dir.path(),
+            Arc::clone(&policy),
+        )
+        .await
+        .expect("absent latch succeeds even with corrupt .tmp present");
+        assert!(!policy.durable_latch_finalized.load(Ordering::SeqCst));
+        assert!(
+            stray_temp.exists(),
+            "startup and reclaim_snapshot_orphans must ignore snapshot-cluster-version.json.tmp"
+        );
+        assert!(!orphan_path.exists(), "snapshot orphan reclaimed after load");
+        assert!(!rotate_tmp_path.exists(), "rotate tmp reclaimed after load");
+    }
+
+    #[tokio::test]
+    async fn snapshot_cluster_latch_crash_matrix_l1_to_l3_first_write_and_replacement() {
+        let m1 = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 0),
+            1,
+        );
+        let m2 = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 0),
+            2,
+        );
+        let latch_v1 = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: 1,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::new(),
+        };
+        let latch_v2 = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: 1,
+            membership_log_id: m2,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::from([2]),
+        };
+
+        // --- First write (old = absent) ---
+        for crash_point in [
+            LATCH_CRASH_L1_BEFORE_SYNC,
+            LATCH_CRASH_L1_AFTER_SYNC,
+            LATCH_CRASH_L2_BEFORE_DIR_SYNC,
+            LATCH_CRASH_L3_BEFORE_PUBLISH,
+        ] {
+            let dir = tempfile::tempdir().expect("latch crash first write dir");
+            let snap_dir = dir.path().join("root-range");
+            let err = persist_snapshot_cluster_latch(&snap_dir, &latch_v1, crash_point)
+                .await
+                .expect_err("injected crash must return Err");
+            let recovered = load_and_validate_snapshot_cluster_latch(&snap_dir)
+                .await
+                .expect("recovery after crash must yield complete record or absent");
+            match crash_point {
+                LATCH_CRASH_L1_BEFORE_SYNC | LATCH_CRASH_L1_AFTER_SYNC => {
+                    assert!(!err.renamed);
+                    assert_eq!(recovered, None, "L1 first write recovers old (absent)");
+                    assert!(
+                        temp_state_path(&snapshot_cluster_latch_path(&snap_dir)).exists(),
+                        "L1 leaves temp file ignored by startup"
+                    );
+                }
+                LATCH_CRASH_L2_BEFORE_DIR_SYNC => {
+                    assert!(err.renamed && !err.dir_synced);
+                    assert!(
+                        recovered.is_none() || recovered.as_ref() == Some(&latch_v1),
+                        "L2 first write recovers old or new"
+                    );
+                }
+                LATCH_CRASH_L3_BEFORE_PUBLISH => {
+                    assert!(err.renamed && err.dir_synced);
+                    assert_eq!(
+                        recovered.as_ref(),
+                        Some(&latch_v1),
+                        "L3 first write recovers new"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // --- Replacement write (old = latch_v1, new = latch_v2) ---
+        for crash_point in [
+            LATCH_CRASH_L1_BEFORE_SYNC,
+            LATCH_CRASH_L1_AFTER_SYNC,
+            LATCH_CRASH_L2_BEFORE_DIR_SYNC,
+            LATCH_CRASH_L3_BEFORE_PUBLISH,
+        ] {
+            let dir = tempfile::tempdir().expect("latch crash replacement dir");
+            let snap_dir = dir.path().join("root-range");
+            persist_snapshot_cluster_latch(&snap_dir, &latch_v1, LATCH_CRASH_NONE)
+                .await
+                .expect("seed v1 latch");
+            let err = persist_snapshot_cluster_latch(&snap_dir, &latch_v2, crash_point)
+                .await
+                .expect_err("injected crash must return Err");
+            let recovered = load_and_validate_snapshot_cluster_latch(&snap_dir)
+                .await
+                .expect("recovery after replacement crash must yield complete record");
+            match crash_point {
+                LATCH_CRASH_L1_BEFORE_SYNC | LATCH_CRASH_L1_AFTER_SYNC => {
+                    assert!(!err.renamed);
+                    assert_eq!(
+                        recovered.as_ref(),
+                        Some(&latch_v1),
+                        "L1 replacement recovers old"
+                    );
+                    assert!(temp_state_path(&snapshot_cluster_latch_path(&snap_dir)).exists());
+                    // Next successful rewrite truncates, reuses and removes temp by rename.
+                    persist_snapshot_cluster_latch(&snap_dir, &latch_v2, LATCH_CRASH_NONE)
+                        .await
+                        .expect("retry succeeds");
+                    assert!(!temp_state_path(&snapshot_cluster_latch_path(&snap_dir)).exists());
+                    assert_eq!(
+                        load_and_validate_snapshot_cluster_latch(&snap_dir)
+                            .await
+                            .unwrap()
+                            .as_ref(),
+                        Some(&latch_v2)
+                    );
+                }
+                LATCH_CRASH_L2_BEFORE_DIR_SYNC => {
+                    assert!(err.renamed && !err.dir_synced);
+                    assert!(
+                        recovered.as_ref() == Some(&latch_v1)
+                            || recovered.as_ref() == Some(&latch_v2),
+                        "L2 replacement recovers old or new"
+                    );
+                }
+                LATCH_CRASH_L3_BEFORE_PUBLISH => {
+                    assert!(err.renamed && err.dir_synced);
+                    assert_eq!(
+                        recovered.as_ref(),
+                        Some(&latch_v2),
+                        "L3 replacement recovers new"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
