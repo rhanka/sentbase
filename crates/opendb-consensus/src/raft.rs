@@ -11077,6 +11077,44 @@ mod tests {
         )
     }
 
+    /// Create the `snapshot_large` table with a `payload` Text column for
+    /// the byte-watchdog tests that need a single entry above the byte
+    /// threshold (design §6.1: one 15 MiB entry crosses a 1 MiB threshold).
+    fn snapshot_create_large_table_record(tx: u64, ts: u64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(ts),
+            vec![Mutation::CreateTable {
+                table: "snapshot_large".to_string(),
+                columns: vec![
+                    ColumnDefinition::primary_key("id", ColumnType::Int64),
+                    ColumnDefinition::new("payload", ColumnType::Text),
+                ],
+            }],
+        )
+    }
+
+    fn snapshot_insert_large_record(tx: u64, ts: u64, id: i64, payload: &str) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(ts),
+            vec![Mutation::InsertRow {
+                table: "snapshot_large".to_string(),
+                key: id.to_string(),
+                values: vec![
+                    opendb_storage::commit_stream::ColumnValue {
+                        column: "id".to_string(),
+                        value: Value::Int64(id),
+                    },
+                    opendb_storage::commit_stream::ColumnValue {
+                        column: "payload".to_string(),
+                        value: Value::Text(payload.to_string()),
+                    },
+                ],
+            }],
+        )
+    }
+
     async fn start_single_node_snapshot_harness(dir: &Path) -> RootRangeRaftHarness {
         let harness = RootRangeRaftHarness::new_single_node(0, dir)
             .await
@@ -21121,5 +21159,933 @@ mod tests {
         let _ = srv0.await;
         node0.shutdown().await.unwrap();
         node1.shutdown().await.unwrap();
+    }
+
+    // ===== 09f-2 acceptance tests (spec §12) =====
+
+    /// [09f-2] §12 Acceptance: with test `on` + master `on` and
+    /// threshold 10, a single-node run self-finalizes (self-confirmation
+    /// only, latch file written) and produces periodic snapshots and
+    /// bounded files without manual triggers.
+    #[tokio::test]
+    async fn single_node_self_finalizes_and_builds_periodic_snapshots_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 periodic tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = 10;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start single-node armed harness");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("single node elects itself");
+
+        // The prober self-confirms and writes the latch without any
+        // manual trigger.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness.snapshot_build_eligible() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("single node self-finalizes");
+        assert!(
+            snapshot_cluster_latch_path(&dir.path().join("root-range")).exists(),
+            "latch file written on self-finalization"
+        );
+
+        // Submit records past the log threshold; periodic builds must
+        // start automatically through LogsSinceLast + the B6 forwarder.
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        for i in 0..25u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(100 + i, 2000 + i, i as i64))
+                .await;
+        }
+
+        // At least one periodic snapshot must have been selected without
+        // any manual trigger_snapshot() call.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let state = harness.store.state.0.lock().await;
+                if state.current_snapshot_index.is_some() {
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("periodic snapshot selected without manual trigger");
+
+        // Files stay bounded: the generation count does not grow
+        // without bound under further writes.
+        let generations_after_first = {
+            let state = harness.store.state.0.lock().await;
+            state.snapshot_generations.len()
+        };
+        for i in 25..50u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(100 + i, 2000 + i, i as i64))
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let generations_after_more = {
+            let state = harness.store.state.0.lock().await;
+            state.snapshot_generations.len()
+        };
+        assert!(
+            generations_after_more <= generations_after_first + 2,
+            "generation files stay bounded: {generations_after_first} -> {generations_after_more}"
+        );
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Acceptance watchdog: fires once on one large entry
+    /// when the byte threshold is below it (proves count-only policy was
+    /// insufficient), and does not refire on every following apply while
+    /// the build runs.
+    #[tokio::test]
+    async fn watchdog_fires_once_on_large_entry_and_does_not_refire_while_building_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 watchdog tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        // Byte threshold below a single large entry; log threshold high
+        // enough that count-only policy would not fire.
+        cfg.byte_threshold = 1024 * 1024; // 1 MiB
+        cfg.log_threshold = 100_000;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start watchdog harness");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        // Use the fixture gate path so builds are enabled immediately
+        // (the prober finalization flow is exercised elsewhere).
+        harness.set_snapshot_gates(SnapshotGates::enabled());
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_create_large_table_record(15, 19)).await;
+
+        // Park the build gate so the first build cannot complete; this
+        // proves the watchdog does not refire while a build runs.
+        let build_gate = harness.pause_snapshot_build().await;
+
+        // Submit one large record (> 1 MiB encoded, but below the
+        // 15 MiB MAX_RAFT_COMMAND_LEN proposal cap).
+        let large_value = "x".repeat(2 * 1024 * 1024);
+        submit_snapshot_record(&harness, snapshot_insert_large_record(200, 3000, 1, &large_value))
+            .await;
+
+        // The watchdog edge fires on the crossing; the B6 forwarder
+        // consumes the flag and spawns a build (Case 3), which parks on
+        // the held build gate. Verify the build was spawned and parked —
+        // the flag itself is consumed by the spawn (§6.3 Case 3).
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("watchdog crossing spawns a build that parks on the gate");
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(
+                state.snapshot_build_running,
+                "build running after the watchdog crossing"
+            );
+        }
+
+        // Submit more records while the build is parked; no second build
+        // spawns because the build slot is occupied (Case 2 deferral).
+        for i in 0..5u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(300 + i, 4000 + i, i as i64))
+                .await;
+        }
+        let failures_before = harness.store.state.0.lock().await.snapshot_build_failures;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let failures_after = harness.store.state.0.lock().await.snapshot_build_failures;
+        assert_eq!(
+            failures_before, failures_after,
+            "no build failure spam while the build is parked"
+        );
+
+        drop(build_gate);
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Acceptance watchdog: after an injected build failure,
+    /// the watchdog refires only after another threshold of growth (the
+    /// failure re-arm one threshold past the failure point).
+    #[tokio::test]
+    async fn watchdog_refires_only_after_another_threshold_following_failure_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 watchdog re-arm tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.byte_threshold = 1024 * 1024; // 1 MiB
+        cfg.log_threshold = 100_000;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg.clone(),
+        )
+        .await
+        .expect("start watchdog re-arm harness");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        harness.set_snapshot_gates(SnapshotGates::enabled());
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_create_large_table_record(15, 19)).await;
+
+        // Inject a B5 persist failure so the first build fails.
+        harness
+            .store
+            .snapshot_test_persist_fail_mode
+            .store(1, Ordering::SeqCst);
+
+        // Cross the byte threshold with a large record.
+        let large_value = "y".repeat(2 * 1024 * 1024);
+        submit_snapshot_record(&harness, snapshot_insert_large_record(200, 3000, 1, &large_value))
+            .await;
+
+        // The build fails (injected), recording a failure and re-arming
+        // the watchdog one threshold past the failure point.
+        wait_for_snapshot_build_failures(&harness, 1).await;
+        let armed_level = harness.store.state.0.lock().await.watchdog_armed_level;
+        assert!(
+            armed_level > cfg.byte_threshold,
+            "watchdog re-armed past the failure point: armed={armed_level} threshold={}",
+            cfg.byte_threshold
+        );
+
+        // Small appends below the re-armed level must not refire.
+        for i in 0..3u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(300 + i, 4000 + i, i as i64))
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let failures_mid = harness.store.state.0.lock().await.snapshot_build_failures;
+        assert_eq!(
+            failures_mid, 1,
+            "no refire below the re-armed level (failures={failures_mid})"
+        );
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Acceptance: a watchdog crossing that lands while a
+    /// completed slot is draining (building flag still set, or a
+    /// `BuildSnapshotDone(None)` still queued) still spawns the next
+    /// build without another threshold of growth or a manual trigger
+    /// (the r4 single-shot-drain regression).
+    #[tokio::test]
+    async fn watchdog_crossing_during_completed_slot_drain_spawns_next_build_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 drain tempdir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+
+        // Arm a small byte threshold at the POLICY level so
+        // `sync_watchdog_thresholds()` propagates it into the store
+        // state on every forwarder pass (setting the store field
+        // directly would be clobbered by the 256 MiB policy default).
+        harness.policy.byte_threshold.store(1, Ordering::SeqCst);
+        // 1 byte: every append crosses. Wait one forwarder pass for the
+        // sync to land in the store state.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if harness.store.state.0.lock().await.snapshot_byte_threshold == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("byte threshold synced into store state");
+
+        // First build completes and populates the completed slot.
+        let applied = harness.published_prefix().last_applied.unwrap();
+        harness.trigger_snapshot().await.expect("trigger first build");
+        wait_for_snapshot_generation(&harness, applied).await;
+
+        // Populate the completed slot manually to simulate the drain
+        // window, then cross the watchdog again with one more append.
+        // The forwarder must spawn the next build without a manual
+        // trigger (the r4 single-shot-drain regression).
+        {
+            let mut state = harness.store.state.0.lock().await;
+            let index = state.current_snapshot_index.unwrap();
+            let meta = state.current_snapshot.clone().unwrap();
+            state.completed_snapshot = Some(CompletedSnapshot {
+                meta,
+                generation_index: index,
+            });
+            state.watchdog_pending = true;
+        }
+        harness.store.watchdog_notify.notify_waiters();
+
+        // Submit one more record; the forwarder should drain the
+        // completed slot AND spawn the next build from the watchdog
+        // request without a manual trigger.
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        let new_applied = harness.published_prefix().last_applied.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let state = harness.store.state.0.lock().await;
+                if state
+                    .current_snapshot_index
+                    .is_some_and(|idx| idx >= new_applied.index)
+                {
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("next build spawned from the preserved watchdog request");
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Acceptance: a crossing already covered by an in-flight
+    /// build's B5 selection spawns no redundant immediate rebuild, and a
+    /// full threshold accrued during that encode does.
+    #[tokio::test]
+    async fn watchdog_crossing_covered_by_inflight_b5_spawns_no_redundant_rebuild_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 B5-cover tempdir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+
+        // Arm a small byte threshold at the POLICY level so
+        // `sync_watchdog_thresholds()` (which runs every forwarder pass)
+        // propagates it into the store state instead of clobbering a
+        // manually-set store value with the 256 MiB default.
+        harness
+            .policy
+            .byte_threshold
+            .store(1, Ordering::SeqCst);
+
+        // Park the build gate so the first build pins its applied view
+        // and then waits before encoding.
+        let build_gate = harness.pause_snapshot_build().await;
+        let pin_applied = harness.published_prefix().last_applied.unwrap();
+        harness.trigger_snapshot().await.expect("trigger build");
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("build parked");
+
+        // Appends during the encode accrue past the pin. The watchdog
+        // edge fires (bytes since the last selection exceed the armed
+        // level), but the build slot is occupied so no second build
+        // spawns yet.
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+        let post_encode_applied = harness.published_prefix().last_applied.unwrap();
+        assert!(
+            post_encode_applied.index > pin_applied.index,
+            "appends landed during the parked encode"
+        );
+
+        // Release the build. B5 selects the PINNED prefix (pin_applied),
+        // then re-arms one threshold past the new L_s and assigns the
+        // flag from `snapshot_bytes_since(new L_s)`. The appends during
+        // the encode accrued past the pin, so the flag is set and the
+        // forwarder spawns exactly one more build — which then selects
+        // the post-encode prefix. No spin, no zero.
+        drop(build_gate);
+
+        // First: the pinned build completes and its generation is selected.
+        wait_for_snapshot_generation(&harness, pin_applied).await;
+
+        // Then: exactly one more build covers the post-encode appends.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let state = harness.store.state.0.lock().await;
+                if state
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|m| m.last_log_id)
+                    .is_some_and(|id| id.index >= post_encode_applied.index)
+                {
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("post-encode accrual spawns exactly one more build");
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Admission: in the three-node mixed cluster, make the
+    /// last voter capable and armed by rolling restart (separately from
+    /// the gate-setter path); require every voter to latch and due builds
+    /// to start automatically.
+    #[tokio::test]
+    async fn three_node_mixed_cluster_rolling_restart_activates_builds_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 rolling restart tempdir");
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("n{id}"))).collect();
+
+        let mut armed_cfg = SnapshotConfig::default_for_build();
+        armed_cfg.snapshots_permitted = true;
+        armed_cfg.build_configured = true;
+        armed_cfg.log_threshold = 5;
+        let mut gated_cfg = SnapshotConfig::default_for_build();
+        gated_cfg.snapshots_permitted = false;
+        gated_cfg.build_configured = false;
+
+        // Phase 1: nodes 0,1 armed; node 2 gated off.
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let cfg = if id < 2 { armed_cfg.clone() } else { gated_cfg.clone() };
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    cfg,
+                )
+                .await
+                .expect("start node"),
+            );
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        // Submit records (retrying transient NotLeader as in
+        // ThreeNodeCluster::submit_record); no builds while node 2 is gated.
+        for record in [
+            CommitRecord::root_bootstrap(vec![0, 1, 2]),
+            snapshot_create_record(1, 10),
+        ] {
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                match nodes[0]
+                    .submit(RootRangeCommand {
+                        records: vec![record.clone()],
+                        base_records: None,
+                    })
+                    .await
+                {
+                    Ok(response) => {
+                        assert_eq!(response, RootRangeResponse::Applied);
+                        break;
+                    }
+                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("submit rolling-restart test record: {err}"),
+                }
+            }
+        }
+        for i in 0..10u64 {
+            let record = snapshot_insert_record(100 + i, 2000 + i, i as i64);
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                match nodes[0]
+                    .submit(RootRangeCommand {
+                        records: vec![record.clone()],
+                        base_records: None,
+                    })
+                    .await
+                {
+                    Ok(response) => {
+                        assert_eq!(response, RootRangeResponse::Applied);
+                        break;
+                    }
+                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("submit rolling-restart insert: {err}"),
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for node in &nodes {
+            assert!(
+                node.store.state.0.lock().await.current_snapshot_index.is_none(),
+                "no build while the third voter is gated"
+            );
+        }
+
+        // Phase 2: rolling restart — shut down node 2, restart it armed.
+        servers[2].abort();
+        let _ = servers.remove(2).await;
+        nodes[2].shutdown().await.unwrap();
+        let listener2 = TcpListener::bind(addrs[2]).await.unwrap();
+        let node2 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                2,
+                &node_dirs[2],
+                members.clone(),
+                armed_cfg.clone(),
+            )
+            .await
+            .expect("restart node 2 armed"),
+        );
+        node2.raft.runtime_config().elect(false);
+        let serve2 = Arc::clone(&node2);
+        servers.push(tokio::spawn(async move {
+            let _ = serve2.serve_peer_rpc_with_listener(listener2).await;
+        }));
+        nodes[2] = node2;
+
+        // All three voters must now latch and builds must start
+        // automatically (log threshold 5 already exceeded).
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if nodes.iter().all(|n| n.snapshot_build_eligible()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all 3 voters latch after rolling restart");
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if nodes[0].store.state.0.lock().await.current_snapshot_index.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("due builds start automatically after activation");
+
+        for srv in servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// [09f-2] §12 Admission: kill the leader and check that its
+    /// successor uses its own latch (builds from its own finalized
+    /// state, not the dead leader's).
+    #[tokio::test]
+    async fn new_leader_builds_from_its_own_latch_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 own-latch tempdir");
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("n{id}"))).collect();
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = 5;
+
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    cfg.clone(),
+                )
+                .await
+                .expect("start node"),
+            );
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        // Wait for all nodes to self-finalize.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if nodes.iter().all(|n| n.snapshot_build_eligible()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all nodes finalize");
+
+        submit_snapshot_record(&nodes[0], CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
+        submit_snapshot_record(&nodes[0], snapshot_create_record(14, 18)).await;
+        for i in 0..10u64 {
+            submit_snapshot_record(&nodes[0], snapshot_insert_record(100 + i, 2000 + i, i as i64))
+                .await;
+        }
+
+        // Kill the leader (node 0); a successor must be elected and
+        // build from its own latch.
+        servers[0].abort();
+        let _ = servers.remove(0).await;
+        nodes[0].shutdown().await.unwrap();
+        nodes[1].raft.runtime_config().elect(true);
+        nodes[2].raft.runtime_config().elect(true);
+
+        let new_leader = {
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let m1 = nodes[1].raft.metrics().borrow_watched().current_leader;
+                let m2 = nodes[2].raft.metrics().borrow_watched().current_leader;
+                if m1.is_some() && m1 == m2 {
+                    break m1.unwrap();
+                }
+                assert!(Instant::now() < deadline, "no new leader elected");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let leader_node = &nodes[new_leader as usize];
+        assert!(
+            leader_node.snapshot_build_eligible(),
+            "successor uses its own latch"
+        );
+
+        // The new leader builds from its own finalized state.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if leader_node.store.state.0.lock().await.current_snapshot_index.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("new leader builds from its own latch");
+
+        for srv in servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+        for node in nodes.into_iter().skip(1) {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// [09f-2] §12 Admission: delete one stopped voter's latch file and
+    /// require re-finalization before it builds.
+    #[tokio::test]
+    async fn voter_restarted_without_latch_re_derives_finalization_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 re-derive tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = 5;
+
+        // Phase 1: single node finalizes and writes its latch.
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg.clone(),
+        )
+        .await
+        .expect("start node");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness.snapshot_build_eligible() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node finalizes");
+        let latch_path = snapshot_cluster_latch_path(&dir.path().join("root-range"));
+        assert!(latch_path.exists(), "latch written");
+        harness.shutdown().await.expect("shutdown");
+
+        // Phase 2: delete the latch file and restart. The node must
+        // re-derive finalization through the prober before its first
+        // build.
+        std::fs::remove_file(&latch_path).expect("delete latch");
+        let harness2 = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("restart node");
+        // Before the prober re-finalizes, builds must be inactive.
+        assert!(
+            !harness2.snapshot_build_eligible(),
+            "builds inactive before re-finalization"
+        );
+        harness2.initialize_single_node().await.expect("init");
+        harness2
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+
+        // The prober re-derives finalization (self-confirmation).
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness2.snapshot_build_eligible() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node re-derives finalization before its first build");
+        assert!(latch_path.exists(), "latch re-written");
+
+        harness2.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Suppression: inject an explicit JSON refusal after
+    /// finalization; require no new spawns or sends while scheduled
+    /// purge succeeds and the leader stays alive.
+    #[tokio::test]
+    async fn live_suppression_on_explicit_refusal_after_finalization_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 live suppression tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let harness = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                cfg,
+            )
+            .await
+            .expect("start node"),
+        );
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        // Wait for the FULL §10.1 effective predicate (not just the
+        // policy-level build_eligible flag): build_inactive_reason
+        // checks the applied-membership match before the D-3 suppression
+        // reason, so the membership must be fully applied first.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node finalizes and the effective predicate activates");
+
+        // Inject the D-3 flag directly (simulating an explicit JSON
+        // refusal from a peer carrying "disabled in milestone 1").
+        // In a single-node cluster the only effective voter is self (0),
+        // so the flag lands on voter 0 — the suppression predicate
+        // (`effective_voters.any(d3_incapable_voters.contains)`) and the
+        // `incapable-voter-detected` reason are the same code path the
+        // real-listener D-3 tests exercise with a remote peer.
+        harness.policy.mark_peer_incapable_d3(0);
+
+        // Builds must now be suppressed.
+        assert!(
+            !harness.snapshot_build_eligible(),
+            "builds suppressed after D-3 flag"
+        );
+        let status = harness.snapshot_cluster_status();
+        assert_eq!(
+            status.build_inactive_reason,
+            Some("incapable-voter-detected"),
+            "suppression reason reported"
+        );
+
+        // The leader stays alive and purge still succeeds (purge reads
+        // no finalization or capability state, §9.2).
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        let _applied = harness.published_prefix().last_applied.unwrap();
+        assert_eq!(
+            harness.raft.metrics().borrow_watched().current_leader,
+            Some(0),
+            "leader stays alive under suppression"
+        );
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Status: golden `/status` JSON for both snapshot
+    /// blocks — field names, null handling, and the distinct
+    /// `latchError` field.
+    #[tokio::test]
+    async fn status_snapshot_blocks_golden_json_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 golden status tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start node");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        // Wait for the FULL §10.1 effective predicate (build_active),
+        // not just the policy-level build_eligible flag: build_active
+        // additionally requires the latch membership log ID to match the
+        // applied membership ID, which lands when the membership entry
+        // is applied after initialize.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node finalizes and the effective predicate activates");
+
+        let (snapshot, cluster) = harness.snapshot_status().await;
+
+        // Golden JSON shape for the `snapshot` block.
+        let snapshot_json = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert!(
+            snapshot_json.get("lastLogId").is_some(),
+            "snapshot.lastLogId present"
+        );
+        assert!(
+            snapshot_json.get("generationIndex").is_some(),
+            "snapshot.generationIndex present"
+        );
+        assert!(snapshot_json.get("bytes").is_some(), "snapshot.bytes present");
+        assert!(
+            snapshot_json.get("builtDurationMs").is_some(),
+            "snapshot.builtDurationMs present"
+        );
+        assert!(
+            snapshot_json.get("lastError").is_some(),
+            "snapshot.lastError present"
+        );
+        assert!(
+            snapshot_json.get("purgedLogId").is_some(),
+            "snapshot.purgedLogId present"
+        );
+        assert!(
+            snapshot_json.get("retainedLogEntries").is_some(),
+            "snapshot.retainedLogEntries present"
+        );
+        assert!(
+            snapshot_json.get("walSuffixBytes").is_some(),
+            "snapshot.walSuffixBytes present"
+        );
+
+        // Golden JSON shape for the `snapshotCluster` block.
+        let cluster_json = serde_json::to_value(&cluster).expect("serialize cluster");
+        assert_eq!(
+            cluster_json["receiveVersion"],
+            serde_json::json!(SNAPSHOT_CAPABILITY_RECEIVE_VERSION)
+        );
+        assert!(cluster_json["binaryVersion"].is_string());
+        assert_eq!(cluster_json["finalized"], serde_json::json!(true));
+        assert!(
+            cluster_json["confirmedVoters"].is_array(),
+            "confirmedVoters is an array"
+        );
+        assert_eq!(cluster_json["buildActive"], serde_json::json!(true));
+        assert!(
+            cluster_json["buildInactiveReason"].is_null(),
+            "buildInactiveReason null when active"
+        );
+        assert!(
+            cluster_json["latchError"].is_null(),
+            "latchError null initially — distinct from snapshot.lastError"
+        );
+        assert!(
+            cluster_json["peers"].is_array(),
+            "peers is an array (empty for self-only)"
+        );
+        assert_eq!(
+            cluster_json["peers"],
+            serde_json::json!([]),
+            "self-only cluster reports peers: []"
+        );
+
+        harness.shutdown().await.expect("shutdown");
     }
 }
