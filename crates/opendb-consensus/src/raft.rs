@@ -11824,8 +11824,11 @@ mod tests {
         {
             let dir = tempfile::tempdir().expect("zero-old-wal tempdir");
             let follower = start_single_node_snapshot_harness(dir.path()).await;
-            // Fresh initialized node has only membership/blank entries (no normal records, W == 0).
-            wait_for_applied_index(&follower, 0).await;
+            // Fresh initialized node has only membership (index 0) and leader
+            // blank (index 1) entries (no normal records, W == 0). Wait for
+            // index 1 so reopen cannot advance `last_applied` past `pre_last`
+            // by applying the already-committed blank entry.
+            wait_for_applied_index(&follower, 1).await;
             let state_file = dir.path().join("root-range").join(RAFT_STORE_FILE);
             follower.shutdown().await.unwrap();
             let pre_last = follower.published_prefix().last_applied.unwrap();
