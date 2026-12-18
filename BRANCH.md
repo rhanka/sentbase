@@ -78,8 +78,8 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Suppression on an explicit refusal (`live_suppression_on_explicit_refusal_after_finalization_09f2`) plus four negative tests (`d3_suppression_classifier_positive_and_four_negatives`, `d3_suppression_real_listener_negatives_never_set_flag`).
   - [x] `/status` golden JSON (`status_snapshot_blocks_golden_json_09f2`); startup refusal of invalid knobs before any bind (`snapshot_config_rejects_invalid_knobs_before_bind` in `config.rs`).
   - [x] Lot gate: `make test-test-forward` (206 consensus green) + `make test-node` (338 node green).
-- [ ] **Lot 5 — Runbook and final validation**
-  - [ ] Upgrade runbook at `docs/roadmap/raft-snapshots-upgrade-runbook.md` (both phases, status checks, no-force rule, latch backup/reset).
+- [x] **Lot 5 — Runbook and final validation**
+  - [x] Upgrade runbook at `docs/roadmap/raft-snapshots-upgrade-runbook.md` (both phases, status checks, no-force rule, latch backup/reset).
   - [ ] Serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Write `.h2a/RAFT09F2-REPORT.md`, copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F2-REPORT.md`.
   - [ ] Run `make clean-target`.
