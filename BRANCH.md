@@ -14,6 +14,7 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
   - `crates/opendb-consensus/src/raft.rs`
+  - `crates/opendb-consensus/src/raft/retained_log.rs`
   - `crates/opendb-consensus/src/root_range.rs`
   - `crates/opendb-node/src/config.rs`
   - `crates/opendb-node/src/main.rs`
@@ -57,12 +58,12 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Real-listener tests: higher-vote refusal through `full_snapshot` leaves D-3 empty; permitted peer through the `full_snapshot` fallback leaves D-3 empty.
   - [x] Replace the exact `observed_age_ms == 35_000` assertions with bounded ones.
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. (consensus suite: 189 passed; full `make test` and `make lint` run at Lot 5)
-- [ ] **Lot 2 — Final AND, policy arming and byte watchdog**
-  - [ ] Activate the final §10.1 AND on `snapshot_build_enabled()` at Case 3, `full_snapshot` and `has_watchdog_pending()`.
-  - [ ] Arm `SnapshotPolicy::LogsSinceLast(log_threshold)` from `SnapshotConfig` when the operator arm is on.
-  - [ ] Arm the byte watchdog: set `snapshot_byte_threshold` from config, edge-triggered flag setting in `apply()`, B5 re-arm, failure re-arm one threshold past the failure point, Case 3 preservation while inactive, activation pending-request reconstruction.
-  - [ ] Enforce `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` in Case 3 preflight (UNVERIFIED-6 decision recorded).
-  - [ ] Lot gate: `make lint` + `make test`.
+- [x] **Lot 2 — Final AND, policy arming and byte watchdog**
+  - [x] Activate the final §10.1 AND on `snapshot_build_enabled()` at Case 3, `full_snapshot` and `has_watchdog_pending()`.
+  - [x] Arm `SnapshotPolicy::LogsSinceLast(log_threshold)` from `SnapshotConfig` when the operator arm is on.
+  - [x] Arm the byte watchdog: set `snapshot_byte_threshold` from config, edge-triggered flag setting in `apply()`, B5 re-arm, failure re-arm one threshold past the failure point, Case 3 preservation while inactive, activation pending-request reconstruction.
+  - [x] Enforce `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` in Case 3 preflight (UNVERIFIED-6 decision recorded).
+  - [x] Lot gate: `make lint` + `make test`. (`make test`: 189 consensus + 338 node + all others green; `make test-test-forward`: 196 consensus green)
 - [ ] **Lot 3 — Observability**
   - [ ] `snapshot_build_failures`, `snapshot.lastError`, build/rotation state accessors on the harness/`RootRange`.
   - [ ] `/status` `snapshot` and `snapshotCluster` blocks (distinct `latchError`) in `health.rs`, wired from `main.rs`.

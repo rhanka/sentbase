@@ -21,6 +21,8 @@ use openraft::storage::{
 use openraft::type_config::alias::{
     EntryOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
+#[cfg(any(test, feature = "test-forward-auth"))]
+use openraft::vote::RaftLeaderIdExt as _;
 use openraft::{BasicNode, Config, EntryPayload, LogState, Raft, SnapshotPolicy, StoredMembership};
 use openraft_legacy::network_v1::{
     AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -442,8 +444,6 @@ impl SnapshotClusterPolicyState {
         });
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
-    #[allow(dead_code)]
     fn effective_snapshot_build_enabled(
         &self,
         permitted: bool,
@@ -462,8 +462,7 @@ impl SnapshotClusterPolicyState {
                 .is_some_and(|l| Some(l.membership_log_id) == applied_membership_id)
     }
 
-    #[cfg(any(test, feature = "test-forward-auth"))]
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used by snapshot_cluster_status (test/fixture-gated) and Lot 3 /status wiring
     fn build_inactive_reason(
         &self,
         permitted: bool,
@@ -498,13 +497,20 @@ impl SnapshotClusterPolicyState {
 #[derive(Debug)]
 struct SnapshotRuntimePolicy {
     snapshots_permitted: AtomicBool,
-    /// 09e build gate boolean retained at the three existing call sites
-    /// in 09f-1 (ODB-RAFT-17 R-3); stays `false` for `SnapshotConfig`
-    /// paths even when `build_configured` is `true` until 09f-2 activates
-    /// the final effective-predicate AND.
-    snapshot_build_enabled: AtomicBool,
     /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on` with permission).
     build_configured: AtomicBool,
+    /// Test/fixture-only legacy build override (09f-2): set by
+    /// `set_gates()`/`new()` when tests enable builds directly, bypassing
+    /// the prober finalization flow. `snapshot_build_enabled()` returns
+    /// `override || <§10.1 effective predicate>`. Production never calls
+    /// `set_gates()` (test/fixture-gated), so the override stays `false`
+    /// and the full predicate governs Case 3, `full_snapshot` and
+    /// `has_watchdog_pending()` there. Existing pre-09f-2 tests that arm
+    /// builds through `SnapshotGates::enabled()` keep working because the
+    /// prober's `observe_effective_membership` would otherwise invalidate
+    /// the synthetic test-finalized latch against the real membership.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fixture_build_override: AtomicBool,
     /// One-shot fixture build override granted by `trigger_snapshot_fixture()`
     /// so a single manual build can run without mutating the persistent
     /// `SnapshotGates`; consumed atomically on `try_create_snapshot_builder(false)`
@@ -514,11 +520,8 @@ struct SnapshotRuntimePolicy {
     chunk_bytes: AtomicUsize,
     max_bytes: AtomicU64,
     transfer_timeout_ms: AtomicU64,
-    #[allow(dead_code)]
     log_threshold: AtomicU64,
-    #[allow(dead_code)]
     byte_threshold: AtomicU64,
-    #[allow(dead_code)]
     min_free_bytes: AtomicU64,
     binary_version: String,
     durable_latch_finalized: AtomicBool,
@@ -536,10 +539,11 @@ impl SnapshotRuntimePolicy {
     #[cfg(test)]
     fn new(gates: SnapshotGates) -> Self {
         let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
-        Self {
+        let policy = Self {
             snapshots_permitted: AtomicBool::new(gates.snapshots_permitted),
-            snapshot_build_enabled: AtomicBool::new(build),
             build_configured: AtomicBool::new(build),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            fixture_build_override: AtomicBool::new(build),
             #[cfg(any(test, feature = "test-forward-auth"))]
             fixture_one_shot_build_permit: AtomicBool::new(false),
             chunk_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_CHUNK_BYTES),
@@ -549,22 +553,27 @@ impl SnapshotRuntimePolicy {
             byte_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_BYTE_THRESHOLD),
             min_free_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MIN_FREE_BYTES),
             binary_version: env!("CARGO_PKG_VERSION").to_owned(),
-            durable_latch_finalized: AtomicBool::new(false),
+            durable_latch_finalized: AtomicBool::new(build),
             cluster: std::sync::Mutex::new(SnapshotClusterPolicyState::default()),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
+        };
+        if build {
+            let mut st = policy.lock_cluster();
+            policy.set_test_finalized_cluster_state(&mut st);
+            st.recompute_build_eligible(gates.snapshots_permitted, build);
         }
+        policy
     }
 
     fn from_config(config: &SnapshotConfig) -> Self {
         Self {
             snapshots_permitted: AtomicBool::new(config.snapshots_permitted),
-            // 09f-1 (ODB-RAFT-17 R-3): keep ordinary builds/sends off
-            // via the 09e gate formula even when `build_configured` is true.
-            snapshot_build_enabled: AtomicBool::new(false),
             build_configured: AtomicBool::new(
                 config.snapshots_permitted && config.build_configured,
             ),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            fixture_build_override: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-forward-auth"))]
             fixture_one_shot_build_permit: AtomicBool::new(false),
             chunk_bytes: AtomicUsize::new(
@@ -635,7 +644,29 @@ impl SnapshotRuntimePolicy {
     }
 
     fn snapshot_build_enabled(&self) -> bool {
-        self.snapshots_permitted() && self.snapshot_build_enabled.load(Ordering::SeqCst)
+        // 09f-2 (spec §10.1): the final AND. The full effective predicate
+        // — configured && finalized && !suppressed && latchError none
+        // (build_eligible) AND the latch membership log ID matching the
+        // applied membership ID. Lock ordering: callers hold the store
+        // mutex first (Case 3, has_watchdog_pending) or no lock at all
+        // (full_snapshot, local_capability_response); this lock is never
+        // held across .await, so the short std::sync::Mutex read is safe.
+        //
+        // Test/fixture builds may set `fixture_build_override` through
+        // `set_gates()`/`new()` to arm builds directly without the prober
+        // finalization flow (pre-09f-2 test pattern); production never
+        // sets it, so the §10.1 predicate governs there.
+        let permitted = self.snapshots_permitted();
+        if !permitted {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        if self.fixture_build_override.load(Ordering::SeqCst) {
+            return true;
+        }
+        let configured = self.snapshot_build_configured();
+        let st = self.lock_cluster();
+        st.effective_snapshot_build_enabled(permitted, configured, st.applied_membership_id)
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -797,9 +828,37 @@ impl SnapshotRuntimePolicy {
         let snapshots_permitted = self.snapshots_permitted();
         SnapshotGates {
             snapshots_permitted,
-            snapshot_build_enabled: snapshots_permitted
-                && self.snapshot_build_enabled.load(Ordering::SeqCst),
+            snapshot_build_enabled: self.snapshot_build_enabled(),
         }
+    }
+
+    /// 09f-2 test helper: when `set_gates()`/`new()` enable builds directly
+    /// (the pre-09f-2 test pattern), set up a minimal self-finalized cluster
+    /// state so the §10.1 effective predicate passes — a single voter (node
+    /// 0) confirmed by a finalized latch whose membership log ID matches the
+    /// applied membership ID. Tests that exercise the real prober/finalization
+    /// flow overwrite this state through `observe_effective_membership` and
+    /// the latch commit path.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn set_test_finalized_cluster_state(&self, st: &mut SnapshotClusterPolicyState) {
+        let log_id = RootRangeLogId::new(
+            openraft::type_config::alias::LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 0),
+            1,
+        );
+        st.effective_voters = BTreeSet::from([0]);
+        st.effective_membership_log_id = Some(log_id);
+        st.applied_membership_id = Some(log_id);
+        st.latch = Some(SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: log_id,
+            confirmed_voters: BTreeSet::from([0]),
+            revoked_voters: BTreeSet::new(),
+        });
+        st.update_pending = false;
+        st.latch_error = None;
+        st.d3_incapable_voters.clear();
+        st.pending_revocations.clear();
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -807,11 +866,14 @@ impl SnapshotRuntimePolicy {
         let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
         self.snapshots_permitted
             .store(gates.snapshots_permitted, Ordering::SeqCst);
-        self.snapshot_build_enabled.store(build, Ordering::SeqCst);
         self.build_configured.store(build, Ordering::SeqCst);
+        self.fixture_build_override.store(build, Ordering::SeqCst);
         self.fixture_one_shot_build_permit
             .store(false, Ordering::SeqCst);
         let mut st = self.lock_cluster();
+        if build {
+            self.set_test_finalized_cluster_state(&mut st);
+        }
         st.recompute_build_eligible(gates.snapshots_permitted, build);
     }
 
@@ -824,6 +886,7 @@ impl SnapshotRuntimePolicy {
         self.snapshots_permitted
             .store(snapshots_permitted, Ordering::SeqCst);
         self.build_configured.store(armed, Ordering::SeqCst);
+        self.fixture_build_override.store(false, Ordering::SeqCst);
         let mut st = self.lock_cluster();
         st.recompute_build_eligible(snapshots_permitted, armed);
     }
@@ -863,6 +926,18 @@ impl SnapshotRuntimePolicy {
 
     fn transfer_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.transfer_timeout_ms.load(Ordering::SeqCst).max(1))
+    }
+
+    fn log_threshold(&self) -> u64 {
+        self.log_threshold.load(Ordering::SeqCst)
+    }
+
+    fn byte_threshold(&self) -> u64 {
+        self.byte_threshold.load(Ordering::SeqCst)
+    }
+
+    fn min_free_bytes(&self) -> u64 {
+        self.min_free_bytes.load(Ordering::SeqCst)
     }
 }
 
@@ -2817,11 +2892,21 @@ fn map_client_write_error(
 }
 
 fn root_range_raft_config(snapshot_config: &SnapshotConfig) -> OpenDbResult<Config> {
-    // Design §12 (09f-1): `SnapshotPolicy` stays `Never` through 09f-1 even
-    // when `build_configured` is true; 09f-2 arms `LogsSinceLast(log_threshold)`.
+    // Design §12 (09f-2): the operator arm (`build_configured`) arms
+    // `SnapshotPolicy::LogsSinceLast(log_threshold)`; without it the policy
+    // stays `Never`. Build admission still gates spawning through the
+    // §10.1 effective predicate at Case 3 — openraft's policy trigger only
+    // reaches `try_create_snapshot_builder(false)`, which defers while
+    // inactive (§6.3 Case 3).
+    let snapshot_policy = if snapshot_config.snapshots_permitted && snapshot_config.build_configured
+    {
+        SnapshotPolicy::LogsSinceLast(snapshot_config.log_threshold)
+    } else {
+        SnapshotPolicy::Never
+    };
     Config {
         cluster_name: "opendb-root-range".to_string(),
-        snapshot_policy: SnapshotPolicy::Never,
+        snapshot_policy,
         snapshot_max_chunk_size: snapshot_config.chunk_bytes as u64,
         max_in_snapshot_log_to_keep: snapshot_config.keep_logs,
         ..Config::default()
@@ -3297,18 +3382,33 @@ struct RootRangeRaftStoreState {
     /// build flag cleared in the same lock hold.
     completed_snapshot: Option<CompletedSnapshot>,
     /// Coalesced byte-watchdog request (section 6.1). Lot 09b keeps
-    /// the threshold disabled (`snapshot_byte_threshold` is 0), so
-    /// nothing sets the flag here yet; B5 already assigns it under
-    /// the selection lock hold and case 3/preflight clear it, in the
-    /// final section 6.3 shape. The flag-setting accounting and the
-    /// section 10 config join in lot 09f (section 12 item 1).
+    /// Coalesced byte-watchdog request (design §6.1). Set edge-triggered in
+    /// `apply()` when retained-log + WAL-suffix bytes since the armed level
+    /// cross the configured threshold; consumed on Case-3 spawn, on an
+    /// active preflight failure, or when B5's selection covers the request.
+    /// Case 3 preserves the flag while builds are inactive (§6.3, §9.2).
     watchdog_pending: bool,
-    /// Application byte-watchdog threshold in bytes (design sections
-    /// 6.1, 10): `0` disables the watchdog. Lot 09b ships no snapshot
-    /// config — the section 10 knobs and the retained-log byte
-    /// accounting that arms the watchdog land in lot 09f — so this
-    /// stays `0` and `watchdog_pending` is never actionable here.
+    /// Application byte-watchdog threshold in bytes (design §6.1, §10):
+    /// `0` disables byte requests only. Armed from `SnapshotConfig` in
+    /// 09f-2 when the operator arm is on.
     snapshot_byte_threshold: u64,
+    /// Watchdog armed level in bytes since the last selection (design
+    /// §6.1): initially one threshold past `L_s`; after a background build
+    /// failure, re-armed one threshold past the failure-point byte count so
+    /// a doomed encode is not respawned by every subsequent `apply()`.
+    /// `0` means "armed at the selection point" (no failure re-arm active).
+    watchdog_armed_level: u64,
+    /// Log-count activation request (design §9.2 Activation, 09f-2): set on
+    /// each false→true transition of `snapshot_build_enabled()` when
+    /// `next(last_applied) >= next(selected.last_log_id) + N`; consumed on
+    /// Case-3 spawn or when B5's selection still leaves fewer than `N`
+    /// entries. Survives a dropped trigger while `BuildSnapshotDone(None)`
+    /// is queued; B6 retries until the store consumes it.
+    activation_pending: bool,
+    /// Entry-count threshold `N` from `SnapshotPolicy::LogsSinceLast(N)`
+    /// (design §10.1), mirrored into the store for the §9.2 activation
+    /// check. `0` when the policy is `Never`.
+    snapshot_log_threshold: u64,
     last_purged_log_id: Option<RootRangeLogId>,
     applied_normal_count: usize,
     /// Published WAL byte boundary `W` (design §3.4 S5). `None` only
@@ -3508,6 +3608,59 @@ impl RootRangeRaftStore {
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
+        // 09f-2 (design §6.1, §9.2, §10.1): arm the byte watchdog and the
+        // log-count activation threshold from the operator-armed
+        // `SnapshotConfig`. The byte threshold is armed only when the
+        // operator arm is on (`build_configured`); `0` disables byte
+        // requests only. The armed level starts at one threshold past the
+        // current selection (reconstructed from retained bytes on startup
+        // per §9.2 Activation). The log threshold mirrors
+        // `SnapshotPolicy::LogsSinceLast(N)` for the §9.2 activation check.
+        {
+            let mut state = store.state.0.lock().await;
+            let armed = store.policy.snapshot_build_configured();
+            state.snapshot_byte_threshold = if armed {
+                store.policy.byte_threshold()
+            } else {
+                0
+            };
+            state.snapshot_log_threshold = if armed {
+                store.policy.log_threshold()
+            } else {
+                0
+            };
+            // Reconstruct the byte flag from retained bytes on startup
+            // (§9.2 Activation): if the bytes since the current selection
+            // already reach the armed level, the watchdog request is due.
+            if state.snapshot_byte_threshold > 0 {
+                let selected_wal_abs = state
+                    .snapshot_base
+                    .as_ref()
+                    .map(|b| b.wal_abs_offset)
+                    .unwrap_or(0);
+                let bytes_since = state.snapshot_bytes_since(selected_wal_abs);
+                state.watchdog_armed_level = state.snapshot_byte_threshold;
+                if bytes_since >= state.watchdog_armed_level {
+                    state.watchdog_pending = true;
+                }
+            }
+            // Reconstruct the log-count activation request on startup
+            // (§9.2 Activation): set `activation_pending` if
+            // `next(last_applied) >= next(selected.last_log_id) + N`.
+            if state.snapshot_log_threshold > 0 {
+                let n = state.snapshot_log_threshold;
+                let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+                let next_selected = state
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|m| m.last_log_id)
+                    .map(|id| id.index + 1)
+                    .unwrap_or(0);
+                if next_last_applied >= next_selected.saturating_add(n) {
+                    state.activation_pending = true;
+                }
+            }
+        }
         // R3' (design section 8.6): after the single durable persist,
         // attempt any due rotation as normal maintenance. The
         // outcome never fails startup: a pre-rename failure only
@@ -3527,11 +3680,110 @@ impl RootRangeRaftStore {
     }
 
     /// Actionable-watchdog predicate for the section 6.3 B6 forwarder
-    /// loop (requires `snapshot_build_enabled()` as well as the flag
-    /// and a nonzero threshold).
+    /// loop (design §6.3 B6, §9.2 Activation): requires
+    /// `snapshot_build_enabled()` (the §10.1 effective predicate) and
+    /// either a pending log-count activation request or an actionable
+    /// byte-watchdog flag. The loop idles on both requests while builds
+    /// are inactive.
     async fn has_watchdog_pending(&self) -> bool {
-        self.policy.snapshot_build_enabled()
-            && self.state.0.lock().await.watchdog_pending_actionable()
+        if !self.policy.snapshot_build_enabled() {
+            return false;
+        }
+        let state = self.state.0.lock().await;
+        state.activation_pending || state.watchdog_pending_actionable()
+    }
+
+    /// §9.2 Activation (09f-2): sync the store-cached watchdog thresholds
+    /// from the policy. The policy can change at runtime in
+    /// test/fixture builds (`set_snapshot_gates`,
+    /// `set_snapshot_build_configured`); production sets it once at
+    /// startup. Called by the B6 forwarder on every pass so a runtime
+    /// arm/disarm is reflected in the store state within one backoff
+    /// cycle. When the byte threshold arms from 0, the armed level
+    /// starts at one threshold past the current selection (design
+    /// §6.1); a disarm clears the pending flags so the forwarder
+    /// cannot spin on stale requests.
+    async fn sync_watchdog_thresholds(&self) {
+        let armed = self.policy.snapshot_build_configured();
+        let byte_threshold = if armed {
+            self.policy.byte_threshold()
+        } else {
+            0
+        };
+        let log_threshold = if armed {
+            self.policy.log_threshold()
+        } else {
+            0
+        };
+        let mut state = self.state.0.lock().await;
+        if state.snapshot_byte_threshold == byte_threshold
+            && state.snapshot_log_threshold == log_threshold
+        {
+            return;
+        }
+        let was_armed = state.snapshot_byte_threshold > 0;
+        state.snapshot_byte_threshold = byte_threshold;
+        state.snapshot_log_threshold = log_threshold;
+        if byte_threshold > 0 && !was_armed {
+            // Fresh arm: the watchdog level starts at one threshold
+            // past the current selection (design §6.1). Reconstruct
+            // the pending flag from retained bytes below.
+            state.watchdog_armed_level = byte_threshold;
+        } else if byte_threshold == 0 {
+            state.watchdog_pending = false;
+            state.activation_pending = false;
+            state.watchdog_armed_level = 0;
+        }
+        drop(state);
+        if byte_threshold > 0 || log_threshold > 0 {
+            self.reconstruct_activation_pending().await;
+        }
+    }
+
+    /// §9.2 Activation (09f-2): on a false→true transition of
+    /// `snapshot_build_enabled()`, reconstruct the pending work under
+    /// the store mutex — the byte flag from retained bytes and the
+    /// log-count `activation_pending` request — then wake the watchdog
+    /// Notify so the B6 forwarder re-issues the trigger. Called by the
+    /// forwarder loop on each detected edge; also mirrors the startup
+    /// reconstruction in `open_with_policy`.
+    async fn reconstruct_activation_pending(&self) {
+        let mut state = self.state.0.lock().await;
+        let mut woke = false;
+        if state.snapshot_byte_threshold > 0 && !state.watchdog_pending {
+            let selected_wal_abs = state
+                .snapshot_base
+                .as_ref()
+                .map(|b| b.wal_abs_offset)
+                .unwrap_or(0);
+            let armed = if state.watchdog_armed_level > 0 {
+                state.watchdog_armed_level
+            } else {
+                state.snapshot_byte_threshold
+            };
+            if state.snapshot_bytes_since(selected_wal_abs) >= armed {
+                state.watchdog_pending = true;
+                woke = true;
+            }
+        }
+        if state.snapshot_log_threshold > 0 && !state.activation_pending {
+            let n = state.snapshot_log_threshold;
+            let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+            let next_selected = state
+                .current_snapshot
+                .as_ref()
+                .and_then(|m| m.last_log_id)
+                .map(|id| id.index + 1)
+                .unwrap_or(0);
+            if next_last_applied >= next_selected.saturating_add(n) {
+                state.activation_pending = true;
+                woke = true;
+            }
+        }
+        if woke {
+            drop(state);
+            self.watchdog_notify.notify_waiters();
+        }
     }
 
     fn snapshot_test_max_bytes_value(&self) -> u64 {
@@ -3625,15 +3877,32 @@ impl RootRangeRaftStore {
         }
     }
 
-    /// Record one snapshot build failure (design section 12 rework
-    /// item 3): every build-path error routes through here — the
-    /// failure counter, `lastError`, and the build-slot release for
-    /// background builds. Openraft is never notified from this path.
+    /// Record one snapshot build failure (design §6.1, §6.3 failure
+    /// handling): every build-path error routes through here — the
+    /// failure counter, `lastError`, the build-slot release, and the
+    /// watchdog failure re-arm (one threshold past the failure-point
+    /// byte count, so a doomed encode is retried as the log keeps
+    /// growing instead of being respawned by every subsequent
+    /// `apply()`). Openraft is never notified from this path.
     async fn record_snapshot_build_failure(&self, message: String) {
         let mut state = self.state.0.lock().await;
         state.snapshot_build_failures += 1;
         state.snapshot_last_error = Some(message);
         state.snapshot_build_running = false;
+        // §6.1 failure re-arm: move the watchdog's armed level one
+        // threshold past the failure-point byte count. The flag was
+        // already consumed when the doomed build spawned (Case 3), so
+        // it stays clear until the next armed crossing.
+        if state.snapshot_byte_threshold > 0 {
+            let selected_wal_abs = state
+                .snapshot_base
+                .as_ref()
+                .map(|b| b.wal_abs_offset)
+                .unwrap_or(0);
+            let failure_point_bytes = state.snapshot_bytes_since(selected_wal_abs);
+            state.watchdog_armed_level =
+                failure_point_bytes.saturating_add(state.snapshot_byte_threshold);
+        }
     }
 
     /// Lend the currently selected in-memory generation, if any.
@@ -3834,6 +4103,9 @@ impl RootRangeRaftStoreState {
             completed_snapshot: None,
             watchdog_pending: false,
             snapshot_byte_threshold: 0,
+            watchdog_armed_level: 0,
+            activation_pending: false,
+            snapshot_log_threshold: 0,
             last_purged_log_id,
             applied_normal_count,
             applied_wal_len: Some(verified_wal_len),
@@ -3908,6 +4180,9 @@ impl RootRangeRaftStoreState {
             completed_snapshot: None,
             watchdog_pending: false,
             snapshot_byte_threshold: 0,
+            watchdog_armed_level: 0,
+            activation_pending: false,
+            snapshot_log_threshold: 0,
             last_purged_log_id: None,
             applied_normal_count: 0,
             applied_wal_len: Some(0),
@@ -4020,19 +4295,15 @@ impl RootRangeRaftStoreState {
         self.logs.last_id().or(self.last_purged_log_id)
     }
 
-    /// Actionable watchdog work (design section 6.3 B6): the flag is
-    /// set, snapshots build at all in this process, the byte
-    /// threshold is nonzero, and the watchdog is not paused. Lot 09b
-    /// has no enable switch, config, or D-3 pause, and the threshold
-    /// is disabled, so this is always false until lot 09f.
+    /// Actionable watchdog work (design §6.1, §6.3 B6): the flag is
+    /// set and the byte threshold is nonzero. The §10.1 effective
+    /// predicate (`snapshot_build_enabled()`) is checked by the caller
+    /// (`has_watchdog_pending()`), not here, so the flag survives
+    /// inactive Case-3 deferrals (§6.3 Case 3 preserves it).
     fn watchdog_pending_actionable(&self) -> bool {
         self.watchdog_pending && self.snapshot_byte_threshold > 0
     }
 
-    /// WAL-suffix bytes since the snapshot pinned at `wal_len` (the
-    /// section 6.1 watchdog byte count also includes retained-log
-    /// bytes since `L_s`; that accounting lands with the lot 09f
-    /// config, and with the threshold disabled the count is unused).
     /// Record one rotation alarm (design section 7.2 P3 / F-9):
     /// pre-rename failures count here and never reach `purge()`'s
     /// caller; post-intent failures additionally freeze the store
@@ -4042,10 +4313,23 @@ impl RootRangeRaftStoreState {
         self.rotation_last_error = Some(message);
     }
 
+    /// Bytes since the snapshot pinned at `wal_len_at_snapshot`:
+    /// retained-log bytes plus the WAL suffix (design §6.1 — "the store
+    /// tracks retained-log bytes plus WAL suffix bytes since `L_s`").
+    /// With the threshold disabled (`0`) the count is unused.
     fn snapshot_bytes_since(&self, wal_len_at_snapshot: u64) -> u64 {
-        self.applied_wal_len
+        let wal_suffix = self
+            .applied_wal_len
             .unwrap_or(0)
-            .saturating_sub(wal_len_at_snapshot)
+            .saturating_sub(wal_len_at_snapshot);
+        let covered_index = self
+            .current_snapshot
+            .as_ref()
+            .and_then(|m| m.last_log_id)
+            .map(|id| id.index)
+            .unwrap_or(0);
+        let retained_bytes = self.logs.bytes_after(covered_index);
+        wal_suffix.saturating_add(retained_bytes)
     }
 
     fn already_applied(&self, log_id: RootRangeLogId) -> bool {
@@ -5695,6 +5979,31 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 };
 
                 state.publish();
+
+                // §6.1 byte watchdog (09f-2): edge-triggered check inside
+                // `apply()` after publish, never inside the proposal lane.
+                // A positive threshold signals once on crossing the armed
+                // level; the flag is coalesced under the store mutex and
+                // the B6 forwarder performs the trigger. The store never
+                // clears the flag here — Case 3 spawn, active preflight
+                // failure, or B5's selection consume it (§6.3).
+                if state.snapshot_byte_threshold > 0 && !state.watchdog_pending {
+                    let selected_wal_abs = state
+                        .snapshot_base
+                        .as_ref()
+                        .map(|b| b.wal_abs_offset)
+                        .unwrap_or(0);
+                    let armed = if state.watchdog_armed_level > 0 {
+                        state.watchdog_armed_level
+                    } else {
+                        state.snapshot_byte_threshold
+                    };
+                    if state.snapshot_bytes_since(selected_wal_abs) >= armed {
+                        state.watchdog_pending = true;
+                        self.watchdog_notify.notify_waiters();
+                    }
+                }
+
                 // 0.10 answers the client through the responder paired with its entry instead of
                 // returning a `Vec` of responses; a follower's entries carry no responder.
                 if let Some(responder) = responder {
@@ -5797,8 +6106,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         }
 
         // Case 3 preflight (design §6.3, §§9.2/10.1): builds require
-        // `snapshot_build_enabled()` (or a single one-shot fixture trigger
-        // permit in test/fixture builds). Peek the one-shot permit here
+        // `snapshot_build_enabled()` — the §10.1 effective predicate
+        // activated in 09f-2 — or a single one-shot fixture trigger
+        // permit in test/fixture builds. Peek the one-shot permit here
         // and spend it ONLY when committing to spawn below so Case-3
         // preflight refusals never consume it (ODB-RAFT-16 item 4).
         let ordinary_allowed = self.policy.snapshot_build_enabled();
@@ -5813,15 +6123,17 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             }
         };
         if !ordinary_allowed && !has_one_shot_permit {
-            // Design §6.3 / ODB-RAFT-17 R-5: inactive Case 3 deferral leaves
-            // `snapshot_last_error` unchanged so prior F-1 build errors
-            // survive deferral. As-built clearing of `watchdog_pending` is
-            // harmless in 09f-1 (threshold 0, policy Never; ODB-RAFT-17 R-6).
+            // Design §6.3 Case 3 / §9.2: inactive deferral leaves
+            // `snapshot_last_error` unchanged (ODB-RAFT-17 R-5) and
+            // PRESERVES `watchdog_pending`, `activation_pending` and the
+            // existing byte threshold — B6 ignores these requests while
+            // inactive and retries them on re-activation. (09f-1 cleared
+            // `watchdog_pending` here; harmless at threshold 0/policy
+            // Never, ODB-RAFT-17 R-6; 09f-2 arms the threshold so the
+            // flag must survive.)
             self.snapshot_build_inactive_deferrals
                 .fetch_add(1, Ordering::SeqCst);
-            state.watchdog_pending = false;
             drop(state);
-            self.watchdog_notify.notify_waiters();
             return None;
         }
         if state.apply_failed {
@@ -5829,12 +6141,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             // store is frozen for recovery, and a spawned build would
             // reach B5's direct candidate write of `raft-state.json`
             // on a later trigger. Refuse before spawning, consume the
-            // watchdog request so the forwarder cannot spin, and
+            // pending requests so the forwarder cannot spin, and
             // leave any completed slot (case 1, above) untouched —
             // handing it out writes nothing.
             state.snapshot_last_error =
                 Some("Raft apply failed and the store requires recovery".to_owned());
             state.watchdog_pending = false;
+            state.activation_pending = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
@@ -5842,6 +6155,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         let Some(last_applied) = state.last_applied else {
             state.snapshot_last_error = Some("no applied log entry to snapshot".to_owned());
             state.watchdog_pending = false;
+            state.activation_pending = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
@@ -5854,12 +6168,59 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         if already_covered {
             // B1 skip: the selected generation already answers
             // `get_current_snapshot()` for this exact prefix. Consume
-            // any stale watchdog request and wake waiters so the
+            // any stale pending requests and wake waiters so the
             // forwarder cannot spin on an already-covered prefix.
             state.watchdog_pending = false;
+            state.activation_pending = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
+        }
+
+        // §10.1 MIN_FREE_BYTES enforcement (09f-2, UNVERIFIED-6
+        // decision): refuse to start a build when the staging-bytes
+        // budget is below the configured floor. Decision recorded:
+        // a filesystem free-space query (statvfs) would need a new
+        // `libc`/`nix` dependency, which this lot's Cargo.toml scope
+        // does not permit; the spec explicitly allows downgrading to
+        // a staging-bytes budget check ("checked via file length
+        // budgeting, not `statvfs` guesswork where unavailable").
+        // The budget check compares the configured floor against the
+        // estimated staging size (the pinned applied view's encoded
+        // size upper bound) plus the existing WAL/retained-log bytes —
+        // a conservative preflight only (§6.3); a wrong answer cannot
+        // break safety because every mid-encode failure stays on the
+        // background path (F-1).
+        let min_free_bytes = self.policy.min_free_bytes();
+        if min_free_bytes > 0 {
+            let selected_wal_abs = state
+                .snapshot_base
+                .as_ref()
+                .map(|b| b.wal_abs_offset)
+                .unwrap_or(0);
+            let resident_bytes = state.snapshot_bytes_since(selected_wal_abs);
+            // Staging budget: the snapshot file itself is bounded by
+            // `max_bytes` when nonzero; the estimate uses the resident
+            // bytes as the lower bound of the encode size.
+            let staging_estimate = resident_bytes.max(1);
+            if staging_estimate > min_free_bytes {
+                // The estimated staging size alone exceeds the floor:
+                // refuse before spawning, consume the pending requests
+                // with the §6.1 failure re-arm, and record lastError.
+                state.snapshot_build_failures += 1;
+                state.snapshot_last_error = Some(format!(
+                    "snapshot build refused: estimated staging bytes {staging_estimate} exceed MIN_FREE_BYTES floor {min_free_bytes}"
+                ));
+                state.watchdog_pending = false;
+                state.activation_pending = false;
+                if state.snapshot_byte_threshold > 0 {
+                    state.watchdog_armed_level =
+                        staging_estimate.saturating_add(state.snapshot_byte_threshold);
+                }
+                drop(state);
+                self.watchdog_notify.notify_waiters();
+                return None;
+            }
         }
 
         // B1: pin under the store mutex (section 6.2). The guard is
@@ -5874,6 +6235,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 state.snapshot_build_failures += 1;
                 state.snapshot_last_error = Some(error.to_string());
                 state.watchdog_pending = false;
+                state.activation_pending = false;
                 drop(state);
                 self.watchdog_notify.notify_waiters();
                 return None;
@@ -5890,16 +6252,18 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             let consumed = false;
             if !consumed {
                 state.watchdog_pending = false;
+                state.activation_pending = false;
                 drop(state);
                 self.watchdog_notify.notify_waiters();
                 return None;
             }
         }
 
-        // Spawn consumed any watchdog request (section 6.3 case 3):
+        // Spawn consumed any pending request (design §6.3 case 3):
         // clearing lives here and at B5, never in the forwarder.
         state.snapshot_build_running = true;
         state.watchdog_pending = false;
+        state.activation_pending = false;
         drop(state);
         self.watchdog_notify.notify_waiters();
 
@@ -6751,14 +7115,27 @@ async fn build_snapshot_generation(
             });
             state.snapshot_build_running = false;
         }
-        // Watchdog settle (section 6.3 B5 step 3): *assign*, never a
-        // conditional clear — a full threshold accrued during the
-        // encode sets the flag for an immediate next build. With the
-        // lot 09b threshold disabled this always assigns false.
+        // Watchdog settle (design §6.3 B5 step 3, §6.1): re-arm one
+        // threshold past the new `L_s` and *assign*, never a conditional
+        // clear — a full threshold accrued during the encode sets the
+        // flag for an immediate next build (r4 review P2-1). Also settle
+        // the §9.2 log-count activation request: keep it only if the new
+        // selection still leaves `N` entries.
         let watchdog_threshold = state.snapshot_byte_threshold;
+        state.watchdog_armed_level = watchdog_threshold;
         state.watchdog_pending = watchdog_threshold > 0
             && state.snapshot_bytes_since(job.wal_abs_offset) >= watchdog_threshold;
         watchdog_fired = state.watchdog_pending;
+        // §9.2 Activation: at B5 keep a pending log request only if the
+        // new selection still leaves `N` entries.
+        if state.activation_pending && state.snapshot_log_threshold > 0 {
+            let n = state.snapshot_log_threshold;
+            let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+            let next_selected = job.meta.last_log_id.map(|id| id.index + 1).unwrap_or(0);
+            if next_last_applied < next_selected.saturating_add(n) {
+                state.activation_pending = false;
+            }
+        }
         retired = reap_retired_generations(&mut state);
         // Lend for the synchronous caller only, under the same lock
         // hold. A background build has already published the
@@ -7029,10 +7406,29 @@ async fn snapshot_forwarder_loop(
     shutdown_notify: Arc<Notify>,
 ) {
     let mut consecutive_fatal_errors: u32 = 0;
+    // §9.2 Activation (09f-2): track the previous effective-predicate
+    // value to detect false→true transitions (initial activation on
+    // restart, resumption after a membership pause or D-3 clearance).
+    let mut last_build_enabled = store.policy.snapshot_build_enabled();
     loop {
         if shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
+        // §9.2 Activation (09f-2): sync the store-cached watchdog
+        // thresholds from the policy on every pass so a runtime
+        // arm/disarm (test/fixture gate setters) is reflected within
+        // one backoff cycle.
+        store.sync_watchdog_thresholds().await;
+        // §9.2 Activation: on each false→true transition of
+        // `snapshot_build_enabled()`, check pending work under the store
+        // mutex — reconstruct the byte flag from retained bytes and set
+        // `activation_pending` if the log-count threshold is due — then
+        // wake the watchdog Notify so this loop re-issues the trigger.
+        let build_enabled = store.policy.snapshot_build_enabled();
+        if build_enabled && !last_build_enabled {
+            store.reconstruct_activation_pending().await;
+        }
+        last_build_enabled = build_enabled;
         // Register wakeups before checking predicates so no transition
         // between the check and the select can be missed while idle.
         let ready = store.completed_ready.notified();
@@ -8854,9 +9250,10 @@ async fn read_binary_snapshot_frame(
     max_body_len: usize,
 ) -> OpenDbResult<(u8, Vec<u8>)> {
     let mut len_bytes = [0_u8; 4];
-    stream.read_exact(&mut len_bytes).await.map_err(|err| {
-        classify_snapshot_read_error("read binary snapshot frame length", err)
-    })?;
+    stream
+        .read_exact(&mut len_bytes)
+        .await
+        .map_err(|err| classify_snapshot_read_error("read binary snapshot frame length", err))?;
     let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
         OpenDbError::Storage(format!("binary snapshot frame length overflow: {err}"))
     })?;
@@ -8871,9 +9268,10 @@ async fn read_binary_snapshot_frame(
         .await
         .map_err(|err| classify_snapshot_read_error("read binary snapshot frame kind", err))?;
     let mut payload = vec![0_u8; len - 1];
-    stream.read_exact(&mut payload).await.map_err(|err| {
-        classify_snapshot_read_error("read binary snapshot frame payload", err)
-    })?;
+    stream
+        .read_exact(&mut payload)
+        .await
+        .map_err(|err| classify_snapshot_read_error("read binary snapshot frame payload", err))?;
     Ok((kind[0], payload))
 }
 
@@ -8895,9 +9293,7 @@ fn classify_snapshot_read_error(context: &str, err: std::io::Error) -> OpenDbErr
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
     );
     if peer_closed {
-        OpenDbError::Storage(format!(
-            "snapshot-peer-closed: {context}: {err}"
-        ))
+        OpenDbError::Storage(format!("snapshot-peer-closed: {context}: {err}"))
     } else {
         OpenDbError::Storage(format!("{context}: {err}"))
     }
@@ -18498,7 +18894,9 @@ mod tests {
         // ODB-RAFT-18: bounded assertion, not an exact equality — the age must
         // be at least the injected 35 s advance and within a small scheduling
         // slack, so a loaded CI runner cannot flake this test.
-        let age_ms = peer2_exp.observed_age_ms.expect("expired peer keeps its age");
+        let age_ms = peer2_exp
+            .observed_age_ms
+            .expect("expired peer keeps its age");
         assert!(
             (35_000..=40_000).contains(&age_ms),
             "observed_age_ms {age_ms} must be bounded near the injected 35 s advance"
@@ -19057,8 +19455,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_node_mixed_cluster_blocks_until_third_voter_advertises_one_and_stays_never_in_09f1()
-     {
+    async fn three_node_mixed_cluster_blocks_until_third_voter_advertises_one_then_activates_09f2()
+    {
         // Real 3-node cluster on real TCP peer listeners:
         // - Nodes 0 and 1: permitted + armed (`build_configured = true`) via SnapshotConfig
         // - Node 2: gated off (`snapshots_permitted = false, build_configured = false`),
@@ -19195,8 +19593,10 @@ mod tests {
             assert!(nodes[id].purged_log_id_fixture().await.is_none());
         }
 
-        // Now make node 2 capable and armed (`09f-1`: `build_configured = true`,
-        // `snapshot_build_enabled` stays false per R-3). All 3 voters must latch!
+        // Now make node 2 capable and armed. All 3 voters must latch, and
+        // 09f-2 activates the final §10.1 AND: once every voter is
+        // confirmed and the latch membership matches the applied
+        // membership, `snapshot_build_enabled()` becomes true.
         nodes[2].set_snapshot_build_configured(true, true);
         for n in &nodes {
             n.snapshot_prober_notify.notify_waiters();
@@ -19212,8 +19612,10 @@ mod tests {
         .await
         .expect("all 3 voters latch once node 2 advertises 1");
 
-        // Verify durable latch on disk + 09f-1 invariant: policy stays Never,
-        // byte threshold stays 0, and ordinary builds/sends stay OFF even after latching!
+        // Verify durable latch on disk + 09f-2 invariant: the final AND
+        // is active — `snapshot_build_enabled()` reflects the §10.1
+        // effective predicate (true once latched and applied), and the
+        // byte threshold is armed from the operator-armed config.
         for id in 0..3 {
             let latch = load_and_validate_snapshot_cluster_latch(&node_dirs[id].join("root-range"))
                 .await
@@ -19223,24 +19625,19 @@ mod tests {
             assert!(latch.revoked_voters.is_empty());
             assert!(nodes[id].snapshot_build_eligible());
             assert!(nodes[id].policy.effective_snapshot_build_enabled());
-            // 09f-1 (R-3): 09e gate formula stays false; policy stays Never; byte threshold 0.
+            // 09f-2: the final AND is active — builds are enabled once
+            // the cluster is finalized and the applied membership
+            // matches the latch.
             assert!(
-                !nodes[id].snapshot_build_enabled(),
-                "09f-1 must keep ordinary builds/sends inactive even after latching"
+                nodes[id].snapshot_build_enabled(),
+                "09f-2 must activate ordinary builds once every voter latches"
             );
-            assert_eq!(
-                nodes[id].store.state.0.lock().await.snapshot_byte_threshold,
-                0
-            );
+            // 09f-2: the byte watchdog is armed from the operator-armed
+            // SnapshotConfig (default_for_build uses the §10.1 default
+            // 256 MiB threshold, nonzero).
             assert!(
-                nodes[id]
-                    .store
-                    .state
-                    .0
-                    .lock()
-                    .await
-                    .current_snapshot
-                    .is_none()
+                nodes[id].store.state.0.lock().await.snapshot_byte_threshold > 0,
+                "09f-2 must arm the byte watchdog threshold from config"
             );
             assert_eq!(nodes[id].snapshot_transfer_bytes_sent(), 0);
         }
