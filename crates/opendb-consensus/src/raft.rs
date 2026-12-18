@@ -622,8 +622,6 @@ impl SnapshotRuntimePolicy {
     /// carrying `"disabled in milestone 1"`. EOF, connection errors, probe
     /// non-responses, explicit capability `0`, and the sender's local
     /// `StreamingError::Unreachable` MUST NEVER set this flag.
-    #[cfg(test)]
-    #[allow(dead_code)]
     fn record_peer_install_snapshot_response(
         &self,
         peer_id: OpenDbRaftNodeId,
@@ -638,8 +636,6 @@ impl SnapshotRuntimePolicy {
         false
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     fn mark_peer_incapable_d3(&self, peer_id: OpenDbRaftNodeId) {
         let permitted = self.snapshots_permitted();
         let configured = self.snapshot_build_configured();
@@ -7109,9 +7105,16 @@ impl TcpRaftNetwork {
         write_json_frame(&mut stream, &request)
             .await
             .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
-        read_json_frame(&mut stream)
+        let response: RootRangeRaftRpcResponse = read_json_frame(&mut stream)
             .await
-            .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))
+            .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
+        // Design §9.2 D-3 runtime classifier: inspect decoded JSON responses
+        // only after a full response frame was received from the peer. Connect
+        // errors, EOF, decode failures, and non-Fatal replies never reach this
+        // line or return false without setting D-3.
+        self.policy
+            .record_peer_install_snapshot_response(self.target, &response);
+        Ok(response)
     }
 
     fn network_error<E>(&self, err: E) -> RPCError<RootRangeTypeConfig>
@@ -7388,7 +7391,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         // Fresh TCP connection per call (stateless; dropped on any error or cancel).
         let mut stream = run_bounded!(TcpStream::connect(&self.node.addr), "connect");
         let header = BinarySnapshotHeader {
-            transfer_id,
+            transfer_id: transfer_id.clone(),
             vote,
             meta: snapshot.meta.clone(),
             total_len,
@@ -7419,7 +7422,63 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             "send header"
         );
 
-        let header_ack = run_bounded!(read_binary_snapshot_ack(&mut stream), "read header ack");
+        let header_step_deadline = (Instant::now() + step_ttl).min(overall_deadline);
+        let header_ack = tokio::select! {
+            biased;
+            closed = &mut cancel => return Err(StreamingError::Closed(closed)),
+            res = tokio::time::timeout_at(header_step_deadline, read_binary_snapshot_ack(&mut stream)) => match res {
+                Ok(Ok(ack)) => ack,
+                Ok(Err(err)) => {
+                    // A pre-lot or gated-off peer rejects the binary `S` prologue
+                    // by closing the connection (EOF). EOF alone MUST NEVER set
+                    // D-3 (§9.2); issue a bounded legacy JSON `InstallSnapshot`
+                    // via `self.call()` so only an explicit receiver JSON `Fatal`
+                    // carrying `"disabled in milestone 1"` can set D-3, while EOF,
+                    // connect error, timeout, higher vote, or `"require binary
+                    // snapshot framing"` leave D-3 unset.
+                    drop(stream);
+                    let legacy_req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(
+                        InstallSnapshotRequest {
+                            vote,
+                            meta: openraft_legacy::network_v1::SnapshotMeta {
+                                last_log_id: snapshot.meta.last_log_id,
+                                last_membership: snapshot.meta.last_membership.clone(),
+                                snapshot_id: transfer_id,
+                            },
+                            offset: 0,
+                            data: Vec::new(),
+                            done: true,
+                        },
+                    ));
+                    let probe_deadline = (Instant::now() + step_ttl).min(overall_deadline);
+                    tokio::select! {
+                        biased;
+                        closed = &mut cancel => return Err(StreamingError::Closed(closed)),
+                        probe_res = tokio::time::timeout_at(probe_deadline, self.call(legacy_req)) => {
+                            if let Ok(Ok(RootRangeRaftRpcResponse::InstallSnapshot(Ok(resp)))) = probe_res
+                                && resp.vote > vote
+                            {
+                                return Ok(SnapshotResponse { vote: resp.vote });
+                            }
+                        }
+                    }
+                    return Err(StreamingError::Unreachable(Unreachable::from_string(
+                        format!(
+                            "snapshot transfer (read header ack) to {} at {} failed: {err}",
+                            self.target, self.node.addr
+                        ),
+                    )));
+                }
+                Err(_) => {
+                    return Err(StreamingError::Unreachable(Unreachable::from_string(
+                        format!(
+                            "snapshot transfer (read header ack) to {} at {} timed out",
+                            self.target, self.node.addr
+                        ),
+                    )));
+                }
+            },
+        };
         if header_ack.vote > vote {
             return Ok(SnapshotResponse {
                 vote: header_ack.vote,
@@ -18439,12 +18498,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn d3_suppression_classifier_positive_and_four_negatives() {
+    #[tokio::test]
+    async fn d3_suppression_classifier_positive_and_four_negatives() {
+        let dir = tempfile::tempdir().expect("d3 classifier tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
-        let policy = SnapshotRuntimePolicy::from_config(&cfg);
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig::default();
 
@@ -18501,18 +18561,42 @@ mod tests {
         ));
         assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
 
-        // Negative 4: sender's own local `StreamingError::Unreachable` carrying
-        // "disabled in milestone 1" is NOT a receiver JSON `Fatal` response and
-        // never passes through `record_peer_install_snapshot_response` (nor sets D-3).
-        let local_unreachable: StreamingError<RootRangeTypeConfig> = StreamingError::Unreachable(
-            Unreachable::from_string(
-                "root range raft peer 1 at 127.0.0.1:7000 cannot receive snapshots: snapshots are disabled in milestone 1",
-            ),
+        // Negative 4: invoke the REAL `TcpRaftNetwork::full_snapshot` path while
+        // `snapshot_build_enabled()` is false; verify it produces the sender's
+        // local `StreamingError::Unreachable` carrying `"disabled in milestone 1"`
+        // and leaves D-3 unset.
+        let dummy_snap_path = dir.path().join("dummy.odsn");
+        std::fs::write(&dummy_snap_path, vec![0_u8; 64]).unwrap();
+        let mut client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new("127.0.0.1:1"),
+            policy: Arc::clone(&policy),
+        };
+        assert!(!policy.snapshot_build_enabled());
+        let local_err = client
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(
+                        fs::File::open(&dummy_snap_path).await.unwrap(),
+                    ),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("disabled sender must refuse locally with Unreachable");
+        assert!(
+            matches!(local_err, StreamingError::Unreachable(_)),
+            "expected local Unreachable, got {local_err:?}"
         );
         assert!(
-            local_unreachable
-                .to_string()
-                .contains("disabled in milestone 1")
+            local_err.to_string().contains("disabled in milestone 1"),
+            "local refusal must still carry pre-lot wording: {local_err}"
         );
         assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
 
@@ -18565,6 +18649,391 @@ mod tests {
         let st_d3_after =
             policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
         assert_eq!(st_d3_after.peers[0].state, "incapable-flagged");
+    }
+
+    #[tokio::test]
+    async fn d3_suppression_real_listener_explicit_json_fatal_sets_flag() {
+        let dir = tempfile::tempdir().expect("d3 real listener positive tempdir");
+        // Real gated-off peer listener (node 1) answering JSON `InstallSnapshot`
+        // with the exact pre-lot `Fatal` ("disabled in milestone 1") and closing
+        // binary `S` prologues.
+        let follower_dir = dir.path().join("follower");
+        let follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                1,
+                &follower_dir,
+                BTreeMap::from([(1, BasicNode::new("in-process-root-range-1"))]),
+                SnapshotGates::disabled(),
+            )
+            .await
+            .expect("create gated-off follower"),
+        );
+        follower.raft.runtime_config().elect(false);
+        follower
+            .initialize_single_node()
+            .await
+            .expect("init follower");
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+        let make_finalized_policy = |send_enabled: bool| {
+            let mut cfg = SnapshotConfig::default_for_build();
+            cfg.snapshots_permitted = true;
+            cfg.build_configured = true;
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            if send_enabled {
+                policy.set_gates(SnapshotGates::enabled());
+            }
+            observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
+            policy.set_applied_membership_id(Some(m1));
+            {
+                let mut st = policy.lock_cluster();
+                st.latch = Some(SnapshotClusterVersionLatch {
+                    finalized: true,
+                    receive_version: 1,
+                    membership_log_id: m1,
+                    confirmed_voters: BTreeSet::from([0, 1]),
+                    revoked_voters: BTreeSet::new(),
+                });
+                st.recompute_build_eligible(true, true);
+            }
+            assert!(policy.build_eligible());
+            policy
+        };
+
+        // Path 1: production `TcpRaftNetwork::call(InstallSnapshot)` against
+        // the real gated-off listener sets D-3 immediately.
+        let policy_call = make_finalized_policy(false);
+        let client_call = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&policy_call),
+        };
+        let req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+            vote: RootRangeVote::new_committed(5, 0),
+            meta: openraft_legacy::network_v1::SnapshotMeta {
+                last_log_id: Some(m1),
+                last_membership: mem1.clone(),
+                snapshot_id: "d3-real-call".to_owned(),
+            },
+            offset: 0,
+            data: Vec::new(),
+            done: true,
+        }));
+        let resp = client_call
+            .call(req)
+            .await
+            .expect("gated-off listener answers JSON Fatal");
+        assert!(matches!(
+            resp,
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
+        ));
+        assert!(
+            policy_call.lock_cluster().d3_incapable_voters.contains(&1),
+            "explicit receiver JSON Fatal must set D-3 via TcpRaftNetwork::call"
+        );
+        assert!(!policy_call.build_eligible());
+        let st = policy_call.snapshot_cluster_status(
+            0,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(st.build_inactive_reason, Some("incapable-voter-detected"));
+        assert_eq!(st.peers[0].state, "incapable-flagged");
+
+        // Path 2: production `TcpRaftNetwork::full_snapshot` against the same
+        // real gated-off listener (binary prologue rejected -> JSON check
+        // receives explicit `Fatal("disabled in milestone 1")`) sets D-3 and
+        // returns `StreamingError::Unreachable`.
+        let snap_path = dir.path().join("valid-len.odsn");
+        std::fs::write(&snap_path, vec![0_u8; 64]).unwrap();
+        let policy_send = make_finalized_policy(true);
+        let mut client_send = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&policy_send),
+        };
+        let err = client_send
+            .full_snapshot(
+                RootRangeVote::new_committed(6, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1,
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("gated-off peer must cause Unreachable backoff");
+        assert!(matches!(err, StreamingError::Unreachable(_)));
+        assert!(
+            policy_send.lock_cluster().d3_incapable_voters.contains(&1),
+            "full_snapshot against gated-off peer must set D-3 on explicit JSON Fatal"
+        );
+        assert!(!policy_send.build_eligible());
+
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn d3_suppression_real_listener_negatives_never_set_flag() {
+        let dir = tempfile::tempdir().expect("d3 real listener negatives tempdir");
+        let snap_path = dir.path().join("valid-len.odsn");
+        std::fs::write(&snap_path, vec![0_u8; 64]).unwrap();
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+        let prober_cfg = SnapshotProberConfig::default();
+        let now = std::time::Duration::from_secs(5);
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        observe_effective_membership(&policy, &mem1, now);
+        policy.set_applied_membership_id(Some(m1));
+        {
+            let mut st = policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: 1,
+                membership_log_id: m1,
+                confirmed_voters: BTreeSet::from([0, 1]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(policy.build_eligible());
+
+        // Negative 1 (EOF): real listener accepts and closes immediately on
+        // both `TcpRaftNetwork::call(InstallSnapshot)` and `full_snapshot`.
+        let eof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((stream, _)) = eof_listener.accept().await else {
+                    break;
+                };
+                drop(stream);
+            }
+        });
+        policy.set_gates(SnapshotGates::enabled());
+        let mut eof_client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(eof_addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let legacy_req =
+            RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+                vote: RootRangeVote::new_committed(3, 0),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: Some(m1),
+                    last_membership: mem1.clone(),
+                    snapshot_id: "neg-eof".to_owned(),
+                },
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+            }));
+        assert!(eof_client.call(legacy_req).await.is_err());
+        let eof_send_err = eof_client
+            .full_snapshot(
+                RootRangeVote::new_committed(3, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("EOF listener must fail with Unreachable");
+        assert!(matches!(eof_send_err, StreamingError::Unreachable(_)));
+        eof_srv.abort();
+        let _ = eof_srv.await;
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "EOF must never set D-3"
+        );
+
+        // Negative 2 (connect error): closed port refuses TCP connect on both
+        // `call` and `full_snapshot`.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let mut dead_client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(dead_addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let dead_req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+            vote: RootRangeVote::new_committed(3, 0),
+            meta: openraft_legacy::network_v1::SnapshotMeta {
+                last_log_id: Some(m1),
+                last_membership: mem1.clone(),
+                snapshot_id: "neg-connect".to_owned(),
+            },
+            offset: 0,
+            data: Vec::new(),
+            done: true,
+        }));
+        assert!(dead_client.call(dead_req).await.is_err());
+        let dead_send_err = dead_client
+            .full_snapshot(
+                RootRangeVote::new_committed(3, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("connect error must fail with Unreachable");
+        assert!(matches!(dead_send_err, StreamingError::Unreachable(_)));
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "connect error must never set D-3"
+        );
+
+        // Negative 3 (capability 0 over real listener): gated-off follower
+        // probed via `probe_peer_snapshot_capability` answers `0` -> no D-3.
+        let gated_dir = dir.path().join("gated");
+        let gated_follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                1,
+                &gated_dir,
+                BTreeMap::from([(1, BasicNode::new("in-process-root-range-1"))]),
+                SnapshotGates::disabled(),
+            )
+            .await
+            .unwrap(),
+        );
+        gated_follower.raft.runtime_config().elect(false);
+        gated_follower.initialize_single_node().await.unwrap();
+        let gated_addr = serve_follower_on_free_port(Arc::clone(&gated_follower)).await;
+        let cap0 = probe_peer_snapshot_capability(
+            &gated_addr.to_string(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("gated follower answers SnapshotCapability");
+        assert_eq!(cap0.snapshot_receive_version, 0);
+        record_peer_capability_probe_outcome(&policy, 1, m1, Ok(cap0), now, &prober_cfg);
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "capability 0 reply must never set D-3"
+        );
+        gated_follower.shutdown().await.unwrap();
+
+        // Negative 4 (probe-unknown reply over real listener): listener writes
+        // invalid frame / closes -> `probe_peer_snapshot_capability` returns Err.
+        let bad_probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_probe_addr = bad_probe_listener.local_addr().unwrap();
+        let bad_probe_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = bad_probe_listener.accept().await {
+                let _ = s.write_all(&[0, 0, 0, 3, b'b', b'a', b'd']).await;
+            }
+        });
+        let probe_res = probe_peer_snapshot_capability(
+            &bad_probe_addr.to_string(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .map_err(|_| ());
+        assert!(probe_res.is_err());
+        record_peer_capability_probe_outcome(&policy, 1, m1, probe_res, now, &prober_cfg);
+        let _ = bad_probe_srv.await;
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "probe-unknown reply must never set D-3"
+        );
+
+        // Negative 5 (permitted-node JSON refusal `"require binary snapshot framing"`
+        // over real listener): must NEVER set D-3.
+        let permitted_dir = dir.path().join("permitted");
+        let permitted_follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                1,
+                &permitted_dir,
+                BTreeMap::from([(1, BasicNode::new("in-process-root-range-1"))]),
+                SnapshotGates::install_only(),
+            )
+            .await
+            .unwrap(),
+        );
+        permitted_follower.raft.runtime_config().elect(false);
+        permitted_follower.initialize_single_node().await.unwrap();
+        let permitted_addr = serve_follower_on_free_port(Arc::clone(&permitted_follower)).await;
+        let permitted_client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(permitted_addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let permitted_req =
+            RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+                vote: RootRangeVote::new_committed(4, 0),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: Some(m1),
+                    last_membership: mem1.clone(),
+                    snapshot_id: "neg-permitted-json".to_owned(),
+                },
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+            }));
+        let permitted_resp = permitted_client.call(permitted_req).await.unwrap();
+        assert!(matches!(
+            permitted_resp,
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
+        ));
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "permitted-node JSON refusal must never set D-3"
+        );
+        permitted_follower.shutdown().await.unwrap();
+
+        // Negative 6 (sender's local `StreamingError::Unreachable` carrying
+        // `"disabled in milestone 1"`): disable `snapshot_build_enabled` and
+        // call `TcpRaftNetwork::full_snapshot` directly.
+        policy.set_gates(SnapshotGates::install_only());
+        assert!(!policy.snapshot_build_enabled());
+        let mut local_client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(dead_addr.to_string()),
+            policy: Arc::clone(&policy),
+        };
+        let local_err = local_client
+            .full_snapshot(
+                RootRangeVote::new_committed(5, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem1,
+                    },
+                    snapshot: SnapshotFile::from_file(fs::File::open(&snap_path).await.unwrap()),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("local gate-off must return Unreachable");
+        assert!(matches!(local_err, StreamingError::Unreachable(_)));
+        assert!(local_err.to_string().contains("disabled in milestone 1"));
+        assert!(
+            policy.lock_cluster().d3_incapable_voters.is_empty(),
+            "sender local Unreachable must never set D-3"
+        );
     }
 
     #[test]

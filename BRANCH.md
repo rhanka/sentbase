@@ -70,7 +70,7 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Run `make clean-target`.
 - [ ] **Lot 7 — Review r1 fixes (Sonnet 5.5 review)**
   - [x] Tag `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` enforcement / UNVERIFIED-6 to `09f-2` and note `snapshot_max_chunk_size` in shipping builds in the spec (P2-6, P2-8).
-  - [ ] Wire D-3 classifier unconditionally into `TcpRaftNetwork` JSON `InstallSnapshot` response path and add real-listener positive + negative tests (P1-1).
+  - [x] Wire D-3 classifier unconditionally into `TcpRaftNetwork` JSON `InstallSnapshot` response path and add real-listener positive + negative tests (P1-1).
   - [ ] Keep `latchError` and pending revocations paused across reply expiry with regression tests (P2-1).
   - [ ] Add prober steady-state / zero-reply backoff, skip store mutex on unchanged membership, and prune removed `peer_probes` (P2-2, P2-3).
   - [ ] Add real-Raft `apply()` pair recorder + install-clear test, pending-intent corrupt-latch seed, injected-clock prober-loop test, and strengthened negative-space check (P2-4, P2-5, P2-7).
