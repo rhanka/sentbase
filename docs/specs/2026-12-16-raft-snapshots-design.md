@@ -2178,11 +2178,11 @@ As of 09e the node has no snapshot knobs or `validate_snapshot_gates()`.
 | `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | In a `test-forward-auth` fixture build, `on` permits receiving and installing snapshots. Shipping builds refuse it. The Rust flag `snapshot_test_mode` serializes as `snapshotTestMode` on `/status`, just like `forwardTestMode` |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
 | `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Request a snapshot when retained-log and WAL-suffix bytes since `L_s` reach this threshold. `0` disables byte requests only |
-| `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size`. 1 MiB keeps binary frames small enough to interleave with replication latency goals. Hard startup bound: `>= 1` and `<= MAX_RAFT_RPC_FRAME_LEN - 13` for binary framing (4 length + 1 kind + 8 offset) — and, if the D-2 base64 fallback is ever used, small enough that the *encoded* JSON frame stays under the same cap; values outside the bound are refused before binding, never clamped silently |
+| `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` | `1MiB` | Transfer chunk payload. Also fed to openraft `snapshot_max_chunk_size` (1 MiB vs openraft's 3 MiB default; inert in shipping builds because openraft 0.10.2 reads `snapshot_max_chunk_size` only in `snapshot_transmitter`, which `TcpRaftNetwork::full_snapshot` bypasses, while `SnapshotPolicy::Never` and gated `full_snapshot` stay in force). 1 MiB keeps binary frames small enough to interleave with replication latency goals. Hard startup bound: `>= 1` and `<= MAX_RAFT_RPC_FRAME_LEN - 13` for binary framing (4 length + 1 kind + 8 offset) — and, if the D-2 base64 fallback is ever used, small enough that the *encoded* JSON frame stays under the same cap; values outside the bound are refused before binding, never clamped silently |
 | `OPENDB_RAFT_SNAPSHOT_MAX_BYTES` | `0` (unlimited) | Hard cap on one snapshot file the receiver will stage and the builder will produce. `0` = bounded only by disk. Nonzero is the DoS guard until ODB-RAFT-11; exceeding it fails the build/transfer, never truncates state |
 | `OPENDB_RAFT_SNAPSHOT_KEEP_LOGS` | `1000` | openraft `max_in_snapshot_log_to_keep`: entries retained past the snapshot point so slightly-lagging followers still catch up by log, not snapshot |
 | `OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS` | `300` | Whole-transfer and per-chunk idle bounds on both sides; expiry abandons staging / returns `Unreachable` |
-| `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` | `1GiB` | Build/receive refuse to start when free space on the data-dir filesystem is below this (checked via file length budgeting, not `statvfs` guesswork where unavailable — UNVERIFIED-6: exact free-space API without a new dependency; `std::fs` has none, so lot 09f either uses the already-vendored libc surface transitively or downgrades this to a staging-bytes budget check. Record the choice in the lot) |
+| `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` | `1GiB` | Build/receive refuse to start when free space on the data-dir filesystem is below this (checked via file length budgeting, not `statvfs` guesswork where unavailable — UNVERIFIED-6: parsed, validated and stored in `09f-1`; enforcement and the exact free-space API decision — using a filesystem free-space query vs downgrading to a staging-bytes budget check — belong to `09f-2` where `Cargo.toml` scope can be decided if needed) |
 
 Validation mirrors existing config: parse at startup, fail before binding
 any socket, `0` rejected where it would mean "snapshot every entry"
@@ -2862,7 +2862,9 @@ runtime gates rest at their build-time default until 09f.
   after latching. Thread `SnapshotConfig` from `NodeConfig` via
   `new_raft_backed_with_commit_delay`. Preserve `new_raft_backed` with
   `SnapshotConfig::default_for_build()` (§10.1). Validate gates and chunk
-  bounds before binding (D-6/D-10).
+  bounds before binding (D-6/D-10); parse, validate and store
+  `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` (enforcement and UNVERIFIED-6
+  decision deferred to 09f-2).
   Answer `SnapshotCapability` in every build. Probe the non-empty
   effective voter set and reconcile the durable latch on membership
   and capability changes (§9.2; evaluate the `apply()` pair match only
@@ -2881,7 +2883,8 @@ runtime gates rest at their build-time default until 09f.
 - **09f-2 — Arming and observability.** Activate the final §10.1 AND on
   `snapshot_build_enabled()` at Case 3, `full_snapshot` and
   `has_watchdog_pending()`. Arm `LogsSinceLast` and the §6.1
-  byte watchdog from configuration. Preserve requests on disabled Case 3
+  byte watchdog from configuration, and enforce
+  `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` (recording the UNVERIFIED-6 decision). Preserve requests on disabled Case 3
   and wake the B6 retry loop for due work on activation (§9.2).
   Expose `snapshot_build_failures`, `snapshot.lastError`,
   `snapshotCluster.latchError`, build/rotation state,
@@ -3571,7 +3574,12 @@ on a decision's surface before the owner answers.
   dispatch unserved, JSON refusal byte-identical to pre-lot); the
   fixture build grants permission only through
   `OPENDB_TEST_RAFT_SNAPSHOTS` with `snapshot_test_mode` serialized as
-  `snapshotTestMode` on `/status`.
+  `snapshotTestMode` on `/status`. (`root_range_raft_config()` populates
+  `snapshot_max_chunk_size` from `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` — 1 MiB
+  instead of openraft's 3 MiB default — which is inert in shipping builds
+  because openraft 0.10.2 reads it only in `snapshot_transmitter`, bypassed by
+  `TcpRaftNetwork::full_snapshot`, while `SnapshotPolicy::Never` and gated
+  `full_snapshot` remain in force.)
   This is the merged 09e behavior and the forwarding gate's posture (one
   mental model, no unauthenticated state-replacement endpoint in
   production binaries). Rejected: option 2 (warn + `/status` flag with
@@ -3620,8 +3628,9 @@ UNVERIFIED-3 (every `replay()`/length-keyed cache caller — r2 completed the
 watermark-relevant part, §8.5; the full caller audit completes in 09d),
 UNVERIFIED-4 (core behavior for already-covered snapshots, 09e),
 UNVERIFIED-5 **retired in r2** (D-3 no longer needs per-peer match-index,
-§9.2), UNVERIFIED-6 (free-space check without a new dependency, 09f — now
-preflight-only, §6.3, so a conservative answer cannot break safety).
+§9.2), UNVERIFIED-6 (free-space check without a new dependency, `09f-2` —
+knob parsed/validated/stored in `09f-1`, enforcement and API decision in
+`09f-2`; preflight-only, §6.3, so a conservative answer cannot break safety).
 No cargo build or test was run for this design lane, per brief; every
 mechanism claim above is a source reading, not an execution result.
 
