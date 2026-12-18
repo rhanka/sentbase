@@ -61,8 +61,16 @@ const BINARY_SNAPSHOT_KIND_CHUNK: u8 = b'C';
 const BINARY_SNAPSHOT_KIND_ACK: u8 = b'A';
 const BINARY_SNAPSHOT_ENVELOPE_LEN: usize = 13;
 const MAX_BINARY_SNAPSHOT_CHUNK_LEN: usize = MAX_RAFT_RPC_FRAME_LEN - BINARY_SNAPSHOT_ENVELOPE_LEN;
-const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
-const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_SNAPSHOT_LOG_THRESHOLD: u64 = 5_000;
+pub const DEFAULT_SNAPSHOT_BYTE_THRESHOLD: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 0;
+pub const DEFAULT_SNAPSHOT_KEEP_LOGS: u64 = 1_000;
+pub const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_SNAPSHOT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_SNAPSHOT_CHUNK_BYTES: usize = MAX_BINARY_SNAPSHOT_CHUNK_LEN;
+#[cfg(test)]
+const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS: u64 = DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS * 1_000;
 /// Maximum concurrent `AppendEntries` RPC tasks permitted to wait on
 /// `append_entries_install_gate` while a snapshot install holds the
 /// pre-core write lock (Rule S-6: bound tasks and boxed RPC payloads).
@@ -141,13 +149,89 @@ impl SnapshotGates {
     }
 }
 
+/// Validated snapshot runtime configuration threaded from `NodeConfig`
+/// into consensus (design §10.1, lot 09f-1). Consensus never reads the
+/// process environment directly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotConfig {
+    pub snapshots_permitted: bool,
+    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on` on top of
+    /// `snapshots_permitted`). In 09f-1 this arms capability finalization
+    /// and latching while `SnapshotPolicy` stays `Never`, the byte
+    /// threshold stays `0`, and ordinary builds/sends stay inactive until
+    /// 09f-2 (ODB-RAFT-17 R-3).
+    pub build_configured: bool,
+    pub log_threshold: u64,
+    pub byte_threshold: u64,
+    pub chunk_bytes: usize,
+    pub max_bytes: u64,
+    pub keep_logs: u64,
+    pub transfer_timeout_secs: u64,
+    pub min_free_bytes: u64,
+    pub binary_version: String,
+}
+
+impl SnapshotConfig {
+    /// Library/test default used by the three-argument
+    /// `RootRange::new_raft_backed` constructor (design §10.1): uses the
+    /// §10.1 knob defaults, crate version, and
+    /// `SnapshotGates::default_for_build()` (`disabled()` in shipping builds,
+    /// `install_only()` in test / `test-forward-auth` fixture builds).
+    pub fn default_for_build() -> Self {
+        let gates = SnapshotGates::default_for_build();
+        Self {
+            snapshots_permitted: gates.snapshots_permitted,
+            build_configured: gates.snapshots_permitted && gates.snapshot_build_enabled,
+            log_threshold: DEFAULT_SNAPSHOT_LOG_THRESHOLD,
+            byte_threshold: DEFAULT_SNAPSHOT_BYTE_THRESHOLD,
+            chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
+            keep_logs: DEFAULT_SNAPSHOT_KEEP_LOGS,
+            transfer_timeout_secs: DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS,
+            min_free_bytes: DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
+            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    pub fn validate(&self) -> OpenDbResult<()> {
+        if self.build_configured && !self.snapshots_permitted {
+            return Err(OpenDbError::InvalidInput(
+                "snapshot build arm requires snapshots_permitted to be enabled".to_owned(),
+            ));
+        }
+        if self.log_threshold == 0 {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD must be >= 1".to_owned(),
+            ));
+        }
+        if self.chunk_bytes == 0 || self.chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES {
+            return Err(OpenDbError::InvalidInput(format!(
+                "OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES must be between 1 and {MAX_SNAPSHOT_CHUNK_BYTES}, got {}",
+                self.chunk_bytes
+            )));
+        }
+        if self.transfer_timeout_secs == 0 {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Shared runtime snapshot policy threaded into the harness, store,
 /// and TCP network client so gate flips and transfer knobs stay
 /// consistent across sender, receiver, and state machine.
 #[derive(Debug)]
 struct SnapshotRuntimePolicy {
     snapshots_permitted: AtomicBool,
+    /// 09e build gate boolean retained at the three existing call sites
+    /// in 09f-1 (ODB-RAFT-17 R-3); stays `false` for `SnapshotConfig`
+    /// paths even when `build_configured` is `true` until 09f-2 activates
+    /// the final effective-predicate AND.
     snapshot_build_enabled: AtomicBool,
+    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on` with permission).
+    build_configured: AtomicBool,
     /// One-shot fixture build override granted by `trigger_snapshot_fixture()`
     /// so a single manual build can run without mutating the persistent
     /// `SnapshotGates`; consumed atomically on `try_create_snapshot_builder(false)`
@@ -157,22 +241,60 @@ struct SnapshotRuntimePolicy {
     chunk_bytes: AtomicUsize,
     max_bytes: AtomicU64,
     transfer_timeout_ms: AtomicU64,
+    #[allow(dead_code)]
+    log_threshold: AtomicU64,
+    #[allow(dead_code)]
+    byte_threshold: AtomicU64,
+    #[allow(dead_code)]
+    min_free_bytes: AtomicU64,
+    #[allow(dead_code)]
+    binary_version: String,
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
 }
 
 impl SnapshotRuntimePolicy {
+    #[cfg(test)]
     fn new(gates: SnapshotGates) -> Self {
+        let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
         Self {
             snapshots_permitted: AtomicBool::new(gates.snapshots_permitted),
-            snapshot_build_enabled: AtomicBool::new(
-                gates.snapshots_permitted && gates.snapshot_build_enabled,
-            ),
+            snapshot_build_enabled: AtomicBool::new(build),
+            build_configured: AtomicBool::new(build),
             #[cfg(any(test, feature = "test-forward-auth"))]
             fixture_one_shot_build_permit: AtomicBool::new(false),
             chunk_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_CHUNK_BYTES),
-            max_bytes: AtomicU64::new(0),
+            max_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MAX_BYTES),
             transfer_timeout_ms: AtomicU64::new(DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS),
+            log_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_LOG_THRESHOLD),
+            byte_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_BYTE_THRESHOLD),
+            min_free_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MIN_FREE_BYTES),
+            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+            transfer_bytes_sent: AtomicU64::new(0),
+            transfer_bytes_received: AtomicU64::new(0),
+        }
+    }
+
+    fn from_config(config: &SnapshotConfig) -> Self {
+        Self {
+            snapshots_permitted: AtomicBool::new(config.snapshots_permitted),
+            // 09f-1 (ODB-RAFT-17 R-3): keep ordinary builds/sends off
+            // via the 09e gate formula even when `build_configured` is true.
+            snapshot_build_enabled: AtomicBool::new(false),
+            build_configured: AtomicBool::new(
+                config.snapshots_permitted && config.build_configured,
+            ),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            fixture_one_shot_build_permit: AtomicBool::new(false),
+            chunk_bytes: AtomicUsize::new(config.chunk_bytes.clamp(1, MAX_BINARY_SNAPSHOT_CHUNK_LEN)),
+            max_bytes: AtomicU64::new(config.max_bytes),
+            transfer_timeout_ms: AtomicU64::new(
+                config.transfer_timeout_secs.saturating_mul(1_000).max(1),
+            ),
+            log_threshold: AtomicU64::new(config.log_threshold),
+            byte_threshold: AtomicU64::new(config.byte_threshold),
+            min_free_bytes: AtomicU64::new(config.min_free_bytes),
+            binary_version: config.binary_version.clone(),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
         }
@@ -180,6 +302,11 @@ impl SnapshotRuntimePolicy {
 
     fn snapshots_permitted(&self) -> bool {
         self.snapshots_permitted.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    fn snapshot_build_configured(&self) -> bool {
+        self.snapshots_permitted() && self.build_configured.load(Ordering::SeqCst)
     }
 
     fn snapshot_build_enabled(&self) -> bool {
@@ -198,12 +325,11 @@ impl SnapshotRuntimePolicy {
 
     #[cfg(any(test, feature = "test-forward-auth"))]
     fn set_gates(&self, gates: SnapshotGates) {
+        let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
         self.snapshots_permitted
             .store(gates.snapshots_permitted, Ordering::SeqCst);
-        self.snapshot_build_enabled.store(
-            gates.snapshots_permitted && gates.snapshot_build_enabled,
-            Ordering::SeqCst,
-        );
+        self.snapshot_build_enabled.store(build, Ordering::SeqCst);
+        self.build_configured.store(build, Ordering::SeqCst);
         self.fixture_one_shot_build_permit
             .store(false, Ordering::SeqCst);
     }
@@ -410,28 +536,52 @@ pub(crate) struct RootRangeRaftHarness {
 }
 
 impl RootRangeRaftHarness {
+    #[allow(dead_code)]
     pub(crate) async fn new(
         node_id: OpenDbRaftNodeId,
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     ) -> OpenDbResult<Self> {
-        Self::new_with_snapshot_gates(
+        Self::new_with_snapshot_config(
             node_id,
             data_dir,
             members,
-            SnapshotGates::default_for_build(),
+            SnapshotConfig::default_for_build(),
         )
         .await
     }
 
+    pub(crate) async fn new_with_snapshot_config(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+    ) -> OpenDbResult<Self> {
+        snapshot_config.validate()?;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        Self::new_with_policy_and_config(node_id, data_dir, members, policy, &snapshot_config).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn new_with_snapshot_gates(
         node_id: OpenDbRaftNodeId,
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
         gates: SnapshotGates,
     ) -> OpenDbResult<Self> {
-        let data_dir = data_dir.as_ref();
+        let snapshot_config = SnapshotConfig::default_for_build();
         let policy = Arc::new(SnapshotRuntimePolicy::new(gates));
+        Self::new_with_policy_and_config(node_id, data_dir, members, policy, &snapshot_config).await
+    }
+
+    async fn new_with_policy_and_config(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        policy: Arc<SnapshotRuntimePolicy>,
+        snapshot_config: &SnapshotConfig,
+    ) -> OpenDbResult<Self> {
+        let data_dir = data_dir.as_ref();
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             data_dir,
@@ -445,7 +595,7 @@ impl RootRangeRaftHarness {
         let published = store.state.0.lock().await.published.subscribe();
         let harness_store = store.clone();
         let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
-        let config = Arc::new(root_range_raft_config()?);
+        let config = Arc::new(root_range_raft_config(snapshot_config)?);
         let raft = Raft::new(
             node_id,
             config,
@@ -2018,10 +2168,14 @@ fn map_client_write_error(
     OpenDbError::Storage(format!("root range raft client_write failed: {err}"))
 }
 
-fn root_range_raft_config() -> OpenDbResult<Config> {
+fn root_range_raft_config(snapshot_config: &SnapshotConfig) -> OpenDbResult<Config> {
+    // Design §12 (09f-1): `SnapshotPolicy` stays `Never` through 09f-1 even
+    // when `build_configured` is true; 09f-2 arms `LogsSinceLast(log_threshold)`.
     Config {
         cluster_name: "opendb-root-range".to_string(),
         snapshot_policy: SnapshotPolicy::Never,
+        snapshot_max_chunk_size: snapshot_config.chunk_bytes as u64,
+        max_in_snapshot_log_to_keep: snapshot_config.keep_logs,
         ..Config::default()
     }
     .validate()
@@ -10902,7 +11056,7 @@ mod tests {
         // `max_in_snapshot_log_to_keep = 1000` openraft's purge point
         // (`L_s - 1000`) never equalled `L_s` and rotation never ran.
         assert_eq!(
-            root_range_raft_config()
+            root_range_raft_config(&SnapshotConfig::default_for_build())
                 .expect("root range raft config")
                 .max_in_snapshot_log_to_keep,
             1000,

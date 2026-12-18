@@ -13,7 +13,7 @@ use crate::config::NodeConfig;
 use crate::database::{DatabaseRecoveryStatus, Session, SharedDatabase};
 use crate::health::HealthState;
 use opendb_common::OpenDbError;
-use opendb_consensus::root_range::{RootRange, RootRangePeerServer};
+use opendb_consensus::root_range::{RootRange, RootRangePeerServer, SnapshotConfig};
 use opendb_storage::wal_writer::WalCommitDelay;
 
 const WAL_COMMIT_DELAY_ENV: &str = "OPENDB_WAL_COMMIT_DELAY_MICROS";
@@ -52,12 +52,18 @@ async fn main() -> anyhow::Result<()> {
     config
         .validate_forwarding_gates()
         .context("validate forwarding gates")?;
+    // Design §§9.2, 10.1 (D-6/D-10) snapshot gate and knob validation:
+    // refused before any socket is bound or data directory is created.
+    let snapshot_config = config
+        .validate_snapshot_gates()
+        .context("validate snapshot gates")?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
 
     let health_state = HealthState::new(!config.uses_openraft());
-    let (root_range, peer_server) = open_root_range(&config, commit_delay).await?;
+    let (root_range, peer_server) =
+        open_root_range(&config, commit_delay, snapshot_config.clone()).await?;
     let peer_server = peer_server.map(Arc::new);
     let opened_database =
         open_database(Arc::clone(&root_range), peer_server.clone(), &config).await?;
@@ -84,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
     health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
     #[cfg(feature = "test-forward-auth")]
     health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
+    health_state.set_snapshot_test_mode(snapshot_config.snapshots_permitted);
     let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
@@ -273,6 +280,7 @@ fn parse_wal_commit_delay(
 async fn open_root_range(
     config: &NodeConfig,
     commit_delay: WalCommitDelay,
+    snapshot_config: SnapshotConfig,
 ) -> anyhow::Result<(Arc<RootRange>, Option<RootRangePeerServer>)> {
     if config.uses_openraft() {
         config
@@ -283,6 +291,7 @@ async fn open_root_range(
             config.node_id,
             config.root_range_peers(),
             commit_delay,
+            snapshot_config,
         )
         .await
         .context("open raft-backed root range")?;
@@ -343,6 +352,7 @@ impl From<DatabaseRecoveryStatus> for health::RecoveryStatus {
             archive_metadata_replayed: status.archive_metadata_replayed,
             latest_recovery_artifact: None,
             forward_test_mode: false,
+            snapshot_test_mode: false,
             range_catalog: health::RangeCatalogStatus {
                 active_range_count: status.range_catalog.active_range_count,
                 last_split_tx_id: status.range_catalog.last_split_tx_id,
