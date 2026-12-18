@@ -11128,6 +11128,11 @@ mod tests {
                     .expect("start cluster node"),
                 );
                 harness.set_snapshot_chunk_bytes(chunk_bytes);
+                if id != 0 {
+                    // Keep node 0 as the sole campaigning node so parallel test
+                    // CPU load cannot cause spurious follower elections mid-transfer.
+                    harness.raft.runtime_config().elect(false);
+                }
                 let serve_node = Arc::clone(&harness);
                 servers[id] = Some(tokio::spawn(async move {
                     let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
@@ -11196,6 +11201,9 @@ mod tests {
                 .expect("restart cluster node"),
             );
             harness.set_snapshot_chunk_bytes(chunk_bytes);
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
             let serve_node = Arc::clone(&harness);
             self.servers[id] = Some(tokio::spawn(async move {
                 let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
@@ -11432,19 +11440,8 @@ mod tests {
             256,
         )
         .await;
-        // Keep node 2 as a non-campaigning follower so node 0 or 1 leads
-        // cleanly while node 2 exercises the builds-off install + purge path.
-        cluster.node(2).raft.runtime_config().elect(false);
-        let mut leader_id = cluster.wait_for_leader().await;
-        if leader_id == 2 {
-            cluster.stop_node(2).await;
-            leader_id = cluster.wait_for_leader().await;
-            cluster
-                .restart_node(2, SnapshotGates::install_only(), 256)
-                .await;
-            cluster.node(2).raft.runtime_config().elect(false);
-            leader_id = cluster.wait_for_leader().await;
-        }
+        let leader_id = cluster.wait_for_leader().await;
+        assert_eq!(leader_id, 0);
         let leader = cluster.node(leader_id);
         let follower = cluster.node(2);
 
