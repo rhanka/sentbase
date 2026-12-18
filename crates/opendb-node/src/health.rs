@@ -17,6 +17,7 @@ pub struct HealthState {
     ready: Arc<AtomicBool>,
     recovery_status: Arc<RwLock<RecoveryStatus>>,
     forward_test_mode: Arc<AtomicBool>,
+    snapshot_test_mode: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -34,6 +35,10 @@ pub struct RecoveryStatus {
     /// and is stamped per response from `HealthState`.
     #[serde(default)]
     pub forward_test_mode: bool,
+    /// Design §10.1 (D-10): test snapshot permission mode is reported beside
+    /// `forwardTestMode`, stamped per response from `HealthState`.
+    #[serde(default)]
+    pub snapshot_test_mode: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -50,6 +55,7 @@ impl HealthState {
             ready: Arc::new(AtomicBool::new(ready)),
             recovery_status: Arc::new(RwLock::new(RecoveryStatus::default())),
             forward_test_mode: Arc::new(AtomicBool::new(false)),
+            snapshot_test_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -60,6 +66,15 @@ impl HealthState {
 
     pub fn forward_test_mode(&self) -> bool {
         self.forward_test_mode.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_snapshot_test_mode(&self, enabled: bool) {
+        self.snapshot_test_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn snapshot_test_mode(&self) -> bool {
+        self.snapshot_test_mode.load(Ordering::Acquire)
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -164,6 +179,7 @@ fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> Heal
             }
             let mut recovery = state.recovery_status();
             recovery.forward_test_mode = state.forward_test_mode();
+            recovery.snapshot_test_mode = state.snapshot_test_mode();
             HealthResponse {
                 status_code: 200,
                 reason: "OK",
@@ -242,6 +258,7 @@ mod tests {
             archive_metadata_replayed: true,
             latest_recovery_artifact: None,
             forward_test_mode: false,
+            snapshot_test_mode: false,
             range_catalog: RangeCatalogStatus {
                 active_range_count: 2,
                 last_split_tx_id: Some(2),
@@ -263,6 +280,7 @@ mod tests {
                 "archiveMetadataReplayed": true,
                 "latestRecoveryArtifact": null,
                 "forwardTestMode": false,
+                "snapshotTestMode": false,
                 "rangeCatalog": {
                     "activeRangeCount": 2,
                     "lastSplitTxId": 2,
@@ -275,6 +293,12 @@ mod tests {
                 .to_http()
                 .contains(&format!("content-length: {}", response.body.len()))
         );
+
+        state.set_snapshot_test_mode(true);
+        let with_snap_test = response_for_path("/status", &state, true);
+        let json: serde_json::Value =
+            serde_json::from_str(&with_snap_test.body).expect("status json with snapshotTestMode");
+        assert_eq!(json["snapshotTestMode"], true);
     }
 
     #[test]
@@ -300,6 +324,7 @@ mod tests {
             archive_metadata_replayed: true,
             latest_recovery_artifact: None,
             forward_test_mode: false,
+            snapshot_test_mode: false,
             range_catalog: RangeCatalogStatus::default(),
         });
 
