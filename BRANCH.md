@@ -1,0 +1,83 @@
+# Feat: ODB-RAFT-09f-2 snapshot arming, watchdog, observability and ODB-RAFT-18 residuals
+
+## Objective
+Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): activate the final §10.1 AND on `snapshot_build_enabled()`, arm `SnapshotPolicy::LogsSinceLast` and the §6.1 byte watchdog from configuration, enforce `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES`, expose the §10.3 observability surface (`snapshot_build_failures`, `snapshot.lastError`, `snapshotCluster.latchError`, both `/status` blocks, perf counters, tracing), run the end-to-end Admission and release-binary gate matrix, and document the upgrade runbook. Fold in Track item ODB-RAFT-18 (the 09f-1 r2 review residuals): a distinct latchError operator signal with logging and backoff on a persistent latch write fault, the fallback JSON probe restricted to EOF, real-listener tests for a higher-vote refusal through `full_snapshot` and a permitted peer through the `full_snapshot` fallback, and a bounded `observed_age_ms` assertion.
+
+## Scope / Guardrails
+- Scope limited to ODB-RAFT-09f-2 and ODB-RAFT-18 per `docs/specs/2026-12-16-raft-snapshots-design.md` §12 "09f — Finalization and enablement (D-9/D-10)" items tagged [09f-2].
+- Make-only workflow; branch work in worktree `tmp/raft09f2` on `feat/raft-snapshot-enable`.
+- Commits via `export DOCKER_CONTEXT=kiri; make commit MSG="..."`; selective `git add`; no AI/agent attribution (hook + CI).
+- Zero Python. Clean-room (never read pgrust). Never touch the real kube context. All new text in English.
+- Do not rebase, do not push.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `BRANCH.md`
+  - `crates/opendb-consensus/src/raft.rs`
+  - `crates/opendb-consensus/src/root_range.rs`
+  - `crates/opendb-node/src/config.rs`
+  - `crates/opendb-node/src/main.rs`
+  - `crates/opendb-node/src/health.rs`
+  - `crates/opendb-node/src/database.rs`
+  - `docs/roadmap/raft-snapshots-upgrade-runbook.md`
+  - `.h2a/RAFT09F2-REPORT.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `docker-compose*.yml`
+  - `Dockerfile*`
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `rust-toolchain.toml`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `tools/check-attribution.sh`
+  - `LICENSE`
+  - `docs/specs/2026-12-16-raft-snapshots-design.md`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `crates/opendb-consensus/src/lib.rs`
+  - `crates/opendb-common/src/perf_timing.rs`
+- **Exception process**:
+  - Declare exception ID `BR09f2-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+- Exceptions declared: none.
+
+## Plan / Todo (lot-based)
+- [ ] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft09f2` on `feat/raft-snapshot-enable` at `origin/main` (`c34f58c`), 09f-1 merged.
+  - [x] Read the spec (§6.1-§6.3, §9.2, §10.1-§10.3, §12 09f, §14 D-3/D-9/D-10) and the merged 09f-1 code.
+  - [x] Create `BRANCH.md` declaring Allowed / Forbidden / Conditional paths.
+- [ ] **Lot 1 — ODB-RAFT-18 residuals**
+  - [ ] Distinct `latchError` operator signal: tracing log line on set/clear, and unknown-style backoff on a persistent latch write fault in `next_prober_sleep_duration`.
+  - [ ] Restrict the `full_snapshot` fallback JSON probe to EOF / connection-reset header-ack errors only.
+  - [ ] Real-listener tests: higher-vote refusal through `full_snapshot` leaves D-3 empty; permitted peer through the `full_snapshot` fallback leaves D-3 empty.
+  - [ ] Replace the exact `observed_age_ms == 35_000` assertions with bounded ones.
+  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+- [ ] **Lot 2 — Final AND, policy arming and byte watchdog**
+  - [ ] Activate the final §10.1 AND on `snapshot_build_enabled()` at Case 3, `full_snapshot` and `has_watchdog_pending()`.
+  - [ ] Arm `SnapshotPolicy::LogsSinceLast(log_threshold)` from `SnapshotConfig` when the operator arm is on.
+  - [ ] Arm the byte watchdog: set `snapshot_byte_threshold` from config, edge-triggered flag setting in `apply()`, B5 re-arm, failure re-arm one threshold past the failure point, Case 3 preservation while inactive, activation pending-request reconstruction.
+  - [ ] Enforce `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` in Case 3 preflight (UNVERIFIED-6 decision recorded).
+  - [ ] Lot gate: `make lint` + `make test`.
+- [ ] **Lot 3 — Observability**
+  - [ ] `snapshot_build_failures`, `snapshot.lastError`, build/rotation state accessors on the harness/`RootRange`.
+  - [ ] `/status` `snapshot` and `snapshotCluster` blocks (distinct `latchError`) in `health.rs`, wired from `main.rs`.
+  - [ ] Perf counters (`raft.snapshot.*`) and tracing events for finalize, suppress, resume, B4/B5, P2, W3/W4, I2/I4.
+  - [ ] Lot gate: `make lint` + `make test` + `make test-node`.
+- [ ] **Lot 4 — Acceptance tests**
+  - [ ] Full gate matrix over both switches (shipping refuses before bind; fixture cells).
+  - [ ] Single-node self-finalizing run producing periodic snapshots and bounded files without manual triggers.
+  - [ ] Watchdog cases (one 15 MiB entry fires once; no refire while building; refire only after another threshold following an injected failure; crossing during completed-slot drain; crossing covered by an in-flight B5 selection).
+  - [ ] 3-node mixed cluster building once the last voter is flipped capable (gate setters, and separately a rolling restart).
+  - [ ] New leader building from its own latch; voter restarted without its latch re-deriving finalization before its first build.
+  - [ ] Suppression on an explicit refusal plus four negative tests.
+  - [ ] `/status` golden JSON; startup refusal of invalid knobs before any bind.
+  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` + `make test-node`.
+- [ ] **Lot 5 — Runbook and final validation**
+  - [ ] Upgrade runbook at `docs/roadmap/raft-snapshots-upgrade-runbook.md` (both phases, status checks, no-force rule, latch backup/reset).
+  - [ ] Serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [ ] Write `.h2a/RAFT09F2-REPORT.md`, copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F2-REPORT.md`.
+  - [ ] Run `make clean-target`.
