@@ -82,12 +82,12 @@ Close the four minor findings from the round-2 cross-family review of ODB-RAFT-0
 - [x] **Lot 4 — Finding 4 (P2-4): Preserve gate state in `trigger_snapshot_fixture`**
   - [x] Replace permanent `SnapshotGates::enabled()` mutation with a one-shot fixture build permit consumed in `try_create_snapshot_builder(false)`.
   - [x] Update doc comment and add regression test proving gate state is preserved for both `install_only()` and `disabled()`.
-- [ ] **Lot 5 — Final validation**
-  - [ ] `make lint`
-  - [ ] `make test`
-  - [ ] `make test-test-forward`
-  - [ ] `make check`
-  - [ ] `make scope-check`
-  - [ ] `make check-no-python`
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-  - [ ] Write `.h2a/RAFT15-REPORT.md` and run `make clean-target`.
+- [x] **Lot 5 — Final validation**
+  - [x] `make lint`
+  - [x] `make test`
+  - [x] `make test-test-forward`
+  - [x] `make check`
+  - [x] `make scope-check`
+  - [x] `make check-no-python`
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Write `.h2a/RAFT15-REPORT.md` and run `make clean-target`.
