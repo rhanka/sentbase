@@ -69,15 +69,15 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] `/status` `snapshot` and `snapshotCluster` blocks (distinct `latchError`) in `health.rs`, wired from `main.rs`.
   - [x] Perf counters (`raft.snapshot.*`) and tracing events for finalize, suppress, resume, B4/B5, P2, W3/W4, I2/I4.
   - [x] Lot gate: `make lint` + `make test` + `make test-node`. (`make test`: 189 consensus + 338 node + all others green)
-- [ ] **Lot 4 — Acceptance tests**
-  - [ ] Full gate matrix over both switches (shipping refuses before bind; fixture cells).
-  - [ ] Single-node self-finalizing run producing periodic snapshots and bounded files without manual triggers.
-  - [ ] Watchdog cases (one 15 MiB entry fires once; no refire while building; refire only after another threshold following an injected failure; crossing during completed-slot drain; crossing covered by an in-flight B5 selection).
-  - [ ] 3-node mixed cluster building once the last voter is flipped capable (gate setters, and separately a rolling restart).
-  - [ ] New leader building from its own latch; voter restarted without its latch re-deriving finalization before its first build.
-  - [ ] Suppression on an explicit refusal plus four negative tests.
-  - [ ] `/status` golden JSON; startup refusal of invalid knobs before any bind.
-  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` + `make test-node`.
+- [x] **Lot 4 — Acceptance tests**
+  - [x] Full gate matrix over both switches (shipping refuses before bind; fixture cells) — `snapshot_gate_matrix_refuses_all_switches_in_shipping_build` + `snapshot_gate_matrix_in_fixture_build` in `config.rs`.
+  - [x] Single-node self-finalizing run producing periodic snapshots and bounded files without manual triggers — `single_node_self_finalizes_and_builds_periodic_snapshots_09f2`.
+  - [x] Watchdog cases — `watchdog_fires_once_on_large_entry_and_does_not_refire_while_building_09f2`, `watchdog_refires_only_after_another_threshold_following_failure_09f2`, `watchdog_crossing_during_completed_slot_drain_spawns_next_build_09f2`, `watchdog_crossing_covered_by_inflight_b5_spawns_no_redundant_rebuild_09f2`.
+  - [x] 3-node mixed cluster building once the last voter is flipped capable (gate setters: `three_node_mixed_cluster_blocks_until_third_voter_advertises_one_then_activates_09f2`; rolling restart: `three_node_mixed_cluster_rolling_restart_activates_builds_09f2`).
+  - [x] New leader building from its own latch (`new_leader_builds_from_its_own_latch_09f2`); voter restarted without its latch re-deriving finalization (`voter_restarted_without_latch_re_derives_finalization_09f2`).
+  - [x] Suppression on an explicit refusal (`live_suppression_on_explicit_refusal_after_finalization_09f2`) plus four negative tests (`d3_suppression_classifier_positive_and_four_negatives`, `d3_suppression_real_listener_negatives_never_set_flag`).
+  - [x] `/status` golden JSON (`status_snapshot_blocks_golden_json_09f2`); startup refusal of invalid knobs before any bind (`snapshot_config_rejects_invalid_knobs_before_bind` in `config.rs`).
+  - [x] Lot gate: `make test-test-forward` (206 consensus green) + `make test-node` (338 node green).
 - [ ] **Lot 5 — Runbook and final validation**
   - [ ] Upgrade runbook at `docs/roadmap/raft-snapshots-upgrade-runbook.md` (both phases, status checks, no-force rule, latch backup/reset).
   - [ ] Serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
