@@ -63,6 +63,19 @@ const BINARY_SNAPSHOT_ENVELOPE_LEN: usize = 13;
 const MAX_BINARY_SNAPSHOT_CHUNK_LEN: usize = MAX_RAFT_RPC_FRAME_LEN - BINARY_SNAPSHOT_ENVELOPE_LEN;
 const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS: u64 = 300_000;
+/// Maximum concurrent `AppendEntries` RPC tasks permitted to wait on
+/// `append_entries_install_gate` while a snapshot install holds the
+/// pre-core write lock (Rule S-6: bound tasks and boxed RPC payloads).
+/// Excess arrivals drop/err early so the sender retries cleanly without
+/// piling up tasks or returning a synthetic `Conflict`.
+const MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS: usize = 32;
+/// Maximum time a single `AppendEntries` RPC waits on
+/// `append_entries_install_gate` before closing its connection early.
+const DEFAULT_APPEND_ENTRIES_GATE_WAIT_TIMEOUT_MS: u64 = 2_000;
+/// Maximum time `validate_and_install_staged_snapshot` may hold
+/// `append_entries_install_gate` across post-acquisition pre-checks
+/// (`with_raft_state`, `store.state` lock) before submitting to openraft.
+const DEFAULT_INSTALL_GATE_HOLD_TIMEOUT_MS: u64 = 5_000;
 const MIN_SNAPSHOT_FILE_LEN: u64 = 16 + 12;
 
 static NEXT_SNAPSHOT_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -322,6 +335,15 @@ pub(crate) struct RootRangeRaftHarness {
     /// concurrent `AppendEntries` cannot advance `local_committed()`
     /// between precondition-2 validation and openraft core execution.
     append_entries_install_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Bounds concurrent `AppendEntries` tasks waiting on
+    /// `append_entries_install_gate` while the exclusive write guard is held.
+    append_entries_gate_waiters: Arc<tokio::sync::Semaphore>,
+    /// Upper bound on how long one `AppendEntries` RPC waits behind
+    /// `append_entries_install_gate` before dropping/erring early.
+    append_entries_gate_wait_timeout_ms: Arc<AtomicU64>,
+    /// Upper bound on post-acquisition pre-submit work while holding
+    /// `append_entries_install_gate`.
+    install_gate_hold_timeout_ms: Arc<AtomicU64>,
     /// Monotonically bumped whenever `install_full_snapshot` runs under
     /// `append_entries_install_gate`; `AppendEntries` RPCs that waited
     /// across an install close their connection instead of forwarding
@@ -410,6 +432,15 @@ impl RootRangeRaftHarness {
             policy,
             snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
             append_entries_install_gate: Arc::new(tokio::sync::RwLock::new(())),
+            append_entries_gate_waiters: Arc::new(tokio::sync::Semaphore::new(
+                MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS,
+            )),
+            append_entries_gate_wait_timeout_ms: Arc::new(AtomicU64::new(
+                DEFAULT_APPEND_ENTRIES_GATE_WAIT_TIMEOUT_MS,
+            )),
+            install_gate_hold_timeout_ms: Arc::new(AtomicU64::new(
+                DEFAULT_INSTALL_GATE_HOLD_TIMEOUT_MS,
+            )),
             snapshot_install_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             install_pre_core_pause: Arc::new(tokio::sync::Mutex::new(())),
@@ -1008,6 +1039,24 @@ impl RootRangeRaftHarness {
         Arc::clone(&self.store.install_sm_pause).lock_owned().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_append_entries_gate_wait_timeout(&self, timeout: std::time::Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.append_entries_gate_wait_timeout_ms
+            .store(ms, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_install_gate_hold_timeout(&self, timeout: std::time::Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.install_gate_hold_timeout_ms
+            .store(ms, Ordering::SeqCst);
+    }
+
     pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1061,12 +1110,45 @@ impl RootRangeRaftHarness {
                 // peer AppendEntries can enter `tx_api` and advance
                 // `local_committed()` while the binary snapshot receiver is
                 // validating precondition 2 and submitting
-                // `install_full_snapshot`. If a snapshot install actually ran
-                // while this RPC waited, close the connection so the leader
-                // retries with post-install state instead of forwarding stale
-                // pre-install entries or returning a synthetic Conflict.
+                // `install_full_snapshot`. When contended, bound both the
+                // number of concurrent waiters and each waiter's wait time so
+                // delayed AppendEntries tasks cannot accumulate unboundedly
+                // (Rule S-6): overflow or timeout closes the connection early
+                // so the leader retries cleanly without receiving a Conflict.
+                // If a snapshot install actually ran while this RPC waited,
+                // close the connection as well instead of forwarding stale
+                // pre-install entries.
                 let epoch_before = self.snapshot_install_epoch.load(Ordering::SeqCst);
-                let _append_gate = self.append_entries_install_gate.read().await;
+                let _append_gate = match self.append_entries_install_gate.try_read() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let Ok(_wait_permit) = self.append_entries_gate_waiters.try_acquire()
+                        else {
+                            return Err(OpenDbError::Storage(
+                                "too many AppendEntries RPCs waiting on snapshot install gate"
+                                    .to_owned(),
+                            ));
+                        };
+                        let wait_timeout = std::time::Duration::from_millis(
+                            self.append_entries_gate_wait_timeout_ms
+                                .load(Ordering::SeqCst)
+                                .max(1),
+                        );
+                        match tokio::time::timeout(
+                            wait_timeout,
+                            self.append_entries_install_gate.read(),
+                        )
+                        .await
+                        {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                return Err(OpenDbError::Storage(
+                                    "timed out waiting on snapshot install gate".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                };
                 if self.snapshot_install_epoch.load(Ordering::SeqCst) != epoch_before {
                     return Err(OpenDbError::Storage(
                         "snapshot install superseded delayed AppendEntries RPC".to_owned(),
@@ -1579,27 +1661,48 @@ impl RootRangeRaftHarness {
             }
         };
 
+        // Bound all post-acquisition pre-submit work under `install_gate`
+        // so a stalled `RaftCore` or store mutex cannot hold the exclusive
+        // gate indefinitely.
+        let hold_timeout = std::time::Duration::from_millis(
+            self.install_gate_hold_timeout_ms
+                .load(Ordering::SeqCst)
+                .max(1),
+        );
+        let gate_deadline = deadline.min(Instant::now() + hold_timeout);
+
         // Check both `install_full_snapshot` panic preconditions via
         // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
         // divergent peer can never panic or stop `RaftCore`.
-        let (local_committed, local_vote, is_leading) = match self
-            .raft
-            .with_raft_state(move |st| {
+        let (local_committed, local_vote, is_leading) = match tokio::time::timeout_at(
+            gate_deadline,
+            self.raft.with_raft_state(move |st| {
                 (
                     st.local_committed().cloned(),
                     *st.vote_ref(),
                     st.server_state == openraft::ServerState::Leader,
                 )
-            })
-            .await
+            }),
+        )
+        .await
         {
-            Ok(tuple) => tuple,
-            Err(err) => {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                drop(install_gate);
                 drop(file);
                 cleanup_staging(staging_path).await;
                 return Err(OpenDbError::Storage(format!(
                     "inspect raft state before install_full_snapshot: {err}"
                 )));
+            }
+            Err(_) => {
+                drop(install_gate);
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(
+                    "timed out inspecting raft state while holding snapshot install gate"
+                        .to_owned(),
+                ));
             }
         };
         if local_vote > header.vote {
@@ -1647,8 +1750,22 @@ impl RootRangeRaftHarness {
             )));
         }
         // Do not hand a staged snapshot into openraft if local storage
-        // is already frozen for recovery.
-        if self.store.state.0.lock().await.apply_failed {
+        // is already frozen for recovery (bounded by `gate_deadline`).
+        let apply_failed = match tokio::time::timeout_at(gate_deadline, self.store.state.0.lock())
+            .await
+        {
+            Ok(state) => state.apply_failed,
+            Err(_) => {
+                drop(install_gate);
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(
+                    "timed out locking store state while holding snapshot install gate".to_owned(),
+                ));
+            }
+        };
+        if apply_failed {
+            drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
             return Err(OpenDbError::Storage(
@@ -14002,6 +14119,331 @@ mod tests {
         let final_idx = leader.published_prefix().last_applied.unwrap().index;
         wait_for_applied_index(&follower2, final_idx).await;
         cluster.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn append_entries_install_gate_bounds_waiters_and_post_acquisition_hold() {
+        // Phase A: waiter count cap — excess AppendEntries arriving while the
+        // install gate is held drop/err immediately instead of piling up tasks.
+        {
+            let dir = tempfile::tempdir().expect("p2-2 waiter cap tempdir");
+            let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+            let committed_now = follower.published_prefix().last_applied.unwrap();
+            let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+            let valid_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            follower.raft.runtime_config().elect(false);
+
+            let snap_index = committed_now.index + 2;
+            let snap_log_id = RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+                snap_index,
+            );
+            let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+                snap_log_id,
+                valid_membership.clone(),
+                &[0],
+                1,
+                &valid_replay,
+            );
+
+            let pre_core_pause = follower.pause_before_install_full_snapshot().await;
+            let entered = follower.install_pre_core_entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
+
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "p2-2-waiter-cap".to_owned(),
+                vote: RootRangeVote::new_committed(10, 1),
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(snap_log_id),
+                    last_membership: valid_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            let install_task =
+                tokio::spawn(
+                    async move { send_raw_binary_snapshot(addr, hdr, &snap_bytes, 256).await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .expect("receiver holding install gate");
+
+            let excess = 12usize;
+            let total = MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS + excess;
+            let mut handles = Vec::with_capacity(total);
+            for _ in 0..total {
+                let rpc = AppendEntriesRequest {
+                    vote: RootRangeVote::new_committed(10, 1),
+                    prev_log_id: Some(committed_now),
+                    entries: Vec::new(),
+                    leader_commit: None,
+                };
+                handles.push(tokio::spawn(async move {
+                    let mut stream = TcpStream::connect(addr).await.expect("connect append");
+                    write_json_frame(
+                        &mut stream,
+                        &RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc)),
+                    )
+                    .await
+                    .expect("write append");
+                    read_json_frame::<RootRangeRaftRpcResponse>(&mut stream).await
+                }));
+            }
+
+            // Excess tasks must close/err while `pre_core_pause` is STILL held.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let finished = handles.iter().filter(|h| h.is_finished()).count();
+                    if finished >= excess {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("excess AppendEntries tasks dropped early while install gate held");
+            assert_eq!(
+                follower.append_entries_gate_waiters.available_permits(),
+                0,
+                "at most MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS may wait on the gate"
+            );
+
+            drop(pre_core_pause);
+            let ack = tokio::time::timeout(std::time::Duration::from_secs(10), install_task)
+                .await
+                .expect("install finishes")
+                .expect("install join")
+                .expect("install succeeds");
+            assert!(ack.installed);
+
+            for h in handles {
+                let res = tokio::time::timeout(std::time::Duration::from_secs(10), h)
+                    .await
+                    .expect("append task finishes")
+                    .expect("append join");
+                assert!(
+                    res.is_err(),
+                    "dropped or superseded AppendEntries must close cleanly, got {res:?}"
+                );
+            }
+            assert_eq!(
+                follower.append_entries_gate_waiters.available_permits(),
+                MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS,
+                "all waiter permits must be returned after drain"
+            );
+            follower.shutdown().await.unwrap();
+        }
+
+        // Phase B: waiter timeout — a waiting AppendEntries drops early after
+        // `append_entries_gate_wait_timeout` instead of hanging indefinitely.
+        {
+            let dir = tempfile::tempdir().expect("p2-2 waiter timeout tempdir");
+            let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            let committed_now = follower.published_prefix().last_applied.unwrap();
+            let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+            let valid_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            follower.set_append_entries_gate_wait_timeout(std::time::Duration::from_millis(80));
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            follower.raft.runtime_config().elect(false);
+
+            let snap_log_id = RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+                committed_now.index + 2,
+            );
+            let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+                snap_log_id,
+                valid_membership.clone(),
+                &[0],
+                1,
+                &valid_replay,
+            );
+
+            let pre_core_pause = follower.pause_before_install_full_snapshot().await;
+            let entered = follower.install_pre_core_entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
+
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "p2-2-waiter-timeout".to_owned(),
+                vote: RootRangeVote::new_committed(10, 1),
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(snap_log_id),
+                    last_membership: valid_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            let install_task =
+                tokio::spawn(
+                    async move { send_raw_binary_snapshot(addr, hdr, &snap_bytes, 256).await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .expect("receiver holding install gate");
+
+            let rpc = AppendEntriesRequest {
+                vote: RootRangeVote::new_committed(10, 1),
+                prev_log_id: Some(committed_now),
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            write_json_frame(
+                &mut stream,
+                &RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc)),
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream),
+            )
+            .await
+            .expect("waiting AppendEntries must time out promptly while gate is still held");
+            assert!(
+                reply.is_err(),
+                "timed-out AppendEntries must close connection cleanly, got {reply:?}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while follower.append_entries_gate_waiters.available_permits()
+                    != MAX_APPEND_ENTRIES_INSTALL_GATE_WAITERS
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed-out waiter releases its semaphore permit");
+
+            drop(pre_core_pause);
+            let ack = tokio::time::timeout(std::time::Duration::from_secs(10), install_task)
+                .await
+                .expect("install completes")
+                .expect("install join")
+                .expect("install succeeds");
+            assert!(ack.installed);
+            follower.shutdown().await.unwrap();
+        }
+
+        // Phase C: post-acquisition hold bound — holding `store.state` past
+        // `install_gate_hold_timeout` aborts the receiver pre-check cleanly,
+        // releases `append_entries_install_gate`, removes staging, and leaves
+        // RaftCore alive.
+        {
+            let dir = tempfile::tempdir().expect("p2-2 hold bound tempdir");
+            let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            let committed_now = follower.published_prefix().last_applied.unwrap();
+            let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+            let valid_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            follower.set_install_gate_hold_timeout(std::time::Duration::from_millis(120));
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            follower.raft.runtime_config().elect(false);
+
+            let snap_index = committed_now.index + 2;
+            let snap_log_id = RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+                snap_index,
+            );
+            let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+                snap_log_id,
+                valid_membership.clone(),
+                &[0],
+                1,
+                &valid_replay,
+            );
+
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+                .await
+                .unwrap();
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "p2-2-hold-bound".to_owned(),
+                vote: RootRangeVote::new_committed(10, 1),
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(snap_log_id),
+                    last_membership: valid_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            write_binary_snapshot_frame(
+                &mut stream,
+                BINARY_SNAPSHOT_KIND_HEADER,
+                &serde_json::to_vec(&hdr).unwrap(),
+            )
+            .await
+            .unwrap();
+            stream.flush().await.unwrap();
+            let hdr_ack = read_binary_snapshot_ack(&mut stream).await.unwrap();
+            assert!(!hdr_ack.installed);
+
+            // Lock `store.state` AFTER header acceptance so `validate_and_install_staged_snapshot`
+            // blocks on the post-acquisition `apply_failed` check and hits `install_gate_hold_timeout`.
+            let store_lock = follower.store.state.0.lock().await;
+            let mut payload = Vec::with_capacity(8 + snap_bytes.len());
+            payload.extend_from_slice(&0_u64.to_be_bytes());
+            payload.extend_from_slice(&snap_bytes);
+            write_binary_snapshot_frame(&mut stream, BINARY_SNAPSHOT_KIND_CHUNK, &payload)
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+
+            let final_ack = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read_binary_snapshot_ack(&mut stream),
+            )
+            .await
+            .expect("post-acquisition hold timeout aborts transfer promptly");
+            assert!(
+                final_ack.is_err(),
+                "timed-out post-acquisition hold must close connection cleanly, got {final_ack:?}"
+            );
+            drop(store_lock);
+
+            // Gate released, staging cleaned up, and RaftCore still healthy.
+            assert!(
+                follower.append_entries_install_gate.try_read().is_ok(),
+                "append_entries_install_gate must be released after post-acquisition timeout"
+            );
+            let staging = temp_state_path(&snapshot_generation_path(
+                &dir.path().join("root-range"),
+                snap_index,
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while staging.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("staging file cleaned up after hold timeout");
+            assert_eq!(follower.install_snapshot_call_count(), 0);
+            assert!(!follower.store.state.0.lock().await.apply_failed);
+            follower.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]
