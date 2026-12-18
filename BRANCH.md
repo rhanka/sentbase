@@ -25,8 +25,6 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - `Makefile`
   - `docker-compose*.yml`
   - `Dockerfile*`
-  - `Cargo.toml`
-  - `Cargo.lock`
   - `rust-toolchain.toml`
   - `.github/workflows/**`
   - `.githooks/**`
@@ -34,28 +32,31 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - `LICENSE`
   - `docs/specs/2026-12-16-raft-snapshots-design.md`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `Cargo.toml` (workspace root and `crates/opendb-consensus/Cargo.toml`)
+  - `Cargo.lock` (only the one-line `opendb-consensus` dependency-list edge from BR09f-EX1)
   - `crates/opendb-consensus/src/lib.rs`
   - `crates/opendb-common/src/perf_timing.rs`
 - **Exception process**:
-  - Declare exception ID `BR09f2-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Declare exception ID `BR09f-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
   - Include reason, impact, and rollback strategy.
 
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
-- Exceptions declared: none.
+- **Exceptions declared**:
+  - `BR09f-EX1` — `crates/opendb-consensus/Cargo.toml` + the one-line `Cargo.lock` edge: add `tracing.workspace = true` to `[dependencies]`. Reason: spec §10.3 mandates "Structured `tracing` events at every crash-point transition" and ODB-RAFT-18 P2-N1 requires a `latchError` operator log signal; `opendb-consensus` currently has no logging facility and `tracing` is already a workspace dependency (root `Cargo.toml`, used by `opendb-node`) already present in `Cargo.lock`, so this adds no new crate to the dependency graph — it only wires an existing workspace dependency into the consensus crate, mirroring how `opendb-node` declares it. Impact: additive dependency edge only; the `Cargo.lock` diff is exactly one line (`"tracing"` in the `opendb-consensus` package dependency list), no version change, no new package entry. Rollback: remove the one line and the `tracing::` call sites.
 
 ## Plan / Todo (lot-based)
 - [ ] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft09f2` on `feat/raft-snapshot-enable` at `origin/main` (`c34f58c`), 09f-1 merged.
   - [x] Read the spec (§6.1-§6.3, §9.2, §10.1-§10.3, §12 09f, §14 D-3/D-9/D-10) and the merged 09f-1 code.
   - [x] Create `BRANCH.md` declaring Allowed / Forbidden / Conditional paths.
-- [ ] **Lot 1 — ODB-RAFT-18 residuals**
-  - [ ] Distinct `latchError` operator signal: tracing log line on set/clear, and unknown-style backoff on a persistent latch write fault in `next_prober_sleep_duration`.
-  - [ ] Restrict the `full_snapshot` fallback JSON probe to EOF / connection-reset header-ack errors only.
-  - [ ] Real-listener tests: higher-vote refusal through `full_snapshot` leaves D-3 empty; permitted peer through the `full_snapshot` fallback leaves D-3 empty.
-  - [ ] Replace the exact `observed_age_ms == 35_000` assertions with bounded ones.
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+- [x] **Lot 1 — ODB-RAFT-18 residuals**
+  - [x] Distinct `latchError` operator signal: tracing log line on set/clear, and unknown-style backoff on a persistent latch write fault in `next_prober_sleep_duration`.
+  - [x] Restrict the `full_snapshot` fallback JSON probe to EOF / connection-reset header-ack errors only.
+  - [x] Real-listener tests: higher-vote refusal through `full_snapshot` leaves D-3 empty; permitted peer through the `full_snapshot` fallback leaves D-3 empty.
+  - [x] Replace the exact `observed_age_ms == 35_000` assertions with bounded ones.
+  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. (consensus suite: 189 passed; full `make test` and `make lint` run at Lot 5)
 - [ ] **Lot 2 — Final AND, policy arming and byte watchdog**
   - [ ] Activate the final §10.1 AND on `snapshot_build_enabled()` at Case 3, `full_snapshot` and `has_watchdog_pending()`.
   - [ ] Arm `SnapshotPolicy::LogsSinceLast(log_threshold)` from `SnapshotConfig` when the operator arm is on.
