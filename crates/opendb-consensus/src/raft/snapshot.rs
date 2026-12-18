@@ -537,6 +537,7 @@ struct CurrentTable {
     name: String,
     parts: TableSnapshotParts,
     rows_section_seen: bool,
+    empty_rows_section_seen: bool,
 }
 
 /// Cheap structural self-verify (design section 6.3, B3): re-reads the
@@ -816,6 +817,7 @@ pub(crate) fn decode<R: Read + Seek>(mut reader: R) -> SnapshotResult<DecodedSna
                         legacy_json_keys: payload.legacy_json_keys,
                     },
                     rows_section_seen: false,
+                    empty_rows_section_seen: false,
                 });
             }
             KIND_TABLE_ROWS => {
@@ -824,6 +826,21 @@ pub(crate) fn decode<R: Read + Seek>(mut reader: R) -> SnapshotResult<DecodedSna
                     .ok_or_else(|| invalid("table rows section without a preceding schema"))?;
                 let entries: Vec<RowEntryPayload> =
                     deserialize_value_payload(&payload, "table rows section")?;
+                // ODB-RAFT-14: an empty `table_rows` section is legal only as
+                // the single rows section of a zero-row table; refuse any
+                // redundant trailing empty section (and any section after an
+                // empty one).
+                if current_table.empty_rows_section_seen
+                    || (current_table.rows_section_seen && entries.is_empty())
+                {
+                    return Err(invalid(format!(
+                        "table {} has a redundant empty rows section",
+                        current_table.name
+                    )));
+                }
+                if entries.is_empty() {
+                    current_table.empty_rows_section_seen = true;
+                }
                 for entry in entries {
                     if let Some((last_key, _)) = current_table.parts.rows.last_key_value()
                         && entry.key <= *last_key
@@ -2082,5 +2099,252 @@ mod tests {
         assert_ne!(encode_vec(&source_for(&working, 5, &[0, 1])), before);
         assert_eq!(encode_vec(&source_for(&replay, 5, &[0, 1])), before);
         assert_replay_eq(&replay, &replay_from_records(&golden_records()));
+    }
+
+    #[test]
+    fn odb_raft_14_rejects_redundant_empty_table_rows_sections() {
+        let bytes = valid_bytes();
+        let (header, sections) = split_snapshot(&bytes);
+
+        // Trailing empty rows section after a non-empty rows section.
+        let mut trailing_empty = Vec::new();
+        let mut injected = false;
+        for (kind, payload) in &sections {
+            trailing_empty.push((*kind, payload.clone()));
+            if !injected && *kind == KIND_TABLE_ROWS && payload != b"[]" {
+                trailing_empty.push((KIND_TABLE_ROWS, b"[]".to_vec()));
+                injected = true;
+            }
+        }
+        assert!(injected);
+        assert_rejected(
+            &assemble(&header, &trailing_empty),
+            "redundant trailing empty table_rows after non-empty rows",
+        );
+
+        // Empty table with a second empty rows section.
+        let empty_table_replay = replay_from_records(&[
+            CommitRecord::root_bootstrap(vec![0]),
+            record(
+                1,
+                Mutation::CreateTable {
+                    table: "empty_t".to_owned(),
+                    columns: vec![ColumnDefinition::primary_key("id", ColumnType::Int64)],
+                },
+            ),
+        ]);
+        let empty_bytes = encode_vec(&source_for(&empty_table_replay, 1, &[0]));
+        let (empty_header, mut empty_sections) = split_snapshot(&empty_bytes);
+        let rows_pos = empty_sections
+            .iter()
+            .position(|(kind, _)| *kind == KIND_TABLE_ROWS)
+            .expect("empty table rows section");
+        empty_sections.insert(rows_pos + 1, (KIND_TABLE_ROWS, b"[]".to_vec()));
+        assert_rejected(
+            &assemble(&empty_header, &empty_sections),
+            "second empty table_rows section for an empty table",
+        );
+
+        // Leading empty rows section followed by a non-empty rows section.
+        let mut leading_empty = Vec::new();
+        let mut inserted_before = false;
+        for (kind, payload) in &sections {
+            if !inserted_before && *kind == KIND_TABLE_ROWS && payload != b"[]" {
+                leading_empty.push((KIND_TABLE_ROWS, b"[]".to_vec()));
+                inserted_before = true;
+            }
+            leading_empty.push((*kind, payload.clone()));
+        }
+        assert!(inserted_before);
+        assert_rejected(
+            &assemble(&header, &leading_empty),
+            "empty table_rows section followed by a non-empty rows section",
+        );
+    }
+
+    #[test]
+    fn odb_raft_14_rejects_crafted_manifest_and_row_constraint_violations() {
+        use opendb_storage::archive_manifest::{
+            ArchiveBackendKind, ArchiveObjectPointer, CompressionKind, RecoveryArtifactKind,
+            RecoveryArtifactPointer,
+        };
+        use opendb_storage::commit_stream::{ConstraintKind, NamedConstraint, ReferentialAction};
+
+        // 1. Crafted snapshot with overlapping recovery artifact coverage.
+        let valid = valid_bytes();
+        let (header, mut sections) = split_snapshot(&valid);
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+        let make_artifact = |key: &str, start: u64, end: u64| RecoveryArtifactPointer {
+            artifact_kind: RecoveryArtifactKind::WalSegment,
+            range_id: RangeId::ROOT,
+            object: ArchiveObjectPointer {
+                backend: ArchiveBackendKind::S3Compatible,
+                bucket: "archives".to_owned(),
+                key: key.to_owned(),
+                content_sha256: sha.clone(),
+            },
+            format_version: 1,
+            tx_id_start: TransactionId(start),
+            tx_id_end: TransactionId(end),
+            ts_start: LogicalTimestamp(start),
+            ts_end: LogicalTimestamp(end),
+            record_count: end - start + 1,
+            byte_len: 1024,
+            compression: CompressionKind::None,
+        };
+        let manifest_pos = sections
+            .iter()
+            .position(|(kind, _)| *kind == KIND_MANIFEST)
+            .expect("manifest section");
+        sections[manifest_pos].1 = serde_json::to_vec(&ManifestPayload {
+            object_pointers: Vec::new(),
+            recovery_artifacts: vec![
+                make_artifact("seg-1.wal", 1, 5),
+                make_artifact("seg-2.wal", 5, 10),
+            ],
+        })
+        .unwrap();
+        assert_rejected(
+            &assemble(&header, &sections),
+            "overlapping recovery artifact coverage in manifest section",
+        );
+
+        // 2. Crafted snapshot violating non-PK NOT NULL, UNIQUE, and FK.
+        let mut non_null_name = ColumnDefinition::new("name", ColumnType::Text);
+        non_null_name.nullable = false;
+        let base_replay = replay_from_records(&[
+            CommitRecord::root_bootstrap(vec![0]),
+            record(
+                1,
+                Mutation::CreateTable {
+                    table: "parents".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        non_null_name,
+                    ],
+                },
+            ),
+            record(
+                2,
+                Mutation::AlterTable {
+                    table: "parents".to_owned(),
+                    op: AlterTableOp::AddConstraint(NamedConstraint {
+                        name: "parents_name_key".to_owned(),
+                        kind: ConstraintKind::Unique {
+                            columns: vec!["name".to_owned()],
+                        },
+                    }),
+                },
+            ),
+            record(
+                3,
+                Mutation::CreateTable {
+                    table: "children".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        ColumnDefinition::new("parent_id", ColumnType::Int64),
+                    ],
+                },
+            ),
+            record(
+                4,
+                Mutation::AlterTable {
+                    table: "children".to_owned(),
+                    op: AlterTableOp::AddConstraint(NamedConstraint {
+                        name: "children_parent_fk".to_owned(),
+                        kind: ConstraintKind::ForeignKey {
+                            columns: vec!["parent_id".to_owned()],
+                            references_table: "parents".to_owned(),
+                            references_columns: vec!["id".to_owned()],
+                            on_delete: ReferentialAction::Restrict,
+                            on_update: ReferentialAction::Restrict,
+                        },
+                    }),
+                },
+            ),
+            record(
+                5,
+                Mutation::InsertRow {
+                    table: "parents".to_owned(),
+                    key: "1".to_owned(),
+                    values: values(vec![
+                        ("id", Value::Int64(1)),
+                        ("name", Value::Text("one".to_owned())),
+                    ]),
+                },
+            ),
+            record(
+                6,
+                Mutation::InsertRow {
+                    table: "parents".to_owned(),
+                    key: "2".to_owned(),
+                    values: values(vec![
+                        ("id", Value::Int64(2)),
+                        ("name", Value::Text("two".to_owned())),
+                    ]),
+                },
+            ),
+            record(
+                7,
+                Mutation::InsertRow {
+                    table: "children".to_owned(),
+                    key: "10".to_owned(),
+                    values: values(vec![
+                        ("id", Value::Int64(10)),
+                        ("parent_id", Value::Int64(1)),
+                    ]),
+                },
+            ),
+        ]);
+        let constrained_bytes = encode_vec(&source_for(&base_replay, 7, &[0]));
+        decode_vec(&constrained_bytes).expect("valid constrained snapshot decodes");
+        let (c_header, c_sections) = split_snapshot(&constrained_bytes);
+        // Tables in name order: "children" (first table rows), "parents" (second table rows).
+        let row_section_indices: Vec<usize> = c_sections
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (kind, _))| (*kind == KIND_TABLE_ROWS).then_some(i))
+            .collect();
+        assert_eq!(row_section_indices.len(), 2);
+
+        // 2a. Non-PK NOT NULL violation on parents row 2.
+        let mut null_sections = c_sections.clone();
+        let mut parent_rows: Vec<RowEntryPayload> =
+            deserialize_value_payload(&null_sections[row_section_indices[1]].1, "parents rows")
+                .unwrap();
+        parent_rows[1].values.insert("name".to_owned(), Value::Null);
+        null_sections[row_section_indices[1]].1 = serde_json::to_vec(&parent_rows).unwrap();
+        assert_rejected(
+            &assemble(&c_header, &null_sections),
+            "NULL in non-PK NOT NULL column",
+        );
+
+        // 2b. UNIQUE violation on parents row 2 duplicating row 1's name.
+        let mut unique_sections = c_sections.clone();
+        let mut parent_rows: Vec<RowEntryPayload> =
+            deserialize_value_payload(&unique_sections[row_section_indices[1]].1, "parents rows")
+                .unwrap();
+        parent_rows[1]
+            .values
+            .insert("name".to_owned(), Value::Text("one".to_owned()));
+        unique_sections[row_section_indices[1]].1 = serde_json::to_vec(&parent_rows).unwrap();
+        assert_rejected(
+            &assemble(&c_header, &unique_sections),
+            "duplicate value violating UNIQUE constraint",
+        );
+
+        // 2c. FK missing parent row on children row 10.
+        let mut fk_sections = c_sections.clone();
+        let mut child_rows: Vec<RowEntryPayload> =
+            deserialize_value_payload(&fk_sections[row_section_indices[0]].1, "children rows")
+                .unwrap();
+        child_rows[0]
+            .values
+            .insert("parent_id".to_owned(), Value::Int64(999));
+        fk_sections[row_section_indices[0]].1 = serde_json::to_vec(&child_rows).unwrap();
+        assert_rejected(
+            &assemble(&c_header, &fk_sections),
+            "orphan child row violating FOREIGN KEY constraint",
+        );
     }
 }
