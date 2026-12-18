@@ -1,9 +1,14 @@
 # Raft snapshots and log compaction (ODB-RAFT-09)
 
-Date: 2026-12-16 (revision r4, same date; see "Revision r2 — review disposition",
-parts r3 and r4)
-Status: design for owner review. No implementation in this branch.
-Base: `origin/main` (`e13d4f1`), worktree `tmp/raft09`, branch `docs/raft-snapshots-design`.
+Date: 2026-12-16 (revision r5, 2026-12-18; see "Revision r2 — review disposition",
+parts r3, r4 and r5)
+Status: lots 09a-09e built and merged; 09f/09g specified below. Revision r5 is
+docs-only: it records the owner decisions of 2026-12-18 (§14 D-9/D-10) and the
+as-built state of the merged lots. No implementation in this branch.
+Base: r1-r4 were written against `origin/main` (`e13d4f1`); r5 is written against
+`origin/main` with 09a-09e merged (`41cfd3c`), worktree `tmp/raft09-r5`, branch
+`docs/raft-snapshots-design-r5`. ODB-RAFT-15 (09e install-gate follow-ups, PR #123)
+was merging as r5 was written; §12 states what 09f may assume from it.
 Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
 (`Cargo.toml` requires `0.10`; `Cargo.lock` resolves both crates to `0.10.2`).
 Revision r2 folds in a cross-family design review (7 P0 / 5 P1 / 4 P2) and a code
@@ -14,15 +19,23 @@ review of r3 (VERDICT: CHANGES with no P0 left: all round-1 and round-2
 findings closed, one new P1 in the §10.1 gate predicates and two P2
 precision items). Every finding was re-verified against
 the sources before it changed this text; the disposition section near the end
-lists each finding, its verdict, and where r2/r3/r4 address it. Owner decisions
-D-1..D-8 (section 14) are unchanged.
+lists each finding, its verdict, and where r2/r3/r4 address it. Revision r5
+(2026-12-18) records owner decisions D-9 and D-10 closing OQ-1/OQ-2, specifies
+the D-9 finalized-cluster mechanism for lot 09f (§9.2, §10.1, §12), and marks
+where the merged 09a-09e code deviates from the r4 text (§12, "As-built
+deviations (r5)"). Owner decisions D-1..D-8 (section 14) are unchanged.
 
 ## 1. Problem and goal
 
 The root-range Raft group disables snapshots today, so two files grow without
 bound and every restart replays all history:
 
-| # | Fact on `main` | Evidence |
+(r5 note: the table below is the pre-ODB-RAFT-09 baseline at `e13d4f1` that
+r1-r4 designed against. Lots 09a-09e have since merged and changed rows 1-7
+in fixture/test builds; shipping builds still rest in the disabled mode
+until 09f and ODB-RAFT-11. §12 records the as-built state per lot.)
+
+| # | Fact on `main` (baseline `e13d4f1`) | Evidence |
 |---|---|---|
 | 1 | Snapshot building never triggers | `root_range_raft_config()` sets `snapshot_policy: SnapshotPolicy::Never` in `crates/opendb-consensus/src/raft.rs` |
 | 2 | `SnapshotData` is `()` on the state machine, the builder and the network; build, install and send all return "root range raft snapshots are disabled in milestone 1" | `RaftStateMachine` / `RaftSnapshotBuilder` / `RaftNetworkV2::full_snapshot` impls and `snapshots_disabled_error()` in `raft.rs` |
@@ -282,6 +295,11 @@ tests name them directly.
   still builds and sends nothing, but the receiver, install, snapshot-aware
   startup and the purge that openraft queues immediately after an install
   (§2.5) stay live; "builds off" must never mean "purge refused" (§7.2).
+  From 09f (D-9, §9.2/§10.1) "builds off" also covers *permitted,
+  build-configured, but not yet finalized*: local builds and sends stay
+  inactive until every voter is confirmed snapshot-capable, while the
+  receiver, install, snapshot-aware startup and install-driven purge stay
+  live exactly as above. Finalization never gates purge or install.
   Each build lot keeps both modes working, so every lot is independently
   mergeable and revertible.
 - **Rule S-8 (snapshot failure is never fatal).** No snapshot build, purge, or
@@ -295,7 +313,9 @@ tests name them directly.
   failing purge (§7.2, §9.2), and `purge` itself carries no configuration
   gate at all — it executes whenever a durable selection covers its
   argument, including the purge openraft queues immediately after an
-  install on a node whose own builds are off (§2.5, §7.2); WAL rotation
+  install on a node whose own builds are off (§2.5, §7.2) — and, from 09f,
+  the D-9 finalized flag joins the list of things `purge` and
+  `install_snapshot` must never read (§9.2 re-verifies this); WAL rotation
   failures before its WAL rename degrade to "log bounded, WAL not yet
   rotated", never to a purge or apply error (§7.3). The only
   snapshot-path failures allowed to stop the node are local persistence
@@ -623,7 +643,15 @@ that fires during a build records the newest applied index seen and is
 re-evaluated when the build finishes, instead of queueing a second encode of
 nearly the same state. While any voter is marked snapshot-incapable (D-3,
 §9.2), all three triggers are suppressed before they start a build — that,
-not a purge refusal, is the D-3 mechanism.
+not a purge refusal, is the D-3 mechanism. From 09f the same suppression
+point also enforces D-9: until the cluster is finalized (§9.2), all three
+triggers are suppressed before they start a build, with the
+incapable-voter suppression kept as the damage limiter after finalization.
+(As built at 09e, neither suppression exists yet: `SnapshotPolicy` is still
+`Never`, `snapshot_byte_threshold` rests at `0` so the watchdog flag is
+never actionable, and builds start only from the manual trigger when the
+runtime gates allow it. The flag plumbing in §6.3 is merged; the arming
+accounting, the policy wiring and both suppressions land in 09f.)
 
 ### 6.2 Consistent view
 
@@ -699,7 +727,8 @@ store's build slot:
    re-triggers openraft, so the deferral costs no extra `LogsSinceLast`
    window. `watchdog_pending` likewise survives this deferral; B5
    re-evaluates it against the new selection.
-3. **Idle** — run preflight (snapshots enabled and not D-3-suppressed,
+3. **Idle** — run preflight (snapshots enabled in the §10.1 effective
+   sense — from 09f that includes D-9 finalized — and not D-3-suppressed,
    `last_applied` present and ahead of the selected snapshot, free-space
    floor §10, staged-size budget). If preflight fails, record the reason in
    the build metrics (`lastError`, §10.3), consume `watchdog_pending` with
@@ -984,7 +1013,9 @@ consulted here (r2 still gated purge on the build switch in §9.2/§10.1,
 which crashes every install-capable node whose builds are off, because
 openraft queues `purge(L_s)` unconditionally right after an install,
 §2.5): `purge` does not read `snapshot_build_enabled()`,
-`snapshots_permitted()`, or any env-derived flag. Its only admission test
+`snapshots_permitted()`, the D-9 finalized flag, or any env-derived flag
+(r5 re-verified this against the merged `purge()` in `raft.rs`, whose only
+refusals are `apply_failed` and P1 below). Its only admission test
 is P1's coverage invariant against the durable selection. With builds off
 and no snapshot ever selected, `SnapshotPolicy::Never` plus
 `current_snapshot == None` means openraft never calls `purge` at all; a
@@ -1272,9 +1303,17 @@ The forward path (`forward.rs`, 16 slots, own budgets) is untouched, so a
 saturating snapshot transfer cannot consume forward slots; conversely the
 receiver caps concurrent incoming transfers at 1 (§8.2), so snapshot load
 cannot starve AppendEntries handling beyond one file writer. Election
-timers are unaffected: transfer duration does not block heartbeats, which
-use their own connections and the same listener accept loop
-(`serve_peer_rpc_with_listener` spawns per connection today).
+timers are unaffected *by transfer streaming*: chunk transfer does not
+block heartbeats, which use their own connections and the same listener
+accept loop (`serve_peer_rpc_with_listener` spawns per connection today).
+As built in 09e there is one bounded exception r4 did not contain: the
+receiver holds an exclusive AppendEntries/install gate across the
+`with_raft_state`-to-`install_full_snapshot` window (§8.2), so peer
+AppendEntries (heartbeats included) to the installing follower wait for
+that window. ODB-RAFT-15 tracks bounding that hold so a large install
+cannot starve heartbeats past the election timeout, and ODB-RAFT-16
+hardens its tests (§12 09f prerequisites); 09f must not enable the
+automatic policy until both are green.
 
 ### 8.2 Receiver (peer RPC handler)
 
@@ -1339,6 +1378,23 @@ the same vote discipline:
   attempts (two leaders after a partition) serialize on the one receiver
   slot; the vote check ensures only the current leader's transfer can
   reach `install_full_snapshot`.
+- (r5, as built in 09e) Precondition-2 serialization: r4 read
+  `local_committed()` through `with_raft_state` and then called
+  `install_full_snapshot`, which left a window where a concurrent peer
+  AppendEntries could advance `local_committed()` between the check and
+  the core call and re-open the panic the check exists to prevent. The
+  merged receiver closes it with `append_entries_install_gate` (an
+  `RwLock` on the harness): peer AppendEntries forwarding takes the read
+  side, the receiver takes the write side (bounded by the transfer
+  deadline) before `with_raft_state` and holds it until
+  `install_full_snapshot` returns, and `snapshot_install_epoch` makes any
+  AppendEntries that waited across an install drop its connection instead
+  of forwarding stale pre-install entries. The receiver also re-checks
+  `snapshots_permitted()` and `apply_failed` under that gate immediately
+  before the core call, so a mid-transfer gate flip refuses
+  connection-side instead of reaching the defense-in-depth `Err` inside
+  `install_snapshot` (§8.3 I1). These are part of the §8.2 contract from
+  r5 on; their hold-time bounds and test hardening are ODB-RAFT-15/16.
 
 Authentication gap, stated plainly: the Raft peer RPC has no peer
 authentication today (any TCP peer can send AppendEntries/Vote frames; the
@@ -1879,20 +1935,131 @@ production".
 
 Rolling upgrade procedure (documented in the 09f lot, tested in 09g):
 
-1. Upgrade every voter to the new binary (`SNAPSHOTS=off`). Cluster runs
-   exactly as before; v3 state files appear only if 09c migrates on open —
-   lot 09c must therefore write v3 lazily (only when a snapshot is first
-   selected) so a binary rollback during phase 1 still works. This is a
-   hard requirement on 09c, called out in §12.
-2. Flip `OPENDB_RAFT_SNAPSHOTS=on` on all voters (rolling restart). The
-   first build+purge can now happen anywhere; every peer can install.
+1. Upgrade every voter to the new binary (build switch off). Cluster runs
+   exactly as before; the merged 09c writes v3 lazily (only when a snapshot
+   is first selected), so a binary rollback during phase 1 still works.
+2. Flip `OPENDB_RAFT_SNAPSHOTS=on` on all voters (rolling restart). That
+   flip is the *operator arm* for D-9, not by itself permission to build:
+   no voter builds or sends until the cluster is *finalized* (below).
+   Once finalized, the first build+purge can happen anywhere; every peer
+   can install.
 3. Learners may be added (§8.4).
 
-Frame/version negotiation: the JSON peer RPC has no version field today
-(`RootRangeRaftRpcRequest` is `#[serde(tag = "method")]`). Adding a
-capability handshake to it is avoided on purpose: negotiation happens by
-configuration phase (above) plus one runtime guard with a deliberately
-narrow trigger. A peer is marked snapshot-incapable for the process
+**Finalized cluster version (D-9, decided 2026-12-18; lot 09f).** Snapshot
+builds activate only once every voter is confirmed on a snapshot-capable
+binary — CockroachDB's cluster version in miniature (the version is
+finalized only after every node reports the new binary) with etcd's
+advertisement mechanism (members advertise their version and the cluster
+version is the minimum over members). TiKV's ordering-only discipline and
+PostgreSQL's retention-pinning analogue are recorded in the closed OQ-1
+text; D-9 deliberately does not rely on ordering alone. The mechanism has
+five parts, all in 09f:
+
+- *Advertisement.* Each voter advertises `snapshot_receive_version`
+  (`0` = cannot receive/install snapshots, `1` = serves the 09e binary
+  receiver for ODS1 v1) plus `binary_version` (observability only; never
+  compared). The carrier is one new JSON peer-RPC method,
+  `SnapshotCapability`, on the existing peer listener — there is no hello
+  or peer-status RPC today to extend (§15 r5 verification), and a new
+  method keeps the change inside `handle_peer_rpc`'s dispatch. The
+  handler is read-only (no vote observation, no store mutation, no
+  `RaftCore` call beyond reading local predicates), answers in *every*
+  build including gated-off shipping builds (`0` when
+  `snapshots_permitted()` is false, `1` when true), and reports the
+  responder's own finalized/build-active view for observability. A
+  pre-09f binary does not know the method tag: its frame decode fails and
+  the connection closes with no response. The prober therefore treats
+  *any* non-response (decode failure, EOF, timeout, connect failure) as
+  "unknown", never as confirmed capable and never as the D-3 incapable
+  flag below — finalization requires positive `1` responses, so absence
+  of evidence fails closed (no builds) without mislabelling a restarting
+  peer. Probes use one fresh connection per attempt (as `full_snapshot`
+  does), a short timeout, and backoff toward unknown peers so a mixed
+  cluster does not spam old binaries.
+- *Confirmation.* Every permitted node runs a harness-owned prober beside
+  the §6.3 B6 forwarder (the store still holds no `Raft` handle and no
+  sockets). It probes every other voter in the *effective* membership
+  (read through `raft.with_raft_state` / metrics, never the genesis
+  `initial_peers` list, so membership changes are honoured) and keeps
+  `{receive_version, binary_version, observed_at}` per voter in the
+  runtime policy. Self-confirmation is local (`snapshots_permitted()`),
+  so a single-node cluster finalizes with no probe at all. A peer counts
+  as confirmed only on a fresh explicit `1` (observed within the prober's
+  freshness window); `0`, stale, and unknown all count as unconfirmed.
+- *Finalization latch.* A node finalizes locally when the operator arm
+  (`OPENDB_RAFT_SNAPSHOTS=on`, §10.1) **and** full confirmation (self plus
+  every effective voter) hold at the same time. There is no separate
+  finalize switch and no force/override in 09f: an unreachable or
+  un-upgraded voter blocks finalization until it is upgraded or removed
+  from membership, which is exactly the window D-9 exists to close.
+  Finalizing persists a monotonic latch —
+  `{finalized: true, confirmed_voters, receive_version}` — to
+  `snapshot-cluster-version.json` beside `raft-state.json`
+  (tmp + `sync_all` + rename + directory sync, the
+  `write_state_file_atomic` discipline; `#[serde(deny_unknown_fields)]`).
+  A separate file, not a `raft-state.json` field, so latching before the
+  first selection does not force a v3 document and phase-1 binary
+  rollback stays possible (an old binary ignores the unknown file, as it
+  ignores snapshot generation files); a replicated Raft-log record was
+  rejected for 09f because no control-record type exists — it would need
+  a new WAL disposition, `A`-count and snapshot-header semantics for a
+  fact each node can re-derive by probing (D-9). The latch is loaded in
+  `open()` before `Raft::new`: absent means unfinalized; a present but
+  corrupt/unreadable latch fails startup before mutation or serving (the
+  R1 posture — the operator repairs or explicitly deletes it; it is never
+  guessed away). No code path writes `finalized: false` over `true`, and
+  no timeout, probe failure or restart clears it: finalization is a
+  historical fact about the cluster, distinct from whether builds are
+  *currently* active (next bullet). A restarted node honours its latch; a
+  new leader honours its own latch or, if it never latched (it was down
+  while peers finalized), re-derives finalization by probing before its
+  first build — either way it cannot build on a stale assumption, and it
+  never needs another node's word for the latch.
+- *What the latch gates.* Only build activation, through the §10.1
+  effective predicate: `snapshot_build_enabled()` (effective) =
+  configured-on (§10.1) **and** finalized **and** no current voter
+  unconfirmed/incapable. Its existing call sites are the whole
+  enforcement surface — §6.3 case-3 spawn (returns `None`),
+  `full_snapshot` sending (returns `Unreachable`),
+  `has_watchdog_pending()` (reports non-actionable) — plus the 09f
+  policy/watchdog arming that reads the same predicate. Sending an
+  already-selected snapshot is deliberately *not* split out in v1: before
+  finalization there is normally no selection to send except an installed
+  one, and one predicate keeps the Rule S-8 audit to three call sites.
+  The latch and the capability map are never read by `purge`,
+  `install_snapshot`, `get_current_snapshot`, the §6.4 startup force
+  path, or startup recovery of an already-selected snapshot — a node that
+  restarts unfinalized (or gated off) with a selected v3 snapshot still
+  loads it, still installs when permitted, and still executes the purge
+  openraft queues after that install (§7.2).
+- *Later membership changes (09g interplay).* Finalized does not mean
+  builds can never pause again. The effective predicate re-checks the
+  *current* voter set on every build decision: if membership grows to
+  include a voter outside `confirmed_voters` with no fresh `1`
+  advertisement, builds pause (reason `membership-unconfirmed`, §10.3)
+  until the prober confirms it, at which point the latch file is
+  re-persisted with the enlarged set (still monotonic `true`; removals
+  need no rewrite because the check is current ⊆ confirmed-or-fresh).
+  Learners do not block finalization or builds — they hold no vote and a
+  pre-09 binary cannot join at all (no join mode, §8.4) — but 09g's
+  promotion path must require a fresh capability confirmation for the
+  candidate *before* `change_membership` promotes it, and a leader never
+  sends a snapshot to a learner that has not advertised `1` (its catch-up
+  stalls; voters are unaffected). Re-adding a non-capable binary as a
+  voter after finalization is an operator error the runbook forbids:
+  builds pause on detection, already-purged progress stands, and that
+  voter stalls until upgraded — the same availability trap as below,
+  reachable now only by an explicit post-finalization membership action.
+
+Frame/version negotiation (r5): r1-r4 avoided a capability handshake and
+relied on configuration phase plus the runtime guard below. D-9 reverses
+that avoidance for exactly one narrow purpose — the read-only
+`SnapshotCapability` advertisement above, added as a fourth
+`RootRangeRaftRpcRequest` method beside AppendEntries/InstallSnapshot/Vote.
+Nothing else negotiates: JSON frames still carry no version field, and the
+binary snapshot protocol keeps its own `S`+version prologue. The runtime
+guard keeps its deliberately narrow trigger as the *damage limiter* behind
+finalization. A peer is marked snapshot-incapable for the process
 lifetime **only** on the explicit pre-lot refusal — the JSON `InstallSnapshot`
 `Fatal` response carrying "disabled in milestone 1" (preserved verbatim by
 gated builds, above). A closed connection, an EOF after a binary `H` frame,
@@ -1911,16 +2078,52 @@ match index) is removed: in 0.10.2 a purge error stops the leader and an
 can be implemented. Two honest limits follow. First, runtime detection is
 inherently *late*: `full_snapshot` only runs after a purge has already
 deleted logs the peer needs, so the flag limits further damage but cannot
-prevent the first purge — the phase discipline above (flip only after every
-voter runs the new binary) remains the primary guard, not a formality.
+prevent the first purge. At r4 the phase discipline above was therefore
+the primary guard; at r5 (D-9) finalization is the primary guard — no
+first build, hence no first purge, until every voter has positively
+advertised capability — the phase discipline tells the operator *when* to
+arm, suppression still limits damage if an incapable voter appears
+afterwards (downgrade, wrong-binary restart, post-finalization membership
+error), and neither replaces the other. One as-built hazard 09f must code
+around: the merged sender's *local* gate-off refusal in `full_snapshot`
+also contains the substring "disabled in milestone 1", inside a
+`StreamingError::Unreachable` the leader creates itself without contacting
+the peer. Only the receiver's JSON `Fatal` response carrying that string
+may set the flag; a locally generated `Unreachable`, a capability-probe
+non-response, and an explicit capability `0` (which means "confirmed not
+capable" for finalization, a different fact) must never set it.
 Second, a purge already scheduled from the pre-flag snapshot still executes;
 the stuck peer then stalls until it upgrades, exactly the availability trap
 described above, with no data loss. D-3's decided intent — block purge
 progress while an incapable voter exists — is preserved; its mechanism
 changed because the decided mechanism is unimplementable on this openraft
-version. The residual first-purge window is flagged for the owner in "Open
-questions for the owner (r2)" (OQ-1). UNVERIFIED-5 (per-peer match-index
-metrics) is retired: the guard needs no metrics anymore.
+version. The residual first-purge window was OQ-1; D-9 closes it by
+finalization (the closed-questions section keeps the full record).
+UNVERIFIED-5 (per-peer match-index metrics) stays retired: neither guard
+needs it.
+
+Re-verification at r5 (Fatal purge; no new Fatal path from D-9). The claim
+that refusing purge is `Fatal` in openraft 0.10.2 was re-read in the
+vendored sources for this revision: `LogHandler::purge_log`
+(`engine/handler/log_handler/mod.rs`) calls `accept_purge` *before*
+queueing `Command::PurgeLog`; `RaftCore::run_purge_log`
+(`core/raft_core.rs`) runs `log_store.purge(...).sto_write_logs()?`
+inside `run_command`, whose `?` surfaces as `Fatal` and stops the core;
+`handle_state_machine_result` does the same for state-machine results.
+So a policy `Err` from `purge()` still stops the leader and an
+`Ok`-without-purging still desyncs the engine — unchanged from §2.5.
+D-9 adds no path onto any of those: the capability handler returns only
+connection errors outside `RaftCore`; the prober task holds no store lock
+across the network and reports only through atomics/metrics; latch I/O
+runs at `open()` (before `Raft::new`, where failure is a startup failure,
+not a core `Fatal`) and at finalize time in the prober/harness (where
+failure records `lastError` and leaves builds inactive — it is never
+returned from `build_snapshot()`, `install_snapshot()`,
+`get_current_snapshot()` or `purge()`); and the effective predicate is
+consulted only where `None`/`Unreachable`/non-actionable are already the
+non-fatal answers. Lot 09f acceptance must grep-prove the negative space
+(no finalized/capability read inside `purge` or `install_snapshot`) in
+addition to the behavioral tests (§12).
 
 ### 9.3 Existing data directories
 
@@ -1943,6 +2146,14 @@ metrics) is retired: the guard needs no metrics anymore.
 - A data directory copied from a standalone node: unchanged behavior —
   Raft open with non-empty WAL and no state file still fails. Snapshots do
   not become a standalone-to-Raft conversion path in this lot.
+- (r5, from 09f) `snapshot-cluster-version.json` present with
+  `finalized: true` in a copied/restored data directory is honoured as
+  written (it is node-local durable state, backed up and restored with
+  the directory like `raft-state.json`); restoring one node's directory
+  onto a different cluster is already outside support for the same reason
+  `raft-state.json` is. Deleting the latch file is the explicit,
+  logged operator reset to unfinalized — builds stay off until
+  re-finalization; nothing deletes it automatically.
 
 ## 10. Configuration, limits and observability
 
@@ -1952,11 +2163,20 @@ All knobs follow the existing `NodeConfig` clap/env pattern
 (`crates/opendb-node/src/config.rs`) and are threaded into
 `root_range_raft_config()` and the store; consensus stays free of env
 reads. New builder API on `RootRange::new_raft_backed_with_commit_delay`
-gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f).
+gains a `SnapshotConfig` parameter struct in `opendb-consensus` (lot 09f),
+carrying the knobs below plus `binary_version` (the node's crate version,
+threaded from `opendb-node`; consensus tests use a fixed test string) for
+the §9.2 capability advertisement. As built at 09e none of this exists
+yet: `NodeConfig` has no snapshot fields, there is no
+`validate_snapshot_gates()` or `SnapshotConfig`, and the gates rest at
+`SnapshotGates::default_for_build()` (shipping `disabled()`, fixture/test
+`install_only()`) with chunk/timeout constants in `raft.rs` — 09f replaces
+that build-time default with the threaded config without changing the
+resting behavior in any cell (§12).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2). `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` enables policy + watchdog + sending where the gate already permits snapshots. Refused at startup in shipping builds until ODB-RAFT-11 and in every build while `OPENDB_TEST_RAFT_SNAPSHOTS=off`; accepted before ODB-RAFT-11 only in a fixture build with the test switch on (`validate_snapshot_gates()`, below) |
+| `OPENDB_RAFT_SNAPSHOTS` | `off` | Master switch for build-and-send (§9.2) and the D-9 operator arm. `off` = `SnapshotPolicy::Never`, no local builds, no sending; install (and the purge openraft queues after it, §7.2 — `purge` never reads this switch) still accepted when the D-6 gate permits. `on` *arms* policy + watchdog + sending where the gate already permits snapshots; builds/sends activate only once the cluster is finalized (§9.2, effective predicate below). Refused at startup in shipping builds until ODB-RAFT-11 and in every build while `OPENDB_TEST_RAFT_SNAPSHOTS=off`; accepted before ODB-RAFT-11 only in a fixture build with the test switch on (`validate_snapshot_gates()`, below). No separate finalize env var in 09f (D-9): this switch on every voter plus positive capability advertisements is the whole operator action |
 | `OPENDB_TEST_RAFT_SNAPSHOTS` | `off` | Test-fixture permission switch mirroring `OPENDB_TEST_FORWARD_WRITES`: in a `test-forward-auth` fixture build it grants gate permission (receiver + install + snapshot startup) without enabling local builds by itself, and it is refused in any other build. Sets a `snapshot_test_mode` flag on `/status` (like `forward_test_mode`), so a test-enabled process is never mistaken for a production-safe one |
 | `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` | `5000` | `SnapshotPolicy::LogsSinceLast(N)` when on. Matches openraft's own default so behavior is unsurprising |
 | `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` | `256MiB` | Byte watchdog: trigger a snapshot when retained-log + WAL-suffix bytes since `L_s` exceed this. `0` disables the watchdog |
@@ -1984,23 +2204,33 @@ ODB-RAFT-11. This deliberately diverges from forwarding, whose
 `validate_forwarding_gates()` refuses `OPENDB_FORWARD_WRITES=on`
 unconditionally: forwarding has one capability, snapshots have two (§9.2),
 so the test switch must be able to grant install permission alone and the
-master switch alone must toggle building. Two derived predicates drive the
+master switch alone must arm building. Two derived predicates drive the
 rest of the node, mirroring `forward_test_enabled()` in shape:
 `snapshots_permitted()` (fixture build and test switch on — gate allows
 receiver + install + snapshot startup in this process; exactly what
-`snapshot_test_mode` reports) and `snapshot_build_enabled()`
-(`snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on` — drives policy,
-watchdog and sending; it drives nothing inside `purge`, which consults
-neither predicate, §7.2). The fixture build therefore rests in one of two
+`snapshot_test_mode` reports) and `snapshot_build_enabled()`. At r4 the
+second was `snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == on`, and the
+merged 09e code implements exactly that as
+`SnapshotRuntimePolicy::snapshot_build_enabled()` over the two gate
+bools. From 09f (D-9) the *name* keeps its call sites but becomes the
+effective predicate
+`snapshot_build_configured() && snapshot_finalized() && !snapshot_build_suppressed()`,
+where `snapshot_build_configured()` is the r4 formula,
+`snapshot_finalized()` reads the §9.2 latch plus current-voter
+confirmation, and `snapshot_build_suppressed()` is the D-3
+incapable-voter flag. It drives policy, watchdog and sending; it drives
+nothing inside `purge` or `install_snapshot`, which consult none of the
+three (§7.2, §9.2). The fixture build therefore rests in one of three
 permitted states — test on + master off (permitted, builds off: Rule S-7's
-second mode, the 09e and 09g regressions) or test on + master on
-(permitted, builds on) — while test off is not-permitted whatever the
-master switch says (master on alone fails startup), so the default
-`off`/`off` environment keeps today's byte-for-byte behavior even under
-`make test-test-forward`. (Under OQ-2 option 2, still open,
-`snapshots_permitted()` would instead default to true with a warning and
-the master switch alone would toggle `snapshot_build_enabled()`; this spec
-proceeds with recommended option 1.) When not
+second mode, the 09e and 09g regressions), test on + master on +
+unfinalized/suppressed (permitted, armed, builds inactive), or test on +
+master on + finalized (permitted, builds on) — while test off is
+not-permitted whatever the master switch says (master on alone fails
+startup), so the default `off`/`off` environment keeps today's
+byte-for-byte behavior even under `make test-test-forward`. D-10
+(2026-12-18) settles the D-6 sub-option as refused-in-shipping (OQ-2
+option 1, the 09e behavior): there is no warn-and-flag predicate variant
+in this spec from r5 on. When not
 permitted, §9.2's gated behavior applies: no binary snapshot dispatch, the
 JSON `InstallSnapshot` refusal stays byte-identical to today, and a v3 state
 file with a selected snapshot still loads (refusing to *start* would brick a
@@ -2035,7 +2265,23 @@ installs, not recovery of durable state). `/status` exposes
   `snapshot: { lastLogId, generationIndex, bytes, builtDurationMs,
   lastError }`, `purgedLogId`, `retainedLogEntries`, `walSuffixBytes`,
   and per-node transfer state (`sendingTo`/`receivingFrom` with bytes
-  done/total). `/ready` semantics do not change: a node mid-install is
+  done/total). From 09f (D-9) `/status` also carries
+  `snapshotCluster: { receiveVersion, binaryVersion, finalized,
+  confirmedVoters, buildActive, buildInactiveReason, peers: [{ nodeId,
+  receiveVersion, binaryVersion, state, observedAgeMs }] }`, where
+  `state` is `confirmed` / `not-capable` (explicit `0`) / `unknown`
+  (no fresh response) / `incapable-flagged` (D-3) and
+  `buildInactiveReason` is `null` when active, else one of
+  `gate-not-permitted`, `build-switch-off`,
+  `awaiting-voter-confirmation`, `membership-unconfirmed`,
+  `incapable-voter-detected` (checked in that precedence, so the operator
+  always sees the outermost reason builds are off). `finalized` reports
+  the durable latch, `buildActive` the §10.1 effective predicate — the
+  two differ exactly while a current voter is unconfirmed or flagged,
+  which is the field-diagnosis pair for "why did builds pause". As built
+  at 09e `/status` carries none of this (`RecoveryStatus` has only
+  `forwardTestMode` beside the recovery fields); the whole snapshot block
+  including `snapshotTestMode` lands in 09f. `/ready` semantics do not change: a node mid-install is
   not ready until R3'/I5 publishes, because publishing is what makes its
   state readable — same rule as startup recovery today.
 - Perf counters follow the `PerfCounter` pattern
@@ -2069,7 +2315,8 @@ installs, not recovery of durable state). `/status` exposes
 | F-12 | `get_current_snapshot` asked while a build holds the only other generation | Returns the selected generation (never the staging one); opened under the lock with its loan held (§5.3), so no unlink-under-reader and no open-after-unlink `ENOENT` (which would be fatal, §2.5) | n/a |
 | F-13 | Slow background build superseded by a newer leader snapshot install before B5 | B5 supersede check aborts the build silently (new file unlinked unless it is the selected path), selection never moves backwards (§6.3) | Next trigger builds from the installed state |
 | F-14 | Second snapshot selects before the first one's WAL rotation ran; first generation already unlinked | `wal_base` still names the first boundary; startup validates the unrotated middle by count + tail + CRCs (§8.6 R1'(b)); next rotation jumps `wal_base` to the newest selection | Automatic; rotation retried at startup/B5/P2 |
-| F-15 | Peer marked snapshot-incapable (explicit pre-lot refusal only) | Builds suppressed + watchdog paused cluster-wide on this node (D-3, §9.2); purge never errors for policy; already-scheduled purge from the pre-flag snapshot still runs and the peer stalls until upgraded | Upgrade the peer; restart clears the per-process flag |
+| F-15 | Peer marked snapshot-incapable (explicit pre-lot refusal only) | Builds suppressed + watchdog paused on this node (D-3 damage limiter behind D-9 finalization, §9.2); purge never errors for policy; already-scheduled purge from the pre-flag snapshot still runs and the peer stalls until upgraded. Before finalization this state is unreachable as damage (no build has run); it matters only post-finalization | Upgrade the peer; restart clears the per-process flag (the D-9 latch itself is durable and unaffected) |
+| F-16 | Cluster armed but unfinalized, latch corrupt, or current voter unconfirmed (09f, D-9) | No builds/sends; receiver/install/purge-after-install unaffected; `/status` `snapshotCluster.buildInactiveReason` names the blocker per voter. A corrupt `snapshot-cluster-version.json` (present but unreadable/invalid) fails startup before mutation — never silently treated as unfinalized | Upgrade/confirm the blocking voter (prober finalizes automatically); repair or explicitly delete a corrupt latch file and let re-finalization re-derive it |
 
 ## 12. Build plan (ODB-RAFT-09a..09g)
 
@@ -2093,19 +2340,93 @@ tested, deterministic snapshot codec that nothing calls yet in production
 paths. Each later lot flips on exactly one new behavior behind the default
 that keeps the previous lot's behavior intact.
 
-**Status at r3:** 09a is built and approved; its ODS1 v1 byte format
-(including `legacy_json_keys`, §5.2) is frozen — r3 changes no ODS1 bytes,
-so 09a needs no follow-up beyond the pre-09e decoder hardening already
-listed there. 09b and 09c are built on r1 and carry review findings. Their
-lots below are rewritten as "as built" plus explicit **Rework (r2)** lists,
-each extended in r3 where the round-2 review tightened the mechanism
-(forwarder loop, R1'(b1) rejection handling, `wal_generation` document
-shape) — the rework lands as fix-up commits on the existing lot branches
-(or a small `09b-fix` / `09c-fix` lot stacked immediately on top, owner's
-sequencing choice), never silently folded into 09d. Nothing in 09d may
-start until the 09b/09c rework items marked *blocking* are green, because
-09d builds purge and rotation on exactly the selection/startup paths they
-correct.
+**Status at r3 (historical):** 09a built and approved, ODS1 v1 frozen;
+09b/09c built on r1 with the **Rework (r2)** lists below (extended in r3)
+blocking 09d.
+
+**Status at r5 (2026-12-18):** 09a, 09b (including the r2/r3 rework), 09c
+(including the r2-r4 rework), 09d and 09e are built and merged on
+`origin/main`; the 09a pre-09e decoder hardening landed as ODB-RAFT-14.
+The lot texts for 09a-09e below are kept as the build record (future tense
+and rework lists included); this status block plus "As-built deviations
+(r5)" immediately below are the authoritative delta between that record
+and the merged code in `crates/opendb-consensus/src/raft.rs`,
+`raft/snapshot.rs`, `root_range.rs` and `crates/opendb-node/src/config.rs`
+(read for r5; §15). Remaining work is 09f (rewritten at r5 for D-9/D-10),
+09g, and the two tracked prerequisites ODB-RAFT-15 (merging in PR #123 as
+r5 was written) and ODB-RAFT-16 (§12 09f). Shipping builds still rest
+disabled: nothing in 09a-09e threads `NodeConfig` snapshot knobs, and the
+runtime gates rest at their build-time default until 09f.
+
+**As-built deviations (r5)** — each item names where the merged code
+differs from the r4 text; "spec stands" means r5 keeps the r4 rule and
+the code already satisfies it, "spec updated" means r5 amended the rule
+to the as-built shape:
+
+- DEV-1 (09b/09f boundary; spec stands, clarified in §6.1/§10.1).
+  `SnapshotGates`/`SnapshotRuntimePolicy` exist with the §10.1 predicate
+  *names* and r4 formulas, but only as a build-time default plus
+  test/fixture setters (`set_snapshot_gates_fixture`,
+  `trigger_snapshot_fixture`). No `SnapshotConfig`, no `NodeConfig`
+  fields, no `validate_snapshot_gates()`, no `/status` snapshot fields.
+  `root_range_raft_config()` still hard-codes `SnapshotPolicy::Never`
+  with openraft defaults otherwise, and `snapshot_byte_threshold` rests
+  at `0`, so the byte watchdog's arming accounting does not exist yet
+  (the flag, B5 assignment, case-3 consumption and forwarder predicate
+  do). All of it is 09f work, now including the D-9 effective predicate.
+- DEV-2 (09e receiver; spec updated in §8.1/§8.2). The merged receiver
+  serializes peer AppendEntries against the check-to-install window with
+  `append_entries_install_gate` + `snapshot_install_epoch` and re-checks
+  the gate under it. r4 specified neither; without them the
+  precondition-2 check races `local_committed()`. The gate's hold spans
+  `install_full_snapshot` (the receiver's §8.2 strict decode runs before
+  acquisition; the state machine's I1 re-decode and I2-I5 persist run
+  inside the hold), which is the ODB-RAFT-15 heartbeat-starvation concern.
+- DEV-3 (09e state machine; spec stands, hazard pinned). The merged
+  `install_snapshot` opens with `Err(snapshots_disabled_error())` when
+  `snapshots_permitted()` is false. That `Err` would be `Fatal` if ever
+  reached through openraft; it is unreachable by construction (binary
+  dispatch unserved when unpermitted, receiver re-check under the DEV-2
+  gate, startup never calls it) except for the fixture-only residual
+  where a gate flip lands between the re-check and state-machine
+  execution (ODB-RAFT-15 item 3; shipping builds cannot flip gates at
+  runtime). r5 keeps Rule S-8 as written and forbids 09f from adding any
+  finalized/capability `Err` of the same kind.
+- DEV-4 (09e sender + JSON arm; spec updated in §9.2). (a) The merged
+  `full_snapshot` local gate-off `Unreachable` embeds the pre-lot
+  "disabled in milestone 1" substring; §9.2 now pins that only the
+  receiver's JSON `Fatal` carrying it may set the D-3 flag. (b) On a
+  *permitted* node the legacy JSON `InstallSnapshot` arm refuses with
+  `Fatal` "require binary snapshot framing" (higher vote still surfaced
+  first); r4's §8.2 fallback-mode wording assumed the D-2 fallback might
+  still carry chunks. D-2 binary is the only transfer; JSON chunks are
+  refused on every build, with the pre-lot string only when unpermitted.
+- DEV-5 (09b fixture surface; tracked, not spec'd away).
+  `RootRangePeerServer::trigger_snapshot_fixture` permanently flips the
+  peer to `SnapshotGates::enabled()` despite its "temporarily" comment
+  (ODB-RAFT-15 item 4). Tests that need builds-off after a trigger must
+  reset gates explicitly until 09f removes the auto-enable with real
+  config threading; §12 09f acceptance includes its removal.
+- DEV-6 (09a/09c format pins; spec stands). The ODS1 header pins
+  `raft_store_version = RAFT_STORE_VERSION (2)` while the *document*
+  version moves lazily to v3 on first selection
+  (`RAFT_STORE_VERSION_V3`); the codec's supported-store-version pin
+  deliberately does not move with the document. §5.2/§7.1 readers should
+  not conflate the two version numbers; no format change results.
+- DEV-7 (09d purge persist detail; spec stands). The merged `purge()`
+  returns `Err` on *both* sides of its candidate persist's rename,
+  setting `apply_failed` only on the renamed (ambiguous) side — the
+  pre-rename side returns the error with memory untouched for openraft
+  to surface. This matches §7.2's "persist failure returns `Err`" plus
+  F-10 freeze-on-ambiguity; recorded here because the two sides are easy
+  to misread as B5's discardable case (they are not B5).
+- DEV-8 (membership; unchanged). Still nothing calls `change_membership`
+  or `add_learner`; the harness exposes only `initialize_cluster()` over
+  the fixed genesis set, and `RootRange::new_raft_backed_with_commit_delay`
+  still requires self ∈ peers. §8.4/09g join mode remains future work;
+  D-9's effective-membership reads in 09f must therefore work over the
+  genesis membership today and over changed membership after 09g without
+  a second mechanism.
 
 ### 09a — Snapshot codec and projection iteration surface
 
@@ -2520,58 +2841,130 @@ correct.
 - **Gates.** `make lint`, `make test`, `make test-test-forward`,
   `make scope-check`.
 
-### 09f — Enablement: policy, watchdog, config, observability
+### 09f — Enablement: policy, watchdog, config, observability, finalized cluster (D-9/D-10)
 
-- **Change.** `SnapshotConfig` + `NodeConfig` env knobs (§10.1, including
-  the chunk-size startup bound), the D-6 gate (`validate_snapshot_gates()` +
-  `OPENDB_TEST_RAFT_SNAPSHOTS` + `/status` `snapshot_test_mode`, §10.1 —
+- **Prerequisites (all green before the policy flips on).**
+  (a) ODB-RAFT-15 merged (09e install-gate P2s: bounded gate hold/wait so
+  heartbeats cannot starve past the election timeout, fixture gate-flip
+  residual closed or proven fixture-only, `trigger_snapshot_fixture`
+  auto-enable addressed — DEV-5). 09f's first commit re-verifies each
+  item against the merged PR #123 code and records any remainder as a
+  lot task; it does not assume them. (b) **ODB-RAFT-16 — install-gate test
+  hardening**, landed as this lot's first test-only step (or its own
+  stacked lot merged first): the election pause in the gate tests starts
+  at gate *acquisition* (not before it, so the measured starvation window
+  is the real hold); the P2-2 phase-A overflow test distinguishes
+  timeout-driven connection drops from true task-accumulation overflow
+  (counting only the latter); the P2-1 test arms its install pauses
+  *before* `restart_node` spawns the peer server (arming after spawn
+  races the first transfer); and the one-shot fixture permit used by the
+  build-gate fixtures is not consumed by §6.3 case-3 preflight refusals
+  (a refused spawn must leave the permit for the build the test meant to
+  park). Each item lands with the test that fails without it.
+- **Change.** `SnapshotConfig` (including `binary_version`, §10.1) +
+  `NodeConfig` env knobs (§10.1, including the chunk-size startup bound)
+  threaded through `RootRange::new_raft_backed_with_commit_delay` into
+  `root_range_raft_config()` and `SnapshotRuntimePolicy`, replacing
+  `SnapshotGates::default_for_build()` as the production source (fixture
+  setters stay test-only; DEV-5 auto-enable removed), the D-6/D-10 gate
+  (`validate_snapshot_gates()` + `OPENDB_TEST_RAFT_SNAPSHOTS` + `/status`
+  `snapshot_test_mode`, §10.1, refused-in-shipping with no warn variant —
   nothing snapshot-related reaches a shipping binary before this lands),
   `SnapshotPolicy::LogsSinceLast` wiring, byte watchdog as specified in
-  §6.1 (store-side coalesced flag drained by the harness forwarder's
-  predicate loop, never a single-shot trigger — the forwarder never
-  clears the flag; case-3 spawn/preflight and the B5 stale-clear consume
-  it, §6.3 — `apply()` never holds a `Raft` handle — edge-triggered with
-  the build-failure re-arm one threshold past the failure point), D-3
-  incapable-peer **build suppression** (§9.2: flag only on the
-  explicit JSON refusal; `try_create_snapshot_builder` deferral + watchdog
-  pause; UNVERIFIED-5 retired, no metrics plumbing), background-build
-  observability (`snapshot_build_failures`, `lastError`, build/rotation
-  state), `/status` snapshot block + perf counters + tracing events
-  (§10.3), upgrade runbook section in this spec's companion note or
-  `docs/roadmap/` (declare the path in the lot scope).
+  §6.1 (retained-log + WAL-suffix byte accounting that arms
+  `snapshot_byte_threshold` from config; store-side coalesced flag drained
+  by the harness forwarder's predicate loop, never a single-shot trigger —
+  the forwarder never clears the flag; case-3 spawn/preflight and the B5
+  stale-clear consume it, §6.3 — `apply()` never holds a `Raft` handle —
+  edge-triggered with the build-failure re-arm one threshold past the
+  failure point), the **D-9 finalized-cluster mechanism** (§9.2:
+  `SnapshotCapability` JSON peer-RPC advertisement answered in every
+  build; harness prober task with per-voter freshness over the effective
+  membership; monotonic `snapshot-cluster-version.json` latch loaded in
+  `open()` before `Raft::new`; §10.1 effective
+  `snapshot_build_enabled()` = configured && finalized && !suppressed at
+  its three existing call sites), D-3 incapable-peer **build suppression**
+  as the post-finalization damage limiter (§9.2: flag only on the
+  receiver's explicit JSON `Fatal` refusal — never on probe non-response,
+  explicit capability `0`, EOF, or the sender's local `Unreachable`;
+  `try_create_snapshot_builder` deferral + watchdog pause;
+  UNVERIFIED-5 stays retired), background-build observability
+  (`snapshot_build_failures`, `lastError`, build/rotation state),
+  `/status` snapshot + `snapshotCluster` blocks + perf counters + tracing
+  events (§10.3, including finalize/suppress/resume transitions), upgrade
+  runbook section in this spec's companion note or `docs/roadmap/`
+  (declare the path in the lot scope) covering phase 1/2, finalization
+  observation on `/status`, the no-force rule for unreachable voters, and
+  latch-file backup/reset handling.
 - **Files.** `crates/opendb-node/src/config.rs`,
-  `crates/opendb-node/src/main.rs` / `database.rs` (threading only),
-  `crates/opendb-node/src/health.rs`, `raft.rs`, `root_range.rs`.
+  `crates/opendb-node/src/main.rs` / `database.rs` (threading + pre-bind
+  gate call only), `crates/opendb-node/src/health.rs`,
+  `crates/opendb-consensus/src/lib.rs` (build-constant/assertion surface
+  only, if the gate needs it — declare before touching), `raft.rs`
+  (capability RPC, prober, latch, predicates, policy/watchdog),
+  `root_range.rs` (config threading + status/fixture accessors).
 - **Acceptance (unit + behavior).** Config parse/validation table tests
   (existing style in `config.rs`); **gate matrix** over both switches
-  (§10.1): shipping build refuses `OPENDB_RAFT_SNAPSHOTS=on` and
-  `OPENDB_TEST_RAFT_SNAPSHOTS=on` (each alone and together) before
-  binding, fixture build refuses `OPENDB_RAFT_SNAPSHOTS=on` while the test
-  switch is off, accepts the test switch and reports
-  `snapshot_test_mode: true`, gated receiver keeps the byte-identical
-  pre-lot JSON refusal and serves no binary dispatch; with the test switch
-  `off` (not-permitted), byte-for-byte pre-lot behavior across the 09b-09e
-  suites, and with test `on` + master `off` (permitted, builds off), no
-  local builds or sends while the 09e builds-off install+purge regression
-  stays green — the matrix must not assert "purge refused" in any
-  permitted cell; with test `on` + master `on` and threshold 10, a
-  single-node run produces periodic snapshots
-  and bounded files without manual triggers; watchdog fires once on one
-  15 MiB entry when the byte threshold is below it (proves count-only
-  policy was insufficient), does not refire on every following apply
-  while the build runs, and after an injected build failure refires only
-  after another threshold of growth; a watchdog crossing that lands
-  while a completed slot is draining (building flag still set, or a
-  `BuildSnapshotDone(None)` still queued) still spawns the next build
-  without another threshold of growth or a manual trigger (the r4
-  single-shot-drain regression), a crossing already covered by an
-  in-flight build's B5 selection spawns no redundant immediate rebuild,
-  and a full threshold accrued during that encode does; an
-  incapable-flagged voter
-  (explicit refusal injected)
-  stops new snapshot selections and purge progress *without* any purge
-  error and with the leader alive, while an EOF-flapping peer never sets
-  the flag; `/status` golden JSON includes the snapshot block; startup
+  (§10.1, D-10 — no warn-variant cell exists): shipping build refuses
+  `OPENDB_RAFT_SNAPSHOTS=on` and `OPENDB_TEST_RAFT_SNAPSHOTS=on` (each
+  alone and together) before binding, fixture build refuses
+  `OPENDB_RAFT_SNAPSHOTS=on` while the test switch is off, accepts the
+  test switch and reports `snapshot_test_mode: true`, gated receiver
+  keeps the byte-identical pre-lot JSON refusal and serves no binary
+  dispatch (but *does* answer `SnapshotCapability` with `0`); with the
+  test switch `off` (not-permitted), byte-for-byte pre-lot behavior
+  across the 09b-09e suites, and with test `on` + master `off`
+  (permitted, builds off), no local builds or sends while the 09e
+  builds-off install+purge regression stays green — the matrix must not
+  assert "purge refused" in any permitted cell, finalized or not;
+  with test `on` + master `on` and threshold 10, a single-node run
+  self-finalizes (self-confirmation only, latch file written) and
+  produces periodic snapshots and bounded files without manual triggers;
+  watchdog fires once on one 15 MiB entry when the byte threshold is
+  below it (proves count-only policy was insufficient), does not refire
+  on every following apply while the build runs, and after an injected
+  build failure refires only after another threshold of growth; a
+  watchdog crossing that lands while a completed slot is draining
+  (building flag still set, or a `BuildSnapshotDone(None)` still queued)
+  still spawns the next build without another threshold of growth or a
+  manual trigger (the r4 single-shot-drain regression), a crossing
+  already covered by an in-flight build's B5 selection spawns no
+  redundant immediate rebuild, and a full threshold accrued during that
+  encode does. **D-9 acceptance:** capability frame round-trip (permitted
+  `1`, unpermitted `0`, unknown fields rejected, oversized frames refused
+  before allocation); prober treats old-binary decode-close, EOF and
+  timeout as `unknown` (never confirmed, never D-3-flagged) with backoff;
+  latch persists atomically, loads before `Raft::new`, rejects corrupt
+  content at startup before mutation, and no path rewrites `true` to
+  `false` (restart, probe loss and latch-repersist tests); predicate unit
+  matrix over configured × latch × current-voter confirmation × D-3 flag
+  at all three call sites (case-3 `None`, `full_snapshot` `Unreachable`,
+  watchdog non-actionable) plus a grep-proven negative space (no
+  finalized/capability read inside `purge()` or `install_snapshot`, §9.2);
+  3-node mixed cluster on real peer listeners: two voters capable + armed,
+  one voter answering capability `0` (gated-off fixture) — no snapshot is
+  ever selected, purge never advances, apply/replication stay green and
+  `/status` reports `awaiting-voter-confirmation` naming the blocker;
+  flip the last voter capable at runtime (gate setters) and, separately,
+  by rolling restart with the switch on — every voter latches, builds
+  start without further operator action, files bound; kill the leader
+  after latching and assert the new leader builds from its own latch,
+  and a voter restarted *without* its latch file (deleted while stopped)
+  re-derives finalization by probing before its first build and never
+  builds in between; an unconfirmed-voter predicate test over a
+  hand-built effective membership larger than `confirmed_voters` pauses
+  builds with `membership-unconfirmed` and resumes (with latch
+  re-persist) once confirmed (full join/promotion flow is 09g, DEV-8).
+  **Suppression acceptance:** an incapable-flagged voter (explicit JSON
+  refusal injected post-finalization) stops new snapshot selections and
+  purge progress *without* any purge error and with the leader alive,
+  while an EOF-flapping peer, a capability-`0` peer, a probe-unknown peer
+  and the sender's own local `Unreachable` never set the flag (four
+  separate negative tests, §9.2/DEV-4). `trigger_snapshot_fixture` no
+  longer flips gates (builds-off stays builds-off unless the test sets
+  gates). `/status` golden JSON includes the snapshot and
+  `snapshotCluster` blocks (including `finalized: true` with
+  `buildActive: false` + reason while a voter is unconfirmed); startup
   refusal on invalid knob values (including out-of-bound chunk sizes)
   happens before any bind.
 - **Gates.** `make lint`, `make test`, `make test-node`,
@@ -2584,7 +2977,12 @@ correct.
   `initial_peers` (self not required in the set;
   `bootstrap_replica_node_ids` = the existing cluster's set;
   `initialize_cluster()` skipped in join mode), empty-node join by
-  snapshot, wrong-cluster refusal. No operator change; the k3s manifests
+  snapshot, wrong-cluster refusal. D-9 interplay (§9.2): promotion
+  requires a fresh `SnapshotCapability` confirmation for the candidate
+  before `change_membership`; the leader never sends a snapshot to a
+  learner that has not advertised `1`; a newly promoted voter outside
+  `confirmed_voters` pauses builds (`membership-unconfirmed`) until
+  confirmed and the latch re-persists. No operator change; the k3s manifests
   stay as-is unless a verification-only assertion needs a knob (declare
   any `deploy/**` path explicitly — default scope for this lot excludes
   manifests).
@@ -2603,11 +3001,17 @@ correct.
   as learner via
   snapshot through the I4 empty-WAL shortcut, survives openraft's queued
   post-install `purge(L_s)` (the r3 regression at its sharpest: before the
-  fix this exact default crashed the new learner), promotes to voter,
-  serves linearizable reads after promotion only; wrong
+  fix this exact default crashed the new learner), promotes to voter
+  (promotion refused/blocked until the learner advertises capability `1`;
+  a capability-`0` learner fixture is never sent a snapshot and never
+  promoted, voters unaffected), serves linearizable reads after promotion
+  only, and — with the cluster armed — builds pause with
+  `membership-unconfirmed` from promotion until the new voter's
+  confirmation lands in every voter's latch; wrong
   `--initial-peers` learner rejected at install. Rolling upgrade drill:
-  pre-lot binary cluster -> phase 1 -> enable -> purge -> old-binary node
-  cannot start on the new data dir (asserted failure, documented door).
+  pre-lot binary cluster -> phase 1 -> arm -> finalize (assert no build or
+  purge before the last voter's advertisement, D-9) -> purge -> old-binary
+  node cannot start on the new data dir (asserted failure, documented door).
   k3s lab via the **Kiri fleet rule** (one heavy Docker job at a time,
   `kiri_job make smoke-k3s` with the sentbase Rust lock inside, per
   `build-common.md`): 3-node StatefulSet, write past several snapshot
@@ -2618,8 +3022,11 @@ correct.
   closing lot), k3s smoke under the fleet lock.
 
 Dependency order is strict: 09a -> 09b -> 09c -> 09d -> 09e -> 09f -> 09g,
-with the 09a follow-up due before 09e and the 09b/09c rework items due
-before 09d. 09d is the riskiest lot (watermark-aware `W`, floors); if it
+with the 09a follow-up (ODB-RAFT-14, merged) due before 09e, the 09b/09c
+rework items (merged) due before 09d, and ODB-RAFT-15 + ODB-RAFT-16 due
+before 09f enables the automatic policy (§12 09f prerequisites). At r5
+09a-09e are merged, so the remaining chain is
+ODB-RAFT-15/16 -> 09f -> 09g. 09d is the riskiest lot (watermark-aware `W`, floors); if it
 outgrows 400 lines it splits into 09d1 (purge + floors + watermark,
 rotation off) and 09d2 (rotation), keeping purge-only as a mergeable
 intermediate — the Raft log is bounded after 09d1, the WAL after 09d2. The
@@ -2640,6 +3047,11 @@ Explicitly deferred (resolved by deferral, with the reason on record):
 - **Load-shedding tuning** of background builds beyond the single build
   slot (former R-8 future knob): deferred; v1 always completes a started
   build, coalesces triggers (§6.1), and relies on thresholds.
+- **Force-finalize override and send/build predicate split** (r5, D-9):
+  deferred by design; v1 has no override past an unconfirmed voter and
+  gates sending on the same effective predicate as building (§9.2).
+  Revisit only with field data (a permanently dead voter blocking
+  compaction is handled by membership removal, not an override).
 
 ## 13. Risks
 
@@ -2685,7 +3097,11 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   replacement over an unauthenticated channel (inherited, not widened).
   Until ODB-RAFT-11, clusters must run peer ports on a trusted network —
   already true today. Snapshot enablement must not be marketed as
-  production-safe before ODB-RAFT-11 lands; decision D-6.
+  production-safe before ODB-RAFT-11 lands; decisions D-6/D-10 (D-10
+  keeps the receiver unserved in shipping builds, so R-6 stays a gated
+  exposure, not a live one; the §9.2 capability RPC discloses only version
+  numbers and mutates nothing, so answering it in shipping builds does
+  not widen this risk).
 - **R-7 (first-snapshot shock).** Enabling on a long-lived cluster
   snapshots the entire live state once: CPU minutes and ~1x state size in
   scratch disk (F-2). Mitigation: runbook scheduling, `MIN_FREE` guard,
@@ -2709,7 +3125,7 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   stays green. A future openraft upgrade that changes this contract must
   re-verify §2.5 before any of it is relaxed.
 
-## Revision r2 — review disposition (with parts r3 and r4)
+## Revision r2 — review disposition (with parts r3, r4 and r5)
 
 r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
 5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
@@ -2845,21 +3261,52 @@ no safety trade — one is trigger liveness, the other rework/startup
 precision — so no new owner question arises from r4; OQ-1/OQ-2 remain the
 only open confirmations.
 
-## Open questions for the owner (r2)
+### Part r5 — owner decisions of 2026-12-18 and as-built reconciliation
+
+r5 is not a review round: it records the owner's answers to OQ-1/OQ-2
+(asked with the etcd/CockroachDB/TiKV/PostgreSQL comparison kept in the
+closed-questions section below) and reconciles the text with the merged
+09a-09e code. Verification posture: merged `raft.rs` / `raft/snapshot.rs`
+/ `root_range.rs` / `config.rs` / `health.rs` and the vendored
+`openraft-0.10.2` purge/trigger sources were re-read for this revision
+(§15); no cargo build was run in this docs lane.
+
+| Item | Disposition | Where r5 addresses it |
+|---|---|---|
+| OQ-1 → option 2 (operator-asserted all-voters-current) | Decided as D-9 "cluster version finalized", implemented as operator arm **and** automatic advertisement/confirmation (stronger than assertion alone: the switch arms, positive per-voter advertisements finalize) | §9.2 finalized-cluster mechanism, §10.1 effective predicate, §10.3 `snapshotCluster`, F-16, §12 09f Change/Acceptance + 09g interplay, §14 D-9. Build suppression on detection kept as damage limiter (F-15). Purge-`Fatal` claim re-verified; no new `Fatal` path (§9.2) |
+| OQ-2 → option 1 (refused in shipping builds) | Decided as D-10; current 09e behavior retained | §10.1 (option-2 predicate parenthetical removed), §9.2 gated mode unchanged, R-6, §12 09f gate matrix (no warn cell), §14 D-10 |
+| As-built 09a-09e vs r4 text | Eight deviations marked explicitly; no ODS1 or v3 format change results | §12 "As-built deviations (r5)" DEV-1..DEV-8; text updates in §8.1/§8.2 (install gate), §6.1/§10.1 (09f boundary), §9.2 (DEV-4) |
+| ODB-RAFT-15 (PR #123 merging at r5) + ODB-RAFT-16 (new) | Both made 09f prerequisites; 09f re-verifies PR #123 instead of assuming it | §8.1, §12 09f Prerequisites (ODB-RAFT-16's four test-hardening items spelled out), dependency order |
+| Open questions section | Closed; questions, options and safety paragraphs kept as the decision record | Section retitled below; §14 D-9/D-10 are the operative decisions |
+
+Rejected r5 alternatives: a replicated Raft-log finalization record (no
+control-record type exists; would need new WAL/`A` semantics for a
+re-derivable fact — §9.2/D-9) and a force-finalize override (reopens the
+first-purge window by operator assertion error; dead voters are removed
+via membership instead — §12 deferred list). No new owner question arises
+from r5.
+
+## Open questions for the owner (r2) — closed in r5 (2026-12-18)
 
 D-1..D-8 (§14) stand as decided. Two r2 mechanisms implement a decided
 intent differently from the text the owner approved, because the approved
 mechanism proved unimplementable or incomplete on openraft 0.10.2. The spec
 above already proceeds with the recommended option in each case (lots before
-09f do not depend on the answers); these questions ask the owner to confirm
-or override before 09f/09e bake them in. **At r4 both questions are still
-unanswered; the recommended options are retained, and each question below
-states how the spec stays safe under every option** (round-2 review safety
-assessment, re-verified in r3 after the purge-gating fix and confirmed
-unchanged by the round-3 review and the r4 §10.1 predicate fix: no option
+09f do not depend on the answers); these questions asked the owner to confirm
+or override before 09f/09e bake them in. **Closed 2026-12-18: OQ-1 is decided
+as option 2 (D-9, cluster version finalized, §9.2/§14) and OQ-2 as option 1
+(D-10, refused in shipping builds, §10.1/§14).** The questions, options,
+safety paragraphs and system comparisons below are kept verbatim as the
+record the owner decided from; where they say "recommended" or "still
+open", read them as of r4. (Round-2 review safety assessment, re-verified
+in r3 after the purge-gating fix, confirmed unchanged by the round-3 review
+and the r4 §10.1 predicate fix, and re-verified for the chosen mechanisms
+in r5 §9.2: no option
 below introduces data loss or a `Fatal` path).
 
-- **OQ-1 (D-3 mechanism) — build suppression leaves a first-purge window.**
+- **OQ-1 (D-3 mechanism) — build suppression leaves a first-purge window.
+  DECIDED 2026-12-18: option 2, as D-9 (§14); §9.2 is the operative
+  mechanism (operator arm + automatic confirmation).**
   Decided intent: "block all purge while an incapable voter exists."
   openraft 0.10.2 makes that literal reading unimplementable: failing
   `purge()` stops the leader, and acking without purging desyncs the
@@ -2908,7 +3355,9 @@ below introduces data loss or a `Fatal` path).
   retention pinned by the slowest consumer, unbounded disk — what
   `max_slot_wal_keep_size` caps at the cost of invalidating the slot, i.e.
   option 3's trade in another form).
-- **OQ-2 (D-6 sub-option) — refused-in-shipping vs warn-and-flag.** D-6 as
+- **OQ-2 (D-6 sub-option) — refused-in-shipping vs warn-and-flag.
+  DECIDED 2026-12-18: option 1, as D-10 (§14); §10.1 carries no
+  warn-and-flag variant from r5 on.** D-6 as
   decided allows either "refused in release builds until ODB-RAFT-11" or
   "at minimum a loud startup warning + `forward_test_mode`-style flag".
   r2 implements the first, byte-mirroring the forwarding gate (§10.1),
@@ -2939,7 +3388,7 @@ below introduces data loss or a `Fatal` path).
   warn-only defaults. Forwarding in this repo chose option 1; consistency
   argues for the same here.
 
-## 14. Owner decisions (decided 2026-12-16)
+## 14. Owner decisions (D-1..D-8 decided 2026-12-16; D-9/D-10 decided 2026-12-18)
 
 **Decided by the owner on 2026-12-16: every recommended option below is retained**
 (D-1 materialized state, D-2 binary snapshot connections, D-3 block all purge while an
@@ -2947,6 +3396,12 @@ incapable voter exists, D-4 on-demand audit, D-5 learner plumbing in 09g without
 D-6 production gate until ODB-RAFT-11, D-7 full snapshots in v1, D-8 5,000 logs / 256 MiB /
 keep 1,000 as starting defaults, adjusted with 09f bench data). The options were presented
 against etcd, CockroachDB, TiKV and PostgreSQL mechanisms.
+
+**Decided by the owner on 2026-12-18 (r5): OQ-1 -> D-9 and OQ-2 -> D-10**
+at the end of this section, asked with the same
+etcd/CockroachDB/TiKV/PostgreSQL comparison (kept in the closed-questions
+section). D-9 refines D-3's mechanism without changing its intent; D-10
+narrows D-6's sub-option without changing D-6.
 
 Each decision names the recommended option first. Build lots do not start
 on a decision's surface before the owner answers.
@@ -2994,6 +3449,45 @@ on a decision's surface before the owner answers.
   the sentropic POC seed). Recommendation: ship these defaults, require
   09f to publish the measured build/transfer rates in its PR, and adjust
   before 09g enables anything in the lab.
+- **D-9 First-purge window (OQ-1): cluster version finalized — decided
+  2026-12-18, option 2.** Snapshot builds activate only once every voter
+  is confirmed on a snapshot-capable binary. As specified in §9.2/§10.1:
+  flipping `OPENDB_RAFT_SNAPSHOTS=on` on every voter is the operator arm
+  (CockroachDB: the operator finalizes the cluster version only after all
+  nodes run the new binary), each voter advertises
+  `snapshot_receive_version` over the peer RPC and the cluster counts as
+  finalized only at the minimum over voters (etcd: members advertise
+  their version and the cluster version moves only when all members are
+  upgraded), finalization latches durably per node
+  (`snapshot-cluster-version.json`, monotonic, re-derivable by probing,
+  never silently reverted), and the D-3 build suppression stays as the
+  damage limiter behind it. Rejected: r4's recommended option 1
+  (suppression + phase discipline alone — TiKV's ordering posture — leaves
+  the first purge to operator correctness) and option 3 (purge/build to
+  the slowest voter — PostgreSQL's slot-retention trade — still
+  unimplementable as a purge guard on openraft 0.10.2 and, as a build
+  cap, still needs historical pinned views the store does not keep).
+  Also rejected for 09f: a replicated log record for the latch (no
+  control-record type; §9.2) and any force-finalize override. No part of
+  D-9 gates `purge` or `install_snapshot`; §9.2 re-verifies that refusing
+  purge is `Fatal` in 0.10.2 and that this mechanism adds no `Fatal`
+  path. Build surface: lot 09f (mechanism + tests), lot 09g (learner/
+  promotion interplay).
+- **D-10 D-6 sub-option (OQ-2): refused in shipping builds — decided
+  2026-12-18, option 1.** Until ODB-RAFT-11, shipping builds refuse
+  `OPENDB_RAFT_SNAPSHOTS=on` and serve no snapshot receiver (binary
+  dispatch unserved, JSON refusal byte-identical to pre-lot); the
+  fixture build grants permission only through
+  `OPENDB_TEST_RAFT_SNAPSHOTS` with `snapshot_test_mode` on `/status`.
+  This is the merged 09e behavior and the forwarding gate's posture (one
+  mental model, no unauthenticated state-replacement endpoint in
+  production binaries). Rejected: option 2 (warn + `/status` flag with
+  builds allowed on trusted networks now — the etcd/CockroachDB/TiKV
+  "explicit insecure mode" shape — because this repo already chose
+  refusal for forwarding and PostgreSQL's `trust` mode is the cautionary
+  tale for warn-only defaults). §10.1 therefore specifies no
+  warn-and-flag predicate variant from r5 on; 09f's gate function is the
+  only surface this decision still has to land.
 
 ## 15. Verification index
 
@@ -3132,6 +3626,46 @@ Additional r4 verification (same posture — source readings, this lane):
   `group_disposition` signature and `Ok(Some)`/`Ok(None)`/`Err(reason)`
   meanings; startup rejects a present `pending_wal_rotation` but has no
   install-intent field to reject).
+
+Additional r5 verification (same posture — source readings, this lane; no
+cargo build or test run, per brief):
+
+- Merged lots on `origin/main` (`41cfd3c`): `raft.rs`
+  (`SnapshotGates`/`SnapshotRuntimePolicy` with `default_for_build()`;
+  `root_range_raft_config()` still `SnapshotPolicy::Never`;
+  `handle_peer_rpc` binary-`S` dispatch + gated JSON refusal strings
+  including the permitted-node "require binary snapshot framing" arm;
+  binary receiver with `append_entries_install_gate` +
+  `snapshot_install_epoch` and the under-gate gate re-check;
+  `try_create_snapshot_builder` cases 1-3 with the r4 predicate formula;
+  `install_snapshot` opening gate `Err`; gate-free `purge()` P1-P3 with
+  candidate persist and decoupled rotation; `full_snapshot` local
+  `Unreachable` embedding the pre-lot substring; v3 persisted fields
+  `snapshot_base`/`wal_base`/`wal_generation`/`pending_wal_rotation`/
+  `pending_snapshot_install` with lazy-v3 writing; `snapshot_byte_threshold`
+  resting at `0`; no `SnapshotCapability`, no incapable-voter flag, no
+  `change_membership`/`add_learner` anywhere),
+  `raft/snapshot.rs` (ODS1 v1, `SNAPSHOT_FORMAT_VERSION = 1`, header
+  pinning `RAFT_STORE_VERSION (2)`, `legacy_json_keys` required field),
+  `root_range.rs` (`new_raft_backed_with_commit_delay` self-in-peers
+  requirement, fixture gate/trigger surface including the permanent
+  `trigger_snapshot_fixture` enable), `config.rs` (no snapshot knobs, no
+  `validate_snapshot_gates()`; forwarding gate as the template),
+  `health.rs` (`/status` = `walHealthy` + `RecoveryStatus` with
+  `forwardTestMode` only), and `.track/events.jsonl` (ODB-RAFT-15 body:
+  gate hold/wait bounds, fixture gate-flip residual,
+  `trigger_snapshot_fixture`).
+- openraft 0.10.2 re-verification for D-9: `engine/handler/log_handler/mod.rs`
+  (`purge_log` accepts the purge in engine state before queueing
+  `Command::PurgeLog`; `calc_purge_upto` bounds), `core/raft_core.rs`
+  (`run_purge_log` → `purge().sto_write_logs()?` inside `run_command`
+  returning `Fatal`; `handle_state_machine_result` propagating
+  state-machine `Err` the same way),
+  `engine/handler/snapshot_handler/mod.rs` (`trigger_snapshot` drops
+  while building). Conclusion restated in §9.2: refusing purge remains
+  `Fatal`, and the D-9 surfaces (capability RPC, prober, latch file,
+  effective predicate) add no `Err` to `build_snapshot()` /
+  `install_snapshot()` / `get_current_snapshot()` / `purge()`.
 
 
 
