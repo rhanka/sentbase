@@ -79,9 +79,9 @@ Close the four minor findings from the round-2 cross-family review of ODB-RAFT-0
   - [x] Cap concurrent `AppendEntries` gate waiters and wait timeout in `handle_peer_rpc`, dropping/erring early instead of piling up.
   - [x] Bound post-acquisition `with_raft_state` and store lock under `append_entries_install_gate` in `validate_and_install_staged_snapshot`.
   - [x] Add regression test: waiter cap overflow, wait timeout, and post-acquisition hold timeout.
-- [ ] **Lot 4 — Finding 4 (P2-4): Preserve gate state in `trigger_snapshot_fixture`**
-  - [ ] Replace permanent `SnapshotGates::enabled()` mutation with a one-shot fixture build permit consumed in `try_create_snapshot_builder(false)`.
-  - [ ] Update doc comment and add regression test proving gate state is preserved for both `install_only()` and `disabled()`.
+- [x] **Lot 4 — Finding 4 (P2-4): Preserve gate state in `trigger_snapshot_fixture`**
+  - [x] Replace permanent `SnapshotGates::enabled()` mutation with a one-shot fixture build permit consumed in `try_create_snapshot_builder(false)`.
+  - [x] Update doc comment and add regression test proving gate state is preserved for both `install_only()` and `disabled()`.
 - [ ] **Lot 5 — Final validation**
   - [ ] `make lint`
   - [ ] `make test`

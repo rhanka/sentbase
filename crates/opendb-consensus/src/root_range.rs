@@ -1776,18 +1776,22 @@ impl RootRangePeerServer {
     /// Queue a manual snapshot build (lot 09b test surface, gated like
     /// `elect_fixture`). Submission only queues the request; the build
     /// runs under `SnapshotPolicy::Never` exactly like a manual trigger.
-    /// Temporarily opts into `SnapshotGates::enabled()` when builds are
-    /// off so pre-09e callers outside `opendb-consensus` still exercise
-    /// manual builds while `test-forward-auth` binaries rest in
-    /// `install_only()` by default (removed in lot 09f once `NodeConfig`
-    /// threads `SnapshotConfig`).
+    /// When local builds are disabled, grants a single one-shot build
+    /// permit consumed by `try_create_snapshot_builder(false)` without
+    /// mutating the persistent `SnapshotGates` (so `install_only()` or
+    /// `disabled()` gates remain intact after the trigger; removed in
+    /// lot 09f once `NodeConfig` threads `SnapshotConfig`).
     #[cfg(feature = "test-forward-auth")]
     pub async fn trigger_snapshot_fixture(&self) -> OpenDbResult<()> {
-        if !self.raft.snapshot_build_enabled() {
-            self.raft
-                .set_snapshot_gates(crate::raft::SnapshotGates::enabled());
-        }
-        self.raft.trigger_snapshot().await
+        self.raft.trigger_snapshot_fixture_one_shot().await
+    }
+
+    /// Inspect `(snapshots_permitted, snapshot_build_enabled)` on this
+    /// peer server (test observability for fixture gate preservation).
+    #[cfg(feature = "test-forward-auth")]
+    pub fn snapshot_gates_fixture(&self) -> (bool, bool) {
+        let gates = self.raft.snapshot_gates();
+        (gates.snapshots_permitted, gates.snapshot_build_enabled)
     }
 
     /// Queue a manual purge through openraft (lot 09d test surface):
@@ -3928,6 +3932,54 @@ mod tests {
             snapshot.replay().count,
             4,
             "bootstrap + create + two inserts"
+        );
+        peer.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn trigger_snapshot_fixture_preserves_default_install_only_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (range, peer) = rotation_node(dir.path()).await;
+        assert_eq!(peer.snapshot_gates_fixture(), (true, false));
+
+        let proposal = range.begin_proposal(Duration::from_secs(3)).await.unwrap();
+        let outcome = proposal
+            .commit(vec![fence_create("fixture_gate_t", 1)])
+            .await
+            .unwrap();
+        assert!(matches!(outcome, LeaderCommitOutcome { applied: true, .. }));
+
+        peer.trigger_snapshot_fixture().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if range.wal_watermark().await.unwrap().0 >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("trigger_snapshot_fixture builds and rotates WAL to generation 2");
+        assert_eq!(
+            peer.snapshot_gates_fixture(),
+            (true, false),
+            "trigger_snapshot_fixture must not permanently enable snapshot builds"
+        );
+
+        let proposal = range.begin_proposal(Duration::from_secs(3)).await.unwrap();
+        let outcome = proposal
+            .commit(vec![fence_create("fixture_gate_t2", 2)])
+            .await
+            .unwrap();
+        assert!(matches!(outcome, LeaderCommitOutcome { applied: true, .. }));
+        let gen_before = range.wal_watermark().await.unwrap().0;
+        peer.raft.trigger_snapshot().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            range.wal_watermark().await.unwrap().0,
+            gen_before,
+            "subsequent raw trigger_snapshot must stay blocked while builds are off"
         );
         peer.shutdown().await.unwrap();
     }
