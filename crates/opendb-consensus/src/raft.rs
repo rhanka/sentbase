@@ -34,12 +34,14 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(test, feature = "test-forward-auth"))]
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::fs;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio::time::Instant;
@@ -844,7 +846,9 @@ impl RootRangeRaftHarness {
 
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_transfer_timeout(&self, timeout: std::time::Duration) {
-        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         self.policy.transfer_timeout_ms.store(ms, Ordering::SeqCst);
     }
 
@@ -856,6 +860,25 @@ impl RootRangeRaftHarness {
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn snapshot_transfer_bytes_received(&self) -> u64 {
         self.policy.transfer_bytes_received.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_install_test_crash_stage(&self, stage: u8) {
+        self.store
+            .install_test_crash_stage
+            .store(stage, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_install_test_persist_fail_mode(&self, mode: u8) {
+        self.store
+            .install_test_persist_fail_mode
+            .store(mode, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn install_snapshot_call_count(&self) -> u64 {
+        self.store.install_snapshot_calls.load(Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -1106,7 +1129,7 @@ impl RootRangeRaftHarness {
         // Pre-check openraft's `following_handler` debug assertions
         // before observing or installing: a leader vote must be
         // committed and cannot come from this node itself.
-        if !header.vote.is_committed() {
+        if !header.vote.committed {
             return Err(OpenDbError::Storage(
                 "binary snapshot header carries an uncommitted vote".to_owned(),
             ));
@@ -1155,10 +1178,8 @@ impl RootRangeRaftHarness {
                 state.root_range.bootstrap_replica_node_ids.clone(),
             )
         };
-        let staging_path = temp_state_path(&snapshot_generation_path(
-            &snapshot_dir,
-            snap_log_id.index,
-        ));
+        let staging_path =
+            temp_state_path(&snapshot_generation_path(&snapshot_dir, snap_log_id.index));
         fs::create_dir_all(&snapshot_dir).await.map_err(|err| {
             OpenDbError::Storage(format!(
                 "create snapshot staging dir {}: {err}",
@@ -1292,14 +1313,14 @@ impl RootRangeRaftHarness {
                         end <= active.total_len && (max_bytes == 0 || end <= max_bytes)
                     });
                 if !valid {
+                    let expected_offset = active.next_offset;
+                    let expected_total = active.total_len;
                     let mut bad = slot.take().expect("active slot present");
                     drop(bad.file.take());
                     let _ = fs::remove_file(&bad.staging_path).await;
                     return Err(OpenDbError::Storage(format!(
-                        "snapshot chunk offset/length mismatch: offset={offset}, len={}, expected_offset={}, total_len={}",
-                        data.len(),
-                        active.next_offset,
-                        active.total_len
+                        "snapshot chunk offset/length mismatch: offset={offset}, len={}, expected_offset={expected_offset}, total_len={expected_total}",
+                        data.len()
                     )));
                 }
                 let file = active.file.as_mut().expect("staging file open");
@@ -1378,9 +1399,7 @@ impl RootRangeRaftHarness {
         {
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(format!(
-                "sync staged snapshot: {err}"
-            )));
+            return Err(OpenDbError::Storage(format!("sync staged snapshot: {err}")));
         }
 
         // Full strict decode + header/meta/bootstrap cross-check on a
@@ -1468,14 +1487,13 @@ impl RootRangeRaftHarness {
         // Check both `install_full_snapshot` panic preconditions via
         // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
         // divergent peer can never panic or stop `RaftCore`.
-        let node_id = self.node_id;
         let (local_committed, local_vote, is_leading) = match self
             .raft
             .with_raft_state(move |st| {
                 (
                     st.local_committed().cloned(),
                     *st.vote_ref(),
-                    st.is_leading(&node_id),
+                    st.server_state == openraft::ServerState::Leader,
                 )
             })
             .await
@@ -2129,7 +2147,9 @@ impl RootRangeRaftStore {
         Self::open_with_policy(
             root_range,
             data_dir,
-            Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::default_for_build())),
+            Arc::new(SnapshotRuntimePolicy::new(
+                SnapshotGates::default_for_build(),
+            )),
         )
         .await
     }
@@ -2269,6 +2289,33 @@ impl RootRangeRaftStore {
         }
     }
 
+    /// Consume the test-only install crash-point injection (`1` after I2,
+    /// `2` after I4.1, `3` after I4.2).
+    fn install_test_crash_stage_take(&self) -> u8 {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            self.install_test_crash_stage.swap(0, Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            0
+        }
+    }
+
+    /// Consume the test-only I4.3 closing-persist failure injection
+    /// (`1` pre-rename, `2` post-rename).
+    fn install_test_persist_failure_mode_take(&self) -> u8 {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            self.install_test_persist_fail_mode
+                .swap(0, Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            0
+        }
+    }
+
     /// Record one snapshot build failure (design section 12 rework
     /// item 3): every build-path error routes through here — the
     /// failure counter, `lastError`, and the build-slot release for
@@ -2390,7 +2437,7 @@ impl RootRangeRaftStoreState {
         // the suffix, then R3 publish/migrate — all before serving.
         let recovery_root = Arc::clone(&root_range);
         let recovery_path = state_path.clone();
-        let (recovery, persisted) = tokio::task::spawn_blocking(move || {
+        let (recovery, mut persisted) = tokio::task::spawn_blocking(move || {
             let verified =
                 validate_persisted_state_matches_wal(&recovery_root, &recovery_path, &persisted)?;
             Ok::<_, OpenDbError>((verified, persisted))
@@ -2413,7 +2460,46 @@ impl RootRangeRaftStoreState {
             wal_base: resolved_wal_base,
             wal_generation: resolved_generation,
             intent_resolved,
+            adopted_install,
         } = recovery;
+
+        let (
+            last_applied,
+            last_membership,
+            current_snapshot,
+            snapshot_base,
+            last_purged_log_id,
+            applied_normal_count,
+            rejections,
+            store_version,
+        ) = if let Some(adopted) = adopted_install {
+            persisted.logs.drop_prefix(adopted.last_applied.index);
+            (
+                Some(adopted.last_applied),
+                adopted.meta.last_membership.clone(),
+                Some(adopted.meta),
+                Some(adopted.snapshot_base),
+                Some(adopted.last_purged_log_id),
+                adopted.applied_normal_count,
+                BTreeMap::new(),
+                RAFT_STORE_VERSION_V3,
+            )
+        } else {
+            (
+                persisted.last_applied,
+                persisted.last_membership,
+                persisted.current_snapshot,
+                persisted.snapshot_base,
+                persisted.last_purged_log_id,
+                persisted.applied_normal_count,
+                persisted.rejections.unwrap_or_default(),
+                if persisted_version == RAFT_STORE_VERSION_V3 {
+                    RAFT_STORE_VERSION_V3
+                } else {
+                    RAFT_STORE_VERSION
+                },
+            )
+        };
 
         let mut state = Self {
             root_range,
@@ -2421,16 +2507,12 @@ impl RootRangeRaftStoreState {
             logs: persisted.logs,
             vote: persisted.vote,
             committed: persisted.committed,
-            last_applied: persisted.last_applied,
-            last_membership: persisted.last_membership,
-            current_snapshot: persisted.current_snapshot,
-            snapshot_base: persisted.snapshot_base,
+            last_applied,
+            last_membership,
+            current_snapshot,
+            snapshot_base,
             wal_base: resolved_wal_base,
-            store_version: if persisted_version == RAFT_STORE_VERSION_V3 {
-                RAFT_STORE_VERSION_V3
-            } else {
-                RAFT_STORE_VERSION
-            },
+            store_version,
             wal_generation: resolved_generation,
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
@@ -2442,10 +2524,10 @@ impl RootRangeRaftStoreState {
             completed_snapshot: None,
             watchdog_pending: false,
             snapshot_byte_threshold: 0,
-            last_purged_log_id: persisted.last_purged_log_id,
-            applied_normal_count: persisted.applied_normal_count,
+            last_purged_log_id,
+            applied_normal_count,
             applied_wal_len: Some(verified_wal_len),
-            rejections: persisted.rejections.unwrap_or_default(),
+            rejections,
             published: watch::Sender::new(PublishedPrefix::default()),
             apply_failed: false,
         };
@@ -2853,30 +2935,45 @@ fn group_disposition(
         .map_err(|error| error.to_string())
 }
 
+/// Snapshot state adopted in memory by R0'(a) when `commit.wal` has
+/// length 0 under a durable `pending_snapshot_install` intent (design
+/// §§8.3 I4, 8.6 R0'(a)). Applied to disk only at R3', after R1'(a)
+/// validates and decodes the snapshot file.
+struct AdoptedInstall {
+    meta: RootRangeSnapshotMeta,
+    snapshot_base: SnapshotBase,
+    last_applied: RootRangeLogId,
+    last_purged_log_id: RootRangeLogId,
+    applied_normal_count: usize,
+}
+
 /// The resolved startup candidate (design section 8.6 R0'-R3'): the
 /// verified file-relative WAL length, the recovered replay, and the
-/// `wal_base` / generation R0' resolved in memory. The caller
-/// performs the single R3' persist when an intent was resolved (or
-/// the document migrates from v1); nothing here mutates storage.
+/// `wal_base` / generation / adopted install R0' resolved in memory.
+/// The caller performs the single R3' persist when an intent was
+/// resolved (or the document migrates from v1); nothing here mutates
+/// storage.
 struct RecoveryOutcome {
     verified_wal_len: u64,
     replay: SemanticReplay,
     wal_base: Option<WalBase>,
     wal_generation: u64,
     intent_resolved: bool,
+    adopted_install: Option<AdoptedInstall>,
 }
 
-/// Design §3.4 R1, extended by R1'/R2' (design §8.6): R0' resolves a
-/// pending WAL rotation in memory by physical WAL length; R1'(a)
-/// decodes the selected snapshot; segment (b) validates the
-/// unrotated middle — (b1) genesis disposition recomputation while
-/// a genesis replay still exists (`wal_base` absent and no purge
-/// marker), otherwise (b2) strict-stream count/tail/CRC checks with
-/// no disposition recomputation — and segment (c) streams the
-/// retained suffix through exact `last_applied` against the
-/// snapshot replay (with the (b1) rebuild-agreement checks), matching
-/// the persisted rejection map over the suffix only. Any mismatch
-/// fails before the caller mutates storage (R2'/R3').
+/// Design §3.4 R1, extended by R0'-R3' (design §8.6): R0' resolves a
+/// pending snapshot install (a) or pending WAL rotation (b) in memory
+/// by physical WAL length without mutating disk; R1'(a) decodes the
+/// selected snapshot; segment (b) validates the unrotated middle —
+/// (b1) genesis disposition recomputation while a genesis replay still
+/// exists (`wal_base` absent and no purge marker), otherwise (b2)
+/// strict-stream count/tail/CRC checks with no disposition
+/// recomputation — and segment (c) streams the retained suffix through
+/// exact `last_applied` against the snapshot replay (with the (b1)
+/// rebuild-agreement checks), matching the persisted rejection map over
+/// the suffix only. Any mismatch fails before the caller mutates
+/// storage (R2'/R3').
 fn validate_persisted_state_matches_wal(
     root_range: &RootRange,
     state_path: &Path,
@@ -2890,7 +2987,7 @@ fn validate_persisted_state_matches_wal(
     };
     // `wal_generation` (design §7.1): generation 0 is the reserved
     // invalid watermark in any version; a v3 document must carry
-    // Some(generation >= 1); rotation only ever writes v3, so a
+    // Some(generation >= 1); rotation/install only ever write v3, so a
     // v1/v2 document carrying any generation other than 1 (which
     // the lazy-v3 discipline never produces) is rejected as in 09c.
     if persisted.wal_generation == Some(0) {
@@ -2917,31 +3014,18 @@ fn validate_persisted_state_matches_wal(
     // R0' (design §8.6): intents resolve in memory only — nothing is
     // persisted, truncated or unlinked here, so a crash before R3'
     // re-resolves the same durable intent from the same WAL length.
-    // A pending snapshot install is lot 09e and still refused; both
-    // intents set at once is corruption.
-    match (
-        persisted.pending_wal_rotation.is_some(),
-        persisted.pending_snapshot_install.is_some(),
-    ) {
-        (true, true) => {
-            return Err(corrupt(
-                "has both a pending WAL rotation and a pending snapshot install; at most one intent may be set"
-                    .to_owned(),
-            ));
-        }
-        (_, true) => {
-            return Err(corrupt(
-                "has a pending snapshot install; lot 09d startup requires no pending install (install is lot 09e)"
-                    .to_owned(),
-            ));
-        }
-        _ => {}
+    // Both intents set at once is corruption and fails before mutation.
+    if persisted.pending_wal_rotation.is_some() && persisted.pending_snapshot_install.is_some() {
+        return Err(corrupt(
+            "has both a pending WAL rotation and a pending snapshot install; at most one intent may be set"
+                .to_owned(),
+        ));
     }
 
     // Selection shape (design §7.1): `current_snapshot` and `snapshot_base`
     // come as a pair, and only in a v3 document. Exactly one half set, or
     // any selection marker in a v1/v2 document, fails before mutation.
-    let selected = match (&persisted.current_snapshot, &persisted.snapshot_base) {
+    let persisted_selected = match (&persisted.current_snapshot, &persisted.snapshot_base) {
         (Some(meta), Some(base)) => {
             if persisted.version != RAFT_STORE_VERSION_V3 {
                 return Err(corrupt(format!(
@@ -2959,48 +3043,119 @@ fn validate_persisted_state_matches_wal(
             )));
         }
     };
-    let selected_base = selected.map(|(_, base)| base);
-    let selected_log_id = selected.and_then(|(meta, _)| meta.last_log_id);
+    let persisted_selected_base = persisted_selected.map(|(_, base)| base);
+    let persisted_selected_log_id = persisted_selected.and_then(|(meta, _)| meta.last_log_id);
 
-    // Purge/selection and wal_base/selection invariants (design
-    // section 7.1), checked before mutation. Field-level agreement
-    // of a selection whose meta carries no log ID is left to the
-    // R1'(a) header cross-check below, which fails before mutation.
+    // Purge/selection and wal_base/selection invariants on the persisted
+    // document (design §7.1), checked before mutation.
     if let Some(purged) = persisted.last_purged_log_id {
-        match selected_log_id {
+        match persisted_selected_log_id {
             Some(ls) if purged <= ls => {}
             _ => {
                 return Err(corrupt(format!(
-                    "has purge marker {purged:?} ahead of its snapshot selection {selected_log_id:?}"
+                    "has purge marker {purged:?} ahead of its snapshot selection {persisted_selected_log_id:?}"
                 )));
             }
         }
     }
     if let Some(wal_base) = &persisted.wal_base {
-        match (selected_log_id, selected_base) {
+        match (persisted_selected_log_id, persisted_selected_base) {
             (Some(ls), Some(base))
                 if wal_base.log_id <= ls
                     && wal_base.applied_normal_count <= base.applied_normal_count
                     && wal_base.wal_abs_offset <= base.wal_abs_offset => {}
             _ => {
                 return Err(corrupt(format!(
-                    "has wal_base {:?} ahead of its snapshot selection {selected_log_id:?}",
+                    "has wal_base {:?} ahead of its snapshot selection {persisted_selected_log_id:?}",
                     wal_base.log_id
                 )));
             }
         }
     }
 
-    // R0'(b): decide the pending rotation by physical WAL length.
+    // R0'(a) and R0'(b): resolve the active intent in memory only.
     let mut resolved_wal_base = persisted.wal_base.clone();
     let mut resolved_generation = persisted_generation;
     let mut candidate_bound: Option<u64> = None;
     let mut intent_resolved = false;
-    if let Some(intent) = &persisted.pending_wal_rotation {
+    let mut adopted_install: Option<AdoptedInstall> = None;
+
+    if let Some(intent) = &persisted.pending_snapshot_install {
         intent_resolved = true;
-        let (RAFT_STORE_VERSION_V3, Some(ls), Some(base)) =
-            (persisted.version, selected_log_id, selected_base)
-        else {
+        if persisted.version != RAFT_STORE_VERSION_V3 {
+            return Err(corrupt(
+                "pending snapshot install requires format v3".to_owned(),
+            ));
+        }
+        let Some(intent_ls) = intent.meta.last_log_id else {
+            return Err(corrupt(
+                "pending snapshot install meta is missing last_log_id".to_owned(),
+            ));
+        };
+        if intent.snapshot_base.generation_index != intent_ls.index {
+            return Err(corrupt(format!(
+                "pending snapshot install generation_index {} disagrees with last_log_id {}",
+                intent.snapshot_base.generation_index, intent_ls
+            )));
+        }
+        if intent.snapshot_base.wal_abs_offset != 0 {
+            return Err(corrupt(format!(
+                "pending snapshot install snapshot_base.wal_abs_offset {} must be 0",
+                intent.snapshot_base.wal_abs_offset
+            )));
+        }
+        if persisted.applied_wal_len != Some(intent.old_wal_len) {
+            return Err(corrupt(format!(
+                "pending snapshot install old_wal_len {} disagrees with persisted applied_wal_len {:?}",
+                intent.old_wal_len, persisted.applied_wal_len
+            )));
+        }
+        let physical = root_range.wal.physical_len()?;
+        // Test `old_wal_len` FIRST (§§8.3 I4, 8.6 R0'(a)) so a hand-built
+        // `old_wal_len == 0` intent resolves to the old state without
+        // losing anything and lets the leader resend.
+        if physical == intent.old_wal_len {
+            candidate_bound = Some(intent.old_wal_len);
+        } else if physical == 0 && intent.old_wal_len > 0 {
+            let applied_normal_count = usize::try_from(intent.snapshot_base.applied_normal_count)
+                .map_err(|_| {
+                corrupt(
+                    "pending snapshot install applied_normal_count does not fit in memory"
+                        .to_owned(),
+                )
+            })?;
+            resolved_generation = persisted_generation.checked_add(1).ok_or_else(|| {
+                corrupt("wal_generation overflow adopting a pending snapshot install".to_owned())
+            })?;
+            resolved_wal_base = Some(WalBase {
+                log_id: intent_ls,
+                applied_normal_count: intent.snapshot_base.applied_normal_count,
+                wal_abs_offset: 0,
+            });
+            candidate_bound = Some(0);
+            let last_purged_log_id = persisted
+                .last_purged_log_id
+                .map_or(intent_ls, |purged| purged.max(intent_ls));
+            adopted_install = Some(AdoptedInstall {
+                meta: intent.meta.clone(),
+                snapshot_base: intent.snapshot_base.clone(),
+                last_applied: intent_ls,
+                last_purged_log_id,
+                applied_normal_count,
+            });
+        } else {
+            return Err(corrupt(format!(
+                "pending snapshot install cannot resolve: WAL length {physical} is neither old_wal_len {} nor 0",
+                intent.old_wal_len
+            )));
+        }
+    } else if let Some(intent) = &persisted.pending_wal_rotation {
+        intent_resolved = true;
+        let (RAFT_STORE_VERSION_V3, Some(ls), Some(base)) = (
+            persisted.version,
+            persisted_selected_log_id,
+            persisted_selected_base,
+        ) else {
             return Err(corrupt(
                 "pending WAL rotation requires a selected snapshot in format v3".to_owned(),
             ));
@@ -3055,6 +3210,25 @@ fn validate_persisted_state_matches_wal(
             )));
         }
     }
+
+    let selected = match &adopted_install {
+        Some(adopted) => Some((&adopted.meta, &adopted.snapshot_base)),
+        None => persisted_selected,
+    };
+    let selected_base = selected.map(|(_, base)| base);
+    let eff_last_applied = adopted_install
+        .as_ref()
+        .map(|adopted| Some(adopted.last_applied))
+        .unwrap_or(persisted.last_applied);
+    let eff_last_purged = adopted_install
+        .as_ref()
+        .map(|adopted| Some(adopted.last_purged_log_id))
+        .unwrap_or(persisted.last_purged_log_id);
+    let eff_applied_normal_count = adopted_install
+        .as_ref()
+        .map(|adopted| adopted.applied_normal_count)
+        .unwrap_or(persisted.applied_normal_count);
+
     let wal_unrotated = match (selected_base, &resolved_wal_base) {
         (Some(base), Some(wal_base)) => base
             .wal_abs_offset
@@ -3074,9 +3248,10 @@ fn validate_persisted_state_matches_wal(
         .unwrap_or(0);
     // (b1) is only available while the retained log still covers
     // genesis through `L_s`; every other selected shape is (b2).
-    let strict_stream_mode = selected.is_some()
-        && (resolved_wal_base.is_some() || persisted.last_purged_log_id.is_some());
+    let strict_stream_mode =
+        selected.is_some() && (resolved_wal_base.is_some() || eff_last_purged.is_some());
 
+    let empty_rejections = BTreeMap::new();
     let (bound, rejections) = if persisted.version == RAFT_STORE_VERSION_V1 {
         (None, None)
     } else {
@@ -3094,7 +3269,12 @@ fn validate_persisted_state_matches_wal(
                 persisted.version
             ))
         })?;
-        (Some(bound), Some(rejections))
+        let eff_rejections = if adopted_install.is_some() {
+            &empty_rejections
+        } else {
+            rejections
+        };
+        (Some(bound), Some(eff_rejections))
     };
 
     // The R0' candidate bound supersedes the persisted one only on
@@ -3184,16 +3364,15 @@ fn validate_persisted_state_matches_wal(
             state_path.display()
         ))
     };
-    if let Some(last_applied) = persisted.last_applied {
+    if let Some(last_applied) = eff_last_applied
+        && adopted_install.is_none()
+    {
         let mut last = None;
         // Contiguity runs from the first retained index (design
         // section 8.6 (c)): after the purge point when purged, from
         // genesis otherwise — never from `L_s.index + 1`, which
         // would refuse every KEEP_LOGS restart.
-        let expected_start = persisted
-            .last_purged_log_id
-            .map(|purged| purged.index + 1)
-            .unwrap_or(0);
+        let expected_start = eff_last_purged.map(|purged| purged.index + 1).unwrap_or(0);
         if let Some(first_retained) = persisted.logs.first_index()
             && first_retained != expected_start
         {
@@ -3454,10 +3633,7 @@ fn validate_persisted_state_matches_wal(
         // legitimately streams zero entries in (b2): the applied
         // prefix is covered by the snapshot + strict stream, and
         // contiguity has nothing left to contradict.
-        if last.is_none()
-            && strict_stream_mode
-            && persisted.last_purged_log_id == Some(last_applied)
-        {
+        if last.is_none() && strict_stream_mode && eff_last_purged == Some(last_applied) {
             last = Some(last_applied);
         }
         if last != Some(last_applied) {
@@ -3473,7 +3649,7 @@ fn validate_persisted_state_matches_wal(
         // the retained suffix proved the log side through
         // `last_applied` above).
         let ls_index = snapshot_index.expect("(b2) has a selected snapshot");
-        match persisted.last_applied {
+        match eff_last_applied {
             Some(last_applied) if last_applied.index >= ls_index => {}
             other => {
                 return Err(corrupt(format!(
@@ -3494,22 +3670,22 @@ fn validate_persisted_state_matches_wal(
     }
     let recovered = match suffix_prefix {
         Some(suffix) => {
-            if suffix.count != persisted.applied_normal_count {
+            if suffix.count != eff_applied_normal_count {
                 return Err(OpenDbError::Storage(format!(
                     "root range raft state {} reports {} applied normal records but snapshot plus retained suffix contains {}",
                     state_path.display(),
-                    persisted.applied_normal_count,
+                    eff_applied_normal_count,
                     suffix.count
                 )));
             }
             suffix
         }
         None => {
-            if prefix.count != persisted.applied_normal_count {
+            if prefix.count != eff_applied_normal_count {
                 return Err(OpenDbError::Storage(format!(
                     "root range raft state {} reports {} applied normal records but retained log contains {}",
                     state_path.display(),
-                    persisted.applied_normal_count,
+                    eff_applied_normal_count,
                     prefix.count
                 )));
             }
@@ -3529,6 +3705,7 @@ fn validate_persisted_state_matches_wal(
         wal_base: resolved_wal_base,
         wal_generation: resolved_generation,
         intent_resolved,
+        adopted_install,
     })
 }
 
@@ -4363,15 +4540,412 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         None
     }
 
-    /// Install is lot 09e: no transfer exists in lot 09c, so no snapshot
-    /// is ever offered for install. Local builds select durably (B5) and
-    /// startup restores that selection; receiving one stays refused.
+    /// State-machine snapshot install I1-I5 (design §8.3, Rule S-4/S-8):
+    /// - I1 (no store mutex): full strict ODS1 decode + header/meta/bootstrap
+    ///   cross-check (defense in depth; receiver already ran all peer checks
+    ///   in §8.2 before `install_full_snapshot`).
+    /// - I2: make the received generation durable as `snapshot-<index>.odsn`
+    ///   using the keep/overwrite rule (keep only a selected or actively lent
+    ///   same-index file whose verified header matches `meta.last_log_id` as
+    ///   a full ID; overwrite any unselected residue, unreadable file, or
+    ///   different-term same-index file).
+    /// - I3/I4: under the store mutex, check idempotent retry / non-regression
+    ///   and unfenced WAL, then replace `commit.wal` under install's dedicated
+    ///   `pending_snapshot_install` intent (skipping I4.1-I4.2 on the empty-WAL
+    ///   shortcut when `old_wal_len == 0`). Any failure of I4.3's closing
+    ///   persist — before or after its own rename — sets `apply_failed = true`.
+    ///   On success, atomically swap state, clear the completed slot (firing
+    ///   `completed_drained`), retire the prior generation, install the new
+    ///   applied view under `(wal_generation, 0)`, and publish.
+    /// - I5: return `Ok(())` only after I4's persist and publish.
     async fn install_snapshot(
         &mut self,
-        _meta: &RootRangeSnapshotMeta,
-        _snapshot: Self::SnapshotData,
+        meta: &RootRangeSnapshotMeta,
+        snapshot: Self::SnapshotData,
     ) -> Result<(), std::io::Error> {
-        Err(snapshots_disabled_error())
+        if !self.policy.snapshots_permitted() {
+            return Err(snapshots_disabled_error());
+        }
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        self.install_snapshot_calls.fetch_add(1, Ordering::SeqCst);
+
+        let last_log_id = meta
+            .last_log_id
+            .ok_or_else(|| storage_io_error("install snapshot meta has no last_log_id"))?;
+        let index = last_log_id.index;
+
+        let (state_path, configured_bootstrap) = {
+            let state = self.state.0.lock().await;
+            (
+                state.state_path.clone(),
+                state.root_range.bootstrap_replica_node_ids.clone(),
+            )
+        };
+        let dir = containing_dir(&state_path);
+        let generation_path = snapshot_generation_path(&dir, index);
+
+        // I1: decode off to the side without holding the store mutex.
+        let SnapshotFile {
+            file,
+            loan: _loan,
+            staging_path,
+        } = snapshot;
+        let expected_meta = meta.clone();
+        let dir_for_i1 = dir.clone();
+        let generation_for_i1 = generation_path.clone();
+        let std_file = file.into_std().await;
+        let (decoded, staging_path) = tokio::task::spawn_blocking(
+            move || -> Result<(snapshot::DecodedSnapshot, PathBuf), std::io::Error> {
+                use std::io::{Seek as _, SeekFrom};
+                let mut std_file = std_file;
+                std_file.seek(SeekFrom::Start(0))?;
+                let decoded = snapshot::decode(&mut std_file).map_err(std::io::Error::from)?;
+                if expected_meta.last_log_id != Some(decoded.header.last_log_id) {
+                    return Err(storage_io_error(format!(
+                        "install snapshot header last_log_id {} disagrees with meta {:?}",
+                        decoded.header.last_log_id, expected_meta.last_log_id
+                    )));
+                }
+                if decoded.header.last_membership != expected_meta.last_membership {
+                    return Err(storage_io_error(
+                        "install snapshot header last_membership disagrees with meta",
+                    ));
+                }
+                if decoded.header.bootstrap_replica_node_ids != configured_bootstrap {
+                    return Err(storage_io_error(format!(
+                        "install snapshot bootstrap_replica_node_ids {:?} differ from configured {configured_bootstrap:?}",
+                        decoded.header.bootstrap_replica_node_ids
+                    )));
+                }
+                if decoded.replay.count as u64 != decoded.header.applied_normal_count {
+                    return Err(storage_io_error(
+                        "install snapshot applied_normal_count disagrees with decoded replay",
+                    ));
+                }
+                let staging_path = match staging_path {
+                    Some(path) => path,
+                    None => {
+                        // Direct caller without a receiver staging file: copy
+                        // the verified stream into a synced staging file so I2
+                        // can rename it atomically.
+                        std::fs::create_dir_all(&dir_for_i1)?;
+                        let temp = temp_state_path(&generation_for_i1);
+                        let mut out = std::fs::OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&temp)?;
+                        std_file.seek(SeekFrom::Start(0))?;
+                        std::io::copy(&mut std_file, &mut out)?;
+                        out.sync_all()?;
+                        temp
+                    }
+                };
+                Ok((decoded, staging_path))
+            },
+        )
+        .await
+        .map_err(|err| storage_io_error(format!("install snapshot I1 decode task failed: {err}")))??;
+
+        let crash_stage = self.install_test_crash_stage_take();
+        let retired;
+        let drained_slot;
+        let cleared_watchdog;
+        {
+            let mut state = self.state.0.lock().await;
+            if state.apply_failed {
+                let _ = fs::remove_file(&staging_path).await;
+                return Err(storage_io_error(
+                    "Raft apply failed and the store requires recovery",
+                ));
+            }
+            // Non-regression / idempotent retry (design §8.3): refuse
+            // `L_s <= last_applied` with a success-shaped no-op only
+            // when `L_s == last_applied` as a full log ID, error otherwise.
+            if let Some(last_applied) = state.last_applied {
+                if last_applied == last_log_id {
+                    let _ = fs::remove_file(&staging_path).await;
+                    return Ok(());
+                }
+                if last_applied > last_log_id || last_applied.index >= last_log_id.index {
+                    let _ = fs::remove_file(&staging_path).await;
+                    return Err(storage_io_error(format!(
+                        "install snapshot {last_log_id} would not advance past last_applied {last_applied}"
+                    )));
+                }
+            }
+
+            // I2: keep an existing same-index file ONLY if it is already
+            // the selected generation or holds active loans (`loans > 0`)
+            // AND its verified header `last_log_id` equals `meta.last_log_id`
+            // as a full ID; overwrite every other residue.
+            let is_selected = state
+                .current_snapshot
+                .as_ref()
+                .and_then(|current| current.last_log_id)
+                == Some(last_log_id)
+                && state.current_snapshot_index == Some(index);
+            let is_lent = state
+                .snapshot_generations
+                .get(&index)
+                .is_some_and(|generation| generation.loan_count() > 0);
+            let mut kept_existing_file = false;
+            if (is_selected || is_lent) && generation_path.exists() {
+                let verify_path = generation_path.clone();
+                let verified_existing = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::File::open(&verify_path)?;
+                    snapshot::verify(file).map_err(std::io::Error::from)
+                })
+                .await;
+                if let Ok(Ok(existing_header)) = verified_existing
+                    && existing_header.last_log_id == last_log_id
+                {
+                    kept_existing_file = true;
+                }
+            }
+            if kept_existing_file {
+                let _ = fs::remove_file(&staging_path).await;
+            } else {
+                fs::create_dir_all(&dir).await.map_err(|err| {
+                    storage_io_error(format!(
+                        "create snapshot directory {}: {err}",
+                        dir.display()
+                    ))
+                })?;
+                if let Err(err) = fs::rename(&staging_path, &generation_path).await {
+                    let _ = fs::remove_file(&staging_path).await;
+                    return Err(storage_io_error(format!(
+                        "install snapshot I2 rename {} to {}: {err}",
+                        staging_path.display(),
+                        generation_path.display()
+                    )));
+                }
+                sync_directory(&generation_path, dir.clone())
+                    .await
+                    .map_err(apply_io_error)?;
+            }
+            if crash_stage == 1 {
+                return Err(storage_io_error(
+                    "injected crash after install_snapshot I2 (generation durable, state untouched)",
+                ));
+            }
+
+            // I3: require the WAL unfenced and prepare the replacement
+            // state without mutating in-memory state yet.
+            let wal = state.root_range.wal.clone();
+            let fenced =
+                wal.failure().is_some() || wal.recovery_fence_present().await.unwrap_or(true);
+            if fenced {
+                return Err(storage_io_error(
+                    "WAL is fenced (failure recorded or recovery fence present); install refused",
+                ));
+            }
+
+            let new_snapshot_base = SnapshotBase {
+                generation_index: index,
+                applied_normal_count: decoded.header.applied_normal_count,
+                wal_abs_offset: 0,
+                tail_tx_id: decoded.header.tail_tx_id,
+                tail_ts: decoded.header.tail_ts,
+                last_split: decoded.header.last_split,
+                last_merge: decoded.header.last_merge,
+                next_table_generation: decoded.header.next_table_generation,
+                bootstrap_replica_node_ids: decoded.header.bootstrap_replica_node_ids.clone(),
+            };
+            let new_wal_base = WalBase {
+                log_id: last_log_id,
+                applied_normal_count: decoded.header.applied_normal_count,
+                wal_abs_offset: 0,
+            };
+            let mut new_logs = state.logs.clone();
+            new_logs.drop_prefix(index);
+            let new_last_purged = Some(match state.last_purged_log_id {
+                Some(purged) if purged >= last_log_id => purged,
+                _ => last_log_id,
+            });
+            let new_generation = state.wal_generation + 1;
+
+            // I4: WAL replacement under `pending_snapshot_install`.
+            // Empty-WAL shortcut (§8.3 I4): when `old_wal_len == 0`
+            // (truncating any unapplied tail if present so physical
+            // length is 0), skip I4.1-I4.2 completely — never write
+            // an intent with `old_wal_len == 0`.
+            let old_wal_len = state.applied_wal_len.unwrap_or(0);
+            let physical_wal_len = wal.physical_len().map_err(apply_io_error)?;
+            if old_wal_len == 0 && physical_wal_len > 0 {
+                wal.truncate_and_sync(0).await.map_err(apply_io_error)?;
+            }
+            if old_wal_len > 0 {
+                // I4.1: persist `pending_snapshot_install` while keeping
+                // the old applied/selection/WAL state intact.
+                let mut intent_candidate = state.persisted_document();
+                intent_candidate.version = RAFT_STORE_VERSION_V3;
+                intent_candidate.wal_generation = Some(state.wal_generation);
+                intent_candidate.pending_snapshot_install = Some(PendingSnapshotInstall {
+                    meta: meta.clone(),
+                    snapshot_base: new_snapshot_base.clone(),
+                    old_wal_len,
+                });
+                let written =
+                    write_state_file_atomic_classified(&state.state_path.clone(), move |file| {
+                        RetainedLog::write_state(file, intent_candidate)
+                    })
+                    .await;
+                match written {
+                    Ok(updated_logs) => {
+                        state.logs = updated_logs;
+                    }
+                    Err(failure) if failure.renamed => {
+                        state.apply_failed = true;
+                        return Err(storage_io_error(format!(
+                            "I4.1 pending_snapshot_install persist failed after rename: {}",
+                            failure.error
+                        )));
+                    }
+                    Err(failure) => {
+                        return Err(storage_io_error(format!(
+                            "I4.1 pending_snapshot_install persist failed before rename: {}",
+                            failure.error
+                        )));
+                    }
+                }
+                if crash_stage == 2 {
+                    state.apply_failed = true;
+                    return Err(storage_io_error(
+                        "injected crash after install_snapshot I4.1 (intent durable, old WAL intact)",
+                    ));
+                }
+
+                // I4.2: stage an empty WAL (`commit.wal.rotate.tmp`, 0 bytes),
+                // `sync_all` it, rename over `commit.wal`, sync file + dir,
+                // and reset the `Wal` durable-length cache to 0.
+                let tmp_wal = dir.join("commit.wal.rotate.tmp");
+                let staged = async {
+                    let empty = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(&tmp_wal)
+                        .await?;
+                    empty.sync_all().await?;
+                    drop(empty);
+                    Ok::<_, std::io::Error>(())
+                }
+                .await;
+                if let Err(err) = staged {
+                    let _ = fs::remove_file(&tmp_wal).await;
+                    state.apply_failed = true;
+                    return Err(storage_io_error(format!(
+                        "I4.2 stage empty WAL failed: {err}"
+                    )));
+                }
+                if let Err(err) = wal.install_rotated_tmp(&tmp_wal, 0).await {
+                    state.apply_failed = true;
+                    return Err(storage_io_error(format!(
+                        "I4.2 rename empty WAL failed: {err}"
+                    )));
+                }
+                if crash_stage == 3 {
+                    state.apply_failed = true;
+                    return Err(storage_io_error(
+                        "injected crash after install_snapshot I4.2 (empty WAL renamed, closing persist missing)",
+                    ));
+                }
+            }
+
+            // I4.3: persist the final replacement state. ANY failure —
+            // before or after its own rename — sets `apply_failed = true`
+            // immediately (design §8.3 I4.3).
+            let mut final_candidate =
+                state.persisted_document_with(new_logs, BTreeMap::new(), new_last_purged);
+            final_candidate.version = RAFT_STORE_VERSION_V3;
+            final_candidate.last_applied = Some(last_log_id);
+            final_candidate.last_membership = meta.last_membership.clone();
+            final_candidate.current_snapshot = Some(meta.clone());
+            final_candidate.snapshot_base = Some(new_snapshot_base.clone());
+            final_candidate.wal_base = Some(new_wal_base.clone());
+            final_candidate.applied_normal_count = decoded.replay.count;
+            final_candidate.applied_wal_len = Some(0);
+            final_candidate.wal_generation = Some(new_generation);
+            final_candidate.pending_wal_rotation = None;
+            final_candidate.pending_snapshot_install = None;
+
+            let fail_mode = self.install_test_persist_failure_mode_take();
+            let written = if fail_mode == 1 {
+                Err(AtomicWriteError {
+                    error: OpenDbError::Storage(
+                        "injected pre-rename install closing persist failure".to_owned(),
+                    ),
+                    renamed: false,
+                })
+            } else {
+                let written =
+                    write_state_file_atomic_classified(&state.state_path.clone(), move |file| {
+                        RetainedLog::write_state(file, final_candidate)
+                    })
+                    .await;
+                inject_persist_failure_mode(written, fail_mode, "install closing persist")
+            };
+            let persisted_logs = match written {
+                Ok(logs) => logs,
+                Err(failure) => {
+                    state.apply_failed = true;
+                    return Err(storage_io_error(format!(
+                        "I4.3 closing persist failed (renamed={}): {}",
+                        failure.renamed, failure.error
+                    )));
+                }
+            };
+
+            // Atomic in-memory swap + publish (Rule S-4, I3/I4.3):
+            // clear any populated completed slot, retire prior
+            // generations (keeping lent ones readable), install the
+            // decoded replay under `(new_generation, 0)`, and publish.
+            state.logs = persisted_logs;
+            state.last_applied = Some(last_log_id);
+            state.last_membership = meta.last_membership.clone();
+            state.current_snapshot = Some(meta.clone());
+            state.snapshot_base = Some(new_snapshot_base);
+            state.wal_base = Some(new_wal_base);
+            state.store_version = RAFT_STORE_VERSION_V3;
+            state.wal_generation = new_generation;
+            state.last_purged_log_id = new_last_purged;
+            state.applied_normal_count = decoded.replay.count;
+            state.applied_wal_len = Some(0);
+            state.rejections.clear();
+            if kept_existing_file && let Some(existing) = state.snapshot_generations.get_mut(&index)
+            {
+                existing.meta = meta.clone();
+            } else {
+                state.snapshot_generations.insert(
+                    index,
+                    SnapshotGeneration {
+                        meta: meta.clone(),
+                        path: generation_path,
+                        loans: Arc::new(AtomicUsize::new(0)),
+                    },
+                );
+            }
+            state.current_snapshot_index = Some(index);
+            retired = reap_retired_generations(&mut state);
+            drained_slot = state.completed_snapshot.take().is_some();
+            cleared_watchdog = state.watchdog_pending;
+            state.watchdog_pending = false;
+            state
+                .root_range
+                .install_recovered_projection(decoded.replay, new_generation, 0)
+                .await;
+            state.publish();
+        }
+        unlink_retired_generations(retired).await;
+        if drained_slot {
+            self.completed_drained.notify_waiters();
+        }
+        if cleared_watchdog {
+            self.watchdog_notify.notify_waiters();
+        }
+        // I5: return success only after I4's persist and publish.
+        Ok(())
     }
 
     /// Return the current generation (design section 5.3): the in-process
@@ -5460,8 +6034,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             .policy
             .chunk_bytes()
             .min(option.snapshot_chunk_size().unwrap_or(usize::MAX))
-            .min(MAX_BINARY_SNAPSHOT_CHUNK_LEN)
-            .max(1);
+            .clamp(1, MAX_BINARY_SNAPSHOT_CHUNK_LEN);
 
         let transfer_seq = NEXT_SNAPSHOT_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
         let transfer_id = format!("tx-{transfer_seq}-{}-{}", self.target, last_log_id.index);
@@ -5748,9 +6321,10 @@ async fn read_binary_snapshot_frame(
     max_body_len: usize,
 ) -> OpenDbResult<(u8, Vec<u8>)> {
     let mut len_bytes = [0_u8; 4];
-    stream.read_exact(&mut len_bytes).await.map_err(|err| {
-        OpenDbError::Storage(format!("read binary snapshot frame length: {err}"))
-    })?;
+    stream
+        .read_exact(&mut len_bytes)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("read binary snapshot frame length: {err}")))?;
     let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
         OpenDbError::Storage(format!("binary snapshot frame length overflow: {err}"))
     })?;
@@ -5760,9 +6334,10 @@ async fn read_binary_snapshot_frame(
         )));
     }
     let mut kind = [0_u8; 1];
-    stream.read_exact(&mut kind).await.map_err(|err| {
-        OpenDbError::Storage(format!("read binary snapshot frame kind: {err}"))
-    })?;
+    stream
+        .read_exact(&mut kind)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("read binary snapshot frame kind: {err}")))?;
     let mut payload = vec![0_u8; len - 1];
     stream.read_exact(&mut payload).await.map_err(|err| {
         OpenDbError::Storage(format!("read binary snapshot frame payload: {err}"))
@@ -5786,17 +6361,17 @@ async fn write_binary_snapshot_frame(
     }
     let len = u32::try_from(body_len)
         .map_err(|err| OpenDbError::Storage(format!("binary snapshot frame length: {err}")))?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame length: {err}")))?;
+    stream.write_all(&len.to_be_bytes()).await.map_err(|err| {
+        OpenDbError::Storage(format!("write binary snapshot frame length: {err}"))
+    })?;
     stream
         .write_all(&[kind])
         .await
         .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame kind: {err}")))?;
-    stream.write_all(payload).await.map_err(|err| {
-        OpenDbError::Storage(format!("write binary snapshot frame payload: {err}"))
-    })
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame payload: {err}")))
 }
 
 async fn write_binary_snapshot_chunk(
@@ -5815,7 +6390,9 @@ async fn write_binary_snapshot_chunk(
     stream
         .write_all(&body_len.to_be_bytes())
         .await
-        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk length: {err}")))?;
+        .map_err(|err| {
+            OpenDbError::Storage(format!("write binary snapshot chunk length: {err}"))
+        })?;
     stream
         .write_all(&[BINARY_SNAPSHOT_KIND_CHUNK])
         .await
@@ -5823,7 +6400,9 @@ async fn write_binary_snapshot_chunk(
     stream
         .write_all(&offset.to_be_bytes())
         .await
-        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk offset: {err}")))?;
+        .map_err(|err| {
+            OpenDbError::Storage(format!("write binary snapshot chunk offset: {err}"))
+        })?;
     stream
         .write_all(data)
         .await
