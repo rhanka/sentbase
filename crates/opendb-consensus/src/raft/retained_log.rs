@@ -125,6 +125,12 @@ impl RetainedLog {
         self.entries.values().next_back().map(RetainedEntry::id)
     }
 
+    /// Number of retained entries (design §10.3 `/status`
+    /// `retainedLogEntries`).
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Sum of retained-entry encoded lengths for indices strictly after
     /// `index` (design §6.1 watchdog byte accounting: retained-log bytes
     /// since `L_s`). On-disk entries contribute their recorded `len`;

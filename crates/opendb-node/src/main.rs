@@ -91,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "test-forward-auth")]
     health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
     health_state.set_snapshot_test_mode(snapshot_config.snapshots_permitted);
+    // §10.3 `/status` snapshot blocks (09f-2): publish the initial
+    // snapshot status alongside the recovery status.
+    health_state.set_snapshot_status(opened_database.root_range().snapshot_status().await);
     let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
@@ -264,6 +267,9 @@ async fn maintain_recovery_status(
                 tracing::warn!(?error, "refresh recovery status failed");
             }
         }
+        // §10.3 `/status` snapshot blocks (09f-2): refresh beside the
+        // recovery status so build/rotation/cluster state stays current.
+        health_state.set_snapshot_status(shared.root_range().snapshot_status().await);
     }
 }
 
