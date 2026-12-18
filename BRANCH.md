@@ -71,10 +71,10 @@ Close the four minor findings from the round-2 cross-family review of ODB-RAFT-0
 - [x] **Lot 1 — Finding 3 (P2-3): Capture gate decision once per install (Rule S-8)**
   - [x] Stamp `install_permitted` once on `SnapshotFile` in receiver admission; honor it in `RaftStateMachine::install_snapshot`.
   - [x] Add regression test: gate flip between re-check and SM execution never returns `Err` to openraft.
-- [ ] **Lot 2 — Finding 1 (P2-1): Release install gate at SM entry and keep elections stable**
-  - [ ] Move write guard + epoch bump into `InstallGateRelease` on `SnapshotFile` released on `install_snapshot` entry (or `Drop`).
-  - [ ] Pause follower self-election during `install_full_snapshot` (restoring prior setting after post-install lease refresh) and document the trade-off vs etcd.
-  - [ ] Add regression test: 3-node cluster heartbeat/election stays stable across a slow SM install past election timeout.
+- [x] **Lot 2 — Finding 1 (P2-1): Release install gate at SM entry and keep elections stable**
+  - [x] Move write guard + epoch bump into `InstallGateRelease` on `SnapshotFile` released on `install_snapshot` entry (or `Drop`).
+  - [x] Pause follower self-election during `install_full_snapshot` (restoring prior setting after post-install lease refresh) and document the trade-off vs etcd.
+  - [x] Add regression test: 3-node cluster heartbeat/election stays stable across a slow SM install past election timeout.
 - [ ] **Lot 3 — Finding 2 (P2-2): Bound AppendEntries gate waiters and post-acquisition hold**
   - [ ] Cap concurrent `AppendEntries` gate waiters and wait timeout in `handle_peer_rpc`, dropping/erring early instead of piling up.
   - [ ] Bound post-acquisition `with_raft_state` and store lock under `append_entries_install_gate` in `validate_and_install_staged_snapshot`.

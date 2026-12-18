@@ -1003,6 +1003,11 @@ impl RootRangeRaftHarness {
         Arc::clone(&self.install_pre_core_pause).lock_owned().await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pause_during_install_snapshot(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.store.install_sm_pause).lock_owned().await
+    }
+
     pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1546,28 +1551,33 @@ impl RootRangeRaftHarness {
 
         // Acquire the exclusive gate against peer `AppendEntries`
         // forwarding BEFORE reading `local_committed()` via
-        // `with_raft_state`, and hold it until `install_full_snapshot`
-        // returns. Any `AppendEntries` started earlier has already
-        // completed inside `RaftCore` (so its commit update is visible
-        // to `with_raft_state`), and any arriving later waits until
-        // after `install_full_snapshot` returns. Combined with the
-        // pre-staging vote observation (which stepped this node down
-        // from any older leadership) and the single receiver slot,
-        // `local_committed()` cannot advance across the check-to-install
-        // window.
-        let _install_gate =
-            match tokio::time::timeout_at(deadline, self.append_entries_install_gate.write()).await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    drop(file);
-                    cleanup_staging(staging_path).await;
-                    return Err(OpenDbError::Storage(
-                        "timed out waiting to serialize snapshot install against AppendEntries"
-                            .to_owned(),
-                    ));
-                }
-            };
+        // `with_raft_state`, and transfer ownership of the write guard
+        // into `SnapshotFile` (`InstallGateRelease`) so it is released on
+        // the first line of `RaftStateMachine::install_snapshot` (or on
+        // drop if openraft skips SM install) — right after `RaftCore` has
+        // executed `FollowingHandler::install_full_snapshot` and passed
+        // both panic preconditions, and BEFORE the long SM I1-I4 decode
+        // and disk I/O runs. Any `AppendEntries` started earlier has
+        // already completed inside `RaftCore` (so its commit update is
+        // visible to `with_raft_state`), and any arriving during the
+        // pre-core window waits until `InstallGateRelease` bumps
+        // `snapshot_install_epoch` and drops the guard.
+        let install_gate = match tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&self.append_entries_install_gate).write_owned(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(
+                    "timed out waiting to serialize snapshot install against AppendEntries"
+                        .to_owned(),
+                ));
+            }
+        };
 
         // Check both `install_full_snapshot` panic preconditions via
         // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
@@ -1668,6 +1678,7 @@ impl RootRangeRaftHarness {
         }
 
         let staging_cleanup = staging_path.clone();
+        let election_pause = InstallElectionPause::enter(&self.raft);
         let install_res = self
             .raft
             .install_full_snapshot(
@@ -1679,12 +1690,34 @@ impl RootRangeRaftHarness {
                         loan: None,
                         staging_path: Some(staging_path),
                         install_permitted,
+                        install_gate: Some(InstallGateRelease::new(
+                            install_gate,
+                            Arc::clone(&self.snapshot_install_epoch),
+                        )),
                     },
                 },
             )
             .await;
-        self.snapshot_install_epoch.fetch_add(1, Ordering::SeqCst);
-        drop(_install_gate);
+        // Refresh the follower's leader lease before restoring automatic
+        // elections: openraft's `runtime_config().elect(true)` wakes RaftCore
+        // immediately and campaigns if `vote.expires_at(election_timeout)`
+        // elapsed while the SM install ran. One empty vote-observation
+        // AppendEntries touches `vote` for the installing leader (or returns
+        // a harmless `HigherVote` if a newer leader took over).
+        if let Ok(ref resp) = install_res
+            && resp.vote <= header.vote
+        {
+            let _ = self
+                .raft
+                .append_entries(AppendEntriesRequest {
+                    vote: header.vote,
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                })
+                .await;
+        }
+        election_pause.restore();
         // Remove staging if `install_full_snapshot` skipped calling
         // `install_snapshot` (e.g. UNVERIFIED-4 `L_s <= local_committed`)
         // or returned before I2 renamed it; `NotFound` is expected after
@@ -1842,6 +1875,100 @@ impl Drop for SnapshotLoan {
     }
 }
 
+/// Transfers exclusive ownership of `append_entries_install_gate` into
+/// `SnapshotFile` so the write lock is held ONLY across the pre-core
+/// `with_raft_state` -> `FollowingHandler::install_full_snapshot` TOCTOU
+/// window and released immediately on entry to
+/// `RaftStateMachine::install_snapshot` (before I1-I4 decode/fsync).
+/// `Drop` guarantees the epoch bump and guard release even when openraft
+/// skips `install_snapshot` (UNVERIFIED-4 `L_s <= local_committed`,
+/// higher-vote rejection, or shutdown).
+struct InstallGateRelease {
+    guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    epoch: Arc<AtomicU64>,
+}
+
+impl InstallGateRelease {
+    fn new(guard: tokio::sync::OwnedRwLockWriteGuard<()>, epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            guard: Some(guard),
+            epoch,
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            drop(guard);
+        }
+    }
+}
+
+impl Drop for InstallGateRelease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Temporarily pauses follower self-elections while `install_full_snapshot`
+/// runs, restoring the prior `is_elect_enabled()` state on exit.
+///
+/// Trade-off vs etcd's documented large-snapshot behaviour:
+/// etcd documents that applying a large snapshot blocks Raft message
+/// handling past the election timeout and advises operators to raise
+/// `--election-timeout` or rely on Pre-Vote so the installing follower
+/// does not disrupt the active leader. In `openraft 0.10.2`,
+/// `enable_pre_vote` defaults to `false` (`config.rs:85`) and
+/// `FollowingHandler::install_full_snapshot` enqueues
+/// `Command::PurgeLog { upto }` gated on `Condition::Snapshot { log_id }`
+/// at the head of `EngineOutput::commands` (`command.rs:439`,
+/// `engine_output.rs:95`). Even after releasing `append_entries_install_gate`
+/// upon SM entry, openraft postpones the `Command::Respond` of any heartbeat
+/// arriving mid-install behind that `PurgeLog`, and `HeartbeatWorker` keeps
+/// at most one heartbeat in flight until its reply arrives
+/// (`heartbeat/worker.rs:32`, `heartbeat_send.rs:83-88`). Consequently an
+/// install slower than `leader_lease + election_timeout` (~450-600 ms under
+/// default 50 ms / 150-300 ms timers) would still expire the follower's
+/// election timer and trigger a disruptive term-bumping election. Pausing
+/// `runtime_config().elect(false)` solely on the installing follower for
+/// the duration of `install_full_snapshot` avoids inflating cluster-wide
+/// failover timeouts while keeping the voter able to grant votes to a
+/// legitimate higher-term candidate if the leader actually fails mid-install
+/// (`runtime_config_handle.rs:102-104`).
+struct InstallElectionPause<'a> {
+    raft: &'a Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
+    restore_elect: bool,
+}
+
+impl<'a> InstallElectionPause<'a> {
+    fn enter(raft: &'a Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>) -> Self {
+        let was_enabled = raft.runtime_config().is_elect_enabled();
+        if was_enabled {
+            raft.runtime_config().elect(false);
+        }
+        Self {
+            raft,
+            restore_elect: was_enabled,
+        }
+    }
+
+    fn restore(mut self) {
+        if self.restore_elect {
+            self.restore_elect = false;
+            self.raft.runtime_config().elect(true);
+        }
+    }
+}
+
+impl Drop for InstallElectionPause<'_> {
+    fn drop(&mut self) {
+        if self.restore_elect {
+            self.restore_elect = false;
+            self.raft.runtime_config().elect(true);
+        }
+    }
+}
+
 /// The `SnapshotData` handle on all three sites (design section 5.3):
 /// forwards `AsyncRead + AsyncWrite + AsyncSeek + Unpin` to the inner
 /// file, positioned at offset 0 when lent for reading. `loan` is
@@ -1860,6 +1987,10 @@ struct SnapshotFile {
     /// `raft.install_full_snapshot`: once admitted, `install_snapshot`
     /// never returns `Err` for a later runtime gate flip (Rule S-8).
     install_permitted: bool,
+    /// Exclusive pre-core `AppendEntries` gate transferred from the
+    /// receiver and released immediately on `install_snapshot` entry
+    /// (or on drop if openraft skips SM install).
+    install_gate: Option<InstallGateRelease>,
 }
 
 impl SnapshotFile {
@@ -1870,6 +2001,7 @@ impl SnapshotFile {
             loan: None,
             staging_path: None,
             install_permitted: false,
+            install_gate: None,
         }
     }
 
@@ -1880,6 +2012,7 @@ impl SnapshotFile {
             loan: None,
             staging_path: Some(staging_path),
             install_permitted: false,
+            install_gate: None,
         }
     }
 }
@@ -1892,6 +2025,7 @@ impl Debug for SnapshotFile {
             .field("loaned", &self.loan.is_some())
             .field("staged", &self.staging_path.is_some())
             .field("install_permitted", &self.install_permitted)
+            .field("install_gate_held", &self.install_gate.is_some())
             .finish()
     }
 }
@@ -1978,6 +2112,7 @@ impl SnapshotGeneration {
             }),
             staging_path: None,
             install_permitted: false,
+            install_gate: None,
         })
     }
 }
@@ -2062,6 +2197,10 @@ struct RootRangeRaftStore {
     /// (pins UNVERIFIED-4 against the real openraft core).
     #[cfg(any(test, feature = "test-forward-auth"))]
     install_snapshot_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    install_sm_pause: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    install_sm_entered: Arc<Notify>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -2333,6 +2472,10 @@ impl RootRangeRaftStore {
             install_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             install_snapshot_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            install_sm_pause: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            install_sm_entered: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -4718,8 +4861,17 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
     async fn install_snapshot(
         &mut self,
         meta: &RootRangeSnapshotMeta,
-        snapshot: Self::SnapshotData,
+        mut snapshot: Self::SnapshotData,
     ) -> Result<(), std::io::Error> {
+        // Release the pre-core AppendEntries gate immediately upon SM entry:
+        // `RaftCore` has already run `FollowingHandler::install_full_snapshot`
+        // (including both panic assertions) and advanced `local_committed()`
+        // before dispatching `Command::InstallFullSnapshot` here, so holding
+        // the gate across I1-I4 decode and disk I/O would only starve peer
+        // RPCs and heartbeats.
+        if let Some(mut gate) = snapshot.install_gate.take() {
+            gate.release();
+        }
         // Receiver-admitted installs carry `install_permitted = true` captured
         // once before `install_full_snapshot` so a concurrent runtime gate flip
         // between admission and SM execution never returns `Err` to openraft
@@ -4730,6 +4882,11 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         }
         #[cfg(any(test, feature = "test-forward-auth"))]
         self.install_snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            self.install_sm_entered.notify_waiters();
+            let _sm_pause = self.install_sm_pause.lock().await;
+        }
 
         let last_log_id = meta
             .last_log_id
@@ -4752,6 +4909,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             loan: _loan,
             staging_path,
             install_permitted: _,
+            install_gate: _,
         } = snapshot;
         let expected_meta = meta.clone();
         let dir_for_i1 = dir.clone();
@@ -13697,6 +13855,153 @@ mod tests {
             "fresh write must apply cleanly after post-recheck gate flip"
         );
         follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_snapshot_sm_install_releases_gate_and_keeps_election_stable() {
+        let mut cluster = ThreeNodeCluster::start_with_gates(
+            [
+                SnapshotGates::enabled(),
+                SnapshotGates::install_only(),
+                SnapshotGates::install_only(),
+            ],
+            512,
+        )
+        .await;
+        let leader_id = cluster.wait_for_leader().await;
+        assert_eq!(leader_id, 0);
+
+        cluster
+            .submit_record(CommitRecord::root_bootstrap(vec![0, 1, 2]))
+            .await;
+        cluster.submit_record(snapshot_create_record(1, 10)).await;
+        cluster
+            .submit_record(snapshot_insert_record(2, 11, 1))
+            .await;
+        let leader = cluster.node(0);
+        let initial_idx = leader.published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&cluster.node(1), initial_idx).await;
+        wait_for_applied_index(&cluster.node(2), initial_idx).await;
+
+        // Stop follower 2, advance the quorum, snapshot and purge so follower 2
+        // must catch up via binary snapshot install upon restart.
+        cluster.stop_node(2).await;
+        for row in 2..=6_i64 {
+            cluster
+                .submit_record(snapshot_insert_record(row as u64 + 1, 10 + row as u64, row))
+                .await;
+        }
+        let snap_log_id = leader.published_prefix().last_applied.unwrap();
+        leader.trigger_snapshot_until(snap_log_id).await;
+        trigger_purge_until(&leader, snap_log_id.index).await;
+
+        // Restart follower 2 and arm both the pre-core and SM install pauses so
+        // we can enable automatic elections across all 3 nodes right before
+        // `install_full_snapshot` runs, then hold SM install well past
+        // openraft's default `leader_lease (300ms) + election_timeout_max (300ms)`.
+        cluster
+            .restart_node(2, SnapshotGates::install_only(), 512)
+            .await;
+        let follower1 = cluster.node(1);
+        let follower2 = cluster.node(2);
+        let pre_core_pause = follower2.pause_before_install_full_snapshot().await;
+        let sm_pause = follower2.pause_during_install_snapshot().await;
+        let pre_core_entered = follower2.install_pre_core_entered.notified();
+        let sm_entered = follower2.store.install_sm_entered.notified();
+        tokio::pin!(pre_core_entered, sm_entered);
+        pre_core_entered.as_mut().enable();
+        sm_entered.as_mut().enable();
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), pre_core_entered)
+            .await
+            .expect("follower 2 reached pre-core install window");
+
+        // Enable automatic elections on all voters (default 50ms heartbeat /
+        // 150-300ms election timeout / 300ms lease) and capture baseline term.
+        follower1.raft.runtime_config().elect(true);
+        follower2.raft.runtime_config().elect(true);
+        let term_before = leader.raft.metrics().borrow_watched().current_term;
+        assert_eq!(
+            leader.raft.metrics().borrow_watched().current_leader,
+            Some(0)
+        );
+
+        // Release pre-core pause so `install_full_snapshot` submits to RaftCore
+        // and enters `RaftStateMachine::install_snapshot`, where it parks on
+        // `sm_pause`.
+        drop(pre_core_pause);
+        tokio::time::timeout(std::time::Duration::from_secs(10), sm_entered)
+            .await
+            .expect("follower 2 entered SM install_snapshot");
+
+        // 1. `append_entries_install_gate` MUST already be released during SM
+        //    install so peer AppendEntries / heartbeats never block on our gate.
+        assert!(
+            follower2.append_entries_install_gate.try_read().is_ok(),
+            "append_entries_install_gate must be released on SM install entry, not held through I1-I4"
+        );
+
+        // 2. Simulate a large snapshot taking 900ms (> 600ms max election
+        //    deadline): follower 2 must not trigger a disruptive election or
+        //    bump the cluster term.
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!(
+            leader.raft.metrics().borrow_watched().current_term,
+            term_before,
+            "leader term must remain stable while follower executes a slow SM install"
+        );
+        assert_eq!(
+            leader.raft.metrics().borrow_watched().current_leader,
+            Some(0),
+            "leader 0 must remain leader throughout follower's slow SM install"
+        );
+        assert_eq!(
+            follower2.raft.metrics().borrow_watched().current_term,
+            term_before,
+            "installing follower must not bump its term during a slow SM install"
+        );
+        assert_eq!(
+            follower2.raft.metrics().borrow_watched().state,
+            openraft::ServerState::Follower,
+            "installing follower must stay a Follower during a slow SM install"
+        );
+
+        // 3. Let SM install finish; verify `elect` is restored, post-install
+        //    lease refresh prevents an immediate election spike, and fresh
+        //    writes replicate cleanly.
+        drop(sm_pause);
+        wait_for_applied_index(&follower2, snap_log_id.index).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !follower2.raft.runtime_config().is_elect_enabled() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("automatic elections restored on follower 2 after install completes");
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            leader.raft.metrics().borrow_watched().current_term,
+            term_before,
+            "cluster term must stay stable after install completes and elections re-enable"
+        );
+        assert_eq!(
+            follower2.raft.metrics().borrow_watched().current_term,
+            term_before,
+            "follower 2 term must stay stable after elections re-enable"
+        );
+        assert_eq!(
+            leader.raft.metrics().borrow_watched().current_leader,
+            Some(0),
+            "leader 0 must remain leader after follower 2 install completes"
+        );
+
+        cluster
+            .submit_record(snapshot_insert_record(8, 20, 7))
+            .await;
+        let final_idx = leader.published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&follower2, final_idx).await;
+        cluster.shutdown_all().await;
     }
 
     #[tokio::test]
