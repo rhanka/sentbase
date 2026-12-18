@@ -394,6 +394,7 @@ impl SnapshotClusterPolicyState {
         self.build_eligible = permitted
             && build_configured
             && self.snapshot_finalized()
+            && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
     }
 
@@ -408,6 +409,7 @@ impl SnapshotClusterPolicyState {
         let eligible = permitted
             && build_configured
             && self.snapshot_finalized()
+            && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
         eligible
             && self
@@ -433,7 +435,10 @@ impl SnapshotClusterPolicyState {
         let Some(latch) = &self.latch else {
             return Some("awaiting-voter-confirmation");
         };
-        if !self.snapshot_finalized() || Some(latch.membership_log_id) != applied_membership_id {
+        if !self.snapshot_finalized()
+            || self.latch_error.is_some()
+            || Some(latch.membership_log_id) != applied_membership_id
+        {
             return Some("membership-unconfirmed");
         }
         if self.snapshot_build_suppressed() {
@@ -8195,13 +8200,23 @@ fn plan_snapshot_cluster_latch_update(
                 .copied()
                 .filter(|v| !freshly_confirmed.contains(v))
                 .collect();
+            // Preserve unpersisted pending revocations across reply expiry
+            // until durably persisted or explicitly cleared by a fresh `1`
+            // (design §§9.2, 10.1, 12).
+            for &p in &st.pending_revocations {
+                if new_confirmed.contains(&p) && !freshly_confirmed.contains(&p) {
+                    new_revoked.insert(p);
+                }
+            }
             for &z in &explicit_zeros {
                 if new_confirmed.contains(&z) {
                     new_revoked.insert(z);
                 }
             }
             if !new_confirmed.is_empty()
-                && (new_confirmed != cur.confirmed_voters || new_revoked != cur.revoked_voters)
+                && (new_confirmed != cur.confirmed_voters
+                    || new_revoked != cur.revoked_voters
+                    || st.latch_error.is_some())
             {
                 st.pending_revocations = new_revoked
                     .difference(&cur.revoked_voters)
@@ -18301,6 +18316,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prober_failed_revocation_write_stays_paused_across_zero_expiry() {
+        let dir = tempfile::tempdir().expect("revocation expiry tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let clock = ManualProberClock::new(10_000);
+        let prober_cfg = SnapshotProberConfig {
+            freshness_window: std::time::Duration::from_secs(30),
+            ..SnapshotProberConfig::default()
+        };
+        let write_lock = tokio::sync::Mutex::new(());
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let latch1 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch1,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // Explicit `0` from voter 1 followed by a failed revocation rewrite.
+        clock.advance(std::time::Duration::from_secs(1));
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 0,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let revoke_plan = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("revocation rewrite planned");
+        assert_eq!(revoke_plan.revoked_voters, BTreeSet::from([1]));
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            revoke_plan,
+            || Some(m1),
+            LATCH_CRASH_L1_BEFORE_SYNC,
+        )
+        .await;
+        assert!(policy.latch_error().is_some());
+        assert!(!policy.build_eligible());
+        assert!(!policy.effective_snapshot_build_enabled());
+
+        // Advance manual clock past the 30s freshness window so voter 1's `0`
+        // reply expires while the disk failure is still unresolved.
+        clock.advance(std::time::Duration::from_secs(60));
+        let retry_plan = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("expired 0 reply must NOT drop unpersisted revocation or lift pause");
+        assert_eq!(retry_plan.revoked_voters, BTreeSet::from([1]));
+        assert!(policy.latch_error().is_some());
+        assert!(
+            !policy.build_eligible(),
+            "build_eligible must remain false while latchError/pending revocation is unresolved"
+        );
+        assert!(!policy.effective_snapshot_build_enabled());
+        let st = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(st.confirmed_voters, vec![0]);
+        assert_eq!(st.build_inactive_reason, Some("membership-unconfirmed"));
+        assert_eq!(st.peers[0].state, "unknown");
+
+        // Retry finally succeeds: clears `latchError` and durably persists revocation.
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            retry_plan,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(policy.latch_error(), None);
+        assert!(!policy.build_eligible());
+        let on_disk = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_disk.revoked_voters, BTreeSet::from([1]));
+
+        // Even if a subsequent latch write error leaves `update_pending = false`,
+        // `latch_error.is_some()` itself keeps builds ineligible until a durable
+        // rewrite clears it.
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let restore_plan = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            restore_plan,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+        {
+            let mut st = policy.lock_cluster();
+            st.latch_error = Some("injected latch write failure".to_owned());
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(!policy.build_eligible());
+        assert!(!policy.effective_snapshot_build_enabled());
+        // Planning with `latch_error.is_some()` schedules a rewrite even when
+        // confirmed/revoked sets match disk so recovery can clear `latchError`.
+        let recovery_plan = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("latchError must schedule a durable rewrite to clear itself");
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            recovery_plan,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(policy.latch_error(), None);
+        assert!(policy.build_eligible());
+    }
+
+    #[tokio::test]
     async fn three_node_mixed_cluster_blocks_until_third_voter_advertises_one_and_stays_never_in_09f1()
      {
         // Real 3-node cluster on real TCP peer listeners:
@@ -19109,6 +19327,17 @@ mod tests {
         assert!(!pending.snapshot_finalized());
         assert_eq!(
             pending.build_inactive_reason(true, true, Some(m1)),
+            Some("membership-unconfirmed")
+        );
+
+        // 6b. Latched, latch_error set -> ineligible and membership-unconfirmed.
+        let mut latch_err = st.clone();
+        latch_err.latch_error = Some("disk full".to_owned());
+        latch_err.recompute_build_eligible(true, true);
+        assert!(!latch_err.build_eligible);
+        assert!(!latch_err.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(
+            latch_err.build_inactive_reason(true, true, Some(m1)),
             Some("membership-unconfirmed")
         );
 
