@@ -148,6 +148,12 @@ impl SnapshotGates {
 struct SnapshotRuntimePolicy {
     snapshots_permitted: AtomicBool,
     snapshot_build_enabled: AtomicBool,
+    /// One-shot fixture build override granted by `trigger_snapshot_fixture()`
+    /// so a single manual build can run without mutating the persistent
+    /// `SnapshotGates`; consumed atomically on `try_create_snapshot_builder(false)`
+    /// Case-3 preflight and cleared by any explicit `set_gates()` call.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fixture_one_shot_build_permit: AtomicBool,
     chunk_bytes: AtomicUsize,
     max_bytes: AtomicU64,
     transfer_timeout_ms: AtomicU64,
@@ -162,6 +168,8 @@ impl SnapshotRuntimePolicy {
             snapshot_build_enabled: AtomicBool::new(
                 gates.snapshots_permitted && gates.snapshot_build_enabled,
             ),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            fixture_one_shot_build_permit: AtomicBool::new(false),
             chunk_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_CHUNK_BYTES),
             max_bytes: AtomicU64::new(0),
             transfer_timeout_ms: AtomicU64::new(DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS),
@@ -179,6 +187,16 @@ impl SnapshotRuntimePolicy {
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
+    fn gates(&self) -> SnapshotGates {
+        let snapshots_permitted = self.snapshots_permitted();
+        SnapshotGates {
+            snapshots_permitted,
+            snapshot_build_enabled: snapshots_permitted
+                && self.snapshot_build_enabled.load(Ordering::SeqCst),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
     fn set_gates(&self, gates: SnapshotGates) {
         self.snapshots_permitted
             .store(gates.snapshots_permitted, Ordering::SeqCst);
@@ -186,6 +204,26 @@ impl SnapshotRuntimePolicy {
             gates.snapshots_permitted && gates.snapshot_build_enabled,
             Ordering::SeqCst,
         );
+        self.fixture_one_shot_build_permit
+            .store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn grant_fixture_one_shot_build_permit(&self) {
+        self.fixture_one_shot_build_permit
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn clear_fixture_one_shot_build_permit(&self) {
+        self.fixture_one_shot_build_permit
+            .store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn take_fixture_one_shot_build_permit(&self) -> bool {
+        self.fixture_one_shot_build_permit
+            .swap(false, Ordering::SeqCst)
     }
 
     fn chunk_bytes(&self) -> usize {
@@ -892,6 +930,24 @@ impl RootRangeRaftHarness {
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn snapshot_gates(&self) -> SnapshotGates {
+        self.policy.gates()
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn trigger_snapshot_fixture_one_shot(&self) -> OpenDbResult<()> {
+        let granted = !self.policy.snapshot_build_enabled();
+        if granted {
+            self.policy.grant_fixture_one_shot_build_permit();
+        }
+        let result = self.trigger_snapshot().await;
+        if result.is_err() && granted {
+            self.policy.clear_fixture_one_shot_build_permit();
+        }
+        result
+    }
+
+    #[cfg(test)]
     pub(crate) fn snapshot_build_enabled(&self) -> bool {
         self.policy.snapshot_build_enabled()
     }
@@ -4878,11 +4934,21 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         }
 
         // Case 3 preflight (design §6.3, §§9.2/10.1): builds require
-        // `snapshot_build_enabled()`. Nothing-to-build / gated outcomes
-        // record `lastError` and consume the watchdog flag so the
-        // forwarder cannot spin; they return `None` without counting a
-        // build failure.
-        if !self.policy.snapshot_build_enabled() {
+        // `snapshot_build_enabled()` (or a single one-shot fixture trigger
+        // permit in test/fixture builds). Nothing-to-build / gated outcomes
+        // record `lastError` and consume the watchdog flag so the forwarder
+        // cannot spin; they return `None` without counting a build failure.
+        let build_allowed = self.policy.snapshot_build_enabled() || {
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            {
+                self.policy.take_fixture_one_shot_build_permit()
+            }
+            #[cfg(not(any(test, feature = "test-forward-auth")))]
+            {
+                false
+            }
+        };
+        if !build_allowed {
             state.snapshot_last_error =
                 Some("root range raft snapshot building is disabled".to_owned());
             state.watchdog_pending = false;
@@ -14459,6 +14525,130 @@ mod tests {
             .expect("default single-node harness");
         assert!(harness.policy.snapshots_permitted());
         assert!(!harness.snapshot_build_enabled());
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trigger_snapshot_fixture_one_shot_preserves_install_only_and_disabled_gates() {
+        let dir = tempfile::tempdir().expect("p2-4 fixture gate restore tempdir");
+        let harness = RootRangeRaftHarness::new_single_node(0, dir.path())
+            .await
+            .expect("default single-node harness");
+        harness.initialize_cluster().await.unwrap();
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(harness.snapshot_gates(), SnapshotGates::install_only());
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(2, 11, 1)).await;
+        let first_covered = harness.published_prefix().last_applied.unwrap();
+
+        // Trigger a one-shot fixture build while resting in `install_only()`:
+        // the build completes, yet persistent gates stay `install_only()`.
+        harness
+            .trigger_snapshot_fixture_one_shot()
+            .await
+            .expect("one-shot fixture trigger succeeds");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|meta| meta.last_log_id)
+                    == Some(first_covered)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("one-shot fixture build completes and selects snapshot");
+        assert_eq!(
+            harness.snapshot_gates(),
+            SnapshotGates::install_only(),
+            "trigger_snapshot_fixture must preserve install_only gates"
+        );
+
+        // A subsequent plain trigger without the fixture one-shot must still
+        // be refused because `snapshot_build_enabled` remained false.
+        submit_snapshot_record(&harness, snapshot_insert_record(3, 12, 2)).await;
+        harness.trigger_snapshot().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .snapshot_last_error
+                    .as_deref()
+                    == Some("root range raft snapshot building is disabled")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("subsequent plain trigger must remain blocked after one-shot fixture trigger");
+        assert_eq!(
+            harness
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .current_snapshot
+                .as_ref()
+                .and_then(|meta| meta.last_log_id),
+            Some(first_covered),
+            "no second snapshot built while snapshot_build_enabled is false"
+        );
+
+        // Same guarantee when starting from `SnapshotGates::disabled()`:
+        // neither `snapshots_permitted` nor `snapshot_build_enabled` leaks on.
+        harness.set_snapshot_gates(SnapshotGates::disabled());
+        let second_covered = harness.published_prefix().last_applied.unwrap();
+        harness
+            .trigger_snapshot_fixture_one_shot()
+            .await
+            .expect("one-shot fixture trigger from disabled gates");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|meta| meta.last_log_id)
+                    == Some(second_covered)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("one-shot build completes from disabled gates");
+        assert_eq!(
+            harness.snapshot_gates(),
+            SnapshotGates::disabled(),
+            "trigger_snapshot_fixture must preserve disabled gates without leaking snapshots_permitted"
+        );
+
         harness.shutdown().await.unwrap();
     }
 }
