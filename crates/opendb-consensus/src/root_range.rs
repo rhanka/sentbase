@@ -1796,6 +1796,27 @@ impl RootRangePeerServer {
         self.raft.purged_log_id_fixture().await
     }
 
+    /// Configure snapshot capability gates on this peer server for
+    /// multi-node fixture tests (lot 09e, design §§9.2/10.1).
+    #[cfg(feature = "test-forward-auth")]
+    pub fn set_snapshot_gates_fixture(
+        &self,
+        snapshots_permitted: bool,
+        snapshot_build_enabled: bool,
+    ) {
+        self.raft.set_snapshot_gates(crate::raft::SnapshotGates {
+            snapshots_permitted,
+            snapshot_build_enabled,
+        });
+    }
+
+    /// Total binary snapshot payload bytes received by this peer server
+    /// (lot 09e test observability).
+    #[cfg(feature = "test-forward-auth")]
+    pub fn snapshot_transfer_bytes_received_fixture(&self) -> u64 {
+        self.raft.snapshot_transfer_bytes_received()
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn pause_fixture_apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await

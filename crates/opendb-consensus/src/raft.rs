@@ -34,9 +34,9 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(test, feature = "test-forward-auth"))]
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::AtomicU8;
 use std::task::{Context, Poll};
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -46,6 +46,174 @@ use tokio::time::Instant;
 
 const MAX_RAFT_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_RAFT_COMMAND_LEN: usize = 15 * 1024 * 1024;
+/// Binary snapshot connection prologue and frame framing (design §§8.1, 10.1):
+/// a legal JSON RPC frame has 4-byte BE length <= 16 MiB (`0x0100_0000`), so
+/// its first byte is `0x00` or `0x01` and `first_byte == b'S'` (`0x53`) is an
+/// unambiguous dispatch. Each binary frame is 4-byte BE length + 1-byte kind
+/// (`H` header JSON, `C` chunk with 8-byte BE offset + raw bytes, `A` ack
+/// JSON), leaving `MAX_RAFT_RPC_FRAME_LEN - 13` max bytes per chunk payload.
+const BINARY_SNAPSHOT_MAGIC: u8 = b'S';
+const BINARY_SNAPSHOT_PROTOCOL_VERSION: u8 = 1;
+const BINARY_SNAPSHOT_KIND_HEADER: u8 = b'H';
+const BINARY_SNAPSHOT_KIND_CHUNK: u8 = b'C';
+const BINARY_SNAPSHOT_KIND_ACK: u8 = b'A';
+const BINARY_SNAPSHOT_ENVELOPE_LEN: usize = 13;
+const MAX_BINARY_SNAPSHOT_CHUNK_LEN: usize = MAX_RAFT_RPC_FRAME_LEN - BINARY_SNAPSHOT_ENVELOPE_LEN;
+const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
+const DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS: u64 = 300_000;
+const MIN_SNAPSHOT_FILE_LEN: u64 = 16 + 12;
+
+static NEXT_SNAPSHOT_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Snapshot capability gates (design §§9.2, 10.1, Rule S-7):
+/// - `snapshots_permitted`: allows receiver, `install_snapshot`, and
+///   binary snapshot dispatch. When false (shipping default until
+///   ODB-RAFT-11 / lot 09f config), the peer listener keeps the exact
+///   pre-lot JSON `InstallSnapshot` refusal and serves no binary
+///   dispatch; startup still loads any already-selected v3 snapshot.
+/// - `snapshot_build_enabled`: implies `snapshots_permitted`; drives
+///   local builds (`try_create_snapshot_builder(false)`), watchdog,
+///   and `full_snapshot` sending. `RaftLogStorage::purge` NEVER reads
+///   either predicate (§7.2, Rule S-8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotGates {
+    pub snapshots_permitted: bool,
+    pub snapshot_build_enabled: bool,
+}
+
+impl SnapshotGates {
+    #[allow(dead_code)]
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            snapshots_permitted: false,
+            snapshot_build_enabled: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn install_only() -> Self {
+        Self {
+            snapshots_permitted: true,
+            snapshot_build_enabled: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn enabled() -> Self {
+        Self {
+            snapshots_permitted: true,
+            snapshot_build_enabled: true,
+        }
+    }
+
+    const fn default_for_build() -> Self {
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        {
+            Self::enabled()
+        }
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        {
+            Self::disabled()
+        }
+    }
+}
+
+/// Shared runtime snapshot policy threaded into the harness, store,
+/// and TCP network client so gate flips and transfer knobs stay
+/// consistent across sender, receiver, and state machine.
+#[derive(Debug)]
+struct SnapshotRuntimePolicy {
+    snapshots_permitted: AtomicBool,
+    snapshot_build_enabled: AtomicBool,
+    chunk_bytes: AtomicUsize,
+    max_bytes: AtomicU64,
+    transfer_timeout_ms: AtomicU64,
+    transfer_bytes_sent: AtomicU64,
+    transfer_bytes_received: AtomicU64,
+}
+
+impl SnapshotRuntimePolicy {
+    fn new(gates: SnapshotGates) -> Self {
+        Self {
+            snapshots_permitted: AtomicBool::new(gates.snapshots_permitted),
+            snapshot_build_enabled: AtomicBool::new(
+                gates.snapshots_permitted && gates.snapshot_build_enabled,
+            ),
+            chunk_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_CHUNK_BYTES),
+            max_bytes: AtomicU64::new(0),
+            transfer_timeout_ms: AtomicU64::new(DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS),
+            transfer_bytes_sent: AtomicU64::new(0),
+            transfer_bytes_received: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshots_permitted(&self) -> bool {
+        self.snapshots_permitted.load(Ordering::SeqCst)
+    }
+
+    fn snapshot_build_enabled(&self) -> bool {
+        self.snapshots_permitted() && self.snapshot_build_enabled.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn set_gates(&self, gates: SnapshotGates) {
+        self.snapshots_permitted
+            .store(gates.snapshots_permitted, Ordering::SeqCst);
+        self.snapshot_build_enabled.store(
+            gates.snapshots_permitted && gates.snapshot_build_enabled,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+            .load(Ordering::SeqCst)
+            .clamp(1, MAX_BINARY_SNAPSHOT_CHUNK_LEN)
+    }
+
+    fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::SeqCst)
+    }
+
+    fn transfer_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.transfer_timeout_ms.load(Ordering::SeqCst).max(1))
+    }
+}
+
+/// Single active incoming snapshot transfer held in the harness (not
+/// inside the store mutex, so chunk staging never blocks apply;
+/// design §8.2).
+#[derive(Debug)]
+struct ActiveSnapshotTransfer {
+    transfer_id: String,
+    vote: RootRangeVote,
+    staging_path: PathBuf,
+    file: Option<fs::File>,
+    next_offset: u64,
+    total_len: u64,
+    deadline: Instant,
+    installing: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinarySnapshotHeader {
+    transfer_id: String,
+    vote: RootRangeVote,
+    meta: RootRangeSnapshotMeta,
+    total_len: u64,
+    file_crc32: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinarySnapshotAck {
+    vote: RootRangeVote,
+    /// True only on the final ack sent after `raft.install_full_snapshot`
+    /// returns (design §§2.5, 8.1). Intermediate chunk acks and higher-vote
+    /// refusals carry `false`.
+    installed: bool,
+}
 /// Design §3.4: state format v2 adds `applied_wal_len` (`W`) and the
 /// rejection map keyed by full log ID. Format v1 documents still load and
 /// migrate at startup (R1 derives `W`, R3 persists v2). Format v3 (design
@@ -131,9 +299,14 @@ pub(crate) struct RaftWriteFence {
 }
 
 pub(crate) struct RootRangeRaftHarness {
+    node_id: OpenDbRaftNodeId,
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     store: RootRangeRaftStore,
+    policy: Arc<SnapshotRuntimePolicy>,
+    /// Single active incoming transfer slot (design §8.2): lives on the
+    /// harness outside the store mutex so chunk staging never blocks apply.
+    snapshot_receiver: Arc<tokio::sync::Mutex<Option<ActiveSnapshotTransfer>>>,
     published: watch::Receiver<PublishedPrefix>,
     /// Section 6.3 B6 completion forwarder: owned by the harness, signalled
     /// and joined by `shutdown()` so no task outlives the harness.
@@ -148,14 +321,32 @@ impl RootRangeRaftHarness {
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     ) -> OpenDbResult<Self> {
+        Self::new_with_snapshot_gates(
+            node_id,
+            data_dir,
+            members,
+            SnapshotGates::default_for_build(),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_snapshot_gates(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        gates: SnapshotGates,
+    ) -> OpenDbResult<Self> {
         let data_dir = data_dir.as_ref();
+        let policy = Arc::new(SnapshotRuntimePolicy::new(gates));
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             data_dir,
             crate::root_range::RootRangeAuthority::Standalone,
             bootstrap_replica_node_ids,
         );
-        let mut store = RootRangeRaftStore::open(root_range.clone(), data_dir).await?;
+        let mut store =
+            RootRangeRaftStore::open_with_policy(root_range.clone(), data_dir, Arc::clone(&policy))
+                .await?;
         store.builder_node_id = node_id;
         let published = store.state.0.lock().await.published.subscribe();
         let harness_store = store.clone();
@@ -164,7 +355,9 @@ impl RootRangeRaftHarness {
         let raft = Raft::new(
             node_id,
             config,
-            TcpRaftNetworkFactory,
+            TcpRaftNetworkFactory {
+                policy: Arc::clone(&policy),
+            },
             log_store,
             state_machine,
         )
@@ -185,9 +378,12 @@ impl RootRangeRaftHarness {
         ));
 
         Ok(Self {
+            node_id,
             raft,
             members,
             store: harness_store,
+            policy,
+            snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
             published,
             snapshot_forwarder_handle: std::sync::Mutex::new(Some(snapshot_forwarder_handle)),
             snapshot_forwarder_shutdown,
@@ -629,6 +825,40 @@ impl RootRangeRaftHarness {
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_snapshot_gates(&self, gates: SnapshotGates) {
+        self.policy.set_gates(gates);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_snapshot_chunk_bytes(&self, chunk_bytes: usize) {
+        self.policy.chunk_bytes.store(
+            chunk_bytes.clamp(1, MAX_BINARY_SNAPSHOT_CHUNK_LEN),
+            Ordering::SeqCst,
+        );
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_snapshot_max_bytes(&self, max_bytes: u64) {
+        self.policy.max_bytes.store(max_bytes, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn set_snapshot_transfer_timeout(&self, timeout: std::time::Duration) {
+        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.policy.transfer_timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn snapshot_transfer_bytes_sent(&self) -> u64 {
+        self.policy.transfer_bytes_sent.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) fn snapshot_transfer_bytes_received(&self) -> u64 {
+        self.policy.transfer_bytes_received.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_build_max_bytes(&self, limit: u64) {
         self.store
             .snapshot_test_max_bytes
@@ -725,7 +955,38 @@ impl RootRangeRaftHarness {
     }
 
     async fn handle_peer_rpc(&self, mut stream: TcpStream) -> OpenDbResult<()> {
-        match read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await? {
+        // Binary snapshot prologue dispatch (design §8.1): a legal JSON
+        // frame has 4-byte BE length <= 16 MiB (`0x0100_0000`), so its
+        // first byte is `0x00` or `0x01`. Equality with `b'S'` (`0x53`)
+        // is an unambiguous dispatch to the binary snapshot protocol.
+        let mut first = [0_u8; 1];
+        stream.read_exact(&mut first).await.map_err(|err| {
+            OpenDbError::Storage(format!("read root range raft RPC prologue: {err}"))
+        })?;
+        if first[0] == BINARY_SNAPSHOT_MAGIC {
+            if !self.policy.snapshots_permitted() {
+                // Gated-off mode (§§9.2, 10.1): do not serve binary
+                // snapshot dispatch; close immediately as an old binary
+                // reading a huge frame length does.
+                return Err(OpenDbError::Storage(
+                    "root range raft binary snapshot dispatch is disabled".to_owned(),
+                ));
+            }
+            let mut version = [0_u8; 1];
+            stream.read_exact(&mut version).await.map_err(|err| {
+                OpenDbError::Storage(format!("read binary snapshot protocol version: {err}"))
+            })?;
+            if version[0] != BINARY_SNAPSHOT_PROTOCOL_VERSION {
+                return Err(OpenDbError::Storage(format!(
+                    "unsupported binary snapshot protocol version {}",
+                    version[0]
+                )));
+            }
+            return self.handle_binary_snapshot_stream(&mut stream).await;
+        }
+        match read_json_frame_after_first_byte::<RootRangeRaftRpcRequest>(&mut stream, first[0])
+            .await?
+        {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
                 // 0.10 answers with an `AppendResult` that carries the accepted log id and a
                 // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
@@ -758,14 +1019,20 @@ impl RootRangeRaftHarness {
                     Ok(Err(openraft::raft::AppendError::HigherVote(vote))) => {
                         Ok(InstallSnapshotResponse { vote })
                     }
-                    // Refuse with a Fatal that the 0.9/0.10 senders map to Unreachable, backing
-                    // the leader replication off instead of resetting the chunk offset to 0
-                    // forever.
+                    // Gated-off builds keep the exact pre-lot JSON refusal verbatim
+                    // (§§9.2, 10.1); permitted builds require the D-2 binary framing
+                    // and refuse legacy JSON chunks without using the pre-lot
+                    // "disabled in milestone 1" trigger string.
                     _ => {
+                        let reason = if self.policy.snapshots_permitted() {
+                            "root range raft snapshots require binary snapshot framing"
+                        } else {
+                            "root range raft snapshots are disabled in milestone 1"
+                        };
                         let err = openraft::StorageError::write_snapshot(
                             None,
                             <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
-                                "root range raft snapshots are disabled in milestone 1",
+                                reason,
                             ),
                         );
                         Err(RaftError::Fatal(Fatal::from(err)))
@@ -781,6 +1048,567 @@ impl RootRangeRaftHarness {
                 let response = self.raft.vote(*rpc).await;
                 write_json_frame(&mut stream, &RootRangeRaftRpcResponse::Vote(response)).await
             }
+        }
+    }
+
+    /// Binary snapshot receiver state machine (design §8.2, Rule S-8):
+    /// observes the vote before creating any staging file, caps
+    /// concurrent incoming transfers at one slot outside the store
+    /// mutex, enforces strict ordered offsets and size caps while
+    /// streaming to `snapshot-<index>.odsn.tmp`, and runs FULL
+    /// validation — `sync_all`, total length, file CRC, complete strict
+    /// ODS1 decode, header/`meta` agreement, configured bootstrap-set
+    /// equality, and both `install_full_snapshot` panic preconditions
+    /// via `with_raft_state` — BEFORE ever calling
+    /// `raft.install_full_snapshot`. Any peer-caused rejection drops
+    /// staging and closes the connection with the node alive and
+    /// `RaftCore` untouched.
+    async fn handle_binary_snapshot_stream(&self, stream: &mut TcpStream) -> OpenDbResult<()> {
+        let transfer_timeout = self.policy.transfer_timeout();
+        let deadline = Instant::now() + transfer_timeout;
+        let max_bytes = self.policy.max_bytes();
+
+        let (kind, payload) = tokio::time::timeout_at(
+            deadline,
+            read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4),
+        )
+        .await
+        .map_err(|_| OpenDbError::Storage("snapshot header frame timed out".to_owned()))??;
+        if kind != BINARY_SNAPSHOT_KIND_HEADER {
+            return Err(OpenDbError::Storage(format!(
+                "expected binary snapshot header frame 'H', got 0x{kind:02x}"
+            )));
+        }
+        let header: BinarySnapshotHeader = serde_json::from_slice(&payload)
+            .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot header: {err}")))?;
+        if header.transfer_id.is_empty() {
+            return Err(OpenDbError::Storage(
+                "binary snapshot header transfer_id must not be empty".to_owned(),
+            ));
+        }
+        let Some(snap_log_id) = header.meta.last_log_id else {
+            return Err(OpenDbError::Storage(
+                "binary snapshot header meta is missing last_log_id".to_owned(),
+            ));
+        };
+        if header.total_len < MIN_SNAPSHOT_FILE_LEN {
+            return Err(OpenDbError::Storage(format!(
+                "binary snapshot total_len {} is smaller than minimum ODS1 framing",
+                header.total_len
+            )));
+        }
+        if max_bytes > 0 && header.total_len > max_bytes {
+            return Err(OpenDbError::Storage(format!(
+                "binary snapshot total_len {} exceeds max_bytes cap {max_bytes}",
+                header.total_len
+            )));
+        }
+        // Pre-check openraft's `following_handler` debug assertions
+        // before observing or installing: a leader vote must be
+        // committed and cannot come from this node itself.
+        if !header.vote.is_committed() {
+            return Err(OpenDbError::Storage(
+                "binary snapshot header carries an uncommitted vote".to_owned(),
+            ));
+        }
+        if header.vote.leader_id.node_id == self.node_id {
+            return Err(OpenDbError::Storage(
+                "binary snapshot header names this node as the installing leader".to_owned(),
+            ));
+        }
+
+        // Observe the vote BEFORE staging any file (design §8.2): a
+        // stale leader receives our higher vote immediately and no
+        // staging file is created.
+        let observed = self
+            .raft
+            .append_entries(AppendEntriesRequest {
+                vote: header.vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            })
+            .await;
+        match observed {
+            Ok(Err(openraft::raft::AppendError::HigherVote(higher_vote))) => {
+                let ack = BinarySnapshotAck {
+                    vote: higher_vote,
+                    installed: false,
+                };
+                let _ = write_binary_snapshot_ack(stream, &ack).await;
+                return Ok(());
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => {}
+            Err(err) => {
+                return Err(OpenDbError::Storage(format!(
+                    "snapshot vote observation failed: {err}"
+                )));
+            }
+        }
+
+        // Derive the staging path strictly from `meta.last_log_id.index`,
+        // never from the peer-supplied `transfer_id` string (§8.2).
+        let (snapshot_dir, configured_bootstrap) = {
+            let state = self.store.state.0.lock().await;
+            (
+                containing_dir(&state.state_path),
+                state.root_range.bootstrap_replica_node_ids.clone(),
+            )
+        };
+        let staging_path = temp_state_path(&snapshot_generation_path(
+            &snapshot_dir,
+            snap_log_id.index,
+        ));
+        fs::create_dir_all(&snapshot_dir).await.map_err(|err| {
+            OpenDbError::Storage(format!(
+                "create snapshot staging dir {}: {err}",
+                snapshot_dir.display()
+            ))
+        })?;
+
+        // Acquire the single active receiver slot (outside the store
+        // mutex). A new transfer at offset 0 abandons an older
+        // non-installing transfer unless the existing one carries a
+        // strictly higher vote.
+        {
+            let mut slot = self.snapshot_receiver.lock().await;
+            if let Some(existing) = slot.as_ref() {
+                if existing.installing {
+                    return Err(OpenDbError::Storage(
+                        "another snapshot install is already committing".to_owned(),
+                    ));
+                }
+                if existing.vote > header.vote && Instant::now() <= existing.deadline {
+                    let higher_vote = existing.vote;
+                    drop(slot);
+                    let _ = write_binary_snapshot_ack(
+                        stream,
+                        &BinarySnapshotAck {
+                            vote: higher_vote,
+                            installed: false,
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            if let Some(mut previous) = slot.take() {
+                drop(previous.file.take());
+                let _ = fs::remove_file(&previous.staging_path).await;
+            }
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&staging_path)
+                .await
+                .map_err(|err| {
+                    OpenDbError::Storage(format!(
+                        "create snapshot staging {}: {err}",
+                        staging_path.display()
+                    ))
+                })?;
+            *slot = Some(ActiveSnapshotTransfer {
+                transfer_id: header.transfer_id.clone(),
+                vote: header.vote,
+                staging_path: staging_path.clone(),
+                file: Some(file),
+                next_offset: 0,
+                total_len: header.total_len,
+                deadline,
+                installing: false,
+            });
+        }
+
+        // Send header acceptance ack (not yet installed).
+        if let Err(err) = write_binary_snapshot_ack(
+            stream,
+            &BinarySnapshotAck {
+                vote: header.vote,
+                installed: false,
+            },
+        )
+        .await
+        {
+            self.abandon_receiver_transfer(&header.transfer_id).await;
+            return Err(err);
+        }
+
+        // Receive chunks strictly in order (`offset == next_offset`)
+        // until `next_offset == total_len`.
+        let completed_file = loop {
+            let frame = tokio::time::timeout_at(
+                deadline,
+                read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4),
+            )
+            .await;
+            let (kind, payload) = match frame {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => {
+                    self.abandon_receiver_transfer(&header.transfer_id).await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    self.abandon_receiver_transfer(&header.transfer_id).await;
+                    return Err(OpenDbError::Storage(
+                        "snapshot chunk transfer timed out".to_owned(),
+                    ));
+                }
+            };
+            if kind != BINARY_SNAPSHOT_KIND_CHUNK || payload.len() <= 8 {
+                self.abandon_receiver_transfer(&header.transfer_id).await;
+                return Err(OpenDbError::Storage(format!(
+                    "expected non-empty binary snapshot chunk frame 'C', got kind=0x{kind:02x} len={}",
+                    payload.len()
+                )));
+            }
+            let offset = u64::from_be_bytes(payload[..8].try_into().expect("8-byte offset"));
+            let data = &payload[8..];
+
+            let done_file = {
+                let mut slot = self.snapshot_receiver.lock().await;
+                let Some(active) = slot.as_mut() else {
+                    return Err(OpenDbError::Storage(
+                        "active snapshot transfer was abandoned".to_owned(),
+                    ));
+                };
+                if active.transfer_id != header.transfer_id || active.installing {
+                    return Err(OpenDbError::Storage(
+                        "active snapshot transfer was superseded".to_owned(),
+                    ));
+                }
+                if Instant::now() > active.deadline {
+                    let mut stale = slot.take().expect("active slot present");
+                    drop(stale.file.take());
+                    let _ = fs::remove_file(&stale.staging_path).await;
+                    return Err(OpenDbError::Storage(
+                        "active snapshot transfer expired".to_owned(),
+                    ));
+                }
+                let next_offset = offset.checked_add(data.len() as u64);
+                let valid = offset == active.next_offset
+                    && next_offset.is_some_and(|end| {
+                        end <= active.total_len && (max_bytes == 0 || end <= max_bytes)
+                    });
+                if !valid {
+                    let mut bad = slot.take().expect("active slot present");
+                    drop(bad.file.take());
+                    let _ = fs::remove_file(&bad.staging_path).await;
+                    return Err(OpenDbError::Storage(format!(
+                        "snapshot chunk offset/length mismatch: offset={offset}, len={}, expected_offset={}, total_len={}",
+                        data.len(),
+                        active.next_offset,
+                        active.total_len
+                    )));
+                }
+                let file = active.file.as_mut().expect("staging file open");
+                if let Err(err) = file.write_all(data).await {
+                    let mut failed = slot.take().expect("active slot present");
+                    drop(failed.file.take());
+                    let _ = fs::remove_file(&failed.staging_path).await;
+                    return Err(OpenDbError::Storage(format!(
+                        "write snapshot staging chunk: {err}"
+                    )));
+                }
+                active.next_offset = next_offset.expect("checked above");
+                self.policy
+                    .transfer_bytes_received
+                    .fetch_add(data.len() as u64, Ordering::SeqCst);
+                if active.next_offset == active.total_len {
+                    active.installing = true;
+                    Some(active.file.take().expect("staging file open"))
+                } else {
+                    None
+                }
+            };
+
+            if let Some(file) = done_file {
+                break file;
+            }
+            if let Err(err) = write_binary_snapshot_ack(
+                stream,
+                &BinarySnapshotAck {
+                    vote: header.vote,
+                    installed: false,
+                },
+            )
+            .await
+            {
+                self.abandon_receiver_transfer(&header.transfer_id).await;
+                return Err(err);
+            }
+        };
+
+        // `done` reached: flush, `sync_all`, full pre-validation BEFORE
+        // calling `raft.install_full_snapshot` (design §8.2, Rule S-8).
+        let install_result = self
+            .validate_and_install_staged_snapshot(
+                stream,
+                header.clone(),
+                snap_log_id,
+                staging_path,
+                completed_file,
+                configured_bootstrap,
+            )
+            .await;
+        self.clear_receiver_transfer(&header.transfer_id).await;
+        install_result
+    }
+
+    async fn validate_and_install_staged_snapshot(
+        &self,
+        stream: &mut TcpStream,
+        header: BinarySnapshotHeader,
+        snap_log_id: RootRangeLogId,
+        staging_path: PathBuf,
+        mut file: fs::File,
+        configured_bootstrap: Vec<OpenDbRaftNodeId>,
+    ) -> OpenDbResult<()> {
+        let cleanup_staging = |path: PathBuf| async move {
+            let _ = fs::remove_file(path).await;
+        };
+        if let Err(err) = async {
+            file.flush().await?;
+            file.sync_all().await?;
+            file.seek(std::io::SeekFrom::Start(0)).await?;
+            Ok::<_, std::io::Error>(())
+        }
+        .await
+        {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(format!(
+                "sync staged snapshot: {err}"
+            )));
+        }
+
+        // Full strict decode + header/meta/bootstrap cross-check on a
+        // blocking task before calling openraft (design §8.2). The
+        // decoded replay is discarded here and re-decoded in I1.
+        let check_path = staging_path.clone();
+        let expected_meta = header.meta.clone();
+        let expected_total_len = header.total_len;
+        let expected_crc = header.file_crc32;
+        let validation = tokio::task::spawn_blocking(move || -> OpenDbResult<()> {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut std_file = std::fs::File::open(&check_path).map_err(|err| {
+                OpenDbError::Storage(format!(
+                    "reopen staged snapshot {}: {err}",
+                    check_path.display()
+                ))
+            })?;
+            let actual_len = std_file.seek(SeekFrom::End(0)).map_err(|err| {
+                OpenDbError::Storage(format!("stat staged snapshot length: {err}"))
+            })?;
+            if actual_len != expected_total_len {
+                return Err(OpenDbError::Storage(format!(
+                    "staged snapshot length {actual_len} disagrees with header total_len {expected_total_len}"
+                )));
+            }
+            std_file.seek(SeekFrom::End(-4)).map_err(|err| {
+                OpenDbError::Storage(format!("seek staged snapshot crc trailer: {err}"))
+            })?;
+            let mut crc_bytes = [0_u8; 4];
+            std_file.read_exact(&mut crc_bytes).map_err(|err| {
+                OpenDbError::Storage(format!("read staged snapshot crc trailer: {err}"))
+            })?;
+            let trailer_crc = u32::from_le_bytes(crc_bytes);
+            if trailer_crc != expected_crc {
+                return Err(OpenDbError::Storage(format!(
+                    "staged snapshot file CRC 0x{trailer_crc:08x} disagrees with header CRC 0x{expected_crc:08x}"
+                )));
+            }
+            std_file.seek(SeekFrom::Start(0)).map_err(|err| {
+                OpenDbError::Storage(format!("rewind staged snapshot for decode: {err}"))
+            })?;
+            let decoded = snapshot::decode(std_file)
+                .map_err(|err| OpenDbError::Storage(format!("staged snapshot decode failed: {err}")))?;
+            if expected_meta.last_log_id != Some(decoded.header.last_log_id) {
+                return Err(OpenDbError::Storage(format!(
+                    "staged snapshot header last_log_id {} disagrees with transfer meta {:?}",
+                    decoded.header.last_log_id, expected_meta.last_log_id
+                )));
+            }
+            if decoded.header.last_membership != expected_meta.last_membership {
+                return Err(OpenDbError::Storage(
+                    "staged snapshot header last_membership disagrees with transfer meta".to_owned(),
+                ));
+            }
+            if decoded.header.bootstrap_replica_node_ids != configured_bootstrap {
+                return Err(OpenDbError::Storage(format!(
+                    "staged snapshot bootstrap_replica_node_ids {:?} differ from configured {configured_bootstrap:?}",
+                    decoded.header.bootstrap_replica_node_ids
+                )));
+            }
+            if decoded.replay.count as u64 != decoded.header.applied_normal_count {
+                return Err(OpenDbError::Storage(
+                    "staged snapshot applied_normal_count disagrees with decoded replay".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+        .await;
+        match validation {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(format!(
+                    "staged snapshot validation task failed: {join_err}"
+                )));
+            }
+        }
+
+        // Check both `install_full_snapshot` panic preconditions via
+        // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
+        // divergent peer can never panic or stop `RaftCore`.
+        let node_id = self.node_id;
+        let (local_committed, local_vote, is_leading) = match self
+            .raft
+            .with_raft_state(move |st| {
+                (
+                    st.local_committed().cloned(),
+                    *st.vote_ref(),
+                    st.is_leading(&node_id),
+                )
+            })
+            .await
+        {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                drop(file);
+                cleanup_staging(staging_path).await;
+                return Err(OpenDbError::Storage(format!(
+                    "inspect raft state before install_full_snapshot: {err}"
+                )));
+            }
+        };
+        if local_vote > header.vote {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            let _ = write_binary_snapshot_ack(
+                stream,
+                &BinarySnapshotAck {
+                    vote: local_vote,
+                    installed: false,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+        if is_leading && local_vote == header.vote {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(
+                "refusing snapshot install for this node's own active leader vote".to_owned(),
+            ));
+        }
+        // Panic precondition 1 (`following_handler/mod.rs:306`):
+        // snapshot leader ID must not be beyond the installing vote's
+        // committed leader ID.
+        if snap_log_id.leader_id > header.vote.leader_id {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(format!(
+                "refusing snapshot whose last_log_id {snap_log_id} is beyond installing vote {}",
+                header.vote
+            )));
+        }
+        // Panic precondition 2 (`following_handler/mod.rs:319`):
+        // when the snapshot is ahead of `local_committed`, its index
+        // must be strictly greater than `local_committed.index`.
+        if let Some(committed) = local_committed
+            && snap_log_id > committed
+            && snap_log_id.index <= committed.index
+        {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(format!(
+                "refusing snapshot {snap_log_id} ahead of local committed {committed} without a greater index"
+            )));
+        }
+        // Do not hand a staged snapshot into openraft if local storage
+        // is already frozen for recovery.
+        if self.store.state.0.lock().await.apply_failed {
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(OpenDbError::Storage(
+                "refusing snapshot install while store requires recovery".to_owned(),
+            ));
+        }
+
+        let staging_cleanup = staging_path.clone();
+        let install_res = self
+            .raft
+            .install_full_snapshot(
+                header.vote,
+                openraft::storage::Snapshot {
+                    meta: header.meta,
+                    snapshot: SnapshotFile {
+                        file,
+                        loan: None,
+                        staging_path: Some(staging_path),
+                    },
+                },
+            )
+            .await;
+        // Remove staging if `install_full_snapshot` skipped calling
+        // `install_snapshot` (e.g. UNVERIFIED-4 `L_s <= local_committed`)
+        // or returned before I2 renamed it; `NotFound` is expected after
+        // a normal I2 rename.
+        let _ = fs::remove_file(&staging_cleanup).await;
+
+        match install_res {
+            Ok(resp) => {
+                let installed = resp.vote <= header.vote;
+                write_binary_snapshot_ack(
+                    stream,
+                    &BinarySnapshotAck {
+                        vote: resp.vote,
+                        installed,
+                    },
+                )
+                .await
+            }
+            Err(err) => {
+                // Fatal from `install_full_snapshot` after full
+                // pre-validation means local persistence failed: mark
+                // `apply_failed` exactly like today's apply posture
+                // (design §8.2) and abort without sending an ack.
+                self.store.state.0.lock().await.apply_failed = true;
+                Err(OpenDbError::Storage(format!(
+                    "install_full_snapshot failed after validation: {err}"
+                )))
+            }
+        }
+    }
+
+    async fn abandon_receiver_transfer(&self, transfer_id: &str) {
+        let mut slot = self.snapshot_receiver.lock().await;
+        if let Some(active) = slot.as_ref()
+            && active.transfer_id == transfer_id
+            && !active.installing
+        {
+            let mut abandoned = slot.take().expect("active slot present");
+            drop(abandoned.file.take());
+            let _ = fs::remove_file(&abandoned.staging_path).await;
+        }
+    }
+
+    async fn clear_receiver_transfer(&self, transfer_id: &str) {
+        let mut slot = self.snapshot_receiver.lock().await;
+        if let Some(active) = slot.as_ref()
+            && active.transfer_id == transfer_id
+        {
+            let mut finished = slot.take().expect("active slot present");
+            drop(finished.file.take());
+            let _ = fs::remove_file(&finished.staging_path).await;
         }
     }
 
@@ -897,6 +1725,10 @@ impl Drop for SnapshotLoan {
 struct SnapshotFile {
     file: fs::File,
     loan: Option<SnapshotLoan>,
+    /// Present only for receiver-staged snapshots handed into
+    /// `install_full_snapshot` (design §§5.3, 8.2/8.3 I2); `None` for
+    /// lent local generations.
+    staging_path: Option<PathBuf>,
 }
 
 impl Debug for SnapshotFile {
@@ -905,6 +1737,7 @@ impl Debug for SnapshotFile {
             .debug_struct("SnapshotFile")
             .field("file", &self.file)
             .field("loaned", &self.loan.is_some())
+            .field("staged", &self.staging_path.is_some())
             .finish()
     }
 }
@@ -989,6 +1822,7 @@ impl SnapshotGeneration {
             loan: Some(SnapshotLoan {
                 counter: Arc::clone(&self.loans),
             }),
+            staging_path: None,
         })
     }
 }
@@ -1006,6 +1840,8 @@ struct CompletedSnapshot {
 #[derive(Clone, Debug)]
 struct RootRangeRaftStore {
     state: SharedRaftLogStore,
+    /// Shared runtime snapshot gates and transfer knobs (design §§9.2, 10.1).
+    policy: Arc<SnapshotRuntimePolicy>,
     /// Diagnostics-only builder identity stamped into snapshot headers;
     /// the harness sets its own node id after open.
     builder_node_id: u64,
@@ -1056,6 +1892,21 @@ struct RootRangeRaftStore {
     /// WAL rename (the F-9 forced pre-rename failure cell).
     #[cfg(any(test, feature = "test-forward-auth"))]
     rotation_test_fail_verify: Arc<AtomicBool>,
+    /// Test-only install crash-point injection (design §8.3, §12 09e):
+    /// `0` none, `1` abort right after I2 (generation durable, state untouched),
+    /// `2` abort right after I4.1 (intent durable, old WAL intact),
+    /// `3` abort right after I4.2 (empty WAL renamed, closing persist missing).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    install_test_crash_stage: Arc<AtomicU8>,
+    /// Test-only I4.3 closing-persist failure injection: `1` fails
+    /// before rename, `2` reports post-rename dir-sync failure. Either
+    /// side must set `apply_failed` (design §8.3 I4.3).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    install_test_persist_fail_mode: Arc<AtomicU8>,
+    /// Test-only counter of `RaftStateMachine::install_snapshot` calls
+    /// (pins UNVERIFIED-4 against the real openraft core).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    install_snapshot_calls: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -1273,7 +2124,21 @@ impl<Logs> PersistedRootRangeRaftStoreState<Logs> {
 }
 
 impl RootRangeRaftStore {
+    #[cfg(test)]
     async fn open(root_range: Arc<RootRange>, data_dir: &Path) -> OpenDbResult<Self> {
+        Self::open_with_policy(
+            root_range,
+            data_dir,
+            Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::default_for_build())),
+        )
+        .await
+    }
+
+    async fn open_with_policy(
+        root_range: Arc<RootRange>,
+        data_dir: &Path,
+        policy: Arc<SnapshotRuntimePolicy>,
+    ) -> OpenDbResult<Self> {
         let snapshot_dir = data_dir.join("root-range");
         let state =
             RootRangeRaftStoreState::load(root_range, snapshot_dir.join(RAFT_STORE_FILE)).await?;
@@ -1286,6 +2151,7 @@ impl RootRangeRaftStore {
         reclaim_snapshot_orphans(&snapshot_dir, selected_snapshot_index).await?;
         let store = Self {
             state: SharedRaftLogStore::new(state),
+            policy,
             builder_node_id: 0,
             completed_drained: Arc::new(Notify::new()),
             completed_ready: Arc::new(Notify::new()),
@@ -1304,6 +2170,12 @@ impl RootRangeRaftStore {
             rotation_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             rotation_test_fail_verify: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            install_test_crash_stage: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            install_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            install_snapshot_calls: Arc::new(AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -1326,9 +2198,11 @@ impl RootRangeRaftStore {
     }
 
     /// Actionable-watchdog predicate for the section 6.3 B6 forwarder
-    /// loop (always false in lot 09b; see `watchdog_pending_actionable`).
+    /// loop (requires `snapshot_build_enabled()` as well as the flag
+    /// and a nonzero threshold).
     async fn has_watchdog_pending(&self) -> bool {
-        self.state.0.lock().await.watchdog_pending_actionable()
+        self.policy.snapshot_build_enabled()
+            && self.state.0.lock().await.watchdog_pending_actionable()
     }
 
     fn snapshot_test_max_bytes_value(&self) -> u64 {
@@ -3409,12 +4283,19 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             return None;
         }
 
-        // Case 3 preflight (lot 09b subset of section 6.3: the
-        // enabled/D-3/free-space gates arrive with the section 10
-        // config in lot 09f). Nothing-to-build outcomes record
-        // `lastError` and consume the watchdog flag with its re-arm
-        // (here: clear, threshold disabled) so the forwarder cannot
-        // spin; they return `None` without counting a build failure.
+        // Case 3 preflight (design §6.3, §§9.2/10.1): builds require
+        // `snapshot_build_enabled()`. Nothing-to-build / gated outcomes
+        // record `lastError` and consume the watchdog flag so the
+        // forwarder cannot spin; they return `None` without counting a
+        // build failure.
+        if !self.policy.snapshot_build_enabled() {
+            state.snapshot_last_error =
+                Some("root range raft snapshot building is disabled".to_owned());
+            state.watchdog_pending = false;
+            drop(state);
+            self.watchdog_notify.notify_waiters();
+            return None;
+        }
         if state.apply_failed {
             // F-10 lockout: `persist()` refuses every write once the
             // store is frozen for recovery, and a spawned build would
@@ -4305,8 +5186,10 @@ fn snapshots_disabled_error() -> std::io::Error {
     storage_io_error("root range raft snapshots are disabled in milestone 1")
 }
 
-#[derive(Clone, Debug, Default)]
-struct TcpRaftNetworkFactory;
+#[derive(Clone, Debug)]
+struct TcpRaftNetworkFactory {
+    policy: Arc<SnapshotRuntimePolicy>,
+}
 
 impl RaftNetworkFactory<RootRangeTypeConfig> for TcpRaftNetworkFactory {
     type Network = TcpRaftNetwork;
@@ -4315,6 +5198,7 @@ impl RaftNetworkFactory<RootRangeTypeConfig> for TcpRaftNetworkFactory {
         TcpRaftNetwork {
             target,
             node: node.clone(),
+            policy: Arc::clone(&self.policy),
         }
     }
 }
@@ -4323,6 +5207,7 @@ impl RaftNetworkFactory<RootRangeTypeConfig> for TcpRaftNetworkFactory {
 struct TcpRaftNetwork {
     target: OpenDbRaftNodeId,
     node: BasicNode,
+    policy: Arc<SnapshotRuntimePolicy>,
 }
 
 impl TcpRaftNetwork {
@@ -4479,25 +5364,254 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
     async fn full_snapshot(
         &mut self,
         vote: RootRangeVote,
-        _snapshot: SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>,
-        _cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed>
+        mut snapshot: SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed>
         + openraft::OptionalSend
         + 'static,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<SnapshotResponse<RootRangeTypeConfig>, StreamingError<RootRangeTypeConfig>> {
-        // Lot 09b builds local snapshot generations but transfers none:
-        // refuse locally with the Unreachable streaming variant, which the
-        // replication layer backs off on, rather than StorageError which
-        // is reserved for local storage failure and would stop the node.
-        // A leader only reaches this call when a follower needs a
-        // snapshot it cannot get from the retained log; transfer is
-        // lot 09e.
-        let message = format!(
-            "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
-            self.target, self.node.addr
+        // Gate check (design §§9.2, 10.1): when local build-and-send is
+        // off (or snapshots are not permitted), refuse locally with
+        // `StreamingError::Unreachable` so replication backs off
+        // without stopping `RaftCore`.
+        if !self.policy.snapshot_build_enabled() {
+            let message = format!(
+                "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
+                self.target, self.node.addr
+            );
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                message,
+            )));
+        }
+
+        let Some(last_log_id) = snapshot.meta.last_log_id else {
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                format!(
+                    "root range raft snapshot to {} at {} has no last_log_id",
+                    self.target, self.node.addr
+                ),
+            )));
+        };
+
+        // Measure the local snapshot file and read its trailer CRC32
+        // once, then rewind to offset 0 before streaming chunks.
+        let total_len = snapshot
+            .snapshot
+            .seek(std::io::SeekFrom::End(0))
+            .await
+            .map_err(|err| {
+                StreamingError::Unreachable(Unreachable::from_string(format!(
+                    "seek snapshot end for peer {}: {err}",
+                    self.target
+                )))
+            })?;
+        if total_len < MIN_SNAPSHOT_FILE_LEN {
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                format!(
+                    "snapshot file for peer {} is shorter than ODS1 framing ({total_len} bytes)",
+                    self.target
+                ),
+            )));
+        }
+        snapshot
+            .snapshot
+            .seek(std::io::SeekFrom::Start(total_len - 4))
+            .await
+            .map_err(|err| {
+                StreamingError::Unreachable(Unreachable::from_string(format!(
+                    "seek snapshot trailer crc for peer {}: {err}",
+                    self.target
+                )))
+            })?;
+        let mut crc_bytes = [0_u8; 4];
+        snapshot
+            .snapshot
+            .read_exact(&mut crc_bytes)
+            .await
+            .map_err(|err| {
+                StreamingError::Unreachable(Unreachable::from_string(format!(
+                    "read snapshot trailer crc for peer {}: {err}",
+                    self.target
+                )))
+            })?;
+        let file_crc32 = u32::from_le_bytes(crc_bytes);
+        snapshot
+            .snapshot
+            .seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|err| {
+                StreamingError::Unreachable(Unreachable::from_string(format!(
+                    "rewind snapshot file for peer {}: {err}",
+                    self.target
+                )))
+            })?;
+
+        let step_ttl = option.soft_ttl();
+        if step_ttl.is_zero() {
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                format!(
+                    "snapshot transfer to {} at {} has zero soft_ttl",
+                    self.target, self.node.addr
+                ),
+            )));
+        }
+        let overall_deadline = Instant::now() + self.policy.transfer_timeout();
+        let chunk_size = self
+            .policy
+            .chunk_bytes()
+            .min(option.snapshot_chunk_size().unwrap_or(usize::MAX))
+            .min(MAX_BINARY_SNAPSHOT_CHUNK_LEN)
+            .max(1);
+
+        let transfer_seq = NEXT_SNAPSHOT_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let transfer_id = format!("tx-{transfer_seq}-{}-{}", self.target, last_log_id.index);
+
+        tokio::pin!(cancel);
+
+        // Helper: run one step bounded by both `cancel` and the step/overall deadline.
+        macro_rules! run_bounded {
+            ($fut:expr, $label:expr) => {{
+                let step_deadline = (Instant::now() + step_ttl).min(overall_deadline);
+                tokio::select! {
+                    biased;
+                    closed = &mut cancel => return Err(StreamingError::Closed(closed)),
+                    res = tokio::time::timeout_at(step_deadline, $fut) => match res {
+                        Ok(Ok(val)) => val,
+                        Ok(Err(err)) => {
+                            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                                format!(
+                                    "snapshot transfer ({}) to {} at {} failed: {err}",
+                                    $label, self.target, self.node.addr
+                                ),
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                                format!(
+                                    "snapshot transfer ({}) to {} at {} timed out",
+                                    $label, self.target, self.node.addr
+                                ),
+                            )));
+                        }
+                    },
+                }
+            }};
+        }
+
+        // Fresh TCP connection per call (stateless; dropped on any error or cancel).
+        let mut stream = run_bounded!(TcpStream::connect(&self.node.addr), "connect");
+        let header = BinarySnapshotHeader {
+            transfer_id,
+            vote,
+            meta: snapshot.meta.clone(),
+            total_len,
+            file_crc32,
+        };
+        let header_payload = serde_json::to_vec(&header).map_err(|err| {
+            StreamingError::Unreachable(Unreachable::from_string(format!(
+                "encode binary snapshot header: {err}"
+            )))
+        })?;
+        run_bounded!(
+            async {
+                stream
+                    .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+                    .await
+                    .map_err(|err| OpenDbError::Storage(err.to_string()))?;
+                write_binary_snapshot_frame(
+                    &mut stream,
+                    BINARY_SNAPSHOT_KIND_HEADER,
+                    &header_payload,
+                )
+                .await?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|err| OpenDbError::Storage(err.to_string()))
+            },
+            "send header"
         );
+
+        let header_ack = run_bounded!(read_binary_snapshot_ack(&mut stream), "read header ack");
+        if header_ack.vote > vote {
+            return Ok(SnapshotResponse {
+                vote: header_ack.vote,
+            });
+        }
+        if header_ack.installed {
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                format!(
+                    "peer {} at {} claimed installed before any chunk was sent",
+                    self.target, self.node.addr
+                ),
+            )));
+        }
+
+        // Fixed single chunk buffer (Rule S-6); stop-and-wait per chunk.
+        let mut chunk_buf = vec![0_u8; chunk_size];
+        let mut offset: u64 = 0;
+        while offset < total_len {
+            let remaining = total_len - offset;
+            let to_read = usize::try_from(remaining.min(chunk_size as u64)).expect("fits usize");
+            snapshot
+                .snapshot
+                .read_exact(&mut chunk_buf[..to_read])
+                .await
+                .map_err(|err| {
+                    StreamingError::Unreachable(Unreachable::from_string(format!(
+                        "read snapshot chunk at offset {offset} for peer {}: {err}",
+                        self.target
+                    )))
+                })?;
+
+            run_bounded!(
+                async {
+                    write_binary_snapshot_chunk(&mut stream, offset, &chunk_buf[..to_read]).await?;
+                    stream
+                        .flush()
+                        .await
+                        .map_err(|err| OpenDbError::Storage(err.to_string()))
+                },
+                "send chunk"
+            );
+            self.policy
+                .transfer_bytes_sent
+                .fetch_add(to_read as u64, Ordering::SeqCst);
+
+            let ack = run_bounded!(read_binary_snapshot_ack(&mut stream), "read chunk ack");
+            if ack.vote > vote {
+                return Ok(SnapshotResponse { vote: ack.vote });
+            }
+            offset += to_read as u64;
+            if offset < total_len {
+                if ack.installed {
+                    return Err(StreamingError::Unreachable(Unreachable::from_string(
+                        format!(
+                            "peer {} at {} claimed installed before final chunk",
+                            self.target, self.node.addr
+                        ),
+                    )));
+                }
+            } else if ack.installed {
+                // Only the final `installed: true` ack — sent after
+                // `install_full_snapshot` returned on the target —
+                // reports success to openraft (design §§2.5, 8.1).
+                return Ok(SnapshotResponse { vote: ack.vote });
+            } else {
+                return Err(StreamingError::Unreachable(Unreachable::from_string(
+                    format!(
+                        "peer {} at {} acked final chunk without confirming install",
+                        self.target, self.node.addr
+                    ),
+                )));
+            }
+        }
+
         Err(StreamingError::Unreachable(Unreachable::from_string(
-            message,
+            format!(
+                "snapshot transfer to {} at {} ended without final ack",
+                self.target, self.node.addr
+            ),
         )))
     }
 
@@ -4592,7 +5706,28 @@ async fn read_json_frame<T>(stream: &mut TcpStream) -> OpenDbResult<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    let len = read_frame_len(stream).await?;
+    let mut first = [0_u8; 1];
+    stream.read_exact(&mut first).await.map_err(|err| {
+        OpenDbError::Storage(format!("read root range raft RPC frame length: {err}"))
+    })?;
+    read_json_frame_after_first_byte(stream, first[0]).await
+}
+
+async fn read_json_frame_after_first_byte<T>(
+    stream: &mut TcpStream,
+    first_byte: u8,
+) -> OpenDbResult<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let mut rest = [0_u8; 3];
+    stream.read_exact(&mut rest).await.map_err(|err| {
+        OpenDbError::Storage(format!("read root range raft RPC frame length: {err}"))
+    })?;
+    let len = u32::from_be_bytes([first_byte, rest[0], rest[1], rest[2]]);
+    let len = usize::try_from(len).map_err(|err| {
+        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+    })?;
     if len > MAX_RAFT_RPC_FRAME_LEN {
         return Err(OpenDbError::Storage(format!(
             "root range raft RPC frame too large: {len}"
@@ -4608,15 +5743,115 @@ where
         .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))
 }
 
-async fn read_frame_len(stream: &mut TcpStream) -> OpenDbResult<usize> {
-    let mut len = [0_u8; 4];
-    stream.read_exact(&mut len).await.map_err(|err| {
-        OpenDbError::Storage(format!("read root range raft RPC frame length: {err}"))
+async fn read_binary_snapshot_frame(
+    stream: &mut TcpStream,
+    max_body_len: usize,
+) -> OpenDbResult<(u8, Vec<u8>)> {
+    let mut len_bytes = [0_u8; 4];
+    stream.read_exact(&mut len_bytes).await.map_err(|err| {
+        OpenDbError::Storage(format!("read binary snapshot frame length: {err}"))
     })?;
-    let len = u32::from_be_bytes(len);
-    usize::try_from(len).map_err(|err| {
-        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+    let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
+        OpenDbError::Storage(format!("binary snapshot frame length overflow: {err}"))
+    })?;
+    if len < 1 || len > max_body_len {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot frame length {len} outside 1..={max_body_len}"
+        )));
+    }
+    let mut kind = [0_u8; 1];
+    stream.read_exact(&mut kind).await.map_err(|err| {
+        OpenDbError::Storage(format!("read binary snapshot frame kind: {err}"))
+    })?;
+    let mut payload = vec![0_u8; len - 1];
+    stream.read_exact(&mut payload).await.map_err(|err| {
+        OpenDbError::Storage(format!("read binary snapshot frame payload: {err}"))
+    })?;
+    Ok((kind[0], payload))
+}
+
+async fn write_binary_snapshot_frame(
+    stream: &mut TcpStream,
+    kind: u8,
+    payload: &[u8],
+) -> OpenDbResult<()> {
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| OpenDbError::Storage("binary snapshot frame length overflow".to_owned()))?;
+    if body_len > MAX_RAFT_RPC_FRAME_LEN - 4 {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot frame too large: {body_len}"
+        )));
+    }
+    let len = u32::try_from(body_len)
+        .map_err(|err| OpenDbError::Storage(format!("binary snapshot frame length: {err}")))?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame length: {err}")))?;
+    stream
+        .write_all(&[kind])
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame kind: {err}")))?;
+    stream.write_all(payload).await.map_err(|err| {
+        OpenDbError::Storage(format!("write binary snapshot frame payload: {err}"))
     })
+}
+
+async fn write_binary_snapshot_chunk(
+    stream: &mut TcpStream,
+    offset: u64,
+    data: &[u8],
+) -> OpenDbResult<()> {
+    if data.is_empty() || data.len() > MAX_BINARY_SNAPSHOT_CHUNK_LEN {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot chunk size {} outside 1..={MAX_BINARY_SNAPSHOT_CHUNK_LEN}",
+            data.len()
+        )));
+    }
+    let body_len = u32::try_from(1 + 8 + data.len())
+        .map_err(|err| OpenDbError::Storage(format!("binary snapshot chunk length: {err}")))?;
+    stream
+        .write_all(&body_len.to_be_bytes())
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk length: {err}")))?;
+    stream
+        .write_all(&[BINARY_SNAPSHOT_KIND_CHUNK])
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk kind: {err}")))?;
+    stream
+        .write_all(&offset.to_be_bytes())
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk offset: {err}")))?;
+    stream
+        .write_all(data)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk data: {err}")))
+}
+
+async fn write_binary_snapshot_ack(
+    stream: &mut TcpStream,
+    ack: &BinarySnapshotAck,
+) -> OpenDbResult<()> {
+    let payload = serde_json::to_vec(ack)
+        .map_err(|err| OpenDbError::Storage(format!("encode binary snapshot ack: {err}")))?;
+    write_binary_snapshot_frame(stream, BINARY_SNAPSHOT_KIND_ACK, &payload).await?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("flush binary snapshot ack: {err}")))
+}
+
+async fn read_binary_snapshot_ack(stream: &mut TcpStream) -> OpenDbResult<BinarySnapshotAck> {
+    let (kind, payload) = read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4).await?;
+    if kind != BINARY_SNAPSHOT_KIND_ACK {
+        return Err(OpenDbError::Storage(format!(
+            "expected binary snapshot ack frame 'A', got 0x{kind:02x}"
+        )));
+    }
+    serde_json::from_slice(&payload)
+        .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot ack: {err}")))
 }
 
 async fn write_json_frame<T>(stream: &mut TcpStream, value: &T) -> OpenDbResult<()>
@@ -5241,6 +6476,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 3,
             node: BasicNode::new("127.0.0.1:9"),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
         };
         let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
 
@@ -5436,6 +6672,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 99,
             node: BasicNode::new(addr.to_string()),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
         };
         let mut client = network.clone();
         let rpc = AppendEntriesRequest {
@@ -5468,6 +6705,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 7,
             node: BasicNode::new("127.0.0.1:1234"),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
         };
         let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
         let flat = network.remote_error("append_entries", peer_error);
@@ -5654,6 +6892,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 5,
             node: BasicNode::new(addr.to_string()),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
         };
         let mut client = network.clone();
         let result = client
@@ -5737,6 +6976,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 7,
             node: BasicNode::new("127.0.0.1:9"),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
         };
         let mut client = network.clone();
         let err = client
@@ -5758,6 +6998,7 @@ mod tests {
         let network = TcpRaftNetwork {
             target: 4,
             node: BasicNode::new("127.0.0.1:9"),
+            policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
         };
         let mut client = network.clone();
         let vote = RootRangeVote::new_committed(1, 1);
@@ -5771,6 +7012,7 @@ mod tests {
                     .await
                     .expect("open dummy snapshot"),
                 loan: None,
+                staging_path: None,
             },
         };
         let err = client
