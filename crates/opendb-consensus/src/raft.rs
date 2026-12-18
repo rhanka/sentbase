@@ -11394,13 +11394,23 @@ mod tests {
         let follower_view = follower.applied_semantic_snapshot().await.unwrap();
         assert_snapshot_replay_eq(follower_view.replay(), leader_view.replay());
 
-        // Suffix replication resumes seamlessly after install.
-        submit_snapshot_record(&leader, snapshot_insert_record(22, 32, 9)).await;
-        let final_index = leader.published_prefix().last_applied.unwrap().index;
+        // Suffix replication resumes seamlessly after install (submit to
+        // whoever leads in case the healed follower triggered an election).
+        let current_leader = cluster.node(cluster.wait_for_leader().await);
+        submit_snapshot_record(&current_leader, snapshot_insert_record(22, 32, 9)).await;
+        let final_index = current_leader
+            .published_prefix()
+            .last_applied
+            .unwrap()
+            .index;
         wait_for_applied_index(&follower, final_index).await;
         assert_snapshot_replay_eq(
             follower.applied_semantic_snapshot().await.unwrap().replay(),
-            leader.applied_semantic_snapshot().await.unwrap().replay(),
+            current_leader
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay(),
         );
 
         cluster.shutdown_all().await;
@@ -11422,7 +11432,9 @@ mod tests {
             256,
         )
         .await;
-        // Wait for a build-enabled node to lead (elect node 0 if node 2 won).
+        // Keep node 2 as a non-campaigning follower so node 0 or 1 leads
+        // cleanly while node 2 exercises the builds-off install + purge path.
+        cluster.node(2).raft.runtime_config().elect(false);
         let mut leader_id = cluster.wait_for_leader().await;
         if leader_id == 2 {
             cluster.stop_node(2).await;
@@ -11430,6 +11442,8 @@ mod tests {
             cluster
                 .restart_node(2, SnapshotGates::install_only(), 256)
                 .await;
+            cluster.node(2).raft.runtime_config().elect(false);
+            leader_id = cluster.wait_for_leader().await;
         }
         let leader = cluster.node(leader_id);
         let follower = cluster.node(2);
@@ -11477,6 +11491,7 @@ mod tests {
             .restart_node(2, SnapshotGates::install_only(), 256)
             .await;
         let follower = cluster.node(2);
+        follower.raft.runtime_config().elect(false);
         wait_for_applied_index(&follower, ls.index).await;
         // Openraft's queued `purge(L_s)` must succeed on the builds-off node!
         wait_for_purge_point(&follower, ls).await;
@@ -11758,7 +11773,8 @@ mod tests {
         {
             let dir = tempfile::tempdir().expect("zero-old-wal tempdir");
             let follower = start_single_node_snapshot_harness(dir.path()).await;
-            // Fresh initialized node has only membership entry (no normal records, W == 0).
+            // Fresh initialized node has only membership/blank entries (no normal records, W == 0).
+            wait_for_applied_index(&follower, 0).await;
             let pre_last = follower.published_prefix().last_applied.unwrap();
             assert_eq!(follower.published_prefix().wal_len, 0);
             let state_file = dir.path().join("root-range").join(RAFT_STORE_FILE);
@@ -11963,6 +11979,10 @@ mod tests {
 
             let staging = temp_state_path(&gen_path);
             std::fs::write(&staging, &term2_bytes_builder_1).unwrap();
+            {
+                let mut state = follower.store.state.0.lock().await;
+                state.vote = Some(RootRangeVote::new_committed(ls_term2.leader_id.term, 0));
+            }
             let mut sm = follower.store.clone();
             sm.install_snapshot(
                 &term2_meta,
@@ -12010,6 +12030,10 @@ mod tests {
 
             let staging = temp_state_path(&gen_path);
             std::fs::write(&staging, &term2_bytes_builder_1).unwrap();
+            {
+                let mut state = follower.store.state.0.lock().await;
+                state.vote = Some(RootRangeVote::new_committed(ls_term2.leader_id.term, 0));
+            }
             let mut sm = follower.store.clone();
             sm.install_snapshot(
                 &term2_meta,
@@ -12318,6 +12342,11 @@ mod tests {
             .replay()
             .clone();
         let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+        // Disable elections while delivering hostile peer snapshot RPCs so
+        // the follower does not self-elect past `vote_term10_peer1` between
+        // test cases (which would reject later cases by stale vote before
+        // exercising the receiver pre-validation checks).
+        follower.raft.runtime_config().elect(false);
 
         let future_index = committed_now.index + 5;
         let vote_term10_peer1 = RootRangeVote::new_committed(10, 1);
@@ -12591,6 +12620,7 @@ mod tests {
             future_index,
         ));
         assert!(!staging.exists(), "no hostile staging file may remain");
+        follower.raft.runtime_config().elect(true);
         follower
             .raft
             .trigger()
@@ -12897,7 +12927,8 @@ mod tests {
     async fn receiver_idle_timeout_abandons_staging_and_gate_toggle_applies() {
         let dir = tempfile::tempdir().expect("timeout tempdir");
         let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
-        follower.set_snapshot_transfer_timeout(std::time::Duration::from_millis(80));
+        follower.raft.runtime_config().elect(false);
+        follower.set_snapshot_transfer_timeout(std::time::Duration::from_millis(300));
         let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
