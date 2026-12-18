@@ -17195,4 +17195,1539 @@ mod tests {
             }
         }
     }
+
+    fn test_stored_membership(
+        log_id: Option<RootRangeLogId>,
+        voters: &[OpenDbRaftNodeId],
+        learners: &[OpenDbRaftNodeId],
+        addrs: &[(OpenDbRaftNodeId, &str)],
+    ) -> StoredMembershipOf<RootRangeTypeConfig> {
+        let voter_set: BTreeSet<OpenDbRaftNodeId> = voters.iter().copied().collect();
+        let mut nodes: BTreeMap<OpenDbRaftNodeId, BasicNode> = BTreeMap::new();
+        for &id in voters.iter().chain(learners.iter()) {
+            let addr = addrs
+                .iter()
+                .find(|(nid, _)| *nid == id)
+                .map(|(_, a)| (*a).to_owned())
+                .unwrap_or_else(|| format!("127.0.0.1:{}", 17000 + id));
+            nodes.insert(id, BasicNode::new(addr));
+        }
+        let membership =
+            openraft::Membership::new(vec![voter_set], nodes).expect("valid test membership");
+        StoredMembership::new(log_id, membership)
+    }
+
+    fn test_log_id(term: u64, node: u64, index: u64) -> RootRangeLogId {
+        RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(term, node),
+            index,
+        )
+    }
+
+    #[tokio::test]
+    async fn prober_unknown_handling_backoff_and_stray_temp_cleanup() {
+        // 1. Spawn three mock peer listeners covering EOF, decode-close (garbage),
+        //    and timeout (silent stall). All three must map to `unknown` with
+        //    exponential backoff and NEVER set D-3.
+        let eof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap().to_string();
+        let eof_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = eof_listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decode_addr = decode_listener.local_addr().unwrap().to_string();
+        let decode_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = decode_listener.accept().await {
+                let garbage = b"not-valid-json";
+                let len = u32::try_from(garbage.len()).unwrap().to_be_bytes();
+                let _ = stream.write_all(&len).await;
+                let _ = stream.write_all(garbage).await;
+                drop(stream);
+            }
+        });
+
+        let timeout_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let timeout_addr = timeout_listener.local_addr().unwrap().to_string();
+        let timeout_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = timeout_listener.accept().await {
+                held.push(stream);
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("prober unknown tempdir");
+        let snap_dir = dir.path().join("root-range");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let stray_temp = temp_state_path(&snapshot_cluster_latch_path(&snap_dir));
+        std::fs::write(&stray_temp, b"stray-l1-temp").unwrap();
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0, 1, 2, 3],
+        );
+        let store =
+            RootRangeRaftStore::open_with_policy(root_range, dir.path(), Arc::clone(&policy))
+                .await
+                .expect("open store ignores stray temp");
+        assert!(
+            stray_temp.exists(),
+            "open_with_policy must ignore snapshot-cluster-version.json.tmp"
+        );
+
+        let clock = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig {
+            probe_interval: std::time::Duration::from_millis(500),
+            freshness_window: std::time::Duration::from_secs(30),
+            probe_timeout: std::time::Duration::from_millis(120),
+            unknown_backoff_base: std::time::Duration::from_millis(250),
+            unknown_backoff_max: std::time::Duration::from_secs(2),
+        };
+        let m1 = test_log_id(1, 0, 1);
+        let membership = test_stored_membership(
+            Some(m1),
+            &[0, 1, 2, 3],
+            &[],
+            &[
+                (1, eof_addr.as_str()),
+                (2, decode_addr.as_str()),
+                (3, timeout_addr.as_str()),
+            ],
+        );
+        let write_lock = tokio::sync::Mutex::new(());
+
+        // Pass 1: all three unknown peers fail and receive base backoff (250ms).
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &membership,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        let status = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(!status.finalized);
+        assert!(!status.build_eligible);
+        assert_eq!(
+            status.build_inactive_reason,
+            Some("awaiting-voter-confirmation")
+        );
+        assert_eq!(status.peers.len(), 3);
+        for peer in &status.peers {
+            assert_eq!(peer.state, "unknown");
+            assert_eq!(peer.receive_version, None);
+            assert_eq!(peer.binary_version, None);
+            assert_eq!(peer.observed_age_ms, None);
+        }
+        {
+            let st = policy.lock_cluster();
+            assert!(
+                st.d3_incapable_voters.is_empty(),
+                "unknown probes must never set D-3"
+            );
+            for pid in [1_u64, 2, 3] {
+                let rec = st.peer_probes.get(&pid).expect("probe record created");
+                assert_eq!(rec.consecutive_unknowns, 1);
+                assert_eq!(rec.next_probe_at, std::time::Duration::from_millis(1_250));
+            }
+        }
+
+        // Advance less than backoff (100ms): no re-probe occurs yet.
+        clock.advance(std::time::Duration::from_millis(100));
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &membership,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(
+            policy.lock_cluster().peer_probes[&1].consecutive_unknowns,
+            1,
+            "backoff must prevent spamming before next_probe_at"
+        );
+
+        // Advance past backoff (200ms -> t=1300ms): second failure doubles backoff to 500ms.
+        clock.advance(std::time::Duration::from_millis(200));
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &membership,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        {
+            let st = policy.lock_cluster();
+            assert_eq!(st.peer_probes[&1].consecutive_unknowns, 2);
+            assert_eq!(
+                st.peer_probes[&1].next_probe_at,
+                std::time::Duration::from_millis(1_800)
+            );
+        }
+
+        // 2. R-2: real harness prober unlinks stray `snapshot-cluster-version.json.tmp`
+        //    once after startup validation succeeds.
+        let dir2 = tempfile::tempdir().expect("r2 stray temp harness dir");
+        let snap_dir2 = dir2.path().join("root-range");
+        std::fs::create_dir_all(&snap_dir2).unwrap();
+        let stray_temp2 = temp_state_path(&snapshot_cluster_latch_path(&snap_dir2));
+        std::fs::write(&stray_temp2, b"stray-l1-temp-for-prober").unwrap();
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir2.path(),
+            BTreeMap::from([(0, BasicNode::new("127.0.0.1:0"))]),
+            cfg,
+        )
+        .await
+        .expect("harness starts with stray latch temp present");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stray_temp2.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prober must unlink stray latch temp file once after startup validation (R-2)");
+        harness.shutdown().await.unwrap();
+
+        eof_task.abort();
+        decode_task.abort();
+        timeout_task.abort();
+    }
+
+    #[tokio::test]
+    async fn prober_no_vacuous_finalization_on_empty_voter_set_and_self_only_finalization() {
+        // Case A: no latch + empty voter set -> never latches, awaiting-voter-confirmation.
+        let dir = tempfile::tempdir().expect("empty voter set tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![0],
+        );
+        let store =
+            RootRangeRaftStore::open_with_policy(root_range, dir.path(), Arc::clone(&policy))
+                .await
+                .unwrap();
+        let clock = ManualProberClock::new(100);
+        let prober_cfg = SnapshotProberConfig::default();
+        let write_lock = tokio::sync::Mutex::new(());
+        let empty_membership = StoredMembershipOf::<RootRangeTypeConfig>::default();
+
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &empty_membership,
+            || None,
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(!snapshot_cluster_latch_path(&snap_dir).exists());
+        let st_empty = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(!st_empty.finalized);
+        assert!(!st_empty.build_eligible);
+        assert_eq!(
+            st_empty.build_inactive_reason,
+            Some("awaiting-voter-confirmation")
+        );
+        assert!(st_empty.peers.is_empty());
+        assert!(st_empty.confirmed_voters.is_empty());
+
+        // Case B: empty voter set WITH a log_id (still empty V) -> also never finalizes!
+        let m_empty = test_log_id(1, 0, 1);
+        let empty_voters_with_id = test_stored_membership(Some(m_empty), &[], &[0], &[]);
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &empty_voters_with_id,
+            || Some(m_empty),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(!snapshot_cluster_latch_path(&snap_dir).exists());
+        assert!(!policy.build_eligible());
+
+        // Case C: real `{self}` membership arrives -> self-confirms with NO network probe.
+        let m_self = test_log_id(1, 0, 2);
+        let self_only = test_stored_membership(Some(m_self), &[0], &[], &[]);
+        policy.set_applied_membership_id(Some(m_self));
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &self_only,
+            || Some(m_self),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(snapshot_cluster_latch_path(&snap_dir).exists());
+        let st_self = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st_self.finalized);
+        assert!(st_self.build_eligible);
+        assert!(st_self.build_active);
+        assert_eq!(st_self.build_inactive_reason, None);
+        assert!(st_self.peers.is_empty());
+        assert_eq!(st_self.confirmed_voters, vec![0]);
+
+        // Case D: existing latch + empty voter set -> preserves latch file on disk,
+        // reports `membership-unconfirmed`, empty arrays, and `build_eligible == false`.
+        let latch_bytes_before = std::fs::read(snapshot_cluster_latch_path(&snap_dir)).unwrap();
+        reconcile_snapshot_cluster_pass(
+            0,
+            &store,
+            &policy,
+            &snap_dir,
+            &write_lock,
+            &clock,
+            &prober_cfg,
+            &empty_membership,
+            || None,
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read(snapshot_cluster_latch_path(&snap_dir)).unwrap(),
+            latch_bytes_before,
+            "empty voter set must preserve existing latch file untouched"
+        );
+        let st_latched_empty =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st_latched_empty.finalized);
+        assert!(!st_latched_empty.build_eligible);
+        assert_eq!(
+            st_latched_empty.build_inactive_reason,
+            Some("membership-unconfirmed")
+        );
+        assert!(st_latched_empty.peers.is_empty());
+        assert!(st_latched_empty.confirmed_voters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prober_learner_self_and_removed_self_excluded_from_confirmation() {
+        let dir = tempfile::tempdir().expect("learner-self tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+            dir.path(),
+            crate::root_range::RootRangeAuthority::Standalone,
+            vec![1, 2],
+        );
+        let store =
+            RootRangeRaftStore::open_with_policy(root_range, dir.path(), Arc::clone(&policy))
+                .await
+                .unwrap();
+        let clock = ManualProberClock::new(100);
+        let prober_cfg = SnapshotProberConfig::default();
+        let write_lock = tokio::sync::Mutex::new(());
+
+        // Self is node 9 (a learner; voters are {1, 2}).
+        let m1 = test_log_id(1, 1, 1);
+        let learner_membership = test_stored_membership(Some(m1), &[1, 2], &[9], &[]);
+        observe_effective_membership(&policy, &learner_membership, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+
+        // Only voter 1 confirms; voter 2 unconfirmed -> must NOT finalize and
+        // self (9) must NEVER appear in confirmed_voters or peers.
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        assert!(
+            plan_snapshot_cluster_latch_update(
+                &policy,
+                9,
+                m1,
+                Some(m1),
+                None,
+                clock.now(),
+                prober_cfg.freshness_window,
+            )
+            .is_none(),
+            "learner-self must block when voter 2 is unconfirmed"
+        );
+
+        // Voter 2 also confirms -> latch contains ONLY {1, 2}, NOT learner 9.
+        record_peer_capability_probe_outcome(
+            &policy,
+            2,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let planned = plan_snapshot_cluster_latch_update(
+            &policy,
+            9,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("all real voters confirmed");
+        assert_eq!(planned.confirmed_voters, BTreeSet::from([1, 2]));
+        assert!(!planned.confirmed_voters.contains(&9));
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            planned,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        let status = policy.snapshot_cluster_status(9, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(status.confirmed_voters, vec![1, 2]);
+        assert_eq!(
+            status.peers.iter().map(|p| p.node_id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "peers must list only effective voters (excluding learner self)"
+        );
+
+        // Removed self (node 9 not even in `nodes` at m2; voters {1, 2}):
+        // self is still excluded and must not self-confirm.
+        let m2 = test_log_id(1, 1, 2);
+        let removed_self_membership = test_stored_membership(Some(m2), &[1, 2], &[], &[]);
+        observe_effective_membership(&policy, &removed_self_membership, clock.now());
+        {
+            let mut st = store.state.0.lock().await;
+            st.last_membership = removed_self_membership.clone();
+            st.last_applied_membership_transition = Some((Some(m1), m2));
+        }
+        policy.set_applied_membership_id(Some(m2));
+        let planned2 = plan_snapshot_cluster_latch_update(
+            &policy,
+            9,
+            m2,
+            Some(m2),
+            Some((Some(m1), m2)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("continuing voters 1,2 carry forward while removed self is excluded");
+        assert_eq!(planned2.confirmed_voters, BTreeSet::from([1, 2]));
+        assert!(!planned2.confirmed_voters.contains(&9));
+    }
+
+    #[tokio::test]
+    async fn prober_r1_apply_pair_continuity_coalesced_watch_and_restart_gap() {
+        let dir = tempfile::tempdir().expect("r1 continuity tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let clock = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig::default();
+        let write_lock = tokio::sync::Mutex::new(());
+
+        // Start finalized at m1 = {0, 1, 2} (self = 0).
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1, 2], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+        for peer in [1_u64, 2] {
+            record_peer_capability_probe_outcome(
+                &policy,
+                peer,
+                m1,
+                Ok(SnapshotCapabilityResponse {
+                    snapshot_receive_version: 1,
+                    binary_version: "0.1.0".to_owned(),
+                    finalized: false,
+                    build_active: false,
+                }),
+                clock.now(),
+                &prober_cfg,
+            );
+        }
+        let latch1 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("initial latch m1");
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch1,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // 1. R-1: Single-step transition m1 ({0,1,2}) -> m2 ({0,1,2,3}) where
+        //    voter 1 and 2 are silent, voter 3 replies `1`, and `apply()` has
+        //    NOT applied m2 yet (`applied_id == Some(m1)`).
+        //    Under R-1, the prober MUST retry (return None without wiping
+        //    carryover) until `applied_id == Some(m2)`.
+        let m2 = test_log_id(1, 0, 2);
+        let mem2 = test_stored_membership(Some(m2), &[0, 1, 2, 3], &[], &[]);
+        observe_effective_membership(&policy, &mem2, clock.now());
+        assert!(!policy.build_eligible());
+        record_peer_capability_probe_outcome(
+            &policy,
+            3,
+            m2,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        // Apply has NOT reached m2 yet -> retry (no latch rewrite yet!).
+        assert!(
+            plan_snapshot_cluster_latch_update(
+                &policy,
+                0,
+                m2,
+                Some(m1),
+                None,
+                clock.now(),
+                prober_cfg.freshness_window,
+            )
+            .is_none(),
+            "R-1: when applied_membership_id != successor, must retry without discarding carryover"
+        );
+        assert_eq!(policy.durable_latch().unwrap().membership_log_id, m1);
+
+        // Now `apply()` applies m2 and records `(Some(m1), m2)`: silent
+        // continuing voters 1 and 2 carry forward, and new voter 3 is fresh `1`!
+        policy.set_applied_membership_id(Some(m2));
+        let latch2 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m2,
+            Some(m2),
+            Some((Some(m1), m2)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("verified single-step transition carries forward silent continuing voters");
+        assert_eq!(latch2.membership_log_id, m2);
+        assert_eq!(latch2.confirmed_voters, BTreeSet::from([0, 1, 2, 3]));
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch2,
+            || Some(m2),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // 2. Coalesced watch `{0,1,2,3}(m2) -> {0,1,2}(m3) -> {0,1,2,3}(m4)`
+        //    where watch only observes m2 -> m4 while `apply()` recorded
+        //    `(Some(m3), m4)` (NOT `(Some(m2), m4)`): NO carryover is allowed;
+        //    EVERY current voter must provide a fresh `1`!
+        let m3 = test_log_id(1, 0, 3);
+        let m4 = test_log_id(1, 0, 4);
+        let mem4 = test_stored_membership(Some(m4), &[0, 1, 2, 3], &[], &[]);
+        observe_effective_membership(&policy, &mem4, clock.now());
+        policy.set_applied_membership_id(Some(m4));
+        let latch4_partial = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m4,
+            Some(m4),
+            Some((Some(m3), m4)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("self (0) alone survives as freshly confirmed");
+        assert_eq!(
+            latch4_partial.confirmed_voters,
+            BTreeSet::from([0]),
+            "coalesced watch gap must not carry forward voters 1, 2, or 3"
+        );
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch4_partial,
+            || Some(m4),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(
+            !policy.build_eligible(),
+            "must stay paused until every voter freshly confirms m4"
+        );
+
+        // 3. Same gap across restart (new policy loaded from disk latch at m4,
+        //    then observes m5 with `applied_pair == None` and `prev_observed == None`):
+        //    requires fresh `1` from every current voter!
+        let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap();
+        let restarted = SnapshotRuntimePolicy::from_config(&cfg);
+        let m5 = test_log_id(1, 0, 5);
+        restarted.initialize_from_startup(loaded, Some(m5));
+        let mem5 = test_stored_membership(Some(m5), &[0, 1, 2, 3], &[], &[]);
+        observe_effective_membership(&restarted, &mem5, clock.now());
+        let latch5_partial = plan_snapshot_cluster_latch_update(
+            &restarted,
+            0,
+            m5,
+            Some(m5),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("only local self confirms without fresh remote probes after restart gap");
+        assert_eq!(latch5_partial.confirmed_voters, BTreeSet::from([0]));
+        assert!(!restarted.build_eligible());
+    }
+
+    #[tokio::test]
+    async fn prober_removal_pruning_id_reuse_late_replies_and_injectable_clock() {
+        let dir = tempfile::tempdir().expect("removal reuse tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let clock = ManualProberClock::new(10_000);
+        let prober_cfg = SnapshotProberConfig {
+            freshness_window: std::time::Duration::from_secs(30),
+            ..SnapshotProberConfig::default()
+        };
+        let write_lock = tokio::sync::Mutex::new(());
+
+        // Finalize {0, 1, 2} at m1.
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1, 2], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+        for peer in [1_u64, 2] {
+            record_peer_capability_probe_outcome(
+                &policy,
+                peer,
+                m1,
+                Ok(SnapshotCapabilityResponse {
+                    snapshot_receive_version: 1,
+                    binary_version: "0.1.0".to_owned(),
+                    finalized: false,
+                    build_active: false,
+                }),
+                clock.now(),
+                &prober_cfg,
+            );
+        }
+        let latch1 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch1,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // Remove voter 2 at m2 = {0, 1} (single verified step within freshness window).
+        clock.advance(std::time::Duration::from_secs(1));
+        let m2 = test_log_id(1, 0, 2);
+        let mem2 = test_stored_membership(Some(m2), &[0, 1], &[], &[]);
+        observe_effective_membership(&policy, &mem2, clock.now());
+        policy.set_applied_membership_id(Some(m2));
+        let latch2 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m2,
+            Some(m2),
+            Some((Some(m1), m2)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        assert_eq!(
+            latch2.confirmed_voters,
+            BTreeSet::from([0, 1]),
+            "removed voter 2 must be pruned from confirmed_voters"
+        );
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch2,
+            || Some(m2),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // Re-add ID 2 at m3 = {0, 1, 2} STILL within the 30s freshness window!
+        clock.advance(std::time::Duration::from_secs(1));
+        let m3 = test_log_id(1, 0, 3);
+        let mem3 = test_stored_membership(Some(m3), &[0, 1, 2], &[], &[]);
+        observe_effective_membership(&policy, &mem3, clock.now());
+        policy.set_applied_membership_id(Some(m3));
+
+        // A late reply from voter 2 bound to old membership m1 MUST be ignored.
+        record_peer_capability_probe_outcome(
+            &policy,
+            2,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let latch3_before_2 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m3,
+            Some(m3),
+            Some((Some(m2), m3)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        assert_eq!(
+            latch3_before_2.confirmed_voters,
+            BTreeSet::from([0, 1]),
+            "re-added ID 2 must not be confirmed by prior history or late m1 reply"
+        );
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch3_before_2,
+            || Some(m3),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(!policy.build_eligible());
+        let st_waiting =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(
+            st_waiting.build_inactive_reason,
+            Some("membership-unconfirmed")
+        );
+        // Peer 2 shows `unknown` with retained last versions/age (not confirmed!).
+        let peer2 = st_waiting.peers.iter().find(|p| p.node_id == 2).unwrap();
+        assert_eq!(peer2.state, "unknown");
+        assert_eq!(peer2.receive_version, Some(1));
+        assert_eq!(peer2.binary_version.as_deref(), Some("0.1.0"));
+
+        // Fresh `1` bound to m3 confirms re-added ID 2 and resumes eligibility.
+        record_peer_capability_probe_outcome(
+            &policy,
+            2,
+            m3,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let latch3_full = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m3,
+            Some(m3),
+            Some((Some(m2), m3)),
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        assert_eq!(latch3_full.confirmed_voters, BTreeSet::from([0, 1, 2]));
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch3_full,
+            || Some(m3),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // Advance injectable monotonic clock past freshness window (35s > 30s)
+        // with NO wall-clock sleep: peer 2 transitions to `unknown`, keeps last
+        // versions and exact increasing `observedAgeMs`, while confirmed status
+        // on disk stays intact (`build_eligible` stays true on probe expiry alone!).
+        clock.advance(std::time::Duration::from_secs(35));
+        let st_expired =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st_expired.build_eligible);
+        assert_eq!(st_expired.confirmed_voters, vec![0, 1, 2]);
+        let peer2_exp = st_expired.peers.iter().find(|p| p.node_id == 2).unwrap();
+        assert_eq!(peer2_exp.state, "unknown");
+        assert_eq!(peer2_exp.receive_version, Some(1));
+        assert_eq!(peer2_exp.binary_version.as_deref(), Some("0.1.0"));
+        assert_eq!(peer2_exp.observed_age_ms, Some(35_000));
+    }
+
+    #[tokio::test]
+    async fn prober_fresh_capability_zero_revocation_persistence_latch_error_and_probe_loss() {
+        let dir = tempfile::tempdir().expect("capability zero tempdir");
+        let snap_dir = dir.path().join("root-range");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let clock = ManualProberClock::new(5_000);
+        let prober_cfg = SnapshotProberConfig {
+            freshness_window: std::time::Duration::from_secs(30),
+            ..SnapshotProberConfig::default()
+        };
+        let write_lock = tokio::sync::Mutex::new(());
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let latch1 = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .unwrap();
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            latch1,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(policy.build_eligible());
+
+        // 1. Probe loss alone (unknown) on confirmed voter 1 leaves builds eligible.
+        record_peer_capability_probe_outcome(&policy, 1, m1, Err(()), clock.now(), &prober_cfg);
+        assert!(policy.build_eligible());
+
+        // 2. Explicit `0` from confirmed voter 1 blocks builds IMMEDIATELY even
+        //    before the revocation write succeeds, and excludes 1 from confirmedVoters.
+        clock.advance(std::time::Duration::from_secs(2));
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 0,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        assert!(
+            !policy.build_eligible(),
+            "explicit 0 must pause build_eligible immediately"
+        );
+        let st_pending =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(
+            st_pending.confirmed_voters,
+            vec![0],
+            "pending revocation must be excluded from confirmedVoters"
+        );
+        assert_eq!(st_pending.peers[0].state, "not-capable");
+
+        // 3. Inject latch rewrite failure: sets `latchError`, keeps paused.
+        let revoke_plan = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("revocation rewrite planned");
+        assert_eq!(revoke_plan.revoked_voters, BTreeSet::from([1]));
+        assert!(revoke_plan.finalized, "no rewrite clears finalized");
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            revoke_plan.clone(),
+            || Some(m1),
+            LATCH_CRASH_L1_BEFORE_SYNC,
+        )
+        .await;
+        assert!(policy.latch_error().is_some());
+        assert!(!policy.build_eligible());
+
+        // Retry succeeds: clears `latchError`, persists `revoked_voters: [1]`.
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &snap_dir,
+            &write_lock,
+            revoke_plan,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(policy.latch_error(), None);
+        assert!(!policy.build_eligible());
+
+        // 4. Advance clock past freshness window: revocation persists through expiry!
+        clock.advance(std::time::Duration::from_secs(60));
+        let st_exp = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(!st_exp.build_eligible);
+        assert_eq!(st_exp.peers[0].state, "unknown");
+        assert_eq!(st_exp.peers[0].receive_version, Some(0));
+        assert_eq!(st_exp.confirmed_voters, vec![0]);
+
+        // 5. Restart from disk: revocation persists across restart!
+        let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap()
+            .expect("revoked latch persisted");
+        assert_eq!(loaded.revoked_voters, BTreeSet::from([1]));
+        let restarted = SnapshotRuntimePolicy::from_config(&cfg);
+        restarted.initialize_from_startup(Some(loaded), Some(m1));
+        observe_effective_membership(&restarted, &mem1, clock.now());
+        assert!(!restarted.build_eligible());
+
+        // 6. Fresh `1` from voter 1 restores it by clearing revocation.
+        record_peer_capability_probe_outcome(
+            &restarted,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        let restore_plan = plan_snapshot_cluster_latch_update(
+            &restarted,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("fresh 1 clears revocation");
+        assert!(restore_plan.revoked_voters.is_empty());
+        commit_snapshot_cluster_latch_update(
+            &restarted,
+            &snap_dir,
+            &write_lock,
+            restore_plan,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(restarted.build_eligible());
+        assert!(restarted.effective_snapshot_build_enabled());
+    }
+
+    #[tokio::test]
+    async fn three_node_mixed_cluster_blocks_until_third_voter_advertises_one_and_stays_never_in_09f1()
+     {
+        // Real 3-node cluster on real TCP peer listeners:
+        // - Nodes 0 and 1: permitted + armed (`build_configured = true`) via SnapshotConfig
+        // - Node 2: gated off (`snapshots_permitted = false, build_configured = false`),
+        //   answering `SnapshotCapability` with `0`.
+        let dir = tempfile::tempdir().expect("3-node mixed cluster tempdir");
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("n{id}"))).collect();
+
+        let mut armed_cfg = SnapshotConfig::default_for_build();
+        armed_cfg.snapshots_permitted = true;
+        armed_cfg.build_configured = true;
+        let mut gated_cfg = SnapshotConfig::default_for_build();
+        gated_cfg.snapshots_permitted = false;
+        gated_cfg.build_configured = false;
+
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let cfg = if id < 2 {
+                armed_cfg.clone()
+            } else {
+                gated_cfg.clone()
+            };
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    cfg,
+                )
+                .await
+                .expect("start mixed cluster node"),
+            );
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        // Submit records (retrying transient NotLeader/LeaseExpired as in
+        // ThreeNodeCluster::submit_record) and verify healthy apply &
+        // replication across all 3 nodes.
+        for record in [
+            CommitRecord::root_bootstrap(vec![0, 1, 2]),
+            snapshot_create_record(1, 10),
+            snapshot_insert_record(2, 11, 1),
+        ] {
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                match nodes[0]
+                    .submit(RootRangeCommand {
+                        records: vec![record.clone()],
+                        base_records: None,
+                    })
+                    .await
+                {
+                    Ok(response) => {
+                        assert_eq!(response, RootRangeResponse::Applied);
+                        break;
+                    }
+                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("submit mixed-cluster test record: {err}"),
+                }
+            }
+        }
+        let idx = nodes[0].published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&nodes[1], idx).await;
+        wait_for_applied_index(&nodes[2], idx).await;
+
+        // Wait until nodes 0 and 1 observe node 2 advertising `0` (`not-capable`).
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let s0 = nodes[0].snapshot_cluster_status();
+                let s1 = nodes[1].snapshot_cluster_status();
+                let p0_2 = s0.peers.iter().find(|p| p.node_id == 2);
+                let p1_2 = s1.peers.iter().find(|p| p.node_id == 2);
+                if p0_2.is_some_and(|p| p.state == "not-capable" && p.receive_version == Some(0))
+                    && p1_2
+                        .is_some_and(|p| p.state == "not-capable" && p.receive_version == Some(0))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("armed voters observe gated voter 2 advertising 0");
+
+        for id in 0..2 {
+            let st = nodes[id].snapshot_cluster_status();
+            assert!(
+                !st.finalized,
+                "node {id} must not finalize while node 2 is 0"
+            );
+            assert!(!st.build_eligible);
+            assert_eq!(
+                st.build_inactive_reason,
+                Some("awaiting-voter-confirmation")
+            );
+            assert!(
+                !snapshot_cluster_latch_path(&node_dirs[id].join("root-range")).exists(),
+                "node {id} must not write latch file while node 2 advertises 0"
+            );
+            assert!(
+                nodes[id]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .is_none()
+            );
+            assert!(nodes[id].purged_log_id_fixture().await.is_none());
+        }
+
+        // Now make node 2 capable and armed (`09f-1`: `build_configured = true`,
+        // `snapshot_build_enabled` stays false per R-3). All 3 voters must latch!
+        nodes[2].set_snapshot_build_configured(true, true);
+        for n in &nodes {
+            n.snapshot_prober_notify.notify_waiters();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if nodes.iter().all(|n| n.snapshot_build_eligible()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all 3 voters latch once node 2 advertises 1");
+
+        // Verify durable latch on disk + 09f-1 invariant: policy stays Never,
+        // byte threshold stays 0, and ordinary builds/sends stay OFF even after latching!
+        for id in 0..3 {
+            let latch = load_and_validate_snapshot_cluster_latch(&node_dirs[id].join("root-range"))
+                .await
+                .expect("valid latch on disk")
+                .expect("latch written");
+            assert_eq!(latch.confirmed_voters, BTreeSet::from([0, 1, 2]));
+            assert!(latch.revoked_voters.is_empty());
+            assert!(nodes[id].snapshot_build_eligible());
+            assert!(nodes[id].policy.effective_snapshot_build_enabled());
+            // 09f-1 (R-3): 09e gate formula stays false; policy stays Never; byte threshold 0.
+            assert!(
+                !nodes[id].snapshot_build_enabled(),
+                "09f-1 must keep ordinary builds/sends inactive even after latching"
+            );
+            assert_eq!(
+                nodes[id].store.state.0.lock().await.snapshot_byte_threshold,
+                0
+            );
+            assert!(
+                nodes[id]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .is_none()
+            );
+            assert_eq!(nodes[id].snapshot_transfer_bytes_sent(), 0);
+        }
+
+        for srv in servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn d3_suppression_classifier_positive_and_four_negatives() {
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = SnapshotRuntimePolicy::from_config(&cfg);
+        let clock = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig::default();
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+        {
+            let mut st = policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: 1,
+                membership_log_id: m1,
+                confirmed_voters: BTreeSet::from([0, 1]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(policy.build_eligible());
+
+        // Negative 1: EOF / network failure (probe Err) NEVER sets D-3.
+        record_peer_capability_probe_outcome(&policy, 1, m1, Err(()), clock.now(), &prober_cfg);
+        assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
+
+        // Negative 2: explicit capability `0` NEVER sets D-3.
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 0,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
+
+        // Negative 3: permitted-node JSON refusal ("require binary snapshot framing")
+        // and non-InstallSnapshot responses NEVER set D-3.
+        let binary_req_err = openraft::StorageError::write_snapshot(
+            None,
+            <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                "root range raft snapshots require binary snapshot framing",
+            ),
+        );
+        assert!(!policy.record_peer_install_snapshot_response(
+            1,
+            &RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(Fatal::from(
+                binary_req_err
+            )))),
+        ));
+        assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
+
+        // Negative 4: sender's own local `StreamingError::Unreachable` carrying
+        // "disabled in milestone 1" is NOT a receiver JSON `Fatal` response and
+        // never passes through `record_peer_install_snapshot_response` (nor sets D-3).
+        let local_unreachable: StreamingError<RootRangeTypeConfig> = StreamingError::Unreachable(
+            Unreachable::from_string(
+                "root range raft peer 1 at 127.0.0.1:7000 cannot receive snapshots: snapshots are disabled in milestone 1",
+            ),
+        );
+        assert!(
+            local_unreachable
+                .to_string()
+                .contains("disabled in milestone 1")
+        );
+        assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
+
+        // Restore fresh `1` and clear pending revocation so we test D-3 directly.
+        {
+            let mut st = policy.lock_cluster();
+            st.pending_revocations.clear();
+            st.update_pending = false;
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(policy.build_eligible());
+
+        // Positive: receiver's explicit JSON `InstallSnapshot` `Fatal` carrying
+        // "disabled in milestone 1" sets D-3 immediately for process lifetime!
+        let pre_lot_err = openraft::StorageError::write_snapshot(
+            None,
+            <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                "root range raft snapshots are disabled in milestone 1",
+            ),
+        );
+        assert!(policy.record_peer_install_snapshot_response(
+            1,
+            &RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(Fatal::from(
+                pre_lot_err
+            )))),
+        ));
+        assert!(!policy.build_eligible());
+        let st_d3 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(
+            st_d3.build_inactive_reason,
+            Some("incapable-voter-detected")
+        );
+        assert_eq!(st_d3.peers[0].state, "incapable-flagged");
+
+        // Fresh capability `1` cannot clear process-lifetime D-3 flag.
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        assert!(!policy.build_eligible());
+        let st_d3_after =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(st_d3_after.peers[0].state, "incapable-flagged");
+    }
+
+    #[test]
+    fn effective_predicate_unit_matrix_and_reason_precedence() {
+        let m1 = test_log_id(1, 0, 1);
+        let m2 = test_log_id(1, 0, 2);
+
+        let full_latch = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: 1,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::new(),
+        };
+
+        // 1. Not permitted -> gate-not-permitted (highest precedence).
+        let mut st = SnapshotClusterPolicyState {
+            latch: Some(full_latch.clone()),
+            applied_membership_id: Some(m1),
+            effective_membership_log_id: Some(m1),
+            effective_voters: BTreeSet::from([0, 1, 2]),
+            ..SnapshotClusterPolicyState::default()
+        };
+        assert!(!st.effective_snapshot_build_enabled(false, false, Some(m1)));
+        assert_eq!(
+            st.build_inactive_reason(false, false, Some(m1)),
+            Some("gate-not-permitted")
+        );
+
+        // 2. Permitted but build switch off -> build-switch-off.
+        assert!(!st.effective_snapshot_build_enabled(true, false, Some(m1)));
+        assert_eq!(
+            st.build_inactive_reason(true, false, Some(m1)),
+            Some("build-switch-off")
+        );
+
+        // 3. Permitted + configured, no latch -> awaiting-voter-confirmation.
+        let no_latch = SnapshotClusterPolicyState {
+            latch: None,
+            applied_membership_id: Some(m1),
+            effective_membership_log_id: Some(m1),
+            effective_voters: BTreeSet::from([0, 1, 2]),
+            ..SnapshotClusterPolicyState::default()
+        };
+        assert!(!no_latch.snapshot_finalized());
+        assert!(!no_latch.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(
+            no_latch.build_inactive_reason(true, true, Some(m1)),
+            Some("awaiting-voter-confirmation")
+        );
+
+        // 4. Latched, empty V -> membership-unconfirmed.
+        let mut empty_v = st.clone();
+        empty_v.effective_voters.clear();
+        assert!(!empty_v.snapshot_finalized());
+        assert_eq!(
+            empty_v.build_inactive_reason(true, true, Some(m1)),
+            Some("membership-unconfirmed")
+        );
+
+        // 5. Latched, effective membership log_id mismatch -> membership-unconfirmed.
+        let mut eff_mismatch = st.clone();
+        eff_mismatch.effective_membership_log_id = Some(m2);
+        assert!(!eff_mismatch.snapshot_finalized());
+        assert_eq!(
+            eff_mismatch.build_inactive_reason(true, true, Some(m1)),
+            Some("membership-unconfirmed")
+        );
+
+        // 6. Latched, update_pending -> membership-unconfirmed.
+        let mut pending = st.clone();
+        pending.update_pending = true;
+        assert!(!pending.snapshot_finalized());
+        assert_eq!(
+            pending.build_inactive_reason(true, true, Some(m1)),
+            Some("membership-unconfirmed")
+        );
+
+        // 7. Latched, voter missing from C (or revoked) -> membership-unconfirmed.
+        let mut revoked = st.clone();
+        revoked.latch.as_mut().unwrap().revoked_voters.insert(2);
+        assert!(!revoked.snapshot_finalized());
+        assert_eq!(
+            revoked.build_inactive_reason(true, true, Some(m1)),
+            Some("membership-unconfirmed")
+        );
+
+        // 8. Latched & finalized, applied_membership_id mismatch -> membership-unconfirmed
+        //    (even though `build_eligible` is true!).
+        st.recompute_build_eligible(true, true);
+        assert!(st.build_eligible);
+        assert!(!st.effective_snapshot_build_enabled(true, true, Some(m2)));
+        assert_eq!(
+            st.build_inactive_reason(true, true, Some(m2)),
+            Some("membership-unconfirmed")
+        );
+
+        // 9. Latched & finalized & applied matches, D-3 voter flagged -> incapable-voter-detected.
+        let mut d3 = st.clone();
+        d3.d3_incapable_voters.insert(1);
+        d3.recompute_build_eligible(true, true);
+        assert!(!d3.build_eligible);
+        assert!(!d3.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(
+            d3.build_inactive_reason(true, true, Some(m1)),
+            Some("incapable-voter-detected")
+        );
+
+        // 10. All preconditions satisfied -> active, reason None!
+        assert!(st.snapshot_finalized());
+        assert!(st.build_eligible);
+        assert!(st.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(st.build_inactive_reason(true, true, Some(m1)), None);
+    }
+
+    #[test]
+    fn negative_space_purge_and_install_snapshot_read_no_latch_or_capability_state() {
+        // Grep-proven negative space (design §§7.2, 9.2, 12 09f-1):
+        // neither `purge()` nor `install_snapshot()` may read any latch,
+        // capability, finalization, `build_eligible`, or D-3 state.
+        let src = include_str!("raft.rs");
+
+        fn extract_fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing function {signature}"));
+            let after_sig = &src[start..];
+            let open = after_sig.find('{').expect("opening brace");
+            let mut depth = 0usize;
+            for (idx, ch) in after_sig[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &after_sig[open..=open + idx];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unterminated function body for {signature}");
+        }
+
+        let purge_body = extract_fn_body(src, "async fn purge(&mut self, log_id: RootRangeLogId)");
+        let install_body = extract_fn_body(src, "async fn install_snapshot(");
+
+        let forbidden_in_both = [
+            "snapshot_finalized",
+            "build_eligible",
+            "snapshot_build_enabled",
+            "snapshot_build_configured",
+            "snapshot_build_suppressed",
+            "d3_incapable",
+            "durable_latch",
+            "snapshot_cluster_latch",
+            "load_and_validate_snapshot_cluster_latch",
+            "SnapshotCapability",
+            "peer_probes",
+            "update_pending",
+            "lock_cluster",
+            "latch_error",
+        ];
+        for needle in forbidden_in_both {
+            assert!(
+                !purge_body.contains(needle),
+                "purge() must not reference {needle}"
+            );
+            assert!(
+                !install_body.contains(needle),
+                "install_snapshot() must not reference {needle}"
+            );
+        }
+        // `purge()` additionally must not consult `policy` at all (§7.2, Rule S-8).
+        assert!(
+            !purge_body.contains(".policy"),
+            "purge() must never consult SnapshotRuntimePolicy"
+        );
+    }
 }
