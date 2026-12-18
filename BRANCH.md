@@ -93,10 +93,10 @@ sections 2.5/S-8, 5.2/5.3, 8.1-8.3, 8.6 R0'(a), 9.2, 10.1), stacked on
 - [x] **Lot 0 — Baseline & scope**
   - [x] Confirm worktree `tmp/raft09e` on `feat/raft-snapshot-install` stacked on `origin/feat/raft-snapshot-purge-v2`.
   - [x] Declare scope boundaries in `BRANCH.md`.
-- [ ] **Lot 1 — ODB-RAFT-14 decoder hardening**
-  - [ ] `ArchiveManifest::from_snapshot_parts` cross-pointer checks + tests.
-  - [ ] `RowProjection::from_snapshot_parts` UNIQUE / non-PK NOT NULL / FK / legacy-PK-collision checks + tests.
-  - [ ] `raft/snapshot.rs` refusal of redundant trailing empty `KIND_TABLE_ROWS` sections + tests (golden unchanged).
+- [x] **Lot 1 — ODB-RAFT-14 decoder hardening**
+  - [x] `ArchiveManifest::from_snapshot_parts` cross-pointer checks + tests.
+  - [x] `RowProjection::from_snapshot_parts` UNIQUE / non-PK NOT NULL / FK / legacy-PK-collision checks + tests.
+  - [x] `raft/snapshot.rs` refusal of redundant trailing empty `KIND_TABLE_ROWS` sections + tests (golden unchanged).
 - [ ] **Lot 2 — 09b P2 fixes**
   - [ ] Confirm no unused `lend()` on background builds.
   - [ ] Case 3 `already_covered` preflight clears `watchdog_pending` and wakes `watchdog_notify`.
