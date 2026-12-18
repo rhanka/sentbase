@@ -7683,10 +7683,9 @@ mod tests {
                 let leader_vote = RootRangeVote::new_committed(9, 1);
                 let seen = send_snapshot_rpc(addr, leader_vote).await;
 
-                // The sender reads a refusal that carries the follower's own words, which is what a
-                // 0.9 sender maps to a backoff on the target rather than to a storage failure of
-                // its own. A handler that drops the snapshot result and invents its own error
-                // answers something else, and the text below is what notices.
+                // On a permitted node, legacy JSON InstallSnapshot still adopts the
+                // leader vote and refuses with a Fatal (requiring binary framing,
+                // without emitting the pre-lot "disabled in milestone 1" D-3 trigger).
                 let refusal = match seen {
                     RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
                     other => panic!("expected the follower's refusal, got {other:?}"),
@@ -7696,8 +7695,8 @@ mod tests {
                     "the chunk is refused with a Fatal the sender backs off on: {refusal:?}"
                 );
                 assert!(
-                    refusal.to_string().contains("snapshots are disabled"),
-                    "the refusal is the follower's own snapshot refusal: {refusal:?}"
+                    refusal.to_string().contains("binary snapshot framing"),
+                    "permitted node refuses legacy JSON without the pre-lot string: {refusal:?}"
                 );
 
                 // The follower's vote advanced to the leader vote.
@@ -7712,6 +7711,93 @@ mod tests {
                     follower.store.state.0.lock().await.logs.read(0).unwrap()
                 );
 
+                // Binary snapshot path: a higher-term leader sending a corrupt/unknown
+                // snapshot still advances the follower's vote and backs off with
+                // `StreamingError::Unreachable` (never stopping the core).
+                let corrupt_path = temp_dir.path().join("corrupt-send.odsn");
+                let mut corrupt_bytes = vec![0xAB; 64];
+                let trailing_crc = 0x1234_5678_u32;
+                corrupt_bytes[60..64].copy_from_slice(&trailing_crc.to_le_bytes());
+                std::fs::write(&corrupt_path, &corrupt_bytes).expect("write corrupt file");
+                let binary_leader_vote = RootRangeVote::new_committed(12, 1);
+                let mut client = TcpRaftNetwork {
+                    target: 2,
+                    node: BasicNode::new(addr.to_string()),
+                    policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+                };
+                let corrupt_snapshot = openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(RootRangeLogId::new(
+                            LeaderIdOf::<RootRangeTypeConfig>::new_committed(12, 1),
+                            5,
+                        )),
+                        last_membership: StoredMembership::default(),
+                    },
+                    snapshot: SnapshotFile {
+                        file: fs::File::open(&corrupt_path).await.expect("open corrupt"),
+                        loan: None,
+                        staging_path: None,
+                    },
+                };
+                let err = client
+                    .full_snapshot(
+                        binary_leader_vote,
+                        corrupt_snapshot,
+                        futures::future::pending(),
+                        RPCOption::new(std::time::Duration::from_secs(5)),
+                    )
+                    .await
+                    .expect_err("corrupt binary snapshot must be rejected");
+                assert!(
+                    matches!(err, StreamingError::Unreachable(_)),
+                    "sender must back off with Unreachable: {err:?}"
+                );
+                let metrics = follower.raft.metrics().borrow_watched().clone();
+                assert_eq!(
+                    binary_leader_vote, metrics.vote,
+                    "follower adopted the binary snapshot leader vote"
+                );
+                assert_eq!(
+                    retained_before,
+                    follower.store.state.0.lock().await.logs.read(0).unwrap()
+                );
+
+                // A stale leader on the binary path receives the follower's higher vote
+                // immediately without creating any staging file.
+                let stale_vote = RootRangeVote::new_committed(5, 3);
+                let stale_snapshot = openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(RootRangeLogId::new(
+                            LeaderIdOf::<RootRangeTypeConfig>::new_committed(5, 3),
+                            5,
+                        )),
+                        last_membership: StoredMembership::default(),
+                    },
+                    snapshot: SnapshotFile {
+                        file: fs::File::open(&corrupt_path).await.expect("open corrupt"),
+                        loan: None,
+                        staging_path: None,
+                    },
+                };
+                let resp = client
+                    .full_snapshot(
+                        stale_vote,
+                        stale_snapshot,
+                        futures::future::pending(),
+                        RPCOption::new(std::time::Duration::from_secs(5)),
+                    )
+                    .await
+                    .expect("stale binary leader must receive higher vote");
+                assert_eq!(resp.vote, binary_leader_vote);
+                let staging = temp_state_path(&snapshot_generation_path(
+                    &temp_dir.path().join("root-range"),
+                    5,
+                ));
+                assert!(
+                    !staging.exists(),
+                    "stale binary leader must not leave a staging file"
+                );
+
                 follower.shutdown().await.expect("shutdown");
             })
             .await
@@ -7719,6 +7805,73 @@ mod tests {
         });
 
         runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn gated_off_install_snapshot_keeps_pre_lot_json_refusal_and_blocks_binary() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                2,
+                temp_dir.path(),
+                BTreeMap::from([(2, BasicNode::new("in-process-root-range-2"))]),
+                SnapshotGates::disabled(),
+            )
+            .await
+            .expect("create gated-off follower"),
+        );
+        follower.raft.runtime_config().elect(false);
+        follower.initialize_single_node().await.expect("init");
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        // Gated-off JSON InstallSnapshot keeps the exact pre-lot refusal verbatim (§9.2).
+        let leader_vote = RootRangeVote::new_committed(9, 1);
+        let seen = send_snapshot_rpc(addr, leader_vote).await;
+        let refusal = match seen {
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
+            other => panic!("expected pre-lot Fatal refusal, got {other:?}"),
+        };
+        assert!(matches!(refusal, RaftError::Fatal(_)));
+        assert!(
+            refusal
+                .to_string()
+                .contains("root range raft snapshots are disabled in milestone 1"),
+            "gated-off JSON refusal must stay verbatim: {refusal}"
+        );
+        assert_eq!(
+            follower.raft.metrics().borrow_watched().vote,
+            leader_vote,
+            "gated-off follower still observes leader vote"
+        );
+
+        // Stale leader still receives the higher vote on JSON InstallSnapshot.
+        let stale_reply = send_snapshot_rpc(addr, RootRangeVote::new_committed(4, 3)).await;
+        match stale_reply {
+            RootRangeRaftRpcResponse::InstallSnapshot(Ok(resp)) => {
+                assert_eq!(resp.vote, leader_vote);
+            }
+            other => panic!("expected higher vote reply, got {other:?}"),
+        }
+
+        // Gated-off listener does not serve binary `S` snapshot connections.
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+            .await
+            .expect("write binary prologue");
+        let mut buf = [0_u8; 16];
+        let read_res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("gated-off listener must close promptly");
+        match read_res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => {
+                panic!("gated-off listener must not answer binary snapshot prologue, got {n} bytes")
+            }
+        }
+
+        follower.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]
@@ -10861,5 +11014,1951 @@ mod tests {
             .expect("recovered applied snapshot");
         assert_snapshot_replay_eq(recovered.replay(), pinned_before.replay());
         reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    // -------------------------------------------------------------------------
+    // Lot 09b P2 regressions & Lot 09e Transfer and Install (multi-node) tests
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn case3_already_covered_clears_watchdog_pending_and_wakes_notify() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        let ls = harness.published_prefix().last_applied.expect("applied");
+        harness.trigger_snapshot_until(ls).await;
+        // Wait for the forwarder to drain the completed slot so Case 3 runs.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while harness.store.has_completed_snapshot().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("completed slot drained");
+
+        {
+            let mut state = harness.store.state.0.lock().await;
+            state.watchdog_pending = true;
+        }
+        let notified = harness.store.watchdog_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let mut sm = harness.store.clone();
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "already-covered prefix returns None"
+        );
+        assert!(
+            !harness.store.state.0.lock().await.watchdog_pending,
+            "already_covered preflight must clear watchdog_pending"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("already_covered preflight must wake watchdog_notify");
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn snapshot_forwarder_backoff_grows_on_fatal_and_polls_less_while_idle() {
+        assert_eq!(
+            snapshot_forwarder_backoff(true, 0),
+            std::time::Duration::from_millis(2)
+        );
+        assert!(
+            snapshot_forwarder_backoff(false, 0) >= std::time::Duration::from_millis(200),
+            "idle forwarder must poll less frequently than 25ms"
+        );
+        let b1 = snapshot_forwarder_backoff(true, 1);
+        let b2 = snapshot_forwarder_backoff(true, 2);
+        let b3 = snapshot_forwarder_backoff(true, 3);
+        let b4 = snapshot_forwarder_backoff(true, 4);
+        let b5 = snapshot_forwarder_backoff(true, 5);
+        assert!(b1 >= std::time::Duration::from_millis(50));
+        assert!(b2 > b1 && b3 > b2 && b4 > b3 && b5 >= b4);
+        assert!(b5 <= std::time::Duration::from_secs(1));
+    }
+
+    struct ThreeNodeCluster {
+        _dir: tempfile::TempDir,
+        node_dirs: [PathBuf; 3],
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        addrs: [SocketAddr; 3],
+        nodes: [Option<Arc<RootRangeRaftHarness>>; 3],
+        servers: [Option<tokio::task::JoinHandle<()>>; 3],
+    }
+
+    impl ThreeNodeCluster {
+        async fn start_with_gates(gates: [SnapshotGates; 3], chunk_bytes: usize) -> Self {
+            let dir = tempfile::tempdir().expect("create cluster tempdir");
+            let mut listeners = Vec::new();
+            for _ in 0..3 {
+                listeners.push(
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind peer listener"),
+                );
+            }
+            let addrs: [SocketAddr; 3] = [
+                listeners[0].local_addr().unwrap(),
+                listeners[1].local_addr().unwrap(),
+                listeners[2].local_addr().unwrap(),
+            ];
+            let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = addrs
+                .iter()
+                .enumerate()
+                .map(|(id, addr)| (id as u64, BasicNode::new(addr.to_string())))
+                .collect();
+            let node_dirs: [PathBuf; 3] = [
+                dir.path().join("node-0"),
+                dir.path().join("node-1"),
+                dir.path().join("node-2"),
+            ];
+            let mut nodes: [Option<Arc<RootRangeRaftHarness>>; 3] = [None, None, None];
+            let mut servers: [Option<tokio::task::JoinHandle<()>>; 3] = [None, None, None];
+            for (id, listener) in listeners.into_iter().enumerate() {
+                let harness = Arc::new(
+                    RootRangeRaftHarness::new_with_snapshot_gates(
+                        id as u64,
+                        &node_dirs[id],
+                        members.clone(),
+                        gates[id],
+                    )
+                    .await
+                    .expect("start cluster node"),
+                );
+                harness.set_snapshot_chunk_bytes(chunk_bytes);
+                let serve_node = Arc::clone(&harness);
+                servers[id] = Some(tokio::spawn(async move {
+                    let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+                }));
+                nodes[id] = Some(harness);
+            }
+            nodes[0]
+                .as_ref()
+                .unwrap()
+                .initialize_cluster()
+                .await
+                .expect("initialize 3-node cluster");
+            Self {
+                _dir: dir,
+                node_dirs,
+                members,
+                addrs,
+                nodes,
+                servers,
+            }
+        }
+
+        fn node(&self, id: usize) -> Arc<RootRangeRaftHarness> {
+            Arc::clone(self.nodes[id].as_ref().expect("node running"))
+        }
+
+        async fn wait_for_leader(&self) -> usize {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    for (id, slot) in self.nodes.iter().enumerate() {
+                        if let Some(node) = slot
+                            && node.as_leader_id().is_ok()
+                        {
+                            return id;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("3-node cluster elects a leader")
+        }
+
+        async fn stop_node(&mut self, id: usize) {
+            if let Some(handle) = self.servers[id].take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            if let Some(node) = self.nodes[id].take() {
+                let _ = node.shutdown().await;
+            }
+        }
+
+        async fn restart_node(&mut self, id: usize, gates: SnapshotGates, chunk_bytes: usize) {
+            let listener = TcpListener::bind(self.addrs[id])
+                .await
+                .expect("rebind follower peer listener");
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_gates(
+                    id as u64,
+                    &self.node_dirs[id],
+                    self.members.clone(),
+                    gates,
+                )
+                .await
+                .expect("restart cluster node"),
+            );
+            harness.set_snapshot_chunk_bytes(chunk_bytes);
+            let serve_node = Arc::clone(&harness);
+            self.servers[id] = Some(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            self.nodes[id] = Some(harness);
+        }
+
+        async fn shutdown_all(&mut self) {
+            for id in 0..3 {
+                self.stop_node(id).await;
+            }
+        }
+    }
+
+    async fn wait_for_applied_index(node: &RootRangeRaftHarness, target_index: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if node
+                    .published_prefix()
+                    .last_applied
+                    .is_some_and(|id| id.index >= target_index)
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "node {} did not reach applied index {target_index} (at {:?})",
+                node.node_id,
+                node.published_prefix().last_applied
+            )
+        });
+    }
+
+    async fn wait_for_purge_point(node: &RootRangeRaftHarness, expected: RootRangeLogId) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if node
+                    .purged_log_id_fixture()
+                    .await
+                    .is_some_and(|purged| purged >= expected)
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("purge point did not advance");
+    }
+
+    /// Helper: build a valid ODS1 snapshot file on disk from a given replay +
+    /// header inputs, returning its raw bytes and trailer CRC32.
+    fn encode_test_snapshot_bytes(
+        last_log_id: RootRangeLogId,
+        last_membership: StoredMembershipOf<RootRangeTypeConfig>,
+        bootstrap_replica_node_ids: &[OpenDbRaftNodeId],
+        builder_node_id: u64,
+        replay: &SemanticReplay,
+    ) -> (Vec<u8>, u32) {
+        let mut bytes = Vec::new();
+        snapshot::encode(
+            &snapshot::SnapshotSource {
+                last_log_id,
+                last_membership,
+                bootstrap_replica_node_ids,
+                builder_node_id,
+                replay,
+            },
+            &mut bytes,
+        )
+        .expect("encode test snapshot");
+        let crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        (bytes, crc)
+    }
+
+    /// Helper: send a raw binary snapshot transfer over TCP and return the
+    /// final `BinarySnapshotAck` (or error if the receiver closed/rejected).
+    async fn send_raw_binary_snapshot(
+        addr: SocketAddr,
+        header: BinarySnapshotHeader,
+        bytes: &[u8],
+        chunk_size: usize,
+    ) -> OpenDbResult<BinarySnapshotAck> {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|err| OpenDbError::Storage(err.to_string()))?;
+        stream
+            .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+            .await
+            .map_err(|err| OpenDbError::Storage(err.to_string()))?;
+        let header_payload = serde_json::to_vec(&header).unwrap();
+        write_binary_snapshot_frame(&mut stream, BINARY_SNAPSHOT_KIND_HEADER, &header_payload)
+            .await?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| OpenDbError::Storage(err.to_string()))?;
+        let ack = read_binary_snapshot_ack(&mut stream).await?;
+        if ack.vote > header.vote {
+            return Ok(ack);
+        }
+        let mut offset = 0usize;
+        let mut last_ack = ack;
+        while offset < bytes.len() {
+            let end = (offset + chunk_size).min(bytes.len());
+            write_binary_snapshot_chunk(&mut stream, offset as u64, &bytes[offset..end]).await?;
+            stream
+                .flush()
+                .await
+                .map_err(|err| OpenDbError::Storage(err.to_string()))?;
+            last_ack = read_binary_snapshot_ack(&mut stream).await?;
+            offset = end;
+        }
+        Ok(last_ack)
+    }
+
+    #[tokio::test]
+    async fn three_node_partitioned_follower_catches_up_by_snapshot_and_resumes_suffix() {
+        let mut cluster =
+            ThreeNodeCluster::start_with_gates([SnapshotGates::enabled(); 3], 256).await;
+        let leader_id = cluster.wait_for_leader().await;
+        let follower_id = (leader_id + 1) % 3;
+        let leader = cluster.node(leader_id);
+
+        // Initial schema + row replicated to all 3 nodes.
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        let synced_index = leader.published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&cluster.node(follower_id), synced_index).await;
+
+        // Partition follower by stopping it, then advance the remaining quorum
+        // past a snapshot and purge point, plus suffix records after L_s.
+        cluster.stop_node(follower_id).await;
+        let mut floor_inside_snapshot = None;
+        for row_id in 2..=6i64 {
+            submit_snapshot_record(
+                &leader,
+                snapshot_insert_record(1 + row_id as u64, 10 + row_id as u64, row_id),
+            )
+            .await;
+            if row_id == 4 {
+                floor_inside_snapshot = leader.published_prefix().last_applied;
+            }
+        }
+        let floor_inside_snapshot = floor_inside_snapshot.expect("recorded floor inside snapshot");
+        let ls = leader.published_prefix().last_applied.expect("L_s");
+        leader.trigger_snapshot_until(ls).await;
+        leader.trigger_purge_log(ls.index).await.expect("purge L_s");
+        wait_for_purge_point(&leader, ls).await;
+
+        // Write suffix entries after L_s so both snapshot + suffix resume are proven.
+        submit_snapshot_record(&leader, snapshot_insert_record(20, 30, 7)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(21, 31, 8)).await;
+        let post_suffix_index = leader.published_prefix().last_applied.unwrap().index;
+
+        // Restart follower (heal partition); pin an old read BEFORE install
+        // completes (Rule S-4) and wait for the session floor covered by the
+        // snapshot (§8.5(a)).
+        cluster
+            .restart_node(follower_id, SnapshotGates::enabled(), 256)
+            .await;
+        let follower = cluster.node(follower_id);
+        let pinned_pre_install = follower
+            .applied_semantic_snapshot()
+            .await
+            .expect("pin pre-install view");
+        let pre_install_count = pinned_pre_install.replay().count;
+
+        let floor_wait = follower.wait_for_applied(
+            floor_inside_snapshot,
+            Instant::now() + std::time::Duration::from_secs(15),
+        );
+        floor_wait
+            .await
+            .expect("session floor covered by installed snapshot must release");
+        wait_for_applied_index(&follower, post_suffix_index).await;
+
+        assert!(
+            follower.snapshot_transfer_bytes_received() > 0,
+            "follower must have received binary snapshot bytes"
+        );
+        assert!(
+            leader.snapshot_transfer_bytes_sent() > 0,
+            "leader must have sent binary snapshot bytes"
+        );
+        // Rule S-4: the pinned old Arc still observes its pre-install snapshot.
+        assert_eq!(pinned_pre_install.replay().count, pre_install_count);
+
+        // Final SQL state matches leader exactly.
+        let leader_view = leader.applied_semantic_snapshot().await.unwrap();
+        let follower_view = follower.applied_semantic_snapshot().await.unwrap();
+        assert_snapshot_replay_eq(follower_view.replay(), leader_view.replay());
+
+        // Suffix replication resumes seamlessly after install.
+        submit_snapshot_record(&leader, snapshot_insert_record(22, 32, 9)).await;
+        let final_index = leader.published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&follower, final_index).await;
+        assert_snapshot_replay_eq(
+            follower.applied_semantic_snapshot().await.unwrap().replay(),
+            leader.applied_semantic_snapshot().await.unwrap().replay(),
+        );
+
+        cluster.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn builds_off_follower_installs_snapshot_and_survives_queued_purge() {
+        // Rule S-7 second mode + r3 purge fix (§§2.5, 7.2, 9.2, 10.1):
+        // follower runs with `snapshots_permitted = true, snapshot_build_enabled = false`.
+        // Local builds stay disabled, yet after installing a snapshot from the
+        // leader, openraft's unconditionally queued `purge(L_s)` MUST succeed
+        // and the node must keep applying suffix writes.
+        let mut cluster = ThreeNodeCluster::start_with_gates(
+            [
+                SnapshotGates::enabled(),
+                SnapshotGates::enabled(),
+                SnapshotGates::install_only(),
+            ],
+            256,
+        )
+        .await;
+        // Wait for a build-enabled node to lead (elect node 0 if node 2 won).
+        let mut leader_id = cluster.wait_for_leader().await;
+        if leader_id == 2 {
+            cluster.stop_node(2).await;
+            leader_id = cluster.wait_for_leader().await;
+            cluster
+                .restart_node(2, SnapshotGates::install_only(), 256)
+                .await;
+        }
+        let leader = cluster.node(leader_id);
+        let follower = cluster.node(2);
+
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        wait_for_applied_index(
+            &follower,
+            leader.published_prefix().last_applied.unwrap().index,
+        )
+        .await;
+
+        // Prove local builds are suppressed when `snapshot_build_enabled == false`.
+        follower.trigger_snapshot().await.expect("trigger ignored");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            follower
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .current_snapshot
+                .is_none(),
+            "builds-off node must not build local snapshots"
+        );
+
+        // Partition node 2 past leader's snapshot + purge point.
+        cluster.stop_node(2).await;
+        for row_id in 2..=5i64 {
+            submit_snapshot_record(
+                &leader,
+                snapshot_insert_record(1 + row_id as u64, 10 + row_id as u64, row_id),
+            )
+            .await;
+        }
+        let ls = leader.published_prefix().last_applied.expect("L_s");
+        leader.trigger_snapshot_until(ls).await;
+        leader.trigger_purge_log(ls.index).await.expect("purge L_s");
+        wait_for_purge_point(&leader, ls).await;
+
+        // Heal node 2 STILL in `install_only()` (builds off) mode.
+        cluster
+            .restart_node(2, SnapshotGates::install_only(), 256)
+            .await;
+        let follower = cluster.node(2);
+        wait_for_applied_index(&follower, ls.index).await;
+        // Openraft's queued `purge(L_s)` must succeed on the builds-off node!
+        wait_for_purge_point(&follower, ls).await;
+        assert!(
+            !follower.store.state.0.lock().await.apply_failed,
+            "builds-off node must stay healthy after install-driven purge"
+        );
+
+        // Node 2 continues applying new suffix writes cleanly.
+        submit_snapshot_record(&leader, snapshot_insert_record(30, 40, 10)).await;
+        let after_install = leader.published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&follower, after_install).await;
+        assert_snapshot_replay_eq(
+            follower.applied_semantic_snapshot().await.unwrap().replay(),
+            leader.applied_semantic_snapshot().await.unwrap().replay(),
+        );
+
+        cluster.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn install_crash_matrix_mid_transfer_i2_i4_1_i4_2_and_hand_built_zero_old_wal() {
+        // Build a reference snapshot at L_s on a leader node to reuse across
+        // each isolated crash cell on a follower.
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(3, 12, 2)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(4, 13, 3)).await;
+        let ls = leader.published_prefix().last_applied.expect("L_s");
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (snap_bytes, snap_crc) =
+            encode_test_snapshot_bytes(ls, ls_membership.clone(), &[0], 0, &ls_replay);
+        let snap_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls),
+            last_membership: ls_membership,
+        };
+        leader.shutdown().await.expect("shutdown leader");
+
+        // Helper: prepare a fresh follower with 2 applied records (WAL non-empty,
+        // `last_applied.index < ls.index`) and return its tempdir + pre-install replay.
+        let setup_follower = || async {
+            let dir = tempfile::tempdir().expect("follower tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            let pre_replay = follower
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .replay()
+                .clone();
+            let pre_last = follower.published_prefix().last_applied.unwrap();
+            let pre_wal_len = follower.published_prefix().wal_len;
+            assert!(pre_wal_len > 0);
+            assert!(pre_last.index < ls.index);
+            (dir, follower, pre_replay, pre_last, pre_wal_len)
+        };
+
+        let make_staging_file = |dir: &Path| {
+            let staging =
+                temp_state_path(&snapshot_generation_path(&dir.join("root-range"), ls.index));
+            std::fs::write(&staging, &snap_bytes).expect("write staging");
+            staging
+        };
+
+        // Cell 1: kill mid-transfer (partial chunks + orphan .odsn.tmp) -> restart
+        // reclaims staging orphan and preserves old state cleanly.
+        {
+            let (dir, follower, pre_replay, pre_last, _) = setup_follower().await;
+            let follower = Arc::new(follower);
+            let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+                .await
+                .unwrap();
+            let header = BinarySnapshotHeader {
+                transfer_id: "mid-kill-1".to_owned(),
+                vote: RootRangeVote::new_committed(9, 1),
+                meta: snap_meta.clone(),
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            };
+            write_binary_snapshot_frame(
+                &mut stream,
+                BINARY_SNAPSHOT_KIND_HEADER,
+                &serde_json::to_vec(&header).unwrap(),
+            )
+            .await
+            .unwrap();
+            stream.flush().await.unwrap();
+            let _ = read_binary_snapshot_ack(&mut stream).await.unwrap();
+            // Send first half only, then drop connection abruptly.
+            let half = snap_bytes.len() / 2;
+            write_binary_snapshot_chunk(&mut stream, 0, &snap_bytes[..half])
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            let _ = read_binary_snapshot_ack(&mut stream).await.unwrap();
+            drop(stream);
+            // Also plant an orphan `.odsn.tmp` as if the receiver process had died
+            // before its EOF cleanup ran.
+            let orphan_tmp = make_staging_file(dir.path());
+            follower.shutdown().await.unwrap();
+
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert!(
+                !orphan_tmp.exists(),
+                "R3' must reclaim mid-transfer .odsn.tmp"
+            );
+            assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
+            assert_snapshot_replay_eq(
+                reopened.applied_semantic_snapshot().await.unwrap().replay(),
+                &pre_replay,
+            );
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Cell 2: crash right after I2 (generation durable, raft-state untouched).
+        {
+            let (dir, follower, pre_replay, pre_last, _) = setup_follower().await;
+            follower.set_install_test_crash_stage(1);
+            let staging = make_staging_file(dir.path());
+            let mut sm = follower.store.clone();
+            let err = sm
+                .install_snapshot(
+                    &snap_meta,
+                    SnapshotFile {
+                        file: fs::File::open(&staging).await.unwrap(),
+                        loan: None,
+                        staging_path: Some(staging),
+                    },
+                )
+                .await
+                .expect_err("injected crash after I2");
+            assert!(err.to_string().contains("I2"));
+            let gen_path = snapshot_generation_path(&dir.path().join("root-range"), ls.index);
+            assert!(gen_path.exists(), "I2 made the generation durable");
+            follower.shutdown().await.unwrap();
+
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert!(
+                !gen_path.exists(),
+                "R3' must reclaim unselected generation from I2 crash"
+            );
+            assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
+            assert_snapshot_replay_eq(
+                reopened.applied_semantic_snapshot().await.unwrap().replay(),
+                &pre_replay,
+            );
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Cell 3: crash right after I4.1 (pending_snapshot_install persisted, old WAL intact).
+        {
+            let (dir, follower, pre_replay, pre_last, pre_wal_len) = setup_follower().await;
+            follower.set_install_test_crash_stage(2);
+            let staging = make_staging_file(dir.path());
+            let mut sm = follower.store.clone();
+            let err = sm
+                .install_snapshot(
+                    &snap_meta,
+                    SnapshotFile {
+                        file: fs::File::open(&staging).await.unwrap(),
+                        loan: None,
+                        staging_path: Some(staging),
+                    },
+                )
+                .await
+                .expect_err("injected crash after I4.1");
+            assert!(err.to_string().contains("I4.1"));
+            let raw: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("root-range").join(RAFT_STORE_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert!(raw.get("pending_snapshot_install").is_some());
+            assert_eq!(
+                std::fs::metadata(dir.path().join("root-range").join("commit.wal"))
+                    .unwrap()
+                    .len(),
+                pre_wal_len
+            );
+            follower.shutdown().await.unwrap();
+
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
+            assert_eq!(
+                reopened.published_prefix().wal_generation,
+                1,
+                "R0'(a) old_wal_len arm must not bump wal_generation"
+            );
+            assert_snapshot_replay_eq(
+                reopened.applied_semantic_snapshot().await.unwrap().replay(),
+                &pre_replay,
+            );
+            let after: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("root-range").join(RAFT_STORE_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert!(after.get("pending_snapshot_install").is_none());
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Cell 4: crash right after I4.2 (empty WAL renamed, closing persist missing).
+        // Also verifies fail-before-mutation if the snapshot file is corrupt, then
+        // verifies full adoption once the snapshot file is intact.
+        {
+            let (dir, follower, _pre_replay, _pre_last, _) = setup_follower().await;
+            follower.set_install_test_crash_stage(3);
+            let staging = make_staging_file(dir.path());
+            let mut sm = follower.store.clone();
+            let err = sm
+                .install_snapshot(
+                    &snap_meta,
+                    SnapshotFile {
+                        file: fs::File::open(&staging).await.unwrap(),
+                        loan: None,
+                        staging_path: Some(staging),
+                    },
+                )
+                .await
+                .expect_err("injected crash after I4.2");
+            assert!(err.to_string().contains("I4.2"));
+            let state_file = dir.path().join("root-range").join(RAFT_STORE_FILE);
+            let wal_file = dir.path().join("root-range").join("commit.wal");
+            let gen_path = snapshot_generation_path(&dir.path().join("root-range"), ls.index);
+            assert_eq!(std::fs::metadata(&wal_file).unwrap().len(), 0);
+            follower.shutdown().await.unwrap();
+
+            // Corrupt snapshot file before restart: R0'(a) must NOT persist
+            // before R1'(a) validates, leaving state + WAL byte-identical.
+            let saved_state_bytes = std::fs::read(&state_file).unwrap();
+            let saved_gen_bytes = std::fs::read(&gen_path).unwrap();
+            let mut corrupted = saved_gen_bytes.clone();
+            let last_idx = corrupted.len() - 1;
+            corrupted[last_idx] ^= 0xFF;
+            std::fs::write(&gen_path, &corrupted).unwrap();
+            assert!(
+                RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+                    .await
+                    .is_err(),
+                "corrupt snapshot under pending_snapshot_install must fail startup"
+            );
+            assert_eq!(
+                std::fs::read(&state_file).unwrap(),
+                saved_state_bytes,
+                "R0'(a) must not mutate raft-state.json before R1'(a) validates"
+            );
+            assert_eq!(std::fs::metadata(&wal_file).unwrap().len(), 0);
+
+            // Restore valid snapshot file -> R0'(a) adopts the install cleanly.
+            std::fs::write(&gen_path, &saved_gen_bytes).unwrap();
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert_eq!(reopened.published_prefix().last_applied, Some(ls));
+            assert_eq!(reopened.published_prefix().wal_len, 0);
+            assert_eq!(reopened.published_prefix().wal_generation, 2);
+            assert_eq!(reopened.purged_log_id_fixture().await, Some(ls));
+            assert_snapshot_replay_eq(
+                reopened.applied_semantic_snapshot().await.unwrap().replay(),
+                &ls_replay,
+            );
+            let after: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            assert!(after.get("pending_snapshot_install").is_none());
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Cell 5: hand-built `pending_snapshot_install` with `old_wal_len == 0`
+        // resolves via the `old_wal_len` arm (old state preserved, §8.6 R0'(a)).
+        {
+            let dir = tempfile::tempdir().expect("zero-old-wal tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            // Fresh initialized node has only membership entry (no normal records, W == 0).
+            let pre_last = follower.published_prefix().last_applied.unwrap();
+            assert_eq!(follower.published_prefix().wal_len, 0);
+            let state_file = dir.path().join("root-range").join(RAFT_STORE_FILE);
+            follower.shutdown().await.unwrap();
+
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            doc["version"] = serde_json::json!(3);
+            doc["wal_generation"] = serde_json::json!(1);
+            doc["pending_snapshot_install"] = serde_json::json!({
+                "meta": snap_meta,
+                "snapshot_base": {
+                    "generation_index": ls.index,
+                    "applied_normal_count": ls_replay.count as u64,
+                    "wal_abs_offset": 0,
+                    "tail_tx_id": ls_replay.tail().map(|(t, _)| t.0),
+                    "tail_ts": ls_replay.tail().map(|(_, ts)| ts.0),
+                    "last_split": ls_replay.last_split(),
+                    "last_merge": ls_replay.last_merge(),
+                    "next_table_generation": ls_replay.projection().last_table_generation(),
+                    "bootstrap_replica_node_ids": [0],
+                },
+                "old_wal_len": 0,
+            });
+            std::fs::write(&state_file, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert_eq!(reopened.published_prefix().last_applied, Some(pre_last));
+            assert_eq!(reopened.published_prefix().wal_generation, 1);
+            reopened.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn install_clears_completed_slot_and_retires_prior_generation_preserving_held_loan() {
+        // Build L_2 snapshot bytes from a separate leader.
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(3, 12, 2)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(4, 13, 3)).await;
+        let l2 = leader.published_prefix().last_applied.unwrap();
+        let l2_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let l2_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (l2_bytes, _) =
+            encode_test_snapshot_bytes(l2, l2_membership.clone(), &[0], 0, &l2_replay);
+        let l2_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(l2),
+            last_membership: l2_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        // Follower builds local snapshot L_1, holds a loan via `get_current_snapshot`,
+        // and also has a populated `completed_snapshot` slot.
+        let dir = tempfile::tempdir().expect("follower tempdir");
+        let follower = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        let l1 = follower.published_prefix().last_applied.unwrap();
+        follower.trigger_snapshot_until(l1).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while follower.store.has_completed_snapshot().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial completed slot drained");
+
+        let mut sm = follower.store.clone();
+        let mut held_loan = sm
+            .get_current_snapshot()
+            .await
+            .expect("get_current_snapshot")
+            .expect("L_1 selected");
+        let l1_path = snapshot_generation_path(&dir.path().join("root-range"), l1.index);
+        assert!(l1_path.exists());
+
+        // Populate a stale completed_snapshot slot and arm a drained waiter.
+        {
+            let mut state = follower.store.state.0.lock().await;
+            state.completed_snapshot = Some(CompletedSnapshot {
+                meta: held_loan.meta.clone(),
+                generation_index: l1.index,
+            });
+        }
+        let drained = follower.store.completed_drained.notified();
+        tokio::pin!(drained);
+        drained.as_mut().enable();
+
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            l2.index,
+        ));
+        std::fs::write(&staging, &l2_bytes).unwrap();
+        sm.install_snapshot(
+            &l2_meta,
+            SnapshotFile {
+                file: fs::File::open(&staging).await.unwrap(),
+                loan: None,
+                staging_path: Some(staging),
+            },
+        )
+        .await
+        .expect("install L_2");
+
+        // Completed slot cleared and forwarder notified.
+        assert!(
+            follower
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .completed_snapshot
+                .is_none(),
+            "install must clear any populated completed_snapshot slot"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), drained)
+            .await
+            .expect("install must fire completed_drained");
+
+        // Prior generation L_1 stays on disk and readable through the held loan!
+        assert!(
+            l1_path.exists(),
+            "retired prior generation must not be unlinked while a loan is held"
+        );
+        let mut buf = Vec::new();
+        held_loan
+            .snapshot
+            .read_to_end(&mut buf)
+            .await
+            .expect("held loan remains readable after install");
+        assert!(buf.starts_with(b"ODS1"));
+
+        // Drop the loan; the next selection sweep unlinks the retired file.
+        drop(held_loan);
+        let retired = {
+            let mut state = follower.store.state.0.lock().await;
+            reap_retired_generations(&mut state)
+        };
+        assert_eq!(retired, vec![l1_path.clone()]);
+        unlink_retired_generations(retired).await;
+        assert!(!l1_path.exists(), "drained prior generation unlinked");
+
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_i2_overwrites_same_index_different_term_residue_and_keeps_lent_same_id() {
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(3, 12, 2)).await;
+        let ls = leader.published_prefix().last_applied.unwrap();
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        leader.shutdown().await.unwrap();
+
+        let ls_term2 = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(ls.leader_id.term + 5, 0),
+            ls.index,
+        );
+        let (term2_bytes_builder_1, _) =
+            encode_test_snapshot_bytes(ls_term2, ls_membership.clone(), &[0], 1, &ls_replay);
+        let (term2_bytes_builder_777, _) =
+            encode_test_snapshot_bytes(ls_term2, ls_membership.clone(), &[0], 777, &ls_replay);
+        assert_ne!(term2_bytes_builder_1, term2_bytes_builder_777);
+
+        let ls_term1 = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(ls.leader_id.term, 0),
+            ls.index,
+        );
+        let (term1_residue_bytes, _) =
+            encode_test_snapshot_bytes(ls_term1, ls_membership.clone(), &[0], 99, &ls_replay);
+
+        let term2_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls_term2),
+            last_membership: ls_membership.clone(),
+        };
+
+        // Subcase A: same-index different-term residue on disk MUST be overwritten.
+        {
+            let dir = tempfile::tempdir().expect("overwrite tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            let gen_path = snapshot_generation_path(&dir.path().join("root-range"), ls.index);
+            std::fs::write(&gen_path, &term1_residue_bytes).unwrap();
+
+            let staging = temp_state_path(&gen_path);
+            std::fs::write(&staging, &term2_bytes_builder_1).unwrap();
+            let mut sm = follower.store.clone();
+            sm.install_snapshot(
+                &term2_meta,
+                SnapshotFile {
+                    file: fs::File::open(&staging).await.unwrap(),
+                    loan: None,
+                    staging_path: Some(staging),
+                },
+            )
+            .await
+            .expect("install overwrites different-term residue");
+            assert_eq!(
+                std::fs::read(&gen_path).unwrap(),
+                term2_bytes_builder_1,
+                "same-index different-term residue must be overwritten with verified term-2 bytes"
+            );
+            follower.shutdown().await.unwrap();
+
+            // Restart must succeed against the overwritten term-2 file.
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert_eq!(reopened.published_prefix().last_applied, Some(ls_term2));
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Subcase B: actively lent (`loans > 0`) same-full-ID file on disk MUST be kept.
+        {
+            let dir = tempfile::tempdir().expect("keep lent tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            let gen_path = snapshot_generation_path(&dir.path().join("root-range"), ls.index);
+            std::fs::write(&gen_path, &term2_bytes_builder_777).unwrap();
+
+            // Register the same-full-ID file with an active loan.
+            let _held_loan = {
+                let mut state = follower.store.state.0.lock().await;
+                let generation = SnapshotGeneration {
+                    meta: term2_meta.clone(),
+                    path: gen_path.clone(),
+                    loans: Arc::new(AtomicUsize::new(0)),
+                };
+                let loan = generation.lend().expect("lend existing same-ID file");
+                state.snapshot_generations.insert(ls.index, generation);
+                loan
+            };
+
+            let staging = temp_state_path(&gen_path);
+            std::fs::write(&staging, &term2_bytes_builder_1).unwrap();
+            let mut sm = follower.store.clone();
+            sm.install_snapshot(
+                &term2_meta,
+                SnapshotFile {
+                    file: fs::File::open(&staging).await.unwrap(),
+                    loan: None,
+                    staging_path: Some(staging.clone()),
+                },
+            )
+            .await
+            .expect("install keeps lent same-ID file");
+            assert!(
+                !staging.exists(),
+                "duplicate staging file must be deleted when keeping lent file"
+            );
+            assert_eq!(
+                std::fs::read(&gen_path).unwrap(),
+                term2_bytes_builder_777,
+                "lent same-full-ID generation file must be kept untouched"
+            );
+            follower.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn install_onto_empty_wal_takes_i4_shortcut_without_persisting_intent() {
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        let ls = leader.published_prefix().last_applied.unwrap();
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (snap_bytes, _) =
+            encode_test_snapshot_bytes(ls, ls_membership.clone(), &[0], 0, &ls_replay);
+        let snap_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls),
+            last_membership: ls_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        // Brand-new empty follower (commit.wal absent / 0 bytes, applied_wal_len == 0).
+        let dir = tempfile::tempdir().expect("empty follower tempdir");
+        let follower = RootRangeRaftHarness::new_single_node(0, dir.path())
+            .await
+            .expect("empty follower");
+        assert_eq!(follower.published_prefix().wal_len, 0);
+        // Arm crash stage 2 (fires ONLY if I4.1 persists an intent): the shortcut
+        // must bypass I4.1 and I4.2 completely, so install succeeds!
+        follower.set_install_test_crash_stage(2);
+
+        let root_dir = dir.path().join("root-range");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let staging = temp_state_path(&snapshot_generation_path(&root_dir, ls.index));
+        std::fs::write(&staging, &snap_bytes).unwrap();
+        let mut sm = follower.store.clone();
+        sm.install_snapshot(
+            &snap_meta,
+            SnapshotFile {
+                file: fs::File::open(&staging).await.unwrap(),
+                loan: None,
+                staging_path: Some(staging),
+            },
+        )
+        .await
+        .expect("empty-WAL install must take I4 shortcut without entering I4.1");
+
+        assert_eq!(follower.published_prefix().last_applied, Some(ls));
+        assert_eq!(follower.published_prefix().wal_generation, 2);
+        assert_eq!(follower.published_prefix().wal_len, 0);
+        assert_snapshot_replay_eq(
+            follower.applied_semantic_snapshot().await.unwrap().replay(),
+            &ls_replay,
+        );
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root_dir.join(RAFT_STORE_FILE)).unwrap())
+                .unwrap();
+        assert!(raw.get("pending_snapshot_install").is_none());
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_i4_step3_persist_failure_sets_apply_failed_on_either_side_of_rename() {
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(3, 12, 2)).await;
+        let ls = leader.published_prefix().last_applied.unwrap();
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (snap_bytes, _) =
+            encode_test_snapshot_bytes(ls, ls_membership.clone(), &[0], 0, &ls_replay);
+        let snap_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls),
+            last_membership: ls_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        for mode in [1u8, 2u8] {
+            let dir = tempfile::tempdir().expect("i4.3 fail tempdir");
+            let follower = start_single_node_snapshot_harness(dir.path()).await;
+            submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+            follower.set_install_test_persist_fail_mode(mode);
+
+            let staging = temp_state_path(&snapshot_generation_path(
+                &dir.path().join("root-range"),
+                ls.index,
+            ));
+            std::fs::write(&staging, &snap_bytes).unwrap();
+            let mut sm = follower.store.clone();
+            let err = sm
+                .install_snapshot(
+                    &snap_meta,
+                    SnapshotFile {
+                        file: fs::File::open(&staging).await.unwrap(),
+                        loan: None,
+                        staging_path: Some(staging),
+                    },
+                )
+                .await
+                .expect_err("injected I4.3 persist failure");
+            assert!(
+                err.to_string().contains("I4.3 closing persist failed"),
+                "mode {mode}: unexpected error {err}"
+            );
+            assert!(
+                follower.store.state.0.lock().await.apply_failed,
+                "mode {mode}: ANY I4.3 closing persist failure must set apply_failed"
+            );
+            // Subsequent apply refuses without appending to the replaced empty WAL.
+            let next_entry = RootRangeEntry {
+                log_id: RootRangeLogId::new(
+                    LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 0),
+                    ls.index + 1,
+                ),
+                payload: EntryPayload::Blank,
+            };
+            assert!(
+                sm.apply(futures::stream::iter([Ok((next_entry, None))]))
+                    .await
+                    .is_err(),
+                "mode {mode}: apply must stay blocked once apply_failed is set"
+            );
+            let wal_file = dir.path().join("root-range").join("commit.wal");
+            assert_eq!(
+                std::fs::metadata(&wal_file).unwrap().len(),
+                0,
+                "mode {mode}: no bytes may be appended to WAL after I4.3 failure"
+            );
+            follower.shutdown().await.unwrap();
+
+            // Restart recovers cleanly to L_s (via R0'(a) for mode 1, directly for mode 2).
+            let reopened = start_single_node_snapshot_harness(dir.path()).await;
+            assert_eq!(reopened.published_prefix().last_applied, Some(ls));
+            assert_eq!(reopened.published_prefix().wal_len, 0);
+            assert_snapshot_replay_eq(
+                reopened.applied_semantic_snapshot().await.unwrap().replay(),
+                &ls_replay,
+            );
+            reopened.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn background_build_racing_higher_install_loses_at_b5_supersede() {
+        // Prepare L_2 snapshot bytes from a leader.
+        let leader_dir = tempfile::tempdir().expect("leader tempdir");
+        let leader = start_single_node_snapshot_harness(leader_dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(3, 12, 2)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(4, 13, 3)).await;
+        let l2 = leader.published_prefix().last_applied.unwrap();
+        let l2_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let l2_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (l2_bytes, _) =
+            encode_test_snapshot_bytes(l2, l2_membership.clone(), &[0], 0, &l2_replay);
+        let l2_meta = RootRangeSnapshotMeta {
+            last_log_id: Some(l2),
+            last_membership: l2_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        let dir = tempfile::tempdir().expect("race tempdir");
+        let follower = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        let l1 = follower.published_prefix().last_applied.unwrap();
+
+        // Park a background build at L_1 before B2-B5.
+        let build_gate = follower.pause_snapshot_build().await;
+        follower.trigger_snapshot().await.unwrap();
+        follower
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(5))
+            .await
+            .expect("build parked at L_1");
+
+        // Install the higher L_2 snapshot while L_1 build is parked.
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            l2.index,
+        ));
+        std::fs::write(&staging, &l2_bytes).unwrap();
+        let mut sm = follower.store.clone();
+        sm.install_snapshot(
+            &l2_meta,
+            SnapshotFile {
+                file: fs::File::open(&staging).await.unwrap(),
+                loan: None,
+                staging_path: Some(staging),
+            },
+        )
+        .await
+        .expect("install L_2 while L_1 build is parked");
+
+        // Release the parked build: it runs B2-B4 and must abort silently at B5.
+        drop(build_gate);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while follower.store.state.0.lock().await.snapshot_build_running {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("superseded build exits");
+
+        let state = follower.store.state.0.lock().await;
+        assert_eq!(
+            state.current_snapshot.as_ref().and_then(|m| m.last_log_id),
+            Some(l2),
+            "superseded build must never regress selection from L_2 back to L_1"
+        );
+        assert_eq!(
+            state.snapshot_build_failures, 0,
+            "superseded build aborts silently without counting a build failure"
+        );
+        assert!(
+            state.completed_snapshot.is_none(),
+            "superseded build must not populate completed_snapshot"
+        );
+        drop(state);
+
+        let l1_path = snapshot_generation_path(&dir.path().join("root-range"), l1.index);
+        assert!(
+            !l1_path.exists(),
+            "superseded L_1 generation file must be unlinked"
+        );
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_receiver_refuses_hostile_snapshots_without_stopping_core() {
+        // Prepare a follower (node 2) in a 3-node bootstrap cluster [0, 1, 2]
+        // and a valid base snapshot from that cluster plus hostile variants.
+        let dir = tempfile::tempdir().expect("hostile tempdir");
+        let members = BTreeMap::from([
+            (0, BasicNode::new("127.0.0.1:1")),
+            (1, BasicNode::new("127.0.0.1:2")),
+            (2, BasicNode::new("127.0.0.1:3")),
+        ]);
+        let follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                2,
+                dir.path(),
+                members.clone(),
+                SnapshotGates::enabled(),
+            )
+            .await
+            .expect("create follower"),
+        );
+        follower.raft.runtime_config().elect(false);
+        // Initialize as single-voter locally just to get committed logs at index 0..=2,
+        // or use a single-node harness [2] so we can commit & verify apply stays green!
+        follower.shutdown().await.unwrap();
+
+        let dir = tempfile::tempdir().expect("hostile single tempdir");
+        let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&follower, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&follower, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&follower, snapshot_insert_record(2, 11, 1)).await;
+        let committed_now = follower.published_prefix().last_applied.unwrap();
+        let valid_membership = follower.store.state.0.lock().await.last_membership.clone();
+        let valid_replay = follower
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        let future_index = committed_now.index + 5;
+        let vote_term10_peer1 = RootRangeVote::new_committed(10, 1);
+        let valid_future_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            future_index,
+        );
+        let (valid_bytes, valid_crc) = encode_test_snapshot_bytes(
+            valid_future_id,
+            valid_membership.clone(),
+            &[0],
+            1,
+            &valid_replay,
+        );
+
+        // 1. Wrong-cluster bootstrap_replica_node_ids ([9, 10] instead of [0]).
+        let (wrong_cluster_bytes, wrong_cluster_crc) = encode_test_snapshot_bytes(
+            valid_future_id,
+            valid_membership.clone(),
+            &[9, 10],
+            1,
+            &valid_replay,
+        );
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-wrong-cluster".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(valid_future_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: wrong_cluster_bytes.len() as u64,
+                    file_crc32: wrong_cluster_crc,
+                },
+                &wrong_cluster_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "wrong-cluster header must be refused"
+        );
+
+        // 2. Header/meta disagreement (header says future_index, meta says future_index + 1).
+        let wrong_meta_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            future_index + 1,
+        );
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-meta-mismatch".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(wrong_meta_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: valid_bytes.len() as u64,
+                    file_crc32: valid_crc,
+                },
+                &valid_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "header/meta disagreement must be refused"
+        );
+
+        // 3. Panic precondition 1: snap_last_log_id.leader_id (term 20) > vote.leader_id (term 10).
+        let panic1_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(20, 1),
+            future_index,
+        );
+        let (panic1_bytes, panic1_crc) =
+            encode_test_snapshot_bytes(panic1_id, valid_membership.clone(), &[0], 1, &valid_replay);
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-panic1".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(panic1_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: panic1_bytes.len() as u64,
+                    file_crc32: panic1_crc,
+                },
+                &panic1_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "panic precondition 1 (snapshot leader beyond vote) must be refused before install_full_snapshot"
+        );
+
+        // 4. Panic precondition 2: snap_last_log_id > local_committed (term 10 > term 1)
+        //    with index <= local_committed.index!
+        let panic2_id = RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(10, 1),
+            committed_now.index,
+        );
+        let (panic2_bytes, panic2_crc) =
+            encode_test_snapshot_bytes(panic2_id, valid_membership.clone(), &[0], 1, &valid_replay);
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-panic2".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(panic2_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: panic2_bytes.len() as u64,
+                    file_crc32: panic2_crc,
+                },
+                &panic2_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "panic precondition 2 (higher term at non-greater index) must be refused before install_full_snapshot"
+        );
+
+        // 5. Uncommitted vote and self-leader vote refused before install_full_snapshot.
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-uncommitted-vote".to_owned(),
+                    vote: RootRangeVote::new(15, 1),
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(valid_future_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: valid_bytes.len() as u64,
+                    file_crc32: valid_crc,
+                },
+                &valid_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "uncommitted vote must be refused"
+        );
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-self-leader".to_owned(),
+                    vote: RootRangeVote::new_committed(15, 0),
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(valid_future_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: valid_bytes.len() as u64,
+                    file_crc32: valid_crc,
+                },
+                &valid_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "self-leader vote must be refused"
+        );
+
+        // 6. Corrupt payload passing outer binary framing (total_len + file_crc32
+        //    match, but bytes fail ODS1 decode) refused cleanly.
+        let mut bad_ods = valid_bytes.clone();
+        bad_ods[2] ^= 0xFF; // break ODS1 magic while declaring its own trailing bytes as CRC
+        let bad_ods_crc = u32::from_le_bytes(bad_ods[bad_ods.len() - 4..].try_into().unwrap());
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-corrupt-ods".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(valid_future_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: bad_ods.len() as u64,
+                    file_crc32: bad_ods_crc,
+                },
+                &bad_ods,
+                256,
+            )
+            .await
+            .is_err(),
+            "corrupt ODS1 payload must be refused in receiver"
+        );
+
+        // 7. Max-bytes cap enforcement on receiver.
+        follower.set_snapshot_max_bytes(10);
+        assert!(
+            send_raw_binary_snapshot(
+                addr,
+                BinarySnapshotHeader {
+                    transfer_id: "hostile-oversized".to_owned(),
+                    vote: vote_term10_peer1,
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(valid_future_id),
+                        last_membership: valid_membership.clone(),
+                    },
+                    total_len: valid_bytes.len() as u64,
+                    file_crc32: valid_crc,
+                },
+                &valid_bytes,
+                256,
+            )
+            .await
+            .is_err(),
+            "oversized snapshot must be refused"
+        );
+        follower.set_snapshot_max_bytes(0);
+
+        // 8. Out-of-order chunk offset refused and staging cleaned up.
+        {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+                .await
+                .unwrap();
+            let hdr = BinarySnapshotHeader {
+                transfer_id: "hostile-bad-offset".to_owned(),
+                vote: vote_term10_peer1,
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(valid_future_id),
+                    last_membership: valid_membership.clone(),
+                },
+                total_len: valid_bytes.len() as u64,
+                file_crc32: valid_crc,
+            };
+            write_binary_snapshot_frame(
+                &mut stream,
+                BINARY_SNAPSHOT_KIND_HEADER,
+                &serde_json::to_vec(&hdr).unwrap(),
+            )
+            .await
+            .unwrap();
+            stream.flush().await.unwrap();
+            let _ = read_binary_snapshot_ack(&mut stream).await.unwrap();
+            write_binary_snapshot_chunk(&mut stream, 5, &valid_bytes[5..20])
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            assert!(
+                read_binary_snapshot_ack(&mut stream).await.is_err(),
+                "out-of-order chunk offset must be refused"
+            );
+        }
+
+        // Rule S-8 proof: after EVERY hostile input, RaftCore is alive,
+        // `install_snapshot` was NEVER invoked, no staging file remains, and
+        // the node re-elects and applies new writes cleanly!
+        assert_eq!(follower.install_snapshot_call_count(), 0);
+        assert!(!follower.store.state.0.lock().await.apply_failed);
+        assert!(
+            follower
+                .raft
+                .with_raft_state(|st| st.local_committed().cloned())
+                .await
+                .is_ok(),
+            "RaftCore must remain alive after hostile snapshot inputs"
+        );
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            future_index,
+        ));
+        assert!(!staging.exists(), "no hostile staging file may remain");
+        follower
+            .raft
+            .trigger()
+            .elect(false)
+            .await
+            .expect("trigger re-election");
+        follower
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("node stays healthy and leads again");
+        submit_snapshot_record(&follower, snapshot_insert_record(3, 12, 2)).await;
+        assert_eq!(follower.published_prefix().records, 4);
+        follower.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_cancel_mid_send_drops_connection_and_no_stale_ack_succeeds() {
+        let dir = tempfile::tempdir().expect("cancel tempdir");
+        let leader = start_single_node_snapshot_harness(dir.path()).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(1, 10)).await;
+        submit_snapshot_record(&leader, snapshot_insert_record(2, 11, 1)).await;
+        let ls = leader.published_prefix().last_applied.unwrap();
+        let ls_membership = leader.store.state.0.lock().await.last_membership.clone();
+        let ls_replay = leader
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        let (snap_bytes, _) =
+            encode_test_snapshot_bytes(ls, ls_membership.clone(), &[0], 0, &ls_replay);
+        let snap_path = dir.path().join("send.odsn");
+        std::fs::write(&snap_path, &snap_bytes).unwrap();
+        let meta = RootRangeSnapshotMeta {
+            last_log_id: Some(ls),
+            last_membership: ls_membership,
+        };
+        leader.shutdown().await.unwrap();
+
+        // Mock peer listener: accepts 1st connection, acks header + 1st chunk
+        // then pauses so cancel fires mid-send; accepts 2nd connection and
+        // verifies fresh transfer_id + confirms `installed: true` only on final chunk.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (chunk1_tx, chunk1_rx) = tokio::sync::oneshot::channel::<String>();
+        let (second_id_tx, second_id_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            // Connection 1: ack header + chunk 0, then stall until peer drops.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut prologue = [0u8; 2];
+            s1.read_exact(&mut prologue).await.unwrap();
+            assert_eq!(
+                prologue,
+                [BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION]
+            );
+            let (k, p) = read_binary_snapshot_frame(&mut s1, MAX_RAFT_RPC_FRAME_LEN)
+                .await
+                .unwrap();
+            assert_eq!(k, BINARY_SNAPSHOT_KIND_HEADER);
+            let h1: BinarySnapshotHeader = serde_json::from_slice(&p).unwrap();
+            write_binary_snapshot_ack(
+                &mut s1,
+                &BinarySnapshotAck {
+                    vote: h1.vote,
+                    installed: false,
+                },
+            )
+            .await
+            .unwrap();
+            let (k, _) = read_binary_snapshot_frame(&mut s1, MAX_RAFT_RPC_FRAME_LEN)
+                .await
+                .unwrap();
+            assert_eq!(k, BINARY_SNAPSHOT_KIND_CHUNK);
+            let _ = chunk1_tx.send(h1.transfer_id);
+            // Stall until sender cancels and closes s1.
+            let mut eof = [0u8; 1];
+            let _ = s1.read(&mut eof).await;
+
+            // Connection 2: receive full snapshot, send `installed: false` on intermediate
+            // chunks and `installed: true` on the final chunk.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            s2.read_exact(&mut prologue).await.unwrap();
+            let (k, p) = read_binary_snapshot_frame(&mut s2, MAX_RAFT_RPC_FRAME_LEN)
+                .await
+                .unwrap();
+            assert_eq!(k, BINARY_SNAPSHOT_KIND_HEADER);
+            let h2: BinarySnapshotHeader = serde_json::from_slice(&p).unwrap();
+            let _ = second_id_tx.send(h2.transfer_id.clone());
+            write_binary_snapshot_ack(
+                &mut s2,
+                &BinarySnapshotAck {
+                    vote: h2.vote,
+                    installed: false,
+                },
+            )
+            .await
+            .unwrap();
+            let mut received = 0u64;
+            while received < h2.total_len {
+                let (k, payload) = read_binary_snapshot_frame(&mut s2, MAX_RAFT_RPC_FRAME_LEN)
+                    .await
+                    .unwrap();
+                assert_eq!(k, BINARY_SNAPSHOT_KIND_CHUNK);
+                received += (payload.len() - 8) as u64;
+                let done = received == h2.total_len;
+                write_binary_snapshot_ack(
+                    &mut s2,
+                    &BinarySnapshotAck {
+                        vote: h2.vote,
+                        installed: done,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 3: receiver lies with `installed: false` on final chunk ->
+            // sender MUST NOT treat it as success.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            s3.read_exact(&mut prologue).await.unwrap();
+            let (_, p) = read_binary_snapshot_frame(&mut s3, MAX_RAFT_RPC_FRAME_LEN)
+                .await
+                .unwrap();
+            let h3: BinarySnapshotHeader = serde_json::from_slice(&p).unwrap();
+            write_binary_snapshot_ack(
+                &mut s3,
+                &BinarySnapshotAck {
+                    vote: h3.vote,
+                    installed: false,
+                },
+            )
+            .await
+            .unwrap();
+            let mut received = 0u64;
+            while received < h3.total_len {
+                let (_, payload) = read_binary_snapshot_frame(&mut s3, MAX_RAFT_RPC_FRAME_LEN)
+                    .await
+                    .unwrap();
+                received += (payload.len() - 8) as u64;
+                write_binary_snapshot_ack(
+                    &mut s3,
+                    &BinarySnapshotAck {
+                        vote: h3.vote,
+                        installed: false,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled()));
+        policy.chunk_bytes.store(64, Ordering::SeqCst);
+        let mut client = TcpRaftNetwork {
+            target: 2,
+            node: BasicNode::new(addr.to_string()),
+            policy,
+        };
+        let vote = RootRangeVote::new_committed(3, 0);
+
+        // Call 1: cancel mid-send after chunk 1 arrives.
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let send1 = client.full_snapshot(
+            vote,
+            openraft::storage::Snapshot {
+                meta: meta.clone(),
+                snapshot: SnapshotFile {
+                    file: fs::File::open(&snap_path).await.unwrap(),
+                    loan: None,
+                    staging_path: None,
+                },
+            },
+            async move {
+                let _ = cancel_rx.await;
+                openraft::error::ReplicationClosed::new("leadership changed mid-send")
+            },
+            RPCOption::new(std::time::Duration::from_secs(5)),
+        );
+        let (res1, first_id) = tokio::join!(send1, async move {
+            let id = chunk1_rx.await.expect("chunk 1 received");
+            let _ = cancel_tx.send(());
+            id
+        });
+        assert!(
+            matches!(res1, Err(StreamingError::Closed(_))),
+            "cancelled send must return Closed, got {res1:?}"
+        );
+
+        // Call 2: retry on same client opens fresh connection with distinct transfer_id.
+        let res2 = client
+            .full_snapshot(
+                vote,
+                openraft::storage::Snapshot {
+                    meta: meta.clone(),
+                    snapshot: SnapshotFile {
+                        file: fs::File::open(&snap_path).await.unwrap(),
+                        loan: None,
+                        staging_path: None,
+                    },
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect("retry succeeds on final installed=true ack");
+        assert_eq!(res2.vote, vote);
+        let second_id = second_id_rx.await.unwrap();
+        assert_ne!(
+            first_id, second_id,
+            "retry must generate a fresh transfer_id"
+        );
+
+        // Call 3: final ack with `installed: false` must fail (never Ok).
+        let res3 = client
+            .full_snapshot(
+                vote,
+                openraft::storage::Snapshot {
+                    meta,
+                    snapshot: SnapshotFile {
+                        file: fs::File::open(&snap_path).await.unwrap(),
+                        loan: None,
+                        staging_path: None,
+                    },
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("staged-only final ack must not report success");
+        assert!(matches!(res3, StreamingError::Unreachable(_)));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unverified_4_already_committed_snapshot_skips_install_snapshot() {
+        // Pin UNVERIFIED-4 (spec §§8.3, 12 09e) against the real openraft 0.10.2
+        // `Raft` core: delivering a valid snapshot whose `L_s <= local_committed`
+        // returns Ok through `install_full_snapshot` WITHOUT invoking
+        // `RaftStateMachine::install_snapshot`, keeping local state untouched.
+        let dir = tempfile::tempdir().expect("unverified4 tempdir");
+        let node = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&node, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&node, snapshot_create_record(1, 10)).await;
+        let earlier_id = node.published_prefix().last_applied.unwrap();
+        let earlier_membership = node.store.state.0.lock().await.last_membership.clone();
+        let earlier_replay = node
+            .applied_semantic_snapshot()
+            .await
+            .unwrap()
+            .replay()
+            .clone();
+        // Advance local committed past `earlier_id`.
+        submit_snapshot_record(&node, snapshot_insert_record(2, 11, 1)).await;
+        let latest_id = node.published_prefix().last_applied.unwrap();
+        assert!(latest_id > earlier_id);
+
+        let (snap_bytes, snap_crc) = encode_test_snapshot_bytes(
+            earlier_id,
+            earlier_membership.clone(),
+            &[0],
+            1,
+            &earlier_replay,
+        );
+        let addr = serve_follower_on_free_port(Arc::clone(&node)).await;
+        let leader_vote = RootRangeVote::new_committed(earlier_id.leader_id.term + 1, 1);
+        let ack = send_raw_binary_snapshot(
+            addr,
+            BinarySnapshotHeader {
+                transfer_id: "unverified-4".to_owned(),
+                vote: leader_vote,
+                meta: RootRangeSnapshotMeta {
+                    last_log_id: Some(earlier_id),
+                    last_membership: earlier_membership,
+                },
+                total_len: snap_bytes.len() as u64,
+                file_crc32: snap_crc,
+            },
+            &snap_bytes,
+            256,
+        )
+        .await
+        .expect("already-covered snapshot completes cleanly");
+        assert!(ack.installed);
+        assert_eq!(
+            node.install_snapshot_call_count(),
+            0,
+            "openraft must skip RaftStateMachine::install_snapshot when L_s <= local_committed"
+        );
+        assert_eq!(node.published_prefix().last_applied, Some(latest_id));
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            earlier_id.index,
+        ));
+        assert!(
+            !staging.exists(),
+            "staging file cleaned up even when openraft skips install_snapshot"
+        );
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn receiver_idle_timeout_abandons_staging_and_gate_toggle_applies() {
+        let dir = tempfile::tempdir().expect("timeout tempdir");
+        let follower = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        follower.set_snapshot_transfer_timeout(std::time::Duration::from_millis(80));
+        let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&[BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION])
+            .await
+            .unwrap();
+        let meta = RootRangeSnapshotMeta {
+            last_log_id: Some(RootRangeLogId::new(
+                LeaderIdOf::<RootRangeTypeConfig>::new_committed(5, 1),
+                10,
+            )),
+            last_membership: StoredMembership::default(),
+        };
+        let hdr = BinarySnapshotHeader {
+            transfer_id: "idle-timeout-1".to_owned(),
+            vote: RootRangeVote::new_committed(5, 1),
+            meta,
+            total_len: 128,
+            file_crc32: 0,
+        };
+        write_binary_snapshot_frame(
+            &mut stream,
+            BINARY_SNAPSHOT_KIND_HEADER,
+            &serde_json::to_vec(&hdr).unwrap(),
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+        let _ = read_binary_snapshot_ack(&mut stream).await.unwrap();
+        let staging = temp_state_path(&snapshot_generation_path(
+            &dir.path().join("root-range"),
+            10,
+        ));
+        assert!(staging.exists(), "staging file created after header ack");
+
+        // Stay idle past the configured transfer timeout: receiver must abandon
+        // and unlink staging without waiting for the peer to close TCP.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while staging.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("idle transfer timeout must delete staging file");
+        drop(stream);
+
+        // Runtime gate toggle to disabled restores the exact pre-lot JSON refusal.
+        follower.set_snapshot_gates(SnapshotGates::disabled());
+        let reply = send_snapshot_rpc(addr, RootRangeVote::new_committed(8, 1)).await;
+        match reply {
+            RootRangeRaftRpcResponse::InstallSnapshot(Err(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("root range raft snapshots are disabled in milestone 1"),
+                    "unexpected gated refusal: {err}"
+                );
+            }
+            other => panic!("expected pre-lot Fatal refusal after gate disable, got {other:?}"),
+        }
+
+        follower.shutdown().await.unwrap();
     }
 }
