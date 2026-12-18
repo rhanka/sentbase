@@ -1,7 +1,7 @@
-# Docs: Raft snapshots design revision r5 (D-9/D-10, as-built 09a-09e)
+# Raft snapshots design revisions r5 and r5b
 
 ## Objective
-Record the 2026-12-18 owner decisions D-9/D-10 in the snapshots design spec, specify the finalized-cluster mechanism for lot 09f, and mark as-built deviations of merged lots 09a-09e. Docs only; no implementation.
+Record D-9/D-10 and the merged 09a-09e behavior. Reconcile all five Hydrogen findings on r5 with the proposed 09f/09g design and acceptance tests. This branch changes documentation only.
 
 ## Scope / Guardrails
 - Scope limited to the design spec and this branch file.
@@ -38,6 +38,7 @@ Record the 2026-12-18 owner decisions D-9/D-10 in the snapshots design spec, spe
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 - [x] No exception declared; no conditional or forbidden path touched.
+- [x] The [r5b disposition](docs/specs/2026-12-16-raft-snapshots-design.md#r5b-disposition) records the evidence for three P1 and two P2 findings. All are accepted. D-9 and D-10 stand.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -48,9 +49,13 @@ Record the 2026-12-18 owner decisions D-9/D-10 in the snapshots design spec, spe
   - [x] Record D-9 (OQ-1 option 2, finalized cluster) mechanism in sec. 9.2/10.1/10.3 + F-16 and D-10 (OQ-2 option 1) with option-2 predicate variant removed.
   - [x] Add sec. 14 D-9/D-10, close Open Questions, add r5 disposition, update sec. 12 09f (Change/Files/Acceptance) with ODB-RAFT-15/16 prerequisites.
   - [x] Mark as-built deviations DEV-1..DEV-8 and stale-text fixes for 09a-09e / ODB-RAFT-15.
-- [ ] **Lot 2 — Final validation**
+- [x] **Lot 2 — Revision r5b**
+  - [x] Check r5 against `41cfd3c`, the ODB-RAFT-15 follow-ups at `fe4281a` and openraft 0.10.2.
+  - [x] Require non-empty membership and latch validation before store recovery. Preserve due work through activation and resume.
+  - [x] Specify voter removal, ID reuse, capability revocation, constructor defaults and `snapshotCluster` JSON. Add the 09f/09g regression cases.
+- [ ] **Lot 3 — Final validation**
   - [x] `make scope-check`
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-  - [ ] Write ignored lane report `.h2a/RAFT09-R5-REPORT.md` (not staged, not committed).
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Keep the lane report `.h2a/RAFT09-R5-REPORT.md` outside the commit. Record final gate results there.
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
