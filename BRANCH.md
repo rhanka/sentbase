@@ -49,10 +49,10 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Fix P2-2 phase A test so timeout drops cannot be counted as overflow drops.
   - [x] Fix P2-1 test to arm install pauses before spawning the follower peer server.
   - [x] Preserve the one-shot fixture permit across Case-3 preflight refusals and add regression test.
-- [ ] **Lot 2 — 09f-1 configuration knobs, gate validation and threading**
-  - [ ] Add `SnapshotConfig` (defaults, validation) and thread through `RootRange::new_raft_backed_with_commit_delay` while preserving 3-arg `new_raft_backed` with `SnapshotConfig::default_for_build()`.
-  - [ ] Add `NodeConfig` snapshot knobs, `validate_snapshot_gates()` (D-6/D-10), pre-bind validation in `main.rs`, and `snapshotTestMode` in `health.rs`.
-  - [ ] Add config parsing, chunk bound, gate matrix, constructor, and health unit tests.
+- [x] **Lot 2 — 09f-1 configuration knobs, gate validation and threading**
+  - [x] Add `SnapshotConfig` (defaults, validation) and thread through `RootRange::new_raft_backed_with_commit_delay` while preserving 3-arg `new_raft_backed` with `SnapshotConfig::default_for_build()`.
+  - [x] Add `NodeConfig` snapshot knobs, `validate_snapshot_gates()` (D-6/D-10), pre-bind validation in `main.rs`, and `snapshotTestMode` in `health.rs`.
+  - [x] Add config parsing, chunk bound, gate matrix, constructor, and health unit tests.
 - [ ] **Lot 3 — 09f-1 SnapshotCapability RPC, monotonic latch & Case-3 lastError (R-5)**
   - [ ] Add read-only `SnapshotCapability` JSON peer-RPC method answered in every build (`1` permitted, `0` gated), rejecting unknown fields and oversized frames before allocation.
   - [ ] Add `snapshot-cluster-version.json` monotonic latch validated at the top of `open_with_policy` before `RootRangeRaftStoreState::load`, with atomic temp write and L1-L3 crash injection hooks.

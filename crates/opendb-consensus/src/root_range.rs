@@ -1,4 +1,9 @@
-pub use crate::raft::RootRangeLogId;
+pub use crate::raft::{
+    DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
+    DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
+    DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, RootRangeLogId,
+    SnapshotConfig,
+};
 use crate::raft::{
     RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
 };
@@ -387,8 +392,14 @@ impl RootRange {
         node_id: OpenDbRaftNodeId,
         peers: Vec<RootRangePeer>,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
-        Self::new_raft_backed_with_commit_delay(data_dir, node_id, peers, WalCommitDelay::default())
-            .await
+        Self::new_raft_backed_with_commit_delay(
+            data_dir,
+            node_id,
+            peers,
+            WalCommitDelay::default(),
+            SnapshotConfig::default_for_build(),
+        )
+        .await
     }
 
     pub async fn new_raft_backed_with_commit_delay(
@@ -396,12 +407,14 @@ impl RootRange {
         node_id: OpenDbRaftNodeId,
         peers: Vec<RootRangePeer>,
         commit_delay: WalCommitDelay,
+        snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         if commit_delay != WalCommitDelay::default() {
             return Err(OpenDbError::InvalidInput(
                 "OPENDB_WAL_COMMIT_DELAY_MICROS must be 0 in OpenRaft mode".to_string(),
             ));
         }
+        snapshot_config.validate()?;
         let members = peers
             .into_iter()
             .map(|peer| (peer.node_id, BasicNode::new(peer.addr)))
@@ -417,7 +430,15 @@ impl RootRange {
             )));
         }
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
-        let raft = Arc::new(RootRangeRaftHarness::new(node_id, data_dir.as_ref(), members).await?);
+        let raft = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                node_id,
+                data_dir.as_ref(),
+                members,
+                snapshot_config,
+            )
+            .await?,
+        );
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
         let wal_writer = WalWriter::spawn(wal.clone());
         let root_range = Arc::new(Self {
@@ -2033,11 +2054,69 @@ mod tests {
                 addr: "127.0.0.1:0".to_string(),
             }],
             "1".parse().expect("nonzero delay"),
+            SnapshotConfig::default_for_build(),
         )
         .await;
         assert!(matches!(result, Err(OpenDbError::InvalidInput(message))
             if message == "OPENDB_WAL_COMMIT_DELAY_MICROS must be 0 in OpenRaft mode"));
         assert!(!temp.path().join("root-range").exists());
+    }
+
+    #[tokio::test]
+    async fn openraft_constructors_thread_snapshot_config_and_reject_invalid_knobs() {
+        // Invalid SnapshotConfig fails before touching the data directory.
+        let temp_bad = tempfile::tempdir().expect("invalid snapshot config dir");
+        let mut bad_cfg = SnapshotConfig::default_for_build();
+        bad_cfg.chunk_bytes = 0;
+        let err = RootRange::new_raft_backed_with_commit_delay(
+            temp_bad.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_string(),
+            }],
+            WalCommitDelay::default(),
+            bad_cfg,
+        )
+        .await
+        .expect_err("zero chunk_bytes must be rejected");
+        assert!(matches!(err, OpenDbError::InvalidInput(_)));
+        assert!(!temp_bad.path().join("root-range").exists());
+
+        // Three-argument constructor uses default_for_build (install_only in test builds).
+        let temp_default = tempfile::tempdir().expect("default constructor dir");
+        let (_root, server) = RootRange::new_raft_backed(
+            temp_default.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_string(),
+            }],
+        )
+        .await
+        .expect("three-arg constructor succeeds");
+        assert_eq!(server.raft.snapshot_gates(), crate::raft::SnapshotGates::install_only());
+        server.raft.shutdown().await.unwrap();
+
+        // Explicit armed SnapshotConfig still keeps ordinary builds disabled in 09f-1.
+        let temp_armed = tempfile::tempdir().expect("armed constructor dir");
+        let mut armed_cfg = SnapshotConfig::default_for_build();
+        armed_cfg.snapshots_permitted = true;
+        armed_cfg.build_configured = true;
+        let (_root2, server2) = RootRange::new_raft_backed_with_commit_delay(
+            temp_armed.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_string(),
+            }],
+            WalCommitDelay::default(),
+            armed_cfg,
+        )
+        .await
+        .expect("armed constructor succeeds");
+        assert_eq!(server2.raft.snapshot_gates(), crate::raft::SnapshotGates::install_only());
+        server2.raft.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -1,7 +1,11 @@
 use crate::pgwire::TlsMode;
 use clap::Parser;
 use opendb_common::{OpenDbError, OpenDbResult};
-use opendb_consensus::root_range::{OpenDbRaftNodeId, RootRangeAuthority, RootRangePeer};
+use opendb_consensus::root_range::{
+    DEFAULT_SNAPSHOT_KEEP_LOGS, DEFAULT_SNAPSHOT_LOG_THRESHOLD,
+    DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, OpenDbRaftNodeId,
+    RootRangeAuthority, RootRangePeer, SnapshotConfig,
+};
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
 const DEFAULT_ADVERTISE_ADDR: &str = "127.0.0.1:7000";
@@ -89,6 +93,82 @@ pub struct NodeConfig {
     /// initial peers and the forward port when unset.
     #[arg(long, env = "OPENDB_FORWARD_PEERS", value_parser = parse_initial_peers_value, default_value = "")]
     pub forward_peers: InitialPeers,
+
+    /// Master switch for snapshot build-and-send and D-9 operator arm
+    /// (design §§9.2, 10.1, D-10): refused in shipping builds until
+    /// ODB-RAFT-11, and refused in fixture builds while
+    /// `OPENDB_TEST_RAFT_SNAPSHOTS=off`.
+    #[arg(long, env = "OPENDB_RAFT_SNAPSHOTS", default_value = "")]
+    pub raft_snapshots: String,
+
+    /// Test-only snapshot permission switch (design §§9.2, 10.1, D-10):
+    /// honoured only in a `test-forward-auth` fixture build; the shipping
+    /// binary refuses it at startup.
+    #[arg(long, env = "OPENDB_TEST_RAFT_SNAPSHOTS", default_value = "")]
+    pub test_raft_snapshots: String,
+
+    /// Committed entries since the last snapshot before requesting a build
+    /// (`SnapshotPolicy::LogsSinceLast(N)` once armed in 09f-2; >= 1).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD",
+        default_value_t = DEFAULT_SNAPSHOT_LOG_THRESHOLD
+    )]
+    pub raft_snapshot_log_threshold: u64,
+
+    /// Retained-log + WAL-suffix byte threshold for the application byte
+    /// watchdog (0 disables byte requests only).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD",
+        default_value = "256MiB",
+        value_parser = parse_byte_size
+    )]
+    pub raft_snapshot_byte_threshold: u64,
+
+    /// Transfer chunk payload size (1..=MAX_SNAPSHOT_CHUNK_BYTES).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES",
+        default_value = "1MiB",
+        value_parser = parse_byte_size
+    )]
+    pub raft_snapshot_chunk_bytes: u64,
+
+    /// Hard cap on a single snapshot file size (0 = unlimited).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_MAX_BYTES",
+        default_value = "0",
+        value_parser = parse_byte_size
+    )]
+    pub raft_snapshot_max_bytes: u64,
+
+    /// Entries retained past the snapshot point (`max_in_snapshot_log_to_keep`).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_KEEP_LOGS",
+        default_value_t = DEFAULT_SNAPSHOT_KEEP_LOGS
+    )]
+    pub raft_snapshot_keep_logs: u64,
+
+    /// Whole-transfer and per-chunk idle timeout in seconds (>= 1).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS",
+        default_value_t = DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS
+    )]
+    pub raft_snapshot_transfer_timeout_secs: u64,
+
+    /// Minimum free filesystem bytes required before starting a snapshot
+    /// build/receive (design §10.1 UNVERIFIED-6).
+    #[arg(
+        long,
+        env = "OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES",
+        default_value = "1GiB",
+        value_parser = parse_byte_size
+    )]
+    pub raft_snapshot_min_free_bytes: u64,
 }
 
 impl NodeConfig {
@@ -184,6 +264,92 @@ impl NodeConfig {
     pub fn forward_test_enabled(&self) -> OpenDbResult<bool> {
         Ok(
             Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
+                && opendb_consensus::TEST_FORWARD_AUTH_ENABLED,
+        )
+    }
+
+    /// Production gate and knob validation for Raft snapshots (design §§9.2,
+    /// 10.1, D-6/D-10). Called before any socket is bound.
+    ///
+    /// - Shipping builds refuse `OPENDB_TEST_RAFT_SNAPSHOTS=on` and refuse
+    ///   `OPENDB_RAFT_SNAPSHOTS=on` until ODB-RAFT-11 peer authentication ships.
+    /// - `test-forward-auth` fixture builds accept `OPENDB_TEST_RAFT_SNAPSHOTS=on`
+    ///   alone (install-capable, builds off) and accept `OPENDB_RAFT_SNAPSHOTS=on`
+    ///   only on top of `OPENDB_TEST_RAFT_SNAPSHOTS=on`.
+    /// - Invalid numeric knobs (zero log threshold, zero transfer timeout, or
+    ///   chunk size outside `1..=MAX_SNAPSHOT_CHUNK_BYTES`) fail before bind.
+    pub fn validate_snapshot_gates(&self) -> OpenDbResult<SnapshotConfig> {
+        let test_switch =
+            Self::parse_switch(&self.test_raft_snapshots, "OPENDB_TEST_RAFT_SNAPSHOTS")?;
+        let master_switch = Self::parse_switch(&self.raft_snapshots, "OPENDB_RAFT_SNAPSHOTS")?;
+
+        if test_switch && !opendb_consensus::TEST_FORWARD_AUTH_ENABLED {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_TEST_RAFT_SNAPSHOTS requires a test-forward-auth fixture build".to_owned(),
+            ));
+        }
+        let snapshots_permitted = test_switch && opendb_consensus::TEST_FORWARD_AUTH_ENABLED;
+        if master_switch && !snapshots_permitted {
+            if !opendb_consensus::TEST_FORWARD_AUTH_ENABLED {
+                return Err(OpenDbError::InvalidInput(
+                    "OPENDB_RAFT_SNAPSHOTS=on is refused until ODB-RAFT-11 peer authentication ships"
+                        .to_owned(),
+                ));
+            }
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_RAFT_SNAPSHOTS=on requires OPENDB_TEST_RAFT_SNAPSHOTS=on before ODB-RAFT-11 peer authentication ships"
+                    .to_owned(),
+            ));
+        }
+
+        if self.raft_snapshot_log_threshold == 0 {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD must be >= 1".to_owned(),
+            ));
+        }
+        if self.raft_snapshot_chunk_bytes == 0
+            || self.raft_snapshot_chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES as u64
+        {
+            return Err(OpenDbError::InvalidInput(format!(
+                "OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES must be between 1 and {MAX_SNAPSHOT_CHUNK_BYTES}, got {}",
+                self.raft_snapshot_chunk_bytes
+            )));
+        }
+        if self.raft_snapshot_transfer_timeout_secs == 0 {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS must be >= 1".to_owned(),
+            ));
+        }
+
+        let chunk_bytes = usize::try_from(self.raft_snapshot_chunk_bytes).map_err(|_| {
+            OpenDbError::InvalidInput(format!(
+                "OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES {} exceeds platform usize",
+                self.raft_snapshot_chunk_bytes
+            ))
+        })?;
+        let config = SnapshotConfig {
+            snapshots_permitted,
+            build_configured: snapshots_permitted && master_switch,
+            log_threshold: self.raft_snapshot_log_threshold,
+            byte_threshold: self.raft_snapshot_byte_threshold,
+            chunk_bytes,
+            max_bytes: self.raft_snapshot_max_bytes,
+            keep_logs: self.raft_snapshot_keep_logs,
+            transfer_timeout_secs: self.raft_snapshot_transfer_timeout_secs,
+            min_free_bytes: self.raft_snapshot_min_free_bytes,
+            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Whether test snapshot mode is active in this process (fixture build
+    /// plus `OPENDB_TEST_RAFT_SNAPSHOTS=on`), serialized as
+    /// `snapshotTestMode` on `/status` (design §10.1, D-10).
+    #[allow(dead_code)]
+    pub fn snapshot_test_enabled(&self) -> OpenDbResult<bool> {
+        Ok(
+            Self::parse_switch(&self.test_raft_snapshots, "OPENDB_TEST_RAFT_SNAPSHOTS")?
                 && opendb_consensus::TEST_FORWARD_AUTH_ENABLED,
         )
     }
@@ -317,6 +483,43 @@ fn parse_pgwire_tls_mode(value: &str) -> Result<TlsMode, String> {
 
 fn parse_initial_peers_value(value: &str) -> Result<InitialPeers, String> {
     parse_initial_peers(value).map(InitialPeers)
+}
+
+/// Parse a non-negative byte size supporting bare unsigned integers and
+/// IEC/binary suffixes (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `K`, `M`, `G`, `T`).
+fn parse_byte_size(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("byte size must not be empty".to_owned());
+    }
+    let digit_end = trimmed
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_end == 0 {
+        return Err(format!(
+            "byte size {value:?} must start with an unsigned integer"
+        ));
+    }
+    let number: u64 = trimmed[..digit_end]
+        .parse()
+        .map_err(|err| format!("byte size {value:?} is not a valid u64: {err}"))?;
+    let suffix = &trimmed[digit_end..];
+    let multiplier: u64 = match suffix {
+        "" | "B" | "b" => 1,
+        "KiB" | "K" | "k" => 1024,
+        "MiB" | "M" | "m" => 1024 * 1024,
+        "GiB" | "G" | "g" => 1024 * 1024 * 1024,
+        "TiB" | "T" | "t" => 1024 * 1024 * 1024 * 1024,
+        _ => {
+            return Err(format!(
+                "byte size {value:?} has unsupported unit {suffix:?}; use bytes or KiB/MiB/GiB/TiB"
+            ));
+        }
+    };
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte size {value:?} overflows u64"))
 }
 
 fn parse_node_id(value: &str) -> Result<u64, String> {
@@ -906,6 +1109,243 @@ pub(crate) mod tests {
                 (1, "host-b:7401".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_config_defaults_and_byte_size_parsing() {
+        with_env_overrides(
+            &[
+                ("OPENDB_RAFT_SNAPSHOTS", None),
+                ("OPENDB_TEST_RAFT_SNAPSHOTS", None),
+                ("OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD", None),
+                ("OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD", None),
+                ("OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES", None),
+                ("OPENDB_RAFT_SNAPSHOT_MAX_BYTES", None),
+                ("OPENDB_RAFT_SNAPSHOT_KEEP_LOGS", None),
+                ("OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS", None),
+                ("OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES", None),
+            ],
+            || {
+                let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+                let validated = config.validate_snapshot_gates().expect("defaults valid");
+                assert!(!validated.snapshots_permitted);
+                assert!(!validated.build_configured);
+                assert_eq!(validated.log_threshold, 5_000);
+                assert_eq!(validated.byte_threshold, 256 * 1024 * 1024);
+                assert_eq!(validated.chunk_bytes, 1024 * 1024);
+                assert_eq!(validated.max_bytes, 0);
+                assert_eq!(validated.keep_logs, 1_000);
+                assert_eq!(validated.transfer_timeout_secs, 300);
+                assert_eq!(validated.min_free_bytes, 1024 * 1024 * 1024);
+                assert_eq!(validated.binary_version, env!("CARGO_PKG_VERSION"));
+                assert!(!config.snapshot_test_enabled().unwrap());
+            },
+        );
+
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("4096").unwrap(), 4096);
+        assert_eq!(parse_byte_size("64KiB").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("256MiB").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1GiB").unwrap(), 1024 * 1024 * 1024);
+        for bad in ["", "-1", "10XB", "MiB", "999999999999TiB", "1.5MiB"] {
+            assert!(parse_byte_size(bad).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn snapshot_config_rejects_invalid_knobs_before_bind() {
+        // Zero log threshold.
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--raft-snapshot-log-threshold=0",
+        ])
+        .unwrap();
+        assert!(
+            cfg.validate_snapshot_gates()
+                .expect_err("zero log threshold")
+                .to_string()
+                .contains("OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD")
+        );
+
+        // Zero chunk bytes.
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--raft-snapshot-chunk-bytes=0",
+        ])
+        .unwrap();
+        assert!(
+            cfg.validate_snapshot_gates()
+                .expect_err("zero chunk bytes")
+                .to_string()
+                .contains("OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES")
+        );
+
+        // Chunk bytes above MAX_SNAPSHOT_CHUNK_BYTES (16 MiB - 13).
+        let oversized = (MAX_SNAPSHOT_CHUNK_BYTES + 1).to_string();
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            &format!("--raft-snapshot-chunk-bytes={oversized}"),
+        ])
+        .unwrap();
+        assert!(
+            cfg.validate_snapshot_gates()
+                .expect_err("oversized chunk bytes")
+                .to_string()
+                .contains("OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES")
+        );
+
+        // Exact boundary MAX_SNAPSHOT_CHUNK_BYTES is accepted.
+        let exact_max = MAX_SNAPSHOT_CHUNK_BYTES.to_string();
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            &format!("--raft-snapshot-chunk-bytes={exact_max}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.validate_snapshot_gates().unwrap().chunk_bytes,
+            MAX_SNAPSHOT_CHUNK_BYTES
+        );
+
+        // Zero transfer timeout.
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--raft-snapshot-transfer-timeout-secs=0",
+        ])
+        .unwrap();
+        assert!(
+            cfg.validate_snapshot_gates()
+                .expect_err("zero transfer timeout")
+                .to_string()
+                .contains("OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS")
+        );
+
+        // Invalid on/off switch values.
+        for flag in ["--raft-snapshots=maybe", "--test-raft-snapshots=bogus"] {
+            let cfg = NodeConfig::try_parse_from(["opendb-node", "--node-id=0", flag]).unwrap();
+            assert!(
+                cfg.validate_snapshot_gates().is_err(),
+                "{flag} must fail switch parsing"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "test-forward-auth"))]
+    #[test]
+    fn snapshot_gate_matrix_refuses_all_switches_in_shipping_build() {
+        // D-10: shipping build refuses OPENDB_RAFT_SNAPSHOTS=on,
+        // OPENDB_TEST_RAFT_SNAPSHOTS=on, and both together before bind.
+        let master_only =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--raft-snapshots=on"])
+                .unwrap();
+        let err = master_only
+            .validate_snapshot_gates()
+            .expect_err("shipping build refuses OPENDB_RAFT_SNAPSHOTS=on");
+        assert!(
+            err.to_string().contains("ODB-RAFT-11"),
+            "unexpected error: {err}"
+        );
+
+        let test_only = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=on",
+        ])
+        .unwrap();
+        let err = test_only
+            .validate_snapshot_gates()
+            .expect_err("shipping build refuses OPENDB_TEST_RAFT_SNAPSHOTS=on");
+        assert!(
+            err.to_string().contains("test-forward-auth"),
+            "unexpected error: {err}"
+        );
+
+        let both = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=on",
+            "--raft-snapshots=on",
+        ])
+        .unwrap();
+        assert!(
+            both.validate_snapshot_gates().is_err(),
+            "shipping build refuses both switches on"
+        );
+
+        let both_off = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=off",
+            "--raft-snapshots=off",
+        ])
+        .unwrap();
+        let cfg = both_off.validate_snapshot_gates().expect("both off allowed");
+        assert!(!cfg.snapshots_permitted);
+        assert!(!cfg.build_configured);
+        assert!(!both_off.snapshot_test_enabled().unwrap());
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[test]
+    fn snapshot_gate_matrix_in_fixture_build() {
+        // Master on while test switch off is refused.
+        let master_only =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--raft-snapshots=on"])
+                .unwrap();
+        let err = master_only
+            .validate_snapshot_gates()
+            .expect_err("master on without test switch must fail");
+        assert!(
+            err.to_string().contains("OPENDB_TEST_RAFT_SNAPSHOTS=on"),
+            "unexpected error: {err}"
+        );
+
+        // Test switch on + master off => permitted (install-capable), build_configured = false.
+        let install_only = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=on",
+            "--raft-snapshots=off",
+        ])
+        .unwrap();
+        let cfg = install_only
+            .validate_snapshot_gates()
+            .expect("test on + master off allowed");
+        assert!(cfg.snapshots_permitted);
+        assert!(!cfg.build_configured);
+        assert!(install_only.snapshot_test_enabled().unwrap());
+
+        // Test switch on + master on => permitted + armed (build_configured = true).
+        let armed = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=on",
+            "--raft-snapshots=on",
+        ])
+        .unwrap();
+        let cfg = armed
+            .validate_snapshot_gates()
+            .expect("both switches on allowed in fixture build");
+        assert!(cfg.snapshots_permitted);
+        assert!(cfg.build_configured);
+        assert!(armed.snapshot_test_enabled().unwrap());
+
+        // Both off => not permitted.
+        let disabled = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--test-raft-snapshots=off",
+            "--raft-snapshots=off",
+        ])
+        .unwrap();
+        let cfg = disabled.validate_snapshot_gates().expect("both off allowed");
+        assert!(!cfg.snapshots_permitted);
+        assert!(!cfg.build_configured);
+        assert!(!disabled.snapshot_test_enabled().unwrap());
     }
 
     fn with_env_var<R>(key: &'static str, value: &str, test: impl FnOnce() -> R) -> R {
