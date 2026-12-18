@@ -322,6 +322,12 @@ pub(crate) struct RootRangeRaftHarness {
     /// concurrent `AppendEntries` cannot advance `local_committed()`
     /// between precondition-2 validation and openraft core execution.
     append_entries_install_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Monotonically bumped whenever `install_full_snapshot` runs under
+    /// `append_entries_install_gate`; `AppendEntries` RPCs that waited
+    /// across an install close their connection instead of forwarding
+    /// stale pre-install entries into `RaftCore` (leader retries cleanly
+    /// without receiving a `Conflict`).
+    snapshot_install_epoch: Arc<AtomicU64>,
     #[cfg(test)]
     install_pre_core_pause: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
@@ -404,6 +410,7 @@ impl RootRangeRaftHarness {
             policy,
             snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
             append_entries_install_gate: Arc::new(tokio::sync::RwLock::new(())),
+            snapshot_install_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             install_pre_core_pause: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -1049,9 +1056,17 @@ impl RootRangeRaftHarness {
                 // peer AppendEntries can enter `tx_api` and advance
                 // `local_committed()` while the binary snapshot receiver is
                 // validating precondition 2 and submitting
-                // `install_full_snapshot`. Delayed RPCs wait rather than
-                // returning a synthetic Conflict.
+                // `install_full_snapshot`. If a snapshot install actually ran
+                // while this RPC waited, close the connection so the leader
+                // retries with post-install state instead of forwarding stale
+                // pre-install entries or returning a synthetic Conflict.
+                let epoch_before = self.snapshot_install_epoch.load(Ordering::SeqCst);
                 let _append_gate = self.append_entries_install_gate.read().await;
+                if self.snapshot_install_epoch.load(Ordering::SeqCst) != epoch_before {
+                    return Err(OpenDbError::Storage(
+                        "snapshot install superseded delayed AppendEntries RPC".to_owned(),
+                    ));
+                }
                 // 0.10 answers with an `AppendResult` that carries the accepted log id and a
                 // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
                 // `openraft-legacy` preserves, so convert here and convert back on the leader.
@@ -1663,6 +1678,7 @@ impl RootRangeRaftHarness {
                 },
             )
             .await;
+        self.snapshot_install_epoch.fetch_add(1, Ordering::SeqCst);
         drop(_install_gate);
         // Remove staging if `install_full_snapshot` skipped calling
         // `install_snapshot` (e.g. UNVERIFIED-4 `L_s <= local_committed`)
@@ -13405,9 +13421,7 @@ mod tests {
                 )
                 .await
                 .expect("write append");
-                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream)
-                    .await
-                    .expect("read append response")
+                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream).await
             }));
         }
 
@@ -13443,10 +13457,14 @@ mod tests {
         );
 
         for task in flood_tasks {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), task)
                 .await
                 .expect("delayed AppendEntries unblocks after install")
                 .expect("append task joined");
+            assert!(
+                reply.is_err(),
+                "stale AppendEntries delayed across an install must close cleanly rather than forward or answer Conflict, got {reply:?}"
+            );
         }
         assert!(
             !follower.store.state.0.lock().await.apply_failed,
