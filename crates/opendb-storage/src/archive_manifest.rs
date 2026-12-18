@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use crate::commit_stream::{CommitRecord, Mutation};
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, RangeId, TransactionId};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveBackendKind {
     S3Compatible,
@@ -19,7 +21,7 @@ pub struct ArchiveObjectPointer {
     pub content_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryArtifactKind {
     WalSegment,
@@ -193,65 +195,96 @@ impl ArchiveManifest {
         object_pointers: Vec<ArchiveObjectPointer>,
         recovery_artifacts: Vec<RecoveryArtifactPointer>,
     ) -> OpenDbResult<Self> {
-        for (index, pointer) in object_pointers.iter().enumerate() {
-            validate_object_pointer(pointer)?;
-            if let Some(existing) = object_pointers[..index]
-                .iter()
-                .find(|existing| same_object_location(existing, pointer))
-            {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "duplicate or conflicting archive object pointer {}/{}/{} (existing {}, got {})",
-                    backend_name(&pointer.backend),
-                    pointer.bucket,
-                    pointer.key,
-                    existing.content_sha256,
-                    pointer.content_sha256
-                )));
+        {
+            let mut object_locations: HashMap<(&ArchiveBackendKind, &str, &str), &str> =
+                HashMap::with_capacity(object_pointers.len());
+            for pointer in &object_pointers {
+                validate_object_pointer(pointer)?;
+                let loc = (
+                    &pointer.backend,
+                    pointer.bucket.as_str(),
+                    pointer.key.as_str(),
+                );
+                if let Some(existing_sha256) =
+                    object_locations.insert(loc, pointer.content_sha256.as_str())
+                {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "duplicate or conflicting archive object pointer {}/{}/{} (existing {existing_sha256}, got {})",
+                        backend_name(&pointer.backend),
+                        pointer.bucket,
+                        pointer.key,
+                        pointer.content_sha256
+                    )));
+                }
             }
-        }
-        for (index, artifact) in recovery_artifacts.iter().enumerate() {
-            validate_recovery_artifact(artifact)?;
-            if let Some(existing) = object_pointers
-                .iter()
-                .find(|existing| same_object_location(existing, &artifact.object))
-                && existing.content_sha256 != artifact.object.content_sha256
-            {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "conflicting recovery artifact object {}/{}/{} has content_sha256 {}, got {}",
-                    backend_name(&artifact.object.backend),
-                    artifact.object.bucket,
-                    artifact.object.key,
-                    existing.content_sha256,
-                    artifact.object.content_sha256
-                )));
+
+            let mut artifact_locations: HashMap<
+                (&ArchiveBackendKind, &str, &str),
+                &RecoveryArtifactPointer,
+            > = HashMap::with_capacity(recovery_artifacts.len());
+            for artifact in &recovery_artifacts {
+                validate_recovery_artifact(artifact)?;
+                let loc = (
+                    &artifact.object.backend,
+                    artifact.object.bucket.as_str(),
+                    artifact.object.key.as_str(),
+                );
+                if let Some(existing_sha256) = object_locations.get(&loc)
+                    && *existing_sha256 != artifact.object.content_sha256
+                {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "conflicting recovery artifact object {}/{}/{} has content_sha256 {existing_sha256}, got {}",
+                        backend_name(&artifact.object.backend),
+                        artifact.object.bucket,
+                        artifact.object.key,
+                        artifact.object.content_sha256
+                    )));
+                }
+                if let Some(existing) = artifact_locations.insert(loc, artifact) {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "conflicting recovery artifact object {}/{}/{}: existing {:?}, new {:?}",
+                        backend_name(&artifact.object.backend),
+                        artifact.object.bucket,
+                        artifact.object.key,
+                        existing,
+                        artifact
+                    )));
+                }
             }
-            if let Some(existing) = recovery_artifacts[..index]
-                .iter()
-                .find(|existing| same_object_location(&existing.object, &artifact.object))
-            {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "conflicting recovery artifact object {}/{}/{}: existing {:?}, new {:?}",
-                    backend_name(&artifact.object.backend),
-                    artifact.object.bucket,
-                    artifact.object.key,
-                    existing,
-                    artifact
-                )));
-            }
-            if let Some(existing) = recovery_artifacts[..index].iter().find(|existing| {
-                existing.range_id == artifact.range_id
-                    && existing.artifact_kind == artifact.artifact_kind
+
+            let mut by_coverage: Vec<&RecoveryArtifactPointer> =
+                recovery_artifacts.iter().collect();
+            by_coverage.sort_unstable_by(|left, right| {
+                (
+                    left.range_id,
+                    &left.artifact_kind,
+                    left.tx_id_start,
+                    left.tx_id_end,
+                )
+                    .cmp(&(
+                        right.range_id,
+                        &right.artifact_kind,
+                        right.tx_id_start,
+                        right.tx_id_end,
+                    ))
+            });
+            for pair in by_coverage.windows(2) {
+                let left = pair[0];
+                let right = pair[1];
+                if left.range_id == right.range_id
+                    && left.artifact_kind == right.artifact_kind
                     && tx_ranges_overlap(
-                        existing.tx_id_start,
-                        existing.tx_id_end,
-                        artifact.tx_id_start,
-                        artifact.tx_id_end,
+                        left.tx_id_start,
+                        left.tx_id_end,
+                        right.tx_id_start,
+                        right.tx_id_end,
                     )
-            }) {
-                return Err(OpenDbError::InvalidInput(format!(
-                    "conflicting recovery artifact coverage for range {:?} {:?}: existing {:?}, new {:?}",
-                    artifact.range_id, artifact.artifact_kind, existing, artifact
-                )));
+                {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "conflicting recovery artifact coverage for range {:?} {:?}: existing {:?}, new {:?}",
+                        right.range_id, right.artifact_kind, left, right
+                    )));
+                }
             }
         }
         Ok(Self {
@@ -937,5 +970,53 @@ mod tests {
         )
         .expect("adjacent and distinct-kind artifacts are valid");
         assert_eq!(manifest.recovery_artifacts().len(), 3);
+    }
+
+    #[test]
+    fn from_snapshot_parts_handles_large_manifest_in_near_linear_time() {
+        const POINTER_COUNT: usize = 50_000;
+        const ARTIFACT_COUNT: usize = 20_000;
+
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pointers = Vec::with_capacity(POINTER_COUNT);
+        for i in 0..POINTER_COUNT {
+            pointers.push(ArchiveObjectPointer {
+                backend: ArchiveBackendKind::S3Compatible,
+                bucket: "b".to_owned(),
+                key: format!("p/{i}"),
+                content_sha256: sha.to_owned(),
+            });
+        }
+        let mut artifacts = Vec::with_capacity(ARTIFACT_COUNT);
+        for i in 0..ARTIFACT_COUNT {
+            let start = (i as u64) * 2;
+            artifacts.push(recovery_artifact(format!("a/{i}"), start, start + 1));
+        }
+
+        let manifest = ArchiveManifest::from_snapshot_parts(pointers.clone(), artifacts.clone())
+            .expect("50k pointers + 20k non-overlapping artifacts must decode cleanly");
+        assert_eq!(manifest.object_pointers().len(), POINTER_COUNT);
+        assert_eq!(manifest.recovery_artifacts().len(), ARTIFACT_COUNT);
+
+        // Tail duplicate pointer is still caught.
+        let mut dup_pointers = pointers;
+        dup_pointers.push(dup_pointers[0].clone());
+        let err = ArchiveManifest::from_snapshot_parts(dup_pointers, vec![])
+            .expect_err("tail duplicate object pointer must fail");
+        assert!(
+            err.to_string().contains("archive object pointer"),
+            "unexpected error: {err}"
+        );
+
+        // Unsorted overlapping artifact (against an earlier interval) is still caught.
+        let mut overlapping = artifacts;
+        overlapping.push(recovery_artifact("a/overlap", 1, 2));
+        let err = ArchiveManifest::from_snapshot_parts(vec![], overlapping)
+            .expect_err("overlapping artifact in large manifest must fail");
+        assert!(
+            err.to_string()
+                .contains("conflicting recovery artifact coverage"),
+            "unexpected error: {err}"
+        );
     }
 }
