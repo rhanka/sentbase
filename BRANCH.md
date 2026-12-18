@@ -64,7 +64,7 @@ Harden the snapshot install gate and test harness (ODB-RAFT-16), fold in the spe
   - [x] Implement §10.1 effective predicate, `buildInactiveReason`, D-3 JSON-Fatal-only classifier, and test accessors (`build_eligible`, `latch_error`, cluster status) while keeping `snapshot_build_enabled()` on the 09e gate formula (R-3).
 - [x] **Lot 5 — 09f-1 acceptance test suite**
   - [x] Add prober unknown/backoff, injectable clock, R-1/R-2, empty voter set, learner-self, removal pruning/ID reuse, explicit `0` vs stale/unknown, D-3 positive & negative tests, 3-node mixed cluster, predicate unit matrix, and grep-proven negative space test.
-- [ ] **Lot 6 — Final validation & report**
-  - [ ] Run serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Write `.h2a/RAFT09F1-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F1-REPORT.md`.
-  - [ ] Run `make clean-target`.
+- [x] **Lot 6 — Final validation & report**
+  - [x] Run serialized locked gates: `make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [x] Write `.h2a/RAFT09F1-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F1-REPORT.md`.
+  - [x] Run `make clean-target`.
