@@ -1540,22 +1540,19 @@ impl RootRangeRaftHarness {
         // from any older leadership) and the single receiver slot,
         // `local_committed()` cannot advance across the check-to-install
         // window.
-        let _install_gate = match tokio::time::timeout_at(
-            deadline,
-            self.append_entries_install_gate.write(),
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(_) => {
-                drop(file);
-                cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(
-                    "timed out waiting to serialize snapshot install against AppendEntries"
-                        .to_owned(),
-                ));
-            }
-        };
+        let _install_gate =
+            match tokio::time::timeout_at(deadline, self.append_entries_install_gate.write()).await
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    drop(file);
+                    cleanup_staging(staging_path).await;
+                    return Err(OpenDbError::Storage(
+                        "timed out waiting to serialize snapshot install against AppendEntries"
+                            .to_owned(),
+                    ));
+                }
+            };
 
         // Check both `install_full_snapshot` panic preconditions via
         // `raft.with_raft_state` (design §§2.5, 8.2) so a hostile or
